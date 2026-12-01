@@ -473,6 +473,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             persistState()
         }
 
+        // Re-check after awaiting `userRecordID()` to prevent actor reentrancy from creating two engines.
+        if let engine { return engine }
+
         let config = CKSyncEngine.Configuration(
             database: container.privateCloudDatabase,
             stateSerialization: state.engineState,
