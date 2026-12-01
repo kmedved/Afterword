@@ -7,7 +7,7 @@ Personal self-contained audio recorder and local on-device transcription suite f
 - [AGENTS.md](AGENTS.md) — Quick-start handoff for fresh coding sessions (current status, hardware verification checklist, non-negotiable invariants)
 - [SPEC.md](SPEC.md) — Consensus product and technical specification (capture, WatchConnectivity, two-zone CloudKit, built-in Apple Speech + Parakeet + WhisperKit + LocalVQE denoiser + Pyannote/WeSpeaker diarizer on Mac & iPhone, thin Apple Watch client)
 - [docs/DECISIONS.md](docs/DECISIONS.md) — Architecture decision record, empirical crash-test evidence, rejected alternatives, and hardware fallback gates
-- [docs/V2_DICTATION_ROADMAP.md](docs/V2_DICTATION_ROADMAP.md) — Planned v2 roadmap for 100% on-device system-wide Mac push-to-talk dictation, AI cleanup modes, personal dictionary, and iOS 26+ in-keyboard dictation (Hex / Superwhisper / Aqua Voice class)
+- [docs/V2_DICTATION_ROADMAP.md](docs/V2_DICTATION_ROADMAP.md) — Planned v2 roadmap to replace Hex, Superwhisper, and Aqua Voice: Mac push-to-talk dictation, cleanup modes (on-device by default, opt-in text-only cloud), personal dictionary, and iOS 26+ in-keyboard dictation
 
 ## Layout
 

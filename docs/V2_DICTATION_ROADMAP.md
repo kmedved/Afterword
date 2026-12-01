@@ -1,83 +1,119 @@
-# Afterword v2 Roadmap — System-Wide On-Device Dictation (Hex / Superwhisper / Aqua Voice Class)
+# Afterword v2 Roadmap — System-Wide Dictation (Replacing Hex, Superwhisper, and Aqua Voice)
 
-**Status:** Planned for **v2** (post-v1 hardware verification). Do not block v1 Watch/iPhone/Mac recording & transcription daily-driver rollout on v2 work.
+**Status:** Planned. Decisions below locked on 2026-12-01.
 
----
-
-## Vision
-
-Expand Afterword from a personal recording, sync, and transcription suite (replacing MacWhisper in v1) into a **complete, 100% private, zero-subscription system-wide voice dictation tool** that replaces **Aqua Voice on Mac** and **Hex on iPhone** — powered by the on-device speech & audio stack Afterword v1 already ships (`Apple Speech`, `NVIDIA Parakeet TDT`, `CoreML Whisper`, and `LocalVQE` noise cleaning).
-
-Unlike cloud-only dictation tools (e.g., Aqua Voice), **Afterword v2 defaults to 100% on-device processing** with zero accounts, zero servers, and zero per-minute subscriptions, while matching the everyday speed, cleanliness, and ergonomics of Aqua Voice (Mac) and Hex (iPhone).
+**Order relative to v1:** v2.1 (Mac) touches no iPhone or Watch code, so it can run in parallel with v1 physical-hardware verification. Fix the v1 engine-identity bug first (transcripts keyed only by `whisperkit` / `parakeet`, so a smaller iPhone model's later result overwrites the Mac's better one), because v2 reuses the same engines.
 
 ---
 
-## Pillar 1: Mac System-Wide Dictation (Build First in v2)
+## Locked Decisions
 
-macOS imposes no extension memory cap and allows instant cursor insertion across every native and web app (Slack, Mail, Messages, Notes, Chrome, VS Code, Xcode, Terminal).
-
-### Core Flow
-1. **Global Activation Hotkey:** Configurable push-to-talk (hold Right Option / `Fn` / custom chord) or tap-to-toggle, plus a lightweight **non-activating floating HUD pill** (`NSPanel` with `.nonactivatingPanel` so the target app never loses keyboard focus) showing live mic levels, active engine, and active formatting mode.
-2. **Dedicated Low-Latency Dictation Path (Never Blocked by Queue):** Uses a dedicated ephemeral short-utterance PCM capture path and its own always-loaded Parakeet instance (never waiting behind a long Mac Studio library transcription job!). Keep the Background Noise Cleaner **off by default** on short push-to-talk utterances (~5% RTF adds latency past the 300 ms release-to-paste goal; keep it opt-in per mode).
-3. **Instant Local ASR:**
-   - Default to **Parakeet TDT v3** (~0.14 s on Apple Silicon; same FluidAudio Parakeet foundation as open-source [`kitlangton/Hex`](https://github.com/kitlangton/Hex)) or **Apple Speech `DictationTranscriber` / `SpeechTranscriber`** (macOS 26+) for near-instant turnaround, with **Whisper Large v3 Turbo** available as an engine option.
-   - Explore FluidAudio streaming Parakeet (`ParakeetEOU` / `ParakeetUnified`) for live word-by-word preview as you speak in a later iteration.
-4. **Tiered Cleanup Modes & Context-Aware Formatting:**
-   - Ship **Verbatim**, **Clean** (strip filler words like *"um/uh"*, resolve verbal self-corrections like *"Tuesday, actually Wednesday"* → *"Wednesday"*, clean punctuation), and **exact personal-dictionary replacements** first — rigorously tested against **names, numbers, dates, and negations** before adding **Casual**, **Polished / Email**, **Notes / Bullet Lists**, and custom prompts.
-   - **Cleanup tiers (audio ALWAYS stays 100% local):**
-     1. Deterministic rules + exact personal-dictionary replacements (instant, offline)
-     2. **Apple Foundation Models** (`SystemLanguageModel` on macOS 26+, offline)
-     3. Larger local MLX model (e.g., 8B-class on Apple Silicon Macs with ample RAM, offline)
-     4. Optional, **off-by-default text-only cloud cleanup** per mode (for full Aqua Voice–grade complex rewriting, only if explicitly enabled by the user).
-   - Start with frontmost-app detection (`NSWorkspace.frontmostApplication`) to auto-select a mode (e.g., *Casual* in Messages/Slack, *Polished* in Mail), then add **cursor-context reading via Accessibility** (reading text near the cursor so names, capitalization, and spacing match the active document).
-5. **Personal Dictionary & Vocabulary Hints:**
-   - User-managed list of names, product terms, acronyms, and exact replacements synced via CloudKit `Library` zone, fed into `SpeechAnalyzer` `AnalysisContext.contextualStrings` and post-ASR cleanup.
-6. **Focus-Aware, Clipboard-Safe Auto-Paste + Dictation History:**
-   - Inserts text via Accessibility (`AXUIElement`) where supported, falling back to pasteboard-save → `Cmd+V` → restore previous clipboard **only if `NSPasteboard.general.changeCount` still matches what Afterword wrote** (never clobbering a user's newer copy).
-   - Keep a lightweight local **text-only dictation history** with a **"Paste Last Dictation"** hotkey so a mis-focused paste is instantly recoverable; if focus moved away from the original target app while transcribing, hold the result in the floating pill (one-click Copy / Insert).
-   - Keep the app's **code-signing identity stable** across rebuilds so macOS Accessibility permissions never reset.
-   - Gate v2.1 on a real-app paste reliability matrix: **Slack, VS Code, Google Docs (browser), Terminal, and Mail**.
+1. **Mac first.** macOS has no extension memory cap, an unsandboxed Afterword can insert text into any app, and the engines already run there.
+2. **Cleanup: on-device by default, cloud opt-in.** Every mode can run entirely on-device. Any mode can opt in to cloud cleanup of the transcribed **text** with the user's own API key. **Audio never leaves the device in any configuration.**
+3. **iPhone: in-keyboard dictation on iOS 26+, with a warm-session fallback.** Hex ships this today, so it is proven, but it is not an Apple-documented API (see [v2.3](#v23--iphone-keyboard-hex-parity-ios-26)). Afterword is personally signed, so App Review rules don't apply; the risk is an iOS update closing the path, which is why the fallback stays permanently.
+4. **No Action Button dependency.** Every iPhone flow must work from the keyboard alone. Action Button, Control Center, and Live Activity entry points are not planned.
+5. **Reuse Hex where it saves time.** Hex for iPhone ([`anomalyco/hex`](https://github.com/anomalyco/hex), MIT) has already solved in-keyboard capture, keyboard memory guards, warm sessions, and deterministic text styles across many TestFlight builds. Port its approach (and code, where it fits) instead of rediscovering it, and keep its MIT notice in `THIRD_PARTY_NOTICES.md` for anything copied.
 
 ---
 
-## Pillar 2: iPhone In-Keyboard Dictation (iOS 26+)
+## What "Replace" Means
 
-### How Zero-App-Switch Dictation Actually Works on iOS 26+ (Reference: Open-Source Hex)
-Earlier iOS versions (iOS 18–25) forced custom keyboards to bounce users out to the containing app to access the microphone. On **iOS 26+**, [Hex](https://github.com/anomalyco/hex/blob/dev/ios/docs/dictation.md#app-status-and-engines) achieves zero-app-switch in-keyboard dictation by capturing audio inside the keyboard extension through **`WKWebView` (`getUserMedia`) using the containing app's granted microphone permission**, then transcribing locally on-device (`SpeechAnalyzer` / `DictationTranscriber`) and inserting text straight into `textDocumentProxy`. Full Access + `SpeechAnalyzer` alone do not establish mic capture inside a keyboard extension without that capture path.
-
-### Target Capabilities & Mandatory Hardware Spike Before UI
-- **Mandatory v2.3 Hardware Proof Gate (before building full keyboard UI):** Build a minimal single-button `Afterword-Keyboard` prototype and prove on a physical iPhone (debugger detached) that it captures audio and inserts text reliably:
-  1. After the main Afterword app has been force-quit,
-  2. After locking and unlocking the iPhone,
-  3. Fully offline once speech assets are installed, and
-  4. Safely inside iOS's ~50–70 MB keyboard extension memory ceiling (measure peak RSS on hardware).
-1. **`Afterword-Keyboard` (`UIInputViewController` Extension):**
-   - Requires **"Allow Full Access"** (so the extension can capture audio via the containing app's mic permission and read shared dictionary/settings from `group.com.kmedved.afterword`).
-   - **Phase 2A (Focused Dictation Keyboard — ship first):** Clean, fast voice-dictation keyboard with a large tap/hold mic trigger, live waveform, mode switcher (*Verbatim / Clean / Casual / Notes*), quick punctuation/backspace/return keys, and one-tap globe return to Apple's keyboard.
-   - **Phase 2B (Full Familiar QWERTY Option):** Build full Apple-spaced QWERTY typing (autocorrect, accents, emoji, inline Hex-style dictate key) only if replacing Hex also means using Afterword as the everyday typing keyboard.
-   - **Strict Memory Discipline (~50–70 MB iOS keyboard limit):** Run Apple's iOS 26 on-device speech + lightweight cleanup inside the keyboard extension; keep heavy 460 MB–1.5 GB Parakeet/Whisper CoreML models strictly in the main app (never load them inside the keyboard process!).
-   - Graceful fallback note for secure fields (passwords/credit cards), where iOS always enforces the system keyboard.
-2. **Action Button & Shortcuts (`AppIntents`) + Dynamic Island / Live Activity:**
-   - Expose **Quick Dictate** and **Start Afterword Recording** `AppIntent` actions mappable to the iPhone **Action Button**, Lock Screen, and Control Center as an independent fallback path.
-   - Show an active **Live Activity / Dynamic Island** pill during longer hands-free dictations or recordings; insert directly if the keyboard is active or copy to clipboard when triggered outside a text field.
-
----
-
-## Pillar 3: Shared v2 Infrastructure & Invariants
-
-To guarantee v2 **never** regresses v1's reliability:
-- **Ephemeral dictation by default:** Quick cursor dictations do **not** pollute your main recordings library or upload audio blobs to CloudKit unless the user explicitly enables an opt-in **"Save dictation history"** log (text-only, small, auto-pruned).
-- **Synced preferences (small metadata only):** Personal dictionary entries, custom cleanup modes, and word replacements sync via the existing CloudKit `Library` zone — never triggering audio downloads on iPhone (preserving Invariant #3).
-- **Thin Apple Watch preserved:** Watch stays a lightweight, instant one-tap voice capture device with zero dictation keyboard or heavy ML dependencies.
-- **No Subtitle Studio / Video Burn-in:** Karaoke video caption rendering remains intentionally out of scope (Afterword already exports `.srt` and `.vtt` subtitle files for dedicated video editors).
-
----
-
-## Suggested v2 Build Sequence
-
-| Phase | Deliverable | Key Proof Gate |
+| App | What it does well | Afterword's bar |
 | --- | --- | --- |
-| **v2.1** | **Mac Global Push-to-Talk Hotkey + Non-Activating Floating HUD + Focus-Aware / `changeCount`-Safe Auto-Paste** (one fast local engine first on an ephemeral capture path, optional LocalVQE denoiser) | Sub-300 ms release-to-paste on warm short utterances (measure cold starts & longer dictations separately) across Mail, Notes, Slack, Chrome, and Terminal; focus changes stay in the pill; clipboard only restored while Afterword owns `changeCount`. |
-| **v2.2** | **Verbatim + Clean Modes + Exact Personal Dictionary + Frontmost-App Mode Selection (Mac & iPhone synced)** | Clean mode passes regression checks on names, numbers, dates, and negations 100% offline before adding Email/Notes modes; custom dictionary terms spell accurately. |
-| **v2.3** | **iPhone `Afterword-Keyboard` (`WKWebView` + Containing-App Mic Capture on iOS 26+, Zero App Switching) + Action Button / Live Activity** | Single-button spike proves capture + insert on physical iPhone (debugger detached) after app force-quit, after lock/unlock, offline, and safely inside keyboard RAM cap before building full UI. |
-| **v2.4** | **Optional Full QWERTY Keyboard Layout & Live Streaming Preview** | Only if replacing Hex also means using Afterword as the everyday typing keyboard. |
+| **Hex** (iPhone; also desktop) | Fully local keyboard dictation without leaving the app; styles (Polished / Casual / Notes / Verbatim); vocabulary and word replacements; warm sessions | v2.1 on Mac, v2.3 on iPhone |
+| **Superwhisper** | Modes with custom prompts, per-app automatic modes, history, vocabulary, file transcription | v2.2 (file transcription already ships in v1) |
+| **Aqua Voice** | Cleanup and formatting quality, awareness of surrounding text, text appearing as you speak | v2.2; full parity needs the opt-in cloud cleanup tier |
+
+---
+
+## v2.1 — Mac Push-to-Talk (Hex Parity)
+
+**Scope**
+- **Hotkey:** hold-to-talk and tap-to-toggle, default **Right Option**. Avoid `Fn`/Globe, which macOS claims for its own dictation and emoji picker. Needs Accessibility (and likely Input Monitoring) permission.
+- **HUD:** small floating pill with mic level, engine, and active mode.
+- **Capture:** an always-ready `AVAudioEngine` session held in memory. Keep recording ~150–250 ms after key release so the last word isn't clipped. Dictation audio is never written to disk and never goes through `AudioCaptureService` (v1's crash-safe recording path is for recordings, not dictation).
+- **Engine:** a dedicated, permanently loaded Parakeet instance (Apple Speech as an option). Dictation **never waits in the transcription queue**, which may be busy with a multi-hour job on the hub Mac.
+- **Insertion:** Accessibility insertion where it works, otherwise pasteboard → synthetic `Cmd+V` → delayed restore. Mark the temporary pasteboard item transient/concealed so clipboard managers ignore it.
+- **History:** local, text-only history (on by default, auto-pruned, never synced unless the user opts in) plus a **"paste last dictation"** hotkey for when a paste lands in the wrong window.
+- **Signing:** keep a stable signing identity; macOS ties Accessibility permission to the signature.
+
+**Not in v2.1:** noise cleaning in the dictation path (it runs after capture and would blow the latency budget), live preview, modes beyond Verbatim and basic Clean.
+
+**Proof gate:** p95 release-to-insert under 300 ms for utterances up to 30 s on Apple Silicon, and correct insertion with clipboard preserved across Mail, Notes, Messages, Slack, VS Code, Google Docs in a browser, and Terminal.
+
+---
+
+## v2.2 — Modes, Dictionary, Context, and Cleanup (Superwhisper + Aqua Parity)
+
+**Modes:** Verbatim, Clean, Casual, Polished/Email, Notes/Lists, plus user-defined modes with custom prompts. Per-app automatic mode selection (e.g., Casual in Messages and Slack, Polished in Mail) via the frontmost app's bundle ID.
+
+**Cleanup engines (chosen per mode):**
+1. **Rules** — deterministic filler removal, capitalization, punctuation, spoken list formatting. Always available, near-zero latency. Hex's `TranscriptFormatter` styles are a good reference.
+2. **Apple Foundation Models** (on-device, macOS/iOS 26+) — verbal self-corrections ("Tuesday, actually Wednesday" → "Wednesday") and light rewriting. Gate on a measured quality bar before making it the default for any mode.
+3. **Local LLM via MLX** (Mac only) — larger model for higher-quality rewriting on Macs with enough memory.
+4. **Cloud (opt-in)** — see the spec below.
+
+**Personal dictionary:** names, jargon, and replacements. Engine biasing where supported (Apple Speech contextual strings, Whisper prompt tokens) plus post-transcription replacement for every engine, including Parakeet. Syncs through the CloudKit `Library` zone as small records with their own delete handling (recording tombstones don't cover them). Never triggers audio downloads (Invariant #3).
+
+**Context (opt-in):** read text near the cursor through Accessibility so names, spelling, and capitalization match the document. Separate toggle from cloud cleanup, because enabling both sends that surrounding text to the cloud provider.
+
+**Live preview (optional, late):** FluidAudio streaming Parakeet for text-as-you-speak. Lower priority than context awareness.
+
+### Cloud Cleanup Spec (Opt-In, Text Only)
+
+- **Off by default**, enabled per mode. The HUD shows a visible cloud indicator whenever the active mode uses it.
+- **Payload:** the transcribed text, the mode's instructions, dictionary terms, and (only if the separate context toggle is on) surrounding text. Never audio. Never text from secure/password fields, and never in apps on a user-editable deny list (password managers by default).
+- **Provider:** Anthropic Messages API, called over HTTPS with `URLSession` (there is no official Swift SDK). BYOK: the key lives in the Keychain; iCloud Keychain sync is a user option. Keys are never stored in CloudKit records.
+- **Model:** default `claude-opus-5-5` with `output_config.effort: "low"` (thinking can't be turned off on this model; low effort keeps it short). User-selectable `claude-sonnet-5-5` or `claude-haiku-5-5` for lower latency and cost. Stream the response.
+- **Prompt caching:** keep the system prompt and dictionary as a stable prefix so they cache once they exceed the model's minimum cacheable length.
+- **Failure handling:** check `stop_reason` before reading content; send server-side refusal fallbacks (`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`). On refusal, timeout, offline, or rate limiting, insert the on-device result immediately and flag it in the HUD. Never lose or block a dictation because the cloud failed. Set the timeout from measured latency, not a guess.
+- **Proof gate:** with cloud on, measured p95 end-to-end latency is acceptable to the user, and with the network disabled every mode still inserts text within the v2.1 budget.
+
+---
+
+## v2.3 — iPhone Keyboard (Hex Parity, iOS 26+)
+
+**How in-keyboard dictation works (as shipped by Hex):** iOS won't let a keyboard extension record through `AVAudioSession`. On iOS 26+, the keyboard loads a hidden `WKWebView` and captures audio with `getUserMedia`; WebKit's media process records under the containing app's microphone permission. The PCM is streamed back to Swift, written to a temporary file, and transcribed with Apple `SpeechAnalyzer` inside the keyboard. Hex measured ~58 MB keyboard footprint on an iPhone 17 Pro; the keyboard limit is roughly 60–90 MB depending on the device. Requires **Allow Full Access**.
+
+**Scope**
+- **`Afterword-Keyboard`:** a focused dictation keyboard — large Dictate key, mode switcher, punctuation, backspace, return, and globe. Starts capture on touch-down.
+- **Memory guard:** check `os_proc_available_memory` before starting; if headroom is short, show "Not enough memory to dictate here" with an explicit **Open Afterword** button rather than crashing.
+- **Engines in the keyboard:** Apple `SpeechAnalyzer` by default. In-keyboard Parakeet only as an experiment behind a setting (Hex offers it) — never Whisper or the larger Parakeet presets.
+- **Warm-session fallback (permanent):** the containing app holds an `AVAudioEngine` session for a chosen window (Off / 5 m / 15 m / 1 h). The keyboard sends commands and receives finished text over the App Group (`group.com.kmedved.afterword`). The app can run full Parakeet or Whisper. One app switch starts the session; dictations within it need none. Also the automatic path on iOS 18–25 and whenever in-keyboard capture fails.
+- **Cleanup:** the same rule-based modes as v2.2 run in the keyboard; opt-in cloud cleanup works from the keyboard too (Full Access allows network). Foundation Models inside the keyboard only if testing shows it fits the memory limit.
+- **Dictionary and modes** come from the same synced settings as the Mac.
+
+**Proof gate:** on a physical iPhone with the debugger detached, dictate inside Messages, WhatsApp, Notes, Mail, and Safari with zero app switches and zero keyboard memory terminations over a day of normal use; the warm-session fallback works with in-keyboard capture forcibly disabled.
+
+---
+
+## Deferred
+
+- **Full typing keyboard (QWERTY with autocorrect, prediction, and swipe):** only if you type on Hex's keyboard daily rather than switching back to Apple's. If so, port Hex's keyboard rather than writing one.
+- **Live streaming preview on iPhone.**
+
+## Out of Scope
+
+- Action Button, Control Center, and Live Activity entry points.
+- Dictation on Apple Watch (the Watch stays a thin recorder).
+- Subtitle Studio / burned-in video captions (v1 already exports `.srt` and `.vtt`).
+
+---
+
+## Invariants for v2
+
+- **Dictation is ephemeral:** dictation audio is never written to disk, never enters the recordings library, and never uploads to CloudKit. Local text history is text-only and local unless the user opts in to syncing it.
+- **Audio never leaves the device**, including when cloud cleanup is on.
+- **Small metadata only** in CloudKit (dictionary, modes, optional history); nothing that triggers iPhone audio downloads (Invariant #3).
+- **No silent engine fallback** (Invariant #5) applies to speech engines. Cleanup is different by design: if the cloud tier fails, the on-device result is inserted and the HUD says so.
+- **Watch stays thin:** no dictation or heavy ML dependencies on watchOS.
+
+---
+
+## Build Sequence
+
+| Phase | Deliverable | Proof gate |
+| --- | --- | --- |
+| **v2.1** | Mac push-to-talk, HUD, dedicated warm Parakeet, safe insertion, local history + "paste last" | p95 < 300 ms release-to-insert; insertion matrix passes with clipboard preserved |
+| **v2.2** | Modes, per-app modes, dictionary, context awareness, cleanup engines (rules → Foundation Models → MLX → opt-in cloud) | Self-corrections handled offline; dictionary terms spelled correctly; cloud failures fall back without losing text |
+| **v2.3** | iPhone `Afterword-Keyboard` with in-keyboard capture on iOS 26+ and permanent warm-session fallback | Zero app switches in daily use; zero keyboard memory terminations; fallback verified |

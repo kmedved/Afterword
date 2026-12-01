@@ -115,8 +115,9 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 ## 7. Deferred to v2 / Out of Scope
 
 - **Planned for v2 (documented in [docs/V2_DICTATION_ROADMAP.md](V2_DICTATION_ROADMAP.md)):**
-  - Full on-device **Hex / Superwhisper / Aqua Voice–class system-wide dictation**: Mac global push-to-talk hotkey + clipboard-safe auto-paste, on-device cleanup modes (filler removal, self-corrections, app-aware formatting) + CloudKit-synced personal dictionary, **iOS 26+ in-keyboard dictation** (`UIInputViewController` with zero app switching using iOS 26 on-device speech within extension memory bounds), and iPhone Action Button / Dynamic Island shortcuts.
-  - Watch complications and Action Button recording trigger (note: `AudioRecordingIntent` requires ActivityKit / Live Activities, which are unavailable on watchOS).
+  - **Hex / Superwhisper / Aqua Voice–class system-wide dictation** (decisions locked 2026-12-01): Mac push-to-talk first; cleanup modes, per-app modes, and a CloudKit-synced personal dictionary; cleanup runs **on-device by default with opt-in, text-only cloud cleanup** (audio never leaves the device); **iOS 26+ in-keyboard dictation** with a permanent warm-session fallback; **no Action Button dependency**.
+  - **How iOS in-keyboard dictation actually works:** keyboard extensions still can't record through `AVAudioSession`, even with Full Access. Hex (`anomalyco/hex`, MIT) captures via `getUserMedia` in a hidden `WKWebView` (WebKit's media process records under the containing app's mic permission) and transcribes with Apple `SpeechAnalyzer` in the keyboard (~58 MB measured, limit ~60–90 MB). Not an Apple-documented API: fine for a personally signed app, but an iOS update could close it, so the warm-session handoff (containing app holds the mic; keyboard talks over the App Group) stays as the fallback.
+  - Watch complications (note: `AudioRecordingIntent` requires ActivityKit / Live Activities, which are unavailable on watchOS).
 - **Intentionally out of scope:**
   - Subtitle Studio / karaoke video burn-in editor (Afterword already exports `.srt` and `.vtt` caption files).
   - Generic user-configurable CLI recipes and HTTP transcription endpoints.
