@@ -159,29 +159,33 @@ final class AfterwordStore: ObservableObject {
         #endif
 
         #if os(iOS) || os(macOS)
-        do {
-            cloudSync = try AfterwordCloudSync(
-                role: device == .iPhone ? .phone : .mac,
-                repository: repository,
-                rootURL: rootURL.appendingPathComponent("CloudKit", isDirectory: true),
-                log: log,
-                onLibraryChanged: { [weak self] in
-                    Task { @MainActor [weak self] in
-                        await self?.refreshLibrary()
-                        #if os(macOS)
-                        self?.transcription?.scheduleDrain()
-                        #endif
+        if !DemoSeedService.shouldSeedOnLaunch {
+            do {
+                cloudSync = try AfterwordCloudSync(
+                    role: device == .iPhone ? .phone : .mac,
+                    repository: repository,
+                    rootURL: rootURL.appendingPathComponent("CloudKit", isDirectory: true),
+                    log: log,
+                    onLibraryChanged: { [weak self] in
+                        Task { @MainActor [weak self] in
+                            await self?.refreshLibrary()
+                            #if os(macOS)
+                            self?.transcription?.scheduleDrain()
+                            #endif
+                        }
+                    },
+                    onStatusChanged: { [weak self] status in
+                        Task { @MainActor [weak self] in
+                            self?.syncStatus = status
+                        }
                     }
-                },
-                onStatusChanged: { [weak self] status in
-                    Task { @MainActor [weak self] in
-                        self?.syncStatus = status
-                    }
-                }
-            )
-        } catch {
-            log.error("Failed initializing AfterwordCloudSync: \(error)")
-            syncStatus = .error(error.localizedDescription)
+                )
+            } catch {
+                log.error("Failed initializing AfterwordCloudSync: \(error)")
+                syncStatus = .error(error.localizedDescription)
+            }
+        } else {
+            syncStatus = .synced(Date())
         }
         #endif
 

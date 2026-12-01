@@ -76,7 +76,9 @@ final class AfterwordAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         AfterwordStore.shared.startServices()
-        application.registerForRemoteNotifications()
+        if !DemoSeedService.shouldSeedOnLaunch {
+            application.registerForRemoteNotifications()
+        }
         return true
     }
 }
@@ -90,7 +92,9 @@ final class AfterwordAppDelegate: NSObject, WKApplicationDelegate {
 final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         AfterwordStore.shared.startServices()
-        NSApplication.shared.registerForRemoteNotifications()
+        if !DemoSeedService.shouldSeedOnLaunch {
+            NSApplication.shared.registerForRemoteNotifications()
+        }
     }
 }
 #endif
