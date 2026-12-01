@@ -15,6 +15,9 @@
 		AF0000000000000000000107 /* FluidAudio in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000421 /* FluidAudio */; };
 		AF0000000000000000000108 /* FluidAudio in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000423 /* FluidAudio */; };
 		AF0000000000000000000109 /* Afterword-Share.appex in Embed Foundation Extensions */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000024 /* Afterword-Share.appex */; settings = { ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AF000000000000000000010A /* Assets.xcassets in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000027 /* Assets.xcassets */; };
+		AF000000000000000000010B /* Assets.xcassets in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000027 /* Assets.xcassets */; };
+		AF000000000000000000010C /* Assets.xcassets in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000027 /* Assets.xcassets */; };
 
 		/* iPhone Sources */
 		AF0000000000000000000201 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
@@ -148,6 +151,7 @@
 		AF000000000000000000001F /* Mac.entitlements */ = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "Mac.entitlements"; sourceTree = "<group>"; };
 		AF0000000000000000000025 /* ShareExtension-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "ShareExtension-Info.plist"; sourceTree = "<group>"; };
 		AF0000000000000000000026 /* ShareExtension.entitlements */ = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "ShareExtension.entitlements"; sourceTree = "<group>"; };
+		AF0000000000000000000027 /* Assets.xcassets */ = { isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Assets.xcassets"; sourceTree = "<group>"; };
 
 		AF0000000000000000000021 /* Afterword-iPhone.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-iPhone.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AF0000000000000000000022 /* Afterword-Watch.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-Watch.app"; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -274,6 +278,14 @@
 			path = ShareExtension;
 			sourceTree = "<group>";
 		};
+		AF000000000000000000080B /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				AF0000000000000000000027 /* Assets.xcassets */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
 		AF0000000000000000000807 /* App */ = {
 			isa = PBXGroup;
 			children = (
@@ -284,6 +296,7 @@
 				AF0000000000000000000805 /* iPhone */,
 				AF0000000000000000000806 /* Watch */,
 				AF000000000000000000080A /* ShareExtension */,
+				AF000000000000000000080B /* Resources */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -429,19 +442,25 @@
 		AF0000000000000000000721 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (
+				AF000000000000000000010A /* Assets.xcassets in Resources */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		AF0000000000000000000722 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (
+				AF000000000000000000010B /* Assets.xcassets in Resources */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		AF0000000000000000000723 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (
+				AF000000000000000000010C /* Assets.xcassets in Resources */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		AF0000000000000000000724 /* Resources */ = {
@@ -584,6 +603,7 @@
 		AF0000000000000000000A11 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
@@ -599,6 +619,7 @@
 		AF0000000000000000000A12 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
@@ -614,6 +635,7 @@
 		AF0000000000000000000A21 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				SDKROOT = watchos;
 				SUPPORTED_PLATFORMS = "watchos watchsimulator";
 				WATCHOS_DEPLOYMENT_TARGET = 11.0;
@@ -627,6 +649,7 @@
 		AF0000000000000000000A22 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				SDKROOT = watchos;
 				SUPPORTED_PLATFORMS = "watchos watchsimulator";
 				WATCHOS_DEPLOYMENT_TARGET = 11.0;
@@ -640,6 +663,7 @@
 		AF0000000000000000000A31 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				SDKROOT = macosx;
 				SUPPORTED_PLATFORMS = macosx;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
@@ -655,6 +679,7 @@
 		AF0000000000000000000A32 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				SDKROOT = macosx;
 				SUPPORTED_PLATFORMS = macosx;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
