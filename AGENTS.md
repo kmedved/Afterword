@@ -13,14 +13,15 @@ Use this file to orient a fresh session immediately without re-discovering prior
 ## Current Repo State
 
 - **Design consensus locked:** See [SPEC.md](SPEC.md) for the architecture and [docs/DECISIONS.md](docs/DECISIONS.md) for empirical evidence and rejected alternatives.
-- **Shared core scaffolded and tested:** `Packages/AfterwordCore` (Swift 6, 19 passing Swift Testing unit tests covering models, SHA-256 digests, local repository & tombstones, Watch outbox/inbox/ledger, persisted Mac queue with crash-loop guard, Apple Speech engine, MacWhisper `mw` CLI adapter, and subtitle parsers).
-- **Not built yet:** The multi-target Xcode project (iOS, watchOS, macOS) and platform adapters (`AVAudioRecorder`/`AVAudioEngine`, `WCSessionDelegate`, `CKSyncEngine`, SwiftUI UI).
+- **Shared core tested:** `Packages/AfterwordCore` (Swift 6, 32 passing Swift Testing unit tests covering models, conflict merges, SHA-256 digests, local repository & tombstones, Watch outbox/inbox/ledger, persisted Mac queue with crash-loop guard and graceful shutdown, Apple Speech engine, MacWhisper `mw` CLI adapter with concurrent pipe draining, SRT fallback, model discovery, and subtitle parsers).
+- **Multi-target app built & simulator-verified:** `Afterword.xcodeproj` (`Afterword-Mac`, `Afterword-iPhone`, embedded `Afterword-Watch`) and `App/` (`AudioCaptureService`, `AudioPlaybackService`, `WatchTransferService`, two-zone `AfterwordCloudSync`, `AudioCacheManager`, `TranscriptionCoordinator`, `LoginItemService`, and native Mac/iPhone/Watch SwiftUI views). All three targets compile cleanly with zero Swift warnings and have been verified on macOS and paired iOS/watchOS simulators (`--seed-demo`).
+- **Not verified yet:** Physical iPhone & Apple Watch hardware pass with the debugger detached, live signed CloudKit round trip on `iCloud.com.kmedved.afterword`, and live MacWhisper `mw` invocation on a Mac with MacWhisper installed.
 
-## Immediate Next Step: Hardware Spike 0
+## Immediate Next Step: Physical Hardware Verification (Spike 0 Checklist)
 
-**Do NOT build full app UI or expand `AfterwordCore` until Hardware Spike 0 passes on physical devices with the debugger detached** (attached debuggers prevent watchOS/iOS suspension).
+Before treating v1 as daily-driver ready, verify the hardware-only behaviors on physical devices with the **debugger detached** (attached debuggers prevent watchOS/iOS suspension).
 
-Follow the 9-step Spike 0 checklist in [SPEC.md](SPEC.md#spike-0-first-day-once-full-xcode-is-installed) and the decision-tree fallback rules in [docs/DECISIONS.md](docs/DECISIONS.md#spike-0-decision-gates--fallbacks):
+Follow the 9-step verification checklist in [SPEC.md](SPEC.md#spike-0-first-day-once-full-xcode-is-installed) and the decision-tree fallback rules in [docs/DECISIONS.md](docs/DECISIONS.md#spike-0-decision-gates--fallbacks):
 1. Record physical iPhone and Apple Watch OS versions and create a minimal multi-target Xcode project linked to `Packages/AfterwordCore` (paid Apple Developer team, shared CloudKit container with pinned environment).
 2. Prove crash-safe capture + kill test on Watch, iPhone, and Mac (ADTS `.aac` first; CBR `.caf` or `AVAudioEngine` + `AVAudioFile` fallback).
 3. Prove 15-min wrist-down Watch capture + interruption handling.
