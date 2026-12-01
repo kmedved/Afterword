@@ -65,19 +65,23 @@ public struct TranscriptionFailureRecord: Codable, Sendable, Equatable, Hashable
     public let message: String
     public let failedAt: Date
     public let attemptCount: Int
+    /// The language explicitly requested for the failed manual attempt, so Retry can reuse it.
+    public let localeIdentifier: String?
 
     public init(
         key: TranscriptionJobKey,
         kind: Kind,
         message: String,
         failedAt: Date = Date(),
-        attemptCount: Int = 1
+        attemptCount: Int = 1,
+        localeIdentifier: String? = nil
     ) {
         self.key = key
         self.kind = kind
         self.message = message
         self.failedAt = failedAt
         self.attemptCount = max(1, attemptCount)
+        self.localeIdentifier = localeIdentifier
     }
 }
 
@@ -134,15 +138,21 @@ public actor TranscriptionQueuePlanner {
             let parent = stateFileURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: stateFileURL.path) {
-                let data = try Data(contentsOf: stateFileURL)
-                let snapshot = try AfterwordJSONCoding.makeDecoder().decode(
-                    TranscriptionQueueSnapshot.self,
-                    from: data
-                )
-                self.inFlightAttempt = snapshot.inFlightAttempt
-                self.failuresByKey = Dictionary(uniqueKeysWithValues: snapshot.failures.map { ($0.key, $0) })
-                self.crashCountsByKey = Dictionary(uniqueKeysWithValues: snapshot.crashCounts.map { ($0.key, $0.count) })
-                self.manualRetryQueue = snapshot.manualRetries
+                do {
+                    let data = try Data(contentsOf: stateFileURL)
+                    let snapshot = try AfterwordJSONCoding.makeDecoder().decode(
+                        TranscriptionQueueSnapshot.self,
+                        from: data
+                    )
+                    self.inFlightAttempt = snapshot.inFlightAttempt
+                    self.failuresByKey = Dictionary(snapshot.failures.map { ($0.key, $0) }, uniquingKeysWith: { _, last in last })
+                    self.crashCountsByKey = Dictionary(snapshot.crashCounts.map { ($0.key, $0.count) }, uniquingKeysWith: { _, last in last })
+                    self.manualRetryQueue = snapshot.manualRetries
+                } catch {
+                    // A corrupt queue file must never disable transcription entirely: keep it aside and
+                    // start with an empty queue (automatic work is rediscovered from the library).
+                    CorruptStateBackup.backUp(stateFileURL)
+                }
             }
         }
     }
@@ -196,33 +206,61 @@ public actor TranscriptionQueuePlanner {
         guard let interrupted = inFlightAttempt else {
             return nil
         }
-        inFlightAttempt = nil
+        return try transact {
+            inFlightAttempt = nil
 
-        let updatedCount = (crashCountsByKey[interrupted.key] ?? 0) + 1
-        crashCountsByKey[interrupted.key] = updatedCount
+            let updatedCount = (crashCountsByKey[interrupted.key] ?? 0) + 1
+            crashCountsByKey[interrupted.key] = updatedCount
 
-        if updatedCount >= maxCrashAttempts {
-            failuresByKey[interrupted.key] = TranscriptionFailureRecord(
-                key: interrupted.key,
-                kind: .crashedRepeatedly,
-                message: "Transcription stopped unexpectedly \(updatedCount) times. Retry manually to run again.",
-                failedAt: now,
-                attemptCount: updatedCount
-            )
-        } else if interrupted.isManualRetry {
-            manualRetryQueue.removeAll { $0.key == interrupted.key }
-            manualRetryQueue.insert(
-                PendingManualRetry(
+            if updatedCount >= maxCrashAttempts {
+                failuresByKey[interrupted.key] = TranscriptionFailureRecord(
                     key: interrupted.key,
-                    localeIdentifier: interrupted.localeIdentifier,
-                    requestedAt: interrupted.startedAt
-                ),
-                at: 0
-            )
+                    kind: .crashedRepeatedly,
+                    message: "Transcription stopped unexpectedly \(updatedCount) times. Retry manually to run again.",
+                    failedAt: now,
+                    attemptCount: updatedCount,
+                    localeIdentifier: interrupted.isManualRetry ? interrupted.localeIdentifier : nil
+                )
+            } else if interrupted.isManualRetry {
+                requeueAtFront(interrupted)
+            }
+            return interrupted
         }
+    }
 
-        try persistState()
-        return interrupted
+    /// Puts a released or interrupted manual attempt back at the front of the queue, unless the same job is
+    /// already queued. The attempt's own entry left the queue when it started, so any entry present now is a
+    /// newer request (e.g. another language) and wins, even if both share a timestamp.
+    private func requeueAtFront(_ attempt: TranscriptionAttempt) {
+        guard !manualRetryQueue.contains(where: { $0.key == attempt.key }) else { return }
+        manualRetryQueue.insert(
+            PendingManualRetry(
+                key: attempt.key,
+                localeIdentifier: attempt.localeIdentifier,
+                requestedAt: attempt.startedAt
+            ),
+            at: 0
+        )
+    }
+
+    /// Applies a mutation and persists it; if the write fails, memory is restored to what's on disk, so the
+    /// in-memory queue never runs ahead of (or disagrees with) the persisted one.
+    private func transact<T>(_ body: () throws -> T) throws -> T {
+        let saved = (inFlightAttempt, failuresByKey, crashCountsByKey, manualRetryQueue)
+        do {
+            let result = try body()
+            let changed = saved.0 != inFlightAttempt
+                || saved.1 != failuresByKey
+                || saved.2 != crashCountsByKey
+                || saved.3 != manualRetryQueue
+            if changed {
+                try persistState()
+            }
+            return result
+        } catch {
+            (inFlightAttempt, failuresByKey, crashCountsByKey, manualRetryQueue) = saved
+            throw error
+        }
     }
 
     /// Requests a manual retry (or re-transcription with another engine or locale).
@@ -234,31 +272,32 @@ public actor TranscriptionQueuePlanner {
         now: Date = Date()
     ) throws {
         let key = TranscriptionJobKey(recordingId: recordingId, engineId: engineId)
-        failuresByKey.removeValue(forKey: key)
-        crashCountsByKey.removeValue(forKey: key)
-        manualRetryQueue.removeAll { $0.key == key }
-        manualRetryQueue.append(
-            PendingManualRetry(key: key, localeIdentifier: localeIdentifier, requestedAt: now)
-        )
-        try persistState()
+        try transact {
+            failuresByKey.removeValue(forKey: key)
+            crashCountsByKey.removeValue(forKey: key)
+            manualRetryQueue.removeAll { $0.key == key }
+            manualRetryQueue.append(
+                PendingManualRetry(key: key, localeIdentifier: localeIdentifier, requestedAt: now)
+            )
+        }
     }
 
     /// Clears state for a trashed or deleted recording.
     /// Returns the cancelled active `attemptId` if the worker must terminate its running job.
     @discardableResult
     public func handleRecordingRemoved(recordingId: UUID) throws -> UUID? {
-        failuresByKey = failuresByKey.filter { $0.key.recordingId != recordingId }
-        crashCountsByKey = crashCountsByKey.filter { $0.key.recordingId != recordingId }
-        manualRetryQueue.removeAll { $0.key.recordingId == recordingId }
+        try transact {
+            failuresByKey = failuresByKey.filter { $0.key.recordingId != recordingId }
+            crashCountsByKey = crashCountsByKey.filter { $0.key.recordingId != recordingId }
+            manualRetryQueue.removeAll { $0.key.recordingId == recordingId }
 
-        var cancelledAttemptId: UUID?
-        if let active = inFlightAttempt, active.key.recordingId == recordingId {
-            cancelledAttemptId = active.attemptId
-            inFlightAttempt = nil
+            var cancelledAttemptId: UUID?
+            if let active = inFlightAttempt, active.key.recordingId == recordingId {
+                cancelledAttemptId = active.attemptId
+                inFlightAttempt = nil
+            }
+            return cancelledAttemptId
         }
-
-        try persistState()
-        return cancelledAttemptId
     }
 
     /// Marks an attempt complete ONLY if `attemptId` matches the active attempt.
@@ -268,12 +307,14 @@ public actor TranscriptionQueuePlanner {
         guard let active = inFlightAttempt, active.attemptId == attemptId else {
             return false
         }
-        inFlightAttempt = nil
-        failuresByKey.removeValue(forKey: active.key)
-        crashCountsByKey.removeValue(forKey: active.key)
-        manualRetryQueue.removeAll { $0.key == active.key }
-        try persistState()
-        return true
+        return try transact {
+            inFlightAttempt = nil
+            failuresByKey.removeValue(forKey: active.key)
+            crashCountsByKey.removeValue(forKey: active.key)
+            // Keep a retry the user requested after this attempt started (e.g. a different language).
+            manualRetryQueue.removeAll { $0.key == active.key && $0.requestedAt <= active.startedAt }
+            return true
+        }
     }
 
     /// Marks an attempt failed ONLY if `attemptId` matches the active attempt.
@@ -287,17 +328,37 @@ public actor TranscriptionQueuePlanner {
         guard let active = inFlightAttempt, active.attemptId == attemptId else {
             return false
         }
-        inFlightAttempt = nil
-        let previousAttempts = failuresByKey[active.key]?.attemptCount ?? 0
-        failuresByKey[active.key] = TranscriptionFailureRecord(
-            key: active.key,
-            kind: kind,
-            message: message,
-            failedAt: now,
-            attemptCount: previousAttempts + 1
-        )
-        try persistState()
-        return true
+        return try transact {
+            inFlightAttempt = nil
+            let previousAttempts = failuresByKey[active.key]?.attemptCount ?? 0
+            failuresByKey[active.key] = TranscriptionFailureRecord(
+                key: active.key,
+                kind: kind,
+                message: message,
+                failedAt: now,
+                attemptCount: previousAttempts + 1,
+                localeIdentifier: active.isManualRetry ? active.localeIdentifier : nil
+            )
+            return true
+        }
+    }
+
+    /// Drops queued retries, failures, and crash counts for recordings that are no longer live (trashed or
+    /// deleted, including remotely), and releases the in-flight attempt if its recording is gone.
+    /// Returns the cancelled in-flight `attemptId`, if any.
+    @discardableResult
+    public func reconcileRemovedRecordings(liveIDs: Set<UUID>) throws -> UUID? {
+        try transact {
+            manualRetryQueue.removeAll { !liveIDs.contains($0.key.recordingId) }
+            failuresByKey = failuresByKey.filter { liveIDs.contains($0.key.recordingId) }
+            crashCountsByKey = crashCountsByKey.filter { liveIDs.contains($0.key.recordingId) }
+            var cancelledAttemptId: UUID?
+            if let active = inFlightAttempt, !liveIDs.contains(active.key.recordingId) {
+                cancelledAttemptId = active.attemptId
+                inFlightAttempt = nil
+            }
+            return cancelledAttemptId
+        }
     }
 
     /// Releases any active in-flight attempt during a graceful app termination or explicit cancellation
@@ -314,46 +375,62 @@ public actor TranscriptionQueuePlanner {
         guard let active = inFlightAttempt, active.attemptId == attemptId else {
             return false
         }
-        inFlightAttempt = nil
-        if preserveManualRetry && active.isManualRetry {
-            manualRetryQueue.removeAll { $0.key == active.key }
-            manualRetryQueue.insert(
-                PendingManualRetry(
-                    key: active.key,
-                    localeIdentifier: active.localeIdentifier,
-                    requestedAt: active.startedAt
-                ),
-                at: 0
-            )
+        return try transact {
+            inFlightAttempt = nil
+            if preserveManualRetry && active.isManualRetry {
+                requeueAtFront(active)
+            }
+            return true
         }
-        try persistState()
-        return true
     }
 
     /// Picks the next eligible job, persists it as `inFlightAttempt` before returning, and returns it.
     /// Manual retries take priority (and remain queued if audio is still downloading); automatic work
     /// selects the oldest live recording with local audio missing a transcript for `defaultEngineID`
     /// when `includeAutomatic` is `true`.
+    ///
+    /// `preferredModel` (the model the default engine would use now) lets automatic work upgrade a transcript
+    /// made by a lower-quality model of the same engine.
+    ///
+    /// The new in-flight attempt is persisted before it is published; if the write fails nothing changes in
+    /// memory either, so a transient disk error can't leave a phantom in-flight attempt that blocks the queue.
     public func nextAttempt(
         from recordings: [StoredRecording],
         defaultEngineID: String,
         includeAutomatic: Bool = true,
+        preferredModel: String? = nil,
         now: Date = Date()
     ) throws -> TranscriptionAttempt? {
         guard inFlightAttempt == nil else {
             return nil
         }
+        return try transact {
+            planNextAttempt(
+                from: recordings,
+                defaultEngineID: defaultEngineID,
+                includeAutomatic: includeAutomatic,
+                preferredModel: preferredModel,
+                now: now
+            )
+        }
+    }
+
+    private func planNextAttempt(
+        from recordings: [StoredRecording],
+        defaultEngineID: String,
+        includeAutomatic: Bool,
+        preferredModel: String?,
+        now: Date
+    ) -> TranscriptionAttempt? {
 
         let byID = Dictionary(uniqueKeysWithValues: recordings.map { ($0.id, $0) })
 
         // Prune manual retries only if the recording is explicitly trashed or tombstoned.
         // Keep retries waiting if the recording simply hasn't finished downloading audio yet.
-        var didMutate = false
         for index in manualRetryQueue.indices.reversed() {
             let pending = manualRetryQueue[index]
             if let rec = byID[pending.key.recordingId], !rec.manifest.isLive {
                 manualRetryQueue.remove(at: index)
-                didMutate = true
             }
         }
 
@@ -375,12 +452,7 @@ public actor TranscriptionQueuePlanner {
                 isManualRetry: true
             )
             inFlightAttempt = attempt
-            try persistState()
             return attempt
-        }
-
-        if didMutate {
-            try persistState()
         }
 
         guard includeAutomatic else {
@@ -390,7 +462,7 @@ public actor TranscriptionQueuePlanner {
         let eligible = recordings
             .filter { recording in
                 let key = TranscriptionJobKey(recordingId: recording.id, engineId: defaultEngineID)
-                return recording.isReadyForTranscription(engineID: defaultEngineID)
+                return recording.isReadyForTranscription(engineID: defaultEngineID, preferredModel: preferredModel)
                     && failuresByKey[key] == nil
             }
             .sorted { lhs, rhs in
@@ -404,15 +476,16 @@ public actor TranscriptionQueuePlanner {
             return nil
         }
 
+        // Automatic work carries no explicit language: the Default language setting (or engine auto-detection)
+        // decides, not whichever locale the recording device happened to use.
         let attempt = TranscriptionAttempt(
             key: TranscriptionJobKey(recordingId: chosen.id, engineId: defaultEngineID),
             audioURL: audioURL,
-            localeIdentifier: chosen.manifest.localeIdentifier,
+            localeIdentifier: nil,
             startedAt: now,
             isManualRetry: false
         )
         inFlightAttempt = attempt
-        try persistState()
         return attempt
     }
 

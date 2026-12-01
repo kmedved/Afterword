@@ -82,12 +82,7 @@ enum DemoSeedService {
                 endReason: .interrupted,
                 title: "Design Review Takeaways"
             )
-            if device == .iPhone {
-                // On iPhone, demonstrate metadata-only (on-demand audio) for a Mac clip below, and local audio for this iPhone clip.
-                _ = try await repository.saveRecording(manifest: phoneManifest, audioSourceURL: phoneAudio.url)
-            } else {
-                _ = try await repository.saveRecording(manifest: phoneManifest, audioSourceURL: phoneAudio.url)
-            }
+            _ = try await repository.saveRecording(manifest: phoneManifest, audioSourceURL: phoneAudio.url)
             try await repository.saveTranscript(
                 Transcript(
                     recordingId: phoneID,
@@ -101,6 +96,40 @@ enum DemoSeedService {
                     ]
                 )
             )
+            // Diarized Parakeet transcript with one custom speaker name, to exercise speaker pills and renames.
+            try await repository.saveTranscript(
+                Transcript(
+                    recordingId: phoneID,
+                    engine: ParakeetModelCatalog.engineID,
+                    model: ParakeetModelCatalog.recommendedCompactDefault,
+                    localeIdentifier: "en_US",
+                    completedAt: now.addingTimeInterval(-7_020),
+                    segments: [
+                        TranscriptSegment(index: 0, startMs: 0, endMs: 3_000, text: "ADTS AAC survived the force-kill test.", speaker: "Speaker 1"),
+                        TranscriptSegment(index: 1, startMs: 3_100, endMs: 6_100, text: "Almost every frame was intact, unlike m4a.", speaker: "Speaker 2"),
+                        TranscriptSegment(index: 2, startMs: 6_300, endMs: 11_800, text: "Then an incoming call cut the recording short.", speaker: "Speaker 1")
+                    ],
+                    speakerNames: ["Speaker 1": "Alex"]
+                )
+            )
+
+            // 2b. Follow-up recorded right after the interruption, linked to the clip above.
+            let followUpID = UUID()
+            let followUpAudio = try generatePlayableADTS(at: tempDir.appendingPathComponent("followup.aac"), durationSeconds: 8, baseFrequency: 349)
+            let followUpManifest = RecordingManifest(
+                id: followUpID,
+                createdAt: now.addingTimeInterval(-7_000),
+                sourceDevice: .iPhone,
+                audioFilename: AudioCaptureConfiguration.adtsAACFilename,
+                durationMs: followUpAudio.durationMs,
+                audioByteCount: followUpAudio.byteCount,
+                audioSHA256: followUpAudio.sha256,
+                localeIdentifier: "en_US",
+                endReason: .userStopped,
+                continuationOf: phoneID,
+                title: "Design Review Takeaways (continued)"
+            )
+            _ = try await repository.saveRecording(manifest: followUpManifest, audioSourceURL: followUpAudio.url)
 
             // 3. Mac recording (on iPhone saved metadata-only so the on-demand download badge/button is visible!)
             let macID = UUID()
@@ -154,7 +183,7 @@ enum DemoSeedService {
             )
             _ = try await repository.saveRecording(manifest: trashedManifest, audioSourceURL: trashedAudio.url)
 
-            log.info("Seeded 4 demo recordings (3 live, 1 trashed) for \(device.displayName)")
+            log.info("Seeded 5 demo recordings (4 live, 1 trashed) for \(device.displayName)")
         } catch {
             log.error("Demo seeding failed: \(error)")
         }

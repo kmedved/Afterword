@@ -2,6 +2,7 @@
 import AfterwordCore
 import Combine
 import Foundation
+import os
 import WatchConnectivity
 #if os(iOS)
 import UIKit
@@ -16,6 +17,9 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
 
     @Published private(set) var isActivated = false
     @Published private(set) var isCompanionReachable = false
+    /// Delegate callbacks whose work hasn't finished yet. Incremented synchronously inside the nonisolated
+    /// callback (before any hop to the main actor), so a background wake never ends mid-receipt.
+    private nonisolated let pendingCallbackWork = OSAllocatedUnfairLock(initialState: 0)
 
     #if os(watchOS)
     @Published private(set) var outboxItems: [WatchOutboxItem] = []
@@ -23,7 +27,6 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
     private var flushing = false
     private var needsFlush = false
     private var needsReconciliation = true
-    private var receiptsInProgress = 0
 
     init(rootURL: URL, log: AppLog) throws {
         self.outbox = try WatchOutbox(directoryURL: rootURL.appendingPathComponent("WatchOutbox", isDirectory: true))
@@ -103,6 +106,12 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
 
         while needsFlush {
             needsFlush = false
+            if needsReconciliation {
+                // Let `didFinish` callbacks for transfers that completed while suspended arrive (and finish
+                // persisting) first, so reconciliation doesn't mistake a delivered transfer for a lost one.
+                await waitForPendingSessionContent(maxSeconds: 3)
+            }
+            // Snapshot outstanding transfers only after those callbacks have settled.
             let outstanding = Set(session.outstandingFileTransfers.compactMap {
                 $0.file.metadata.flatMap(WatchTransferMetadata.init(propertyListDictionary:))?.manifest.id
             })
@@ -138,9 +147,19 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
         var quiet = false
         while !Task.isCancelled && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(150))
-            let idle = session.activationState == .activated && !session.hasContentPending && receiptsInProgress == 0
+            let pendingWork = pendingCallbackWork.withLock { $0 }
+            let idle = session.activationState == .activated && !session.hasContentPending && pendingWork == 0
             if idle && quiet { return }
             quiet = idle
+        }
+    }
+
+    private func waitForPendingSessionContent(maxSeconds: Double) async {
+        let deadline = ContinuousClock.now + .milliseconds(Int(maxSeconds * 1_000))
+        while ContinuousClock.now < deadline && !Task.isCancelled {
+            let pendingWork = pendingCallbackWork.withLock { $0 }
+            guard session.hasContentPending || pendingWork > 0 else { return }
+            try? await Task.sleep(for: .milliseconds(100))
         }
     }
 
@@ -149,7 +168,9 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
               let metadata = WatchTransferMetadata(propertyListDictionary: fields) else { return }
         let id = metadata.manifest.id
         let failure = error.map(String.init(describing:))
+        pendingCallbackWork.withLock { $0 += 1 }
         Task { @MainActor in
+            defer { pendingCallbackWork.withLock { $0 -= 1 } }
             do {
                 try await outbox.markTransferFinished(id: id, succeeded: failure == nil)
                 await loadOutboxSnapshot()
@@ -157,14 +178,18 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
             } catch {
                 log.error("Failed persisting Watch delivery state for \(id): \(error)")
             }
+            if failure != nil {
+                // A failed transfer is back to "saved on Watch"; queue it again right away.
+                await resume()
+            }
         }
     }
 
     nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
         guard let ack = WatchTransferAck(userInfo: userInfo) else { return }
+        pendingCallbackWork.withLock { $0 += 1 }
         Task { @MainActor in
-            receiptsInProgress += 1
-            defer { receiptsInProgress -= 1 }
+            defer { pendingCallbackWork.withLock { $0 -= 1 } }
             do {
                 if try await outbox.applyAcknowledgment(ack) {
                     try? await outbox.pruneReclaimedHistory(keepingLatest: 50)
@@ -183,22 +208,30 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
     #else
     private let inbox: WatchInboxHandler
     private let intakeDirectory: URL
-    private let onIngestedRecording: @MainActor (UUID) async -> Void
+    private let intakeStagingDirectory: URL
+    private let persistUploadIntent: @MainActor (UUID) async -> Void
+    private let onIngestedRecording: @MainActor ([UUID]) async -> Void
     private var draining = false
     private var needsDrain = false
 
+    /// - `persistUploadIntent`: durably records that a newly stored recording's audio must be uploaded; called
+    ///   before its intake folder is removed, so a crash can never strand audio that isn't queued anywhere.
+    /// - `onIngestedRecording`: refresh/sync after a drain pass, called outside the drain lock.
     init(
         repository: FileRecordingRepository,
         rootURL: URL,
         log: AppLog,
-        onIngestedRecording: @escaping @MainActor (UUID) async -> Void
+        persistUploadIntent: @escaping @MainActor (UUID) async -> Void,
+        onIngestedRecording: @escaping @MainActor ([UUID]) async -> Void
     ) throws {
         self.inbox = try WatchInboxHandler(
             repository: repository,
             ledgerFileURL: rootURL.appendingPathComponent("WatchIngestLedger.json")
         )
         self.intakeDirectory = rootURL.appendingPathComponent("WatchIntake", isDirectory: true)
+        self.intakeStagingDirectory = rootURL.appendingPathComponent("WatchIntakeStaging", isDirectory: true)
         self.log = log
+        self.persistUploadIntent = persistUploadIntent
         self.onIngestedRecording = onIngestedRecording
         super.init()
     }
@@ -211,7 +244,12 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
         }
         // Invariant: synchronously take file ownership BEFORE returning from didReceive.
         do {
-            try Self.takeFileSynchronously(file.fileURL, manifest: metadata.manifest, into: intakeDirectory)
+            try Self.takeFileSynchronously(
+                file.fileURL,
+                manifest: metadata.manifest,
+                into: intakeDirectory,
+                stagingDirectory: intakeStagingDirectory
+            )
             log.info("iPhone took durable ownership of Watch file \(metadata.manifest.id)")
             Task { @MainActor in await resume() }
         } catch {
@@ -219,17 +257,43 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
         }
     }
 
-    nonisolated static func takeFileSynchronously(_ file: URL, manifest: RecordingManifest, into intakeDirectory: URL) throws {
-        let directory = intakeDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    /// Builds the intake folder (audio first, then manifest) in a staging area and publishes it into
+    /// `WatchIntake/` with a single rename, so the drain loop never sees a half-written folder.
+    nonisolated static func takeFileSynchronously(
+        _ file: URL,
+        manifest: RecordingManifest,
+        into intakeDirectory: URL,
+        stagingDirectory: URL
+    ) throws {
+        let name = UUID().uuidString
+        let staged = stagingDirectory.appendingPathComponent(name, isDirectory: true)
         let fm = FileManager.default
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        try fm.createDirectory(at: staged, withIntermediateDirectories: true)
+        try fm.createDirectory(at: intakeDirectory, withIntermediateDirectories: true)
         do {
+            try fm.moveItem(at: file, to: staged.appendingPathComponent("audio"))
             let encoded = try AfterwordJSONCoding.makeEncoder().encode(manifest)
-            try encoded.write(to: directory.appendingPathComponent("manifest.json"), options: .atomic)
-            try fm.moveItem(at: file, to: directory.appendingPathComponent("audio"))
+            try encoded.write(to: staged.appendingPathComponent("manifest.json"), options: .atomic)
+            try fm.moveItem(at: staged, to: intakeDirectory.appendingPathComponent(name, isDirectory: true))
         } catch {
-            try? fm.removeItem(at: directory)
+            try? fm.removeItem(at: staged)
             throw error
+        }
+    }
+
+    /// Removes staging leftovers from a crash mid-publish (only once they're clearly abandoned).
+    private func sweepAbandonedIntakeStaging(olderThan age: TimeInterval = 60) {
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(
+            at: intakeStagingDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        )) ?? []
+        let cutoff = Date().addingTimeInterval(-age)
+        for entry in entries {
+            let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if modified < cutoff {
+                try? fm.removeItem(at: entry)
+            }
         }
     }
 
@@ -247,6 +311,7 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
                 backgroundTaskID = .invalid
             }
         }
+        var ingestedIDs: [UUID] = []
         defer {
             if backgroundTaskID != .invalid {
                 application.endBackgroundTask(backgroundTaskID)
@@ -254,17 +319,20 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
             draining = false
         }
 
+        sweepAbandonedIntakeStaging()
         while needsDrain {
             needsDrain = false
             let fm = FileManager.default
             let entries = (try? fm.contentsOfDirectory(at: intakeDirectory, includingPropertiesForKeys: nil)) ?? []
-            var ingestedIDs: [UUID] = []
 
             for directory in entries {
                 let audioURL = directory.appendingPathComponent("audio")
                 guard fm.fileExists(atPath: audioURL.path) else {
-                    // Clean up incomplete intake directory left by a crash between manifest write and audio move.
-                    try? fm.removeItem(at: directory)
+                    // Only possible for folders left by older builds; published folders always contain audio.
+                    let modified = (try? directory.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    if modified < Date().addingTimeInterval(-60) {
+                        try? fm.removeItem(at: directory)
+                    }
                     continue
                 }
                 guard session.activationState == .activated else { break }
@@ -275,22 +343,40 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
                         durableFileURL: audioURL,
                         metadata: WatchTransferMetadata(manifest: manifest)
                     )
+                    let storedNewAudio = outcome.disposition == .committedNew
+                        || outcome.disposition == .attachedToExistingRecording
+                    if storedNewAudio {
+                        // Durable upload intent first: once the intake folder is gone it is the only record.
+                        await persistUploadIntent(manifest.id)
+                    }
                     guard session.activationState == .activated else { break }
                     // Invariant: receipt is sent ONLY after audio + permanent ledger commit succeeded.
                     session.transferUserInfo(outcome.acknowledgment.toUserInfo())
                     try fm.removeItem(at: directory)
-                    ingestedIDs.append(manifest.id)
+                    if storedNewAudio {
+                        ingestedIDs.append(manifest.id)
+                    }
                     log.info("iPhone committed Watch file \(manifest.id) (\(outcome.disposition.rawValue)); receipt queued")
                 } catch let error as WatchInboxError {
                     log.warning("iPhone rejected Watch file without receipt: \(error)")
+                    try? fm.removeItem(at: directory)
+                } catch let error as DecodingError {
+                    log.error("iPhone discarded unreadable Watch intake metadata: \(error)")
+                    try? fm.removeItem(at: directory)
+                } catch let error as RecordingRepositoryError {
+                    log.error("iPhone discarded Watch file the library refused: \(error)")
                     try? fm.removeItem(at: directory)
                 } catch {
                     log.warning("iPhone retained Watch intake entry for retry: \(error)")
                 }
             }
+        }
 
-            for id in ingestedIDs {
-                await onIngestedRecording(id)
+        // Sync outside the drain lock so a slow CloudKit pass never blocks the next delivery.
+        if !ingestedIDs.isEmpty {
+            let ids = ingestedIDs
+            Task { @MainActor [weak self] in
+                await self?.onIngestedRecording(ids)
             }
         }
     }
@@ -327,6 +413,7 @@ final class WatchTransferService: NSObject, ObservableObject, WCSessionDelegate 
         let reachable = session.isReachable
         Task { @MainActor in
             self.isCompanionReachable = reachable
+            await self.resume()
         }
     }
 }

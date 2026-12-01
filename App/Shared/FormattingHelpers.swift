@@ -20,7 +20,9 @@ enum AfterwordFormatters {
     }
 
     static func duration(seconds: TimeInterval) -> String {
-        let clamped = max(0, seconds)
+        // `Int(.infinity)` / `Int(.nan)` would trap (e.g. a player reporting an unknown duration).
+        guard seconds.isFinite else { return TranscriptSegment.formatTimestamp(milliseconds: 0) }
+        let clamped = min(max(0, seconds), 360_000_000)
         return TranscriptSegment.formatTimestamp(milliseconds: Int(clamped * 1_000))
     }
 
@@ -57,8 +59,15 @@ enum AfterwordFormatters {
         let illegal = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\:*?\"<>|"))
         let padding = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "."))
         let basename = title.components(separatedBy: illegal).joined().trimmingCharacters(in: padding)
-        let suffix = ext.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
-        let title = basename.isEmpty ? "Transcript" : basename
+        let suffix = String(ext.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(16))
+        var title = basename.isEmpty ? "Transcript" : basename
+        // APFS limits a file name to 255 UTF-8 bytes; trim whole characters so the name stays valid.
+        let maxBaseBytes = 255 - (suffix.isEmpty ? 0 : suffix.utf8.count + 1)
+        while title.utf8.count > maxBaseBytes {
+            title.removeLast()
+        }
+        title = title.trimmingCharacters(in: padding)
+        if title.isEmpty { title = "Transcript" }
         return suffix.isEmpty ? title : "\(title).\(suffix)"
     }
 
@@ -81,7 +90,9 @@ enum AfterwordFormatters {
     }
 
     static func daysRemainingInTrash(trashedAt: Date, retentionDays: Int = 30, now: Date = Date()) -> Int {
-        let elapsedDays = Int(now.timeIntervalSince(trashedAt) / 86_400)
-        return max(0, retentionDays - elapsedDays)
+        // A future `trashedAt` (clock skew between devices) must not show more than the retention period.
+        let elapsed = max(0, now.timeIntervalSince(trashedAt))
+        let elapsedDays = Int(elapsed / 86_400)
+        return min(retentionDays, max(0, retentionDays - elapsedDays))
     }
 }

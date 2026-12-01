@@ -225,7 +225,11 @@ struct RecordingRepositoryTests {
         #expect(try Data(contentsOf: manifestURL) == manifestBytes)
         #expect(try Data(contentsOf: transcriptURL) == transcriptBytes)
         #expect(try await repo.loadRecording(id: id)?.hasLocalAudio == false)
-        #expect(try await repo.updateTitle(id: id, title: nil) == trashed)
+        // Clearing the title is itself a timestamped edit, so it wins merges against the earlier rename.
+        let cleared = try await repo.updateTitle(id: id, title: nil)
+        #expect(cleared.title == nil)
+        #expect((cleared.titleModifiedAt ?? .distantPast) > (renamed.titleModifiedAt ?? .distantPast))
+        #expect(cleared.withTitle(nil) == trashed)
 
         let missingID = UUID()
         await #expect(throws: RecordingRepositoryError.recordingNotFound(missingID)) {

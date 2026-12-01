@@ -54,22 +54,83 @@ public actor WatchOutbox {
     public let directoryURL: URL
     public let unconfirmedResendInterval: TimeInterval
     private let indexFileURL: URL
-    private var itemsByID: [UUID: WatchOutboxItem] = [:]
+    private var itemsByID: [UUID: WatchOutboxItem]
 
     public init(
         directoryURL: URL,
         unconfirmedResendInterval: TimeInterval = WatchOutbox.defaultUnconfirmedResendInterval
     ) throws {
+        let indexFileURL = directoryURL.appendingPathComponent("outbox.json", isDirectory: false)
         self.directoryURL = directoryURL
         self.unconfirmedResendInterval = unconfirmedResendInterval
-        self.indexFileURL = directoryURL.appendingPathComponent("outbox.json", isDirectory: false)
+        self.indexFileURL = indexFileURL
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
 
-        if FileManager.default.fileExists(atPath: indexFileURL.path) {
-            let data = try Data(contentsOf: indexFileURL)
-            let items = try AfterwordJSONCoding.makeDecoder().decode([WatchOutboxItem].self, from: data)
-            self.itemsByID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        var loaded: [UUID: WatchOutboxItem] = [:]
+        var needsIndexWrite = false
+        if FileManager.default.fileExists(atPath: indexFileURL.path),
+           let items = Self.readIndex(at: indexFileURL) ?? Self.readIndex(at: indexFileURL) {
+            // Read twice before giving up, so a transient read failure never resets the outbox.
+            loaded = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            // Items saved by older builds have no per-item manifest; add one so a later index loss can't strand them.
+            Self.backfillItemManifests(for: Array(loaded.values), in: directoryURL)
+        } else {
+            // Missing or unreadable index: keep any evidence, then rebuild every unsent clip from the per-item
+            // `manifest.json` files so nothing still on the Watch is stranded.
+            CorruptStateBackup.backUp(indexFileURL)
+            loaded = Self.rebuildItems(in: directoryURL)
+            needsIndexWrite = !loaded.isEmpty
         }
+        if needsIndexWrite, let data = try? AfterwordJSONCoding.makeEncoder().encode(Array(loaded.values)) {
+            try? data.write(to: indexFileURL, options: [.atomic])
+        }
+        self.itemsByID = loaded
+    }
+
+    public static let itemManifestFilename = "manifest.json"
+
+    static func backfillItemManifests(for items: [WatchOutboxItem], in directoryURL: URL) {
+        let fm = FileManager.default
+        let encoder = AfterwordJSONCoding.makeEncoder()
+        for item in items where !item.isConfirmed {
+            let itemDirectory = directoryURL.appendingPathComponent(item.id.uuidString, isDirectory: true)
+            let manifestURL = itemDirectory.appendingPathComponent(itemManifestFilename)
+            guard fm.fileExists(atPath: itemDirectory.path), !fm.fileExists(atPath: manifestURL.path),
+                  let data = try? encoder.encode(item.manifest) else { continue }
+            try? data.write(to: manifestURL, options: [.atomic])
+        }
+    }
+
+    private static func readIndex(at url: URL) -> [WatchOutboxItem]? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? AfterwordJSONCoding.makeDecoder().decode([WatchOutboxItem].self, from: data)
+    }
+
+    /// Recreates outbox items (as `.savedOnWatch`, so they're sent again) from item folders that still hold
+    /// both their `manifest.json` and audio. The iPhone's ingest ledger deduplicates anything already received.
+    static func rebuildItems(in directoryURL: URL) -> [UUID: WatchOutboxItem] {
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: [.creationDateKey])) ?? []
+        var rebuilt: [UUID: WatchOutboxItem] = [:]
+        let decoder = AfterwordJSONCoding.makeDecoder()
+        for entry in entries {
+            guard let id = UUID(uuidString: entry.lastPathComponent),
+                  let data = try? Data(contentsOf: entry.appendingPathComponent(itemManifestFilename)),
+                  let manifest = try? decoder.decode(RecordingManifest.self, from: data),
+                  manifest.id == id,
+                  manifest.hasSafeAudioFilename,
+                  fm.fileExists(atPath: entry.appendingPathComponent(manifest.audioFilename).path) else {
+                continue
+            }
+            let created = (try? entry.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? manifest.createdAt
+            rebuilt[id] = WatchOutboxItem(
+                manifest: manifest,
+                localAudioFilename: manifest.audioFilename,
+                deliveryState: .savedOnWatch,
+                enqueuedAt: created
+            )
+        }
+        return rebuilt
     }
 
     public func allItems() -> [WatchOutboxItem] {
@@ -132,6 +193,9 @@ public actor WatchOutbox {
             try fm.removeItem(at: destinationAudioURL)
         }
         try fm.copyItem(at: stagedAudioURL, to: destinationAudioURL)
+        // Self-describing item folder: lets a corrupt index be rebuilt without losing unsent clips.
+        let manifestData = try AfterwordJSONCoding.makeEncoder().encode(manifest)
+        try manifestData.write(to: itemDirectory.appendingPathComponent(Self.itemManifestFilename), options: [.atomic])
 
         let item = WatchOutboxItem(
             manifest: manifest,

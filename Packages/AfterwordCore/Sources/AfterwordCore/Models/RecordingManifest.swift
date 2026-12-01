@@ -97,26 +97,47 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
         return AudioCaptureConfiguration.allowedExtensions.contains(ext)
     }
 
+    /// `modifiedAt` always advances past the previous trash/restore edit (by at least 1 ms), so a later edit
+    /// never loses a last-writer-wins merge because of clock skew or same-millisecond edits.
     public func withTrashedAt(_ date: Date?, modifiedAt: Date? = nil) -> RecordingManifest {
         updating(
             title: title,
             titleModifiedAt: titleModifiedAt,
             trashedAt: date,
-            trashedModifiedAt: modifiedAt.map(Self.millisecondRounded)
+            trashedModifiedAt: modifiedAt.map {
+                Self.monotonic($0, after: trashedModifiedAt ?? trashedAt)
+            }
         )
     }
 
     public func withTitle(_ title: String?, modifiedAt: Date? = nil) -> RecordingManifest {
         updating(
             title: title,
-            titleModifiedAt: modifiedAt.map(Self.millisecondRounded),
+            titleModifiedAt: modifiedAt.map { Self.monotonic($0, after: titleModifiedAt) },
             trashedAt: trashedAt,
             trashedModifiedAt: trashedModifiedAt
         )
     }
 
-    private static func millisecondRounded(_ date: Date) -> Date {
-        Date(timeIntervalSince1970: (date.timeIntervalSince1970 * 1_000.0).rounded(.towardZero) / 1_000.0)
+    static func millisecondRounded(_ date: Date) -> Date {
+        AfterwordJSONCoding.millisecondRounded(date)
+    }
+
+    static func monotonic(_ date: Date, after previous: Date?) -> Date {
+        let rounded = millisecondRounded(date)
+        guard let previous else { return rounded }
+        return max(rounded, millisecondRounded(previous.addingTimeInterval(0.001)))
+    }
+
+    /// Deterministic, order-independent choice between two values: a present value beats a missing one, and
+    /// between two present values the greater one wins.
+    private static func valueTieBreak(_ lhs: String?, _ rhs: String?) -> String? {
+        switch (lhs, rhs) {
+        case let (l?, r?): return max(l, r)
+        case let (l?, nil): return l
+        case let (nil, r?): return r
+        case (nil, nil): return nil
+        }
     }
 
     private func updating(
@@ -157,34 +178,37 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
             return local.strippedTombstone(deletedAt: localDeleted)
         }
 
-        let localTitleTime = local.titleModifiedAt ?? .distantPast
-        let serverTitleTime = server.titleModifiedAt ?? .distantPast
+        // Title: last-writer-wins on `titleModifiedAt`. Ties (equal times, or no times at all on either side)
+        // resolve by value, so merge(a, b) == merge(b, a) and both devices converge without ping-pong.
         let chosenTitle: String?
         let chosenTitleModifiedAt: Date?
-        if localTitleTime >= serverTitleTime && local.titleModifiedAt != nil {
-            chosenTitle = local.title
-            chosenTitleModifiedAt = local.titleModifiedAt
-        } else if server.titleModifiedAt != nil {
-            chosenTitle = server.title
-            chosenTitleModifiedAt = server.titleModifiedAt
+        let localTitleTime = local.titleModifiedAt.map(millisecondRounded)
+        let serverTitleTime = server.titleModifiedAt.map(millisecondRounded)
+        if localTitleTime != serverTitleTime {
+            let localWins = (localTitleTime ?? .distantPast) > (serverTitleTime ?? .distantPast)
+            chosenTitle = localWins ? local.title : server.title
+            chosenTitleModifiedAt = localWins ? local.titleModifiedAt : server.titleModifiedAt
         } else {
-            chosenTitle = local.title ?? server.title
-            chosenTitleModifiedAt = nil
+            chosenTitle = valueTieBreak(local.title, server.title)
+            chosenTitleModifiedAt = [local.titleModifiedAt, server.titleModifiedAt].compactMap { $0 }.min()
         }
 
-        let localTrashTime = local.trashedModifiedAt ?? local.trashedAt ?? .distantPast
-        let serverTrashTime = server.trashedModifiedAt ?? server.trashedAt ?? .distantPast
+        // Trash: last-writer-wins on the trash/restore edit time. On a tie the trashed state wins (restoring
+        // again is one tap; a lost trash would resurface a recording), with the earliest `trashedAt`.
+        let localTrashStamp = local.trashedModifiedAt ?? local.trashedAt
+        let serverTrashStamp = server.trashedModifiedAt ?? server.trashedAt
+        let localTrashTime = localTrashStamp.map(millisecondRounded)
+        let serverTrashTime = serverTrashStamp.map(millisecondRounded)
         let chosenTrashedAt: Date?
         let chosenTrashedModifiedAt: Date?
-        if localTrashTime >= serverTrashTime && (local.trashedModifiedAt != nil || local.trashedAt != nil) {
-            chosenTrashedAt = local.trashedAt
-            chosenTrashedModifiedAt = local.trashedModifiedAt ?? local.trashedAt
-        } else if server.trashedModifiedAt != nil || server.trashedAt != nil {
-            chosenTrashedAt = server.trashedAt
-            chosenTrashedModifiedAt = server.trashedModifiedAt ?? server.trashedAt
+        if localTrashTime != serverTrashTime {
+            let localWins = (localTrashTime ?? .distantPast) > (serverTrashTime ?? .distantPast)
+            let winner = localWins ? local : server
+            chosenTrashedAt = winner.trashedAt
+            chosenTrashedModifiedAt = winner.trashedModifiedAt ?? winner.trashedAt
         } else {
-            chosenTrashedAt = nil
-            chosenTrashedModifiedAt = nil
+            chosenTrashedAt = [local.trashedAt, server.trashedAt].compactMap { $0 }.min()
+            chosenTrashedModifiedAt = [localTrashStamp, serverTrashStamp].compactMap { $0 }.min()
         }
 
         return RecordingManifest(

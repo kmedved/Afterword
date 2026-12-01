@@ -37,8 +37,13 @@ public struct StoredRecording: Sendable, Equatable, Identifiable {
         }.first
     }
 
-    public func isReadyForTranscription(engineID: String) -> Bool {
-        manifest.isLive && audioURL != nil && transcriptsByEngine[engineID] == nil
+    /// Live, has local audio, and either has no transcript from `engineID` yet or (when `preferredModel` is
+    /// given) only one from a lower-quality model, so a hub Mac upgrades e.g. an iPhone Compact transcript.
+    public func isReadyForTranscription(engineID: String, preferredModel: String? = nil) -> Bool {
+        guard manifest.isLive, audioURL != nil else { return false }
+        guard let existing = transcriptsByEngine[engineID] else { return true }
+        guard let preferredModel else { return false }
+        return TranscriptModelQuality.isLower(existing.model, than: preferredModel, engine: engineID)
     }
 }
 
@@ -52,6 +57,8 @@ public enum RecordingRepositoryError: Error, Sendable, Equatable {
     case sourceAudioMissing(URL)
     case recordingNotFound(UUID)
     case recordingNotLive(UUID)
+    /// An automatic save would have replaced a transcript from a higher-quality model of the same engine.
+    case lowerQualityTranscript(existingModel: String?, newModel: String?)
 }
 
 /// Local-first per-device recording store.
@@ -106,14 +113,15 @@ public actor FileRecordingRepository {
         try fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
 
         let destinationAudioURL = layout.audioURL(for: manifest.id, filename: manifest.audioFilename)
-        if fm.fileExists(atPath: destinationAudioURL.path) {
-            let existingDigest = try? AudioDigest.sha256Hex(fileURL: destinationAudioURL)
-            if existingDigest != actualDigest {
-                try fm.removeItem(at: destinationAudioURL)
-                try fm.copyItem(at: audioSourceURL, to: destinationAudioURL)
-            }
-        } else {
-            try fm.copyItem(at: audioSourceURL, to: destinationAudioURL)
+        if !fm.fileExists(atPath: destinationAudioURL.path)
+            || (try? AudioDigest.sha256Hex(fileURL: destinationAudioURL)) != actualDigest {
+            try Self.atomicallyReplace(destinationAudioURL, withCopyOf: audioSourceURL)
+        }
+        // Verify the bytes actually on disk before the manifest commits them (a receipt may follow).
+        let storedDigest = try AudioDigest.sha256Hex(fileURL: destinationAudioURL)
+        guard storedDigest == manifest.audioSHA256 else {
+            try? fm.removeItem(at: destinationAudioURL)
+            throw RecordingRepositoryError.audioDigestMismatch(expected: manifest.audioSHA256, actual: storedDigest)
         }
 
         let manifestData = try AfterwordJSONCoding.makeEncoder().encode(manifest)
@@ -142,12 +150,24 @@ public actor FileRecordingRepository {
     /// Saves a transcript for an existing recording. Throws if the recording is missing or
     /// tombstoned (or trashed unless `allowTrashed == true` for incoming sync payloads) so late
     /// completions can never recreate deleted recordings.
-    public func saveTranscript(_ transcript: Transcript, allowTrashed: Bool = false) throws {
+    ///
+    /// `rejectLowerQualityModel` (for automatic work) refuses to replace a transcript made by a higher-quality
+    /// model of the same engine, checked in the same actor turn as the write.
+    public func saveTranscript(
+        _ transcript: Transcript,
+        allowTrashed: Bool = false,
+        rejectLowerQualityModel: Bool = false
+    ) throws {
         guard let manifest = try loadManifest(for: transcript.recordingId) else {
             throw RecordingRepositoryError.recordingNotFound(transcript.recordingId)
         }
         guard !manifest.isTombstoned, (manifest.isLive || (allowTrashed && manifest.isTrashed)) else {
             throw RecordingRepositoryError.recordingNotLive(transcript.recordingId)
+        }
+        if rejectLowerQualityModel,
+           let existing = loadTranscripts(for: transcript.recordingId).0[transcript.engine],
+           TranscriptModelQuality.isLower(transcript.model, than: existing.model, engine: transcript.engine) {
+            throw RecordingRepositoryError.lowerQualityTranscript(existingModel: existing.model, newModel: transcript.model)
         }
 
         let transcriptsDir = layout.transcriptsDirectoryURL(for: transcript.recordingId)
@@ -183,8 +203,173 @@ public actor FileRecordingRepository {
         }
     }
 
+    /// Attaches verified local audio to an existing recording in one actor turn, without rewriting its manifest,
+    /// so a rename or trash made while the audio was downloading is never overwritten. Trashed recordings keep
+    /// their `trashedAt`; tombstones are refused.
     @discardableResult
-    public func updateTitle(id: UUID, title: String?, modifiedAt: Date? = nil) throws -> RecordingManifest {
+    public func attachLocalAudio(id: UUID, audioSourceURL: URL) throws -> StoredRecording {
+        guard let manifest = try loadManifest(for: id) else {
+            throw RecordingRepositoryError.recordingNotFound(id)
+        }
+        guard !manifest.isTombstoned else {
+            throw RecordingRepositoryError.recordingNotLive(id)
+        }
+        guard manifest.hasSafeAudioFilename else {
+            throw RecordingRepositoryError.unsafeAudioFilename(manifest.audioFilename)
+        }
+        guard AudioDigest.isValidSHA256Hex(manifest.audioSHA256) else {
+            throw RecordingRepositoryError.invalidAudioDigest(manifest.audioSHA256)
+        }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: audioSourceURL.path) else {
+            throw RecordingRepositoryError.sourceAudioMissing(audioSourceURL)
+        }
+        let actualSize = try Self.fileByteCount(at: audioSourceURL)
+        guard actualSize > 0 else {
+            throw RecordingRepositoryError.emptyAudioFile
+        }
+        guard actualSize == manifest.audioByteCount else {
+            throw RecordingRepositoryError.audioSizeMismatch(expected: manifest.audioByteCount, actual: actualSize)
+        }
+        let actualDigest = try AudioDigest.sha256Hex(fileURL: audioSourceURL)
+        guard actualDigest == manifest.audioSHA256 else {
+            throw RecordingRepositoryError.audioDigestMismatch(expected: manifest.audioSHA256, actual: actualDigest)
+        }
+
+        try fm.createDirectory(at: layout.recordingDirectoryURL(for: id), withIntermediateDirectories: true)
+        let destinationAudioURL = layout.audioURL(for: id, filename: manifest.audioFilename)
+        if !fm.fileExists(atPath: destinationAudioURL.path)
+            || (try? AudioDigest.sha256Hex(fileURL: destinationAudioURL)) != actualDigest {
+            try Self.atomicallyReplace(destinationAudioURL, withCopyOf: audioSourceURL)
+        }
+        let storedDigest = try AudioDigest.sha256Hex(fileURL: destinationAudioURL)
+        guard storedDigest == manifest.audioSHA256 else {
+            throw RecordingRepositoryError.audioDigestMismatch(expected: manifest.audioSHA256, actual: storedDigest)
+        }
+
+        let (transcripts, malformed) = loadTranscripts(for: id)
+        return StoredRecording(
+            manifest: manifest,
+            audioURL: destinationAudioURL,
+            transcriptsByEngine: transcripts,
+            malformedTranscriptFiles: malformed
+        )
+    }
+
+    /// Applies a transcript fetched from another device in one actor turn: the stronger model (then the newer
+    /// `completedAt`) wins, and speaker names merge per speaker. A local edit saved concurrently can't be
+    /// clobbered between the comparison and the write. `needsUpload` is true when the stored result differs from
+    /// the incoming copy (the server should converge on it).
+    public func mergeRemoteTranscript(_ incoming: Transcript) throws -> (stored: Transcript, needsUpload: Bool) {
+        guard let manifest = try loadManifest(for: incoming.recordingId) else {
+            throw RecordingRepositoryError.recordingNotFound(incoming.recordingId)
+        }
+        guard !manifest.isTombstoned else {
+            throw RecordingRepositoryError.recordingNotLive(incoming.recordingId)
+        }
+        let result: Transcript
+        if let existing = loadTranscripts(for: incoming.recordingId).0[incoming.engine] {
+            if TranscriptModelQuality.prefersLocal(
+                localModel: existing.model, localCompletedAt: existing.completedAt,
+                remoteModel: incoming.model, remoteCompletedAt: incoming.completedAt,
+                engine: incoming.engine
+            ) {
+                result = existing.mergingSpeakerNames(from: incoming)
+                if result != existing {
+                    try writeTranscript(result)
+                }
+                return (result, true)
+            }
+            result = incoming.mergingSpeakerNames(from: existing)
+        } else {
+            result = incoming
+        }
+        try writeTranscript(result)
+        return (result, result != incoming)
+    }
+
+    private func writeTranscript(_ transcript: Transcript) throws {
+        let transcriptsDir = layout.transcriptsDirectoryURL(for: transcript.recordingId)
+        try FileManager.default.createDirectory(at: transcriptsDir, withIntermediateDirectories: true)
+        let data = try AfterwordJSONCoding.makeEncoder().encode(transcript)
+        try data.write(to: layout.transcriptURL(for: transcript.recordingId, engineKey: transcript.engine), options: [.atomic])
+    }
+
+    /// Hashes the audio already on disk for `id` and, if it is missing or doesn't match the manifest's SHA-256,
+    /// replaces it from `candidateSourceURL` (whose digest must match the manifest). Returns the stored
+    /// recording and whether a repair happened. Never touches the manifest; tombstones are refused.
+    public func verifyOrRepairLocalAudio(id: UUID, candidateSourceURL: URL) throws -> (stored: StoredRecording, repaired: Bool) {
+        guard let manifest = try loadManifest(for: id) else {
+            throw RecordingRepositoryError.recordingNotFound(id)
+        }
+        guard !manifest.isTombstoned else {
+            throw RecordingRepositoryError.recordingNotLive(id)
+        }
+        guard manifest.hasSafeAudioFilename else {
+            throw RecordingRepositoryError.unsafeAudioFilename(manifest.audioFilename)
+        }
+        let destinationAudioURL = layout.audioURL(for: id, filename: manifest.audioFilename)
+        if FileManager.default.fileExists(atPath: destinationAudioURL.path),
+           (try? AudioDigest.sha256Hex(fileURL: destinationAudioURL)) == manifest.audioSHA256,
+           (try? Self.fileByteCount(at: destinationAudioURL)) == manifest.audioByteCount {
+            let (transcripts, malformed) = loadTranscripts(for: id)
+            return (
+                StoredRecording(
+                    manifest: manifest,
+                    audioURL: destinationAudioURL,
+                    transcriptsByEngine: transcripts,
+                    malformedTranscriptFiles: malformed
+                ),
+                false
+            )
+        }
+        // Missing or corrupt on disk: `attachLocalAudio` verifies the candidate and replaces it atomically.
+        return (try attachLocalAudio(id: id, audioSourceURL: candidateSourceURL), true)
+    }
+
+    /// Copies `source` next to `destination` and renames it into place, so readers never see a partial file.
+    private static func atomicallyReplace(_ destination: URL, withCopyOf source: URL) throws {
+        let fm = FileManager.default
+        let temporary = destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
+        try fm.copyItem(at: source, to: temporary)
+        do {
+            if fm.fileExists(atPath: destination.path) {
+                _ = try fm.replaceItemAt(destination, withItemAt: temporary)
+            } else {
+                try fm.moveItem(at: temporary, to: destination)
+            }
+        } catch {
+            try? fm.removeItem(at: temporary)
+            throw error
+        }
+    }
+
+    /// Merges a server manifest into the local one (or stores it if there is none) in one actor turn, so a
+    /// local rename/trash can't land between the read and the write and be overwritten. Purges to a tombstone
+    /// when the merge result is tombstoned. `becameRemoved` is true when a live recording left the library or a
+    /// recording in Trash was permanently deleted (either way, playback and queued work must stop).
+    public func mergeRemoteManifest(_ serverManifest: RecordingManifest) throws -> (merged: RecordingManifest, becameRemoved: Bool) {
+        guard let local = try loadManifest(for: serverManifest.id) else {
+            if serverManifest.isTombstoned {
+                let directoryURL = layout.recordingDirectoryURL(for: serverManifest.id)
+                try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            }
+            try writeManifest(serverManifest)
+            return (serverManifest, false)
+        }
+        let merged = RecordingManifest.merge(local: local, server: serverManifest)
+        let becameRemoved = (local.isLive && !merged.isLive) || (!local.isTombstoned && merged.isTombstoned)
+        if merged.isTombstoned {
+            let tombstone = try purgeToTombstone(id: merged.id, at: merged.deletedAt ?? Date())
+            return (tombstone, becameRemoved)
+        }
+        try writeManifest(merged)
+        return (merged, becameRemoved)
+    }
+
+    @discardableResult
+    public func updateTitle(id: UUID, title: String?, modifiedAt: Date = Date()) throws -> RecordingManifest {
         guard let manifest = try loadManifest(for: id) else {
             throw RecordingRepositoryError.recordingNotFound(id)
         }
@@ -308,6 +493,13 @@ public actor FileRecordingRepository {
         let data = try AfterwordJSONCoding.makeEncoder().encode(tombstone)
         try data.write(to: layout.manifestURL(for: id), options: [.atomic])
         return tombstone
+    }
+
+    private func writeManifest(_ manifest: RecordingManifest) throws {
+        let directoryURL = layout.recordingDirectoryURL(for: manifest.id)
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let data = try AfterwordJSONCoding.makeEncoder().encode(manifest)
+        try data.write(to: layout.manifestURL(for: manifest.id), options: [.atomic])
     }
 
     private func loadManifest(for id: UUID) throws -> RecordingManifest? {

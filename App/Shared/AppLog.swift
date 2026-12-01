@@ -39,15 +39,25 @@ struct AppLog: Sendable {
         appendLine("ERROR", message)
     }
 
+    /// Reads the log tail without holding the write lock for the whole (up to 2 MB) read, so logging from
+    /// other threads never stalls behind the Settings log viewer. Only the last ~256 KB are read.
     func recentLines(maxLines: Int = 120) -> [String] {
-        lock.withLock {
-            guard let text = try? String(contentsOf: logFileURL, encoding: .utf8) else {
-                return []
+        let data: Data? = {
+            guard let handle = try? FileHandle(forReadingFrom: logFileURL) else { return nil }
+            defer { try? handle.close() }
+            let tailBytes: UInt64 = 256 * 1024
+            if let end = try? handle.seekToEnd(), end > tailBytes {
+                try? handle.seek(toOffset: end - tailBytes)
+            } else {
+                try? handle.seek(toOffset: 0)
             }
-            let lines = text.split(whereSeparator: \.isNewline).map(String.init)
-            if lines.count <= maxLines { return lines }
-            return Array(lines.suffix(maxLines))
-        }
+            return try? handle.readToEnd()
+        }()
+        guard let data else { return [] }
+        let text = String(decoding: data, as: UTF8.self)
+        let lines = text.split(whereSeparator: \.isNewline).map(String.init)
+        if lines.count <= maxLines { return lines }
+        return Array(lines.suffix(maxLines))
     }
 
     private func appendLine(_ level: String, _ message: String) {
@@ -59,7 +69,7 @@ struct AppLog: Sendable {
                 if fm.fileExists(atPath: logFileURL.path),
                    let size = (try? logFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
                    size > maxBytes {
-                    let backupURL = rootURL.appendingPathComponent("afterword.prev.log")
+                    let backupURL = logFileURL.deletingPathExtension().appendingPathExtension("prev.log")
                     try? fm.removeItem(at: backupURL)
                     try? fm.moveItem(at: logFileURL, to: backupURL)
                 }

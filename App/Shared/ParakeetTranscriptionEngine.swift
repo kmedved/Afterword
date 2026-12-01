@@ -40,6 +40,8 @@ actor ParakeetModelStore {
     private var loadedManager: AsrManager?
     private var loadedDecoderLayers: Int = 2
     private var busyVariants: Set<String> = []
+    /// Variant whose CoreML models are being loaded right now (`loadedVariant` is still nil meanwhile).
+    private var loadingVariant: String?
     private var activeTranscriptionCount: Int = 0
 
     init(modelsRootURL: URL, log: AppLog) {
@@ -90,8 +92,10 @@ actor ParakeetModelStore {
         variant: String,
         progressHandler: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
-        guard !busyVariants.contains(variant) else {
-            throw TranscriptionError.failed(reason: "Parakeet model '\(variant)' is already being updated.")
+        // Another caller (Settings, or a job's auto-download) is already fetching this variant: wait for it.
+        // `AsrModels.download(force: false)` then returns quickly because the files are already present.
+        while busyVariants.contains(variant) {
+            try await Task.sleep(for: .milliseconds(250))
         }
         let version = try Self.modelVersion(for: variant)
         let targetDir = try modelDirectory(for: variant)
@@ -121,13 +125,22 @@ actor ParakeetModelStore {
     }
 
     func removeModel(variant: String) async throws {
-        guard !busyVariants.contains(variant), !(activeTranscriptionCount > 0 && loadedVariant == variant) else {
+        guard !busyVariants.contains(variant),
+              loadingVariant != variant,
+              !(activeTranscriptionCount > 0 && loadedVariant == variant) else {
             throw TranscriptionError.failed(reason: "Parakeet model '\(variant)' is currently in use.")
         }
+        // Mark the variant busy before any suspension, so a load can't claim the directory while it is being
+        // cleaned up and removed.
+        busyVariants.insert(variant)
+        defer { busyVariants.remove(variant) }
         if loadedVariant == variant {
-            await loadedManager?.cleanup()
+            // Detach before awaiting cleanup so a transcription starting meanwhile can't pick up a manager
+            // that is being torn down.
+            let manager = loadedManager
             loadedManager = nil
             loadedVariant = nil
+            await manager?.cleanup()
         }
         let dir = try modelDirectory(for: variant)
         if FileManager.default.fileExists(atPath: dir.path) {
@@ -138,9 +151,10 @@ actor ParakeetModelStore {
 
     func unloadCachedManager() async {
         guard activeTranscriptionCount == 0 else { return }
-        await loadedManager?.cleanup()
+        let manager = loadedManager
         loadedManager = nil
         loadedVariant = nil
+        await manager?.cleanup()
     }
 
     func transcribe(
@@ -167,6 +181,9 @@ actor ParakeetModelStore {
         } catch let txError as TranscriptionError {
             throw txError
         } catch {
+            if Task.isCancelled {
+                throw TranscriptionError.cancelled
+            }
             throw TranscriptionError.failed(reason: "Could not load Parakeet model '\(variant)': \(error.localizedDescription)")
         }
 
@@ -250,6 +267,10 @@ actor ParakeetModelStore {
         let version = try Self.modelVersion(for: variant)
         let targetDir = try modelDirectory(for: variant)
 
+        // Wait out a download or removal of this variant before touching its directory.
+        while busyVariants.contains(variant) {
+            try await Task.sleep(for: .milliseconds(250))
+        }
         if !AsrModels.modelsExist(at: targetDir, version: version) {
             _ = try await downloadModel(variant: variant) { fraction in
                 progressHandler?(fraction)
@@ -259,11 +280,12 @@ actor ParakeetModelStore {
         try Task.checkCancellation()
 
         // Release any previous model before loading a new one to bound peak memory on iPhone & Mac.
-        if let existing = loadedManager {
-            await existing.cleanup()
-        }
+        let existing = loadedManager
         loadedManager = nil
         loadedVariant = nil
+        loadingVariant = variant
+        defer { loadingVariant = nil }
+        await existing?.cleanup()
 
         log.info("Loading Parakeet CoreML model '\(variant)'")
         let models = try await AsrModels.load(from: targetDir, version: version)

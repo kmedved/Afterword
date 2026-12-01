@@ -67,6 +67,9 @@ public enum SpeakerAlignment {
     }
 
     /// Assigns the best-matching speaker label to each existing transcript segment.
+    ///
+    /// This is a fresh diarization: a segment with no nearby turn gets no speaker rather than keeping its label
+    /// from an earlier run, whose "Speaker N" numbering may refer to a different voice.
     public static func assignSpeakers(
         to segments: [TranscriptSegment],
         turns: [DiarizedTurn],
@@ -80,7 +83,7 @@ public enum SpeakerAlignment {
                 endMs: segment.endMs,
                 in: normalized,
                 nearestToleranceMs: nearestToleranceMs
-            ) ?? segment.speaker
+            )
             return TranscriptSegment(
                 index: offset,
                 startMs: segment.startMs,
@@ -89,6 +92,16 @@ public enum SpeakerAlignment {
                 speaker: speaker
             )
         }
+    }
+
+    private static func speakerOrder(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        func number(_ label: String) -> Int? {
+            label.split(separator: " ").last.flatMap { Int($0) }
+        }
+        if let l = number(lhs), let r = number(rhs), l != r {
+            return l < r ? .orderedAscending : .orderedDescending
+        }
+        return lhs < rhs ? .orderedAscending : (lhs == rhs ? .orderedSame : .orderedDescending)
     }
 
     private static func bestSpeaker(
@@ -107,9 +120,10 @@ public enum SpeakerAlignment {
                 overlapBySpeaker[turn.speakerId, default: 0] += overlap
             }
         }
+        // Ties go to the lower speaker number, compared numerically ("Speaker 2" before "Speaker 10").
         if let best = overlapBySpeaker.max(by: {
             if $0.value != $1.value { return $0.value < $1.value }
-            return $0.key > $1.key
+            return speakerOrder($0.key, $1.key) == .orderedDescending
         }) {
             return best.key
         }

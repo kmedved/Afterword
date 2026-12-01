@@ -31,7 +31,8 @@ struct MacSettingsView: View {
             }
         }
         .scenePadding()
-        .frame(width: 560, height: 520)
+        // Resizable, with room for the Audio Enhancement section without clipping.
+        .frame(minWidth: 580, idealWidth: 620, minHeight: 580, idealHeight: 640)
     }
 }
 
@@ -78,6 +79,7 @@ private struct MacTranscriptionSettings: View {
     @ObservedObject var settings: AfterwordSettings
 
     @State private var isRefreshing = false
+    @State private var needsAnotherRefresh = false
     @State private var showParakeetModels = false
     @State private var showWhisperModels = false
 
@@ -139,6 +141,10 @@ private struct MacTranscriptionSettings: View {
                     set: { newValue in
                         settings.defaultEngineID = newValue
                         refreshEngines()
+                        // On the hub, start transcribing with the new engine right away.
+                        if settings.autoTranscribeOnThisMac {
+                            store.transcription?.scheduleDrain()
+                        }
                     }
                 )) {
                     Text("Apple Speech").tag(AfterwordFormatters.appleSpeechEngineID)
@@ -485,11 +491,19 @@ private struct MacTranscriptionSettings: View {
         .padding(.vertical, 2)
     }
 
+    /// Coalesced: a change made while a refresh runs triggers exactly one more refresh afterwards.
     private func refreshEngines() {
-        guard let transcription = store.transcription, !isRefreshing else { return }
+        guard let transcription = store.transcription else { return }
+        guard !isRefreshing else {
+            needsAnotherRefresh = true
+            return
+        }
         isRefreshing = true
         Task {
-            await transcription.refreshEngines()
+            repeat {
+                needsAnotherRefresh = false
+                await transcription.refreshEngines()
+            } while needsAnotherRefresh
             isRefreshing = false
         }
     }
@@ -501,7 +515,9 @@ private struct MacSyncLogsSettings: View {
     @ObservedObject var store: AfterwordStore
 
     @State private var logLines: [String] = []
+    @State private var logRefreshID = 0
     @State private var didCopy = false
+    @State private var confirmsResumeSync = false
 
     var body: some View {
         Form {
@@ -509,12 +525,22 @@ private struct MacSyncLogsSettings: View {
                 LabeledContent("Status") {
                     MacSyncStatusPill(status: store.syncStatus)
                 }
+                if store.syncStatus == .pausedAfterUserPurge {
+                    Text("Afterword's iCloud data was deleted, so sync is paused to protect the recordings on this Mac. Resuming recreates the iCloud storage and uploads this Mac's library again.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 HStack {
                     Spacer()
+                    if store.syncStatus == .pausedAfterUserPurge {
+                        Button("Resume iCloud Sync…") {
+                            confirmsResumeSync = true
+                        }
+                    }
                     Button("Sync Now") {
                         Task { await store.syncNow() }
                     }
-                    .disabled(store.syncStatus == .syncing)
+                    .disabled(store.syncStatus == .syncing || store.syncStatus == .pausedAfterUserPurge)
                 }
             }
 
@@ -555,8 +581,9 @@ private struct MacSyncLogsSettings: View {
                     }
                     .frame(height: 170)
                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                    .onChange(of: logLines.count) { _, count in
-                        if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
+                    .onChange(of: logRefreshID) { _, _ in
+                        // Scroll on every refresh, even when the line count stays at its cap.
+                        if !logLines.isEmpty { proxy.scrollTo(logLines.count - 1, anchor: .bottom) }
                     }
                 }
             } header: {
@@ -586,6 +613,14 @@ private struct MacSyncLogsSettings: View {
         }
         .formStyle(.grouped)
         .task { loadLogs() }
+        .confirmationDialog("Resume iCloud Sync?", isPresented: $confirmsResumeSync, titleVisibility: .visible) {
+            Button("Resume and Re-upload Library") {
+                Task { await store.resumeCloudSyncAfterUserPurge() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Afterword will recreate its iCloud storage and upload this Mac's recordings and transcripts again.")
+        }
     }
 
     private func loadLogs() {
@@ -595,6 +630,7 @@ private struct MacSyncLogsSettings: View {
                 log.recentLines(maxLines: 300)
             }.value
             logLines = lines
+            logRefreshID &+= 1
         }
     }
 

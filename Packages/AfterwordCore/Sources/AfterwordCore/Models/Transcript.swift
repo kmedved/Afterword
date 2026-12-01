@@ -61,6 +61,9 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
     public let segments: [TranscriptSegment]
     /// Optional user-assigned custom display names keyed by raw speaker label (e.g., `"Speaker 1": "Alex"`).
     public let speakerNames: [String: String]?
+    /// When each speaker's name was last set or reset, keyed by raw speaker label. A reset keeps its timestamp
+    /// (with no name), so merging with an older copy can't bring the old name back.
+    public let speakerNamesModifiedAt: [String: Date]?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -70,7 +73,8 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         localeIdentifier: String,
         completedAt: Date,
         segments: [TranscriptSegment],
-        speakerNames: [String: String]? = nil
+        speakerNames: [String: String]? = nil,
+        speakerNamesModifiedAt: [String: Date]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.recordingId = recordingId
@@ -95,6 +99,13 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             }
         }
         self.speakerNames = (cleaned?.isEmpty == false) ? cleaned : nil
+        let cleanedTimes = speakerNamesModifiedAt?.reduce(into: [String: Date]()) { acc, pair in
+            let key = pair.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty {
+                acc[key] = pair.value
+            }
+        }
+        self.speakerNamesModifiedAt = (cleanedTimes?.isEmpty == false) ? cleanedTimes : nil
     }
 
     public func displaySpeakerName(for rawSpeaker: String) -> String {
@@ -136,6 +147,8 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             updated[key] = cleaned
         }
         let nextTimestamp = max(updatedAt, completedAt.addingTimeInterval(0.001))
+        var times = speakerNamesModifiedAt ?? [:]
+        times[key] = nextTimestamp
         return Transcript(
             schemaVersion: schemaVersion,
             recordingId: recordingId,
@@ -144,7 +157,77 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             localeIdentifier: localeIdentifier,
             completedAt: nextTimestamp,
             segments: segments,
-            speakerNames: updated.isEmpty ? nil : updated
+            speakerNames: updated.isEmpty ? nil : updated,
+            speakerNamesModifiedAt: times
+        )
+    }
+
+    /// Keeps only names (and their timestamps) for speakers that still appear, e.g. after re-diarization.
+    public func keepingSpeakerNames(for presentSpeakers: Set<String>) -> Transcript {
+        let names = (speakerNames ?? [:]).filter { presentSpeakers.contains($0.key) }
+        let times = (speakerNamesModifiedAt ?? [:]).filter { presentSpeakers.contains($0.key) }
+        guard names.count != (speakerNames?.count ?? 0) || times.count != (speakerNamesModifiedAt?.count ?? 0) else {
+            return self
+        }
+        return Transcript(
+            schemaVersion: schemaVersion,
+            recordingId: recordingId,
+            engine: engine,
+            model: model,
+            localeIdentifier: localeIdentifier,
+            completedAt: completedAt,
+            segments: segments,
+            speakerNames: names,
+            speakerNamesModifiedAt: times
+        )
+    }
+
+    /// True when both transcripts have the same segments (times, text, and raw speaker labels), so raw labels
+    /// refer to the same voices.
+    public func hasSameTimeline(as other: Transcript) -> Bool {
+        segments.count == other.segments.count
+            && zip(segments, other.segments).allSatisfy {
+                $0.startMs == $1.startMs && $0.endMs == $1.endMs && $0.text == $1.text && $0.speaker == $1.speaker
+            }
+    }
+
+    /// Merges speaker names per speaker with `other` (same timeline only): whichever side set or reset a
+    /// speaker's name more recently wins, including resets. Names without timestamps on either side (older
+    /// data) only fill gaps. Everything else about `self` is kept.
+    public func mergingSpeakerNames(from other: Transcript) -> Transcript {
+        guard hasSameTimeline(as: other) else { return self }
+        let ownNames = speakerNames ?? [:]
+        let otherNames = other.speakerNames ?? [:]
+        let ownTimes = speakerNamesModifiedAt ?? [:]
+        let otherTimes = other.speakerNamesModifiedAt ?? [:]
+        let keys = Set(ownNames.keys).union(otherNames.keys).union(ownTimes.keys).union(otherTimes.keys)
+
+        var names: [String: String] = [:]
+        var times: [String: Date] = [:]
+        for key in keys {
+            let ownTime = ownTimes[key]
+            let otherTime = otherTimes[key]
+            if ownTime == nil && otherTime == nil {
+                if let name = ownNames[key] ?? otherNames[key] { names[key] = name }
+            } else if (otherTime ?? .distantPast) > (ownTime ?? .distantPast) {
+                if let name = otherNames[key] { names[key] = name }
+                times[key] = otherTime
+            } else {
+                if let name = ownNames[key] { names[key] = name }
+                times[key] = ownTime
+            }
+        }
+        guard names != ownNames || times != ownTimes else { return self }
+        return Transcript(
+            schemaVersion: schemaVersion,
+            recordingId: recordingId,
+            engine: engine,
+            model: model,
+            localeIdentifier: localeIdentifier,
+            completedAt: completedAt,
+            segments: segments,
+            speakerNames: names,
+            speakerNamesModifiedAt: times
         )
     }
 
@@ -158,7 +241,8 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             localeIdentifier: localeIdentifier,
             completedAt: nextTimestamp,
             segments: newSegments,
-            speakerNames: speakerNames
+            speakerNames: speakerNames,
+            speakerNamesModifiedAt: speakerNamesModifiedAt
         )
     }
 
@@ -185,37 +269,63 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             .joined(separator: "\n")
     }
 
+    /// SubRip: cues numbered 1, 2, 3… with no gaps, each followed by a blank line.
     public var srtText: String {
-        segments.enumerated().compactMap { offset, segment -> String? in
-            let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
+        var cues: [String] = []
+        for segment in segments {
+            let body = Self.subtitleSafeText(segment.text)
+                .replacingOccurrences(of: "-->", with: "->")
+            guard !body.isEmpty else { continue }
             let start = Self.formatSubtitleTimestamp(milliseconds: segment.startMs, decimalSeparator: ",")
             let end = Self.formatSubtitleTimestamp(milliseconds: max(segment.endMs, segment.startMs + 100), decimalSeparator: ",")
-            let body = if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
-                "[\(displaySpeakerName(for: speaker))]: \(trimmed)"
+            let line = if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
+                "[\(Self.srtSafeSpeakerName(displaySpeakerName(for: speaker)))]: \(body)"
             } else {
-                trimmed
+                body
             }
-            return "\(offset + 1)\n\(start) --> \(end)\n\(body)"
+            cues.append("\(cues.count + 1)\n\(start) --> \(end)\n\(line)")
         }
-        .joined(separator: "\n\n")
+        return cues.isEmpty ? "" : cues.joined(separator: "\n\n") + "\n"
     }
 
     public var vttText: String {
         let cues = segments.compactMap { segment -> String? in
-            let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
+            let body = Self.escapeWebVTT(Self.subtitleSafeText(segment.text))
+            guard !body.isEmpty else { return nil }
             let start = Self.formatSubtitleTimestamp(milliseconds: segment.startMs, decimalSeparator: ".")
             let end = Self.formatSubtitleTimestamp(milliseconds: max(segment.endMs, segment.startMs + 100), decimalSeparator: ".")
-            let body = if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
-                "<v \(displaySpeakerName(for: speaker))>\(trimmed)</v>"
+            let line = if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
+                "<v \(Self.escapeWebVTT(Self.subtitleSafeText(displaySpeakerName(for: speaker))))>\(body)</v>"
             } else {
-                trimmed
+                body
             }
-            return "\(start) --> \(end)\n\(body)"
+            return "\(start) --> \(end)\n\(line)"
         }
         .joined(separator: "\n\n")
         return cues.isEmpty ? "WEBVTT\n" : "WEBVTT\n\n\(cues)\n"
+    }
+
+    /// Trims each line and drops empty ones: a blank line inside a cue would end the cue early.
+    static func subtitleSafeText(_ text: String) -> String {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    /// WebVTT cue text treats `<` as a tag and `&` as an entity; escaping `>` also neutralizes `-->`.
+    static func escapeWebVTT(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    /// Keeps the `[Name]: text` speaker prefix parseable.
+    static func srtSafeSpeakerName(_ name: String) -> String {
+        subtitleSafeText(name)
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "[", with: "(")
+            .replacingOccurrences(of: "]", with: ")")
     }
 
     /// Formats the transcript as clean Markdown (ready for Obsidian, Notion, Apple Notes, or LLMs).

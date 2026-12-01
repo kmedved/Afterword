@@ -47,11 +47,8 @@ public enum SubtitleTranscriptParser {
         var segments: [TranscriptSegment] = []
 
         for lines in blocks {
-            if isWebVTT {
-                let first = lines[0]
-                if first.hasPrefix("WEBVTT") || first.hasPrefix("NOTE") || first.hasPrefix("STYLE") || first.hasPrefix("REGION") {
-                    continue
-                }
+            if isWebVTT, isWebVTTNonCueBlock(lines[0]) {
+                continue
             }
 
             guard let timingIndex = lines.firstIndex(where: { $0.contains("-->") }) else {
@@ -65,10 +62,10 @@ public enum SubtitleTranscriptParser {
             }
 
             let startToken = parts[0].trimmingCharacters(in: .whitespaces)
-            // WebVTT cues may include alignment settings after the end timestamp.
+            // WebVTT cues may include settings after the end timestamp, separated by spaces or tabs.
             let endToken = parts[1]
                 .trimmingCharacters(in: .whitespaces)
-                .split(separator: " ", maxSplits: 1)
+                .split(whereSeparator: { $0 == " " || $0 == "\t" })
                 .first
                 .map(String.init) ?? ""
 
@@ -81,7 +78,13 @@ public enum SubtitleTranscriptParser {
             let rawText = bodyLines.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawText.isEmpty else { continue }
 
-            let (speaker, text) = extractSpeakerIfPresent(from: rawText, isWebVTT: isWebVTT)
+            var (speaker, text) = extractSpeakerIfPresent(from: rawText, isWebVTT: isWebVTT)
+            if isWebVTT {
+                // Raw `<` only starts markup in WebVTT (literal ones are escaped), so drop remaining tags
+                // such as <i> or <c.loud>, then decode the character references.
+                text = decodeWebVTTEntities(stripWebVTTTags(text)).trimmingCharacters(in: .whitespaces)
+                speaker = speaker.map { decodeWebVTTEntities($0) }
+            }
             guard !text.isEmpty else { continue }
 
             segments.append(
@@ -96,6 +99,31 @@ public enum SubtitleTranscriptParser {
         }
 
         return segments
+    }
+
+    /// `NOTE`, `STYLE`, `REGION` and the `WEBVTT` header only count as whole words, so a cue identifier such
+    /// as `NOTEBOOK-1` is not mistaken for a comment block.
+    private static func isWebVTTNonCueBlock(_ firstLine: String) -> Bool {
+        for keyword in ["WEBVTT", "NOTE", "STYLE", "REGION"] where firstLine.hasPrefix(keyword) {
+            let rest = firstLine.dropFirst(keyword.count)
+            if rest.isEmpty || rest.first == " " || rest.first == "\t" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func stripWebVTTTags(_ text: String) -> String {
+        text.replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
+    }
+
+    private static func decodeWebVTTEntities(_ text: String) -> String {
+        text.replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&lrm;", with: "\u{200E}")
+            .replacingOccurrences(of: "&rlm;", with: "\u{200F}")
+            .replacingOccurrences(of: "&amp;", with: "&")
     }
 
     public static func parseTimestampMs(_ token: String) -> Int? {

@@ -18,15 +18,29 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
     private var player: AVAudioPlayer?
     private var loadedURL: URL?
     private var pollTask: Task<Void, Never>?
+    private var wasPlayingBeforeInterruption = false
     private let log: AppLog
+    nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var routeChangeObserver: NSObjectProtocol?
+
+    /// Returns false while another component (e.g. an active recording) owns the shared `AVAudioSession`,
+    /// so pausing or stopping playback never deactivates it underneath that component.
+    var shouldDeactivateSessionOnStop: @MainActor () -> Bool = { true }
 
     init(log: AppLog) {
         self.log = log
         super.init()
+        installAudioSessionObservers()
     }
 
     deinit {
         pollTask?.cancel()
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+        if let routeChangeObserver {
+            NotificationCenter.default.removeObserver(routeChangeObserver)
+        }
     }
 
     var currentMilliseconds: Int {
@@ -74,7 +88,12 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
         lastError = nil
     }
 
+    func clearLastError() {
+        lastError = nil
+    }
+
     func togglePlayPause(recordingID: UUID, audioURL: URL, knownDurationMs: Int? = nil) {
+        lastError = nil
         do {
             try loadIfNeeded(recordingID: recordingID, audioURL: audioURL, knownDurationMs: knownDurationMs)
             if isPlaying {
@@ -105,20 +124,29 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
         if player.play() {
             isPlaying = true
+            lastError = nil
             startPolling()
+        } else {
+            isPlaying = false
+            lastError = "Playback could not start. Another app may be using audio."
+            log.error("AVAudioPlayer.play() returned false for \(loadedRecordingID?.uuidString ?? "unknown recording")")
+            deactivateSessionIfAllowed()
         }
     }
 
     func pause() {
         player?.pause()
         isPlaying = false
+        wasPlayingBeforeInterruption = false
         stopPolling()
         if let player {
             currentTimeSeconds = clampTime(player.currentTime)
         }
+        deactivateSessionIfAllowed()
     }
 
     func seek(toMilliseconds ms: Int, recordingID: UUID, audioURL: URL, knownDurationMs: Int? = nil, autoPlay: Bool = true) {
+        lastError = nil
         do {
             try loadIfNeeded(recordingID: recordingID, audioURL: audioURL, knownDurationMs: knownDurationMs)
             let seconds = clampTime(TimeInterval(max(0, ms)) / 1_000.0)
@@ -152,13 +180,18 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
 
     func stop() {
         stopPolling()
+        let hadPlayer = player != nil
         player?.stop()
         player = nil
         loadedRecordingID = nil
         loadedURL = nil
         isPlaying = false
+        wasPlayingBeforeInterruption = false
         currentTimeSeconds = 0
         durationSeconds = 0
+        if hadPlayer {
+            deactivateSessionIfAllowed()
+        }
     }
 
     func stopIfPlaying(recordingID: UUID) {
@@ -168,22 +201,101 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let finishedPlayer = ObjectIdentifier(player)
         Task { @MainActor in
+            // Ignore late callbacks from a player that was already replaced by another recording.
+            guard let current = self.player, ObjectIdentifier(current) == finishedPlayer else { return }
             self.isPlaying = false
+            self.wasPlayingBeforeInterruption = false
             self.stopPolling()
             self.currentTimeSeconds = 0
-            self.player?.currentTime = 0
+            current.currentTime = 0
+            self.deactivateSessionIfAllowed()
         }
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
         let message = error?.localizedDescription ?? "Unknown decode error"
+        let failedPlayer = ObjectIdentifier(player)
         Task { @MainActor in
+            guard let current = self.player, ObjectIdentifier(current) == failedPlayer else { return }
             self.isPlaying = false
+            self.wasPlayingBeforeInterruption = false
             self.stopPolling()
             self.lastError = "Audio decode error: \(message)"
             self.log.error("AVAudioPlayer decode error: \(message)")
         }
+    }
+
+    // MARK: - Audio Session
+
+    private func installAudioSessionObservers() {
+        #if os(iOS)
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            Task { @MainActor [weak self] in
+                self?.handleInterruption(rawType: rawType, rawOptions: rawOptions)
+            }
+        }
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor [weak self] in
+                // Headphones unplugged / AirPods disconnected: never continue out loud on the speaker.
+                guard let self, self.isPlaying,
+                      rawReason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+                self.pause()
+            }
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    private func handleInterruption(rawType: UInt?, rawOptions: UInt) {
+        guard let rawType, let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+        switch type {
+        case .began:
+            // AVAudioPlayer pauses itself on interruption (phone call, Siri, alarm); mirror that state.
+            guard isPlaying else { return }
+            wasPlayingBeforeInterruption = true
+            isPlaying = false
+            stopPolling()
+            if let player {
+                currentTimeSeconds = clampTime(player.currentTime)
+            }
+        case .ended:
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: rawOptions).contains(.shouldResume)
+            let resume = wasPlayingBeforeInterruption && shouldResume && player != nil
+            wasPlayingBeforeInterruption = false
+            if resume {
+                play()
+            }
+        @unknown default:
+            break
+        }
+    }
+    #endif
+
+    private func deactivateSessionIfAllowed() {
+        #if os(iOS)
+        guard shouldDeactivateSessionOnStop() else { return }
+        let session = AVAudioSession.sharedInstance()
+        // Only release a session this service configured for playback; recording uses `.playAndRecord`.
+        guard session.category == .playback else { return }
+        do {
+            try session.setActive(false, options: .notifyOthersOnDeactivation)
+        } catch {
+            log.warning("Failed deactivating playback audio session: \(error)")
+        }
+        #endif
     }
 
     private func startPolling() {
@@ -203,7 +315,8 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     private func clampTime(_ seconds: TimeInterval) -> TimeInterval {
-        let upper = max(durationSeconds, player?.duration ?? 0)
+        // Prefer the manifest's measured duration: AVAudioPlayer over-reports ADTS `.aac` durations by 1.4–2.8×.
+        let upper = durationSeconds > 0 ? durationSeconds : (player?.duration ?? 0)
         guard upper > 0 else { return max(0, seconds) }
         return min(max(0, seconds), upper)
     }

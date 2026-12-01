@@ -40,6 +40,16 @@ actor AudioCacheManager {
         }
     }
 
+    /// Drops access timestamps for recordings that no longer exist (purged, deleted remotely) so the index
+    /// doesn't grow forever.
+    func pruneTracking(keeping existingIDs: Set<UUID>) {
+        let before = index.lastAccessedByID.count
+        index.lastAccessedByID = index.lastAccessedByID.filter { existingIDs.contains($0.key) }
+        if index.lastAccessedByID.count != before {
+            persist()
+        }
+    }
+
     /// Returns total local audio bytes currently cached on disk.
     func cachedAudioBytes(in recordings: [StoredRecording]) -> Int64 {
         recordings.reduce(Int64(0)) { partial, rec in

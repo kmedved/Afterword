@@ -91,7 +91,11 @@ final class AfterwordSettings: ObservableObject {
         self.defaultLocaleIdentifier = defaults.string(forKey: Keys.defaultLocaleIdentifier) ?? ""
         let savedCacheMB = defaults.integer(forKey: Keys.iPhoneAudioCacheLimitMB)
         self.iPhoneAudioCacheLimitMB = savedCacheMB > 0 ? savedCacheMB : 500
-        self.denoiseBeforeTranscription = defaults.bool(forKey: Keys.denoiseBeforeTranscription)
+        if defaults.object(forKey: Keys.denoiseBeforeTranscription) == nil {
+            self.denoiseBeforeTranscription = true
+        } else {
+            self.denoiseBeforeTranscription = defaults.bool(forKey: Keys.denoiseBeforeTranscription)
+        }
         #if os(iOS)
         let defaultDenoiseQuality = "v1.2"
         #else

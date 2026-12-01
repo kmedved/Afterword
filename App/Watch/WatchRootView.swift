@@ -59,27 +59,50 @@ struct WatchRootView: View {
                     .accessibilityValue(AfterwordFormatters.duration(seconds: store.capture.elapsedSeconds))
             } else {
                 if store.capture.lastInterruptedRecordingID != nil {
-                    Button {
-                        performCaptureAction { await store.startFollowUpAfterInterruption() }
-                    } label: {
-                        Label("Interrupted · Follow-up", systemImage: "arrow.turn.down.right")
-                            .multilineTextAlignment(.center)
+                    HStack(spacing: 4) {
+                        Button {
+                            performCaptureAction { await store.startFollowUpAfterInterruption() }
+                        } label: {
+                            Label("Follow-up", systemImage: "arrow.turn.down.right")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .font(.footnote.weight(.medium))
+                        .buttonStyle(.bordered)
+                        .tint(waitingTint)
+                        .disabled(captureActionInProgress || store.capture.isTransitioning)
+
+                        Button {
+                            store.capture.dismissInterruptionBanner()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.footnote.weight(.semibold))
+                                .frame(width: 32, height: 32)
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("Dismiss interrupted recording notice")
                     }
-                    .font(.footnote.weight(.medium))
-                    .buttonStyle(.bordered)
-                    .tint(waitingTint)
-                    .disabled(captureActionInProgress)
-                } else {
-                    outboxShortcut
                 }
+                // Always reachable, even while the follow-up offer is showing.
+                outboxShortcut
             }
 
             if let error = store.capture.lastError {
-                Text(error)
-                    .font(.footnote)
+                Button {
+                    store.capture.clearLastError()
+                } label: {
+                    HStack(alignment: .top, spacing: 4) {
+                        Text(error)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
+                        Image(systemName: "xmark.circle.fill")
+                            .accessibilityHidden(true)
+                    }
+                    .font(.caption2)
                     .foregroundStyle(.orange)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Dismisses the error")
             }
         }
         .padding(.horizontal, 10)
@@ -89,7 +112,8 @@ struct WatchRootView: View {
 
     private var recordButton: some View {
         let level = isRecording ? CGFloat(store.capture.normalizedLevel) : 0
-        let diameter = min(buttonDiameter, 88)
+        // Conservative ceiling so the button, timer, and outbox capsule fit on the smallest (42 mm) screens.
+        let diameter = min(buttonDiameter, 76)
         return Button {
             if isRecording {
                 performCaptureAction { await store.stopRecording() }
@@ -116,7 +140,7 @@ struct WatchRootView: View {
         }
         .buttonStyle(WatchCaptureButtonStyle())
         .accessibilityLabel(isRecording ? "Stop recording" : "Record")
-        .disabled(captureActionInProgress)
+        .disabled(captureActionInProgress || store.capture.isTransitioning)
     }
 
     private var outboxShortcut: some View {
@@ -124,11 +148,12 @@ struct WatchRootView: View {
             page = .outbox
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: waitingCount == 0 ? "checkmark.circle.fill" : "arrow.up.circle")
-                    .foregroundStyle(waitingCount == 0 ? .green : waitingTint)
-                Text(waitingCount == 0 ? "Outbox · All sent" : "Outbox · \(waitingCount) waiting")
+                Image(systemName: waitingCount == 0 ? "tray" : "arrow.up.circle")
+                    .foregroundStyle(waitingCount == 0 ? Color.secondary : waitingTint)
+                // Neutral when nothing is waiting: "All sent" would be wrong if the outbox couldn't load.
+                Text(waitingCount == 0 ? "Outbox" : "\(waitingCount) waiting")
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .minimumScaleFactor(0.8)
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -136,7 +161,7 @@ struct WatchRootView: View {
             .font(.footnote.weight(.semibold))
             .foregroundStyle(.primary)
             .padding(.horizontal, 12)
-            .frame(minHeight: 40)
+            .frame(minHeight: 36)
             .background(.white.opacity(0.14), in: Capsule())
         }
         .buttonStyle(.plain)
@@ -145,6 +170,29 @@ struct WatchRootView: View {
 
     private var outboxPage: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if isRecording {
+                // An accidental swipe must never hide that a recording is running.
+                Button {
+                    page = .record
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "circle.fill")
+                            .font(.caption2)
+                        Text("Recording · \(AfterwordFormatters.duration(seconds: store.capture.elapsedSeconds))")
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 32)
+                    .background(recordTint, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 8)
+                .accessibilityHint("Returns to the recording screen")
+            }
             Text("Outbox")
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
@@ -229,14 +277,7 @@ private struct WatchOutboxRow: View {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Image(systemName: AfterwordFormatters.deliverySymbol(for: item.deliveryState))
                     .accessibilityHidden(true)
-                if item.deliveryState == .delivered {
-                    ViewThatFits(in: .horizontal) {
-                        Text(deliveryLabel).fixedSize()
-                        Text("Awaiting receipt").fixedSize(horizontal: false, vertical: true)
-                    }
-                } else {
-                    Text(deliveryLabel).fixedSize(horizontal: false, vertical: true)
-                }
+                Text(deliveryLabel).fixedSize(horizontal: false, vertical: true)
             }
             .font(.caption2.weight(.medium))
             .foregroundStyle(deliveryTint)

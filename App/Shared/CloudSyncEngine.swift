@@ -10,6 +10,8 @@ enum CloudSyncStatus: Equatable, Sendable {
     case noAccount
     case quotaExceeded
     case accountChanged
+    /// The user deleted Afterword's iCloud data; sync stays paused until they explicitly resume.
+    case pausedAfterUserPurge
     case error(String)
 
     var label: String {
@@ -20,6 +22,7 @@ enum CloudSyncStatus: Equatable, Sendable {
         case .noAccount: return "Sign in to iCloud to sync"
         case .quotaExceeded: return "iCloud storage full"
         case .accountChanged: return "iCloud account changed (sync paused)"
+        case .pausedAfterUserPurge: return "iCloud data deleted · Sync paused"
         case .error(let msg): return "Sync issue: \(msg)"
         }
     }
@@ -62,6 +65,28 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         /// with an attempt count. Re-fetched directly after each sync pass instead of being lost forever
         /// once the change token advances.
         var pendingRefetches: [String: Int] = [:]
+        /// Last known server `model` per Transcript record name, so a lower-quality model's transcript
+        /// (e.g. iPhone Compact) is never pushed over a higher-quality one (e.g. Mac Large v3 Turbo).
+        var serverTranscriptModels: [String: String] = [:]
+        /// Set when the signed-in Apple Account differs from the one this library syncs with. Kept separate from
+        /// `isPausedForUserPurge` so resuming after a purge can never upload one account's library to another.
+        var isPausedForAccountMismatch: Bool = false
+        /// The trash edit (`trashedModifiedAt ?? trashedAt`) an auto-expiry purge was requested for. A restore and
+        /// re-trash produces a different revision, which cancels the purge.
+        var autoExpiryTrashRevisions: [UUID: Date] = [:]
+        /// Bumped whenever cloud copies can no longer be relied on (purge, sign-out, account switch, zone reset).
+        var confirmationGeneration: Int = 0
+        /// The account `confirmedAudioUploads` were confirmed under.
+        var confirmedAudioUploadsAccount: String?
+        /// Recordings whose tombstone is confirmed on the server (fetched, acknowledged, or seen in a conflict).
+        /// Child records are only deleted for these.
+        var confirmedServerTombstones: Set<UUID> = []
+        /// Local audio whose AudioFile was uploaded earlier (cached system fields) but must be re-confirmed
+        /// against the server before the iPhone may evict it.
+        var pendingAudioVerifications: Set<UUID> = []
+        /// Trash revision of the `rec-` record whose system fields are cached (`.distantPast` = not trashed), so
+        /// an auto-expiry tombstone is only written on top of the same Trash state it was requested for.
+        var serverTrashRevisions: [UUID: Date] = [:]
 
         init() {}
 
@@ -81,6 +106,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             quarantinedRecords = try c.decodeIfPresent(Set<String>.self, forKey: .quarantinedRecords) ?? []
             isPausedForUserPurge = try c.decodeIfPresent(Bool.self, forKey: .isPausedForUserPurge) ?? false
             pendingRefetches = try c.decodeIfPresent([String: Int].self, forKey: .pendingRefetches) ?? [:]
+            serverTranscriptModels = try c.decodeIfPresent([String: String].self, forKey: .serverTranscriptModels) ?? [:]
+            isPausedForAccountMismatch = try c.decodeIfPresent(Bool.self, forKey: .isPausedForAccountMismatch) ?? false
+            autoExpiryTrashRevisions = try c.decodeIfPresent([UUID: Date].self, forKey: .autoExpiryTrashRevisions) ?? [:]
+            confirmationGeneration = try c.decodeIfPresent(Int.self, forKey: .confirmationGeneration) ?? 0
+            confirmedAudioUploadsAccount = try c.decodeIfPresent(String.self, forKey: .confirmedAudioUploadsAccount)
+            confirmedServerTombstones = try c.decodeIfPresent(Set<UUID>.self, forKey: .confirmedServerTombstones) ?? []
+            pendingAudioVerifications = try c.decodeIfPresent(Set<UUID>.self, forKey: .pendingAudioVerifications) ?? []
+            serverTrashRevisions = try c.decodeIfPresent([UUID: Date].self, forKey: .serverTrashRevisions) ?? [:]
         }
     }
 
@@ -93,13 +126,39 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private let log: AppLog
     private let onLibraryChanged: @Sendable () -> Void
     private let onStatusChanged: @Sendable (CloudSyncStatus) -> Void
+    /// Recordings that a remote change moved to Trash, tombstoned, or deleted, so the app can stop
+    /// playback and cancel/prune transcription work for them.
+    private let onRecordingsRemoved: (@Sendable (Set<UUID>) -> Void)?
 
     private var engine: CKSyncEngine?
     private var state: DurableSyncState
+    /// True while any pause applies: iCloud data purged, a different Apple Account, or signed out.
     private var paused = false
+    private var isSignedOut = false
+    /// Auto-expiry purges cancelled (restored or re-trashed elsewhere) since they were requested.
+    private var cancelledPurges: Set<UUID> = []
+    /// Server records whose system fields are written to the cache only after the state describing them
+    /// (model, trash revision, purge decisions) is persisted, so a crash can't pair a new change tag with stale state.
+    private var pendingServerRecordCacheWrites: [CKRecord] = []
     private var activeSyncTask: Task<Bool, Never>?
     private var needsAnotherSyncPass = false
     private var hasReconciledLocalData = false
+    /// False when the engine was started offline without checking the signed-in Apple Account.
+    private var isAccountVerified = false
+    /// Set by a `quotaExceeded` save failure during the current pass so it isn't masked as "synced".
+    private var quotaExceededDuringPass = false
+    /// While set, uploads are held back (deletes still go out and free space) instead of retrying in a loop.
+    private var quotaBlockedUntil: Date?
+
+    /// Local edit generations: an acknowledgment only clears a dirty flag when no newer local edit was made
+    /// after the acknowledged batch was built (otherwise the newer edit would never be uploaded).
+    private var recordingEditGeneration: [UUID: Int] = [:]
+    private var sentRecordingGeneration: [UUID: Int] = [:]
+    private var transcriptEditGeneration: [String: Int] = [:]
+    private var sentTranscriptGeneration: [String: Int] = [:]
+
+    private static let trashRetentionInterval: TimeInterval = 30 * 24 * 60 * 60
+    private static let quotaBackoffInterval: TimeInterval = 15 * 60
 
     init(
         role: Role,
@@ -107,7 +166,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         rootURL: URL,
         log: AppLog,
         onLibraryChanged: @escaping @Sendable () -> Void,
-        onStatusChanged: @escaping @Sendable (CloudSyncStatus) -> Void
+        onStatusChanged: @escaping @Sendable (CloudSyncStatus) -> Void,
+        onRecordingsRemoved: (@Sendable (Set<UUID>) -> Void)? = nil
     ) throws {
         self.role = role
         guard let identifier = Bundle.main.object(forInfoDictionaryKey: "AfterwordCloudKitContainer") as? String,
@@ -122,6 +182,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         self.log = log
         self.onLibraryChanged = onLibraryChanged
         self.onStatusChanged = onStatusChanged
+        self.onRecordingsRemoved = onRecordingsRemoved
 
         let fm = FileManager.default
         try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
@@ -148,7 +209,40 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         } else {
             self.state = DurableSyncState()
         }
-        self.paused = state.isPausedForUserPurge
+        let loadedState = self.state
+        self.paused = loadedState.isPausedForUserPurge || loadedState.isPausedForAccountMismatch
+    }
+
+    private func recomputePaused() {
+        paused = state.isPausedForUserPurge || state.isPausedForAccountMismatch || isSignedOut
+    }
+
+    private func pausedStatus() -> CloudSyncStatus {
+        if state.isPausedForAccountMismatch { return .accountChanged }
+        if state.isPausedForUserPurge { return .pausedAfterUserPurge }
+        return .noAccount
+    }
+
+    /// Cloud copies can't be relied on anymore (purge, sign-out, account switch, zone reset): nothing may be
+    /// evicted until it is confirmed again under the current account.
+    private func invalidateAudioConfirmations() {
+        state.confirmedAudioUploads.removeAll()
+        state.confirmedAudioUploadsAccount = nil
+        state.confirmationGeneration &+= 1
+    }
+
+    private func confirmAudioUpload(_ id: UUID) {
+        guard let account = state.accountRecordName else { return }
+        if state.confirmedAudioUploadsAccount != account {
+            state.confirmedAudioUploads.removeAll()
+            state.confirmedAudioUploadsAccount = account
+        }
+        state.confirmedAudioUploads.insert(id)
+        state.pendingAudioVerifications.remove(id)
+    }
+
+    private var confirmationsAreValid: Bool {
+        !paused && state.accountRecordName != nil && state.confirmedAudioUploadsAccount == state.accountRecordName
     }
 
     private static let maxRefetchAttempts = 5
@@ -162,8 +256,28 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     // MARK: - Public Coordination API
 
+    /// Audio confirmed to exist in CloudKit under the current account, i.e. safe for iPhone cache eviction,
+    /// with the confirmation generation to re-check right before each eviction. Empty whenever sync is paused
+    /// (signed out, account switched, iCloud data deleted), since the cloud copy can't be relied on.
+    func confirmedAudioSnapshot() -> (ids: Set<UUID>, generation: Int) {
+        guard confirmationsAreValid else { return ([], state.confirmationGeneration) }
+        return (state.confirmedAudioUploads, state.confirmationGeneration)
+    }
+
     func confirmedAudioUploadIDs() -> Set<UUID> {
-        state.confirmedAudioUploads
+        confirmedAudioSnapshot().ids
+    }
+
+    /// Re-validates, immediately before an eviction, that this audio is still confirmed in iCloud under the same
+    /// generation the eviction was planned with, and isn't waiting to upload.
+    func isAudioConfirmedInCloud(recordingID: UUID, generation: Int) -> Bool {
+        // Never evict before this launch has confirmed which Apple Account is signed in.
+        isAccountVerified
+            && confirmationsAreValid
+            && state.confirmationGeneration == generation
+            && state.confirmedAudioUploads.contains(recordingID)
+            && !state.pendingAudioUploads.contains(recordingID)
+            && !state.pendingPurges.contains(recordingID)
     }
 
     func pendingPurgeIDs() -> Set<UUID> {
@@ -181,17 +295,42 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// Explicit user choice after deleting Afterword's iCloud data elsewhere: recreate the zones and
     /// re-upload this device's local library (including tombstones, so deletions stay fenced).
     func resumeAfterUserPurge() async {
-        guard state.isPausedForUserPurge else { return }
+        // Never lift an account-mismatch pause from here: that would upload this library to another account.
+        guard state.isPausedForUserPurge, !state.isPausedForAccountMismatch else {
+            if state.isPausedForAccountMismatch { onStatusChanged(.accountChanged) }
+            return
+        }
+        // Confirm the signed-in account is the one this library belongs to before re-uploading anything.
+        do {
+            let userID = try await container.userRecordID().recordName
+            if let savedAccount = state.accountRecordName, savedAccount != userID {
+                state.isPausedForAccountMismatch = true
+                isAccountVerified = false
+                recomputePaused()
+                persistState()
+                onStatusChanged(.accountChanged)
+                log.warning("Refused to resume sync after purge: a different Apple Account is signed in")
+                return
+            }
+            state.accountRecordName = userID
+            isAccountVerified = true
+        } catch {
+            onStatusChanged(.error("Couldn't confirm the iCloud account: \(error.localizedDescription)"))
+            return
+        }
         log.warning("User resumed CloudKit sync after iCloud data purge; re-seeding zones from local library")
         state.isPausedForUserPurge = false
-        paused = false
+        recomputePaused()
         state.createdZones.removeAll()
-        state.confirmedAudioUploads.removeAll()
+        invalidateAudioConfirmations()
+        state.pendingAudioVerifications.removeAll()
+        state.confirmedServerTombstones.removeAll()
         state.pendingRefetches.removeAll()
+        state.serverTranscriptModels.removeAll()
         clearServerRecordCache()
         if let recordings = try? await repository.listRecordings(includeTrashed: true, includeTombstones: true) {
             for rec in recordings {
-                state.dirtyRecordings.insert(rec.id)
+                markRecordingDirty(rec.id)
             }
         }
         await reconcileUnsyncedLocalData(includeTombstones: true)
@@ -209,7 +348,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         do {
             let engine = try await ensureEngineStarted()
             await reconcileUnsyncedLocalData()
+            await drainIncomingStaging()
             enqueuePendingChanges(on: engine)
+            if state.isPausedForUserPurge || state.isPausedForAccountMismatch {
+                onStatusChanged(pausedStatus())
+            }
         } catch {
             log.warning("Deferred CloudKit startup: \(error.localizedDescription)")
         }
@@ -217,14 +360,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     /// Persists upload intent BEFORE removing intake/draft directories so a mid-capture crash never strands audio.
     func recordLocalUploadIntent(id: UUID) {
-        state.dirtyRecordings.insert(id)
+        markRecordingDirty(id)
         state.pendingAudioUploads.insert(id)
         persistState()
     }
 
     /// Call when this device originates or Watch-ingests a new recording.
     func markLocalRecordingCreated(id: UUID) async {
-        state.dirtyRecordings.insert(id)
+        markRecordingDirty(id)
         state.pendingAudioUploads.insert(id)
         persistState()
         if let engine {
@@ -235,7 +378,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     /// Call when the user renames, trashes, or restores a recording.
     func markManifestUpdated(id: UUID) async {
-        state.dirtyRecordings.insert(id)
+        markRecordingDirty(id)
         persistState()
         if let engine {
             enqueuePendingChanges(on: engine)
@@ -247,7 +390,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     func markTranscriptCreated(recordingID: UUID, engineID: String) async {
         let safeEngine = RecordingStoreLayout.sanitizeEngineKey(engineID)
         let key = "\(recordingID.uuidString.lowercased())|\(safeEngine)"
-        state.dirtyTranscriptKeys.insert(key)
+        markTranscriptDirty(key)
         let recordName = CloudKitSchema.RecordKind.transcript(recordingID: recordingID, engineKey: safeEngine).recordID.recordName
         state.knownTranscriptNames[recordingID, default: []].insert(recordName)
         persistState()
@@ -262,32 +405,74 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     ///   2. Once `rec-` tombstone is confirmed on CloudKit, delete `audio-` and all known `tx-*` records.
     ///   3. Purge local audio and transcripts into stripped tombstone.
     ///
-    /// When `isAutoExpiry == true`, re-checks cached server state first and aborts if the recording was
-    /// restored live on another device.
-    func requestPermanentPurge(recordingID: UUID, isAutoExpiry: Bool = false) async {
+    /// When `isAutoExpiry == true`, first re-checks the local manifest (which reflects every restore fetched so
+    /// far) and aborts unless the recording is still in Trash past the retention window. The same check runs
+    /// again when the tombstone batch is built, and a fetched restore cancels the purge.
+    /// Returns false when an auto-expiry purge was aborted, either up front or because the sync it triggered
+    /// found the recording restored or re-trashed elsewhere. `syncImmediately: false` only records the durable
+    /// intent (used before a local-first purge while signed out).
+    @discardableResult
+    func requestPermanentPurge(recordingID: UUID, isAutoExpiry: Bool = false, syncImmediately: Bool = true) async -> Bool {
+        cancelledPurges.remove(recordingID)
         if isAutoExpiry {
-            let parentID = CloudKitSchema.RecordKind.recording(recordingID).recordID
-            if let cached = loadCachedServerRecord(parentID),
-               let serverManifest = try? CloudKitSchema.decodeManifest(from: cached),
-               serverManifest.isLive {
-                log.info("Aborted auto-expiry purge for \(recordingID): server shows recording was restored")
-                return
+            let local = try? await repository.loadRecording(id: recordingID)
+            guard let manifest = local?.manifest, Self.isExpiredInTrash(manifest),
+                  let revision = Self.trashRevision(of: manifest) else {
+                log.info("Aborted auto-expiry purge for \(recordingID): no longer an expired Trash item")
+                return false
             }
             state.autoExpiryPurges.insert(recordingID)
+            state.autoExpiryTrashRevisions[recordingID] = revision
         } else {
             state.autoExpiryPurges.remove(recordingID)
+            state.autoExpiryTrashRevisions.removeValue(forKey: recordingID)
         }
         state.pendingPurges.insert(recordingID)
-        state.dirtyRecordings.insert(recordingID)
+        markRecordingDirty(recordingID)
         state.pendingAudioUploads.remove(recordingID)
         // Drop any unsent transcripts for this recording.
-        let prefix = "\(recordingID.uuidString.lowercased())|"
-        state.dirtyTranscriptKeys = state.dirtyTranscriptKeys.filter { !$0.hasPrefix(prefix) }
-        persistState()
+        dropDirtyTranscripts(for: recordingID)
+        let persisted = persistState()
+        // Intent-only callers purge locally next, which is only safe once the intent is durably on disk.
+        guard syncImmediately else { return persisted }
         if let engine {
             enqueuePendingChanges(on: engine)
         }
         _ = await syncNow(sendOnly: false)
+        return cancelledPurges.remove(recordingID) == nil
+    }
+
+    private static func trashRevision(of manifest: RecordingManifest) -> Date? {
+        (manifest.trashedModifiedAt ?? manifest.trashedAt).map(AfterwordJSONCoding.millisecondRounded)
+    }
+
+    /// An auto-expiry purge stays valid only while the recording is still in Trash past the retention window,
+    /// with the same trash edit it was requested for (a restore + re-trash makes a new, recent one).
+    private func isAutoExpiryStillValid(_ id: UUID, for manifest: RecordingManifest) -> Bool {
+        guard let recorded = state.autoExpiryTrashRevisions[id],
+              Self.isExpiredInTrash(manifest),
+              let current = Self.trashRevision(of: manifest) else { return false }
+        return current == recorded
+    }
+
+    /// The tombstone is written on top of the cached server change tag; that tag must describe the same Trash
+    /// state the auto-expiry was requested for (not a restore or re-trash fetched since).
+    private func cachedServerTagMatchesAutoExpiry(_ id: UUID) -> Bool {
+        guard let serverRevision = state.serverTrashRevisions[id] else { return true }
+        return serverRevision == state.autoExpiryTrashRevisions[id]
+    }
+
+    private func cancelAutoExpiryPurge(_ id: UUID, reason: String) {
+        state.pendingPurges.remove(id)
+        state.autoExpiryPurges.remove(id)
+        state.autoExpiryTrashRevisions.removeValue(forKey: id)
+        cancelledPurges.insert(id)
+        log.info("Cancelled auto-expiry purge for \(id): \(reason)")
+    }
+
+    private static func isExpiredInTrash(_ manifest: RecordingManifest, now: Date = Date()) -> Bool {
+        guard manifest.isTrashed, let trashedAt = manifest.trashedAt else { return false }
+        return now.timeIntervalSince(trashedAt) >= trashRetentionInterval
     }
 
     /// Awaits an in-progress sync (so background leases don't return prematurely!) or starts a new one.
@@ -327,6 +512,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         if existing.hasLocalAudio {
             return existing
         }
+        guard !paused, !state.isPausedForUserPurge else {
+            throw SyncEngineError.syncPaused
+        }
+        let confirmationGeneration = state.confirmationGeneration
 
         let recordID = CloudKitSchema.RecordKind.audio(recordingID).recordID
         let tempDestination = stagingDir.appendingPathComponent("ondemand-\(recordingID.uuidString)-\(UUID().uuidString).audio")
@@ -337,30 +526,37 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             operation.desiredKeys = ["file", "audioSHA256"]
             operation.qualityOfService = .userInitiated
 
+            let lock = NSLock()
             var fetchedSHA: String?
             var copyError: Error?
 
             operation.perRecordResultBlock = { _, result in
                 switch result {
                 case .success(let record):
-                    fetchedSHA = record["audioSHA256"] as? String
+                    let sha = record["audioSHA256"] as? String
                     guard let assetURL = (record["file"] as? CKAsset)?.fileURL else {
-                        copyError = CloudKitSchema.SchemaError.missingAsset
+                        lock.lock(); fetchedSHA = sha; copyError = CloudKitSchema.SchemaError.missingAsset; lock.unlock()
                         return
                     }
                     // Synchronously copy CloudKit's ephemeral asset before the callback returns.
+                    var failure: Error?
                     do {
                         try? FileManager.default.removeItem(at: tempDestination)
                         try FileManager.default.copyItem(at: assetURL, to: tempDestination)
                     } catch {
-                        copyError = error
+                        failure = error
                     }
+                    lock.lock(); fetchedSHA = sha; copyError = copyError ?? failure; lock.unlock()
                 case .failure(let error):
-                    copyError = error
+                    lock.lock(); copyError = copyError ?? error; lock.unlock()
                 }
             }
 
             operation.fetchRecordsResultBlock = { result in
+                lock.lock()
+                let copyError = copyError
+                let fetchedSHA = fetchedSHA
+                lock.unlock()
                 if let copyError {
                     continuation.resume(throwing: copyError)
                     return
@@ -391,9 +587,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             )
         }
 
-        // saveRecording validates byte count + streaming SHA-256 before committing.
-        let stored = try await repository.saveRecording(manifest: latest.manifest, audioSourceURL: tempDestination)
-        state.confirmedAudioUploads.insert(recordingID)
+        // Verifies byte count + streaming SHA-256 against the current manifest and attaches the audio without
+        // rewriting the manifest, so a rename/trash made during the download is preserved.
+        let stored = try await repository.attachLocalAudio(id: recordingID, audioSourceURL: tempDestination)
+        // Only confirm if nothing revoked cloud confirmations while downloading.
+        if state.confirmationGeneration == confirmationGeneration, !paused {
+            confirmAudioUpload(recordingID)
+        }
         state.pendingAudioUploads.remove(recordingID)
         persistState()
         onLibraryChanged()
@@ -407,11 +607,12 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         var didCompleteLivePass = false
         repeat {
             needsAnotherSyncPass = false
+            // Report the outcome of the latest pass, not an earlier one.
+            didCompleteLivePass = false
+            quotaExceededDuringPass = false
             guard !paused else {
-                if state.isPausedForUserPurge {
-                    onStatusChanged(.error("iCloud data was deleted; sync is paused to protect local recordings."))
-                }
-                return didCompleteLivePass
+                onStatusChanged(pausedStatus())
+                return false
             }
             onStatusChanged(.syncing)
             do {
@@ -423,10 +624,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 }
 
                 let engine = try await ensureEngineStarted()
+                try await verifyAccountIfNeeded()
                 if !hasReconciledLocalData {
                     await reconcileUnsyncedLocalData()
                 }
                 try await ensureZonesQueued(on: engine)
+                // Learn the server's model for transcripts we only know by cached system fields, so a weaker
+                // model's transcript is never pushed over a stronger one (e.g. after upgrading the app).
+                await resolveUnknownServerTranscriptModels()
                 enqueuePendingChanges(on: engine)
 
                 // Multi-pass send loop: ensures `Recording` -> `AudioFile` (and Mac purge step 1 -> step 2)
@@ -455,14 +660,24 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 if !sendOnly && !paused {
                     try await engine.fetchChanges(.init(scope: .zoneIDs(fetchZones)))
                     await retryPendingRefetches(on: engine)
+                    await drainIncomingStaging()
+                    await verifyPendingAudioConfirmations()
                 }
 
                 if !paused {
                     didCompleteLivePass = true
-                    onStatusChanged(.synced(Date()))
-                    log.info("CloudKit sync pass finished")
+                    if quotaExceededDuringPass || isQuotaBlocked {
+                        onStatusChanged(.quotaExceeded)
+                        log.info("CloudKit sync pass finished with uploads held back (iCloud storage full)")
+                    } else {
+                        onStatusChanged(.synced(Date()))
+                        log.info("CloudKit sync pass finished")
+                    }
+                } else {
+                    onStatusChanged(pausedStatus())
                 }
             } catch let ckError as CKError where ckError.code == .quotaExceeded {
+                beginQuotaBackoff()
                 onStatusChanged(.quotaExceeded)
                 log.error("CloudKit quota exceeded: \(ckError)")
             } catch let ckError as CKError where ckError.code == .notAuthenticated {
@@ -479,6 +694,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// Scans local storage on launch (and after zone resets) so a crash between local commit and
     /// sync-state persistence never permanently strands a recording, audio file, or transcript.
     private func reconcileUnsyncedLocalData(includeTombstones: Bool = false) async {
+        // While paused after an iCloud data purge, nothing on the server can be trusted; `resumeAfterUserPurge()`
+        // clears the flag and reconciles from scratch.
+        guard !state.isPausedForUserPurge else { return }
         hasReconciledLocalData = true
         guard let recordings = try? await repository.listRecordings(includeTrashed: true, includeTombstones: includeTombstones) else {
             return
@@ -488,17 +706,35 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             let parentID = CloudKitSchema.RecordKind.recording(rec.id).recordID
             if rec.manifest.isTombstoned {
                 if !hasCachedServerRecord(parentID) {
-                    state.dirtyRecordings.insert(rec.id)
+                    markRecordingDirty(rec.id)
                     didMutate = true
                 }
                 continue
             }
 
-            // Any local recording with audio that has neither a cached server Recording nor confirmed AudioFile needs upload.
-            if rec.hasLocalAudio && !state.confirmedAudioUploads.contains(rec.id) && !hasCachedServerRecord(parentID) {
-                state.dirtyRecordings.insert(rec.id)
-                state.pendingAudioUploads.insert(rec.id)
+            // A Recording the server has never acknowledged needs (re-)uploading.
+            if !hasCachedServerRecord(parentID) && !state.dirtyRecordings.contains(rec.id) {
+                markRecordingDirty(rec.id)
                 didMutate = true
+            }
+            // Local audio whose AudioFile was never confirmed needs uploading, independent of whether the parent
+            // Recording reached the server (a crash can land between the two saves).
+            // Confirmations recorded under another (or an unknown, pre-upgrade) account don't count.
+            let alreadyConfirmed = state.confirmedAudioUploadsAccount != nil
+                && state.confirmedAudioUploadsAccount == state.accountRecordName
+                && state.confirmedAudioUploads.contains(rec.id)
+            if rec.hasLocalAudio && !alreadyConfirmed {
+                let audioID = CloudKitSchema.RecordKind.audio(rec.id).recordID
+                if hasCachedServerRecord(audioID) {
+                    // Uploaded at some point (cached system fields), but that's history: re-confirm against the
+                    // server (metadata only) before treating it as safe to evict. No re-upload needed meanwhile.
+                    if state.pendingAudioVerifications.insert(rec.id).inserted {
+                        didMutate = true
+                    }
+                } else if !state.pendingAudioUploads.contains(rec.id) {
+                    state.pendingAudioUploads.insert(rec.id)
+                    didMutate = true
+                }
             }
 
             // Both Mac and iPhone transcribe (and rename speakers) locally, so either may hold an unsent transcript.
@@ -506,7 +742,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 let safeEngine = RecordingStoreLayout.sanitizeEngineKey(transcript.engine)
                 let txID = CloudKitSchema.RecordKind.transcript(recordingID: rec.id, engineKey: safeEngine).recordID
                 if !hasCachedServerRecord(txID) {
-                    state.dirtyTranscriptKeys.insert("\(rec.id.uuidString.lowercased())|\(safeEngine)")
+                    markTranscriptDirty("\(rec.id.uuidString.lowercased())|\(safeEngine)")
                     state.knownTranscriptNames[rec.id, default: []].insert(txID.recordName)
                     didMutate = true
                 }
@@ -524,11 +760,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         // Check user record ID when online; tolerate offline creation cleanly if cached account matches.
         if let userID = try? await container.userRecordID().recordName {
             if let savedAccount = state.accountRecordName, savedAccount != userID {
-                paused = true
+                state.isPausedForAccountMismatch = true
+                isAccountVerified = false
+                invalidateAudioConfirmations()
+                recomputePaused()
+                persistState()
                 onStatusChanged(.accountChanged)
                 throw SyncEngineError.accountChanged
             }
             state.accountRecordName = userID
+            isAccountVerified = true
             persistState()
         }
 
@@ -546,6 +787,140 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         return engine
     }
 
+    /// An engine started offline never checked which Apple Account is signed in; check on the first online pass
+    /// so a different account's library is never mixed with this one.
+    private func verifyAccountIfNeeded() async throws {
+        guard !isAccountVerified else { return }
+        let userID = try await container.userRecordID().recordName
+        if let savedAccount = state.accountRecordName, savedAccount != userID {
+            state.isPausedForAccountMismatch = true
+            invalidateAudioConfirmations()
+            recomputePaused()
+            persistState()
+            onStatusChanged(.accountChanged)
+            throw SyncEngineError.accountChanged
+        }
+        state.accountRecordName = userID
+        isAccountVerified = true
+        persistState()
+    }
+
+    // MARK: - Metadata-only lookups (never download assets)
+
+    /// Fetches only `desiredKeys` for the given records (never a `CKAsset`, so this never downloads audio).
+    private func fetchRecordMetadata(
+        _ recordIDs: [CKRecord.ID],
+        desiredKeys: [String]
+    ) async throws -> (found: [CKRecord.ID: CKRecord], missing: Set<CKRecord.ID>) {
+        guard !recordIDs.isEmpty else { return ([:], []) }
+        return try await withCheckedThrowingContinuation { continuation in
+            let operation = CKFetchRecordsOperation(recordIDs: recordIDs)
+            operation.desiredKeys = desiredKeys
+            operation.qualityOfService = .utility
+            let lock = NSLock()
+            var found: [CKRecord.ID: CKRecord] = [:]
+            var missing: Set<CKRecord.ID> = []
+            var firstError: Error?
+            operation.perRecordResultBlock = { recordID, result in
+                lock.lock()
+                defer { lock.unlock() }
+                switch result {
+                case .success(let record):
+                    found[recordID] = record
+                case .failure(let error):
+                    if (error as? CKError)?.code == .unknownItem {
+                        missing.insert(recordID)
+                    } else {
+                        firstError = firstError ?? error
+                    }
+                }
+            }
+            operation.fetchRecordsResultBlock = { result in
+                lock.lock()
+                let records = found
+                let gone = missing
+                let error = firstError
+                lock.unlock()
+                if records.isEmpty, gone.isEmpty, let error {
+                    continuation.resume(throwing: error)
+                } else if case .failure(let opError) = result, records.isEmpty, gone.isEmpty {
+                    continuation.resume(throwing: opError)
+                } else {
+                    continuation.resume(returning: (records, gone))
+                }
+            }
+            container.privateCloudDatabase.add(operation)
+        }
+    }
+
+    /// For dirty transcripts whose server record we know only by cached system fields (e.g. after an app
+    /// upgrade), fetch the server's `model` so the quality guard can run before anything is uploaded.
+    private func resolveUnknownServerTranscriptModels() async {
+        var unknown: [CKRecord.ID] = []
+        for compoundKey in state.dirtyTranscriptKeys {
+            let parts = compoundKey.split(separator: "|", maxSplits: 1)
+            guard parts.count == 2, let uuid = UUID(uuidString: String(parts[0])) else { continue }
+            let recordID = CloudKitSchema.RecordKind.transcript(recordingID: uuid, engineKey: String(parts[1])).recordID
+            if state.serverTranscriptModels[recordID.recordName] == nil, hasCachedServerRecord(recordID) {
+                unknown.append(recordID)
+            }
+        }
+        guard !unknown.isEmpty else { return }
+        do {
+            let (found, missing) = try await fetchRecordMetadata(Array(unknown.prefix(200)), desiredKeys: ["model"])
+            for (recordID, record) in found {
+                // "" = known to have no ranked model.
+                state.serverTranscriptModels[recordID.recordName] = (record["model"] as? String) ?? ""
+            }
+            for recordID in missing {
+                // Gone on the server: upload fresh instead of on top of stale system fields.
+                removeCachedServerRecord(recordID)
+                state.serverTranscriptModels.removeValue(forKey: recordID.recordName)
+            }
+            persistState()
+        } catch {
+            log.warning("Couldn't look up server transcript models; holding lower-quality uploads: \(error.localizedDescription)")
+        }
+    }
+
+    /// Re-confirms (metadata only) AudioFiles this device uploaded in the past, so the iPhone may evict them
+    /// again under the current account. Missing ones are queued for upload.
+    private func verifyPendingAudioConfirmations() async {
+        guard !paused, state.accountRecordName != nil, !state.pendingAudioVerifications.isEmpty else { return }
+        let ids = Array(state.pendingAudioVerifications.prefix(200))
+        let recordIDs = ids.map { CloudKitSchema.RecordKind.audio($0).recordID }
+        let generation = state.confirmationGeneration
+        guard let (found, missing) = try? await fetchRecordMetadata(recordIDs, desiredKeys: ["audioSHA256"]) else {
+            return
+        }
+        for id in ids {
+            // A purge/sign-out/account switch during any await here makes these results meaningless.
+            guard state.confirmationGeneration == generation, !paused else { break }
+            let recordID = CloudKitSchema.RecordKind.audio(id).recordID
+            guard let local = try? await repository.loadRecording(id: id), !local.manifest.isTombstoned else {
+                state.pendingAudioVerifications.remove(id)
+                continue
+            }
+            guard state.confirmationGeneration == generation, !paused else { break }
+            if let record = found[recordID] {
+                if (record["audioSHA256"] as? String)?.lowercased() == local.manifest.audioSHA256 {
+                    confirmAudioUpload(id)
+                } else {
+                    state.pendingAudioVerifications.remove(id)
+                    if local.hasLocalAudio { state.pendingAudioUploads.insert(id) }
+                }
+            } else if missing.contains(recordID) {
+                removeCachedServerRecord(recordID)
+                state.pendingAudioVerifications.remove(id)
+                if local.hasLocalAudio { state.pendingAudioUploads.insert(id) }
+            }
+        }
+        persistState()
+        if let engine {
+            enqueuePendingChanges(on: engine)
+        }
+    }
+
     private func ensureZonesQueued(on engine: CKSyncEngine) async throws {
         let missing = [CloudKitSchema.libraryZoneID, CloudKitSchema.audioZoneID].filter {
             !state.createdZones.contains($0.zoneName)
@@ -557,28 +932,31 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private func enqueuePendingChanges(on engine: CKSyncEngine) {
         guard !paused else { return }
         var desired: [CKSyncEngine.PendingRecordZoneChange] = []
+        let uploadsAllowed = !isQuotaBlocked
 
-        // 1. Dirty Recording metadata (create, title edit, trash, restore, tombstone)
-        for id in state.dirtyRecordings {
-            desired.append(.saveRecord(CloudKitSchema.RecordKind.recording(id).recordID))
-        }
-
-        // 2. Pending AudioFile uploads — ONLY once parent Recording is confirmed on server (cached system fields)
-        for id in state.pendingAudioUploads {
-            let parentID = CloudKitSchema.RecordKind.recording(id).recordID
-            if !state.dirtyRecordings.contains(id), hasCachedServerRecord(parentID) {
-                desired.append(.saveRecord(CloudKitSchema.RecordKind.audio(id).recordID))
+        if uploadsAllowed {
+            // 1. Dirty Recording metadata (create, title edit, trash, restore, tombstone)
+            for id in state.dirtyRecordings {
+                desired.append(.saveRecord(CloudKitSchema.RecordKind.recording(id).recordID))
             }
-        }
 
-        // 3. Pending per-engine Transcript uploads — ONLY once parent Recording is confirmed on server
-        for compoundKey in state.dirtyTranscriptKeys {
-            let parts = compoundKey.split(separator: "|", maxSplits: 1)
-            guard parts.count == 2, let uuid = UUID(uuidString: String(parts[0])) else { continue }
-            let engineKey = String(parts[1])
-            let parentID = CloudKitSchema.RecordKind.recording(uuid).recordID
-            if hasCachedServerRecord(parentID) {
-                desired.append(.saveRecord(CloudKitSchema.RecordKind.transcript(recordingID: uuid, engineKey: engineKey).recordID))
+            // 2. Pending AudioFile uploads — ONLY once parent Recording is confirmed on server (cached system fields)
+            for id in state.pendingAudioUploads {
+                let parentID = CloudKitSchema.RecordKind.recording(id).recordID
+                if !state.dirtyRecordings.contains(id), hasCachedServerRecord(parentID) {
+                    desired.append(.saveRecord(CloudKitSchema.RecordKind.audio(id).recordID))
+                }
+            }
+
+            // 3. Pending per-engine Transcript uploads — ONLY once parent Recording is confirmed and settled on server
+            for compoundKey in state.dirtyTranscriptKeys {
+                let parts = compoundKey.split(separator: "|", maxSplits: 1)
+                guard parts.count == 2, let uuid = UUID(uuidString: String(parts[0])) else { continue }
+                let engineKey = String(parts[1])
+                let parentID = CloudKitSchema.RecordKind.recording(uuid).recordID
+                if !state.dirtyRecordings.contains(uuid), hasCachedServerRecord(parentID) {
+                    desired.append(.saveRecord(CloudKitSchema.RecordKind.transcript(recordingID: uuid, engineKey: engineKey).recordID))
+                }
             }
         }
 
@@ -587,7 +965,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             let parts = entry.split(separator: "|", maxSplits: 1)
             guard parts.count == 2 else { continue }
             let zoneID = CKRecordZone.ID(zoneName: String(parts[0]))
-            desired.append(.deleteRecord(CKRecord.ID(recordName: String(parts[1]), zoneID: zoneID)))
+            let recordID = CKRecord.ID(recordName: String(parts[1]), zoneID: zoneID)
+            if let kind = CloudKitSchema.RecordKind(recordID: recordID),
+               !state.confirmedServerTombstones.contains(kind.recordingID) {
+                // Waits (kept in `pendingStrayDeletes`) until the parent's tombstone is confirmed on the server.
+                continue
+            }
+            desired.append(.deleteRecord(recordID))
         }
 
         let existing = Set(engine.state.pendingRecordZoneChanges)
@@ -626,6 +1010,19 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         for change in ordered {
             switch change {
             case .deleteRecord(let recordID):
+                if let kind = CloudKitSchema.RecordKind(recordID: recordID) {
+                    switch kind {
+                    case .audio(let id), .transcript(let id, _):
+                        // Child records are only ever deleted under a server-confirmed tombstone, including
+                        // deletes queued by older builds.
+                        guard state.confirmedServerTombstones.contains(id) else {
+                            syncEngine.state.remove(pendingRecordZoneChanges: [change])
+                            continue
+                        }
+                    case .recording:
+                        break
+                    }
+                }
                 recordIDsToDelete.append(recordID)
 
             case .saveRecord(let recordID):
@@ -636,14 +1033,26 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 if case .audio = kind, audioCountInBatch >= 1 {
                     continue
                 }
+                if isQuotaBlocked {
+                    // Hold uploads while iCloud is full; deletes in this batch still free space.
+                    continue
+                }
                 do {
                     guard let local = try await repository.loadRecording(id: kind.recordingID) else {
+                        // Gone locally (never committed or removed): drop all sync intent so it isn't re-queued forever.
                         syncEngine.state.remove(pendingRecordZoneChanges: [change])
+                        pruneSyncState(forMissingRecording: kind.recordingID)
                         continue
                     }
 
                     switch kind {
                     case .recording(let id):
+                        if state.autoExpiryPurges.contains(id),
+                           !isAutoExpiryStillValid(id, for: local.manifest) || !cachedServerTagMatchesAutoExpiry(id) {
+                            // Restored, or restored and trashed again, since auto-expiry was requested: never
+                            // tombstone it.
+                            cancelAutoExpiryPurge(id, reason: "recording is no longer the expired Trash item")
+                        }
                         let manifestToSave: RecordingManifest
                         if state.pendingPurges.contains(id) && !local.manifest.isTombstoned {
                             manifestToSave = local.manifest.strippedTombstone(deletedAt: Date())
@@ -652,6 +1061,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         }
                         let base = loadCachedServerRecord(recordID)
                         let record = CloudKitSchema.apply(manifest: manifestToSave, to: base)
+                        sentRecordingGeneration[id] = recordingEditGeneration[id, default: 0]
                         recordsToSave.append(record)
 
                     case .audio(let id):
@@ -666,15 +1076,33 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         audioCountInBatch += 1
 
                     case .transcript(let id, let engineKey):
+                        let compound = "\(id.uuidString.lowercased())|\(engineKey)"
                         guard !local.manifest.isTombstoned, !state.pendingPurges.contains(id),
                               let transcript = local.transcriptsByEngine.values.first(where: {
                                   RecordingStoreLayout.sanitizeEngineKey($0.engine) == engineKey
                               }) else {
-                            let compound = "\(id.uuidString.lowercased())|\(engineKey)"
                             state.dirtyTranscriptKeys.remove(compound)
                             syncEngine.state.remove(pendingRecordZoneChanges: [change])
                             continue
                         }
+                        if state.serverTranscriptModels[recordID.recordName] == nil,
+                           hasCachedServerRecord(recordID),
+                           TranscriptModelQuality.rank(engine: engineKey, model: transcript.model) != nil {
+                            // The server's model is unknown (lookup pending or failed): don't risk overwriting a
+                            // stronger transcript. It stays queued until the next pass resolves the model.
+                            continue
+                        }
+                        if let serverModel = state.serverTranscriptModels[recordID.recordName],
+                           Self.isLowerQuality(localModel: transcript.model, than: serverModel, engine: transcript.engine) {
+                            // Never replace a higher-quality transcript (e.g. the Mac's Large v3 Turbo) with a
+                            // lower-quality one (e.g. iPhone Compact). The local copy stays on this device.
+                            state.dirtyTranscriptKeys.remove(compound)
+                            syncEngine.state.remove(pendingRecordZoneChanges: [change])
+                            cleanupTranscriptStagingFile(recordingID: id, engineKey: engineKey)
+                            log.info("Kept higher-quality CloudKit Transcript \(id) (\(serverModel)) over local \(transcript.model ?? "unknown")")
+                            continue
+                        }
+                        sentTranscriptGeneration[compound] = transcriptEditGeneration[compound, default: 0]
                         let assetURL = stagingDir.appendingPathComponent("upload-\(id.uuidString.lowercased())-\(engineKey).json.gz")
                         let base = loadCachedServerRecord(recordID)
                         let record = try CloudKitSchema.makeTranscriptRecord(
@@ -713,6 +1141,12 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         case .accountChange(let change):
             await handleAccountChange(change, syncEngine: syncEngine)
             return
+        case .stateUpdate(let update):
+            // Always persist the engine's latest serialization, even while paused, so a relaunch never
+            // replays changes the engine has already processed.
+            state.engineState = update.stateSerialization
+            persistState()
+            return
         default:
             break
         }
@@ -720,17 +1154,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         guard !paused else { return }
 
         switch event {
-        case .stateUpdate(let update):
-            state.engineState = update.stateSerialization
-            persistState()
-
         case .fetchedDatabaseChanges(let result):
             var didResetZone = false
             for deletion in result.deletions {
                 if deletion.reason == .purged {
-                    paused = true
                     state.isPausedForUserPurge = true
-                    onStatusChanged(.error("iCloud data was purged; sync paused to protect local recordings."))
+                    recomputePaused()
+                    // The cloud copies are gone: nothing local may be evicted on the assumption it's in iCloud.
+                    invalidateAudioConfirmations()
+                    state.pendingAudioVerifications.removeAll()
+                    onStatusChanged(pausedStatus())
                     log.warning("CloudKit zone \(deletion.zoneID.zoneName) was purged by user; pausing sync")
                 } else {
                     state.createdZones.remove(deletion.zoneID.zoneName)
@@ -741,7 +1174,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             }
             if didResetZone && !paused {
                 clearServerRecordCache()
-                state.confirmedAudioUploads.removeAll()
+                invalidateAudioConfirmations()
+                state.pendingAudioVerifications.removeAll()
+                state.confirmedServerTombstones.removeAll()
+                state.serverTranscriptModels.removeAll()
                 await reconcileUnsyncedLocalData(includeTombstones: true)
                 enqueuePendingChanges(on: syncEngine)
             }
@@ -758,10 +1194,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
         case .fetchedRecordZoneChanges(let result):
             var changed = false
+            var removedIDs: Set<UUID> = []
             for modification in result.modifications {
                 let recordID = modification.record.recordID
                 do {
-                    try await acceptFetchedRecord(modification.record, syncEngine: syncEngine)
+                    if let removedID = try await acceptFetchedRecord(modification.record, syncEngine: syncEngine) {
+                        removedIDs.insert(removedID)
+                    }
                     state.pendingRefetches.removeValue(forKey: Self.refetchToken(recordID))
                     changed = true
                 } catch {
@@ -769,27 +1208,43 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 }
             }
             for deletion in result.deletions {
-                if case .recording(let id) = CloudKitSchema.RecordKind(recordID: deletion.recordID) {
+                removeCachedServerRecord(deletion.recordID)
+                switch CloudKitSchema.RecordKind(recordID: deletion.recordID) {
+                case .recording(let id):
                     log.warning("Unexpected server deletion of Recording \(id); tombstoning locally and re-uploading tombstone")
-                    removeCachedServerRecord(deletion.recordID)
                     if (try? await repository.purgeToTombstone(id: id)) != nil {
                         // Re-create the server tombstone so late writers (stale devices, Watch retries via a
                         // reinstalled iPhone) cannot resurrect this UUID (Invariant #4).
-                        state.dirtyRecordings.insert(id)
+                        markRecordingDirty(id)
                         state.pendingAudioUploads.remove(id)
-                        let prefix = "\(id.uuidString.lowercased())|"
-                        state.dirtyTranscriptKeys = state.dirtyTranscriptKeys.filter { !$0.hasPrefix(prefix) }
+                        state.confirmedAudioUploads.remove(id)
+                        dropDirtyTranscripts(for: id)
                     }
                     cleanupIncomingStaging(for: id)
+                    removedIDs.insert(id)
                     changed = true
-                } else {
-                    removeCachedServerRecord(deletion.recordID)
+                case .audio(let id):
+                    // The cloud copy is gone: never evict local audio on the assumption it can be re-downloaded,
+                    // and re-upload it if this device still holds a live recording's audio.
+                    state.confirmedAudioUploads.remove(id)
+                    state.pendingAudioVerifications.remove(id)
+                    if let local = try? await repository.loadRecording(id: id),
+                       !local.manifest.isTombstoned, !state.pendingPurges.contains(id), local.hasLocalAudio {
+                        state.pendingAudioUploads.insert(id)
+                    }
+                case .transcript:
+                    state.serverTranscriptModels.removeValue(forKey: deletion.recordID.recordName)
+                case nil:
+                    break
                 }
             }
+            persistStateAndFlushServerRecords()
             enqueuePendingChanges(on: syncEngine)
-            persistState()
             if changed {
                 onLibraryChanged()
+            }
+            if !removedIDs.isEmpty {
+                onRecordingsRemoved?(removedIDs)
             }
 
         case .sentRecordZoneChanges(let result):
@@ -810,24 +1265,48 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private func handleAccountChange(_ change: CKSyncEngine.Event.AccountChange, syncEngine: CKSyncEngine) async {
         switch change.changeType {
         case .signIn(let user):
+            isSignedOut = false
             if state.accountRecordName == nil || state.accountRecordName == user.recordName {
                 state.accountRecordName = user.recordName
-                // A user-initiated iCloud purge stays paused until `resumeAfterUserPurge()`.
-                paused = state.isPausedForUserPurge
+                isAccountVerified = true
+                // Back on this library's account: only an account mismatch is lifted here. A user-initiated
+                // iCloud purge stays paused until `resumeAfterUserPurge()`.
+                state.isPausedForAccountMismatch = false
+                recomputePaused()
+                // Re-derive what the server holds for this account before relying on it again.
+                hasReconciledLocalData = false
                 persistState()
-                onStatusChanged(.idle)
-                log.info("CloudKit signed in with matching account; sync active")
+                if paused {
+                    onStatusChanged(pausedStatus())
+                    log.info("CloudKit signed in with matching account; still paused after iCloud data purge")
+                } else {
+                    onStatusChanged(.idle)
+                    log.info("CloudKit signed in with matching account; sync active")
+                }
             } else {
-                paused = true
+                state.isPausedForAccountMismatch = true
+                isAccountVerified = false
+                invalidateAudioConfirmations()
+                recomputePaused()
+                persistState()
                 onStatusChanged(.accountChanged)
                 log.warning("CloudKit signed into a different Apple Account; sync paused and local data preserved")
             }
         case .signOut:
-            paused = true
-            onStatusChanged(.noAccount)
+            isSignedOut = true
+            isAccountVerified = false
+            // While signed out nothing can be re-downloaded, so no local audio may be evicted.
+            invalidateAudioConfirmations()
+            recomputePaused()
+            persistState()
+            onStatusChanged(pausedStatus())
             log.info("CloudKit signed out; sync paused and local data preserved")
         case .switchAccounts:
-            paused = true
+            state.isPausedForAccountMismatch = true
+            isAccountVerified = false
+            invalidateAudioConfirmations()
+            recomputePaused()
+            persistState()
             syncEngine.state.remove(pendingRecordZoneChanges: syncEngine.state.pendingRecordZoneChanges)
             syncEngine.state.remove(pendingDatabaseChanges: syncEngine.state.pendingDatabaseChanges)
             onStatusChanged(.accountChanged)
@@ -844,28 +1323,55 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         var libraryUpdated = false
 
         for saved in result.savedRecords {
-            cacheServerRecord(saved)
+            queueServerRecordCache(saved)
             guard let kind = CloudKitSchema.RecordKind(recordID: saved.recordID) else { continue }
             switch kind {
             case .recording(let id):
-                state.dirtyRecordings.remove(id)
+                let savedTombstone = saved["deletedAt"] as? Date != nil
+                if savedTombstone {
+                    state.confirmedServerTombstones.insert(id)
+                }
                 if state.pendingPurges.contains(id) {
-                    // Purge step 1 confirmed on server! Now enqueue step 2 (delete audio- & known tx-*) and step 3 (local purge).
-                    await enqueuePurgeStepTwoAndPurgeLocally(recordingID: id)
-                    libraryUpdated = true
+                    if savedTombstone {
+                        // Purge step 1 confirmed: the server record carries `deletedAt`. Now enqueue step 2
+                        // (delete audio- & known tx-*) and step 3 (local purge).
+                        state.dirtyRecordings.remove(id)
+                        await enqueuePurgeStepTwoAndPurgeLocally(recordingID: id)
+                        libraryUpdated = true
+                    } else {
+                        // An older in-flight save (e.g. the Trash before Delete Now) was acknowledged; the
+                        // tombstone itself still has to reach the server before anything is deleted.
+                        markRecordingDirty(id)
+                    }
+                } else if sentRecordingGeneration[id] == nil
+                            || sentRecordingGeneration[id] == recordingEditGeneration[id, default: 0] {
+                    state.dirtyRecordings.remove(id)
+                    if savedTombstone {
+                        // A re-uploaded tombstone (e.g. after a zone reset) is now on the server: its children
+                        // can go.
+                        enqueueStrayDeletes(forTombstoned: id)
+                    }
+                } else {
+                    log.info("Kept Recording \(id) dirty: a newer local edit was made after this save was sent")
                 }
                 log.info("CloudKit saved Recording \(id)")
 
             case .audio(let id):
                 state.pendingAudioUploads.remove(id)
-                state.confirmedAudioUploads.insert(id)
+                confirmAudioUpload(id)
                 log.info("CloudKit confirmed AudioFile \(id)")
 
             case .transcript(let id, let engineKey):
                 let compound = "\(id.uuidString.lowercased())|\(engineKey)"
-                state.dirtyTranscriptKeys.remove(compound)
+                if sentTranscriptGeneration[compound] == nil
+                    || sentTranscriptGeneration[compound] == transcriptEditGeneration[compound, default: 0] {
+                    state.dirtyTranscriptKeys.remove(compound)
+                    cleanupTranscriptStagingFile(recordingID: id, engineKey: engineKey)
+                }
+                if let model = saved["model"] as? String {
+                    state.serverTranscriptModels[saved.recordID.recordName] = model
+                }
                 state.knownTranscriptNames[id, default: []].insert(saved.recordID.recordName)
-                cleanupTranscriptStagingFile(recordingID: id, engineKey: engineKey)
                 log.info("CloudKit saved Transcript \(id) (\(engineKey))")
             }
         }
@@ -874,102 +1380,129 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             removeCachedServerRecord(deletedID)
             let token = "\(deletedID.zoneID.zoneName)|\(deletedID.recordName)"
             state.pendingStrayDeletes.remove(token)
+            state.serverTranscriptModels.removeValue(forKey: deletedID.recordName)
             if case .transcript(let id, _) = CloudKitSchema.RecordKind(recordID: deletedID) {
                 state.knownTranscriptNames[id]?.remove(deletedID.recordName)
             }
             log.info("CloudKit deleted \(deletedID.recordName)")
         }
 
+        var removedIDs: Set<UUID> = []
         for failure in result.failedRecordSaves {
-            await handleFailedSave(failure, syncEngine: syncEngine)
+            if let removedID = await handleFailedSave(failure, syncEngine: syncEngine) {
+                removedIDs.insert(removedID)
+            }
             libraryUpdated = true
         }
 
         for (recordID, error) in result.failedRecordDeletes {
-            if error.code == .unknownItem {
-                // Already deleted on server — treat as complete.
+            if error.code == .unknownItem || error.code == .zoneNotFound {
+                // Already deleted on server (or its whole zone is gone) — treat as complete.
                 let token = "\(recordID.zoneID.zoneName)|\(recordID.recordName)"
                 state.pendingStrayDeletes.remove(token)
+                removeCachedServerRecord(recordID)
             } else {
                 log.warning("CloudKit delete failed for \(recordID.recordName): \(error.code)")
             }
         }
 
+        persistStateAndFlushServerRecords()
         enqueuePendingChanges(on: syncEngine)
-        persistState()
         if libraryUpdated {
             onLibraryChanged()
         }
+        if !removedIDs.isEmpty {
+            onRecordingsRemoved?(removedIDs)
+        }
     }
 
+    /// Returns the recording ID when a merge with the server moved a live recording to Trash or tombstoned it.
     private func handleFailedSave(
         _ failure: CKSyncEngine.Event.SentRecordZoneChanges.FailedRecordSave,
         syncEngine: CKSyncEngine
-    ) async {
+    ) async -> UUID? {
         let recordID = failure.record.recordID
         let code = failure.error.code
 
         switch code {
         case .serverRecordChanged:
             guard let serverRecord = failure.error.serverRecord,
-                  let kind = CloudKitSchema.RecordKind(recordID: recordID) else { return }
-            cacheServerRecord(serverRecord)
+                  let kind = CloudKitSchema.RecordKind(recordID: recordID) else { return nil }
+            queueServerRecordCache(serverRecord)
 
             switch kind {
             case .recording(let id):
                 guard let serverManifest = try? CloudKitSchema.decodeManifest(from: serverRecord),
-                      let local = try? await repository.loadRecording(id: id) else { return }
+                      (try? await repository.loadRecording(id: id)) != nil else { return nil }
+                if serverManifest.isTombstoned {
+                    state.confirmedServerTombstones.insert(id)
+                }
 
                 // If this recording is awaiting permanent purge, never silently drop it from dirtyRecordings!
                 if state.pendingPurges.contains(id) {
                     if serverManifest.isTombstoned {
                         state.dirtyRecordings.remove(id)
                         await enqueuePurgeStepTwoAndPurgeLocally(recordingID: id)
-                    } else if state.autoExpiryPurges.contains(id) && serverManifest.isLive {
-                        // Restored on another device before auto-expiry finished: honor the restore and cancel purge.
-                        state.pendingPurges.remove(id)
-                        state.autoExpiryPurges.remove(id)
-                        state.dirtyRecordings.remove(id)
-                        try? await repository.saveManifestOnly(serverManifest)
-                        log.info("Cancelled auto-expiry purge for \(id) after server restore")
-                    } else {
-                        // Explicit user Delete Now (or still trashed on server): retry tombstone save on fresh change tag.
-                        state.dirtyRecordings.insert(id)
+                        return nil
                     }
-                    return
+                    if state.autoExpiryPurges.contains(id), !isAutoExpiryStillValid(id, for: serverManifest) {
+                        // Restored (or restored and re-trashed) on another device since auto-expiry was requested:
+                        // honor the server's state and cancel the purge instead of retrying on its fresh tag.
+                        cancelAutoExpiryPurge(id, reason: "the server copy was restored or trashed again")
+                        _ = try? await repository.mergeRemoteManifest(serverManifest)
+                        state.dirtyRecordings.remove(id)
+                        return nil
+                    }
+                    // Explicit user Delete Now (or the same expired Trash item): retry the tombstone on the fresh tag.
+                    markRecordingDirty(id)
+                    return nil
                 }
 
-                let merged = RecordingManifest.merge(local: local.manifest, server: serverManifest)
+                guard let (merged, becameRemoved) = try? await repository.mergeRemoteManifest(serverManifest) else {
+                    // Couldn't apply locally (disk): keep it dirty so the next pass retries the merge.
+                    markRecordingDirty(id)
+                    return nil
+                }
                 if merged.isTombstoned {
-                    _ = try? await repository.purgeToTombstone(id: id, at: merged.deletedAt ?? Date())
                     state.pendingAudioUploads.remove(id)
+                    state.confirmedAudioUploads.remove(id)
                     if serverManifest.isTombstoned {
                         state.dirtyRecordings.remove(id)
                     } else {
-                        state.dirtyRecordings.insert(id)
+                        markRecordingDirty(id)
                     }
                 } else {
-                    try? await repository.saveManifestOnly(merged)
-                    if merged == serverManifest {
+                    if Self.equivalentManifests(merged, serverManifest) {
                         state.dirtyRecordings.remove(id)
                     } else {
-                        state.dirtyRecordings.insert(id)
+                        markRecordingDirty(id)
                     }
                 }
+                return becameRemoved ? id : nil
 
             case .audio(let id):
                 if serverRecord["audioSHA256"] as? String == failure.record["audioSHA256"] as? String {
                     state.pendingAudioUploads.remove(id)
-                    state.confirmedAudioUploads.insert(id)
+                    confirmAudioUpload(id)
                 }
 
             case .transcript(let id, let engineKey):
                 let serverCompleted = serverRecord["completedAt"] as? Date ?? .distantPast
                 let localCompleted = failure.record["completedAt"] as? Date ?? .distantPast
+                let serverModel = serverRecord["model"] as? String
+                let localModel = failure.record["model"] as? String
+                let engine = failure.record["engine"] as? String ?? engineKey
                 let compound = "\(id.uuidString.lowercased())|\(engineKey)"
-                if localCompleted > serverCompleted {
+                if let serverModel {
+                    state.serverTranscriptModels[recordID.recordName] = serverModel
+                }
+                if Self.transcriptWins(
+                    localModel: localModel, localCompletedAt: localCompleted,
+                    over: serverModel, remoteCompletedAt: serverCompleted,
+                    engine: engine
+                ) {
                     // Re-enqueue on top of the updated server change tag.
-                    state.dirtyTranscriptKeys.insert(compound)
+                    markTranscriptDirty(compound)
                 } else {
                     state.dirtyTranscriptKeys.remove(compound)
                     cleanupTranscriptStagingFile(recordingID: id, engineKey: engineKey)
@@ -982,15 +1515,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             if let kind = CloudKitSchema.RecordKind(recordID: recordID) {
                 switch kind {
                 case .recording(let id):
-                    state.dirtyRecordings.insert(id)
+                    markRecordingDirty(id)
                 case .audio(let id), .transcript(let id, _):
                     if let local = try? await repository.loadRecording(id: id), local.manifest.isTombstoned {
                         state.pendingAudioUploads.remove(id)
-                        let prefix = "\(id.uuidString.lowercased())|"
-                        state.dirtyTranscriptKeys = state.dirtyTranscriptKeys.filter { !$0.hasPrefix(prefix) }
+                        dropDirtyTranscripts(for: id)
                     } else {
                         // Ensure parent Recording exists before retrying child.
-                        state.dirtyRecordings.insert(id)
+                        markRecordingDirty(id)
                     }
                 }
             }
@@ -1001,65 +1533,87 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             syncEngine.state.add(pendingRecordZoneChanges: [.saveRecord(recordID)])
 
         case .quotaExceeded:
+            beginQuotaBackoff()
             onStatusChanged(.quotaExceeded)
-            log.error("CloudKit quotaExceeded saving \(recordID.recordName); retaining locally")
+            log.error("CloudKit quotaExceeded saving \(recordID.recordName); retaining locally and holding uploads")
 
         default:
             log.warning("CloudKit save failed for \(recordID.recordName): \(code.rawValue) \(failure.error.localizedDescription)")
         }
+        return nil
     }
 
-    private func acceptFetchedRecord(_ record: CKRecord, syncEngine: CKSyncEngine) async throws {
+    /// Applies a fetched record, then caches its system fields (only once the local apply succeeded, so a
+    /// failed apply is re-fetched instead of being masked by a fresh change tag). Returns the recording ID when
+    /// the remote change moved a live recording to Trash or tombstoned it.
+    private func acceptFetchedRecord(_ record: CKRecord, syncEngine: CKSyncEngine) async throws -> UUID? {
         guard fetchZones.contains(record.recordID.zoneID),
               let kind = CloudKitSchema.RecordKind(recordID: record.recordID),
               kind.recordType == record.recordType else {
-            return
+            return nil
         }
+        let removedID = try await applyFetchedRecord(record, kind: kind)
+        queueServerRecordCache(record)
+        return removedID
+    }
 
-        cacheServerRecord(record)
-
+    private func applyFetchedRecord(_ record: CKRecord, kind: CloudKitSchema.RecordKind) async throws -> UUID? {
         switch kind {
         case .recording(let id):
             let serverManifest = try CloudKitSchema.decodeManifest(from: record)
-            if let local = try await repository.loadRecording(id: id) {
-                let merged = RecordingManifest.merge(local: local.manifest, server: serverManifest)
-                if merged.isTombstoned {
-                    _ = try await repository.purgeToTombstone(id: id, at: merged.deletedAt ?? Date())
-                    state.pendingAudioUploads.remove(id)
-                    cleanupIncomingStaging(for: id)
-                    if !serverManifest.isTombstoned {
-                        state.dirtyRecordings.insert(id)
-                    }
-                } else {
-                    try await repository.saveManifestOnly(merged)
-                    if merged != serverManifest {
-                        state.dirtyRecordings.insert(id)
-                    }
+            // Read-merge-write happens in one repository actor turn, so a local rename or trash can't land in
+            // between and be overwritten by the older value.
+            let (merged, becameRemoved) = try await repository.mergeRemoteManifest(serverManifest)
+            let removedID: UUID? = becameRemoved ? id : nil
+            if serverManifest.isTombstoned {
+                state.confirmedServerTombstones.insert(id)
+            }
+            if merged.isTombstoned {
+                state.pendingAudioUploads.remove(id)
+                state.confirmedAudioUploads.remove(id)
+                cleanupIncomingStaging(for: id)
+                if !serverManifest.isTombstoned {
+                    // Only our local tombstone exists so far: upload it; children wait until it's confirmed.
+                    markRecordingDirty(id)
+                } else if role == .mac {
+                    // The server tombstone is confirmed: self-clean children the purging device may not have
+                    // deleted (it could have died between the tombstone and step 2). Re-deleting is harmless.
+                    enqueueStrayDeletes(forTombstoned: id)
                 }
             } else {
-                try await repository.saveManifestOnly(serverManifest)
+                if !Self.equivalentManifests(merged, serverManifest) {
+                    markRecordingDirty(id)
+                }
+                if state.autoExpiryPurges.contains(id), !isAutoExpiryStillValid(id, for: merged) {
+                    // A restore (or restore + re-trash) fetched from another device beats a pending auto-expiry.
+                    cancelAutoExpiryPurge(id, reason: "a restore was fetched from another device")
+                }
             }
 
             // Reconcile any audio or transcript records that arrived before `Recording`!
             await applyStagedChildrenIfReady(recordingID: id)
+            return removedID
 
         case .audio(let id):
-            state.confirmedAudioUploads.insert(id)
+            confirmAudioUpload(id)
             state.pendingAudioUploads.remove(id)
 
             if let local = try await repository.loadRecording(id: id) {
                 if local.manifest.isTombstoned {
-                    // Self-cleaning: Mac deletes stray AudioFile for tombstoned recording.
-                    if role == .mac {
-                        enqueueStrayDelete(record.recordID)
+                    // Self-cleaning, but only once the server's parent tombstone is confirmed; until then make
+                    // sure our tombstone is uploaded (the delete follows its acknowledgment).
+                    if state.confirmedServerTombstones.contains(id) {
+                        if role == .mac { enqueueStrayDelete(record.recordID) }
+                    } else {
+                        markRecordingDirty(id)
                     }
-                    return
+                    return nil
                 }
                 // Cheap skip on changeTokenExpired re-delivery if matching audio is already stored.
                 if local.hasLocalAudio,
                    let remoteSHA = record["audioSHA256"] as? String,
                    remoteSHA.lowercased() == local.manifest.audioSHA256 {
-                    return
+                    return nil
                 }
             }
 
@@ -1072,13 +1626,21 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             try FileManager.default.copyItem(at: assetURL, to: stagedURL)
 
             await applyStagedChildrenIfReady(recordingID: id)
+            return nil
 
         case .transcript(let id, let engineKey):
             state.knownTranscriptNames[id, default: []].insert(record.recordID.recordName)
+            if let model = record["model"] as? String {
+                state.serverTranscriptModels[record.recordID.recordName] = model
+            }
 
             if let local = try await repository.loadRecording(id: id), local.manifest.isTombstoned {
-                enqueueStrayDelete(record.recordID)
-                return
+                if state.confirmedServerTombstones.contains(id) {
+                    enqueueStrayDelete(record.recordID)
+                } else {
+                    markRecordingDirty(id)
+                }
+                return nil
             }
 
             guard let assetURL = (record["file"] as? CKAsset)?.fileURL else {
@@ -1090,6 +1652,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             try FileManager.default.copyItem(at: assetURL, to: stagedURL)
 
             await applyStagedChildrenIfReady(recordingID: id)
+            return nil
         }
     }
 
@@ -1106,7 +1669,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         let audioStaged = incomingAudioStagingURL(for: recordingID)
         if role == .mac, fm.fileExists(atPath: audioStaged.path) {
             do {
-                _ = try await repository.saveRecording(manifest: stored.manifest, audioSourceURL: audioStaged)
+                _ = try await repository.attachLocalAudio(id: recordingID, audioSourceURL: audioStaged)
                 try? fm.removeItem(at: audioStaged)
                 log.info("Mac verified and committed CloudKit AudioFile \(recordingID)")
             } catch let repoError as RecordingRepositoryError {
@@ -1123,20 +1686,17 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         if let files = try? fm.contentsOfDirectory(at: txDir, includingPropertiesForKeys: nil) {
             for file in files {
                 do {
-                    let transcript = try CloudKitSchema.decodeTranscript(from: file, expectedRecordingID: recordingID)
-                    if let existing = stored.transcriptsByEngine[transcript.engine],
-                       existing.completedAt > transcript.completedAt {
-                        // A newer local transcript (re-transcription or speaker rename) wins; make sure it
-                        // gets pushed so the server converges on it instead of overwriting it locally.
-                        let safeEngine = RecordingStoreLayout.sanitizeEngineKey(transcript.engine)
-                        state.dirtyTranscriptKeys.insert("\(recordingID.uuidString.lowercased())|\(safeEngine)")
-                        try? fm.removeItem(at: file)
-                        log.info("Kept newer local Transcript \(recordingID) (\(transcript.engine)) over older CloudKit copy")
-                        continue
+                    let incoming = try CloudKitSchema.decodeTranscript(from: file, expectedRecordingID: recordingID)
+                    let safeEngine = RecordingStoreLayout.sanitizeEngineKey(incoming.engine)
+                    let compound = "\(recordingID.uuidString.lowercased())|\(safeEngine)"
+                    // Quality comparison, per-speaker name merge, and write happen in one repository actor turn,
+                    // so a local re-transcription or speaker reset saved concurrently can't be clobbered.
+                    let (storedTranscript, needsUpload) = try await repository.mergeRemoteTranscript(incoming)
+                    if needsUpload {
+                        markTranscriptDirty(compound)
                     }
-                    try await repository.saveTranscript(transcript, allowTrashed: true)
                     try? fm.removeItem(at: file)
-                    log.info("Committed CloudKit Transcript \(recordingID) (\(transcript.engine))")
+                    log.info("Applied CloudKit Transcript \(recordingID) (\(storedTranscript.engine))\(needsUpload ? "; local copy kept and queued for upload" : "")")
                 } catch is CloudKitSchema.SchemaError, is DecodingError {
                     log.error("Dropped malformed incoming Transcript \(file.lastPathComponent)")
                     try? fm.removeItem(at: file)
@@ -1169,12 +1729,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             cleanupIncomingStaging(for: recordingID)
             state.pendingPurges.remove(recordingID)
             state.autoExpiryPurges.remove(recordingID)
+            state.autoExpiryTrashRevisions.removeValue(forKey: recordingID)
             state.pendingAudioUploads.remove(recordingID)
             log.info("Completed Mac purge step 1->2->3 for \(recordingID)")
         } catch RecordingRepositoryError.recordingNotFound {
             cleanupIncomingStaging(for: recordingID)
             state.pendingPurges.remove(recordingID)
             state.autoExpiryPurges.remove(recordingID)
+            state.autoExpiryTrashRevisions.removeValue(forKey: recordingID)
             state.pendingAudioUploads.remove(recordingID)
         } catch {
             log.error("Local purge failed for \(recordingID); keeping pendingPurges for retry: \(error)")
@@ -1185,6 +1747,125 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         let token = "\(recordID.zoneID.zoneName)|\(recordID.recordName)"
         state.pendingStrayDeletes.insert(token)
     }
+
+    private func enqueueStrayDeletes(forTombstoned recordingID: UUID) {
+        enqueueStrayDelete(CloudKitSchema.RecordKind.audio(recordingID).recordID)
+        for name in state.knownTranscriptNames[recordingID] ?? [] {
+            enqueueStrayDelete(CKRecord.ID(recordName: name, zoneID: CloudKitSchema.libraryZoneID))
+        }
+    }
+
+    // MARK: - Dirty-state bookkeeping
+
+    private func markRecordingDirty(_ id: UUID) {
+        state.dirtyRecordings.insert(id)
+        recordingEditGeneration[id, default: 0] += 1
+    }
+
+    private func markTranscriptDirty(_ compound: String) {
+        state.dirtyTranscriptKeys.insert(compound)
+        transcriptEditGeneration[compound, default: 0] += 1
+    }
+
+    private func dropDirtyTranscripts(for recordingID: UUID) {
+        let prefix = "\(recordingID.uuidString.lowercased())|"
+        state.dirtyTranscriptKeys = state.dirtyTranscriptKeys.filter { !$0.hasPrefix(prefix) }
+    }
+
+    /// A recording that no longer exists locally can't be uploaded; forget every pending intent for it.
+    private func pruneSyncState(forMissingRecording id: UUID) {
+        state.dirtyRecordings.remove(id)
+        state.pendingAudioUploads.remove(id)
+        state.pendingPurges.remove(id)
+        state.autoExpiryPurges.remove(id)
+        state.autoExpiryTrashRevisions.removeValue(forKey: id)
+        state.pendingAudioVerifications.remove(id)
+        dropDirtyTranscripts(for: id)
+        recordingEditGeneration.removeValue(forKey: id)
+        sentRecordingGeneration.removeValue(forKey: id)
+        persistState()
+    }
+
+    private var isQuotaBlocked: Bool {
+        guard let quotaBlockedUntil else { return false }
+        if Date() >= quotaBlockedUntil {
+            self.quotaBlockedUntil = nil
+            return false
+        }
+        return true
+    }
+
+    private func beginQuotaBackoff() {
+        quotaExceededDuringPass = true
+        quotaBlockedUntil = Date().addingTimeInterval(Self.quotaBackoffInterval)
+    }
+
+    /// Retries staged incoming audio/transcripts whose apply failed transiently or that arrived before their
+    /// `Recording`, instead of waiting for another record of the same recording to arrive.
+    private func drainIncomingStaging() async {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(at: stagingDir, includingPropertiesForKeys: nil) else { return }
+        for entry in entries where entry.lastPathComponent.hasPrefix("incoming-") {
+            let raw = String(entry.lastPathComponent.dropFirst("incoming-".count))
+            guard let id = UUID(uuidString: raw) else { continue }
+            guard (try? await repository.loadRecording(id: id)) != nil else { continue }
+            await applyStagedChildrenIfReady(recordingID: id)
+            // Remove the folder once nothing is left in it.
+            let remainingAudio = fm.fileExists(atPath: incomingAudioStagingURL(for: id).path)
+            let remainingTranscripts = (try? fm.contentsOfDirectory(atPath: incomingTranscriptsDir(for: id).path)) ?? []
+            if !remainingAudio && remainingTranscripts.isEmpty {
+                cleanupIncomingStaging(for: id)
+            }
+        }
+    }
+
+    /// Manifest equality at CloudKit's millisecond date precision, so sub-millisecond differences from JSON
+    /// round-trips never mark a recording dirty and re-upload it on every fetch.
+    private static func equivalentManifests(_ lhs: RecordingManifest, _ rhs: RecordingManifest) -> Bool {
+        func ms(_ date: Date?) -> Int64? {
+            date.map { Int64(($0.timeIntervalSince1970 * 1_000.0).rounded()) }
+        }
+        return lhs.id == rhs.id
+            && ms(lhs.createdAt) == ms(rhs.createdAt)
+            && lhs.sourceDevice == rhs.sourceDevice
+            && lhs.audioFilename == rhs.audioFilename
+            && lhs.durationMs == rhs.durationMs
+            && lhs.audioByteCount == rhs.audioByteCount
+            && lhs.audioSHA256.lowercased() == rhs.audioSHA256.lowercased()
+            && lhs.localeIdentifier == rhs.localeIdentifier
+            && lhs.endReason == rhs.endReason
+            && lhs.continuationOf == rhs.continuationOf
+            && lhs.title == rhs.title
+            && ms(lhs.titleModifiedAt) == ms(rhs.titleModifiedAt)
+            && ms(lhs.trashedAt) == ms(rhs.trashedAt)
+            && ms(lhs.trashedModifiedAt) == ms(rhs.trashedModifiedAt)
+            && ms(lhs.deletedAt) == ms(rhs.deletedAt)
+    }
+
+    // MARK: - Transcript quality ordering
+
+    private static func modelQuality(engine: String, model: String?) -> Int? {
+        TranscriptModelQuality.rank(engine: RecordingStoreLayout.sanitizeEngineKey(engine), model: model)
+    }
+
+    private static func isLowerQuality(localModel: String?, than serverModel: String?, engine: String) -> Bool {
+        TranscriptModelQuality.isLower(localModel, than: serverModel, engine: RecordingStoreLayout.sanitizeEngineKey(engine))
+    }
+
+    /// Whether the local transcript should win over the remote one: higher model quality first, then the newer
+    /// `completedAt` (re-transcriptions and speaker renames bump it).
+    private static func transcriptWins(
+        localModel: String?, localCompletedAt: Date,
+        over remoteModel: String?, remoteCompletedAt: Date,
+        engine: String
+    ) -> Bool {
+        TranscriptModelQuality.prefersLocal(
+            localModel: localModel, localCompletedAt: localCompletedAt,
+            remoteModel: remoteModel, remoteCompletedAt: remoteCompletedAt,
+            engine: RecordingStoreLayout.sanitizeEngineKey(engine)
+        )
+    }
+
 
     // MARK: - Server Record System-Fields Cache & Staging Helpers
 
@@ -1323,6 +2004,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         }
 
         var changed = false
+        var removedIDs: Set<UUID> = []
         for missingID in missing {
             // Deleted on the server meanwhile: nothing left to apply.
             state.pendingRefetches.removeValue(forKey: Self.refetchToken(missingID))
@@ -1332,7 +2014,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 if let assetCopy { try? FileManager.default.removeItem(at: assetCopy) }
             }
             do {
-                try await acceptFetchedRecord(record, syncEngine: engine)
+                if let removedID = try await acceptFetchedRecord(record, syncEngine: engine) {
+                    removedIDs.insert(removedID)
+                }
                 state.pendingRefetches.removeValue(forKey: Self.refetchToken(record.recordID))
                 changed = true
                 log.info("Applied re-fetched CloudKit record \(record.recordID.recordName)")
@@ -1340,10 +2024,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 handleAcceptFailure(error, recordID: record.recordID)
             }
         }
+        persistStateAndFlushServerRecords()
         enqueuePendingChanges(on: engine)
-        persistState()
         if changed {
             onLibraryChanged()
+        }
+        if !removedIDs.isEmpty {
+            onRecordingsRemoved?(removedIDs)
         }
     }
 
@@ -1403,23 +2090,53 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         }
     }
 
-    private func persistState() {
+    @discardableResult
+    private func persistState() -> Bool {
         do {
             let data = try JSONEncoder().encode(state)
             try data.write(to: stateURL, options: .atomic)
+            return true
         } catch {
             log.error("Failed persisting CloudKit sync state: \(error)")
+            return false
+        }
+    }
+
+    /// Records what a server record says (transcript model, Recording trash revision) and queues its system
+    /// fields for caching; `persistStateAndFlushServerRecords()` writes the state first, then the tags.
+    private func queueServerRecordCache(_ record: CKRecord) {
+        switch CloudKitSchema.RecordKind(recordID: record.recordID) {
+        case .transcript:
+            state.serverTranscriptModels[record.recordID.recordName] = (record["model"] as? String) ?? ""
+        case .recording(let id):
+            if let manifest = try? CloudKitSchema.decodeManifest(from: record) {
+                state.serverTrashRevisions[id] = manifest.isTrashed ? (Self.trashRevision(of: manifest) ?? .distantPast) : .distantPast
+            }
+        default:
+            break
+        }
+        pendingServerRecordCacheWrites.append(record)
+    }
+
+    private func persistStateAndFlushServerRecords() {
+        persistState()
+        let records = pendingServerRecordCacheWrites
+        pendingServerRecordCacheWrites.removeAll()
+        for record in records {
+            cacheServerRecord(record)
         }
     }
 
     private enum SyncEngineError: LocalizedError {
         case missingContainerIdentifier
         case accountChanged
+        case syncPaused
 
         var errorDescription: String? {
             switch self {
             case .missingContainerIdentifier: return "Missing AfterwordCloudKitContainer in Info.plist."
             case .accountChanged: return "Signed into a different Apple Account."
+            case .syncPaused: return "iCloud sync is paused, so audio can't be downloaded right now."
             }
         }
     }

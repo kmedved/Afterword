@@ -27,7 +27,7 @@ struct iPhoneRootView: View {
     @State private var photoImportError: String?
     @State private var pendingDeletion: StoredRecording?
     @State private var captureActionInProgress = false
-    @State private var hidesCaptureError = false
+    @State private var confirmsResumeSync = false
 
     private var recordings: [StoredRecording] {
         showsTrash ? store.filteredTrashedRecordings : store.filteredLiveRecordings
@@ -55,7 +55,9 @@ struct iPhoneRootView: View {
                 }
 
                 if store.bannerMessage != nil || photoImportError != nil
-                    || (store.capture.lastError != nil && !hidesCaptureError) || showsFollowUp {
+                    || store.capture.lastError != nil || showsFollowUp
+                    || store.transcription?.lastEnhancementFallback != nil
+                    || store.syncStatus == .pausedAfterUserPurge {
                     Section {
                         notices
                             .listRowInsets(EdgeInsets())
@@ -74,6 +76,8 @@ struct iPhoneRootView: View {
                                 recording: recording,
                                 status: store.status(for: recording),
                                 isDownloading: store.downloadingAudioIDs.contains(recording.id),
+                                isQueued: store.transcription?.pendingManualRetries
+                                    .contains { $0.key.recordingId == recording.id } ?? false,
                                 preferredEngineID: store.settings.defaultEngineID
                             )
                         }
@@ -158,7 +162,7 @@ struct iPhoneRootView: View {
                 Task { await importPhotoVideo(item) }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                PhoneRecordDock(store: store, isBusy: captureActionInProgress) {
+                PhoneRecordDock(store: store, isBusy: captureActionInProgress || store.capture.isTransitioning) {
                     if store.capture.isRecording {
                         performCaptureAction { await store.stopRecording() }
                     } else {
@@ -172,7 +176,14 @@ struct iPhoneRootView: View {
             .sheet(isPresented: $showsSettings) {
                 PhoneSettingsView(store: store)
             }
-            .onChange(of: store.capture.lastError) { _, _ in hidesCaptureError = false }
+            .confirmationDialog("Resume iCloud Sync?", isPresented: $confirmsResumeSync, titleVisibility: .visible) {
+                Button("Resume and Re-upload Library") {
+                    Task { await store.resumeCloudSyncAfterUserPurge() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Afterword will recreate its iCloud storage and upload this iPhone's recordings and transcripts again.")
+            }
             .permanentDeletionAlert(recording: $pendingDeletion, store: store)
         }
         .tint(libraryTint)
@@ -210,18 +221,55 @@ struct iPhoneRootView: View {
                     self.photoImportError = nil
                 }
             }
-            if let error = store.capture.lastError, !hidesCaptureError {
-                PhoneNotice(error, symbol: "exclamationmark.circle", tint: .orange) { hidesCaptureError = true }
+            // Dismissing clears the error on the service, so the same error shows again if it recurs.
+            if let error = store.capture.lastError {
+                PhoneNotice(error, symbol: "exclamationmark.circle", tint: .orange) { store.capture.clearLastError() }
+            }
+            if let notice = store.transcription?.lastEnhancementFallback {
+                PhoneNotice(notice.message, symbol: "waveform.badge.exclamationmark", tint: .orange) {
+                    store.transcription?.clearEnhancementFallbackNotice()
+                }
+            }
+            if store.syncStatus == .pausedAfterUserPurge {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("iCloud sync is paused", systemImage: "icloud.slash")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Afterword's iCloud data was deleted, so sync is paused to protect the recordings on this iPhone.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("Resume iCloud Sync…") {
+                        confirmsResumeSync = true
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
             }
             if showsFollowUp {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("Recording interrupted", systemImage: "pause.circle")
-                        .font(.subheadline.weight(.semibold))
+                    HStack(alignment: .firstTextBaseline) {
+                        Label("Recording interrupted", systemImage: "pause.circle")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer(minLength: 8)
+                        Button {
+                            store.capture.dismissInterruptionBanner()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.footnote.weight(.semibold))
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Dismiss")
+                        .padding(.vertical, -12)
+                    }
                     Button("Start Follow-up") {
                         performCaptureAction { await store.startFollowUpAfterInterruption() }
                     }
                     .buttonStyle(.bordered)
-                    .disabled(captureActionInProgress)
+                    .disabled(captureActionInProgress || store.capture.isTransitioning)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
@@ -259,6 +307,7 @@ private struct PhoneRecordingRow: View {
     let recording: StoredRecording
     let status: RecordingStatus
     let isDownloading: Bool
+    let isQueued: Bool
     let preferredEngineID: String
 
     private var manifest: RecordingManifest { recording.manifest }
@@ -316,6 +365,8 @@ private struct PhoneRecordingRow: View {
                     }
                     .font(.caption.weight(.medium))
                     .foregroundStyle(libraryTint)
+                } else if isQueued && !manifest.isTrashed {
+                    PhoneTag("Queued", symbol: "clock.arrow.circlepath", tint: libraryTint)
                 } else if !preview.isEmpty {
                     Text(preview)
                         .font(.subheadline)
@@ -529,6 +580,7 @@ private struct PhoneRecordingDetail: View {
     @ObservedObject var store: AfterwordStore
     let id: UUID
 
+    @Environment(\.dismiss) private var dismiss
     @State private var selectedEngine: String?
     @State private var showsRename = false
     @State private var titleDraft = ""
@@ -559,6 +611,10 @@ private struct PhoneRecordingDetail: View {
         }
         .navigationTitle("Recording")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: recording == nil) { _, isGone in
+            // Permanently deleted (here or on another device): leave the screen instead of showing a blank one.
+            if isGone { dismiss() }
+        }
         .alert("Rename Recording", isPresented: $showsRename) {
             TextField("Title", text: $titleDraft)
             Button("Cancel", role: .cancel) {}
@@ -598,7 +654,7 @@ private struct PhoneRecordingDetail: View {
 
     private func recordingContent(_ recording: StoredRecording) -> some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 24) {
                 if let message = store.bannerMessage {
                     PhoneNotice(message, symbol: "info.circle", tint: libraryTint) { store.dismissBanner() }
                 }
@@ -622,11 +678,13 @@ private struct PhoneRecordingDetail: View {
                     .font(.largeTitle.weight(.bold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 8)
-                Button("Rename", systemImage: "pencil") { beginRename(recording) }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.circle)
-                    .controlSize(.large)
+                if !manifest.isTrashed {
+                    Button("Rename", systemImage: "pencil") { beginRename(recording) }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.circle)
+                        .controlSize(.large)
+                }
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 6) {
@@ -674,7 +732,9 @@ private struct PhoneRecordingDetail: View {
     }
 
     private static let localeOptions: [(id: String?, label: String)] = [
-        (nil, "Automatic"),
+        (nil, "Default Language"),
+        // Explicit auto-detection, distinct from the Default language setting (not offered for Apple Speech).
+        (TranscriptionCoordinator.automaticLocaleIdentifier, "Automatic (detect)"),
         ("en_US", "English (en_US)"),
         ("es_ES", "Spanish (es_ES)"),
         ("fr_FR", "French (fr_FR)"),
@@ -699,6 +759,27 @@ private struct PhoneRecordingDetail: View {
         return "Transcribing…"
     }
 
+    /// Locale used to check engine support for a menu option; "Automatic (detect)" passes as unrestricted.
+    private static func filterLocale(_ id: String?) -> Locale? {
+        guard let id, id != TranscriptionCoordinator.automaticLocaleIdentifier else { return nil }
+        return Locale(identifier: id)
+    }
+
+    /// Queues a manual transcription and shows that engine's transcript once it exists.
+    private func requestTranscription(recordingID: UUID, engineID: String, localeIdentifier: String? = nil) async {
+        selectedEngine = engineID
+        await store.requestRetranscription(recordingID: recordingID, engineID: engineID, localeIdentifier: localeIdentifier)
+    }
+
+    /// A failure only matters while there's no newer transcript from that engine.
+    private func currentFailure(for recording: StoredRecording) -> TranscriptionFailureRecord? {
+        (store.transcription?.failures ?? []).first { failure in
+            guard failure.key.recordingId == recording.id else { return false }
+            guard let transcript = recording.transcriptsByEngine[failure.key.engineId] else { return true }
+            return transcript.completedAt < failure.failedAt
+        }
+    }
+
     private var appleSpeechSupported: Bool {
         store.transcription?.isAppleSpeechSupportedOnDevice == true
     }
@@ -708,9 +789,14 @@ private struct PhoneRecordingDetail: View {
         let engineIDs = recording.transcriptsByEngine.keys.sorted()
         let engineID = selectedEngine.flatMap { recording.transcriptsByEngine[$0] == nil ? nil : $0 }
             ?? recording.preferredTranscript(preferredEngineID: store.settings.defaultEngineID)?.engine
-        let failure = store.transcription?.failure(for: recording.id)
+        let failure = currentFailure(for: recording)
+        let queuedRetries = (store.transcription?.pendingManualRetries ?? []).filter {
+            $0.key.recordingId == recording.id && $0.key != activeAttempt?.key
+        }
+        let isBusy = store.capture.isRecording || activeAttempt != nil || isIdentifyingSpeakers
+            || store.downloadingAudioIDs.contains(recording.id)
 
-        LazyVStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
             let transcript = engineID.flatMap { recording.transcriptsByEngine[$0] }
             ViewThatFits(in: .horizontal) {
                 HStack {
@@ -725,6 +811,18 @@ private struct PhoneRecordingDetail: View {
                 }
             }
 
+            if !recording.manifest.isTrashed {
+                Toggle(
+                    "Clean noise",
+                    isOn: Binding(
+                        get: { store.settings.denoiseBeforeTranscription },
+                        set: { store.settings.denoiseBeforeTranscription = $0 }
+                    )
+                )
+                .toggleStyle(PhoneCheckboxToggleStyle(tint: libraryTint))
+                .disabled(activeAttempt != nil || isIdentifyingSpeakers || store.capture.isRecording)
+            }
+
             if activeAttempt != nil || isIdentifyingSpeakers {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
@@ -735,46 +833,17 @@ private struct PhoneRecordingDetail: View {
                             .font(.subheadline.weight(.medium))
                     }
                     if let progress = store.transcription?.activeStageProgress {
-                        ProgressView(value: progress)
-                            .accessibilityLabel(stageDescription)
+                        HStack(spacing: 8) {
+                            ProgressView(value: progress)
+                                .accessibilityLabel(stageDescription)
+                            Text("\(Int((progress * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Text("Running locally on this iPhone")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(libraryTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
-            } else if let downloading = store.transcription?.downloadingParakeetVariant {
-                let progress = store.transcription?.parakeetDownloadProgress ?? 0
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("Downloading \(ParakeetModelCatalog.displayName(for: downloading))…")
-                            .font(.subheadline.weight(.medium))
-                        Spacer()
-                        Text("\(Int((progress * 100).rounded()))%")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    ProgressView(value: progress, total: 1.0)
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(libraryTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
-            } else if let downloading = store.transcription?.downloadingWhisperVariant {
-                let progress = store.transcription?.whisperDownloadProgress ?? 0
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("Downloading \(WhisperModelCatalog.displayName(for: downloading))…")
-                            .font(.subheadline.weight(.medium))
-                        Spacer()
-                        Text("\(Int((progress * 100).rounded()))%")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    ProgressView(value: progress, total: 1.0)
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -794,18 +863,34 @@ private struct PhoneRecordingDetail: View {
                     if !recording.manifest.isTrashed {
                         Button("Retry Transcription") {
                             Task {
-                                await store.requestRetranscription(
+                                await requestTranscription(
                                     recordingID: recording.id,
-                                    engineID: failure.key.engineId
+                                    engineID: failure.key.engineId,
+                                    localeIdentifier: failure.localeIdentifier
                                 )
                             }
                         }
                         .buttonStyle(.bordered)
+                        .disabled(isBusy)
                     }
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
+            }
+
+            if !queuedRetries.isEmpty && activeAttempt == nil {
+                Label(
+                    "Queued: " + queuedRetries
+                        .map { AfterwordFormatters.engineDisplayName(for: $0.key.engineId) }
+                        .joined(separator: ", "),
+                    systemImage: "clock.arrow.circlepath"
+                )
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(libraryTint)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(libraryTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
             }
 
             if engineIDs.count > 1 {
@@ -836,7 +921,7 @@ private struct PhoneRecordingDetail: View {
                     let speakers = transcript.orderedSpeakers
                     let ordinals = Dictionary(uniqueKeysWithValues: speakers.enumerated().map { ($0.element, $0.offset) })
                     if !speakers.isEmpty {
-                        ScrollView(.horizontal) {
+                        ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(speakers, id: \.self) { speaker in
                                     speakerPill(speaker, ordinal: ordinals[speaker] ?? 0, transcript: transcript)
@@ -845,12 +930,15 @@ private struct PhoneRecordingDetail: View {
                         }
                         .accessibilityLabel("Speakers")
                     }
-                    ForEach(transcript.segments) { segment in
-                        let rawSpeaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let speaker = rawSpeaker.flatMap { raw in
-                            ordinals[raw].map { speakerPill(raw, ordinal: $0, transcript: transcript) }
+                    // Lazy so long transcripts only build the rows on screen.
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(transcript.segments) { segment in
+                            let rawSpeaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let speaker = rawSpeaker.flatMap { raw in
+                                ordinals[raw].map { speakerPill(raw, ordinal: $0, transcript: transcript) }
+                            }
+                            segmentRow(segment, recording: recording, isActive: activeIndex == segment.index, speaker: speaker)
                         }
-                        segmentRow(segment, recording: recording, isActive: activeIndex == segment.index, speaker: speaker)
                     }
                 }
             } else if activeAttempt == nil {
@@ -867,26 +955,15 @@ private struct PhoneRecordingDetail: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        HStack(spacing: 10) {
-                            Button {
-                                let configured = store.settings.defaultEngineID
-                                let engine = (!appleSpeechSupported && configured == AfterwordFormatters.appleSpeechEngineID)
-                                    ? ParakeetModelCatalog.engineID
-                                    : configured
-                                Task {
-                                    await store.requestRetranscription(recordingID: recording.id, engineID: engine)
-                                }
-                            } label: {
-                                Label("Transcribe Now", systemImage: "waveform.badge.mic")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(minHeight: 32)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 10) {
+                                transcribeNowButton(recording)
+                                transcribeMenu(recording, compact: false)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(libraryButtonFill)
-                            .buttonBorderShape(.capsule)
-                            .disabled(store.capture.isRecording)
-
-                            transcribeMenu(recording, compact: false)
+                            VStack(alignment: .leading, spacing: 10) {
+                                transcribeNowButton(recording)
+                                transcribeMenu(recording, compact: false)
+                            }
                         }
                     }
                 }
@@ -922,15 +999,16 @@ private struct PhoneRecordingDetail: View {
         let parakeetName = ParakeetModelCatalog.shortName(for: parakeetVariant)
         let whisperName = WhisperModelCatalog.shortName(for: whisperVariant)
         let parakeetLocales = Self.localeOptions.filter {
-            ParakeetModelCatalog.supportsLocale($0.id.map(Locale.init(identifier:)), for: parakeetVariant)
+            ParakeetModelCatalog.supportsLocale(Self.filterLocale($0.id), for: parakeetVariant)
         }
         let whisperLocales = Self.localeOptions.filter {
-            WhisperModelCatalog.supportsLocale($0.id.map(Locale.init(identifier:)), for: whisperVariant)
+            WhisperModelCatalog.supportsLocale(Self.filterLocale($0.id), for: whisperVariant)
         }
+        let appleSpeechLocales = Self.localeOptions.filter { $0.id != TranscriptionCoordinator.automaticLocaleIdentifier }
         return Menu {
             Button {
                 Task {
-                    await store.requestRetranscription(
+                    await requestTranscription(
                         recordingID: recording.id,
                         engineID: ParakeetModelCatalog.engineID
                     )
@@ -941,7 +1019,7 @@ private struct PhoneRecordingDetail: View {
 
             Button {
                 Task {
-                    await store.requestRetranscription(
+                    await requestTranscription(
                         recordingID: recording.id,
                         engineID: WhisperModelCatalog.engineID
                     )
@@ -953,7 +1031,7 @@ private struct PhoneRecordingDetail: View {
             if appleSpeechSupported {
                 Button {
                     Task {
-                        await store.requestRetranscription(
+                        await requestTranscription(
                             recordingID: recording.id,
                             engineID: AfterwordFormatters.appleSpeechEngineID
                         )
@@ -969,7 +1047,7 @@ private struct PhoneRecordingDetail: View {
                 ForEach(parakeetLocales, id: \.label) { option in
                     Button(option.label) {
                         Task {
-                            await store.requestRetranscription(
+                            await requestTranscription(
                                 recordingID: recording.id,
                                 engineID: ParakeetModelCatalog.engineID,
                                 localeIdentifier: option.id
@@ -983,7 +1061,7 @@ private struct PhoneRecordingDetail: View {
                 ForEach(whisperLocales, id: \.label) { option in
                     Button(option.label) {
                         Task {
-                            await store.requestRetranscription(
+                            await requestTranscription(
                                 recordingID: recording.id,
                                 engineID: WhisperModelCatalog.engineID,
                                 localeIdentifier: option.id
@@ -995,10 +1073,10 @@ private struct PhoneRecordingDetail: View {
 
             if appleSpeechSupported {
                 Menu("Apple Speech Language…", systemImage: "globe") {
-                    ForEach(Self.localeOptions, id: \.label) { option in
+                    ForEach(appleSpeechLocales, id: \.label) { option in
                         Button(option.label) {
                             Task {
-                                await store.requestRetranscription(
+                                await requestTranscription(
                                     recordingID: recording.id,
                                     engineID: AfterwordFormatters.appleSpeechEngineID,
                                     localeIdentifier: option.id
@@ -1009,17 +1087,9 @@ private struct PhoneRecordingDetail: View {
                 }
             }
 
-            Divider()
-
-            Menu("Clean Noise & Transcribe", systemImage: "waveform.badge.mic") {
-                cleanNoiseButton("Parakeet", recording: recording, engineID: ParakeetModelCatalog.engineID)
-                cleanNoiseButton("Whisper", recording: recording, engineID: WhisperModelCatalog.engineID)
-                if appleSpeechSupported {
-                    cleanNoiseButton("Apple Speech", recording: recording, engineID: AfterwordFormatters.appleSpeechEngineID)
-                }
-            }
-
             if let selectedTranscript {
+                Divider()
+
                 Button("Identify Speakers", systemImage: "person.2") {
                     Task {
                         await store.identifySpeakers(recordingID: recording.id, engineID: selectedTranscript.engine)
@@ -1052,18 +1122,6 @@ private struct PhoneRecordingDetail: View {
             }
         }
         .disabled(recording.manifest.isTrashed || activeAttempt != nil || isIdentifyingSpeakers || store.capture.isRecording)
-    }
-
-    private func cleanNoiseButton(_ title: String, recording: StoredRecording, engineID: String) -> some View {
-        Button(title) {
-            Task {
-                await store.requestRetranscription(
-                    recordingID: recording.id,
-                    engineID: engineID,
-                    denoiseOverride: true
-                )
-            }
-        }
     }
 
     private func transcriptActions(_ transcript: Transcript, recording: StoredRecording) -> some View {
@@ -1228,7 +1286,9 @@ private struct PhoneRecordingDetail: View {
 
     @ViewBuilder
     private func recordingActions(_ recording: StoredRecording) -> some View {
-        Button("Rename", systemImage: "pencil") { beginRename(recording) }
+        if !recording.manifest.isTrashed {
+            Button("Rename", systemImage: "pencil") { beginRename(recording) }
+        }
         if recording.manifest.isTrashed {
             Button("Restore", systemImage: "arrow.uturn.backward") {
                 Task { await store.restoreRecording(id: id) }
@@ -1244,8 +1304,29 @@ private struct PhoneRecordingDetail: View {
     }
 
     private func beginRename(_ recording: StoredRecording) {
-        titleDraft = AfterwordFormatters.displayTitle(for: recording.manifest)
+        // Start from the real title (empty for an untitled recording), not the generated "iPhone · date" label.
+        titleDraft = recording.manifest.title ?? ""
         showsRename = true
+    }
+
+    private func transcribeNowButton(_ recording: StoredRecording) -> some View {
+        Button {
+            let configured = store.settings.defaultEngineID
+            let engine = (!appleSpeechSupported && configured == AfterwordFormatters.appleSpeechEngineID)
+                ? ParakeetModelCatalog.engineID
+                : configured
+            Task {
+                await requestTranscription(recordingID: recording.id, engineID: engine)
+            }
+        } label: {
+            Label("Transcribe Now", systemImage: "waveform.badge.mic")
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 32)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(libraryButtonFill)
+        .buttonBorderShape(.capsule)
+        .disabled(store.capture.isRecording)
     }
 
     private func copy(_ text: String) {
@@ -1301,7 +1382,7 @@ private struct PhoneAudioPlayer: View {
     private var currentTime: TimeInterval { isLoaded ? playback.currentTimeSeconds : 0 }
     private var duration: TimeInterval { isLoaded ? playback.durationSeconds : recording.manifest.durationSeconds }
 
-    private let rates: [Float] = [1, 1.25, 1.5, 2, 0.75]
+    private let rates: [Float] = [0.75, 1, 1.25, 1.5, 2]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1318,6 +1399,8 @@ private struct PhoneAudioPlayer: View {
 
             if let playbackError {
                 PhoneNotice(playbackError, symbol: "exclamationmark.circle", tint: .orange) {
+                    // Clear it on the service too, so the same error shows again if it recurs.
+                    playback.clearLastError()
                     self.playbackError = nil
                 }
             }
@@ -1342,7 +1425,7 @@ private struct PhoneAudioPlayer: View {
                             }
                         }
                     ),
-                    in: 0...max(1, duration),
+                    in: 0...max(duration, 0.001),
                     onEditingChanged: { editing in
                         if editing {
                             scrubTime = min(currentTime, duration)
@@ -1514,11 +1597,14 @@ private struct ExportedTranscriptFile: Transferable {
         AfterwordFormatters.sanitizedExportFilename(from: title, ext: fileExtension)
     }
 
+    /// Exports are offered as plain text so the share sheet shows text-capable destinations (Notes, Mail,
+    /// Files) instead of treating the transcript as opaque binary data.
     static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(exportedContentType: .data) { file in
-            let exportDir = FileManager.default.temporaryDirectory
+        FileRepresentation(exportedContentType: .plainText) { file in
+            let exportsRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("AfterwordExports", isDirectory: true)
-                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            sweepStaleExports(in: exportsRoot)
+            let exportDir = exportsRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
             let content = try file.content()
             try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
             let url = exportDir.appendingPathComponent(file.filename)
@@ -1531,6 +1617,19 @@ private struct ExportedTranscriptFile: Transferable {
             return SentTransferredFile(url)
         }
     }
+
+    /// Exported copies are only needed while a share is in progress; drop ones older than an hour.
+    private static func sweepStaleExports(in root: URL) {
+        let fm = FileManager.default
+        let cutoff = Date().addingTimeInterval(-3_600)
+        let entries = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        for entry in entries {
+            let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if modified < cutoff {
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
 }
 
 private struct PhoneSettingsView: View {
@@ -1540,6 +1639,7 @@ private struct PhoneSettingsView: View {
     @State private var showsLogs = false
     @State private var recentLogs: [String] = []
     @State private var isClearingCache = false
+    @State private var confirmsResumeSync = false
 
     private static let localeOptions: [(id: String, label: String)] = [
         ("", "Automatic"),
@@ -1608,9 +1708,29 @@ private struct PhoneSettingsView: View {
                     Text("Automatic lets Parakeet and Whisper auto-detect language and uses your device locale for Apple Speech.")
                 }
 
-                Section("iCloud") {
+                Section {
                     LabeledContent("Sync Status", value: store.syncStatus.label)
-                    PhoneSyncButton(store: store)
+                    if store.syncStatus == .pausedAfterUserPurge {
+                        Button("Resume iCloud Sync…") {
+                            confirmsResumeSync = true
+                        }
+                    } else {
+                        PhoneSyncButton(store: store)
+                    }
+                } header: {
+                    Text("iCloud")
+                } footer: {
+                    if store.syncStatus == .pausedAfterUserPurge {
+                        Text("Afterword's iCloud data was deleted, so sync is paused to protect the recordings on this iPhone. Resuming recreates the iCloud storage and uploads this iPhone's library again.")
+                    }
+                }
+                .confirmationDialog("Resume iCloud Sync?", isPresented: $confirmsResumeSync, titleVisibility: .visible) {
+                    Button("Resume and Re-upload Library") {
+                        Task { await store.resumeCloudSyncAfterUserPurge() }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Afterword will recreate its iCloud storage and upload this iPhone's recordings and transcripts again.")
                 }
 
                 Section("Apple Watch") {
@@ -1657,8 +1777,14 @@ private struct PhoneSettingsView: View {
                         }
                     }
                     .onChange(of: showsLogs) { _, expanded in
-                        if expanded {
-                            recentLogs = Array(store.log.recentLines().reversed())
+                        guard expanded else { return }
+                        let log = store.log
+                        Task {
+                            // Read the log file off the main thread.
+                            let lines = await Task.detached(priority: .userInitiated) {
+                                log.recentLines()
+                            }.value
+                            recentLogs = Array(lines.reversed())
                         }
                     }
                 }
@@ -2098,6 +2224,43 @@ private struct PhoneTag: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct PhoneCheckboxToggleStyle: ToggleStyle {
+    let tint: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        PhoneCheckbox(configuration: configuration, tint: tint)
+    }
+}
+
+private struct PhoneCheckbox: View {
+    let configuration: ToggleStyleConfiguration
+    let tint: Color
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: configuration.isOn ? "checkmark.square.fill" : "square")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(configuration.isOn ? tint : .secondary)
+                    .accessibilityHidden(true)
+                configuration.label
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+            }
+            .frame(minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+            .opacity(isEnabled ? 1 : 0.45)
+        }
+        .buttonStyle(.plain)
+        .accessibilityRemoveTraits(.isButton)
+        .accessibilityAddTraits(.isToggle)
+        .accessibilityValue(configuration.isOn ? "On" : "Off")
     }
 }
 

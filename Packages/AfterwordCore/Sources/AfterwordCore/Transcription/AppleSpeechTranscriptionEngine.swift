@@ -60,8 +60,16 @@ public struct AppleSpeechTranscriptionEngine: TranscriptionEngine, Sendable {
             guard automaticallyDownloadsModel else {
                 throw TranscriptionError.modelNotInstalled(localeIdentifier: resolvedLocale.identifier)
             }
-            if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-                try await request.downloadAndInstall()
+            do {
+                if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                    try await request.downloadAndInstall()
+                }
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    throw TranscriptionError.cancelled
+                }
+                // Typically offline: report the missing language model instead of a raw networking error.
+                throw TranscriptionError.modelNotInstalled(localeIdentifier: resolvedLocale.identifier)
             }
         case .installed:
             break
@@ -88,29 +96,30 @@ public struct AppleSpeechTranscriptionEngine: TranscriptionEngine, Sendable {
             return collected
         }
 
-        do {
-            if let lastSampleTime = try await analyzer.analyzeSequence(from: audioFile) {
-                try await analyzer.finalizeAndFinish(through: lastSampleTime)
-            } else {
-                try await analyzer.finalizeAndFinishThroughEndOfInput()
-            }
-        } catch is CancellationError {
-            await analyzer.cancelAndFinishNow()
-            collectTask.cancel()
-            throw TranscriptionError.cancelled
-        } catch {
-            await analyzer.cancelAndFinishNow()
-            collectTask.cancel()
-            throw TranscriptionError.failed(reason: error.localizedDescription)
-        }
-
+        // Task cancellation must stop the analyzer itself; `analyzeSequence` doesn't observe it on its own.
         let pieces: [TimedTextPiece]
         do {
-            pieces = try await collectTask.value
-        } catch is CancellationError {
-            throw TranscriptionError.cancelled
+            pieces = try await withTaskCancellationHandler {
+                if let lastSampleTime = try await analyzer.analyzeSequence(from: audioFile) {
+                    try await analyzer.finalizeAndFinish(through: lastSampleTime)
+                } else {
+                    try await analyzer.finalizeAndFinishThroughEndOfInput()
+                }
+                return try await collectTask.value
+            } onCancel: {
+                collectTask.cancel()
+                Task { await analyzer.cancelAndFinishNow() }
+            }
         } catch {
+            await analyzer.cancelAndFinishNow()
+            collectTask.cancel()
+            if error is CancellationError || Task.isCancelled {
+                throw TranscriptionError.cancelled
+            }
             throw TranscriptionError.failed(reason: error.localizedDescription)
+        }
+        if Task.isCancelled {
+            throw TranscriptionError.cancelled
         }
 
         let segments = TranscriptSegmentBuilder.buildSegments(from: pieces)

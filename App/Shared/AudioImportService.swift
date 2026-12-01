@@ -13,12 +13,17 @@ enum AudioImportService {
         case unreadableAudio(String)
         case noAudioTrack
         case emptyAudio
+        /// An uncompressed PCM file ended before its header's frame count. Never retried through `AVAssetReader`,
+        /// which would silently import the truncated prefix.
+        case truncatedAudio(decodedFrames: Int64, expectedFrames: Int64)
 
         var errorDescription: String? {
             switch self {
             case .unreadableAudio(let detail): return "Could not read media file: \(detail)"
             case .noAudioTrack: return "The selected video does not contain an audio track."
             case .emptyAudio: return "The selected file contains no audio frames."
+            case .truncatedAudio(let decoded, let expected):
+                return "Audio file appears truncated (\(decoded) of \(expected) frames decoded)."
             }
         }
     }
@@ -35,10 +40,13 @@ enum AudioImportService {
 
     /// Reads an external audio or video URL (handling security-scoped access), archives directly if already
     /// an allowed audio container (`.aac`, `.m4a`, `.caf`), or extracts/transcodes cleanly into 24 kHz mono ADTS `.aac`.
+    /// `recordingID` lets a retried import (e.g. a Share Sheet item re-imported after a crash) reuse the same
+    /// identity instead of creating a duplicate recording.
     static func prepareImport(
         from sourceURL: URL,
         device: SourceDevice,
-        titleOverride: String? = nil
+        titleOverride: String? = nil,
+        recordingID: UUID? = nil
     ) async throws -> PreparedImport {
         let didAccess = sourceURL.startAccessingSecurityScopedResource()
         defer {
@@ -68,9 +76,15 @@ enum AudioImportService {
                 preparedURL = tempDir.appendingPathComponent(archiveFilename)
                 do {
                     try transcodeAudioFileToADTS(sourceURL: sourceURL, destinationURL: preparedURL)
-                } catch let importErr as ImportError {
-                    // Never fall back past an explicit audio integrity failure (such as a truncated PCM/WAV file).
-                    throw importErr
+                } catch let error as ImportError {
+                    // Never fall back past an explicit audio integrity failure (a truncated PCM/WAV file).
+                    if case .truncatedAudio = error {
+                        throw error
+                    }
+                    try? fm.removeItem(at: preparedURL)
+                    try await extractAudioTrackToADTS(sourceURL: sourceURL, destinationURL: preparedURL)
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     // Fall back to AVAssetReader when AVAudioFile cannot open the container directly
                     // (e.g., video files with unknown extensions or exotic MP4/3GP voice memos).
@@ -97,7 +111,7 @@ enum AudioImportService {
             let preferredTitle = (titleOverride ?? sourceURL.deletingPathExtension().lastPathComponent)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let manifest = RecordingManifest(
-                id: UUID(),
+                id: recordingID ?? UUID(),
                 createdAt: Date(),
                 sourceDevice: device,
                 audioFilename: archiveFilename,
@@ -115,23 +129,78 @@ enum AudioImportService {
         }
     }
 
-    /// Extracts the first enabled audio track from a video or media container via `AVAssetReader`
-    /// and writes 24 kHz / 48 kbps mono ADTS `.aac` with strict error & EOF validation.
+    /// Extracts audio from a video or media container via `AVAssetReader` and writes 24 kHz / 48 kbps mono
+    /// ADTS `.aac` with strict error & EOF validation.
+    ///
+    /// Tries the enabled, decodable tracks mixed together first (what playback would hear), then each track on
+    /// its own, so a Spatial Audio (APAC) track or an odd multi-track layout can't block import when a compatible
+    /// track exists.
     private static func extractAudioTrackToADTS(sourceURL: URL, destinationURL: URL) async throws {
         let asset = AVURLAsset(url: sourceURL)
-        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        let tracks: [AVAssetTrack]
+        do {
+            tracks = try await asset.loadTracks(withMediaType: .audio)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Interruptions stay retryable; only genuinely unreadable files become permanent import errors.
+            throw readerFailure(error, fallback: "Could not read the media file's tracks.")
+        }
         guard !tracks.isEmpty else {
             throw ImportError.noAudioTrack
         }
 
-        var chosenTrack = tracks[0]
-        for candidate in tracks {
-            if (try? await candidate.load(.isEnabled)) == true {
-                chosenTrack = candidate
-                break
+        var enabledCompatible: [AVAssetTrack] = []
+        var compatible: [AVAssetTrack] = []
+        var spatial: [AVAssetTrack] = []
+        for track in tracks {
+            if await isSpatialAudioTrack(track) {
+                spatial.append(track)
+                continue
+            }
+            compatible.append(track)
+            if (try? await track.load(.isEnabled)) == true {
+                enabledCompatible.append(track)
             }
         }
 
+        var candidates: [[AVAssetTrack]] = []
+        if !enabledCompatible.isEmpty {
+            candidates.append(enabledCompatible)
+        }
+        for track in compatible + spatial where !candidates.contains([track]) {
+            candidates.append([track])
+        }
+
+        var firstError: Error?
+        for candidate in candidates {
+            try Task.checkCancellation()
+            try? FileManager.default.removeItem(at: destinationURL)
+            do {
+                try readAudioTracks(candidate, of: asset, toADTS: destinationURL)
+                return
+            } catch is CancellationError {
+                try? FileManager.default.removeItem(at: destinationURL)
+                throw CancellationError()
+            } catch {
+                if firstError == nil {
+                    firstError = error
+                }
+            }
+        }
+        try? FileManager.default.removeItem(at: destinationURL)
+        throw firstError ?? ImportError.noAudioTrack
+    }
+
+    private static func isSpatialAudioTrack(_ track: AVAssetTrack) async -> Bool {
+        guard let descriptions = try? await track.load(.formatDescriptions) else { return false }
+        let apac: AudioFormatID = 0x6170_6163 // 'apac' (Apple Positional Audio Codec)
+        return descriptions.contains { description in
+            CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee.mFormatID == apac
+        }
+    }
+
+    private static func readAudioTracks(_ tracks: [AVAssetTrack], of asset: AVAsset, toADTS destinationURL: URL) throws {
         let reader: AVAssetReader
         do {
             reader = try AVAssetReader(asset: asset)
@@ -140,21 +209,25 @@ enum AudioImportService {
         }
 
         let targetSampleRate = AudioCaptureConfiguration.voiceDefault.sampleRateHz
+        var monoLayout = AudioChannelLayout()
+        monoLayout.mChannelLayoutTag = kAudioChannelLayoutTag_Mono
+        let monoLayoutData = withUnsafeBytes(of: &monoLayout) { Data($0) }
         let pcmOutputSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: targetSampleRate,
             AVNumberOfChannelsKey: 1,
+            AVChannelLayoutKey: monoLayoutData,
             AVLinearPCMBitDepthKey: 32,
             AVLinearPCMIsFloatKey: true,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: true,
         ]
-        let trackOutput = AVAssetReaderTrackOutput(track: chosenTrack, outputSettings: pcmOutputSettings)
-        trackOutput.alwaysCopiesSampleData = false
-        guard reader.canAdd(trackOutput) else {
+        let mixOutput = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: pcmOutputSettings)
+        mixOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(mixOutput) else {
             throw ImportError.unreadableAudio("Cannot decode audio track from video container.")
         }
-        reader.add(trackOutput)
+        reader.add(mixOutput)
 
         guard let pcmFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -174,14 +247,22 @@ enum AudioImportService {
 
         guard reader.startReading() else {
             outputFile = nil
-            throw ImportError.unreadableAudio(reader.error?.localizedDescription ?? "Could not start reading video audio.")
+            throw readerFailure(reader.error, fallback: "Could not start reading video audio.")
         }
 
         var totalFramesWritten: Int64 = 0
         var reusableBuffer: AVAudioPCMBuffer?
 
-        while let sampleBuffer = trackOutput.copyNextSampleBuffer() {
-            try Task.checkCancellation()
+        while let sampleBuffer = mixOutput.copyNextSampleBuffer() {
+            if Task.isCancelled {
+                reader.cancelReading()
+                outputFile = nil
+                throw CancellationError()
+            }
+            // Empty edits and gaps arrive as sample buffers without data; they carry no audio to copy.
+            guard CMSampleBufferDataIsReady(sampleBuffer), CMSampleBufferGetDataBuffer(sampleBuffer) != nil else {
+                continue
+            }
             let numSamples = CMSampleBufferGetNumSamples(sampleBuffer)
             guard numSamples > 0 else { continue }
             let frameCount = AVAudioFrameCount(numSamples)
@@ -224,7 +305,7 @@ enum AudioImportService {
         case .cancelled:
             throw CancellationError()
         case .failed:
-            throw ImportError.unreadableAudio(reader.error?.localizedDescription ?? "Video audio extraction failed.")
+            throw readerFailure(reader.error, fallback: "Video audio extraction failed.")
         default:
             throw ImportError.unreadableAudio("Video audio extraction did not complete cleanly.")
         }
@@ -232,6 +313,18 @@ enum AudioImportService {
         guard totalFramesWritten > 0 else {
             throw ImportError.emptyAudio
         }
+    }
+
+    /// Interruptions (app backgrounded, media services reset) are transient and stay retryable, so they are
+    /// not wrapped as a permanent `ImportError`.
+    private static func readerFailure(_ error: Error?, fallback: String) -> Error {
+        #if os(iOS)
+        if let avError = error as? AVError,
+           [.operationInterrupted, .mediaServicesWereReset, .decoderTemporarilyUnavailable].contains(avError.code) {
+            return avError
+        }
+        #endif
+        return ImportError.unreadableAudio(error?.localizedDescription ?? fallback)
     }
 
     private static func transcodeAudioFileToADTS(sourceURL: URL, destinationURL: URL) throws {
@@ -257,17 +350,25 @@ enum AudioImportService {
                 throw ImportError.unreadableAudio("Could not allocate audio buffer.")
             }
             var framesRead: AVAudioFramePosition = 0
-            while inputFile.framePosition < inputFile.length {
+            // `length` is only an estimate for VBR files without a seek header (e.g. many `.mp3`s), so read
+            // until the decoder returns no frames instead of stopping at the estimated length.
+            while true {
                 buffer.frameLength = 0
-                try inputFile.read(into: buffer, frameCount: chunkFrames)
+                do {
+                    try inputFile.read(into: buffer, frameCount: chunkFrames)
+                } catch {
+                    if framesRead >= inputFile.length { break }
+                    if isLinearPCM {
+                        throw ImportError.truncatedAudio(decodedFrames: framesRead, expectedFrames: inputFile.length)
+                    }
+                    throw error
+                }
                 if buffer.frameLength == 0 { break }
                 framesRead += AVAudioFramePosition(buffer.frameLength)
                 try outputFile.write(from: buffer)
             }
             if isLinearPCM && framesRead < inputFile.length {
-                throw ImportError.unreadableAudio(
-                    "Audio file appears truncated (\(framesRead) of \(inputFile.length) frames decoded)."
-                )
+                throw ImportError.truncatedAudio(decodedFrames: framesRead, expectedFrames: inputFile.length)
             }
             return
         }
@@ -293,14 +394,19 @@ enum AudioImportService {
             var convertError: NSError?
             outBuffer.frameLength = 0
             let status = converter.convert(to: outBuffer, error: &convertError) { _, outStatus in
-                if inputReachedEOF || inputFile.framePosition >= inputFile.length {
-                    inputReachedEOF = true
+                if inputReachedEOF {
                     outStatus.pointee = .endOfStream
                     return nil
                 }
                 do {
                     inBuffer.frameLength = 0
-                    try inputFile.read(into: inBuffer, frameCount: inputChunk)
+                    do {
+                        try inputFile.read(into: inBuffer, frameCount: inputChunk)
+                    } catch {
+                        // Reading past the (estimated) end of a VBR file: treat as end of stream.
+                        guard inputFramesRead >= inputFile.length else { throw error }
+                        inBuffer.frameLength = 0
+                    }
                     if inBuffer.frameLength == 0 {
                         inputReachedEOF = true
                         outStatus.pointee = .endOfStream
@@ -317,6 +423,9 @@ enum AudioImportService {
                 }
             }
             if let sourceReadError {
+                if isLinearPCM && inputFramesRead < inputFile.length {
+                    throw ImportError.truncatedAudio(decodedFrames: inputFramesRead, expectedFrames: inputFile.length)
+                }
                 throw ImportError.unreadableAudio(sourceReadError.localizedDescription)
             }
             if let convertError {
@@ -332,9 +441,7 @@ enum AudioImportService {
 
         // For uncompressed PCM containers (WAV/AIFF/CAF PCM), `inputFile.length` is exact; reject truncated files.
         if isLinearPCM && inputFramesRead < inputFile.length {
-            throw ImportError.unreadableAudio(
-                "Audio file appears truncated (\(inputFramesRead) of \(inputFile.length) frames decoded)."
-            )
+            throw ImportError.truncatedAudio(decodedFrames: inputFramesRead, expectedFrames: inputFile.length)
         }
     }
 }

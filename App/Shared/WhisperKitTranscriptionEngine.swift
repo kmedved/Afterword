@@ -29,6 +29,8 @@ actor WhisperKitModelStore {
     private var loadedVariant: String?
     private var loadedPipeline: WhisperKit?
     private var busyVariants: Set<String> = []
+    /// Variant whose CoreML weights are being loaded right now (`loadedVariant` is still nil meanwhile).
+    private var loadingVariant: String?
     /// Number of in-flight `transcribe` calls. Guards `removeModel`/`unloadCachedPipeline` against actor
     /// reentrancy releasing or deleting the pipeline while a suspended transcription still uses it.
     private var activeTranscriptionCount: Int = 0
@@ -129,7 +131,13 @@ actor WhisperKitModelStore {
             let name = url.lastPathComponent
             if name == targetSuffix || name == variant {
                 let contents = Set((try? fm.contentsOfDirectory(atPath: url.path)) ?? [])
-                if requiredArtifacts.allSatisfy({ contents.contains($0) }) {
+                // An interrupted download can leave an `.mlmodelc` folder without its compiled weights.
+                let complete = requiredArtifacts.allSatisfy { artifact in
+                    guard contents.contains(artifact) else { return false }
+                    guard artifact.hasSuffix(".mlmodelc") else { return true }
+                    return fm.fileExists(atPath: url.appendingPathComponent(artifact).appendingPathComponent("coremldata.bin").path)
+                }
+                if complete {
                     return url
                 }
             }
@@ -143,8 +151,10 @@ actor WhisperKitModelStore {
         variant: String,
         progressHandler: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
-        guard !busyVariants.contains(variant) else {
-            throw TranscriptionError.failed(reason: "Whisper model '\(variant)' is already being updated.")
+        // Another caller (Settings, or a job's auto-download) is already fetching this variant: wait for it,
+        // then continue below, which returns quickly once the files are on disk.
+        while busyVariants.contains(variant) {
+            try await Task.sleep(for: .milliseconds(250))
         }
         busyVariants.insert(variant)
         defer { busyVariants.remove(variant) }
@@ -195,6 +205,7 @@ actor WhisperKitModelStore {
 
     func removeModel(variant: String) throws {
         guard !busyVariants.contains(variant),
+              loadingVariant != variant,
               !(activeTranscriptionCount > 0 && loadedVariant == variant) else {
             throw TranscriptionError.failed(reason: "Whisper model '\(variant)' is currently in use.")
         }
@@ -236,6 +247,9 @@ actor WhisperKitModelStore {
         } catch let txError as TranscriptionError {
             throw txError
         } catch {
+            if Task.isCancelled {
+                throw TranscriptionError.cancelled
+            }
             throw TranscriptionError.failed(reason: "Could not load Whisper model '\(variant)': \(error.localizedDescription)")
         }
 
@@ -304,8 +318,10 @@ actor WhisperKitModelStore {
         }
 
         let segments = TranscriptSegmentBuilder.buildSegments(from: pieces)
-        let detectedLocale = locale?.identifier
-            ?? results.first?.language
+        let requestedLocaleID = locale?.identifier.isEmpty == false ? locale?.identifier : nil
+        let detectedLanguage = results.first?.language.isEmpty == false ? results.first?.language : nil
+        let detectedLocale = requestedLocaleID
+            ?? detectedLanguage
             ?? (WhisperModelCatalog.preset(for: variant)?.isMultilingual == false ? "en_US" : "auto")
 
         return Transcript(
@@ -341,6 +357,8 @@ actor WhisperKitModelStore {
         // Release previous variant before loading a new one to keep peak memory bounded on iPhone & Mac.
         loadedPipeline = nil
         loadedVariant = nil
+        loadingVariant = variant
+        defer { loadingVariant = nil }
 
         log.info("Loading WhisperKit CoreML model '\(variant)'")
         let config = WhisperKitConfig(

@@ -84,6 +84,7 @@ actor AudioDenoiseService {
         case emptyAudio
         case modelUnavailable(String)
         case insufficientDiskSpace(neededBytes: Int64)
+        case noEnhancedOutput
 
         var errorDescription: String? {
             switch self {
@@ -91,6 +92,8 @@ actor AudioDenoiseService {
                 return "Could not decode audio for noise cleaning: \(detail)"
             case .emptyAudio:
                 return "Audio file contains no samples to clean."
+            case .noEnhancedOutput:
+                return "The noise cleaner produced no audio."
             case .modelUnavailable(let detail):
                 return "Noise cleaner model is unavailable: \(detail)"
             case .insufficientDiskSpace(let needed):
@@ -511,6 +514,9 @@ actor AudioDenoiseService {
             // Flush the exact 16 ms delay tail so total output length == total input length (0 ms timestamp drift).
             let tail = try await stream.flush()
             try writeEnhancedSamples(tail)
+            guard totalSamplesOut > 0 else {
+                throw DenoiseError.noEnhancedOutput
+            }
             if totalSamplesOut != totalSamplesIn {
                 // LocalVQE guarantees 1:1 alignment; a mismatch would shift every downstream timestamp.
                 log.warning("LocalVQE sample count mismatch (in=\(totalSamplesIn), out=\(totalSamplesOut)); timestamps may drift")
@@ -525,19 +531,20 @@ actor AudioDenoiseService {
             let inputRMSdB = Self.rmsToDecibels(inputRMS)
             let durationSeconds = Double(totalSamplesIn) / Self.targetSampleRate
 
-            // Safety guard: if LocalVQE collapsed non-silent audio by >34 dB (e.g. non-speech tone or severe
-            // overload where the neural mask suppressed speech along with noise), preserve the original audio.
+            // Safety guard: if LocalVQE collapsed non-silent audio by >34 dB (e.g. non-speech tone, severe
+            // overload, or quiet distant speech the neural mask suppressed along with noise), preserve the
+            // original audio. Applies down to quiet speech (~-50 dBFS), not just loud input.
             var usedFallback = false
-            if inputRMS > 1e-4 && (wetRMS < 1e-6 || (inputRMS > 0.01 && wetRMS < inputRMS * 0.02)) {
+            if inputRMS > 1e-4 && (wetRMS < 1e-6 || (inputRMS > 0.003 && wetRMS < inputRMS * 0.02)) {
                 let outputRMSdB = Self.rmsToDecibels(wetRMS)
                 let elapsed = Date().timeIntervalSince(startWall)
                 usedFallback = true
                 log.warning("LocalVQE output fell below safety floor (in=\(String(format: "%.1f", inputRMSdB)) dBFS, wet=\(String(format: "%.1f", outputRMSdB)) dBFS); keeping original audio for transcription")
                 try? fm.removeItem(at: outputURL)
-                let fallbackURL = tempDir.appendingPathComponent(sourceURL.lastPathComponent)
-                try fm.copyItem(at: sourceURL, to: fallbackURL)
+                // Transcribe the archived original directly (read-only); no extra full-size copy that could
+                // exhaust the temporary-space budget checked above. The caller only deletes `tempDir`.
                 return DenoiseResult(
-                    audioURL: fallbackURL,
+                    audioURL: sourceURL,
                     tempDirectoryURL: tempDir,
                     quality: quality,
                     durationSeconds: durationSeconds,
@@ -556,13 +563,14 @@ actor AudioDenoiseService {
                 activeSpeechSumSq += currentFrameSumSq
                 activeSpeechSamples += Int64(currentFrameCount)
             }
+            // No frame above the speech floor means silence or near-silence: never boost its noise floor.
             let activeSpeechRMS = activeSpeechSamples > 0
                 ? sqrt(activeSpeechSumSq / Double(activeSpeechSamples))
-                : outputRMS
+                : 0
             let targetSpeechRMS: Double = 0.1259 // -18.0 dBFS
             let maxPeakLinear: Double = 0.891    // -1.0 dBFS headroom
             var appliedGainDB: Double = 0
-            if activeSpeechRMS > 1e-5, outputPeak > 1e-4, activeSpeechRMS < 0.11 {
+            if activeSpeechSamples > 0, activeSpeechRMS > 1e-5, outputPeak > 1e-4, activeSpeechRMS < 0.11 {
                 let desiredGain = targetSpeechRMS / activeSpeechRMS
                 let peakSafeGain = maxPeakLinear / Double(outputPeak)
                 let gain = min(desiredGain, peakSafeGain, 8.0) // cap at +18 dB

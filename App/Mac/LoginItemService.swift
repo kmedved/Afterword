@@ -1,4 +1,5 @@
 #if os(macOS)
+import AppKit
 import Combine
 import Foundation
 import ServiceManagement
@@ -9,19 +10,34 @@ final class LoginItemService: ObservableObject {
     @Published private(set) var isEnabled: Bool = false
     @Published private(set) var statusDescription: String = "Off"
     @Published private(set) var lastError: String?
+    /// True when registered but waiting for the user to approve it in System Settings.
+    @Published private(set) var requiresApproval: Bool = false
+    private var activationObserver: NSObjectProtocol?
 
     init() {
         refreshStatus()
+        // Approving or removing the login item happens in System Settings; refresh when the user comes back.
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshStatus()
+            }
+        }
     }
 
     func refreshStatus() {
         let status = SMAppService.mainApp.status
+        requiresApproval = status == .requiresApproval
         switch status {
         case .enabled:
             isEnabled = true
             statusDescription = "Enabled"
         case .requiresApproval:
-            isEnabled = false
+            // Registered: the toggle shows On so it can be used to unregister.
+            isEnabled = true
             statusDescription = "Requires approval in System Settings → Login Items"
         case .notFound:
             isEnabled = false

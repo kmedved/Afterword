@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -13,8 +14,42 @@ private struct StagedShareManifest: Codable, Sendable {
 
 private enum ShareStagingState: Sendable {
     case staging
-    case succeeded(count: Int)
+    /// `failedCount` > 0 means a multi-file share only partly succeeded; `failureMessage` explains the first failure.
+    case succeeded(count: Int, failedCount: Int, failureMessage: String?)
     case failed(String)
+}
+
+/// Thread-safe cancellation shared between the MainActor UI and `NSItemProvider` background callbacks.
+private final class ShareStagingCancellation: @unchecked Sendable {
+    private let state = OSAllocatedUnfairLock<(cancelled: Bool, progresses: [Progress])>(
+        uncheckedState: (false, [])
+    )
+
+    var isCancelled: Bool {
+        state.withLockUnchecked { $0.cancelled }
+    }
+
+    func register(_ progress: Progress) {
+        let alreadyCancelled = state.withLockUnchecked { current -> Bool in
+            if !current.cancelled {
+                current.progresses.append(progress)
+            }
+            return current.cancelled
+        }
+        if alreadyCancelled {
+            progress.cancel()
+        }
+    }
+
+    func cancel() {
+        let progresses = state.withLockUnchecked { current -> [Progress] in
+            current.cancelled = true
+            let pending = current.progresses
+            current.progresses = []
+            return pending
+        }
+        progresses.forEach { $0.cancel() }
+    }
 }
 
 @MainActor
@@ -24,7 +59,6 @@ private final class ShareExtensionModel: ObservableObject {
 
 private struct ShareExtensionSheet: View {
     @ObservedObject var model: ShareExtensionModel
-    let onOpenAfterword: () -> Void
     let onDone: () -> Void
 
     var body: some View {
@@ -43,31 +77,33 @@ private struct ShareExtensionSheet: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
 
-                case .succeeded(let count):
-                    Image(systemName: "checkmark.circle.fill")
+                case .succeeded(let count, let failedCount, let failureMessage):
+                    Image(systemName: failedCount == 0 ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                         .font(.system(size: 52))
-                        .foregroundStyle(.green)
-                    Text(count == 1 ? "Saved to Afterword" : "Saved \(count) Clips to Afterword")
+                        .foregroundStyle(failedCount == 0 ? .green : .orange)
+                    Text(Self.successTitle(count: count, failedCount: failedCount))
                         .font(.headline)
-                    Text("Open Afterword to transcribe, clean background noise, or identify speakers.")
+                        .multilineTextAlignment(.center)
+                    if failedCount > 0, let failureMessage {
+                        Text(failureMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal)
+                    }
+                    Text("Afterword imports it the next time you open the app. You can then transcribe, clean background noise, or identify speakers.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
 
-                    VStack(spacing: 10) {
-                        Button(action: onOpenAfterword) {
-                            Text("Open Afterword")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-
-                        Button("Done", action: onDone)
-                            .buttonStyle(.bordered)
-                            .controlSize(.large)
+                    Button(action: onDone) {
+                        Text("Done")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                     .padding(.top, 8)
                     .padding(.horizontal, 24)
 
@@ -100,14 +136,26 @@ private struct ShareExtensionSheet: View {
             }
         }
     }
+
+    private static func successTitle(count: Int, failedCount: Int) -> String {
+        if failedCount > 0 {
+            let total = count + failedCount
+            return "Saved \(count) of \(total) Clips to Afterword"
+        }
+        return count == 1 ? "Saved to Afterword" : "Saved \(count) Clips to Afterword"
+    }
 }
 
 /// Lightweight iOS Share Extension that stages shared audio and video files (Voice Memos, WhatsApp,
 /// Photos, Files, Screen Recordings) into the shared App Group inbox for `Afterword-iPhone`.
-@objc(ShareViewController)
+///
+/// No `@objc(...)` rename: `NSExtensionPrincipalClass` is `$(PRODUCT_MODULE_NAME).ShareViewController`,
+/// which only resolves while the class keeps its module-qualified Objective-C name.
 final class ShareViewController: UIViewController {
     private let model = ShareExtensionModel()
     private var didStartStaging = false
+    private var stagingTask: Task<Void, Never>?
+    private let cancellation = ShareStagingCancellation()
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -115,9 +163,6 @@ final class ShareViewController: UIViewController {
 
         let rootView = ShareExtensionSheet(
             model: model,
-            onOpenAfterword: { [weak self] in
-                self?.openContainingAppAndFinish()
-            },
             onDone: { [weak self] in
                 self?.finishExtension()
             }
@@ -139,7 +184,7 @@ final class ShareViewController: UIViewController {
         super.viewDidAppear(animated)
         guard !didStartStaging else { return }
         didStartStaging = true
-        Task { [weak self] in
+        stagingTask = Task { [weak self] in
             await self?.stageIncomingAttachments()
         }
     }
@@ -158,22 +203,37 @@ final class ShareViewController: UIViewController {
         }
 
         var stagedCount = 0
-        var lastError: String?
+        var failedCount = 0
+        var firstError: String?
 
         for provider in providers {
+            if Task.isCancelled || cancellation.isCancelled { return }
             guard let typeID = Self.preferredMediaTypeIdentifier(for: provider) else { continue }
             do {
-                try await Self.copyAttachment(provider: provider, typeIdentifier: typeID, into: inboxDir)
+                try await Self.copyAttachment(
+                    provider: provider,
+                    typeIdentifier: typeID,
+                    into: inboxDir,
+                    cancellation: cancellation
+                )
                 stagedCount += 1
             } catch {
-                lastError = error.localizedDescription
+                if Task.isCancelled || cancellation.isCancelled { return }
+                failedCount += 1
+                if firstError == nil {
+                    firstError = error.localizedDescription
+                }
             }
         }
 
         if stagedCount > 0 {
-            model.state = .succeeded(count: stagedCount)
+            model.state = .succeeded(
+                count: stagedCount,
+                failedCount: failedCount,
+                failureMessage: firstError.map { "\(failedCount) could not be saved: \($0)" }
+            )
         } else {
-            model.state = .failed(lastError ?? "No supported audio or video file was found.")
+            model.state = .failed(firstError ?? "No supported audio or video file was found.")
         }
     }
 
@@ -194,30 +254,41 @@ final class ShareViewController: UIViewController {
         return inbox
     }
 
+    /// Picks the most specific media type the provider offers. `registeredTypeIdentifiers` is ordered by
+    /// fidelity, so a concrete type (e.g. `com.apple.quicktime-movie`) wins over abstract `public.movie`,
+    /// whose missing filename extension would otherwise mislabel a video as `.m4a`.
     private static func preferredMediaTypeIdentifier(for provider: NSItemProvider) -> String? {
-        let preferredTypes: [UTType] = [
-            .audio,
-            .movie,
-            .audiovisualContent,
-            .mpeg4Audio,
-            .mpeg4Movie,
-            .quickTimeMovie,
-            .mp3,
-            .wav,
-            .aiff,
-        ]
-        for utType in preferredTypes {
-            if provider.hasItemConformingToTypeIdentifier(utType.identifier) {
-                return utType.identifier
+        let mediaRoots: [UTType] = [.audio, .movie, .audiovisualContent]
+        let registered = provider.registeredTypeIdentifiers.compactMap { identifier -> UTType? in
+            guard let type = UTType(identifier), mediaRoots.contains(where: { type.conforms(to: $0) }) else {
+                return nil
             }
+            return type
         }
-        for registered in provider.registeredTypeIdentifiers {
-            if let utType = UTType(registered),
-               utType.conforms(to: .audio) || utType.conforms(to: .movie) || utType.conforms(to: .audiovisualContent) {
-                return registered
-            }
+        if let concrete = registered.first(where: { $0.preferredFilenameExtension != nil }) {
+            return concrete.identifier
+        }
+        if let anyMedia = registered.first {
+            return anyMedia.identifier
+        }
+        for abstract in [UTType.movie, .audiovisualContent, .audio]
+        where provider.hasItemConformingToTypeIdentifier(abstract.identifier) {
+            return abstract.identifier
         }
         return nil
+    }
+
+    /// Filename extension for an extensionless shared file. Videos must keep a video extension so the app
+    /// extracts their audio track instead of treating the container as audio.
+    private static func fallbackFilenameExtension(for typeIdentifier: String) -> String {
+        guard let type = UTType(typeIdentifier) else { return "mov" }
+        if let preferred = type.preferredFilenameExtension {
+            return preferred
+        }
+        if type.conforms(to: .movie) || (type.conforms(to: .audiovisualContent) && !type.conforms(to: .audio)) {
+            return "mov"
+        }
+        return type.conforms(to: .audio) ? "m4a" : "mov"
     }
 
     /// Synchronously copies the ephemeral file provided by iOS inside `loadFileRepresentation`
@@ -225,11 +296,17 @@ final class ShareViewController: UIViewController {
     private static func copyAttachment(
         provider: NSItemProvider,
         typeIdentifier: String,
-        into inboxDir: URL
+        into inboxDir: URL,
+        cancellation: ShareStagingCancellation
     ) async throws {
         let suggestedName = provider.suggestedName
+        let fallbackExt = fallbackFilenameExtension(for: typeIdentifier)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { ephemeralURL, error in
+            let progress = provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { ephemeralURL, error in
+                if cancellation.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 if let error {
                     continuation.resume(throwing: error)
                     return
@@ -243,14 +320,13 @@ final class ShareViewController: UIViewController {
                     return
                 }
 
+                let fm = FileManager.default
+                let id = UUID()
+                let payloadDir = inboxDir.appendingPathComponent(id.uuidString, isDirectory: true)
                 do {
-                    let fm = FileManager.default
-                    let id = UUID()
-                    let payloadDir = inboxDir.appendingPathComponent(id.uuidString, isDirectory: true)
                     try fm.createDirectory(at: payloadDir, withIntermediateDirectories: true)
 
                     let rawFilename = ephemeralURL.lastPathComponent
-                    let fallbackExt = UTType(typeIdentifier)?.preferredFilenameExtension ?? "m4a"
                     let safeName: String
                     if rawFilename.isEmpty || rawFilename == "/" {
                         safeName = "SharedMedia.\(fallbackExt)"
@@ -261,10 +337,10 @@ final class ShareViewController: UIViewController {
                     }
 
                     let destinationURL = payloadDir.appendingPathComponent(safeName)
-                    if fm.fileExists(atPath: destinationURL.path) {
-                        try fm.removeItem(at: destinationURL)
-                    }
                     try fm.copyItem(at: ephemeralURL, to: destinationURL)
+                    if cancellation.isCancelled {
+                        throw CancellationError()
+                    }
 
                     let cleanedSuggested = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
                     let baseTitle = destinationURL.deletingPathExtension().lastPathComponent
@@ -285,26 +361,19 @@ final class ShareViewController: UIViewController {
 
                     continuation.resume(returning: ())
                 } catch {
+                    // Never leave a half-copied payload behind without its `.ready.json` marker.
+                    try? fm.removeItem(at: payloadDir)
                     continuation.resume(throwing: error)
                 }
             }
-        }
-    }
-
-    private func openContainingAppAndFinish() {
-        guard let url = URL(string: "afterword://import-shared"),
-              let context = extensionContext else {
-            finishExtension()
-            return
-        }
-        context.open(url) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.finishExtension()
-            }
+            cancellation.register(progress)
         }
     }
 
     private func finishExtension() {
+        cancellation.cancel()
+        stagingTask?.cancel()
+        stagingTask = nil
         extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
     }
 }

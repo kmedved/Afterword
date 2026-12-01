@@ -26,7 +26,8 @@ struct AfterwordApp: App {
 
     var body: some Scene {
         #if os(macOS)
-        WindowGroup("Afterword", id: "library") {
+        // A single library window: "Open Afterword" brings it forward instead of opening duplicates.
+        Window("Afterword", id: "library") {
             MacRootView(store: store)
                 .task { await store.performLaunchRecovery() }
         }
@@ -45,6 +46,8 @@ struct AfterwordApp: App {
         Settings {
             MacSettingsView(store: store)
         }
+        // Lets the Settings window grow beyond its minimum content size when dragged.
+        .windowResizability(.contentMinSize)
         #elseif os(iOS)
         WindowGroup("Afterword") {
             iPhoneRootView(store: store)
@@ -55,6 +58,9 @@ struct AfterwordApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         Task { await store.handleSceneBecameActive() }
+                    } else if phase == .background {
+                        // Release idle ML models (hundreds of MB) so a suspended app isn't the first jetsam victim.
+                        Task { await store.transcription?.unloadAllCachedModels() }
                     }
                 }
         }
@@ -95,11 +101,38 @@ final class AfterwordAppDelegate: NSObject, WKApplicationDelegate {
     }
 }
 #else
+@MainActor
 final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
+    private var lastActivationRefresh: Date?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         AfterwordStore.shared.startServices()
         if !DemoSeedService.shouldSeedOnLaunch {
             NSApplication.shared.registerForRemoteNotifications()
+        }
+        // macOS has no scene-activation callback for a menu-bar/hub app: refresh and sync when the user
+        // returns to the app (throttled) and always after the Mac wakes from sleep.
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let last = self.lastActivationRefresh, Date().timeIntervalSince(last) < 30 { return }
+                self.lastActivationRefresh = Date()
+                Task { await AfterwordStore.shared.handleSceneBecameActive() }
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.lastActivationRefresh = Date()
+                Task { await AfterwordStore.shared.handleSceneBecameActive() }
+            }
         }
         Task { @MainActor in
             #if DEBUG
@@ -115,12 +148,19 @@ final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let coordinator = AfterwordStore.shared.transcription,
-              coordinator.hasActiveWorkForTermination else {
+        let store = AfterwordStore.shared
+        let isRecording = store.capture.isRecording || store.capture.isTransitioning
+        let coordinator = store.transcription
+        let hasTranscriptionWork = coordinator?.hasActiveWorkForTermination ?? false
+        guard isRecording || hasTranscriptionWork else {
             return .terminateNow
         }
         Task { @MainActor in
-            await coordinator.prepareForGracefulTermination()
+            if store.capture.isRecording {
+                // Save the recording properly instead of leaving it to crash recovery on next launch.
+                await store.stopRecording()
+            }
+            await coordinator?.prepareForGracefulTermination()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

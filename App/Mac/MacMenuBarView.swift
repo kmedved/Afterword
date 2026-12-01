@@ -16,6 +16,7 @@ struct MacMenuBarView: View {
         VStack(alignment: .leading, spacing: 12) {
             header
             recordControl
+            captureNotices
             queueCard
             autoTranscribeToggle
             Divider()
@@ -68,6 +69,7 @@ struct MacMenuBarView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
                 .controlSize(.large)
+                .disabled(store.capture.isTransitioning)
             }
             .padding(12)
             .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -87,8 +89,59 @@ struct MacMenuBarView: View {
             .buttonStyle(.borderedProminent)
             .tint(.red)
             .controlSize(.large)
+            .disabled(store.capture.isTransitioning)
             .help("Start recording on this Mac")
             .transition(.opacity)
+        }
+    }
+
+    // MARK: Capture errors / interruptions
+
+    /// Recording errors and the interrupted-recording follow-up, shown here too because recordings are often
+    /// started from the menu bar with no library window open.
+    @ViewBuilder
+    private var captureNotices: some View {
+        if let error = store.capture.lastError {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                Text(error)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button {
+                    store.capture.clearLastError()
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Dismiss")
+            }
+            .padding(8)
+            .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        if store.capture.lastInterruptedRecordingID != nil, !store.capture.isRecording {
+            HStack(spacing: 8) {
+                Image(systemName: "waveform.badge.exclamationmark")
+                    .foregroundStyle(.orange)
+                Text("Last recording was interrupted.")
+                    .font(.caption)
+                Spacer(minLength: 4)
+                Button("Follow-up") {
+                    Task { await store.startFollowUpAfterInterruption() }
+                }
+                .controlSize(.small)
+                .disabled(store.capture.isTransitioning)
+                Button {
+                    store.capture.dismissInterruptionBanner()
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Dismiss")
+            }
+            .padding(8)
+            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 

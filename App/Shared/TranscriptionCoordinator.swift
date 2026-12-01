@@ -23,6 +23,7 @@ final class TranscriptionCoordinator: ObservableObject {
         case emptyTranscript
         case noSpeakersDetected
         case transcriptChanged
+        case modelDownloadInProgress
 
         var errorDescription: String? {
             switch self {
@@ -36,8 +37,22 @@ final class TranscriptionCoordinator: ObservableObject {
                 return "No distinct speakers were detected in this recording."
             case .transcriptChanged:
                 return "The transcript changed while speakers were being identified. Please try again."
+            case .modelDownloadInProgress:
+                return "Wait for the model download in Settings to finish before identifying speakers."
             }
         }
+    }
+
+    /// Pass as `localeIdentifier` to request engine auto-detection explicitly, instead of `nil`, which means
+    /// "use the Default language from Settings".
+    nonisolated static let automaticLocaleIdentifier = "auto"
+
+    /// Shown when an optional enhancement (noise cleaning) couldn't run and the original audio was used.
+    struct EnhancementFallbackNotice: Equatable, Sendable {
+        let recordingID: UUID
+        let engineID: String
+        let message: String
+        let date: Date
     }
 
     @Published private(set) var activeAttempt: TranscriptionAttempt?
@@ -70,10 +85,29 @@ final class TranscriptionCoordinator: ObservableObject {
     @Published private(set) var diarizerDownloadProgress: Double = 0
     @Published private(set) var diarizerDownloadError: String?
     @Published private(set) var activeDiarizationRecordingID: UUID?
+    @Published private(set) var lastEnhancementFallback: EnhancementFallbackNotice?
 
+    /// Per-job choices captured when a manual request is queued, so later Settings changes (or the per-recording
+    /// "Clean noise" checkbox on another recording) never alter an already-queued job.
     private struct ManualOverride {
         var denoise: Bool?
         var diarize: Bool?
+        /// True only when the caller explicitly demanded noise cleaning: a cleaning failure then fails the job.
+        var requireDenoise: Bool = false
+    }
+
+    /// Holds a `UIBackgroundTaskIdentifier` so the expiration handler can end it synchronously.
+    @MainActor
+    private final class BackgroundTaskHandle {
+        #if os(iOS)
+        var id: UIBackgroundTaskIdentifier = .invalid
+
+        func end(_ app: UIApplication) {
+            guard id != .invalid else { return }
+            app.endBackgroundTask(id)
+            id = .invalid
+        }
+        #endif
     }
 
     /// Which ML model a pipeline stage needs resident (iOS keeps at most one loaded at a time).
@@ -104,10 +138,23 @@ final class TranscriptionCoordinator: ObservableObject {
     private var workerLoopRunning = false
     private var needsAnotherDrain = false
     private var isTerminating = false
+    /// Drains are held until `startup()` has recovered an interrupted attempt from the previous launch;
+    /// otherwise crash recovery would mistake a job started earlier in this launch for a crashed one.
+    private var hasStartedUp = false
+    /// Set by the iOS background-task expiration handler for the current job. Optional speaker identification
+    /// may swallow the cancellation and still return a transcript; the queue must stop regardless.
+    private var didExpireBackgroundTime = false
     /// Transient per-job denoise/diarize overrides for manual requests (never persisted).
     private var manualOverrides: [TranscriptionJobKey: ManualOverride] = [:]
     /// Monotonic token so late progress callbacks from a finished stage never overwrite a newer stage.
     private var stageToken: UInt64 = 0
+    private var stageBaseDescription: String?
+    private var stageProcessingStarted = false
+    /// Token of the current "Transcribing…" stage, which mirrors Whisper/Parakeet first-use model downloads.
+    private var transcribeStageToken: UInt64?
+    /// Recent failed automatic noise-cleaner downloads (e.g. offline), so each job doesn't wait on the network again.
+    private var denoiseAutoDownloadFailedAt: [DenoiseQuality: Date] = [:]
+    private static let denoiseDownloadRetryInterval: TimeInterval = 10 * 60
     private var cancellables: Set<AnyCancellable> = []
 
     init(
@@ -161,6 +208,10 @@ final class TranscriptionCoordinator: ObservableObject {
     }
 
     func startup() async {
+        guard !hasStartedUp else {
+            scheduleDrain()
+            return
+        }
         do {
             if let interrupted = try await queue.recoverFromInterruptedLaunch() {
                 log.warning("Recovered interrupted transcription attempt for \(interrupted.key.recordingId) (\(interrupted.key.engineId))")
@@ -168,9 +219,14 @@ final class TranscriptionCoordinator: ObservableObject {
         } catch {
             log.error("Failed recovering transcription queue: \(error)")
         }
+        hasStartedUp = true
         await refreshEngines()
         await refreshPublishedQueueState()
         scheduleDrain()
+    }
+
+    func clearEnhancementFallbackNotice() {
+        lastEnhancementFallback = nil
     }
 
     func refreshEngines() async {
@@ -182,16 +238,11 @@ final class TranscriptionCoordinator: ObservableObject {
         let whisperEngine = WhisperKitTranscriptionEngine(
             modelVariant: selectedVariant,
             modelStore: modelStore,
-            downloadProgressHandler: { [weak self] variant, fraction in
+            downloadProgressHandler: { [weak self] _, fraction in
+                // A job's first-use download is shown in the job's own stage, never in the Settings indicators,
+                // so a late callback can't leave Settings stuck showing a download.
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    // Only report in-flight progress here; completion/error cleanup happens in `defer` around the awaited call.
-                    if fraction < 1.0 {
-                        self.downloadingWhisperVariant = variant
-                        self.whisperDownloadProgress = fraction
-                    } else if self.downloadingWhisperVariant == variant {
-                        self.whisperDownloadProgress = 1.0
-                    }
+                    self?.reportTranscribeStageDownload(label: "Whisper model", fraction: fraction)
                 }
             }
         )
@@ -200,15 +251,9 @@ final class TranscriptionCoordinator: ObservableObject {
         let parakeetEngine = ParakeetTranscriptionEngine(
             modelVariant: selectedParakeetVariant,
             modelStore: parakeetStore,
-            downloadProgressHandler: { [weak self] variant, fraction in
+            downloadProgressHandler: { [weak self] _, fraction in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if fraction < 1.0 {
-                        self.downloadingParakeetVariant = variant
-                        self.parakeetDownloadProgress = fraction
-                    } else if self.downloadingParakeetVariant == variant {
-                        self.parakeetDownloadProgress = 1.0
-                    }
+                    self?.reportTranscribeStageDownload(label: "Parakeet model", fraction: fraction)
                 }
             }
         )
@@ -246,6 +291,8 @@ final class TranscriptionCoordinator: ObservableObject {
         defer {
             downloadingWhisperVariant = nil
             whisperDownloadProgress = 0
+            // Jobs wait while a Settings download runs (iPhone); resume the queue now.
+            scheduleDrain()
         }
         do {
             _ = try await modelStore.downloadModel(variant: variant) { [weak self] fraction in
@@ -280,6 +327,8 @@ final class TranscriptionCoordinator: ObservableObject {
         defer {
             downloadingParakeetVariant = nil
             parakeetDownloadProgress = 0
+            // Jobs wait while a Settings download runs (iPhone); resume the queue now.
+            scheduleDrain()
         }
         do {
             _ = try await parakeetStore.downloadModel(variant: variant) { [weak self] fraction in
@@ -310,13 +359,24 @@ final class TranscriptionCoordinator: ObservableObject {
 
     func downloadDenoiseModel(quality: DenoiseQuality) async {
         guard !isDownloadingAnyModel else { return }
+        #if os(iOS)
+        // `downloadModel` loads the model; iPhone keeps one model resident, so never alongside a running job.
+        guard activeAttempt == nil, activeDiarizationRecordingID == nil else {
+            denoiseDownloadError = "Wait for the current transcription or speaker identification to finish."
+            return
+        }
+        #endif
+        // Reserve the busy state before the first suspension so a second tap can't start a parallel download.
         denoiseDownloadError = nil
         downloadingDenoiseQuality = quality
         denoiseDownloadProgress = 0
         defer {
             downloadingDenoiseQuality = nil
             denoiseDownloadProgress = 0
+            // Jobs wait while a Settings download runs (iPhone); resume the queue now.
+            scheduleDrain()
         }
+        await prepareMemory(for: .denoiser)
         do {
             try await denoiseService.downloadModel(quality: quality) { [weak self] fraction in
                 Task { @MainActor [weak self] in
@@ -348,13 +408,22 @@ final class TranscriptionCoordinator: ObservableObject {
 
     func downloadDiarizerModels() async {
         guard !isDownloadingAnyModel else { return }
+        #if os(iOS)
+        guard activeAttempt == nil, activeDiarizationRecordingID == nil else {
+            diarizerDownloadError = "Wait for the current transcription or speaker identification to finish."
+            return
+        }
+        #endif
         diarizerDownloadError = nil
         isDownloadingDiarizer = true
         diarizerDownloadProgress = 0
         defer {
             isDownloadingDiarizer = false
             diarizerDownloadProgress = 0
+            // Jobs wait while a Settings download runs (iPhone); resume the queue now.
+            scheduleDrain()
         }
+        await prepareMemory(for: .diarizer)
         do {
             try await diarizerService.downloadModels { [weak self] fraction in
                 Task { @MainActor [weak self] in
@@ -403,6 +472,15 @@ final class TranscriptionCoordinator: ObservableObject {
         #endif
     }
 
+    /// The model automatic work would use for `engineID` now; a hub upgrades transcripts from weaker models.
+    private func preferredModel(forEngineID engineID: String) -> String? {
+        switch engineID {
+        case WhisperModelCatalog.engineID: return settings.effectiveWhisperModelVariant
+        case ParakeetModelCatalog.engineID: return settings.effectiveParakeetModelVariant
+        default: return nil
+        }
+    }
+
     private static func modelSlot(forEngineID engineID: String) -> ModelSlot {
         switch engineID {
         case WhisperModelCatalog.engineID: return .whisper
@@ -416,6 +494,9 @@ final class TranscriptionCoordinator: ObservableObject {
     @discardableResult
     private func beginStage(_ description: String, progress: Double?) -> UInt64 {
         stageToken &+= 1
+        stageBaseDescription = description
+        stageProcessingStarted = false
+        transcribeStageToken = nil
         activeStageDescription = description
         activeStageProgress = progress
         return stageToken
@@ -424,6 +505,9 @@ final class TranscriptionCoordinator: ObservableObject {
     private func clearStage(ifToken token: UInt64? = nil) {
         if let token, token != stageToken { return }
         stageToken &+= 1
+        stageBaseDescription = nil
+        stageProcessingStarted = false
+        transcribeStageToken = nil
         activeStageDescription = nil
         activeStageProgress = nil
     }
@@ -432,58 +516,62 @@ final class TranscriptionCoordinator: ObservableObject {
         { [weak self] fraction in
             Task { @MainActor [weak self] in
                 guard let self, self.stageToken == token else { return }
+                self.stageProcessingStarted = true
+                if let base = self.stageBaseDescription {
+                    self.activeStageDescription = base
+                }
                 self.activeStageProgress = min(max(fraction.isFinite ? fraction : 0, 0), 1)
             }
         }
     }
 
-    /// Mirrors a job-triggered (automatic) noise cleaner download into the Settings progress indicators.
-    private func denoiseAutoDownloadHandler(_ quality: DenoiseQuality, token: UInt64) -> @Sendable (Double) -> Void {
+    /// Shows a job-triggered first-use model download (noise cleaner, diarizer) as real progress in that
+    /// stage, then hands back to the stage's own processing progress.
+    private func stageDownloadHandler(_ token: UInt64, label: String) -> @Sendable (Double) -> Void {
         { [weak self] fraction in
             Task { @MainActor [weak self] in
-                guard let self, self.stageToken == token else { return }
-                if fraction < 1.0 {
-                    self.downloadingDenoiseQuality = quality
-                    self.denoiseDownloadProgress = fraction
-                } else if self.downloadingDenoiseQuality == quality {
-                    self.denoiseDownloadProgress = 1.0
-                }
+                guard let self, self.stageToken == token, !self.stageProcessingStarted else { return }
+                self.applyStageDownloadProgress(label: label, fraction: fraction)
             }
         }
     }
 
-    /// Mirrors a job-triggered (automatic) diarizer download into the Settings progress indicators.
-    private func diarizerAutoDownloadHandler(token: UInt64) -> @Sendable (Double) -> Void {
-        { [weak self] fraction in
-            Task { @MainActor [weak self] in
-                guard let self, self.stageToken == token else { return }
-                if fraction < 1.0 {
-                    self.isDownloadingDiarizer = true
-                    self.diarizerDownloadProgress = fraction
-                } else if self.isDownloadingDiarizer {
-                    self.diarizerDownloadProgress = 1.0
-                }
-            }
+    private func reportTranscribeStageDownload(label: String, fraction: Double) {
+        guard let token = transcribeStageToken, token == stageToken else { return }
+        applyStageDownloadProgress(label: label, fraction: fraction, completedProgress: nil)
+    }
+
+    private func applyStageDownloadProgress(label: String, fraction: Double, completedProgress: Double? = 0) {
+        let clamped = min(max(fraction.isFinite ? fraction : 0, 0), 1)
+        if clamped < 1.0 {
+            activeStageDescription = "Downloading \(label)…"
+            activeStageProgress = clamped
+        } else {
+            activeStageDescription = stageBaseDescription
+            activeStageProgress = completedProgress
         }
     }
 
-    private func clearAutoDownloadIndicators() {
-        if downloadingWhisperVariant != nil {
-            downloadingWhisperVariant = nil
-            whisperDownloadProgress = 0
-        }
-        if downloadingParakeetVariant != nil {
-            downloadingParakeetVariant = nil
-            parakeetDownloadProgress = 0
-        }
-        if downloadingDenoiseQuality != nil {
-            downloadingDenoiseQuality = nil
-            denoiseDownloadProgress = 0
-        }
-        if isDownloadingDiarizer {
-            isDownloadingDiarizer = false
-            diarizerDownloadProgress = 0
-        }
+    private var installedModelSnapshot: (whisper: Set<String>, parakeet: Set<String>, denoise: Set<DenoiseQuality>, diarizer: Bool) {
+        (installedWhisperVariants, installedParakeetVariants, installedDenoiseQualities, isDiarizerInstalled)
+    }
+
+    /// A model that a job auto-downloaded successfully makes an earlier Settings download error stale.
+    private func clearDownloadErrorsForNewlyInstalledModels(
+        since before: (whisper: Set<String>, parakeet: Set<String>, denoise: Set<DenoiseQuality>, diarizer: Bool)
+    ) {
+        if !installedWhisperVariants.subtracting(before.whisper).isEmpty { whisperDownloadError = nil }
+        if !installedParakeetVariants.subtracting(before.parakeet).isEmpty { parakeetDownloadError = nil }
+        if !installedDenoiseQualities.subtracting(before.denoise).isEmpty { denoiseDownloadError = nil }
+        if isDiarizerInstalled && !before.diarizer { diarizerDownloadError = nil }
+    }
+
+    private static var isAppInForeground: Bool {
+        #if os(iOS)
+        UIApplication.shared.applicationState == .active
+        #else
+        true
+        #endif
     }
 
     private static func isCancellation(_ error: Error) -> Bool {
@@ -501,12 +589,12 @@ final class TranscriptionCoordinator: ObservableObject {
     ) async {
         await refreshEngines()
         let key = TranscriptionJobKey(recordingId: recordingID, engineId: engineID)
-        if denoiseOverride != nil || diarizeOverride != nil {
-            manualOverrides[key] = ManualOverride(denoise: denoiseOverride, diarize: diarizeOverride)
-        } else {
-            // A fresh request without overrides must not inherit a stale one from an earlier request.
-            manualOverrides.removeValue(forKey: key)
-        }
+        // Snapshot the enhancement choices now; a fresh request always replaces an earlier one's.
+        manualOverrides[key] = ManualOverride(
+            denoise: denoiseOverride ?? settings.denoiseBeforeTranscription,
+            diarize: diarizeOverride ?? settings.diarizeDuringTranscription,
+            requireDenoise: denoiseOverride == true
+        )
         do {
             try await queue.requestRetry(
                 recordingId: recordingID,
@@ -546,6 +634,8 @@ final class TranscriptionCoordinator: ObservableObject {
     func scheduleDrain() {
         guard !isTerminating else { return }
         needsAnotherDrain = true
+        // `startup()` drains once crash recovery is done; nothing may start an attempt before that.
+        guard hasStartedUp else { return }
         guard !workerLoopRunning else { return }
         workerLoopRunning = true
         isWorkerRunning = true
@@ -590,9 +680,13 @@ final class TranscriptionCoordinator: ObservableObject {
             throw SpeakerIdentificationError.alreadyRunning
         }
         #if os(iOS)
-        // iPhone keeps one model resident at a time; never load the diarizer next to an active ASR model.
+        // iPhone keeps one model resident at a time; never load the diarizer next to an active ASR model or a
+        // model being downloaded (and loaded) from Settings.
         guard activeAttempt == nil else {
             throw SpeakerIdentificationError.transcriptionInProgress
+        }
+        guard !isDownloadingAnyModel else {
+            throw SpeakerIdentificationError.modelDownloadInProgress
         }
         #endif
         guard !existingTranscript.segments.isEmpty else {
@@ -601,20 +695,19 @@ final class TranscriptionCoordinator: ObservableObject {
 
         activeDiarizationRecordingID = recordingID
         let token = beginStage("Identifying speakers…", progress: 0)
+        let modelsBefore = installedModelSnapshot
         defer {
             activeDiarizationRecordingID = nil
             activeDiarizationCancel = nil
             clearStage(ifToken: token)
-            if isDownloadingDiarizer {
-                isDownloadingDiarizer = false
-                diarizerDownloadProgress = 0
-            }
+            // iPhone holds the queue while the diarizer is resident; resume it now.
+            scheduleDrain()
         }
 
         await prepareMemory(for: .diarizer)
 
         let diarizer = diarizerService
-        let downloadHandler = diarizerAutoDownloadHandler(token: token)
+        let downloadHandler = stageDownloadHandler(token, label: "speaker identification models")
         let progressHandler = stageProgressHandler(token)
         let diarizeTask = Task<[DiarizedTurn], Error> {
             try await diarizer.diarize(
@@ -633,21 +726,15 @@ final class TranscriptionCoordinator: ObservableObject {
         defer { ProcessInfo.processInfo.endActivity(activity) }
         #elseif os(iOS)
         let app = UIApplication.shared
-        var bgTask = UIBackgroundTaskIdentifier.invalid
-        bgTask = app.beginBackgroundTask(withName: "Afterword Speaker Identification") {
-            diarizeTask.cancel()
-            Task { @MainActor in
-                if bgTask != .invalid {
-                    app.endBackgroundTask(bgTask)
-                    bgTask = .invalid
-                }
+        let bgTask = BackgroundTaskHandle()
+        bgTask.id = app.beginBackgroundTask(withName: "Afterword Speaker Identification") {
+            // Runs on the main thread; end the task synchronously or iOS terminates the app.
+            MainActor.assumeIsolated {
+                diarizeTask.cancel()
+                bgTask.end(app)
             }
         }
-        defer {
-            if bgTask != .invalid {
-                app.endBackgroundTask(bgTask)
-            }
-        }
+        defer { bgTask.end(app) }
         #endif
 
         let turns = try await withTaskCancellationHandler {
@@ -656,6 +743,7 @@ final class TranscriptionCoordinator: ObservableObject {
             diarizeTask.cancel()
         }
         isDiarizerInstalled = await diarizerService.isModelInstalled()
+        clearDownloadErrorsForNewlyInstalledModels(since: modelsBefore)
 
         guard !turns.isEmpty else {
             throw SpeakerIdentificationError.noSpeakersDetected
@@ -693,25 +781,13 @@ final class TranscriptionCoordinator: ObservableObject {
     /// Drops custom names whose raw label no longer appears after (re-)diarization so a stale
     /// "Speaker 2 = Alex" mapping never silently relabels a different voice.
     private static func pruningStaleSpeakerNames(_ transcript: Transcript) -> Transcript {
-        guard let names = transcript.speakerNames, !names.isEmpty else { return transcript }
-        let present = Set(transcript.orderedSpeakers)
-        let kept = names.filter { present.contains($0.key) }
-        guard kept.count != names.count else { return transcript }
-        return Transcript(
-            schemaVersion: transcript.schemaVersion,
-            recordingId: transcript.recordingId,
-            engine: transcript.engine,
-            model: transcript.model,
-            localeIdentifier: transcript.localeIdentifier,
-            completedAt: transcript.completedAt,
-            segments: transcript.segments,
-            speakerNames: kept.isEmpty ? nil : kept
-        )
+        transcript.keepingSpeakerNames(for: Set(transcript.orderedSpeakers))
     }
 
     // MARK: - Worker
 
     private func drainLoop() async {
+        var stoppedForBackgroundExpiry = false
         defer {
             workerLoopRunning = false
             isWorkerRunning = false
@@ -719,20 +795,34 @@ final class TranscriptionCoordinator: ObservableObject {
             if activeDiarizationRecordingID == nil {
                 clearStage()
             }
+            // A request that arrived while this loop finished its last awaits would otherwise be lost. After a
+            // background-expiry stop, only restart if the app is already back in the foreground.
+            if needsAnotherDrain && !isTerminating && (!stoppedForBackgroundExpiry || Self.isAppInForeground) {
+                scheduleDrain()
+            }
         }
 
-        while needsAnotherDrain && !Task.isCancelled && !isTerminating {
+        drain: while needsAnotherDrain && !Task.isCancelled && !isTerminating {
             needsAnotherDrain = false
             while !Task.isCancelled && !isTerminating {
+                #if os(iOS)
+                // iPhone keeps one ML model resident: never start a job while speaker identification or a Settings
+                // model download runs. Both reschedule the queue when they finish.
+                if activeDiarizationRecordingID != nil || isDownloadingAnyModel { break drain }
+                #endif
                 await refreshEngines()
                 do {
                     let recordings = try await repository.listRecordings(includeTrashed: false, includeTombstones: false)
+                    // Recordings trashed or deleted elsewhere (e.g. via CloudKit) drop their queued retries,
+                    // failures, and crash counts here, so they can't linger as "queued" or "failed".
+                    try await queue.reconcileRemovedRecordings(liveIDs: Set(recordings.map(\.id)))
                     let defaultID = settings.defaultEngineID
                     let allowAuto = supportsAutomaticQueue && settings.autoTranscribeOnThisMac
                     guard let attempt = try await queue.nextAttempt(
                         from: recordings,
                         defaultEngineID: defaultID,
-                        includeAutomatic: allowAuto
+                        includeAutomatic: allowAuto,
+                        preferredModel: allowAuto ? preferredModel(forEngineID: defaultID) : nil
                     ) else {
                         break
                     }
@@ -740,6 +830,22 @@ final class TranscriptionCoordinator: ObservableObject {
                     activeAttempt = attempt
                     await refreshPublishedQueueState()
                     await onQueueChanged()
+
+                    // Re-check after the awaits above: the recording may have been trashed or purged (cancelling
+                    // this attempt) before there was a job to cancel.
+                    guard await queue.activeAttempt()?.attemptId == attempt.attemptId else {
+                        log.info("Skipped transcription attempt for \(attempt.key.recordingId): cancelled before it started")
+                        await refreshPublishedQueueState()
+                        continue
+                    }
+                    #if os(iOS)
+                    if activeDiarizationRecordingID != nil {
+                        // Speaker identification started meanwhile: hand the attempt back and resume afterwards.
+                        _ = try? await queue.releaseActiveAttempt(attemptId: attempt.attemptId, preserveManualRetry: true)
+                        await refreshPublishedQueueState()
+                        break drain
+                    }
+                    #endif
 
                     let manifestLocaleID = recordings
                         .first { $0.id == attempt.key.recordingId }?
@@ -751,6 +857,7 @@ final class TranscriptionCoordinator: ObservableObject {
                     let shouldDenoise = jobOverride?.denoise ?? settings.denoiseBeforeTranscription
                     let shouldDiarize = jobOverride?.diarize ?? settings.diarizeDuringTranscription
                     let denoiseQuality = settings.effectiveDenoiseQuality
+                    let modelsBefore = installedModelSnapshot
 
                     var suspendedForBackgroundExpiry = false
 
@@ -765,24 +872,21 @@ final class TranscriptionCoordinator: ObservableObject {
                     #elseif os(iOS)
                     let app = UIApplication.shared
                     let currentAttemptID = attempt.attemptId
-                    var bgTask = UIBackgroundTaskIdentifier.invalid
-                    bgTask = app.beginBackgroundTask(withName: "Afterword Local Transcription") { [weak self] in
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            if self.activeTaskAttemptID == currentAttemptID {
+                    let bgTask = BackgroundTaskHandle()
+                    didExpireBackgroundTime = false
+                    bgTask.id = app.beginBackgroundTask(withName: "Afterword Local Transcription") { [weak self] in
+                        // Runs on the main thread; cancel and end the task synchronously or iOS terminates the app.
+                        MainActor.assumeIsolated {
+                            // Recorded for the whole task lifetime (including while saving the transcript or
+                            // notifying sync), so no new job starts with zero background time left.
+                            self?.didExpireBackgroundTime = true
+                            if let self, self.activeTaskAttemptID == currentAttemptID {
                                 self.activeCancel?()
                             }
-                            if bgTask != .invalid {
-                                app.endBackgroundTask(bgTask)
-                                bgTask = .invalid
-                            }
+                            bgTask.end(app)
                         }
                     }
-                    defer {
-                        if bgTask != .invalid {
-                            app.endBackgroundTask(bgTask)
-                        }
-                    }
+                    defer { bgTask.end(app) }
                     #endif
 
                     let jobTask = Task<Transcript, Error> { @MainActor in
@@ -790,7 +894,7 @@ final class TranscriptionCoordinator: ObservableObject {
                             attempt: attempt,
                             manifestLocaleID: manifestLocaleID,
                             shouldDenoise: shouldDenoise,
-                            requireDenoise: jobOverride?.denoise == true,
+                            requireDenoise: jobOverride?.requireDenoise == true,
                             denoiseQuality: denoiseQuality,
                             shouldDiarize: shouldDiarize
                         )
@@ -804,11 +908,10 @@ final class TranscriptionCoordinator: ObservableObject {
                     activeTaskAttemptID = nil
                     clearStage()
 
-                    // Always clear any auto-download indicator once the job exits (success, cancel, or error).
-                    clearAutoDownloadIndicators()
                     installedWhisperVariants = await modelStore.installedVariants()
                     installedParakeetVariants = await parakeetStore.installedVariants()
                     await refreshEnhancementModelState()
+                    clearDownloadErrorsForNewlyInstalledModels(since: modelsBefore)
 
                     // Attempt fencing: discard result if recording was trashed/purged or replaced.
                     guard await queue.activeAttempt()?.attemptId == attempt.attemptId else {
@@ -820,11 +923,20 @@ final class TranscriptionCoordinator: ObservableObject {
                     switch result {
                     case .success(let transcript):
                         do {
-                            try await repository.saveTranscript(transcript)
+                            // Automatic work never replaces a transcript from a stronger model (e.g. one that synced
+                            // in from the hub Mac while this ran); a manual request does what the user asked.
+                            try await repository.saveTranscript(
+                                transcript,
+                                rejectLowerQualityModel: !attempt.isManualRetry
+                            )
                             _ = try await queue.markCompleted(attemptId: attempt.attemptId)
                             log.info("Completed transcription for \(transcript.recordingId) via \(transcript.engine) (\(transcript.segments.count) segments)")
                             await refreshPublishedQueueState()
                             await onTranscriptSaved(transcript.recordingId, transcript.engine)
+                        } catch RecordingRepositoryError.lowerQualityTranscript {
+                            _ = try? await queue.markCompleted(attemptId: attempt.attemptId)
+                            log.info("Kept the existing higher-quality transcript for \(attempt.key.recordingId); discarded the automatic result")
+                            await refreshPublishedQueueState()
                         } catch {
                             _ = try? await queue.markFailed(
                                 attemptId: attempt.attemptId,
@@ -859,8 +971,12 @@ final class TranscriptionCoordinator: ObservableObject {
                         await refreshPublishedQueueState()
                         await onQueueChanged()
                     }
-                    if suspendedForBackgroundExpiry {
-                        break
+                    if suspendedForBackgroundExpiry || didExpireBackgroundTime {
+                        // Stop draining entirely (not just this pass): there's no background time left, and a new
+                        // job would only be cancelled again. Foreground activation schedules the queue again.
+                        didExpireBackgroundTime = false
+                        stoppedForBackgroundExpiry = true
+                        break drain
                     }
                 } catch {
                     log.error("Transcription queue loop error: \(error)")
@@ -883,14 +999,34 @@ final class TranscriptionCoordinator: ObservableObject {
         shouldDiarize: Bool
     ) async throws -> Transcript {
         let engine = try await registry.resolveEngine(requestedID: attempt.key.engineId)
-        let explicitLocale = attempt.localeIdentifier.map(Locale.init(identifier:)) ?? settings.effectiveLocale
+        // Only a manual request carries an explicit language choice. Automatic attempts carry the recorder's
+        // device locale, which must not override the Default language setting or engine auto-detection.
+        let requestedLocaleID = attempt.isManualRetry ? attempt.localeIdentifier : nil
+        let explicitLocale: Locale?
+        if requestedLocaleID == Self.automaticLocaleIdentifier {
+            explicitLocale = nil
+        } else if let requestedLocaleID, !requestedLocaleID.isEmpty {
+            explicitLocale = Locale(identifier: requestedLocaleID)
+        } else {
+            explicitLocale = settings.effectiveLocale
+        }
         let resolvedLocale: Locale?
         if let explicitLocale {
             resolvedLocale = explicitLocale
         } else if engine.descriptor.supportsAutomaticLanguageDetection {
             resolvedLocale = nil
         } else {
-            resolvedLocale = manifestLocaleID.map(Locale.init(identifier:))
+            resolvedLocale = manifestLocaleID.flatMap { $0.isEmpty ? nil : Locale(identifier: $0) }
+        }
+
+        // Fail fast on a language the selected model can't handle, before spending time on noise cleaning.
+        if let whisper = engine as? WhisperKitTranscriptionEngine,
+           !WhisperModelCatalog.supportsLocale(resolvedLocale, for: whisper.modelVariant) {
+            throw TranscriptionError.unsupportedLocale(resolvedLocale?.identifier ?? "unknown")
+        }
+        if let parakeet = engine as? ParakeetTranscriptionEngine,
+           !ParakeetModelCatalog.supportsLocale(resolvedLocale, for: parakeet.modelVariant) {
+            throw TranscriptionError.unsupportedLocale(resolvedLocale?.identifier ?? "unknown")
         }
 
         var workingAudioURL = attempt.audioURL
@@ -902,32 +1038,55 @@ final class TranscriptionCoordinator: ObservableObject {
         }
 
         // Stage 1: background noise cleaning on a temporary copy.
-        if shouldDenoise {
+        let modelMissing = !installedDenoiseQualities.contains(denoiseQuality)
+        let recentDownloadFailure = denoiseAutoDownloadFailedAt[denoiseQuality].map {
+            Date().timeIntervalSince($0) < Self.denoiseDownloadRetryInterval
+        } ?? false
+        if shouldDenoise && modelMissing && recentDownloadFailure {
+            // The model couldn't be downloaded moments ago (likely offline): don't wait on the network again.
+            if requireDenoise {
+                throw TranscriptionError.failed(reason: "Background noise cleaning is unavailable: its model couldn't be downloaded.")
+            }
+            reportEnhancementFallback(
+                attempt: attempt,
+                message: "Noise cleaning was skipped because its model couldn't be downloaded. The original audio was transcribed."
+            )
+        } else if shouldDenoise {
             let token = beginStage("Cleaning background noise…", progress: 0)
             await prepareMemory(for: .denoiser)
             do {
                 let cleaned = try await denoiseService.denoiseToTemporaryWAV(
                     from: attempt.audioURL,
                     quality: denoiseQuality,
-                    downloadProgressHandler: denoiseAutoDownloadHandler(denoiseQuality, token: token),
+                    downloadProgressHandler: stageDownloadHandler(token, label: "noise cleaner"),
                     processingProgressHandler: stageProgressHandler(token)
                 )
                 denoiseTempDirectory = cleaned.tempDirectoryURL
                 workingAudioURL = cleaned.audioURL
+                denoiseAutoDownloadFailedAt.removeValue(forKey: denoiseQuality)
+                if cleaned.usedFallbackOriginalPCM {
+                    reportEnhancementFallback(
+                        attempt: attempt,
+                        message: "Noise cleaning would have removed speech from this recording, so the original audio was transcribed."
+                    )
+                }
             } catch let error where Self.isCancellation(error) || Task.isCancelled {
                 throw TranscriptionError.cancelled
             } catch {
+                if !(await denoiseService.isModelInstalled(quality: denoiseQuality)) {
+                    denoiseAutoDownloadFailedAt[denoiseQuality] = Date()
+                }
                 if requireDenoise {
                     throw TranscriptionError.failed(
                         reason: "Background noise cleaning failed: \(error.localizedDescription)"
                     )
                 }
-                // Automatic global enhancement: never stall unattended transcription if noise cleaning fails.
+                // Never stall transcription if optional noise cleaning fails, but say so.
                 log.warning("Background noise cleaning failed for \(attempt.key.recordingId); transcribing original audio: \(error.localizedDescription)")
-            }
-            if downloadingDenoiseQuality != nil {
-                downloadingDenoiseQuality = nil
-                denoiseDownloadProgress = 0
+                reportEnhancementFallback(
+                    attempt: attempt,
+                    message: "Noise cleaning failed (\(error.localizedDescription)). The original audio was transcribed."
+                )
             }
         }
         try Task.checkCancellation()
@@ -942,7 +1101,7 @@ final class TranscriptionCoordinator: ObservableObject {
                 do {
                     turns = try await diarizerService.diarize(
                         audioURL: workingAudioURL,
-                        downloadProgressHandler: diarizerAutoDownloadHandler(token: token),
+                        downloadProgressHandler: stageDownloadHandler(token, label: "speaker identification models"),
                         processingProgressHandler: stageProgressHandler(token)
                     )
                     if turns.isEmpty {
@@ -953,14 +1112,10 @@ final class TranscriptionCoordinator: ObservableObject {
                 } catch {
                     log.warning("Speaker identification failed for \(attempt.key.recordingId); continuing transcription without speakers: \(error.localizedDescription)")
                 }
-                if isDownloadingDiarizer {
-                    isDownloadingDiarizer = false
-                    diarizerDownloadProgress = 0
-                }
             }
             try Task.checkCancellation()
 
-            beginStage("Transcribing…", progress: nil)
+            transcribeStageToken = beginStage("Transcribing…", progress: nil)
             await prepareMemory(for: .parakeet)
             return try await parakeetEngine.transcribe(
                 recordingId: attempt.key.recordingId,
@@ -971,7 +1126,7 @@ final class TranscriptionCoordinator: ObservableObject {
         }
 
         // Stage 2: speech recognition (the denoiser is unloaded first on iPhone).
-        beginStage("Transcribing…", progress: nil)
+        transcribeStageToken = beginStage("Transcribing…", progress: nil)
         await prepareMemory(for: Self.modelSlot(forEngineID: attempt.key.engineId))
         var transcript = try await engine.transcribe(
             recordingId: attempt.key.recordingId,
@@ -987,7 +1142,7 @@ final class TranscriptionCoordinator: ObservableObject {
             do {
                 let turns = try await diarizerService.diarize(
                     audioURL: workingAudioURL,
-                    downloadProgressHandler: diarizerAutoDownloadHandler(token: token),
+                    downloadProgressHandler: stageDownloadHandler(token, label: "speaker identification models"),
                     processingProgressHandler: stageProgressHandler(token)
                 )
                 if !turns.isEmpty {
@@ -1001,12 +1156,17 @@ final class TranscriptionCoordinator: ObservableObject {
             } catch {
                 log.warning("Speaker identification failed for \(attempt.key.recordingId); keeping transcript without speakers: \(error.localizedDescription)")
             }
-            if isDownloadingDiarizer {
-                isDownloadingDiarizer = false
-                diarizerDownloadProgress = 0
-            }
         }
         return transcript
+    }
+
+    private func reportEnhancementFallback(attempt: TranscriptionAttempt, message: String) {
+        lastEnhancementFallback = EnhancementFallbackNotice(
+            recordingID: attempt.key.recordingId,
+            engineID: attempt.key.engineId,
+            message: message,
+            date: Date()
+        )
     }
 
     private func refreshPublishedQueueState() async {
