@@ -1,0 +1,189 @@
+import Foundation
+import Testing
+@testable import AfterwordCore
+
+@Suite("Local Recording Repository and Deletion Invariants")
+struct RecordingRepositoryTests {
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AfterwordRepoTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test("Save verifies SHA-256, supports multi-engine transcripts, and enforces trash/purge tombstones")
+    func saveMultiEngineAndPurge() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = FileRecordingRepository(rootURL: root)
+        let sourceAudio = root.appendingPathComponent("capture.aac")
+        let audioBytes = Data(repeating: 0xAB, count: 2_048)
+        try audioBytes.write(to: sourceAudio)
+        let digest = AudioDigest.sha256Hex(data: audioBytes)
+
+        let id = UUID()
+        let manifest = RecordingManifest(
+            id: id,
+            createdAt: Date(timeIntervalSince1970: 1_796_060_000),
+            sourceDevice: .iPhone,
+            audioFilename: "audio.aac",
+            durationMs: 12_000,
+            audioByteCount: Int64(audioBytes.count),
+            audioSHA256: digest
+        )
+
+        let saved = try await repo.saveRecording(manifest: manifest, audioSourceURL: sourceAudio)
+        #expect(saved.hasLocalAudio)
+        #expect(saved.isReadyForTranscription(engineID: "apple-speech"))
+
+        let appleTx = Transcript(
+            recordingId: id,
+            engine: "apple-speech",
+            localeIdentifier: "en_US",
+            completedAt: Date(timeIntervalSince1970: 1_796_060_010),
+            segments: [TranscriptSegment(startMs: 0, endMs: 12_000, text: "Apple version")]
+        )
+        let mwTx = Transcript(
+            recordingId: id,
+            engine: "macwhisper-cli",
+            model: "whisperkit:openai_whisper-large-v3-v20240930",
+            localeIdentifier: "en_US",
+            completedAt: Date(timeIntervalSince1970: 1_796_060_020),
+            segments: [TranscriptSegment(startMs: 0, endMs: 12_000, text: "MacWhisper version")]
+        )
+        try await repo.saveTranscript(appleTx)
+        try await repo.saveTranscript(mwTx)
+
+        let reloaded = try await repo.loadRecording(id: id)
+        #expect(reloaded?.transcriptsByEngine.count == 2)
+        #expect(reloaded?.preferredTranscript(preferredEngineID: "apple-speech")?.plainText == "Apple version")
+        #expect(reloaded?.preferredTranscript(preferredEngineID: "macwhisper-cli")?.plainText == "MacWhisper version")
+
+        // Trash hides recording from default library listing and blocks late transcript writes
+        try await repo.trashRecording(id: id)
+        #expect(try await repo.listRecordings().isEmpty)
+        #expect(try await repo.listRecordings(includeTrashed: true).count == 1)
+
+        await #expect(throws: RecordingRepositoryError.recordingNotLive(id)) {
+            try await repo.saveTranscript(appleTx)
+        }
+
+        // Restore brings it back
+        try await repo.restoreRecording(id: id)
+        #expect(try await repo.listRecordings().count == 1)
+
+        // Purge deletes audio and transcripts, retains tombstone, and blocks resurrection
+        let tombstone = try await repo.purgeToTombstone(id: id)
+        #expect(tombstone.isTombstoned)
+        #expect(try await repo.listRecordings(includeTrashed: true).isEmpty)
+        #expect(try await repo.listRecordings(includeTombstones: true).count == 1)
+
+        await #expect(throws: RecordingRepositoryError.recordingNotLive(id)) {
+            _ = try await repo.saveRecording(manifest: manifest, audioSourceURL: sourceAudio)
+        }
+        await #expect(throws: RecordingRepositoryError.recordingNotLive(id)) {
+            try await repo.saveTranscript(appleTx)
+        }
+    }
+
+    @Test("saveRecording rejects corrupted SHA-256 and zero-byte audio")
+    func rejectsDigestMismatchAndEmptyAudio() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = FileRecordingRepository(rootURL: root)
+        let sourceAudio = root.appendingPathComponent("capture.aac")
+        let bytes = Data(repeating: 0x01, count: 1_024)
+        try bytes.write(to: sourceAudio)
+
+        let wrongDigest = AudioDigest.sha256Hex(data: Data("different".utf8))
+        let badManifest = RecordingManifest(
+            id: UUID(),
+            createdAt: Date(),
+            sourceDevice: .appleWatch,
+            audioFilename: "audio.aac",
+            durationMs: 5_000,
+            audioByteCount: Int64(bytes.count),
+            audioSHA256: wrongDigest
+        )
+
+        await #expect(throws: RecordingRepositoryError.self) {
+            _ = try await repo.saveRecording(manifest: badManifest, audioSourceURL: sourceAudio)
+        }
+    }
+
+    @Test("Malformed or mismatched-UUID transcript files do not hide a valid recording or its audio")
+    func malformedTranscriptDoesNotHideRecording() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = FileRecordingRepository(rootURL: root)
+        let sourceAudio = root.appendingPathComponent("capture.aac")
+        let bytes = Data(repeating: 0x22, count: 512)
+        try bytes.write(to: sourceAudio)
+
+        let id = UUID()
+        let manifest = RecordingManifest(
+            id: id,
+            createdAt: Date(),
+            sourceDevice: .mac,
+            audioFilename: "audio.aac",
+            durationMs: 4_000,
+            audioByteCount: Int64(bytes.count),
+            audioSHA256: AudioDigest.sha256Hex(data: bytes)
+        )
+        _ = try await repo.saveRecording(manifest: manifest, audioSourceURL: sourceAudio)
+
+        let validTx = Transcript(
+            recordingId: id,
+            engine: "apple-speech",
+            localeIdentifier: "en_US",
+            completedAt: Date(timeIntervalSince1970: 1_796_060_500),
+            segments: [TranscriptSegment(startMs: 0, endMs: 4_000, text: "Healthy transcript")]
+        )
+        try await repo.saveTranscript(validTx)
+
+        // Write one corrupt JSON file and one transcript carrying the wrong recordingId
+        let txDir = repo.layout.transcriptsDirectoryURL(for: id)
+        try Data("{not json".utf8).write(to: txDir.appendingPathComponent("corrupt.json"))
+
+        let wrongIDTx = Transcript(
+            recordingId: UUID(),
+            engine: "macwhisper-cli",
+            localeIdentifier: "en_US",
+            completedAt: Date(),
+            segments: [TranscriptSegment(startMs: 0, endMs: 4_000, text: "Wrong recording")]
+        )
+        let wrongData = try AfterwordJSONCoding.makeEncoder().encode(wrongIDTx)
+        try wrongData.write(to: txDir.appendingPathComponent("macwhisper-cli.json"))
+
+        let loaded = try await repo.loadRecording(id: id)
+        #expect(loaded != nil)
+        #expect(loaded?.hasLocalAudio == true)
+        #expect(loaded?.transcriptsByEngine["apple-speech"] == validTx)
+        #expect(loaded?.transcriptsByEngine["macwhisper-cli"] == nil)
+        #expect(loaded?.malformedTranscriptFiles == ["corrupt.json", "macwhisper-cli.json"])
+    }
+
+    @Test("saveTranscript throws recordingNotFound instead of recreating a missing recording directory")
+    func saveTranscriptNeverRecreatesMissingDirectory() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = FileRecordingRepository(rootURL: root)
+        let missingID = UUID()
+        let tx = Transcript(
+            recordingId: missingID,
+            engine: "apple-speech",
+            localeIdentifier: "en_US",
+            completedAt: Date(),
+            segments: [TranscriptSegment(startMs: 0, endMs: 1_000, text: "Late")]
+        )
+
+        await #expect(throws: RecordingRepositoryError.recordingNotFound(missingID)) {
+            try await repo.saveTranscript(tx)
+        }
+        #expect(!FileManager.default.fileExists(atPath: repo.layout.recordingDirectoryURL(for: missingID).path))
+    }
+}

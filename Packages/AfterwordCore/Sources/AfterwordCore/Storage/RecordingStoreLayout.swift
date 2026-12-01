@@ -1,0 +1,47 @@
+import Foundation
+
+public struct RecordingStoreLayout: Sendable, Equatable, Hashable {
+    public static let recordingsDirectoryName = "Recordings"
+    public static let transcriptsDirectoryName = "transcripts"
+    public static let manifestFilename = "manifest.json"
+
+    public let rootURL: URL
+
+    public init(rootURL: URL) {
+        self.rootURL = rootURL
+    }
+
+    public var recordingsDirectoryURL: URL {
+        rootURL.appendingPathComponent(Self.recordingsDirectoryName, isDirectory: true)
+    }
+
+    public func recordingDirectoryURL(for id: UUID) -> URL {
+        recordingsDirectoryURL.appendingPathComponent(id.uuidString, isDirectory: true)
+    }
+
+    public func manifestURL(for id: UUID) -> URL {
+        recordingDirectoryURL(for: id).appendingPathComponent(Self.manifestFilename, isDirectory: false)
+    }
+
+    public func transcriptsDirectoryURL(for id: UUID) -> URL {
+        recordingDirectoryURL(for: id).appendingPathComponent(Self.transcriptsDirectoryName, isDirectory: true)
+    }
+
+    public func transcriptURL(for id: UUID, engineKey: String) -> URL {
+        let safeKey = Self.sanitizeEngineKey(engineKey)
+        return transcriptsDirectoryURL(for: id).appendingPathComponent("\(safeKey).json", isDirectory: false)
+    }
+
+    public func audioURL(for id: UUID, filename: String) -> URL {
+        recordingDirectoryURL(for: id).appendingPathComponent(filename, isDirectory: false)
+    }
+
+    public static func sanitizeEngineKey(_ rawKey: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let mapped = rawKey.unicodeScalars.map { scalar in
+            allowed.contains(scalar) ? Character(scalar) : "_"
+        }
+        let cleaned = String(mapped).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return cleaned.isEmpty ? "unknown" : cleaned
+    }
+}
