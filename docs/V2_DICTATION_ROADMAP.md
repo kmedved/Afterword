@@ -18,19 +18,25 @@ macOS imposes no extension memory cap and allows instant cursor insertion across
 
 ### Core Flow
 1. **Global Activation Hotkey:** Configurable push-to-talk (hold Right Option / `Fn` / custom chord) or tap-to-toggle, plus a lightweight **non-activating floating HUD pill** (`NSPanel` with `.nonactivatingPanel` so the target app never loses keyboard focus) showing live mic levels, active engine, and active formatting mode.
-2. **Low-Latency Capture & Optional Denoising:** Uses a dedicated ephemeral short-utterance PCM capture path (separate from v1's archived recording library & queue) with optional `AudioDenoiseService` (`LocalVQE` streaming hop-by-hop) for noisy environments.
+2. **Dedicated Low-Latency Dictation Path (Never Blocked by Queue):** Uses a dedicated ephemeral short-utterance PCM capture path and its own always-loaded Parakeet instance (never waiting behind a long Mac Studio library transcription job!). Keep the Background Noise Cleaner **off by default** on short push-to-talk utterances (~5% RTF adds latency past the 300 ms release-to-paste goal; keep it opt-in per mode).
 3. **Instant Local ASR:**
-   - Default to **Parakeet TDT v3** (~0.14 s on Apple Silicon) or **Apple Speech `DictationTranscriber` / `SpeechTranscriber`** (macOS 26+) for near-instant turnaround, with **Whisper Large v3 Turbo** available as an engine option.
-   - Explore FluidAudio streaming Parakeet (`ParakeetEOU` / `ParakeetUnified`) for live word-by-word preview as you speak.
-4. **On-Device Cleanup Modes & App-Aware Formatting:**
+   - Default to **Parakeet TDT v3** (~0.14 s on Apple Silicon; same FluidAudio Parakeet foundation as open-source [`kitlangton/Hex`](https://github.com/kitlangton/Hex)) or **Apple Speech `DictationTranscriber` / `SpeechTranscriber`** (macOS 26+) for near-instant turnaround, with **Whisper Large v3 Turbo** available as an engine option.
+   - Explore FluidAudio streaming Parakeet (`ParakeetEOU` / `ParakeetUnified`) for live word-by-word preview as you speak in a later iteration.
+4. **Tiered Cleanup Modes & Context-Aware Formatting:**
    - Ship **Verbatim**, **Clean** (strip filler words like *"um/uh"*, resolve verbal self-corrections like *"Tuesday, actually Wednesday"* → *"Wednesday"*, clean punctuation), and **exact personal-dictionary replacements** first — rigorously tested against **names, numbers, dates, and negations** before adding **Casual**, **Polished / Email**, **Notes / Bullet Lists**, and custom prompts.
-   - Powered on-device via **Apple Foundation Models** (`SystemLanguageModel` / `FoundationModels` on macOS 26+ when available) or optional local GGUF/MLX model (with an opt-in BYOK cloud endpoint strictly off by default).
-   - Start with frontmost-app detection (`NSWorkspace.frontmostApplication`) to auto-select a mode (e.g., *Casual* in Messages/Slack, *Polished* in Mail) before adding any Accessibility screen reading.
+   - **Cleanup tiers (audio ALWAYS stays 100% local):**
+     1. Deterministic rules + exact personal-dictionary replacements (instant, offline)
+     2. **Apple Foundation Models** (`SystemLanguageModel` on macOS 26+, offline)
+     3. Larger local MLX model (e.g., 8B-class on Apple Silicon Macs with ample RAM, offline)
+     4. Optional, **off-by-default text-only cloud cleanup** per mode (for full Aqua Voice–grade complex rewriting, only if explicitly enabled by the user).
+   - Start with frontmost-app detection (`NSWorkspace.frontmostApplication`) to auto-select a mode (e.g., *Casual* in Messages/Slack, *Polished* in Mail), then add **cursor-context reading via Accessibility** (reading text near the cursor so names, capitalization, and spacing match the active document).
 5. **Personal Dictionary & Vocabulary Hints:**
    - User-managed list of names, product terms, acronyms, and exact replacements synced via CloudKit `Library` zone, fed into `SpeechAnalyzer` `AnalysisContext.contextualStrings` and post-ASR cleanup.
-6. **Focus-Aware, Clipboard-Safe Auto-Paste:**
+6. **Focus-Aware, Clipboard-Safe Auto-Paste + Dictation History:**
    - Inserts text via Accessibility (`AXUIElement`) where supported, falling back to pasteboard-save → `Cmd+V` → restore previous clipboard **only if `NSPasteboard.general.changeCount` still matches what Afterword wrote** (never clobbering a user's newer copy).
-   - If focus moved away from the original target app while transcribing, keep the result ready in the floating pill (one-click Copy / Insert) instead of pasting into the wrong window.
+   - Keep a lightweight local **text-only dictation history** with a **"Paste Last Dictation"** hotkey so a mis-focused paste is instantly recoverable; if focus moved away from the original target app while transcribing, hold the result in the floating pill (one-click Copy / Insert).
+   - Keep the app's **code-signing identity stable** across rebuilds so macOS Accessibility permissions never reset.
+   - Gate v2.1 on a real-app paste reliability matrix: **Slack, VS Code, Google Docs (browser), Terminal, and Mail**.
 
 ---
 
