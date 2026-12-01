@@ -103,15 +103,12 @@ final class TranscriptionCoordinator: ObservableObject {
             downloadProgressHandler: { [weak self] variant, fraction in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if fraction >= 1.0 {
-                        if self.downloadingWhisperVariant == variant {
-                            self.downloadingWhisperVariant = nil
-                            self.whisperDownloadProgress = 0
-                        }
-                        self.installedWhisperVariants = await self.modelStore.installedVariants()
-                    } else {
+                    // Only report in-flight progress here; completion/error cleanup happens in `defer` around the awaited call.
+                    if fraction < 1.0 {
                         self.downloadingWhisperVariant = variant
                         self.whisperDownloadProgress = fraction
+                    } else if self.downloadingWhisperVariant == variant {
+                        self.whisperDownloadProgress = 1.0
                     }
                 }
             }
@@ -124,15 +121,11 @@ final class TranscriptionCoordinator: ObservableObject {
             downloadProgressHandler: { [weak self] variant, fraction in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if fraction >= 1.0 {
-                        if self.downloadingParakeetVariant == variant {
-                            self.downloadingParakeetVariant = nil
-                            self.parakeetDownloadProgress = 0
-                        }
-                        self.installedParakeetVariants = await self.parakeetStore.installedVariants()
-                    } else {
+                    if fraction < 1.0 {
                         self.downloadingParakeetVariant = variant
                         self.parakeetDownloadProgress = fraction
+                    } else if self.downloadingParakeetVariant == variant {
+                        self.parakeetDownloadProgress = 1.0
                     }
                 }
             }
@@ -314,6 +307,12 @@ final class TranscriptionCoordinator: ObservableObject {
                     await refreshPublishedQueueState()
                     await onQueueChanged()
 
+                    let manifestLocaleID = recordings
+                        .first { $0.id == attempt.key.recordingId }?
+                        .manifest.localeIdentifier
+
+                    var suspendedForBackgroundExpiry = false
+
                     #if os(macOS)
                     // Per-job userInitiated assertion: prevents App Nap AND short AC idle sleep while active,
                     // then lets the Mac sleep normally as soon as the job ends.
@@ -324,11 +323,18 @@ final class TranscriptionCoordinator: ObservableObject {
                     defer { ProcessInfo.processInfo.endActivity(activity) }
                     #elseif os(iOS)
                     let app = UIApplication.shared
+                    let currentAttemptID = attempt.attemptId
                     var bgTask = UIBackgroundTaskIdentifier.invalid
-                    bgTask = app.beginBackgroundTask(withName: "Afterword Local Transcription") {
-                        if bgTask != .invalid {
-                            app.endBackgroundTask(bgTask)
-                            bgTask = .invalid
+                    bgTask = app.beginBackgroundTask(withName: "Afterword Local Transcription") { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            if self.activeTaskAttemptID == currentAttemptID {
+                                self.activeCancel?()
+                            }
+                            if bgTask != .invalid {
+                                app.endBackgroundTask(bgTask)
+                                bgTask = .invalid
+                            }
                         }
                     }
                     defer {
@@ -340,11 +346,19 @@ final class TranscriptionCoordinator: ObservableObject {
 
                     let jobTask = Task<Transcript, Error> {
                         let engine = try await self.registry.resolveEngine(requestedID: attempt.key.engineId)
-                        let locale = attempt.localeIdentifier.map(Locale.init(identifier:)) ?? self.settings.effectiveLocale
+                        let explicitLocale = attempt.localeIdentifier.map(Locale.init(identifier:)) ?? self.settings.effectiveLocale
+                        let resolvedLocale: Locale?
+                        if let explicitLocale {
+                            resolvedLocale = explicitLocale
+                        } else if engine.descriptor.supportsAutomaticLanguageDetection {
+                            resolvedLocale = nil
+                        } else {
+                            resolvedLocale = manifestLocaleID.map(Locale.init(identifier:))
+                        }
                         return try await engine.transcribe(
                             recordingId: attempt.key.recordingId,
                             audioURL: attempt.audioURL,
-                            locale: locale
+                            locale: resolvedLocale
                         )
                     }
 
@@ -354,6 +368,18 @@ final class TranscriptionCoordinator: ObservableObject {
                     let result = await jobTask.result
                     activeCancel = nil
                     activeTaskAttemptID = nil
+
+                    // Always clear any auto-download indicator once the job exits (success, cancel, or error).
+                    if downloadingWhisperVariant != nil {
+                        downloadingWhisperVariant = nil
+                        whisperDownloadProgress = 0
+                    }
+                    if downloadingParakeetVariant != nil {
+                        downloadingParakeetVariant = nil
+                        parakeetDownloadProgress = 0
+                    }
+                    installedWhisperVariants = await modelStore.installedVariants()
+                    installedParakeetVariants = await parakeetStore.installedVariants()
 
                     // Attempt fencing: discard result if recording was trashed/purged or replaced.
                     guard await queue.activeAttempt()?.attemptId == attempt.attemptId else {
@@ -367,8 +393,6 @@ final class TranscriptionCoordinator: ObservableObject {
                         do {
                             try await repository.saveTranscript(transcript)
                             _ = try await queue.markCompleted(attemptId: attempt.attemptId)
-                            installedWhisperVariants = await modelStore.installedVariants()
-                            installedParakeetVariants = await parakeetStore.installedVariants()
                             log.info("Completed transcription for \(transcript.recordingId) via \(transcript.engine) (\(transcript.segments.count) segments)")
                             await refreshPublishedQueueState()
                             await onTranscriptSaved(transcript.recordingId, transcript.engine)
@@ -383,7 +407,14 @@ final class TranscriptionCoordinator: ObservableObject {
 
                     case .failure(let error):
                         if error is CancellationError || (error as? TranscriptionError) == .cancelled {
-                            log.info("Transcription attempt \(attempt.attemptId) cancelled")
+                            // Attempt is still owned by this worker (e.g., iOS background time expired):
+                            // release cleanly and preserve any manual retry so foreground resumes automatically.
+                            _ = try? await queue.releaseActiveAttempt(
+                                attemptId: attempt.attemptId,
+                                preserveManualRetry: true
+                            )
+                            suspendedForBackgroundExpiry = true
+                            log.info("Transcription attempt \(attempt.attemptId) paused/cancelled cleanly; queued for resume")
                         } else {
                             let (kind, message) = Self.classifyFailure(error)
                             _ = try? await queue.markFailed(
@@ -395,6 +426,9 @@ final class TranscriptionCoordinator: ObservableObject {
                         }
                         await refreshPublishedQueueState()
                         await onQueueChanged()
+                    }
+                    if suspendedForBackgroundExpiry {
+                        break
                     }
                 } catch {
                     log.error("Transcription queue loop error: \(error)")

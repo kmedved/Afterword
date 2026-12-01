@@ -78,9 +78,11 @@ private struct MacTranscriptionSettings: View {
     @ObservedObject var settings: AfterwordSettings
 
     @State private var isRefreshing = false
+    @State private var showParakeetModels = false
+    @State private var showWhisperModels = false
 
     private static let localeOptions: [(id: String, label: String)] = [
-        ("", "Auto-detect / Recording Default"),
+        ("", "Automatic"),
         ("en_US", "English (en_US)"),
         ("es_ES", "Spanish (es_ES)"),
         ("fr_FR", "French (fr_FR)"),
@@ -131,7 +133,7 @@ private struct MacTranscriptionSettings: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("Engine & Language") {
+            Section {
                 Picker("Default engine", selection: Binding(
                     get: { settings.defaultEngineID },
                     set: { newValue in
@@ -152,6 +154,12 @@ private struct MacTranscriptionSettings: View {
                         Text(settings.defaultLocaleIdentifier).tag(settings.defaultLocaleIdentifier)
                     }
                 }
+            } header: {
+                Text("Engine & Language")
+            } footer: {
+                Text("Automatic lets Parakeet and Whisper auto-detect language and uses your system locale for Apple Speech.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section {
@@ -161,13 +169,63 @@ private struct MacTranscriptionSettings: View {
                         .foregroundStyle(.red)
                         .textSelection(.enabled)
                 }
+                if let error = store.transcription?.whisperDownloadError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
 
-                ForEach(ParakeetModelCatalog.presets) { preset in
-                    parakeetPresetRow(preset)
+                DisclosureGroup(isExpanded: $showParakeetModels) {
+                    ForEach(ParakeetModelCatalog.presets) { preset in
+                        parakeetPresetRow(preset)
+                    }
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Parakeet Models")
+                                .font(.body.weight(.medium))
+                            Text("Active: \(ParakeetModelCatalog.shortName(for: settings.effectiveParakeetModelVariant)) · \(installedParakeetVariants.count) installed")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if downloadingParakeetVariant != nil {
+                            Text("Downloading \(Int((parakeetDownloadProgress * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else if installedParakeetVariants.contains(settings.effectiveParakeetModelVariant) {
+                            MacPill(text: "Ready", symbol: "checkmark", tint: .green)
+                        }
+                    }
+                }
+
+                DisclosureGroup(isExpanded: $showWhisperModels) {
+                    ForEach(WhisperModelCatalog.presets) { preset in
+                        whisperPresetRow(preset)
+                    }
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Whisper Models")
+                                .font(.body.weight(.medium))
+                            Text("Active: \(WhisperModelCatalog.shortName(for: settings.effectiveWhisperModelVariant)) · \(installedVariants.count) installed")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if downloadingVariant != nil {
+                            Text("Downloading \(Int((downloadProgress * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else if installedVariants.contains(settings.effectiveWhisperModelVariant) {
+                            MacPill(text: "Ready", symbol: "checkmark", tint: .green)
+                        }
+                    }
                 }
             } header: {
                 HStack {
-                    Text("Built-in Parakeet Models")
+                    Text("On-Device Models")
                     Spacer()
                     Button {
                         refreshEngines()
@@ -183,26 +241,7 @@ private struct MacTranscriptionSettings: View {
                     .help("Rescan installed local models")
                 }
             } footer: {
-                Text("NVIDIA Parakeet runs natively on the Apple Neural Engine via CoreML — ultra-fast offline transcription with zero external apps.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Section {
-                if let error = store.transcription?.whisperDownloadError {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                        .textSelection(.enabled)
-                }
-
-                ForEach(WhisperModelCatalog.presets) { preset in
-                    whisperPresetRow(preset)
-                }
-            } header: {
-                Text("Built-in Whisper Models")
-            } footer: {
-                Text("Whisper runs completely offline on Apple Silicon using CoreML — no external app or cloud API required. Selecting a model downloads it automatically on first use, or pre-download it here.")
+                Text("Both NVIDIA Parakeet (Neural Engine) and Whisper (CoreML) run completely offline with zero external apps. Selecting a model downloads it automatically on first use, or expand above to pre-download or remove models.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

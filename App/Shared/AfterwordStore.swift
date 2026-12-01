@@ -286,6 +286,7 @@ final class AfterwordStore: ObservableObject {
         #endif
         #if !os(watchOS)
         await refreshLibrary()
+        transcription?.scheduleDrain()
         if !DemoSeedService.shouldSeedOnLaunch {
             await syncNow()
         }

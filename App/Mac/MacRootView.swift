@@ -1174,7 +1174,7 @@ private struct MacLocaleOption: Identifiable, Hashable {
     var id: String { identifier ?? "default" }
 
     static let all: [MacLocaleOption] = [
-        MacLocaleOption(identifier: nil, label: "Auto-detect / Recording Default"),
+        MacLocaleOption(identifier: nil, label: "Automatic"),
         MacLocaleOption(identifier: "en_US", label: "English (en_US)"),
         MacLocaleOption(identifier: "es_ES", label: "Spanish (es_ES)"),
         MacLocaleOption(identifier: "fr_FR", label: "French (fr_FR)"),
@@ -1195,10 +1195,10 @@ private struct MacTranscriptionBar: View {
     private var parakeetID: String { ParakeetModelCatalog.engineID }
     private var whisperID: String { WhisperModelCatalog.engineID }
     private var selectedParakeetModelName: String {
-        ParakeetModelCatalog.displayName(for: store.settings.effectiveParakeetModelVariant)
+        ParakeetModelCatalog.shortName(for: store.settings.effectiveParakeetModelVariant)
     }
     private var selectedWhisperModelName: String {
-        WhisperModelCatalog.displayName(for: store.settings.effectiveWhisperModelVariant)
+        WhisperModelCatalog.shortName(for: store.settings.effectiveWhisperModelVariant)
     }
 
     private var activeAttempt: TranscriptionAttempt? {
@@ -1348,18 +1348,18 @@ private struct MacTranscriptionBar: View {
             Menu {
                 localeButtons(engineID: parakeetID)
             } label: {
-                Label("Parakeet (\(selectedParakeetModelName))", systemImage: "bolt.horizontal.circle")
+                Label("Parakeet · \(selectedParakeetModelName)", systemImage: "bolt.horizontal.circle")
             }
 
             Menu {
                 localeButtons(engineID: whisperID)
             } label: {
-                Label("Whisper (\(selectedWhisperModelName))", systemImage: "waveform.badge.mic")
+                Label("Whisper · \(selectedWhisperModelName)", systemImage: "waveform.badge.mic")
             }
         } label: {
             Label(
                 recording.transcriptsByEngine.isEmpty ? "Transcribe" : "Re-transcribe",
-                systemImage: "arrow.clockwise"
+                systemImage: "waveform.badge.magnifyingglass"
             )
         }
         .menuStyle(.button)
@@ -1370,7 +1370,18 @@ private struct MacTranscriptionBar: View {
 
     @ViewBuilder
     private func localeButtons(engineID: String) -> some View {
-        ForEach(MacLocaleOption.all) { option in
+        let options = MacLocaleOption.all.filter { option in
+            let locale = option.identifier.map(Locale.init(identifier:))
+            switch engineID {
+            case ParakeetModelCatalog.engineID:
+                return ParakeetModelCatalog.supportsLocale(locale, for: store.settings.effectiveParakeetModelVariant)
+            case WhisperModelCatalog.engineID:
+                return WhisperModelCatalog.supportsLocale(locale, for: store.settings.effectiveWhisperModelVariant)
+            default:
+                return true
+            }
+        }
+        ForEach(options) { option in
             Button(option.label) {
                 Task {
                     await store.requestRetranscription(

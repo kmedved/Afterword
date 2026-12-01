@@ -209,6 +209,16 @@ public actor TranscriptionQueuePlanner {
                 failedAt: now,
                 attemptCount: updatedCount
             )
+        } else if interrupted.isManualRetry {
+            manualRetryQueue.removeAll { $0.key == interrupted.key }
+            manualRetryQueue.insert(
+                PendingManualRetry(
+                    key: interrupted.key,
+                    localeIdentifier: interrupted.localeIdentifier,
+                    requestedAt: interrupted.startedAt
+                ),
+                at: 0
+            )
         }
 
         try persistState()
@@ -294,8 +304,18 @@ public actor TranscriptionQueuePlanner {
     /// without penalizing the job's crash counter.
     public func releaseActiveAttemptForGracefulShutdown() throws {
         guard let active = inFlightAttempt else { return }
+        _ = try releaseActiveAttempt(attemptId: active.attemptId, preserveManualRetry: true)
+    }
+
+    /// Releases the active attempt ONLY if `attemptId` matches, without penalizing its crash counter.
+    /// When `preserveManualRetry` is true and the attempt was user-initiated, re-queues it at the front.
+    @discardableResult
+    public func releaseActiveAttempt(attemptId: UUID, preserveManualRetry: Bool = true) throws -> Bool {
+        guard let active = inFlightAttempt, active.attemptId == attemptId else {
+            return false
+        }
         inFlightAttempt = nil
-        if active.isManualRetry {
+        if preserveManualRetry && active.isManualRetry {
             manualRetryQueue.removeAll { $0.key == active.key }
             manualRetryQueue.insert(
                 PendingManualRetry(
@@ -307,6 +327,7 @@ public actor TranscriptionQueuePlanner {
             )
         }
         try persistState()
+        return true
     }
 
     /// Picks the next eligible job, persists it as `inFlightAttempt` before returning, and returns it.
@@ -349,7 +370,7 @@ public actor TranscriptionQueuePlanner {
             let attempt = TranscriptionAttempt(
                 key: pending.key,
                 audioURL: recording.audioURL!,
-                localeIdentifier: pending.localeIdentifier ?? recording.manifest.localeIdentifier,
+                localeIdentifier: pending.localeIdentifier,
                 startedAt: now,
                 isManualRetry: true
             )

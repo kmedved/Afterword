@@ -3,6 +3,34 @@ import AfterwordCore
 import FluidAudio
 import Foundation
 
+/// Aggregates FluidAudio's per-component `0...1` download progress callbacks into a smooth monotonic
+/// overall fraction (`0.0 ... 0.99`) until `AsrModels.download` finishes all components + vocabulary.
+private final class ParakeetProgressAggregator: @unchecked Sendable {
+    private let lock = NSLock()
+    private let totalComponents: Double
+    private var completedComponents = 0
+    private var lastComponentFraction = 0.0
+    private var highestOverall = 0.0
+
+    init(totalComponents: Int = 4) {
+        self.totalComponents = Double(max(1, totalComponents))
+    }
+
+    func update(componentFraction raw: Double) -> Double {
+        let clamped = min(max(raw.isFinite ? raw : 0, 0), 1)
+        lock.lock()
+        defer { lock.unlock() }
+        if clamped + 0.05 < lastComponentFraction && lastComponentFraction >= 0.85 {
+            completedComponents = min(Int(totalComponents) - 1, completedComponents + 1)
+        }
+        lastComponentFraction = clamped
+        let overall = (Double(completedComponents) + clamped) / totalComponents
+        // Keep below 0.99 until the awaited `AsrModels.download` actually returns with vocabulary verified.
+        highestOverall = max(highestOverall, min(overall, 0.99))
+        return highestOverall
+    }
+}
+
 /// Manages locally stored CoreML NVIDIA Parakeet TDT models (`FluidAudio`) and caches the loaded
 /// `AsrManager` across macOS and iOS so Parakeet runs completely offline on the Apple Neural Engine.
 actor ParakeetModelStore {
@@ -11,11 +39,16 @@ actor ParakeetModelStore {
     private var loadedVariant: String?
     private var loadedManager: AsrManager?
     private var loadedDecoderLayers: Int = 2
+    private var busyVariants: Set<String> = []
 
     init(modelsRootURL: URL, log: AppLog) {
         self.modelsRootURL = modelsRootURL
         self.log = log
         try? FileManager.default.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var excludedURL = modelsRootURL
+        try? excludedURL.setResourceValues(values)
     }
 
     static func modelVersion(for variant: String) -> AsrModelVersion {
@@ -48,21 +81,34 @@ actor ParakeetModelStore {
         return found
     }
 
-    /// Downloads (and compile-warms) a Parakeet CoreML model into `modelsRootURL` with progress updates.
+    /// Downloads (and compile-warms) a Parakeet CoreML model into `modelsRootURL` with monotonic progress updates.
     func downloadModel(
         variant: String,
         progressHandler: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
+        guard !busyVariants.contains(variant) else {
+            throw TranscriptionError.failed(reason: "Parakeet model '\(variant)' is already being updated.")
+        }
+        busyVariants.insert(variant)
+        defer { busyVariants.remove(variant) }
+
         try FileManager.default.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var excludedURL = modelsRootURL
+        try? excludedURL.setResourceValues(values)
+
         let version = Self.modelVersion(for: variant)
         let targetDir = modelDirectory(for: variant)
+        let aggregator = ParakeetProgressAggregator(totalComponents: version.hasFusedEncoder ? 3 : 4)
         log.info("Downloading Parakeet model '\(variant)' into \(targetDir.lastPathComponent)")
         let downloaded = try await AsrModels.download(
             to: targetDir,
             force: false,
             version: version,
             progressHandler: { progress in
-                progressHandler(min(max(progress.fractionCompleted, 0), 1))
+                let overall = aggregator.update(componentFraction: progress.fractionCompleted)
+                progressHandler(overall)
             }
         )
         progressHandler(1.0)
@@ -71,6 +117,9 @@ actor ParakeetModelStore {
     }
 
     func removeModel(variant: String) async throws {
+        guard !busyVariants.contains(variant) else {
+            throw TranscriptionError.failed(reason: "Parakeet model '\(variant)' is currently in use.")
+        }
         if loadedVariant == variant {
             await loadedManager?.cleanup()
             loadedManager = nil
@@ -96,12 +145,18 @@ actor ParakeetModelStore {
         variant: String,
         progressHandler: (@Sendable (Double) -> Void)? = nil
     ) async throws -> Transcript {
+        guard ParakeetModelCatalog.supportsLocale(locale, for: variant) else {
+            throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
+        }
+
         let manager: AsrManager
         let decoderLayers: Int
         do {
             (manager, decoderLayers) = try await loadManager(for: variant, progressHandler: progressHandler)
         } catch is CancellationError {
             throw TranscriptionError.cancelled
+        } catch let txError as TranscriptionError {
+            throw txError
         } catch {
             throw TranscriptionError.failed(reason: "Could not load Parakeet model '\(variant)': \(error.localizedDescription)")
         }
@@ -118,6 +173,9 @@ actor ParakeetModelStore {
         } catch is CancellationError {
             throw TranscriptionError.cancelled
         } catch {
+            if Task.isCancelled {
+                throw TranscriptionError.cancelled
+            }
             throw TranscriptionError.failed(reason: error.localizedDescription)
         }
 
@@ -125,23 +183,24 @@ actor ParakeetModelStore {
             throw TranscriptionError.cancelled
         }
 
-        let segments: [TranscriptSegment]
+        var segments: [TranscriptSegment] = []
         if let tokenTimings = result.tokenTimings, !tokenTimings.isEmpty {
             let wordTimings = buildWordTimings(from: tokenTimings)
             let pieces = wordTimings.compactMap { word -> TimedTextPiece? in
                 let trimmed = word.word.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return nil }
+                guard !trimmed.isEmpty, word.startTime.isFinite, word.endTime.isFinite else { return nil }
                 let startMs = max(0, Int((word.startTime * 1_000.0).rounded()))
                 let endMs = max(startMs, Int((word.endTime * 1_000.0).rounded()))
                 return TimedTextPiece(startMs: startMs, endMs: endMs, text: trimmed)
             }
             segments = TranscriptSegmentBuilder.buildSegments(from: pieces)
-        } else {
+        }
+
+        // Preserve non-empty engine text even if token/word timings were absent or unusable.
+        if segments.isEmpty {
             let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if cleaned.isEmpty {
-                segments = []
-            } else {
-                let endMs = max(0, Int((result.duration * 1_000.0).rounded()))
+            if !cleaned.isEmpty {
+                let endMs = result.duration.isFinite ? max(0, Int((result.duration * 1_000.0).rounded())) : 0
                 segments = [TranscriptSegment(index: 0, startMs: 0, endMs: endMs, text: cleaned)]
             }
         }

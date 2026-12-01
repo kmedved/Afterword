@@ -167,4 +167,40 @@ struct TranscriptionQueuePlannerTests {
         let resumed = try await reopened.nextAttempt(from: [rec], defaultEngineID: "apple-speech", includeAutomatic: false)
         #expect(resumed?.isManualRetry == true)
     }
+
+    @Test("Interrupted manual retries re-queue once before hitting crash-loop guard, and attempt-fenced release preserves retries")
+    func interruptedManualRetryAndAttemptFencedRelease() async throws {
+        let stateURL = try makeTempStateURL()
+        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
+
+        let rec = makeRecording(createdAtOffset: 10, hasAudio: true)
+        let key = TranscriptionJobKey(recordingId: rec.id, engineId: "parakeet")
+
+        let planner1 = try TranscriptionQueuePlanner(stateFileURL: stateURL, maxCrashAttempts: 2)
+        try await planner1.requestRetry(recordingId: rec.id, engineId: "parakeet", localeIdentifier: nil)
+        let attempt1 = try #require(await planner1.nextAttempt(from: [rec], defaultEngineID: "parakeet", includeAutomatic: false))
+        // Explicit Automatic (nil) stays nil rather than forcing recording manifest locale
+        #expect(attempt1.localeIdentifier == nil)
+
+        // Wrong attemptId is ignored; matching attemptId releases cleanly without incrementing crash count
+        #expect(try await planner1.releaseActiveAttempt(attemptId: UUID()) == false)
+        #expect(try await planner1.releaseActiveAttempt(attemptId: attempt1.attemptId) == true)
+        #expect(await planner1.crashCount(for: key) == 0)
+
+        let attempt2 = try #require(await planner1.nextAttempt(from: [rec], defaultEngineID: "parakeet", includeAutomatic: false))
+
+        // Crash #1 on manual retry -> recovers AND re-queues manual retry for foreground/next launch
+        let planner2 = try TranscriptionQueuePlanner(stateFileURL: stateURL, maxCrashAttempts: 2)
+        let interrupted1 = try await planner2.recoverFromInterruptedLaunch()
+        #expect(interrupted1?.attemptId == attempt2.attemptId)
+        #expect(await planner2.crashCount(for: key) == 1)
+        let attempt3 = try #require(await planner2.nextAttempt(from: [rec], defaultEngineID: "parakeet", includeAutomatic: false))
+        #expect(attempt3.isManualRetry == true)
+
+        // Crash #2 -> stops retry loop and records crashedRepeatedly failure
+        let planner3 = try TranscriptionQueuePlanner(stateFileURL: stateURL, maxCrashAttempts: 2)
+        _ = try await planner3.recoverFromInterruptedLaunch()
+        #expect(await planner3.failure(for: key)?.kind == .crashedRepeatedly)
+        #expect(try await planner3.nextAttempt(from: [rec], defaultEngineID: "parakeet", includeAutomatic: false) == nil)
+    }
 }

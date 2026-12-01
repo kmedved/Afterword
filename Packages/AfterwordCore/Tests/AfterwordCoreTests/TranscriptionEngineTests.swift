@@ -119,14 +119,24 @@ struct TranscriptionEngineTests {
         #expect(WhisperModelCatalog.whisperLanguageCode(for: Locale(identifier: "en_US")) == "en")
         #expect(WhisperModelCatalog.whisperLanguageCode(for: Locale(identifier: "ja_JP")) == "ja")
         #expect(WhisperModelCatalog.whisperLanguageCode(for: nil) == nil)
+        #expect(WhisperModelCatalog.supportsLocale(Locale(identifier: "ja_JP"), for: "large-v3-v20240930_turbo"))
+        #expect(!WhisperModelCatalog.supportsLocale(Locale(identifier: "es_ES"), for: "base.en"))
+        #expect(WhisperModelCatalog.supportsLocale(Locale(identifier: "en_US"), for: "base.en"))
     }
 
-    @Test("ParakeetModelCatalog exposes recommended Mac and compact iPhone presets")
+    @Test("ParakeetModelCatalog exposes recommended Mac and compact iPhone presets and validates language support")
     func parakeetCatalogHelpers() {
         #expect(ParakeetModelCatalog.engineID == "parakeet")
         #expect(ParakeetModelCatalog.preset(for: ParakeetModelCatalog.recommendedMacDefault)?.displayName == "Parakeet TDT v3 (Multilingual)")
         #expect(ParakeetModelCatalog.preset(for: ParakeetModelCatalog.recommendedCompactDefault)?.displayName == "Parakeet Redux (Compact)")
+        #expect(ParakeetModelCatalog.shortName(for: "parakeet-redux") == "Redux")
         #expect(ParakeetModelCatalog.presets.count == 4)
         #expect(ParakeetModelCatalog.displayName(for: "unknown-parakeet") == "unknown-parakeet")
+
+        #expect(ParakeetModelCatalog.supportsLocale(nil, for: "parakeet-tdt-v3"))
+        #expect(ParakeetModelCatalog.supportsLocale(Locale(identifier: "es_ES"), for: "parakeet-tdt-v3"))
+        #expect(!ParakeetModelCatalog.supportsLocale(Locale(identifier: "ja_JP"), for: "parakeet-tdt-v3"))
+        #expect(ParakeetModelCatalog.supportsLocale(Locale(identifier: "en_US"), for: "parakeet-tdt-v2"))
+        #expect(!ParakeetModelCatalog.supportsLocale(Locale(identifier: "es_ES"), for: "parakeet-tdt-v2"))
     }
 }

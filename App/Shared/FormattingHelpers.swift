@@ -42,6 +42,7 @@ enum AfterwordFormatters {
         case appleSpeechEngineID: return "Apple Speech"
         case WhisperModelCatalog.engineID: return "Whisper"
         case ParakeetModelCatalog.engineID: return "Parakeet"
+        case "macwhisper-cli": return "MacWhisper (Legacy)"
         default: return engineID
         }
     }

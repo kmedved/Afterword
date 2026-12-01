@@ -133,13 +133,17 @@ enum AudioImportService {
             throw ImportError.unreadableAudio("Could not allocate conversion buffers.")
         }
 
-        var reachedEOF = false
-        while !reachedEOF {
+        let isLinearPCM = inputFile.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatLinearPCM
+        var inputFramesRead: AVAudioFramePosition = 0
+        var sourceReadError: Error?
+        var inputReachedEOF = false
+
+        while true {
             var convertError: NSError?
             outBuffer.frameLength = 0
             let status = converter.convert(to: outBuffer, error: &convertError) { _, outStatus in
-                if inputFile.framePosition >= inputFile.length {
-                    reachedEOF = true
+                if inputReachedEOF || inputFile.framePosition >= inputFile.length {
+                    inputReachedEOF = true
                     outStatus.pointee = .endOfStream
                     return nil
                 }
@@ -147,17 +151,22 @@ enum AudioImportService {
                     inBuffer.frameLength = 0
                     try inputFile.read(into: inBuffer, frameCount: inputChunk)
                     if inBuffer.frameLength == 0 {
-                        reachedEOF = true
+                        inputReachedEOF = true
                         outStatus.pointee = .endOfStream
                         return nil
                     }
+                    inputFramesRead += AVAudioFramePosition(inBuffer.frameLength)
                     outStatus.pointee = .haveData
                     return inBuffer
                 } catch {
-                    reachedEOF = true
+                    sourceReadError = error
+                    inputReachedEOF = true
                     outStatus.pointee = .endOfStream
                     return nil
                 }
+            }
+            if let sourceReadError {
+                throw ImportError.unreadableAudio(sourceReadError.localizedDescription)
             }
             if let convertError {
                 throw ImportError.unreadableAudio(convertError.localizedDescription)
@@ -168,6 +177,13 @@ enum AudioImportService {
             if status == .endOfStream || status == .error {
                 break
             }
+        }
+
+        // For uncompressed PCM containers (WAV/AIFF/CAF PCM), `inputFile.length` is exact; reject truncated files.
+        if isLinearPCM && inputFramesRead < inputFile.length {
+            throw ImportError.unreadableAudio(
+                "Audio file appears truncated (\(inputFramesRead) of \(inputFile.length) frames decoded)."
+            )
         }
     }
 }
