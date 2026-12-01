@@ -2,12 +2,15 @@
 
 Personal audio recorder and local transcript library for Apple Watch, iPhone, and Mac.
 
-See [SPEC.md](SPEC.md) for the consensus architecture (crash-safe ADTS capture, WatchConnectivity receipts + permanent ingest ledger, two-zone private CloudKit via `CKSyncEngine`, unsandboxed Mac app running Apple Speech and MacWhisper's `mw` CLI) and the Hardware Spike 0 plan.
+## Documentation
+
+- [AGENTS.md](AGENTS.md) — Quick-start handoff for fresh coding sessions (current status, Spike 0 entry point, non-negotiable invariants)
+- [SPEC.md](SPEC.md) — Consensus product and technical specification (capture, WatchConnectivity, two-zone CloudKit, unsandboxed Mac app with Apple Speech + MacWhisper `mw`, Spike 0 & milestones)
+- [docs/DECISIONS.md](docs/DECISIONS.md) — Architecture decision record, empirical crash-test evidence, rejected alternatives, and Spike 0 fallback gates
 
 ## Layout
 
-- `SPEC.md` — Consensus product and technical specification
-- `Packages/AfterwordCore` — Shared Swift 6 package (models, SHA-256 digests, local recording repository & tombstones, Watch outbox/inbox sync, persisted Mac transcription queue with crash-loop guard, Apple Speech engine, MacWhisper `mw` CLI engine & parsers)
+- `Packages/AfterwordCore` — Shared Swift 6 package (models, SHA-256 digests, local recording repository & tombstones, Watch outbox/inbox/ledger sync, persisted Mac transcription queue with crash-loop guard, Apple Speech engine, MacWhisper `mw` CLI adapter & JSON/SRT/VTT parsers)
 
 ## Running Core Tests
 
