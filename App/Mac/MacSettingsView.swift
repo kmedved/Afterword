@@ -3,23 +3,35 @@ import AfterwordCore
 import AppKit
 import SwiftUI
 
+enum MacSettingsTab: Hashable {
+    case general
+    case transcription
+    case syncAndLogs
+}
+
 struct MacSettingsView: View {
     @ObservedObject var store: AfterwordStore
+    @State private var selectedTab: MacSettingsTab
+
+    init(store: AfterwordStore, initialTab: MacSettingsTab = .general) {
+        self.store = store
+        _selectedTab = State(initialValue: initialTab)
+    }
 
     var body: some View {
-        TabView {
-            Tab("General", systemImage: "gearshape") {
+        TabView(selection: $selectedTab) {
+            Tab("General", systemImage: "gearshape", value: MacSettingsTab.general) {
                 MacGeneralSettings(loginItem: store.loginItem)
             }
-            Tab("Transcription", systemImage: "text.quote") {
+            Tab("Transcription", systemImage: "text.quote", value: MacSettingsTab.transcription) {
                 MacTranscriptionSettings(store: store, settings: store.settings)
             }
-            Tab("Sync & Logs", systemImage: "icloud") {
+            Tab("Sync & Logs", systemImage: "icloud", value: MacSettingsTab.syncAndLogs) {
                 MacSyncLogsSettings(store: store)
             }
         }
         .scenePadding()
-        .frame(width: 520, height: 400)
+        .frame(width: 560, height: 520)
     }
 }
 
@@ -67,10 +79,8 @@ private struct MacTranscriptionSettings: View {
 
     @State private var isRefreshing = false
 
-    private static let macWhisperPath = "/Applications/MacWhisper.app/Contents/MacOS/mw"
-
     private static let localeOptions: [(id: String, label: String)] = [
-        ("", "Recording / System Default"),
+        ("", "Auto-detect / Recording Default"),
         ("en_US", "English (en_US)"),
         ("es_ES", "Spanish (es_ES)"),
         ("fr_FR", "French (fr_FR)"),
@@ -78,8 +88,17 @@ private struct MacTranscriptionSettings: View {
         ("ja_JP", "Japanese (ja_JP)"),
     ]
 
-    private var macWhisperInstalled: Bool { store.transcription?.macWhisperInstalled == true }
-    private var models: [MacWhisperModel] { store.transcription?.macWhisperModels ?? [] }
+    private var installedVariants: Set<String> {
+        store.transcription?.installedWhisperVariants ?? []
+    }
+
+    private var downloadingVariant: String? {
+        store.transcription?.downloadingWhisperVariant
+    }
+
+    private var downloadProgress: Double {
+        store.transcription?.whisperDownloadProgress ?? 0
+    }
 
     var body: some View {
         Form {
@@ -91,12 +110,12 @@ private struct MacTranscriptionSettings: View {
                         set: { store.setAutoTranscribeOnThisMac($0) }
                     )
                 )
-                Text("Keep on for an always-on Mac that acts as the transcription hub; turn off on laptops. Manual re-transcribe always works.")
+                Text("Keep on for an always-on Mac that acts as the transcription hub; turn off on laptops. Manual transcription always works on both Mac and iPhone.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            Section("Engine") {
+            Section("Engine & Language") {
                 Picker("Default engine", selection: Binding(
                     get: { settings.defaultEngineID },
                     set: { newValue in
@@ -104,64 +123,11 @@ private struct MacTranscriptionSettings: View {
                         refreshEngines()
                     }
                 )) {
-                    Text("Apple Speech").tag(AppleSpeechTranscriptionEngine.engineID)
-                    Text(macWhisperInstalled ? "MacWhisper" : "MacWhisper (Not Installed)")
-                        .tag(CommandLineTranscriptionEngine.macWhisperEngineID)
+                    Text("Apple Speech").tag(AfterwordFormatters.appleSpeechEngineID)
+                    Text("Whisper (Built-in)").tag(WhisperModelCatalog.engineID)
                 }
 
-                LabeledContent("MacWhisper") {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(macWhisperInstalled ? Color.green : Color.secondary.opacity(0.5))
-                            .frame(width: 7, height: 7)
-                        Text(macWhisperInstalled ? "Installed" : "Not installed")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                HStack {
-                    Picker("MacWhisper model", selection: Binding(
-                        get: { settings.macWhisperModelID },
-                        set: { newValue in
-                            settings.macWhisperModelID = newValue
-                            refreshEngines()
-                        }
-                    )) {
-                        Text("MacWhisper Default").tag("")
-                        ForEach(models) { model in
-                            Text(model.displayName).tag(model.id)
-                        }
-                        if !settings.macWhisperModelID.isEmpty,
-                           !models.contains(where: { $0.id == settings.macWhisperModelID }) {
-                            Text("\(settings.macWhisperModelID) (unavailable)").tag(settings.macWhisperModelID)
-                        }
-                    }
-                    .disabled(!macWhisperInstalled)
-
-                    Button {
-                        refreshEngines()
-                    } label: {
-                        if isRefreshing {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(isRefreshing)
-                    .help("Refresh MacWhisper installation and local models")
-                }
-
-                if !macWhisperInstalled {
-                    Text("Install MacWhisper to use its local Whisper models. Afterword looks for its command-line tool at \(Self.macWhisperPath).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
-            }
-
-            Section("Language") {
-                Picker("Default locale", selection: $settings.defaultLocaleIdentifier) {
+                Picker("Default language", selection: $settings.defaultLocaleIdentifier) {
                     ForEach(Self.localeOptions, id: \.id) { option in
                         Text(option.label).tag(option.id)
                     }
@@ -170,8 +136,114 @@ private struct MacTranscriptionSettings: View {
                     }
                 }
             }
+
+            Section {
+                if let error = store.transcription?.whisperDownloadError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+
+                ForEach(WhisperModelCatalog.presets) { preset in
+                    whisperPresetRow(preset)
+                }
+            } header: {
+                HStack {
+                    Text("Built-in Whisper Models")
+                    Spacer()
+                    Button {
+                        refreshEngines()
+                    } label: {
+                        if isRefreshing {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isRefreshing)
+                    .help("Rescan installed local Whisper models")
+                }
+            } footer: {
+                Text("Whisper runs completely offline on Apple Silicon using CoreML — no external app or cloud API required. Selecting a model downloads it automatically on first use, or pre-download it here.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
+        .task { refreshEngines() }
+    }
+
+    private func whisperPresetRow(_ preset: WhisperModelPreset) -> some View {
+        let isSelected = settings.effectiveWhisperModelVariant == preset.id
+        let isInstalled = installedVariants.contains(preset.id)
+        let isDownloading = downloadingVariant == preset.id
+
+        return HStack(alignment: .center, spacing: 10) {
+            Button {
+                settings.whisperModelVariant = preset.id
+                refreshEngines()
+            } label: {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 16))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(isSelected ? "Active Whisper model" : "Select \(preset.displayName)")
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(preset.displayName)
+                        .font(.body.weight(isSelected ? .semibold : .medium))
+                    Text(preset.approximateSize)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    if isInstalled {
+                        MacPill(text: "Installed", symbol: "checkmark", tint: .green)
+                    }
+                }
+                Text(preset.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if isDownloading {
+                    HStack(spacing: 8) {
+                        ProgressView(value: downloadProgress, total: 1.0)
+                            .progressViewStyle(.linear)
+                        Text("\(Int((downloadProgress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if isDownloading {
+                ProgressView()
+                    .controlSize(.small)
+            } else if isInstalled {
+                Button(role: .destructive) {
+                    Task { await store.transcription?.removeWhisperModel(variant: preset.id) }
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .disabled(downloadingVariant != nil)
+                .help("Remove downloaded model from this Mac")
+            } else {
+                Button("Download") {
+                    Task { await store.transcription?.downloadWhisperModel(variant: preset.id) }
+                }
+                .controlSize(.small)
+                .disabled(downloadingVariant != nil)
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     private func refreshEngines() {

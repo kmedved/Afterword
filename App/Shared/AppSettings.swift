@@ -7,8 +7,8 @@ import Foundation
 final class AfterwordSettings: ObservableObject {
     private enum Keys {
         static let autoTranscribeOnThisMac = "afterword.mac.autoTranscribeOnThisMac"
-        static let defaultEngineID = "afterword.mac.defaultEngineID"
-        static let macWhisperModelID = "afterword.mac.macWhisperModelID"
+        static let defaultEngineID = "afterword.defaultEngineID"
+        static let whisperModelVariant = "afterword.whisperModelVariant"
         static let defaultLocaleIdentifier = "afterword.defaultLocaleIdentifier"
         static let iPhoneAudioCacheLimitMB = "afterword.iphone.audioCacheLimitMB"
     }
@@ -20,17 +20,17 @@ final class AfterwordSettings: ObservableObject {
         didSet { defaults.set(autoTranscribeOnThisMac, forKey: Keys.autoTranscribeOnThisMac) }
     }
 
-    /// Default transcription engine ID (`apple-speech` or `macwhisper-cli`).
+    /// Default transcription engine ID (`apple-speech` or `whisperkit`).
     @Published var defaultEngineID: String {
         didSet { defaults.set(defaultEngineID, forKey: Keys.defaultEngineID) }
     }
 
-    /// Selected MacWhisper model ID (nil/empty = MacWhisper default model).
-    @Published var macWhisperModelID: String {
-        didSet { defaults.set(macWhisperModelID, forKey: Keys.macWhisperModelID) }
+    /// Selected built-in WhisperKit CoreML model variant.
+    @Published var whisperModelVariant: String {
+        didSet { defaults.set(whisperModelVariant, forKey: Keys.whisperModelVariant) }
     }
 
-    /// Optional preferred locale override (empty = use recording locale / system locale).
+    /// Optional preferred locale override (empty = use recording locale / system locale / auto-detect).
     @Published var defaultLocaleIdentifier: String {
         didSet { defaults.set(defaultLocaleIdentifier, forKey: Keys.defaultLocaleIdentifier) }
     }
@@ -48,16 +48,32 @@ final class AfterwordSettings: ObservableObject {
         } else {
             self.autoTranscribeOnThisMac = defaults.bool(forKey: Keys.autoTranscribeOnThisMac)
         }
-        self.defaultEngineID = defaults.string(forKey: Keys.defaultEngineID) ?? "apple-speech"
-        self.macWhisperModelID = defaults.string(forKey: Keys.macWhisperModelID) ?? ""
+        let fallbackEngineID: String
+        if #available(macOS 26.0, iOS 26.0, *) {
+            fallbackEngineID = AfterwordFormatters.appleSpeechEngineID
+        } else {
+            fallbackEngineID = WhisperModelCatalog.engineID
+        }
+        self.defaultEngineID = defaults.string(forKey: Keys.defaultEngineID) ?? fallbackEngineID
+        #if os(iOS)
+        let defaultVariant = WhisperModelCatalog.recommendedCompactDefault
+        #else
+        let defaultVariant = WhisperModelCatalog.recommendedMacDefault
+        #endif
+        self.whisperModelVariant = defaults.string(forKey: Keys.whisperModelVariant) ?? defaultVariant
         self.defaultLocaleIdentifier = defaults.string(forKey: Keys.defaultLocaleIdentifier) ?? ""
         let savedCacheMB = defaults.integer(forKey: Keys.iPhoneAudioCacheLimitMB)
         self.iPhoneAudioCacheLimitMB = savedCacheMB > 0 ? savedCacheMB : 500
     }
 
-    var effectiveMacWhisperModelID: String? {
-        let trimmed = macWhisperModelID.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+    var effectiveWhisperModelVariant: String {
+        let trimmed = whisperModelVariant.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        #if os(iOS)
+        return WhisperModelCatalog.recommendedCompactDefault
+        #else
+        return WhisperModelCatalog.recommendedMacDefault
+        #endif
     }
 
     var effectiveLocale: Locale? {

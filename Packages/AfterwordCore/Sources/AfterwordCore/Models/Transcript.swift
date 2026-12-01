@@ -108,6 +108,48 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             .joined(separator: "\n")
     }
 
+    public var srtText: String {
+        segments.enumerated().compactMap { offset, segment -> String? in
+            let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let start = Self.formatSubtitleTimestamp(milliseconds: segment.startMs, decimalSeparator: ",")
+            let end = Self.formatSubtitleTimestamp(milliseconds: max(segment.endMs, segment.startMs + 100), decimalSeparator: ",")
+            let body = if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
+                "[\(speaker)]: \(trimmed)"
+            } else {
+                trimmed
+            }
+            return "\(offset + 1)\n\(start) --> \(end)\n\(body)"
+        }
+        .joined(separator: "\n\n")
+    }
+
+    public var vttText: String {
+        let cues = segments.compactMap { segment -> String? in
+            let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let start = Self.formatSubtitleTimestamp(milliseconds: segment.startMs, decimalSeparator: ".")
+            let end = Self.formatSubtitleTimestamp(milliseconds: max(segment.endMs, segment.startMs + 100), decimalSeparator: ".")
+            let body = if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
+                "<v \(speaker)>\(trimmed)</v>"
+            } else {
+                trimmed
+            }
+            return "\(start) --> \(end)\n\(body)"
+        }
+        .joined(separator: "\n\n")
+        return cues.isEmpty ? "WEBVTT\n" : "WEBVTT\n\n\(cues)\n"
+    }
+
+    private static func formatSubtitleTimestamp(milliseconds: Int, decimalSeparator: String) -> String {
+        let clamped = max(0, milliseconds)
+        let hours = clamped / 3_600_000
+        let minutes = (clamped % 3_600_000) / 60_000
+        let seconds = (clamped % 60_000) / 1_000
+        let ms = clamped % 1_000
+        return String(format: "%02d:%02d:%02d%@%03d", hours, minutes, seconds, decimalSeparator, ms)
+    }
+
     public func matches(searchQuery: String) -> Bool {
         let needle = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return true }

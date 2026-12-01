@@ -10,6 +10,8 @@
 		AF0000000000000000000102 /* AfterwordCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000401 /* AfterwordCore */; };
 		AF0000000000000000000103 /* AfterwordCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000402 /* AfterwordCore */; };
 		AF0000000000000000000104 /* AfterwordCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000403 /* AfterwordCore */; };
+		AF0000000000000000000105 /* WhisperKit in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000411 /* WhisperKit */; };
+		AF0000000000000000000106 /* WhisperKit in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000413 /* WhisperKit */; };
 
 		/* iPhone Sources */
 		AF0000000000000000000201 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
@@ -25,6 +27,9 @@
 		AF000000000000000000020B /* FormattingHelpers.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000B /* FormattingHelpers.swift */; };
 		AF000000000000000000020C /* AfterwordStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000C /* AfterwordStore.swift */; };
 		AF000000000000000000020D /* iPhoneRootView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000D /* iPhoneRootView.swift */; };
+		AF000000000000000000020E /* TranscriptionCoordinator.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000010 /* TranscriptionCoordinator.swift */; };
+		AF000000000000000000020F /* WhisperKitTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */; };
+		AF0000000000000000000210 /* AudioImportService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000015 /* AudioImportService.swift */; };
 
 		/* Watch Sources */
 		AF0000000000000000000221 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
@@ -52,6 +57,8 @@
 		AF000000000000000000024D /* MacRootView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000011 /* MacRootView.swift */; };
 		AF000000000000000000024E /* MacMenuBarView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000012 /* MacMenuBarView.swift */; };
 		AF000000000000000000024F /* MacSettingsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000013 /* MacSettingsView.swift */; };
+		AF0000000000000000000250 /* WhisperKitTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */; };
+		AF0000000000000000000251 /* AudioImportService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000015 /* AudioImportService.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -96,6 +103,8 @@
 		AF0000000000000000000011 /* MacRootView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacRootView.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000012 /* MacMenuBarView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacMenuBarView.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000013 /* MacSettingsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacSettingsView.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WhisperKitTranscriptionEngine.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000015 /* AudioImportService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioImportService.swift"; sourceTree = "<group>"; };
 
 		AF000000000000000000001A /* Signing.xcconfig */ = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Signing.xcconfig"; sourceTree = "<group>"; };
 		AF000000000000000000001B /* iPhone-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "iPhone-Info.plist"; sourceTree = "<group>"; };
@@ -113,7 +122,10 @@
 		AF0000000000000000000701 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
-			files = (AF0000000000000000000102 /* AfterwordCore in Frameworks */,);
+			files = (
+				AF0000000000000000000102 /* AfterwordCore in Frameworks */,
+				AF0000000000000000000105 /* WhisperKit in Frameworks */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		AF0000000000000000000702 /* Frameworks */ = {
@@ -125,7 +137,10 @@
 		AF0000000000000000000703 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
-			files = (AF0000000000000000000104 /* AfterwordCore in Frameworks */,);
+			files = (
+				AF0000000000000000000104 /* AfterwordCore in Frameworks */,
+				AF0000000000000000000106 /* WhisperKit in Frameworks */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXFrameworksBuildPhase section */
@@ -166,6 +181,9 @@
 				AF000000000000000000000A /* DemoSeedService.swift */,
 				AF000000000000000000000B /* FormattingHelpers.swift */,
 				AF000000000000000000000C /* AfterwordStore.swift */,
+				AF0000000000000000000010 /* TranscriptionCoordinator.swift */,
+				AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */,
+				AF0000000000000000000015 /* AudioImportService.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -174,7 +192,6 @@
 			isa = PBXGroup;
 			children = (
 				AF000000000000000000000F /* LoginItemService.swift */,
-				AF0000000000000000000010 /* TranscriptionCoordinator.swift */,
 				AF0000000000000000000011 /* MacRootView.swift */,
 				AF0000000000000000000012 /* MacMenuBarView.swift */,
 				AF0000000000000000000013 /* MacSettingsView.swift */,
@@ -244,7 +261,10 @@
 			buildRules = ();
 			dependencies = (AF0000000000000000000303 /* PBXTargetDependency */,);
 			name = "Afterword-iPhone";
-			packageProductDependencies = (AF0000000000000000000401 /* AfterwordCore */,);
+			packageProductDependencies = (
+				AF0000000000000000000401 /* AfterwordCore */,
+				AF0000000000000000000411 /* WhisperKit */,
+			);
 			productName = "Afterword";
 			productReference = AF0000000000000000000021 /* Afterword-iPhone.app */;
 			productType = "com.apple.product-type.application";
@@ -276,7 +296,10 @@
 			buildRules = ();
 			dependencies = ();
 			name = "Afterword-Mac";
-			packageProductDependencies = (AF0000000000000000000403 /* AfterwordCore */,);
+			packageProductDependencies = (
+				AF0000000000000000000403 /* AfterwordCore */,
+				AF0000000000000000000413 /* WhisperKit */,
+			);
 			productName = "Afterword";
 			productReference = AF0000000000000000000023 /* Afterword-Mac.app */;
 			productType = "com.apple.product-type.application";
@@ -301,7 +324,10 @@
 			hasScannedForEncodings = 0;
 			knownRegions = (en, Base,);
 			mainGroup = AF0000000000000000000809;
-			packageReferences = (AF0000000000000000000400 /* AfterwordCore */,);
+			packageReferences = (
+				AF0000000000000000000400 /* AfterwordCore */,
+				AF0000000000000000000410 /* XCRemoteSwiftPackageReference "argmax-oss-swift" */,
+			);
 			productRefGroup = AF0000000000000000000808 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -352,6 +378,9 @@
 				AF000000000000000000020B /* FormattingHelpers.swift in Sources */,
 				AF000000000000000000020C /* AfterwordStore.swift in Sources */,
 				AF000000000000000000020D /* iPhoneRootView.swift in Sources */,
+				AF000000000000000000020E /* TranscriptionCoordinator.swift in Sources */,
+				AF000000000000000000020F /* WhisperKitTranscriptionEngine.swift in Sources */,
+				AF0000000000000000000210 /* AudioImportService.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -389,6 +418,8 @@
 				AF000000000000000000024D /* MacRootView.swift in Sources */,
 				AF000000000000000000024E /* MacMenuBarView.swift in Sources */,
 				AF000000000000000000024F /* MacSettingsView.swift in Sources */,
+				AF0000000000000000000250 /* WhisperKitTranscriptionEngine.swift in Sources */,
+				AF0000000000000000000251 /* AudioImportService.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -416,6 +447,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 6.0;
 				DEBUG_INFORMATION_FORMAT = dwarf;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
 			name = Debug;
@@ -558,6 +590,17 @@
 		};
 /* End XCLocalSwiftPackageReference section */
 
+/* Begin XCRemoteSwiftPackageReference section */
+		AF0000000000000000000410 /* XCRemoteSwiftPackageReference "argmax-oss-swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/argmaxinc/argmax-oss-swift.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.1.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
 /* Begin XCSwiftPackageProductDependency section */
 		AF0000000000000000000401 /* AfterwordCore */ = {
 			isa = XCSwiftPackageProductDependency;
@@ -573,6 +616,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AF0000000000000000000400 /* AfterwordCore */;
 			productName = AfterwordCore;
+		};
+		AF0000000000000000000411 /* WhisperKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF0000000000000000000410 /* XCRemoteSwiftPackageReference "argmax-oss-swift" */;
+			productName = WhisperKit;
+		};
+		AF0000000000000000000413 /* WhisperKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF0000000000000000000410 /* XCRemoteSwiftPackageReference "argmax-oss-swift" */;
+			productName = WhisperKit;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

@@ -11,7 +11,7 @@ This document records *why* the architecture in [SPEC.md](../SPEC.md) looks the 
 2. `AVAudioRecorder` writing constant-bitrate `.caf` (IMA4 at 16 kHz or LPCM)
 3. `AVAudioEngine` input tap writing ADTS `.aac` through `AVAudioFile`
 
-Keep the captured format directly in v1; only add off-Watch passthrough remuxing to `.m4a` if Spike 0 finds a downstream reader (`AVAudioPlayer` seek, `SpeechAnalyzer`, or MacWhisper `mw`) mishandling ADTS. Always compute duration from `AVAudioFile.length`, never container header estimates.
+Keep the captured format directly in v1; only add off-Watch passthrough remuxing to `.m4a` if Spike 0 finds a downstream reader (`AVAudioPlayer` seek, `SpeechAnalyzer`, or `WhisperKit`) mishandling ADTS. Always compute duration from `AVAudioFile.length`, never container header estimates.
 
 **Empirical evidence (macOS `SIGKILL` test, 60 s of 24 kHz / 48 kbps mono AAC via `AVAudioFile`):**
 
@@ -47,18 +47,21 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 
 ---
 
-## 3. Mac App Distribution & MacWhisper Integration: Unsandboxed + `mw` CLI
+## 3. Built-in Transcription Engines: Native Apple Speech + In-Process `WhisperKit` (Zero External App Dependencies)
 
-**Decision:** Ship the personal Mac app **unsandboxed** with **Hardened Runtime**, Development or Developer ID signing, and a provisioning profile carrying CloudKit (`com.apple.developer.icloud-*`), Push (`aps-environment`), and microphone (`com.apple.security.device.audio-input`) entitlements. Invoke `/Applications/MacWhisper.app/Contents/MacOS/mw transcribe` directly via `Process` (behind a `CommandRunner` protocol).
+**Decision:** Afterword is a **self-contained replacement** for third-party transcription apps across **Mac and iPhone**, with **Apple Watch** kept as a lightweight recording client:
+- **Built-in Apple Speech (`SpeechAnalyzer` / `SpeechTranscriber`):** Native on-device Apple transcription on macOS 26+ and iOS 26+.
+- **Built-in Whisper (`WhisperKit` via `argmaxinc/argmax-oss-swift`):** In-process CoreML Whisper engine linked into `Afterword-Mac` and `Afterword-iPhone` (omitted from `Afterword-Watch`). Models and tokenizers download directly into `Application Support/Afterword/Models/WhisperKit` via the integrated Whisper Model Manager (`Large v3 Turbo` default on Mac, `Large v3 Turbo Compact` default on iPhone, plus `Small`, `Base`, `Tiny`), execute offline once downloaded, and stream long audio via `.incremental` VAD chunking inside the `WhisperKitModelStore` actor.
+- **Audio import & export:** Both Mac and iPhone import external audio files (`.aac`, `.m4a`, `.caf`, `.wav`, `.mp3`, etc., transcoding non-archive formats to 24 kHz mono ADTS `.aac`) and export/copy transcripts as Plain Text, Timestamped, SRT, and WebVTT.
 
 **Why:**
-- MacWhisper's `mw` CLI communicates over `~/Library/Application Support/MacWhisper/cli.sock` and explicitly refuses sandboxed callers (macOS treats Unix-socket connections as blocked sandbox access, and child `Process` invocations inherit App Sandbox).
-- Apple's macOS capability matrix supports CloudKit and Push for Developer ID / non-sandboxed apps with a provisioning profile and Hardened Runtime (explicitly verified in Spike 0 outside Xcode).
-- MacWhisper already wraps local WhisperKit and Parakeet models (e.g., `whisperkit:openai_whisper-large-v3-v20240930`, `parakeet-pro:nvidia_parakeet-v3`), avoiding duplicate WhisperKit bundling and Core ML compilation in v1.
+- Afterword's goal is a unified Mac/iPhone/Watch solution that replaces MacWhisper completely rather than wrapping or falling back to it.
+- Embedding `WhisperKit` directly gives identical on-device Whisper accuracy on **both Mac and iPhone** with zero external binary, socket, or license dependencies, clean Swift Task cancellation, and full App Sandbox compatibility if App Store distribution is ever desired later.
 
 **Rejected alternatives:**
-- **Watched Folder polling (`WatchFolderTranscriptionEngine`):** No atomic completion signal, fixed timeouts break on long recordings, depends on user-mutable MacWhisper folder/naming settings, and `defer` cleanup can race with active processing.
-- **Mandatory App Sandbox + user-installed `NSUserUnixTask` scripts:** Adds manual script installation into `~/Library/Application Scripts/<bundle-id>/` with zero security benefit for a personal app whose job is invoking local CLI binaries. Kept strictly as a fallback behind `CommandRunner` if Mac App Store distribution is ever needed or if Spike 0 finds an unsandboxed CloudKit quirk outside Xcode.
+- **External MacWhisper `mw` CLI wrapper / fallback:** Requires installing and licensing a separate third-party Mac app, provides no iPhone transcription capability, and forces unsandboxed `Process` execution over a third-party Unix socket. Removed completely in favor of built-in `WhisperKit` + Apple Speech.
+- **Watched Folder polling (`WatchFolderTranscriptionEngine`):** No atomic completion signal, brittle folder/naming dependencies, and race conditions on cleanup.
+- **Local Apple Watch transcription:** Unnecessary battery/memory/storage overhead on watchOS; the Watch excels as an ultra-simple "just press record" thin client transferring audio to iPhone/CloudKit/Mac.
 
 ---
 
@@ -94,10 +97,8 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 
 Intentionally out of scope for Spike 0 and Milestone 1:
 - Watch complications, Action Button, and `AudioRecordingIntent` (note: `AudioRecordingIntent` requires ActivityKit / Live Activities, which are unavailable on watchOS).
-- Embedded in-process WhisperKit (only needed if `mw` is unusable or Whisper is wanted on iPhone).
 - Generic user-configurable CLI recipes and HTTP transcription endpoints.
 - Speaker diarization (canonical `TranscriptSegment.speaker` field is already present so it drops in with zero schema migration later).
-- Foreground iPhone Apple Speech fast pass (`BGProcessingTask` / `BGContinuedProcessingTask`).
 
 ---
 
@@ -106,8 +107,8 @@ Intentionally out of scope for Spike 0 and Milestone 1:
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |
 | --- | --- | --- |
 | `AVAudioRecorder` → ADTS `.aac` + `SIGKILL` recovery | Use ADTS `.aac` directly on that device. | Try constant-bitrate `.caf` (IMA4/LPCM) → else `AVAudioEngine` tap + `AVAudioFile(.aac)` → last resort uncompressed PCM `.caf`. |
-| 45-min ADTS seek in `AVAudioPlayer`, `SpeechAnalyzer`, `mw` | Keep ADTS `.aac` as archive format (no remuxing). | Add off-Watch passthrough remuxing to `.m4a` on iPhone/Mac before upload/transcription. |
-| Unsandboxed Mac CloudKit + Push launched **outside Xcode** | Ship unsandboxed Mac app with `ProcessCommandRunner`. | Switch Mac target to App Sandbox + `NSUserUnixTask` wrapper script behind `CommandRunner`. |
+| 45-min ADTS seek in `AVAudioPlayer`, `SpeechAnalyzer`, `WhisperKit` | Keep ADTS `.aac` as archive format (no remuxing). | Add off-Watch passthrough remuxing to `.m4a` on iPhone/Mac before upload/transcription. |
+| Signed Mac CloudKit + Push launched **outside Xcode** | Ship Hardened Runtime Mac app directly. | Enable App Sandbox (compatible since WhisperKit runs fully in-process with zero external CLI). |
 | iPhone background `CKSyncEngine` upload of 30-min / 3-hr `AudioFile` | Keep `AudioFile` uploads inside `CKSyncEngine`. | Offload `AudioFile` uploads to a long-lived `CKModifyRecordsOperation` while keeping `Library` in `CKSyncEngine`. |
-| `mw transcribe --format json` license & schema | Use `--format json` with `MacWhisperOutputParser`. | Switch `CommandLineTranscriptionEngine` preset to `--format srt` with `SubtitleTranscriptParser` (or adopt in-process WhisperKit if `mw` itself is unavailable). |
+| On-device `WhisperKit` memory & speed on physical iPhone | Keep `Large v3 Turbo (Compact)` as default iPhone Whisper model. | Default iPhone to `Small (Multilingual)` or `Base (English)` while keeping `Large v3 Turbo` on Mac. |
 | Physical iPhone & Watch OS versions | If all devices run OS 26+, optionally raise `Package.swift` floors to `.v26` / tools 6.2. | Keep `Package.swift` at Swift tools 6.0 / `.v15`/`.v18`/`.v11` with `@available(macOS 26.0, iOS 26.0, *)` on Apple Speech. |

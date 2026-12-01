@@ -151,10 +151,10 @@ private enum MacSnapshotExporter {
             to: dirURL.appendingPathComponent("mac-menubar.png")
         )
 
-        // 3. Settings window (MacSettingsView)
+        // 3. Settings window (Transcription tab with built-in Whisper model manager)
         renderOffscreen(
-            MacSettingsView(store: store),
-            size: NSSize(width: 540, height: 440),
+            MacSettingsView(store: store, initialTab: .transcription),
+            size: NSSize(width: 580, height: 560),
             to: dirURL.appendingPathComponent("mac-settings.png")
         )
 

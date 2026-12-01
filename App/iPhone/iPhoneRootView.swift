@@ -1,6 +1,7 @@
 #if os(iOS)
 import AfterwordCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 private let libraryTint = Color(uiColor: UIColor { traits in
     traits.userInterfaceStyle == .dark
@@ -18,6 +19,7 @@ struct iPhoneRootView: View {
     @ObservedObject var store: AfterwordStore
     @State private var showsTrash = false
     @State private var showsSettings = false
+    @State private var showsAudioImporter = false
     @State private var pendingDeletion: StoredRecording?
     @State private var captureActionInProgress = false
     @State private var hidesCaptureError = false
@@ -61,7 +63,8 @@ struct iPhoneRootView: View {
                             PhoneRecordingRow(
                                 recording: recording,
                                 status: store.status(for: recording),
-                                isDownloading: store.downloadingAudioIDs.contains(recording.id)
+                                isDownloading: store.downloadingAudioIDs.contains(recording.id),
+                                preferredEngineID: store.settings.defaultEngineID
                             )
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: !showsTrash) {
@@ -93,9 +96,39 @@ struct iPhoneRootView: View {
                 prompt: "Search recordings & transcripts"
             )
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showsAudioImporter = true
+                    } label: {
+                        if store.isImportingAudio {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "square.and.arrow.down")
+                        }
+                    }
+                    .disabled(store.isImportingAudio)
+                    .accessibilityLabel("Import Audio")
+                }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     PhoneSyncButton(store: store, compact: true)
                     Button("Settings", systemImage: "gearshape") { showsSettings = true }
+                }
+            }
+            .fileImporter(
+                isPresented: $showsAudioImporter,
+                allowedContentTypes: [.audio],
+                allowsMultipleSelection: true
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    Task {
+                        for url in urls {
+                            _ = await store.importAudioFile(from: url)
+                        }
+                        showsTrash = false
+                    }
+                case .failure(let error):
+                    store.log.error("iPhone audio file importer failed: \(error)")
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -173,11 +206,12 @@ private struct PhoneRecordingRow: View {
     let recording: StoredRecording
     let status: RecordingStatus
     let isDownloading: Bool
+    let preferredEngineID: String
 
     private var manifest: RecordingManifest { recording.manifest }
 
     private var excerpt: String {
-        guard let transcript = recording.preferredTranscript() else { return "" }
+        guard let transcript = recording.preferredTranscript(preferredEngineID: preferredEngineID) else { return "" }
         return transcript.segments.lazy
             .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -222,13 +256,26 @@ private struct PhoneRecordingRow: View {
                     }
                 }
                 let preview = excerpt
-                if !preview.isEmpty {
+                if status == .transcribing {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("Transcribing…")
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(libraryTint)
+                } else if !preview.isEmpty {
                     Text(preview)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 } else if !isDownloading && !manifest.isTrashed {
-                    PhoneTag(status.label, symbol: "text.bubble")
+                    PhoneTag(
+                        status == .waitingForMac ? "Not transcribed" : status.label,
+                        symbol: status == .transcriptionFailed || status == .missingLanguageModel
+                            ? "exclamationmark.triangle"
+                            : "text.bubble",
+                        tint: status == .transcriptionFailed || status == .missingLanguageModel ? .orange : .secondary
+                    )
                 }
 
                 ViewThatFits(in: .horizontal) {
@@ -552,11 +599,32 @@ private struct PhoneRecordingDetail: View {
         }
     }
 
+    private static let localeOptions: [(id: String?, label: String)] = [
+        (nil, "Auto-detect / Recording Default"),
+        ("en_US", "English (en_US)"),
+        ("es_ES", "Spanish (es_ES)"),
+        ("fr_FR", "French (fr_FR)"),
+        ("de_DE", "German (de_DE)"),
+        ("ja_JP", "Japanese (ja_JP)"),
+    ]
+
+    private var activeAttempt: TranscriptionAttempt? {
+        guard let attempt = store.transcription?.activeAttempt, attempt.key.recordingId == id else {
+            return nil
+        }
+        return attempt
+    }
+
+    private var appleSpeechSupported: Bool {
+        store.transcription?.isAppleSpeechSupportedOnDevice == true
+    }
+
     @ViewBuilder
     private func transcriptSection(_ recording: StoredRecording) -> some View {
         let engineIDs = recording.transcriptsByEngine.keys.sorted()
         let engineID = selectedEngine.flatMap { recording.transcriptsByEngine[$0] == nil ? nil : $0 }
-            ?? recording.preferredTranscript()?.engine
+            ?? recording.preferredTranscript(preferredEngineID: store.settings.defaultEngineID)?.engine
+        let failure = store.transcription?.failure(for: recording.id)
 
         LazyVStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -566,7 +634,69 @@ private struct PhoneRecordingDetail: View {
                 Spacer()
                 if let engineID, let transcript = recording.transcriptsByEngine[engineID] {
                     transcriptActions(transcript, recording: recording)
+                } else if !recording.manifest.isTrashed {
+                    transcribeMenu(recording, compact: true)
                 }
+            }
+
+            if let downloading = store.transcription?.downloadingWhisperVariant {
+                let progress = store.transcription?.whisperDownloadProgress ?? 0
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Downloading \(WhisperModelCatalog.displayName(for: downloading))…")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: progress, total: 1.0)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(libraryTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
+            } else if let activeAttempt {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Transcribing with \(AfterwordFormatters.engineDisplayName(for: activeAttempt.key.engineId))…")
+                            .font(.subheadline.weight(.medium))
+                        Text("Running locally on this iPhone")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(libraryTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
+            } else if let failure {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(
+                        "\(AfterwordFormatters.engineDisplayName(for: failure.key.engineId)) failed",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    Text(failure.message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !recording.manifest.isTrashed {
+                        Button("Retry Transcription") {
+                            Task {
+                                await store.requestRetranscription(
+                                    recordingID: recording.id,
+                                    engineID: failure.key.engineId
+                                )
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
             }
 
             if engineIDs.count > 1 {
@@ -598,22 +728,138 @@ private struct PhoneRecordingDetail: View {
                         segmentRow(segment, recording: recording, isActive: activeIndex == segment.index)
                     }
                 }
-            } else {
-                Label("Waiting for Mac transcription", systemImage: "text.bubble")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+            } else if activeAttempt == nil {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label(
+                        recording.manifest.isTrashed ? "Restore to transcribe" : "No transcript yet",
+                        systemImage: "text.bubble"
+                    )
+                    .font(.headline)
+
+                    if !recording.manifest.isTrashed {
+                        Text("Transcribe locally on this iPhone using built-in Whisper or Apple Speech, or let your Mac hub sync one automatically.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                let engine = appleSpeechSupported
+                                    ? store.settings.defaultEngineID
+                                    : WhisperModelCatalog.engineID
+                                Task {
+                                    await store.requestRetranscription(recordingID: recording.id, engineID: engine)
+                                }
+                            } label: {
+                                Label("Transcribe Now", systemImage: "waveform.badge.mic")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(minHeight: 32)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(libraryButtonFill)
+                            .buttonBorderShape(.capsule)
+                            .disabled(store.capture.isRecording)
+
+                            transcribeMenu(recording, compact: false)
+                        }
+                    }
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
             }
         }
     }
 
+    private func transcribeMenu(_ recording: StoredRecording, compact: Bool) -> some View {
+        let modelName = WhisperModelCatalog.displayName(for: store.settings.effectiveWhisperModelVariant)
+        return Menu {
+            Button {
+                Task {
+                    await store.requestRetranscription(
+                        recordingID: recording.id,
+                        engineID: WhisperModelCatalog.engineID
+                    )
+                }
+            } label: {
+                Label("Whisper (\(modelName))", systemImage: "waveform.badge.mic")
+            }
+
+            if appleSpeechSupported {
+                Button {
+                    Task {
+                        await store.requestRetranscription(
+                            recordingID: recording.id,
+                            engineID: AfterwordFormatters.appleSpeechEngineID
+                        )
+                    }
+                } label: {
+                    Label("Apple Speech", systemImage: "apple.logo")
+                }
+            }
+
+            Divider()
+
+            Menu("Whisper Language…", systemImage: "globe") {
+                ForEach(Self.localeOptions, id: \.label) { option in
+                    Button(option.label) {
+                        Task {
+                            await store.requestRetranscription(
+                                recordingID: recording.id,
+                                engineID: WhisperModelCatalog.engineID,
+                                localeIdentifier: option.id
+                            )
+                        }
+                    }
+                }
+            }
+
+            if appleSpeechSupported {
+                Menu("Apple Speech Language…", systemImage: "globe") {
+                    ForEach(Self.localeOptions, id: \.label) { option in
+                        Button(option.label) {
+                            Task {
+                                await store.requestRetranscription(
+                                    recordingID: recording.id,
+                                    engineID: AfterwordFormatters.appleSpeechEngineID,
+                                    localeIdentifier: option.id
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            if compact {
+                Label(
+                    recording.transcriptsByEngine.isEmpty ? "Transcribe" : "Re-transcribe",
+                    systemImage: "arrow.clockwise"
+                )
+                .labelStyle(.iconOnly)
+                .frame(width: 44, height: 44)
+            } else {
+                Text("Engine")
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 40)
+                    .background(libraryTint.opacity(0.14), in: Capsule())
+            }
+        }
+        .disabled(recording.manifest.isTrashed || activeAttempt != nil || store.capture.isRecording)
+    }
+
     private func transcriptActions(_ transcript: Transcript, recording: StoredRecording) -> some View {
-        HStack(spacing: 4) {
+        let subject = Text(AfterwordFormatters.displayTitle(for: recording.manifest))
+        return HStack(spacing: 2) {
+            if !recording.manifest.isTrashed {
+                transcribeMenu(recording, compact: true)
+            }
+
             Menu {
                 Button("Copy Plain Text", systemImage: "doc.on.doc") { copy(transcript.plainText) }
                 Button("Copy Timestamped", systemImage: "clock") { copy(transcript.timestampedText) }
+                Button("Copy SRT Subtitles", systemImage: "captions.bubble") { copy(transcript.srtText) }
+                Button("Copy WebVTT Subtitles", systemImage: "text.bubble") { copy(transcript.vttText) }
             } label: {
                 if copyFeedbackID != nil {
                     Label("Copied!", systemImage: "checkmark")
@@ -622,10 +868,22 @@ private struct PhoneRecordingDetail: View {
                         .labelStyle(.iconOnly)
                 }
             }
-            .frame(minHeight: 44)
-            .padding(.horizontal, 5)
+            .frame(minWidth: 44, minHeight: 44)
 
-            ShareLink(item: transcript.plainText, subject: Text(AfterwordFormatters.displayTitle(for: recording.manifest))) {
+            Menu {
+                ShareLink(item: transcript.plainText, subject: subject) {
+                    Label("Share Plain Text", systemImage: "doc.text")
+                }
+                ShareLink(item: transcript.timestampedText, subject: subject) {
+                    Label("Share Timestamped", systemImage: "clock")
+                }
+                ShareLink(item: transcript.srtText, subject: subject) {
+                    Label("Share SRT Subtitles", systemImage: "captions.bubble")
+                }
+                ShareLink(item: transcript.vttText, subject: subject) {
+                    Label("Share WebVTT Subtitles", systemImage: "text.bubble")
+                }
+            } label: {
                 Label("Share transcript", systemImage: "square.and.arrow.up")
                     .labelStyle(.iconOnly)
                     .frame(width: 44, height: 44)
@@ -895,14 +1153,78 @@ private struct PhoneSettingsView: View {
     @State private var recentLogs: [String] = []
     @State private var isClearingCache = false
 
+    private static let localeOptions: [(id: String, label: String)] = [
+        ("", "Auto-detect / Recording Default"),
+        ("en_US", "English (en_US)"),
+        ("es_ES", "Spanish (es_ES)"),
+        ("fr_FR", "French (fr_FR)"),
+        ("de_DE", "German (de_DE)"),
+        ("ja_JP", "Japanese (ja_JP)"),
+    ]
+
     private var watchStatus: String {
         guard store.watchTransfer?.isActivated == true else { return "Inactive" }
         return store.watchTransfer?.isCompanionReachable == true ? "Reachable" : "Currently unreachable"
     }
 
+    private var installedVariants: Set<String> {
+        store.transcription?.installedWhisperVariants ?? []
+    }
+
+    private var downloadingVariant: String? {
+        store.transcription?.downloadingWhisperVariant
+    }
+
+    private var downloadProgress: Double {
+        store.transcription?.whisperDownloadProgress ?? 0
+    }
+
     var body: some View {
         NavigationStack {
             Form {
+                Section("Local Transcription") {
+                    Picker("Default Engine", selection: Binding(
+                        get: { store.settings.defaultEngineID },
+                        set: { newValue in
+                            store.settings.defaultEngineID = newValue
+                            Task { await store.transcription?.refreshEngines() }
+                        }
+                    )) {
+                        if store.transcription?.isAppleSpeechSupportedOnDevice == true {
+                            Text("Apple Speech").tag(AfterwordFormatters.appleSpeechEngineID)
+                        }
+                        Text("Whisper (Built-in)").tag(WhisperModelCatalog.engineID)
+                    }
+
+                    Picker("Default Language", selection: Binding(
+                        get: { store.settings.defaultLocaleIdentifier },
+                        set: { store.settings.defaultLocaleIdentifier = $0 }
+                    )) {
+                        ForEach(Self.localeOptions, id: \.id) { option in
+                            Text(option.label).tag(option.id)
+                        }
+                        if !Self.localeOptions.contains(where: { $0.id == store.settings.defaultLocaleIdentifier }) {
+                            Text(store.settings.defaultLocaleIdentifier).tag(store.settings.defaultLocaleIdentifier)
+                        }
+                    }
+                }
+
+                Section {
+                    if let error = store.transcription?.whisperDownloadError {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+
+                    ForEach(WhisperModelCatalog.presets) { preset in
+                        whisperModelRow(preset)
+                    }
+                } header: {
+                    Text("Built-in Whisper Models")
+                } footer: {
+                    Text("Whisper runs locally on this iPhone using CoreML — no external app or cloud API required. Large v3 Turbo (Compact) is recommended on iPhone.")
+                }
+
                 Section("iCloud") {
                     LabeledContent("Sync Status", value: store.syncStatus.label)
                     PhoneSyncButton(store: store)
@@ -963,8 +1285,91 @@ private struct PhoneSettingsView: View {
                     Button("Done") { dismiss() }
                 }
             }
+            .task {
+                await store.transcription?.refreshEngines()
+            }
         }
         .tint(libraryTint)
+    }
+
+    private func whisperModelRow(_ preset: WhisperModelPreset) -> some View {
+        let isSelected = store.settings.effectiveWhisperModelVariant == preset.id
+        let isInstalled = installedVariants.contains(preset.id)
+        let isDownloading = downloadingVariant == preset.id
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                Button {
+                    store.settings.whisperModelVariant = preset.id
+                    Task { await store.transcription?.refreshEngines() }
+                } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isSelected ? libraryTint : Color.secondary)
+                            .padding(.top, 1)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(preset.displayName)
+                                    .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                                    .foregroundStyle(.primary)
+                                Text(preset.approximateSize)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(preset.summary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if isInstalled {
+                                PhoneTag("Installed", symbol: "checkmark.circle.fill", tint: libraryTint)
+                                    .padding(.top, 2)
+                            }
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 8)
+
+                if isDownloading {
+                    ProgressView()
+                } else if isInstalled {
+                    Button(role: .destructive) {
+                        Task { await store.transcription?.removeWhisperModel(variant: preset.id) }
+                    } label: {
+                        Image(systemName: "trash")
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(downloadingVariant != nil)
+                    .accessibilityLabel("Remove \(preset.displayName)")
+                } else {
+                    Button {
+                        Task { await store.transcription?.downloadWhisperModel(variant: preset.id) }
+                    } label: {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.title3)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(downloadingVariant != nil)
+                    .accessibilityLabel("Download \(preset.displayName)")
+                }
+            }
+
+            if isDownloading {
+                HStack(spacing: 8) {
+                    ProgressView(value: downloadProgress, total: 1.0)
+                    Text("\(Int((downloadProgress * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 

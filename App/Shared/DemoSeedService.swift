@@ -22,7 +22,7 @@ enum DemoSeedService {
 
             let now = Date()
 
-            // 1. Watch recording with BOTH Apple Speech and MacWhisper transcripts + real playable audio
+            // 1. Watch recording with BOTH Apple Speech and built-in WhisperKit transcripts + real playable audio
             let watchID = UUID()
             let watchAudio = try generatePlayableADTS(at: tempDir.appendingPathComponent("watch.aac"), durationSeconds: 18, baseFrequency: 330)
             let watchManifest = RecordingManifest(
@@ -53,10 +53,10 @@ enum DemoSeedService {
             )
             try await repository.saveTranscript(appleTranscript)
 
-            let macWhisperTranscript = Transcript(
+            let whisperTranscript = Transcript(
                 recordingId: watchID,
-                engine: CommandLineTranscriptionEngine.macWhisperEngineID,
-                model: "whisperkit:openai_whisper-large-v3-v20240930",
+                engine: WhisperModelCatalog.engineID,
+                model: WhisperModelCatalog.recommendedMacDefault,
                 localeIdentifier: "en_US",
                 completedAt: now.addingTimeInterval(-1_680),
                 segments: [
@@ -65,7 +65,7 @@ enum DemoSeedService {
                     TranscriptSegment(index: 2, startMs: 12_050, endMs: 17_900, text: "Also remember to keep Auto-transcribe enabled on the Mac Studio and turned off on the laptops.")
                 ]
             )
-            try await repository.saveTranscript(macWhisperTranscript)
+            try await repository.saveTranscript(whisperTranscript)
 
             // 2. iPhone recording (interrupted & recovered example) with Apple Speech transcript
             let phoneID = UUID()

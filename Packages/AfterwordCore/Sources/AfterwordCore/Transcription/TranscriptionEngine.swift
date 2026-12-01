@@ -3,11 +3,9 @@ import Foundation
 public enum TranscriptionEngineKind: String, Codable, Sendable, Equatable, Hashable {
     /// Apple's native on-device SpeechAnalyzer / SpeechTranscriber framework.
     case appleSpeech
-    /// External macOS CLI invoked through CommandRunner (e.g., MacWhisper `mw` via Process).
-    case commandLine
-    /// In-process open-source Swift/CoreML engine (e.g., WhisperKit).
+    /// Built-in in-process CoreML/Swift model (e.g., WhisperKit, Parakeet).
     case inProcessModel
-    /// Local or remote OpenAI-compatible HTTP transcription endpoint.
+    /// Optional local or remote OpenAI-compatible HTTP transcription endpoint.
     case httpEndpoint
 }
 

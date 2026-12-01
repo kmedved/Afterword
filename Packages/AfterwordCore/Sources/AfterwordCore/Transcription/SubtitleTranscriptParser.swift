@@ -1,7 +1,6 @@
 import Foundation
 
-/// Parses standard timestamped SRT and WebVTT subtitle outputs emitted by external transcription
-/// tools (such as MacWhisper `mw --format srt|vtt`) into canonical `TranscriptSegment` arrays.
+/// Parses standard timestamped SRT and WebVTT subtitle files into canonical `TranscriptSegment` arrays.
 public enum SubtitleTranscriptParser {
     public static func parseSRT(_ content: String) throws -> [TranscriptSegment] {
         try parseCueBlocks(content, isWebVTT: false)

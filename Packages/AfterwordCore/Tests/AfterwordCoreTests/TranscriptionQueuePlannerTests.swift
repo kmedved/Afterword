@@ -64,9 +64,9 @@ struct TranscriptionQueuePlannerTests {
         #expect(cancelledId == first?.attemptId)
         #expect(try await planner.markCompleted(attemptId: first!.attemptId) == false)
 
-        // Next ready recording runs; switching default engine to MacWhisper picks up `doneApple` too
-        let second = try await planner.nextAttempt(from: [doneApple, newerReady], defaultEngineID: "macwhisper-cli")
-        #expect(second?.key == TranscriptionJobKey(recordingId: doneApple.id, engineId: "macwhisper-cli"))
+        // Next ready recording runs; switching default engine to WhisperKit picks up `doneApple` too
+        let second = try await planner.nextAttempt(from: [doneApple, newerReady], defaultEngineID: "whisperkit")
+        #expect(second?.key == TranscriptionJobKey(recordingId: doneApple.id, engineId: "whisperkit"))
     }
 
     @Test("Persisted crash-loop guard stops automatic retries after two interrupted launches")
@@ -75,11 +75,11 @@ struct TranscriptionQueuePlannerTests {
         defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
 
         let rec = makeRecording(createdAtOffset: 10, hasAudio: true)
-        let key = TranscriptionJobKey(recordingId: rec.id, engineId: "macwhisper-cli")
+        let key = TranscriptionJobKey(recordingId: rec.id, engineId: "whisperkit")
 
         // Launch 1: starts job and "crashes" (never calls markCompleted)
         let planner1 = try TranscriptionQueuePlanner(stateFileURL: stateURL, maxCrashAttempts: 2)
-        let attempt1 = try await planner1.nextAttempt(from: [rec], defaultEngineID: "macwhisper-cli")
+        let attempt1 = try await planner1.nextAttempt(from: [rec], defaultEngineID: "whisperkit")
         #expect(attempt1 != nil)
 
         // Launch 2: recovers from crash #1 (count = 1), still allows retry #2, then "crashes" again
@@ -89,7 +89,7 @@ struct TranscriptionQueuePlannerTests {
         #expect(await planner2.crashCount(for: key) == 1)
         #expect(await planner2.failure(for: key) == nil)
 
-        let attempt2 = try await planner2.nextAttempt(from: [rec], defaultEngineID: "macwhisper-cli")
+        let attempt2 = try await planner2.nextAttempt(from: [rec], defaultEngineID: "whisperkit")
         #expect(attempt2 != nil)
 
         // Launch 3: recovers from crash #2 (count = 2 >= maxCrashAttempts) -> marks failed, halts loop
@@ -103,15 +103,15 @@ struct TranscriptionQueuePlannerTests {
             failures: [failure],
             crashCounts: [.init(key: key, count: 2)]
         ))
-        #expect(try await planner3.nextAttempt(from: [rec], defaultEngineID: "macwhisper-cli") == nil)
+        #expect(try await planner3.nextAttempt(from: [rec], defaultEngineID: "whisperkit") == nil)
 
         // Explicit manual retry clears crash count and failure
         let now = Date(timeIntervalSince1970: 1_796_060_000)
-        try await planner3.requestRetry(recordingId: rec.id, engineId: "macwhisper-cli", localeIdentifier: "es_ES", now: now)
+        try await planner3.requestRetry(recordingId: rec.id, engineId: "whisperkit", localeIdentifier: "es_ES", now: now)
         let pending = PendingManualRetry(key: key, localeIdentifier: "es_ES", requestedAt: now)
         #expect(await planner3.pendingManualRetries() == [pending])
         #expect(await planner3.snapshot() == TranscriptionQueueSnapshot(manualRetries: [pending]))
-        let manual = try await planner3.nextAttempt(from: [rec], defaultEngineID: "macwhisper-cli")
+        let manual = try await planner3.nextAttempt(from: [rec], defaultEngineID: "whisperkit")
         #expect(manual?.isManualRetry == true)
         #expect(manual?.localeIdentifier == "es_ES")
         #expect(await planner3.snapshot() == TranscriptionQueueSnapshot(inFlightAttempt: manual))
@@ -127,14 +127,14 @@ struct TranscriptionQueuePlannerTests {
         let downloaded = makeRecording(id: id, createdAtOffset: 10, hasAudio: true)
 
         let planner = try TranscriptionQueuePlanner(stateFileURL: stateURL)
-        try await planner.requestRetry(recordingId: id, engineId: "macwhisper-cli", localeIdentifier: "fr_FR")
+        try await planner.requestRetry(recordingId: id, engineId: "whisperkit", localeIdentifier: "fr_FR")
 
         // Audio not local yet: returns nil without discarding the retry
         #expect(try await planner.nextAttempt(from: [downloading], defaultEngineID: "apple-speech") == nil)
 
         // Once audio arrives, the waiting manual retry runs immediately
         let attempt = try await planner.nextAttempt(from: [downloaded], defaultEngineID: "apple-speech")
-        #expect(attempt?.key == TranscriptionJobKey(recordingId: id, engineId: "macwhisper-cli"))
+        #expect(attempt?.key == TranscriptionJobKey(recordingId: id, engineId: "whisperkit"))
         #expect(attempt?.localeIdentifier == "fr_FR")
         #expect(attempt?.isManualRetry == true)
     }

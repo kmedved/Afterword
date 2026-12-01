@@ -4,43 +4,44 @@ Consensus product and implementation specification · November 30, 2026
 
 ## Product
 
-Afterword is a personal combined recorder and transcript library for **Apple Watch, iPhone, and Mac**. Start a microphone recording on whichever device is handy, keep the original audio, move recordings automatically between devices, and produce searchable, timestamped transcripts—using the **Mac as the primary transcription hub** while supporting **both native Apple transcription and third-party engines** (specifically **MacWhisper** via its `mw` CLI in v1, with clean seams for WhisperKit or other engines later).
+Afterword is a personal, self-contained audio recorder and local transcription suite for **Apple Watch, iPhone, and Mac** designed to replace external transcription apps end-to-end. Start a microphone recording on whichever device is handy (or import external audio files on Mac and iPhone), keep the original audio, move recordings automatically between devices, and produce searchable, timestamped transcripts locally on **both Mac and iPhone** using built-in **Apple Speech (`SpeechAnalyzer`/`SpeechTranscriber`)** and embedded in-process **CoreML Whisper (`WhisperKit`)**—with no external app dependency or cloud transcription API.
 
-The first version assumes one person, one Apple Account, a paid Apple Developer Program team for signing and CloudKit/Push entitlements, and one designated Mac running the automatic transcription queue (with a per-Mac **Auto-transcribe on this Mac** toggle—enabled on an always-on Mac such as a Mac Studio, and off on laptops that still record, browse, search, play, and manually re-transcribe). A **private CloudKit database** carries metadata, audio, and transcripts between devices.
+The first version assumes one person, one Apple Account, a paid Apple Developer Program team for signing and CloudKit/Push entitlements, and one designated Mac running the automatic background transcription queue (with a per-Mac **Auto-transcribe on this Mac** toggle—enabled on an always-on Mac such as a Mac Studio, and off on laptops). Laptops and iPhone can still record, import audio files, browse, search, play, export, and transcribe locally on demand whenever wanted. **Apple Watch** stays a thin, ultra-simple "just press record" client with no local transcription. A **private CloudKit database** carries metadata, audio, and transcripts between devices.
 
 ## First release
 
 | Surface | Behavior |
 | --- | --- |
-| Apple Watch | Start and stop recordings from the app. Show elapsed time, recording/interruption state, and delivery state to the paired iPhone. Record with the wrist down and while the iPhone is out of range. |
-| iPhone | Record from the app, including continuing when the phone locks. Receive and durably commit Watch files even while the phone is locked (after first unlock). Browse, search, copy transcripts, play audio (downloading on demand from CloudKit), and soft-delete/restore recordings. |
-| Mac | Record from the microphone, run the automatic local transcription queue with Apple Speech or MacWhisper (`mw`), show progress/errors, and allow re-transcribing with another engine or locale. Run with both a library window and a menu bar extra + optional Launch at Login so transcription keeps working with the window closed. Browse, search, click a timestamp to seek playback, copy transcripts, and soft-delete/restore/purge recordings. |
+| Apple Watch | Ultra-simple "just press record" capture client. Start and stop recordings from the app. Show elapsed time, recording/interruption state, and delivery state to the paired iPhone. Record with the wrist down and while the iPhone is out of range. No local Watch transcription. |
+| iPhone | Record from the app (including continuing when the phone locks) or import external audio files. Receive and durably commit Watch files even while the phone is locked (after first unlock). Transcribe locally on-device with built-in **WhisperKit CoreML** (with integrated model download/manager) or **Apple Speech** (iOS 26+), browse, search, copy/share Plain Text, Timestamped, SRT, and WebVTT transcripts, play audio (downloading on demand from CloudKit), and soft-delete/restore recordings. |
+| Mac | Record from the microphone or import external audio files, run the automatic local transcription queue (on the designated hub Mac) or manual transcription/re-transcription with built-in **Apple Speech** or **WhisperKit CoreML** (with integrated model download/manager), show progress/errors, and choose engines/languages per recording. Run with both a library window and a menu bar extra + optional Launch at Login so transcription keeps working with the window closed. Browse, search, click a timestamp to seek playback, copy/export `.txt`/`.srt`/`.vtt` transcripts, and soft-delete/restore/purge recordings. |
 
-**Explicitly deferred until after the core Watch → iPhone → CloudKit → Mac pipeline works on hardware:** Watch complications, Action Button / `AudioRecordingIntent` shortcuts, speaker diarization, embedded in-process WhisperKit, generic arbitrary CLI recipe UI, HTTP transcription endpoints, and foreground iPhone transcription.
+**Explicitly deferred until after the core Watch → iPhone → CloudKit → Mac pipeline is verified on physical hardware:** Watch complications, Action Button / `AudioRecordingIntent` shortcuts, speaker diarization, and HTTP transcription endpoints.
 
 ## Xcode project and shared package
 
-Use one Xcode project with native SwiftUI app targets for iOS, macOS, and watchOS, linked to a local Swift 6 package at `Packages/AfterwordCore`.
+Use one Xcode project with native SwiftUI app targets for iOS, macOS, and watchOS, linked to a local Swift 6 package at `Packages/AfterwordCore` and `argmaxinc/argmax-oss-swift` (`WhisperKit`, linked to `Afterword-Mac` and `Afterword-iPhone` only so `Afterword-Watch` stays tiny).
 
-- **`Packages/AfterwordCore`** owns the portable domain models (`RecordingManifest`, `Transcript`, `TranscriptSegment`), audio presets and SHA-256 digest helpers, local recording store + tombstone rules, Watch outbox/inbox/ingest-ledger state machines, persisted Mac transcription queue planner, `TranscriptionEngine` protocol and registry, Apple Speech engine, subtitle parsers, and the macOS `CommandLineTranscriptionEngine` (`mw` preset).
-- **Platform targets** own `AVAudioRecorder`/`AVAudioEngine`, `AVAudioSession`, `WCSessionDelegate`, `CKSyncEngine` integration, `SMAppService`, and SwiftUI views.
+- **`Packages/AfterwordCore`** owns the portable domain models (`RecordingManifest`, `Transcript`, `TranscriptSegment`), audio presets and SHA-256 digest helpers, local recording store + tombstone rules, Watch outbox/inbox/ingest-ledger state machines, persisted transcription queue planner, `TranscriptionEngine` protocol and registry, Apple Speech engine, `WhisperModelCatalog`, and SRT/WebVTT export & parsers.
+- **Platform targets** own `AVAudioRecorder`/`AVAudioEngine`, `AudioImportService`, `AVAudioSession`, `WCSessionDelegate`, `CKSyncEngine` integration, `WhisperKitTranscriptionEngine` + `WhisperKitModelStore`, `TranscriptionCoordinator`, `SMAppService`, and SwiftUI views.
 - **Signing & entitlements (paid Apple Developer team):**
   - **All recording targets:** `NSMicrophoneUsageDescription`.
   - **iPhone & Watch:** Background audio (`UIBackgroundModes: audio`).
   - **iPhone & Mac:** Shared CloudKit container (`com.apple.developer.icloud-services: [CloudKit]`, `com.apple.developer.icloud-container-identifiers`) and Push Notifications (`aps-environment`). Pin `com.apple.developer.icloud-container-environment` identically across targets during development so Xcode / TestFlight / Developer ID builds never split across Development and Production databases.
-  - **Mac app (unsandboxed):** Ship **unsandboxed** with **Hardened Runtime**, Development or Developer ID signing, provisioning profile containing CloudKit + Push entitlements, and `com.apple.security.device.audio-input`. Shipping unsandboxed lets the Mac app invoke MacWhisper's `/Applications/MacWhisper.app/Contents/MacOS/mw` directly via `Process` (MacWhisper's local socket `~/Library/Application Support/MacWhisper/cli.sock` refuses sandboxed callers). Keep process invocation behind a `CommandRunner` protocol so an `NSUserUnixTask` wrapper remains an easy fallback if Mac App Store distribution is ever needed.
-- **OS deployment targets:** Mac app targets **macOS 26+** for `SpeechAnalyzer`/`SpeechTranscriber`. Keep `Packages/AfterwordCore` at Swift tools 6.0 with conservative platform floors (`.macOS(.v15), .iOS(.v18), .watchOS(.v11)`) until Spike 0 confirms the exact OS versions on physical iPhone and Watch hardware.
+  - **Mac app:** Ships with **Hardened Runtime**, Development or Developer ID signing, provisioning profile containing CloudKit + Push entitlements, and `com.apple.security.device.audio-input`. Because Whisper runs completely in-process via CoreML (`WhisperKit`) with no external CLI dependency, the Mac app can also adopt App Sandbox cleanly later if App Store distribution is ever desired.
+- **OS deployment targets:** Mac app targets **macOS 26+** for `SpeechAnalyzer`/`SpeechTranscriber`. iPhone targets **iOS 18+** (built-in WhisperKit works on iOS 18+, while Apple Speech `SpeechTranscriber` enables automatically on iOS 26+). Watch targets **watchOS 11+**. Keep `Packages/AfterwordCore` at Swift tools 6.0 with `.macOS(.v15), .iOS(.v18), .watchOS(.v11)`.
 
 ## Architecture and data flow
 
 ```mermaid
 flowchart LR
-    W[Apple Watch<br/>Outbox + WCSession] -->|transferFile + SHA-256| P[iPhone<br/>Durable Inbox + Ledger]
+    W[Apple Watch<br/>Thin Recorder + WCSession Outbox] -->|transferFile + SHA-256| P[iPhone<br/>Durable Inbox + On-Device WhisperKit / Apple Speech]
     P -->|transferUserInfo receipt| W
     P -->|Library + Audio zones| CK[(Private CloudKit<br/>CKSyncEngine)]
     CK -->|Library zone only<br/>Audio on demand| P
-    CK -->|Library + Audio zones| M[Mac<br/>Serial Queue: Apple Speech / MacWhisper mw]
+    CK -->|Library + Audio zones| M[Mac<br/>Serial Hub Queue: Apple Speech / Built-in WhisperKit]
     M -->|Per-engine Transcript records| CK
+    P -->|Per-engine Transcript records| CK
 ```
 
 ### 1. Capture (crash-safe by format)
@@ -51,7 +52,7 @@ flowchart LR
   1. `AVAudioRecorder` writing **ADTS `.aac`** (`audio.aac`), if supported and kill-safe on the device.
   2. `AVAudioRecorder` writing **constant-bitrate `.caf`** (e.g., IMA4 at 16 kHz or LPCM), if ADTS isn't accepted by `AVAudioRecorder` and constant-bitrate `.caf` survives kill.
   3. `AVAudioEngine` input tap writing ADTS `.aac` through `AVAudioFile`, where options 1 and 2 fail.
-- **Archive format:** Keep the captured format directly in v1 (no automatic remuxing step on Watch, since watchOS lacks `AVAssetExportSession`/`AVAssetWriter`). Add off-Watch passthrough remuxing to `.m4a` only if Spike 0 finds that long-file `AVAudioPlayer` seeking, `SpeechAnalyzer`, or `mw` mishandles ADTS.
+- **Archive format:** Keep the captured format directly in v1 (no automatic remuxing step on Watch, since watchOS lacks `AVAssetExportSession`/`AVAssetWriter`). Add off-Watch passthrough remuxing to `.m4a` only if Spike 0 finds that long-file `AVAudioPlayer` seeking, `SpeechAnalyzer`, or `WhisperKit` mishandles ADTS.
 - **Finalization & integrity:** Compute duration from `AVAudioFile.length` (never container header estimates) and compute a **SHA-256** digest of the finalized audio file. On launch, any leftover capture file is finalized, hashed, and flagged with `endReason: recovered`.
 - **Lifecycle & interruptions:** Hold the recorder and `AVAudioSession` in an app-scoped controller (never transient SwiftUI view state). On `AVAudioSession.interruptionNotification` (`.began`), call `stop()`, finalize any playable audio with `endReason: interrupted`, and present a foreground control to start a new follow-up clip linked via `continuationOf: <previousUUID>`. (watchOS does not permit resuming recording from the background after an interruption.)
 
@@ -89,19 +90,21 @@ Use a single private CloudKit database via `CKSyncEngine` behind a small `CloudS
   - After 30 days (or on **Delete Now**), the Mac runs an idempotent, retryable purge: deletes `Transcript` records, clears/deletes the audio asset while preserving a stripped tombstone for `rec-<uuid>` (`deletedAt` set) and preventing stale `audio-<uuid>` creates from reviving it.
   - New records and transcript publishes use conditional/create-only saves (`.ifServerRecordUnchanged`) checking that the parent recording is live; seeing a tombstone self-cleans any stray `audio-` or `tx-` records.
 
-### 4. Local & pluggable transcription (Mac)
+### 4. Built-in local transcription (Mac & iPhone)
 
 All engines implement `TranscriptionEngine` in `AfterwordCore` and register in `TranscriptionEngineRegistry` (explicit engine requests **never** silently fall back to another engine if unavailable).
 
-- **v1 engines:**
-  1. **Apple Speech (`SpeechAnalyzer` + `SpeechTranscriber`, macOS 26+):** Explicit locale resolution via `SpeechTranscriber.supportedLocale(equivalentTo:)`, model check/install via `AssetInventory`, `attributeOptions: [.audioTimeRange]`, grouped into readable utterance segments via `TranscriptSegmentBuilder`. Runs offline once installed.
-  2. **MacWhisper (`mw` CLI via `CommandLineTranscriptionEngine`):** Invokes `/Applications/MacWhisper.app/Contents/MacOS/mw transcribe --format json --language <iso|auto> [--model <engine:model-id>] --no-speakers <audioPath>` via `Process` (reading stdout, behind the `CommandRunner` seam). Automatically exposes MacWhisper's local WhisperKit and Parakeet models already installed on this Mac (e.g., `whisperkit:openai_whisper-large-v3-v20240930`, `parakeet-pro:nvidia_parakeet-v3`). Falls back to `--format srt` with `SubtitleTranscriptParser` if JSON output is license-gated.
+- **v1 built-in engines (zero external apps required):**
+  1. **Apple Speech (`SpeechAnalyzer` + `SpeechTranscriber`, macOS 26+ & iOS 26+):** Explicit locale resolution via `SpeechTranscriber.supportedLocale(equivalentTo:)`, model check/install via `AssetInventory`, `attributeOptions: [.audioTimeRange]`, grouped into readable utterance segments via `TranscriptSegmentBuilder`. Runs offline once installed.
+  2. **Whisper (Built-in CoreML via `WhisperKit` / `argmaxinc/argmax-oss-swift`, macOS 26+ & iOS 18+):** Runs Whisper CoreML models directly in-process on Apple Silicon GPU/ANE via `WhisperKitTranscriptionEngine` and `WhisperKitModelStore` (isolated in its own actor, storing models and tokenizers cleanly under `Application Support/Afterword/Models/WhisperKit`). Supports curated presets (`Large v3 Turbo` default on Mac, `Large v3 Turbo Compact` default on iPhone, plus `Small`, `Base`, `Tiny`), live download progress, offline execution once downloaded, `.incremental` VAD-chunked streaming for long audio, and cooperative task cancellation.
 - **Serial persisted queue:**
   - Keyed by `(recordingId, engineId)` with a per-attempt `attemptId: UUID` and persisted `inFlight` marker on disk.
+  - Automatic background queue runs only on the designated hub Mac (`Auto-transcribe on this Mac` on); laptops and iPhone run user-initiated **Transcribe** / **Re-transcribe** jobs locally through the same coordinator (auto-downloading audio from iCloud on demand first if absent).
   - **Crash-loop guard:** If the app crashes or is killed twice on the same `(recordingId, engineId)`, mark it permanently failed until an explicit manual retry.
   - **Attempt fencing:** Stale completions whose `attemptId` no longer matches the active job (e.g., after delete or a newer retry) are discarded and never write to disk or CloudKit.
-  - Deleting or cancelling a recording immediately terminates any running child `Process`.
-  - Wrap active jobs in `ProcessInfo.processInfo.beginActivity(options: .userInitiated, ...)` so macOS App Nap and short AC idle-sleep timers don't interrupt active transcription when the library window is closed.
+  - Deleting or cancelling a recording immediately cancels the active Swift `Task` (stopping WhisperKit decoding via callback) and releases the slot.
+  - Wrap active jobs in `ProcessInfo.processInfo.beginActivity(options: .userInitiated, ...)` on macOS (and `UIBackgroundTask` on iOS) so App Nap / short idle-sleep timers don't interrupt active transcription.
+  - Graceful Mac quit (`applicationShouldTerminate` → `.terminateLater`) cancels the active job and releases the persisted attempt without tripping the crash-loop guard.
 
 ### Local files and canonical schemas
 
@@ -120,15 +123,15 @@ Do not build full app UI or expand `AfterwordCore` beyond core contracts until *
 ### Spike 0 (first day once full Xcode is installed)
 1. **Capture format & kill test (Watch, iPhone, Mac):** Test `AVAudioRecorder` writing ADTS `.aac`, then force-kill at ~3 minutes and verify `AVAudioFile` reads ~3 minutes on relaunch. If option 1 fails on a device, verify options 2 (constant-bitrate `.caf`) and 3 (`AVAudioEngine` + `AVAudioFile`).
 2. **Watch wrist-down & interruptions:** Record 15 minutes wrist-down with iPhone out of range; check clock duration vs. file duration and battery drain. Interrupt with Siri and a phone call; verify finalized/recoverable audio and `endReason: interrupted`.
-3. **Long-file readers:** Check a 45-minute capture in `AVAudioPlayer` (seek accuracy), `SpeechAnalyzer`, and `mw`. Only add off-Watch `.m4a` remuxing if a reader mishandles ADTS.
+3. **Long-file readers:** Check a 45-minute capture in `AVAudioPlayer` (seek accuracy), `SpeechAnalyzer`, and built-in `WhisperKit`. Only add off-Watch `.m4a` remuxing if a reader mishandles ADTS.
 4. **Locked-iPhone Watch handoff & recovery:** `transferFile` (including a ~20 MB clip) to a locked iPhone (unlocked once since boot, app not running). Verify synchronous move inside `didReceive`, SHA-256 check, ingest-ledger commit, and receipt causing Watch reclaim. Repeat with corrupt bytes (must not ack), duplicate delivery, reboot before first unlock, and Watch force-quit across outbox states.
-5. **Unsandboxed Mac CloudKit & Push:** Launch the Development-signed unsandboxed Mac app **from Finder / Login Item (outside Xcode)** and confirm CloudKit setup, `AudioFile` download, and push wake with the window closed.
+5. **Signed Mac CloudKit & Push:** Launch the Development-signed Mac app **from Finder / Login Item (outside Xcode)** and confirm CloudKit setup, `AudioFile` download, and push wake with the window closed.
 6. **CloudKit two-zone round trip & large asset:** Round-trip `Recording`, `Transcript`, and a 150 MB `AudioFile` between iPhone and Mac with pinned CloudKit environment. Verify iPhone `Library`-only fetch never pulls audio automatically, on-demand audio playback works, and SHA-256 matches across Watch, iPhone, and Mac. Test iPhone background `sendChanges` timing (switching audio uploads to long-lived `CKModifyRecordsOperation` if long clips stall).
 7. **Deletion & stale-writer fencing:** Trash on Mac → disappears on iPhone; "Delete Now" during Mac transcription → cancels and cleans up; late Watch re-send of a deleted clip → receives ack and recreates nothing.
-8. **MacWhisper `mw` verification:** Invoke `mw transcribe` from the signed Mac app via `Process` with MacWhisper initially quit; confirm exit codes, JSON license availability and schema (or SRT fallback), offline execution with local models, and 30-minute timing vs. `SpeechTranscriber`.
+8. **Built-in WhisperKit verification (Mac & iPhone):** Download `Large v3 Turbo` on Mac and `Large v3 Turbo (Compact)` on physical iPhone, verify offline reload with Wi-Fi disabled, and benchmark 30-minute transcription timing and memory vs. `SpeechTranscriber`.
 9. **Device OS versions:** Record exact OS versions on physical iPhone and Watch to lock final deployment targets.
 
 ### Milestones
-1. **M1 — End-to-end longest path:** Watch record → locked iPhone → CloudKit (`Library` + `Audio`) → Mac (`SpeechTranscriber`) → transcript visible on iPhone.
-2. **M2 — Full capture, engines & library:** Direct iPhone and Mac capture, MacWhisper `mw` engine selector & re-transcribe, on-demand audio playback with click-to-seek, search, soft delete/restore/purge, Mac menu bar + Launch at Login.
-3. **M3 — Recovery & polish:** Full recovery drills (mid-recording kill, reboot mid-transfer, Mac crash mid-transcription, iCloud full, account sign-out), then optional add-ons (Watch complication, Action Button, iPhone Apple Speech fast pass, WhisperKit, diarization).
+1. **M1 — End-to-end longest path:** Watch record → locked iPhone → CloudKit (`Library` + `Audio`) → Mac (`SpeechTranscriber` / `WhisperKit`) → transcript visible on iPhone.
+2. **M2 — Full self-contained suite:** Direct iPhone and Mac capture, external audio file import, built-in WhisperKit model manager & local transcription on both Mac & iPhone, on-demand audio playback with click-to-seek, search, `.txt`/`.srt`/`.vtt` export, soft delete/restore/purge, Mac menu bar + Launch at Login.
+3. **M3 — Recovery & polish:** Full recovery drills (mid-recording kill, reboot mid-transfer, crash mid-transcription, iCloud full, account sign-out), then optional add-ons (Watch complication, Action Button, speaker diarization).

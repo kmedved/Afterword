@@ -31,6 +31,7 @@ final class AfterwordStore: ObservableObject {
     #if !os(watchOS)
     @Published private(set) var syncStatus: CloudSyncStatus = .idle
     @Published private(set) var cachedAudioBytes: Int64 = 0
+    @Published private(set) var isImportingAudio = false
     #endif
 
     // MARK: - Sub-Services
@@ -43,6 +44,7 @@ final class AfterwordStore: ObservableObject {
 
     #if !os(watchOS)
     let playback: AudioPlaybackService
+    private(set) var transcription: TranscriptionCoordinator?
     private var cloudSync: AfterwordCloudSync?
     #endif
 
@@ -55,7 +57,6 @@ final class AfterwordStore: ObservableObject {
     #endif
 
     #if os(macOS)
-    private(set) var transcription: TranscriptionCoordinator?
     let loginItem = LoginItemService()
     #endif
 
@@ -207,17 +208,21 @@ final class AfterwordStore: ObservableObject {
         }
         #endif
 
-        #if os(macOS)
+        #if !os(watchOS)
         do {
             let coordinator = try TranscriptionCoordinator(
                 repository: repository,
                 stateFileURL: rootURL.appendingPathComponent("TranscriptionQueue.json"),
+                modelsRootURL: rootURL.appendingPathComponent("Models/WhisperKit", isDirectory: true),
                 settings: settings,
+                supportsAutomaticQueue: device == .mac,
                 log: log,
                 onTranscriptSaved: { [weak self] recordingID, engineID in
                     guard let self else { return }
                     await self.refreshLibrary()
-                    await self.cloudSync?.markTranscriptCreated(recordingID: recordingID, engineID: engineID)
+                    if !DemoSeedService.shouldSeedOnLaunch {
+                        await self.cloudSync?.markTranscriptCreated(recordingID: recordingID, engineID: engineID)
+                    }
                 },
                 onQueueChanged: { [weak self] in
                     self?.objectWillChange.send()
@@ -260,9 +265,7 @@ final class AfterwordStore: ObservableObject {
             await DemoSeedService.seedIfEmpty(repository: repository, device: device, log: log)
         }
         await refreshLibrary()
-        #if os(macOS)
         await transcription?.startup()
-        #endif
         if !DemoSeedService.shouldSeedOnLaunch {
             let syncedLive = await syncNow()
             #if os(macOS)
@@ -396,22 +399,17 @@ final class AfterwordStore: ObservableObject {
     }
 
     func status(for recording: StoredRecording) -> RecordingStatus {
-        #if os(macOS)
         if transcription?.activeAttempt?.key.recordingId == recording.id {
             return .transcribing
         }
         if let failure = transcription?.failure(for: recording.id), recording.transcriptsByEngine.isEmpty {
             return failure.kind == .missingLanguageModel ? .missingLanguageModel : .transcriptionFailed
         }
-        #endif
         if downloadingAudioIDs.contains(recording.id) {
             return .downloadingAudio
         }
         if !recording.transcriptsByEngine.isEmpty {
             return .transcriptReady
-        }
-        if !recording.hasLocalAudio {
-            return .waitingForMac
         }
         return .waitingForMac
     }
@@ -542,11 +540,9 @@ final class AfterwordStore: ObservableObject {
     func trashRecording(id: UUID) async {
         playback.stopIfPlaying(recordingID: id)
         do {
-            // Persist Trash state BEFORE cancelling the Mac queue so the drain loop can never pick it up again.
+            // Persist Trash state BEFORE cancelling the transcription queue so the drain loop can never pick it up again.
             _ = try await repository.trashRecording(id: id)
-            #if os(macOS)
             await transcription?.handleRecordingRemoved(recordingID: id)
-            #endif
             await refreshLibrary()
             if !DemoSeedService.shouldSeedOnLaunch {
                 await cloudSync?.markManifestUpdated(id: id)
@@ -575,9 +571,7 @@ final class AfterwordStore: ObservableObject {
         playback.stopIfPlaying(recordingID: id)
         if DemoSeedService.shouldSeedOnLaunch || cloudSync == nil {
             _ = try? await repository.purgeToTombstone(id: id)
-            #if os(macOS)
             await transcription?.handleRecordingRemoved(recordingID: id)
-            #endif
             await refreshLibrary()
             return
         }
@@ -585,9 +579,7 @@ final class AfterwordStore: ObservableObject {
         if !isAutoExpiry {
             _ = try? await repository.trashRecording(id: id)
         }
-        #if os(macOS)
         await transcription?.handleRecordingRemoved(recordingID: id)
-        #endif
         // Ordered purge: confirms `deletedAt` on server BEFORE deleting AudioFile/Transcripts and local files.
         await cloudSync?.requestPermanentPurge(recordingID: id, isAutoExpiry: isAutoExpiry)
         await refreshLibrary()
@@ -602,8 +594,52 @@ final class AfterwordStore: ObservableObject {
         #endif
     }
 
-    #if os(macOS)
+    /// Imports an external audio file (`.aac`, `.m4a`, `.caf`, `.wav`, `.mp3`, etc.) into Afterword
+    /// and queues it for sync and (if auto-transcribe is enabled on Mac) transcription.
+    @discardableResult
+    func importAudioFile(from sourceURL: URL) async -> UUID? {
+        isImportingAudio = true
+        defer { isImportingAudio = false }
+        let targetDevice = device
+        do {
+            let prepared = try await Task.detached(priority: .userInitiated) {
+                try AudioImportService.prepareImport(from: sourceURL, device: targetDevice)
+            }.value
+            defer { try? FileManager.default.removeItem(at: prepared.tempDirectoryURL) }
+
+            _ = try await repository.saveRecording(manifest: prepared.manifest, audioSourceURL: prepared.audioURL)
+            if !DemoSeedService.shouldSeedOnLaunch {
+                await cloudSync?.recordLocalUploadIntent(id: prepared.manifest.id)
+            }
+            await refreshLibrary()
+            #if os(macOS)
+            transcription?.scheduleDrain()
+            #endif
+            if !DemoSeedService.shouldSeedOnLaunch {
+                #if os(iOS)
+                await syncWithiOSBackgroundLease {
+                    await self.cloudSync?.markLocalRecordingCreated(id: prepared.manifest.id)
+                }
+                #else
+                await cloudSync?.markLocalRecordingCreated(id: prepared.manifest.id)
+                #endif
+            }
+            log.info("Imported audio file '\(sourceURL.lastPathComponent)' as \(prepared.manifest.id)")
+            return prepared.manifest.id
+        } catch {
+            bannerMessage = "Import failed: \(error.localizedDescription)"
+            log.error("Audio import failed for \(sourceURL.lastPathComponent): \(error)")
+            return nil
+        }
+    }
+
+    /// Runs local on-device transcription on Mac or iPhone (automatically downloading audio from iCloud first if needed).
     func requestRetranscription(recordingID: UUID, engineID: String, localeIdentifier: String? = nil) async {
+        if let local = try? await repository.loadRecording(id: recordingID), !local.hasLocalAudio {
+            guard await ensureLocalAudioDownloaded(for: recordingID) != nil else {
+                return
+            }
+        }
         await transcription?.requestManualTranscription(
             recordingID: recordingID,
             engineID: engineID,
@@ -611,6 +647,7 @@ final class AfterwordStore: ObservableObject {
         )
     }
 
+    #if os(macOS)
     func setAutoTranscribeOnThisMac(_ enabled: Bool) {
         settings.autoTranscribeOnThisMac = enabled
         if enabled {

@@ -44,21 +44,21 @@ struct RecordingRepositoryTests {
             completedAt: Date(timeIntervalSince1970: 1_796_060_010),
             segments: [TranscriptSegment(startMs: 0, endMs: 12_000, text: "Apple version")]
         )
-        let mwTx = Transcript(
+        let whisperTx = Transcript(
             recordingId: id,
-            engine: "macwhisper-cli",
-            model: "whisperkit:openai_whisper-large-v3-v20240930",
+            engine: WhisperModelCatalog.engineID,
+            model: WhisperModelCatalog.recommendedMacDefault,
             localeIdentifier: "en_US",
             completedAt: Date(timeIntervalSince1970: 1_796_060_020),
-            segments: [TranscriptSegment(startMs: 0, endMs: 12_000, text: "MacWhisper version")]
+            segments: [TranscriptSegment(startMs: 0, endMs: 12_000, text: "WhisperKit version")]
         )
         try await repo.saveTranscript(appleTx)
-        try await repo.saveTranscript(mwTx)
+        try await repo.saveTranscript(whisperTx)
 
         let reloaded = try await repo.loadRecording(id: id)
         #expect(reloaded?.transcriptsByEngine.count == 2)
         #expect(reloaded?.preferredTranscript(preferredEngineID: "apple-speech")?.plainText == "Apple version")
-        #expect(reloaded?.preferredTranscript(preferredEngineID: "macwhisper-cli")?.plainText == "MacWhisper version")
+        #expect(reloaded?.preferredTranscript(preferredEngineID: "whisperkit")?.plainText == "WhisperKit version")
 
         // Trash hides recording from default library listing and blocks late transcript writes
         try await repo.trashRecording(id: id)
@@ -150,20 +150,20 @@ struct RecordingRepositoryTests {
 
         let wrongIDTx = Transcript(
             recordingId: UUID(),
-            engine: "macwhisper-cli",
+            engine: WhisperModelCatalog.engineID,
             localeIdentifier: "en_US",
             completedAt: Date(),
             segments: [TranscriptSegment(startMs: 0, endMs: 4_000, text: "Wrong recording")]
         )
         let wrongData = try AfterwordJSONCoding.makeEncoder().encode(wrongIDTx)
-        try wrongData.write(to: txDir.appendingPathComponent("macwhisper-cli.json"))
+        try wrongData.write(to: txDir.appendingPathComponent("whisperkit.json"))
 
         let loaded = try await repo.loadRecording(id: id)
         #expect(loaded != nil)
         #expect(loaded?.hasLocalAudio == true)
         #expect(loaded?.transcriptsByEngine["apple-speech"] == validTx)
-        #expect(loaded?.transcriptsByEngine["macwhisper-cli"] == nil)
-        #expect(loaded?.malformedTranscriptFiles == ["corrupt.json", "macwhisper-cli.json"])
+        #expect(loaded?.transcriptsByEngine["whisperkit"] == nil)
+        #expect(loaded?.malformedTranscriptFiles == ["corrupt.json", "whisperkit.json"])
     }
 
     @Test("saveTranscript throws recordingNotFound instead of recreating a missing recording directory")

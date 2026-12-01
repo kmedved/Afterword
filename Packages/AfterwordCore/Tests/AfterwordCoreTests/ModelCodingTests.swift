@@ -77,8 +77,8 @@ struct ModelCodingTests {
         let id = UUID()
         let transcript = Transcript(
             recordingId: id,
-            engine: "macwhisper-cli",
-            model: "whisperkit:openai_whisper-large-v3-v20240930",
+            engine: WhisperModelCatalog.engineID,
+            model: WhisperModelCatalog.recommendedMacDefault,
             localeIdentifier: "en_US",
             completedAt: Date(timeIntervalSince1970: 1_796_059_300),
             segments: [
@@ -94,6 +94,16 @@ struct ModelCodingTests {
         let decoded = try AfterwordJSONCoding.makeDecoder().decode(Transcript.self, from: data)
         #expect(decoded == transcript)
         #expect(decoded.timestampedText == "[00:05] First line.\n[00:05] Same timestamp range.\n[1:01:05] Kyle: Also schedule dentist.")
+        #expect(decoded.srtText.contains("00:00:05,000 --> 00:00:09,200\nFirst line."))
+        #expect(decoded.srtText.contains("[Kyle]: Also schedule dentist."))
+        #expect(decoded.vttText.hasPrefix("WEBVTT\n\n00:00:05.000 --> 00:00:09.200"))
+        #expect(decoded.vttText.contains("<v Kyle>Also schedule dentist.</v>"))
+        let reparsedSRT = try SubtitleTranscriptParser.parseSRT(decoded.srtText)
+        #expect(reparsedSRT.count == 3)
+        #expect(reparsedSRT[2].speaker == "Kyle")
+        let reparsedVTT = try SubtitleTranscriptParser.parseVTT(decoded.vttText)
+        #expect(reparsedVTT.count == 3)
+        #expect(reparsedVTT[2].speaker == "Kyle")
         #expect(decoded.matches(searchQuery: "DENTIST"))
         #expect(!decoded.matches(searchQuery: "groceries"))
     }

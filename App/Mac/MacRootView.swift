@@ -2,6 +2,7 @@
 import AfterwordCore
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Root
 
@@ -34,6 +35,7 @@ struct MacRootView: View {
     @State private var selection: UUID?
     @State private var renameTarget: StoredRecording?
     @State private var pendingPermanentDelete: StoredRecording?
+    @State private var showsAudioImporter = false
 
     private var scopeRecordings: [StoredRecording] {
         scope == .library ? store.liveRecordings : store.trashedRecordings
@@ -67,6 +69,45 @@ struct MacRootView: View {
             .background(Color(nsColor: .textBackgroundColor))
         }
         .searchable(text: $store.searchQuery, placement: .sidebar, prompt: "Titles, devices, transcripts")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showsAudioImporter = true
+                } label: {
+                    if store.isImportingAudio {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Import Audio…", systemImage: "square.and.arrow.down")
+                    }
+                }
+                .disabled(store.isImportingAudio)
+                .keyboardShortcut("i", modifiers: [.command])
+                .help("Import an audio file to transcribe (⌘I)")
+            }
+        }
+        .fileImporter(
+            isPresented: $showsAudioImporter,
+            allowedContentTypes: [.audio],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                Task {
+                    var lastImportedID: UUID?
+                    for url in urls {
+                        if let importedID = await store.importAudioFile(from: url) {
+                            lastImportedID = importedID
+                        }
+                    }
+                    if let lastImportedID {
+                        scope = .library
+                        selection = lastImportedID
+                    }
+                }
+            case .failure(let error):
+                store.log.error("Audio file importer failed: \(error)")
+            }
+        }
         .onAppear(perform: ensureValidSelection)
         .onChange(of: scope) { _, _ in
             selection = visibleRecordings.first?.id
@@ -115,14 +156,23 @@ struct MacRootView: View {
                 } description: {
                     Text("Record on this Mac, your iPhone, or Apple Watch. Recordings sync here automatically and are transcribed locally.")
                 } actions: {
-                    Button {
-                        Task { await store.startRecording() }
-                    } label: {
-                        Label("Start Recording", systemImage: "record.circle")
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await store.startRecording() }
+                        } label: {
+                            Label("Start Recording", systemImage: "record.circle")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .disabled(store.capture.isRecording)
+
+                        Button {
+                            showsAudioImporter = true
+                        } label: {
+                            Label("Import Audio…", systemImage: "square.and.arrow.down")
+                        }
+                        .disabled(store.isImportingAudio)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .disabled(store.capture.isRecording)
                 }
             case .recentlyDeleted:
                 MacTrashEmptyState()
@@ -146,7 +196,8 @@ struct MacRootView: View {
                 if !store.liveRecordings.contains(where: { $0.id == id }) { return }
                 scope = .library
                 selection = id
-            }
+            },
+            importAudio: { showsAudioImporter = true }
         )
     }
 
@@ -163,6 +214,7 @@ struct MacRecordingActions {
     let rename: (StoredRecording) -> Void
     let requestPermanentDelete: (StoredRecording) -> Void
     let select: (UUID) -> Void
+    let importAudio: () -> Void
 }
 
 // MARK: - Sidebar
@@ -203,7 +255,7 @@ private struct MacSidebar: View {
             .padding(.bottom, 8)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            MacSidebarFooter(store: store)
+            MacSidebarFooter(store: store, onImportAudio: actions.importAudio)
         }
     }
 
@@ -426,6 +478,7 @@ private struct MacRecordingRow: View {
 
 private struct MacSidebarFooter: View {
     @ObservedObject var store: AfterwordStore
+    let onImportAudio: () -> Void
 
     private var isSyncing: Bool { store.syncStatus == .syncing }
 
@@ -475,6 +528,17 @@ private struct MacSidebarFooter: View {
                     .truncationMode(.tail)
                     .help(store.syncStatus.label)
                 Spacer(minLength: 4)
+                Button(action: onImportAudio) {
+                    if store.isImportingAudio {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(store.isImportingAudio)
+                .help("Import Audio File… (⌘I)")
+
                 Button {
                     Task { await store.syncNow() }
                 } label: {
@@ -606,6 +670,30 @@ private struct MacBanner<Accessory: View>: View {
 private enum MacCopyKind: Equatable {
     case plain
     case timestamped
+    case srt
+    case vtt
+}
+
+private enum MacExportFormat {
+    case txt
+    case srt
+    case vtt
+
+    var fileExtension: String {
+        switch self {
+        case .txt: return "txt"
+        case .srt: return "srt"
+        case .vtt: return "vtt"
+        }
+    }
+
+    var contentType: UTType {
+        switch self {
+        case .txt: return .plainText
+        case .srt: return UTType(filenameExtension: "srt") ?? .plainText
+        case .vtt: return UTType(filenameExtension: "vtt") ?? .plainText
+        }
+    }
 }
 
 private struct MacRecordingDetailView: View {
@@ -762,26 +850,55 @@ private struct MacRecordingDetailView: View {
     private var headerActions: some View {
         HStack(spacing: 8) {
             Menu {
-                Button {
-                    copy(.plain)
-                } label: {
-                    Label("Plain Text", systemImage: "doc.on.doc")
+                Section("Copy to Clipboard") {
+                    Button {
+                        copy(.plain)
+                    } label: {
+                        Label("Plain Text", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        copy(.timestamped)
+                    } label: {
+                        Label("With Timestamps", systemImage: "clock")
+                    }
+                    Button {
+                        copy(.srt)
+                    } label: {
+                        Label("SRT Subtitles", systemImage: "captions.bubble")
+                    }
+                    Button {
+                        copy(.vtt)
+                    } label: {
+                        Label("WebVTT Subtitles", systemImage: "text.bubble")
+                    }
                 }
-                Button {
-                    copy(.timestamped)
-                } label: {
-                    Label("With Timestamps", systemImage: "clock")
+                Section("Export File") {
+                    Button {
+                        exportTranscript(.txt)
+                    } label: {
+                        Label("Export Text (.txt)…", systemImage: "square.and.arrow.up")
+                    }
+                    Button {
+                        exportTranscript(.srt)
+                    } label: {
+                        Label("Export Subtitles (.srt)…", systemImage: "square.and.arrow.up")
+                    }
+                    Button {
+                        exportTranscript(.vtt)
+                    } label: {
+                        Label("Export WebVTT (.vtt)…", systemImage: "square.and.arrow.up")
+                    }
                 }
             } label: {
                 Label(
-                    copied != nil ? "Copied" : "Copy Transcript",
+                    copied != nil ? "Copied" : "Copy / Export",
                     systemImage: copied != nil ? "checkmark" : "doc.on.doc"
                 )
             }
             .menuStyle(.borderedButton)
             .fixedSize()
             .disabled(selectedTranscript == nil)
-            .help("Copy transcript as plain text or with timestamps")
+            .help("Copy or export transcript as text, timestamps, SRT, or WebVTT")
             .animation(.snappy(duration: 0.2), value: copied)
 
             if isTrash {
@@ -812,13 +929,49 @@ private struct MacRecordingDetailView: View {
 
     private func copy(_ kind: MacCopyKind) {
         guard let transcript = selectedTranscript else { return }
-        store.copyToClipboard(kind == .plain ? transcript.plainText : transcript.timestampedText)
+        let payload: String
+        switch kind {
+        case .plain: payload = transcript.plainText
+        case .timestamped: payload = transcript.timestampedText
+        case .srt: payload = transcript.srtText
+        case .vtt: payload = transcript.vttText
+        }
+        store.copyToClipboard(payload)
         copied = kind
         copyResetTask?.cancel()
         copyResetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.6))
             guard !Task.isCancelled else { return }
             copied = nil
+        }
+    }
+
+    private func exportTranscript(_ format: MacExportFormat) {
+        guard let transcript = selectedTranscript else { return }
+        let payload: String
+        switch format {
+        case .txt: payload = transcript.plainText
+        case .srt: payload = transcript.srtText
+        case .vtt: payload = transcript.vttText
+        }
+
+        let rawName = AfterwordFormatters.displayTitle(for: manifest)
+        let sanitized = rawName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = sanitized.isEmpty ? "Afterword Transcript" : sanitized
+
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [format.contentType]
+        panel.nameFieldStringValue = "\(baseName).\(format.fileExtension)"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try payload.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                store.log.error("Failed exporting transcript to \(url.lastPathComponent): \(error)")
+            }
         }
     }
 }
@@ -1021,7 +1174,7 @@ private struct MacLocaleOption: Identifiable, Hashable {
     var id: String { identifier ?? "default" }
 
     static let all: [MacLocaleOption] = [
-        MacLocaleOption(identifier: nil, label: "Recording / System Default"),
+        MacLocaleOption(identifier: nil, label: "Auto-detect / Recording Default"),
         MacLocaleOption(identifier: "en_US", label: "English (en_US)"),
         MacLocaleOption(identifier: "es_ES", label: "Spanish (es_ES)"),
         MacLocaleOption(identifier: "fr_FR", label: "French (fr_FR)"),
@@ -1038,9 +1191,11 @@ private struct MacTranscriptionBar: View {
     let selectedTranscript: Transcript?
     @Binding var selectedEngineID: String?
 
-    private var appleSpeechID: String { AppleSpeechTranscriptionEngine.engineID }
-    private var macWhisperID: String { CommandLineTranscriptionEngine.macWhisperEngineID }
-    private var macWhisperInstalled: Bool { store.transcription?.macWhisperInstalled == true }
+    private var appleSpeechID: String { AfterwordFormatters.appleSpeechEngineID }
+    private var whisperID: String { WhisperModelCatalog.engineID }
+    private var selectedWhisperModelName: String {
+        WhisperModelCatalog.displayName(for: store.settings.effectiveWhisperModelVariant)
+    }
 
     private var activeAttempt: TranscriptionAttempt? {
         guard let attempt = store.transcription?.activeAttempt, attempt.key.recordingId == recording.id else {
@@ -1063,7 +1218,22 @@ private struct MacTranscriptionBar: View {
                 retranscribeMenu
             }
 
-            if let activeAttempt {
+            if let downloading = store.transcription?.downloadingWhisperVariant {
+                let progress = store.transcription?.whisperDownloadProgress ?? 0
+                MacCallout(tint: .accentColor) {
+                    ProgressView().controlSize(.small)
+                } content: {
+                    Text("Downloading Whisper model \(WhisperModelCatalog.displayName(for: downloading))…")
+                        .font(.callout.weight(.medium))
+                    HStack(spacing: 8) {
+                        ProgressView(value: progress, total: 1.0)
+                            .progressViewStyle(.linear)
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if let activeAttempt {
                 MacCallout(tint: .accentColor) {
                     ProgressView().controlSize(.small)
                 } content: {
@@ -1157,14 +1327,10 @@ private struct MacTranscriptionBar: View {
             }
 
             Menu {
-                localeButtons(engineID: macWhisperID)
+                localeButtons(engineID: whisperID)
             } label: {
-                Label(
-                    macWhisperInstalled ? "MacWhisper" : "MacWhisper (Install MacWhisper)",
-                    systemImage: "waveform.badge.mic"
-                )
+                Label("Whisper (\(selectedWhisperModelName))", systemImage: "waveform.badge.mic")
             }
-            .disabled(!macWhisperInstalled)
         } label: {
             Label(
                 recording.transcriptsByEngine.isEmpty ? "Transcribe" : "Re-transcribe",
@@ -1174,7 +1340,7 @@ private struct MacTranscriptionBar: View {
         .menuStyle(.button)
         .fixedSize()
         .disabled(isTrash || activeAttempt != nil)
-        .help(isTrash ? "Restore this recording to transcribe it" : "Run a transcription engine on this Mac")
+        .help(isTrash ? "Restore this recording to transcribe it" : "Run local transcription on this Mac")
     }
 
     @ViewBuilder

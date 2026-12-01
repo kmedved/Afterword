@@ -35,10 +35,12 @@ enum AfterwordFormatters {
         }
     }
 
+    static let appleSpeechEngineID = "apple-speech"
+
     static func engineDisplayName(for engineID: String) -> String {
         switch engineID {
-        case "apple-speech": return "Apple Speech"
-        case CommandLineTranscriptionEngine.macWhisperEngineID: return "MacWhisper"
+        case appleSpeechEngineID: return "Apple Speech"
+        case WhisperModelCatalog.engineID: return "Whisper"
         default: return engineID
         }
     }

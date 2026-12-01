@@ -148,7 +148,10 @@ struct MacMenuBarView: View {
 
     private var subtitleParts: [String] {
         var parts: [String] = []
-        if let attempt = store.transcription?.activeAttempt {
+        if let downloading = store.transcription?.downloadingWhisperVariant {
+            let pct = Int(((store.transcription?.whisperDownloadProgress ?? 0) * 100).rounded())
+            parts.append("Downloading \(WhisperModelCatalog.displayName(for: downloading)) (\(pct)%)")
+        } else if let attempt = store.transcription?.activeAttempt {
             parts.append("Transcribing with \(AfterwordFormatters.engineDisplayName(for: attempt.key.engineId))")
         }
         let queued = store.transcription?.pendingManualRetries.count ?? 0

@@ -1,29 +1,35 @@
-#if os(macOS)
+#if !os(watchOS)
 import AfterwordCore
-import AppKit
 import Combine
 import Foundation
+#if os(iOS)
+import UIKit
+#endif
 
-/// Mac-only local transcription coordinator.
-/// - Runs a persisted serial queue (`TranscriptionQueuePlanner`) across Apple Speech and MacWhisper (`mw`).
-/// - Respects the per-Mac `Auto-transcribe on this Mac` toggle (manual retries still execute when OFF).
-/// - Holds `ProcessInfo.processInfo.beginActivity(options: .userInitiated, ...)` strictly per job.
-/// - Immediately cancels running child tasks/processes if a recording is trashed or purged.
-/// - Releases active attempts cleanly on `applicationWillTerminate` without penalizing the crash counter.
+/// Local on-device transcription coordinator shared across macOS and iOS.
+/// - Runs a persisted serial queue (`TranscriptionQueuePlanner`) across **Apple Speech** and **Built-in Whisper (WhisperKit)**.
+/// - On macOS: supports automatic background hub transcription (`Auto-transcribe on this Mac`), per-job
+///   `ProcessInfo.beginActivity(options: .userInitiated)`, and graceful quit via `applicationShouldTerminate`.
+/// - On iOS: runs user-initiated **Transcribe Now** / **Re-transcribe** requests locally on-device with
+///   built-in Apple Speech (iOS 26+) or WhisperKit CoreML, wrapped in a `UIBackgroundTask`.
 @MainActor
 final class TranscriptionCoordinator: ObservableObject {
     @Published private(set) var activeAttempt: TranscriptionAttempt?
     @Published private(set) var failures: [TranscriptionFailureRecord] = []
     @Published private(set) var pendingManualRetries: [PendingManualRetry] = []
     @Published private(set) var availableEngines: [TranscriptionEngineDescriptor] = []
-    @Published private(set) var macWhisperInstalled = false
-    @Published private(set) var macWhisperModels: [MacWhisperModel] = []
+    @Published private(set) var installedWhisperVariants: Set<String> = []
+    @Published private(set) var downloadingWhisperVariant: String?
+    @Published private(set) var whisperDownloadProgress: Double = 0
+    @Published private(set) var whisperDownloadError: String?
     @Published private(set) var isWorkerRunning = false
 
     private let repository: FileRecordingRepository
     private let queue: TranscriptionQueuePlanner
     private let settings: AfterwordSettings
+    private let modelStore: WhisperKitModelStore
     private let log: AppLog
+    private let supportsAutomaticQueue: Bool
     private let onTranscriptSaved: @MainActor (UUID, String) async -> Void
     private let onQueueChanged: @MainActor () async -> Void
 
@@ -37,14 +43,18 @@ final class TranscriptionCoordinator: ObservableObject {
     init(
         repository: FileRecordingRepository,
         stateFileURL: URL,
+        modelsRootURL: URL,
         settings: AfterwordSettings,
+        supportsAutomaticQueue: Bool,
         log: AppLog,
         onTranscriptSaved: @escaping @MainActor (UUID, String) async -> Void,
         onQueueChanged: @escaping @MainActor () async -> Void
     ) throws {
         self.repository = repository
         self.queue = try TranscriptionQueuePlanner(stateFileURL: stateFileURL)
+        self.modelStore = WhisperKitModelStore(modelsRootURL: modelsRootURL, log: log)
         self.settings = settings
+        self.supportsAutomaticQueue = supportsAutomaticQueue
         self.log = log
         self.onTranscriptSaved = onTranscriptSaved
         self.onQueueChanged = onQueueChanged
@@ -52,6 +62,13 @@ final class TranscriptionCoordinator: ObservableObject {
 
     deinit {
         activeCancel?()
+    }
+
+    var isAppleSpeechSupportedOnDevice: Bool {
+        if #available(macOS 26.0, iOS 26.0, *) {
+            return true
+        }
+        return false
     }
 
     func startup() async {
@@ -62,51 +79,76 @@ final class TranscriptionCoordinator: ObservableObject {
         } catch {
             log.error("Failed recovering transcription queue: \(error)")
         }
-        await refreshEngines(discoverModels: true)
+        await refreshEngines()
         await refreshPublishedQueueState()
         scheduleDrain()
     }
 
-    func refreshEngines(discoverModels: Bool = true) async {
-        let appleSpeech = AppleSpeechTranscriptionEngine()
-        let runner = ProcessCommandRunner()
-        let mwExecutable = CommandLineTranscriptionEngine.macWhisperDefaultExecutableURL
-        let mwAvailable = await runner.isExecutableAvailable(at: mwExecutable)
-        macWhisperInstalled = mwAvailable
+    func refreshEngines() async {
+        installedWhisperVariants = await modelStore.installedVariants()
 
-        if discoverModels {
-            if mwAvailable {
-                let discovery = MacWhisperModelDiscovery(executableURL: mwExecutable, runner: runner)
-                do {
-                    macWhisperModels = try await discovery.installedModels()
-                    log.info("Discovered \(macWhisperModels.count) MacWhisper local models")
-                } catch {
-                    log.warning("Could not list MacWhisper models: \(error.localizedDescription)")
-                    macWhisperModels = []
+        let selectedVariant = settings.effectiveWhisperModelVariant
+        let whisperEngine = WhisperKitTranscriptionEngine(
+            modelVariant: selectedVariant,
+            modelStore: modelStore,
+            downloadProgressHandler: { [weak self] variant, fraction in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if fraction >= 1.0 {
+                        if self.downloadingWhisperVariant == variant {
+                            self.downloadingWhisperVariant = nil
+                            self.whisperDownloadProgress = 0
+                        }
+                        self.installedWhisperVariants = await self.modelStore.installedVariants()
+                    } else {
+                        self.downloadingWhisperVariant = variant
+                        self.whisperDownloadProgress = fraction
+                    }
                 }
-            } else {
-                macWhisperModels = []
             }
-        } else if !mwAvailable {
-            macWhisperModels = []
-        }
-
-        let macWhisperEngine = CommandLineTranscriptionEngine.macWhisper(
-            executableURL: mwExecutable,
-            modelIdentifier: settings.effectiveMacWhisperModelID,
-            outputFormat: .json,
-            includeSpeakers: false,
-            fallbackToSRTOnJSONFailure: true,
-            runner: runner
         )
 
-        var engines: [any TranscriptionEngine] = [appleSpeech]
-        if mwAvailable {
-            engines.append(macWhisperEngine)
+        var engines: [any TranscriptionEngine] = []
+        if #available(macOS 26.0, iOS 26.0, *) {
+            engines.append(AppleSpeechTranscriptionEngine())
         }
-        let defaultID = settings.defaultEngineID
-        registry = TranscriptionEngineRegistry(engines: engines, defaultEngineID: defaultID)
+        engines.append(whisperEngine)
+
+        registry = TranscriptionEngineRegistry(engines: engines, defaultEngineID: settings.defaultEngineID)
         availableEngines = await registry.availableDescriptors()
+    }
+
+    func downloadWhisperModel(variant: String) async {
+        guard downloadingWhisperVariant == nil else { return }
+        whisperDownloadError = nil
+        downloadingWhisperVariant = variant
+        whisperDownloadProgress = 0
+        defer {
+            downloadingWhisperVariant = nil
+            whisperDownloadProgress = 0
+        }
+        do {
+            _ = try await modelStore.downloadModel(variant: variant) { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    self?.whisperDownloadProgress = fraction
+                }
+            }
+            installedWhisperVariants = await modelStore.installedVariants()
+        } catch {
+            whisperDownloadError = "Download failed: \(error.localizedDescription)"
+            log.error("WhisperKit model download failed for '\(variant)': \(error)")
+        }
+    }
+
+    func removeWhisperModel(variant: String) async {
+        whisperDownloadError = nil
+        do {
+            try await modelStore.removeModel(variant: variant)
+            installedWhisperVariants = await modelStore.installedVariants()
+        } catch {
+            whisperDownloadError = "Could not remove model: \(error.localizedDescription)"
+            log.error("Failed removing WhisperKit model '\(variant)': \(error)")
+        }
     }
 
     func requestManualTranscription(
@@ -114,18 +156,18 @@ final class TranscriptionCoordinator: ObservableObject {
         engineID: String,
         localeIdentifier: String? = nil
     ) async {
-        await refreshEngines(discoverModels: false)
+        await refreshEngines()
         do {
             try await queue.requestRetry(
                 recordingId: recordingID,
                 engineId: engineID,
                 localeIdentifier: localeIdentifier
             )
-            log.info("Queued manual transcription for \(recordingID) via \(engineID)")
+            log.info("Queued local transcription for \(recordingID) via \(engineID)")
             await refreshPublishedQueueState()
             scheduleDrain()
         } catch {
-            log.error("Failed queuing manual transcription: \(error)")
+            log.error("Failed queuing local transcription: \(error)")
         }
     }
 
@@ -187,14 +229,15 @@ final class TranscriptionCoordinator: ObservableObject {
         while needsAnotherDrain && !Task.isCancelled && !isTerminating {
             needsAnotherDrain = false
             while !Task.isCancelled && !isTerminating {
-                await refreshEngines(discoverModels: false)
+                await refreshEngines()
                 do {
                     let recordings = try await repository.listRecordings(includeTrashed: false, includeTombstones: false)
                     let defaultID = settings.defaultEngineID
+                    let allowAuto = supportsAutomaticQueue && settings.autoTranscribeOnThisMac
                     guard let attempt = try await queue.nextAttempt(
                         from: recordings,
                         defaultEngineID: defaultID,
-                        includeAutomatic: settings.autoTranscribeOnThisMac
+                        includeAutomatic: allowAuto
                     ) else {
                         break
                     }
@@ -203,6 +246,7 @@ final class TranscriptionCoordinator: ObservableObject {
                     await refreshPublishedQueueState()
                     await onQueueChanged()
 
+                    #if os(macOS)
                     // Per-job userInitiated assertion: prevents App Nap AND short AC idle sleep while active,
                     // then lets the Mac sleep normally as soon as the job ends.
                     let activity = ProcessInfo.processInfo.beginActivity(
@@ -210,6 +254,21 @@ final class TranscriptionCoordinator: ObservableObject {
                         reason: "Transcribing Afterword recording \(attempt.key.recordingId.uuidString)"
                     )
                     defer { ProcessInfo.processInfo.endActivity(activity) }
+                    #elseif os(iOS)
+                    let app = UIApplication.shared
+                    var bgTask = UIBackgroundTaskIdentifier.invalid
+                    bgTask = app.beginBackgroundTask(withName: "Afterword Local Transcription") {
+                        if bgTask != .invalid {
+                            app.endBackgroundTask(bgTask)
+                            bgTask = .invalid
+                        }
+                    }
+                    defer {
+                        if bgTask != .invalid {
+                            app.endBackgroundTask(bgTask)
+                        }
+                    }
+                    #endif
 
                     let jobTask = Task<Transcript, Error> {
                         let engine = try await self.registry.resolveEngine(requestedID: attempt.key.engineId)
@@ -240,6 +299,7 @@ final class TranscriptionCoordinator: ObservableObject {
                         do {
                             try await repository.saveTranscript(transcript)
                             _ = try await queue.markCompleted(attemptId: attempt.attemptId)
+                            installedWhisperVariants = await modelStore.installedVariants()
                             log.info("Completed transcription for \(transcript.recordingId) via \(transcript.engine) (\(transcript.segments.count) segments)")
                             await refreshPublishedQueueState()
                             await onTranscriptSaved(transcript.recordingId, transcript.engine)
@@ -295,7 +355,7 @@ final class TranscriptionCoordinator: ObservableObject {
             case .engineUnavailable(let reason):
                 return (.engineUnavailable, reason)
             case .externalProcessFailed(let code, let stderr):
-                return (.failed, stderr.isEmpty ? "CLI exited with status \(code)." : stderr)
+                return (.failed, stderr.isEmpty ? "Process exited with status \(code)." : stderr)
             case .externalOutputInvalid(let reason):
                 return (.failed, reason)
             case .cancelled:
