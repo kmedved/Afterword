@@ -23,7 +23,7 @@ struct AfterwordApp: App {
 
     var body: some Scene {
         #if os(macOS)
-        WindowGroup("Afterword") {
+        WindowGroup("Afterword", id: "library") {
             MacRootView(store: store)
                 .task { await store.performLaunchRecovery() }
         }
