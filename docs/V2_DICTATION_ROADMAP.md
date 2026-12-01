@@ -12,7 +12,8 @@
 2. **Cleanup: on-device by default, cloud opt-in.** Every mode can run entirely on-device. Any mode can opt in to cloud cleanup of the transcribed **text** with the user's own API key. **Audio never leaves the device in any configuration.**
 3. **iPhone: in-keyboard dictation on iOS 26+, with a warm-session fallback.** Hex ships this today, so it is proven, but it is not an Apple-documented API (see [v2.3](#v23--iphone-keyboard-hex-parity-ios-26)). Afterword is personally signed, so App Review rules don't apply; the risk is an iOS update closing the path, which is why the fallback stays permanently.
 4. **No Action Button dependency.** Every iPhone flow must work from the keyboard alone. Action Button, Control Center, and Live Activity entry points are not planned.
-5. **Reuse Hex where it saves time.** Hex for iPhone ([`anomalyco/hex`](https://github.com/anomalyco/hex), MIT) has already solved in-keyboard capture, keyboard memory guards, warm sessions, and deterministic text styles across many TestFlight builds. Port its approach (and code, where it fits) instead of rediscovering it, and keep its MIT notice in `THIRD_PARTY_NOTICES.md` for anything copied.
+5. **Reuse Hex where it saves time.** Hex for iPhone ([`anomalyco/hex`](https://github.com/anomalyco/hex), MIT) has already solved full everyday QWERTY typing, in-keyboard capture, keyboard memory guards, warm sessions, and deterministic text styles across many TestFlight builds. Port its approach (and code, where it fits) instead of rediscovering it, and keep its MIT notice in `THIRD_PARTY_NOTICES.md` for anything copied.
+6. **Single everyday iPhone keyboard (no switching back to Apple's keyboard).** The user wants to use `Afterword-Keyboard` for both typing and dictation everywhere on iPhone (except iOS-enforced secure password/credit-card fields). Adapt Hex's MIT-licensed full QWERTY keyboard (key spacing, accents, autocorrect, swipe, emoji, and inline dictate key) rather than building a QWERTY layout from scratch.
 
 ---
 
@@ -76,20 +77,19 @@
 **How in-keyboard dictation works (as shipped by Hex):** iOS won't let a keyboard extension record through `AVAudioSession`. On iOS 26+, the keyboard loads a hidden `WKWebView` and captures audio with `getUserMedia`; WebKit's media process records under the containing app's microphone permission. The PCM is streamed back to Swift, written to a temporary file, and transcribed with Apple `SpeechAnalyzer` inside the keyboard. Hex measured ~58 MB keyboard footprint on an iPhone 17 Pro; the keyboard limit is roughly 60–90 MB depending on the device. Requires **Allow Full Access**.
 
 **Scope**
-- **`Afterword-Keyboard`:** a focused dictation keyboard — large Dictate key, mode switcher, punctuation, backspace, return, and globe. Starts capture on touch-down.
+- **`Afterword-Keyboard`:** start with a minimal single-button capture spike to prove zero-switch audio capture + memory headroom on hardware, then ship the full everyday typing + dictation keyboard adapted from MIT-licensed `anomalyco/hex` (Apple-native QWERTY spacing, long-press accents, autocorrect, swipe, emoji search, mode switcher, and inline Dictate key that starts capture on touch-down) so you never need to switch back to Apple's keyboard.
 - **Memory guard:** check `os_proc_available_memory` before starting; if headroom is short, show "Not enough memory to dictate here" with an explicit **Open Afterword** button rather than crashing.
 - **Engines in the keyboard:** Apple `SpeechAnalyzer` by default. In-keyboard Parakeet only as an experiment behind a setting (Hex offers it) — never Whisper or the larger Parakeet presets.
 - **Warm-session fallback (permanent):** the containing app holds an `AVAudioEngine` session for a chosen window (Off / 5 m / 15 m / 1 h). The keyboard sends commands and receives finished text over the App Group (`group.com.kmedved.afterword`). The app can run full Parakeet or Whisper. One app switch starts the session; dictations within it need none. Also the automatic path on iOS 18–25 and whenever in-keyboard capture fails.
 - **Cleanup:** the same rule-based modes as v2.2 run in the keyboard; opt-in cloud cleanup works from the keyboard too (Full Access allows network). Foundation Models inside the keyboard only if testing shows it fits the memory limit.
 - **Dictionary and modes** come from the same synced settings as the Mac.
 
-**Proof gate:** on a physical iPhone with the debugger detached, dictate inside Messages, WhatsApp, Notes, Mail, and Safari with zero app switches and zero keyboard memory terminations over a day of normal use; the warm-session fallback works with in-keyboard capture forcibly disabled.
+**Proof gate:** on a physical iPhone with the debugger detached, type and dictate seamlessly inside Messages, WhatsApp, Notes, Mail, and Safari without switching keyboards, with zero app switches and zero keyboard memory terminations over a day of normal use; the warm-session fallback works with in-keyboard capture forcibly disabled.
 
 ---
 
 ## Deferred
 
-- **Full typing keyboard (QWERTY with autocorrect, prediction, and swipe):** only if you type on Hex's keyboard daily rather than switching back to Apple's. If so, port Hex's keyboard rather than writing one.
 - **Live streaming preview on iPhone.**
 
 ## Out of Scope
@@ -116,4 +116,4 @@
 | --- | --- | --- |
 | **v2.1** | Mac push-to-talk, HUD, dedicated warm Parakeet, safe insertion, local history + "paste last" | p95 < 300 ms release-to-insert; insertion matrix passes with clipboard preserved |
 | **v2.2** | Modes, per-app modes, dictionary, context awareness, cleanup engines (rules → Foundation Models → MLX → opt-in cloud) | Self-corrections handled offline; dictionary terms spelled correctly; cloud failures fall back without losing text |
-| **v2.3** | iPhone `Afterword-Keyboard` with in-keyboard capture on iOS 26+ and permanent warm-session fallback | Zero app switches in daily use; zero keyboard memory terminations; fallback verified |
+| **v2.3** | iPhone full everyday QWERTY + dictation `Afterword-Keyboard` (adapted from MIT `anomalyco/hex`) with iOS 26+ in-keyboard capture and permanent warm-session fallback | Daily typing + dictation without switching keyboards; zero app switches; zero keyboard memory terminations; fallback verified |
