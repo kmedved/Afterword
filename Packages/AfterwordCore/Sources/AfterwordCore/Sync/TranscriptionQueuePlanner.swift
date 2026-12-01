@@ -155,6 +155,35 @@ public actor TranscriptionQueuePlanner {
         failuresByKey[key]
     }
 
+    public func allFailures() -> [TranscriptionFailureRecord] {
+        failuresByKey.values.sorted {
+            if $0.key.recordingId != $1.key.recordingId {
+                return $0.key.recordingId.uuidString < $1.key.recordingId.uuidString
+            }
+            return $0.key.engineId < $1.key.engineId
+        }
+    }
+
+    public func pendingManualRetries() -> [PendingManualRetry] {
+        manualRetryQueue
+    }
+
+    public func snapshot() -> TranscriptionQueueSnapshot {
+        TranscriptionQueueSnapshot(
+            inFlightAttempt: inFlightAttempt,
+            failures: allFailures(),
+            crashCounts: crashCountsByKey.map {
+                TranscriptionQueueSnapshot.CrashCountEntry(key: $0.key, count: $0.value)
+            }.sorted {
+                if $0.key.recordingId != $1.key.recordingId {
+                    return $0.key.recordingId.uuidString < $1.key.recordingId.uuidString
+                }
+                return $0.key.engineId < $1.key.engineId
+            },
+            manualRetries: pendingManualRetries()
+        )
+    }
+
     public func crashCount(for key: TranscriptionJobKey) -> Int {
         crashCountsByKey[key] ?? 0
     }
@@ -343,25 +372,7 @@ public actor TranscriptionQueuePlanner {
 
     private func persistState() throws {
         guard let stateFileURL else { return }
-        let snapshot = TranscriptionQueueSnapshot(
-            inFlightAttempt: inFlightAttempt,
-            failures: failuresByKey.values.sorted {
-                if $0.key.recordingId != $1.key.recordingId {
-                    return $0.key.recordingId.uuidString < $1.key.recordingId.uuidString
-                }
-                return $0.key.engineId < $1.key.engineId
-            },
-            crashCounts: crashCountsByKey.map {
-                TranscriptionQueueSnapshot.CrashCountEntry(key: $0.key, count: $0.value)
-            }.sorted {
-                if $0.key.recordingId != $1.key.recordingId {
-                    return $0.key.recordingId.uuidString < $1.key.recordingId.uuidString
-                }
-                return $0.key.engineId < $1.key.engineId
-            },
-            manualRetries: manualRetryQueue
-        )
-        let data = try AfterwordJSONCoding.makeEncoder().encode(snapshot)
+        let data = try AfterwordJSONCoding.makeEncoder().encode(snapshot())
         try data.write(to: stateFileURL, options: [.atomic])
     }
 }

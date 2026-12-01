@@ -18,14 +18,21 @@ private struct StubTranscriptionEngine: TranscriptionEngine {
     }
 }
 
-private struct MockCommandRunner: CommandRunner {
+private actor MockCommandRunner: CommandRunner {
     let available: Bool
     let handler: @Sendable (URL, [String]) throws -> CommandExecutionResult
+    private(set) var calls: [[String]] = []
+
+    init(available: Bool, handler: @escaping @Sendable (URL, [String]) throws -> CommandExecutionResult) {
+        self.available = available
+        self.handler = handler
+    }
 
     func isExecutableAvailable(at executableURL: URL) async -> Bool { available }
 
     func run(executableURL: URL, arguments: [String]) async throws -> CommandExecutionResult {
-        try handler(executableURL, arguments)
+        calls.append(arguments)
+        return try handler(executableURL, arguments)
     }
 }
 
@@ -117,7 +124,7 @@ struct TranscriptionEngineTests {
         #expect(resolvedDefault.descriptor.id == "apple-speech")
     }
 
-    @Test("CommandLineTranscriptionEngine invokes MacWhisper mw CLI and parses JSON and SRT outputs")
+    @Test("Successful MacWhisper JSON runs once and strict JSON mode surfaces process failure")
     func macWhisperCommandLineEngine() async throws {
         let audioURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("mw-test-\(UUID().uuidString).aac")
@@ -153,6 +160,7 @@ struct TranscriptionEngineTests {
             modelIdentifier: "whisperkit:openai_whisper-large-v3-v20240930",
             outputFormat: .json,
             includeSpeakers: false,
+            fallbackToSRTOnJSONFailure: true,
             runner: runner
         )
 
@@ -168,6 +176,7 @@ struct TranscriptionEngineTests {
         #expect(transcript.segments.count == 2)
         #expect(transcript.segments[0] == TranscriptSegment(index: 0, startMs: 500, endMs: 3_250, text: "Hello from MacWhisper."))
         #expect(transcript.segments[1] == TranscriptSegment(index: 1, startMs: 4_000, endMs: 6_500, text: "Parakeet works too.", speaker: "Kyle"))
+        #expect(await runner.calls.count == 1)
 
         // Non-zero exit code surfaces cleanly as externalProcessFailed
         let failingRunner = MockCommandRunner(available: true) { _, _ in
@@ -181,6 +190,179 @@ struct TranscriptionEngineTests {
         )
         await #expect(throws: TranscriptionError.externalProcessFailed(exitCode: 2, stderr: "MacWhisper not running")) {
             _ = try await failingEngine.transcribe(recordingId: id, audioURL: audioURL, locale: nil)
+        }
+        #expect(await failingRunner.calls.count == 1)
+    }
+
+    @Test("MacWhisper export JSON uses milliseconds in UUID-tagged segments")
+    func macWhisperJSONMilliseconds() throws {
+        let json = """
+        {
+          "text": "Testing the recorder.",
+          "segments": [{
+            "id": "98C8294C-FD2C-44F9-9624-BD0C0341CC54",
+            "start": 500, "end": 3200, "text": "Testing the recorder."
+          }]
+        }
+        """
+        let segments = try MacWhisperOutputParser.parseJSON(Data(json.utf8))
+        #expect(segments == [TranscriptSegment(index: 0, startMs: 500, endMs: 3_200, text: "Testing the recorder.")])
+    }
+
+    #if os(macOS)
+    @Test("ProcessCommandRunner drains large stdout and stderr concurrently")
+    func processRunnerDrainsBothPipes() async throws {
+        let script = """
+        import signal, sys, threading
+
+        signal.alarm(10)
+
+        def write(stream, data):
+            stream.buffer.write(data)
+            stream.buffer.flush()
+
+        stderr_writer = threading.Thread(target=write, args=(sys.stderr, b'e' * (193 * 1024)))
+        stderr_writer.start()
+        write(sys.stdout, b'o' * (321 * 1024))
+        stderr_writer.join()
+        """
+        let result = try await ProcessCommandRunner().run(
+            executableURL: URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: ["-c", script]
+        )
+        #expect(result.exitCode == 0)
+        #expect(result.stdout == Data(repeating: 0x6f, count: 321 * 1024))
+        #expect(result.stderr == Data(repeating: 0x65, count: 193 * 1024))
+    }
+
+    @Test("Cancelling ProcessCommandRunner terminates the running child")
+    func processRunnerTerminatesWhenCancelled() async throws {
+        let marker = FileManager.default.temporaryDirectory
+            .appendingPathComponent("afterword-process-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let script = """
+        import pathlib, signal, sys
+
+        marker = pathlib.Path(sys.argv[1])
+
+        def terminate(signum, frame):
+            marker.write_text("terminated")
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, terminate)
+        signal.alarm(10)
+        marker.touch()
+        signal.pause()
+        """
+        let task = Task {
+            try await ProcessCommandRunner().run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/python3"),
+                arguments: ["-c", script, marker.path]
+            )
+        }
+        defer { task.cancel() }
+        for _ in 0..<500 {
+            if FileManager.default.fileExists(atPath: marker.path) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(FileManager.default.fileExists(atPath: marker.path))
+
+        task.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await task.value }
+        #expect(try String(contentsOf: marker, encoding: .utf8) == "terminated")
+    }
+
+    @Test("MacWhisper retries SRT after a nonzero JSON exit or invalid JSON", arguments: [Int32(2), 0])
+    func macWhisperFallsBackToSRT(jsonExitCode: Int32) async throws {
+        let audioURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mw-test-\(UUID().uuidString).aac")
+        try Data([0x55]).write(to: audioURL)
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+
+        let srt = "1\n00:00:00,500 --> 00:00:03,250\nFallback text."
+        let runner = MockCommandRunner(available: true) { _, arguments in
+            if arguments[2] == "json" {
+                return CommandExecutionResult(
+                    exitCode: jsonExitCode,
+                    stdout: Data("JSON export requires MacWhisper Pro.".utf8),
+                    stderr: Data()
+                )
+            }
+            return CommandExecutionResult(exitCode: 0, stdout: Data(srt.utf8), stderr: Data())
+        }
+        let model = "parakeet-pro:nvidia_parakeet-v3"
+        let engine = CommandLineTranscriptionEngine.macWhisper(modelIdentifier: model, runner: runner)
+        let transcript = try await engine.transcribe(
+            recordingId: UUID(), audioURL: audioURL, locale: Locale(identifier: "en_US")
+        )
+        let commonArguments = ["--language", "en", "--model", model, "--no-speakers", audioURL.path]
+        #expect(await runner.calls == [
+            ["transcribe", "--format", "json"] + commonArguments,
+            ["transcribe", "--format", "srt"] + commonArguments
+        ])
+        #expect(transcript.engine == CommandLineTranscriptionEngine.macWhisperEngineID)
+        #expect(transcript.model == model)
+        #expect(transcript.segments == [TranscriptSegment(index: 0, startMs: 500, endMs: 3_250, text: "Fallback text.")])
+    }
+
+    @Test("MacWhisper surfaces the SRT error when both attempts fail", arguments: [Int32(7), 0])
+    func macWhisperFallbackFails(srtExitCode: Int32) async throws {
+        let audioURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mw-test-\(UUID().uuidString).aac")
+        try Data([0x55]).write(to: audioURL)
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+
+        let runner = MockCommandRunner(available: true) { _, arguments in
+            if arguments[2] == "json" {
+                return CommandExecutionResult(exitCode: 2, stdout: Data(), stderr: Data("Pro required".utf8))
+            }
+            return CommandExecutionResult(
+                exitCode: srtExitCode,
+                stdout: Data("No transcript was generated.".utf8),
+                stderr: Data("Could not read audio".utf8)
+            )
+        }
+        let engine = CommandLineTranscriptionEngine.macWhisper(runner: runner)
+        let expectedError: TranscriptionError = srtExitCode == 0
+            ? .externalOutputInvalid(reason: "SRT output contained no subtitle cues.")
+            : .externalProcessFailed(exitCode: srtExitCode, stderr: "Could not read audio")
+        await #expect(throws: expectedError) {
+            _ = try await engine.transcribe(recordingId: UUID(), audioURL: audioURL, locale: nil)
+        }
+        #expect(await runner.calls.map { $0[2] } == ["json", "srt"])
+    }
+    #endif
+
+    @Test("MacWhisper model discovery reads installed IDs and names from the CLI table")
+    func macWhisperModelDiscovery() async throws {
+        let output = """
+          ID                                        NAME                      SIZE
+          whisper-cpp:ggml-base.en                  Base (English Only)       142 MB
+          whisperkit:openai_whisper-small           Small                     483 MB
+        ▸ parakeet-pro:nvidia_parakeet-v3_494MB     Parakeet v3 (494MB)       494 MB
+          apple:en-GB                               English (United Kingdom)  -
+        """
+        let runner = MockCommandRunner(available: true) { executable, arguments in
+            #expect(executable.lastPathComponent == "mw")
+            #expect(arguments == ["models", "list"])
+            return CommandExecutionResult(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
+        }
+        let models = try await MacWhisperModelDiscovery(runner: runner).installedModels()
+        #expect(models == [
+            MacWhisperModel(id: "whisper-cpp:ggml-base.en", displayName: "Base (English Only)"),
+            MacWhisperModel(id: "whisperkit:openai_whisper-small", displayName: "Small"),
+            MacWhisperModel(id: "parakeet-pro:nvidia_parakeet-v3_494MB", displayName: "Parakeet v3 (494MB)"),
+            MacWhisperModel(id: "apple:en-GB", displayName: "English (United Kingdom)")
+        ])
+    }
+
+    @Test("MacWhisper model discovery surfaces CLI failures")
+    func macWhisperModelDiscoveryFailure() async {
+        let runner = MockCommandRunner(available: true) { _, _ in
+            CommandExecutionResult(exitCode: 1, stdout: Data(), stderr: Data("MacWhisper is unreachable.\n".utf8))
+        }
+        await #expect(throws: TranscriptionError.externalProcessFailed(exitCode: 1, stderr: "MacWhisper is unreachable.")) {
+            _ = try await MacWhisperModelDiscovery(runner: runner).installedModels()
         }
     }
 }

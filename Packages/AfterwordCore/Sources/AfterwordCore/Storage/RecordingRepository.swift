@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct StoredRecording: Sendable, Equatable, Identifiable {
@@ -160,10 +161,6 @@ public actor FileRecordingRepository {
         guard let manifest = try loadManifest(for: id) else {
             return nil
         }
-        guard manifest.id == id else {
-            throw RecordingRepositoryError.recordingIDMismatch(expected: id, actual: manifest.id)
-        }
-
         let audioURL = validatedLocalAudioURL(for: manifest)
         let (transcripts, malformed) = loadTranscripts(for: id)
         return StoredRecording(
@@ -172,6 +169,53 @@ public actor FileRecordingRepository {
             transcriptsByEngine: transcripts,
             malformedTranscriptFiles: malformed
         )
+    }
+
+    public func expiredTrashedRecordings(
+        retentionInterval: TimeInterval = 30 * 24 * 60 * 60,
+        now: Date = Date()
+    ) throws -> [StoredRecording] {
+        let cutoff = now.addingTimeInterval(-retentionInterval)
+        return try listRecordings(includeTrashed: true).filter { recording in
+            guard let trashedAt = recording.manifest.trashedAt else { return false }
+            return trashedAt < cutoff
+        }
+    }
+
+    @discardableResult
+    public func updateTitle(id: UUID, title: String?) throws -> RecordingManifest {
+        guard let manifest = try loadManifest(for: id) else {
+            throw RecordingRepositoryError.recordingNotFound(id)
+        }
+        guard !manifest.isTombstoned else {
+            throw RecordingRepositoryError.recordingNotLive(id)
+        }
+        let updated = manifest.withTitle(title)
+        let data = try AfterwordJSONCoding.makeEncoder().encode(updated)
+        try data.write(to: layout.manifestURL(for: id), options: [.atomic])
+        return updated
+    }
+
+    /// Evicts the cached audio file while retaining the manifest and transcripts.
+    public func removeLocalAudio(id: UUID) throws {
+        guard let manifest = try loadManifest(for: id) else {
+            throw RecordingRepositoryError.recordingNotFound(id)
+        }
+        guard !manifest.isTombstoned else { return }
+        guard manifest.hasSafeAudioFilename else {
+            throw RecordingRepositoryError.unsafeAudioFilename(manifest.audioFilename)
+        }
+
+        let audioURL = layout.audioURL(for: id, filename: manifest.audioFilename)
+        // Unlink only the file at this path, even if an unexpected directory is present.
+        let error = audioURL.withUnsafeFileSystemRepresentation { path -> POSIXErrorCode? in
+            guard let path else { return .EINVAL }
+            guard unlink(path) != 0 else { return nil }
+            return POSIXErrorCode(rawValue: errno) ?? .EIO
+        }
+        if let error, error != .ENOENT {
+            throw POSIXError(error)
+        }
     }
 
     public func listRecordings(includeTrashed: Bool = false, includeTombstones: Bool = false) throws -> [StoredRecording] {
@@ -271,7 +315,11 @@ public actor FileRecordingRepository {
             return nil
         }
         let data = try Data(contentsOf: url)
-        return try AfterwordJSONCoding.makeDecoder().decode(RecordingManifest.self, from: data)
+        let manifest = try AfterwordJSONCoding.makeDecoder().decode(RecordingManifest.self, from: data)
+        guard manifest.id == id else {
+            throw RecordingRepositoryError.recordingIDMismatch(expected: id, actual: manifest.id)
+        }
+        return manifest
     }
 
     private func validatedLocalAudioURL(for manifest: RecordingManifest) -> URL? {

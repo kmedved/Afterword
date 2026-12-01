@@ -43,6 +43,19 @@ public struct AudioCaptureConfiguration: Sendable, Equatable, Hashable {
             AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
         ]
     }
+
+    /// Fixed 16 kHz mono signed 16-bit PCM preset for the CAF fallback.
+    public func avAudioRecorderConstantBitrateCAFSettings() -> [String: Any] {
+        [
+            AVFormatIDKey: Int(kAudioFormatLinearPCM),
+            AVSampleRateKey: 16_000.0,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+    }
     #endif
 }
 

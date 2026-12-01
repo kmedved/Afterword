@@ -92,6 +92,14 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
     }
 
     public func withTrashedAt(_ date: Date?) -> RecordingManifest {
+        updating(title: title, trashedAt: date)
+    }
+
+    public func withTitle(_ title: String?) -> RecordingManifest {
+        updating(title: title, trashedAt: trashedAt)
+    }
+
+    private func updating(title: String?, trashedAt: Date?) -> RecordingManifest {
         RecordingManifest(
             schemaVersion: schemaVersion,
             id: id,
@@ -105,7 +113,7 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
             endReason: endReason,
             continuationOf: continuationOf,
             title: title,
-            trashedAt: date,
+            trashedAt: trashedAt,
             deletedAt: deletedAt
         )
     }

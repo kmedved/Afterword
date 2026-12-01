@@ -1,9 +1,24 @@
 import Foundation
 import Testing
 @testable import AfterwordCore
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
 
 @Suite("Models, Digests, and JSON Coding")
 struct ModelCodingTests {
+    #if canImport(AVFoundation)
+    @Test("CAF fallback uses fixed-rate 16 kHz mono signed 16-bit PCM")
+    func cafFallbackAudioFormat() throws {
+        let settings = AudioCaptureConfiguration.voiceDefault.avAudioRecorderConstantBitrateCAFSettings()
+        let format = try #require(AVAudioFormat(settings: settings))
+        #expect(format.sampleRate == 16_000)
+        #expect(format.channelCount == 1)
+        #expect(format.commonFormat == .pcmFormatInt16)
+        #expect(format.streamDescription.pointee.mBytesPerPacket == 2)
+    }
+    #endif
+
     @Test("RecordingManifest v2 round-trips with SHA-256, endReason, continuation, and trash fields")
     func manifestRoundTrip() throws {
         let id = UUID()

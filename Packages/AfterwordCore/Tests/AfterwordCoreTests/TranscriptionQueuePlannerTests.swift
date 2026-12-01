@@ -95,14 +95,26 @@ struct TranscriptionQueuePlannerTests {
         // Launch 3: recovers from crash #2 (count = 2 >= maxCrashAttempts) -> marks failed, halts loop
         let planner3 = try TranscriptionQueuePlanner(stateFileURL: stateURL, maxCrashAttempts: 2)
         _ = try await planner3.recoverFromInterruptedLaunch()
-        #expect(await planner3.failure(for: key)?.kind == .crashedRepeatedly)
+        let failure = try #require(await planner3.failure(for: key))
+        #expect(failure.kind == .crashedRepeatedly)
+        #expect(await planner3.allFailures() == [failure])
+        let failedSnapshot = await planner3.snapshot()
+        #expect(failedSnapshot == TranscriptionQueueSnapshot(
+            failures: [failure],
+            crashCounts: [.init(key: key, count: 2)]
+        ))
         #expect(try await planner3.nextAttempt(from: [rec], defaultEngineID: "macwhisper-cli") == nil)
 
         // Explicit manual retry clears crash count and failure
-        try await planner3.requestRetry(recordingId: rec.id, engineId: "macwhisper-cli", localeIdentifier: "es_ES")
+        let now = Date(timeIntervalSince1970: 1_796_060_000)
+        try await planner3.requestRetry(recordingId: rec.id, engineId: "macwhisper-cli", localeIdentifier: "es_ES", now: now)
+        let pending = PendingManualRetry(key: key, localeIdentifier: "es_ES", requestedAt: now)
+        #expect(await planner3.pendingManualRetries() == [pending])
+        #expect(await planner3.snapshot() == TranscriptionQueueSnapshot(manualRetries: [pending]))
         let manual = try await planner3.nextAttempt(from: [rec], defaultEngineID: "macwhisper-cli")
         #expect(manual?.isManualRetry == true)
         #expect(manual?.localeIdentifier == "es_ES")
+        #expect(await planner3.snapshot() == TranscriptionQueueSnapshot(inFlightAttempt: manual))
     }
 
     @Test("Manual retry requested while audio is still downloading waits instead of being dropped")

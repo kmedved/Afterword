@@ -186,4 +186,87 @@ struct RecordingRepositoryTests {
         }
         #expect(!FileManager.default.fileExists(atPath: repo.layout.recordingDirectoryURL(for: missingID).path))
     }
+
+    @Test("Title updates preserve recording metadata and audio eviction preserves the manifest and transcripts")
+    func updateTitleAndEvictLocalAudio() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = FileRecordingRepository(rootURL: root)
+        let sourceAudio = root.appendingPathComponent("capture.aac")
+        let bytes = Data([1, 2, 3])
+        try bytes.write(to: sourceAudio)
+
+        let id = UUID()
+        let now = Date(timeIntervalSince1970: 1_796_060_000)
+        let manifest = RecordingManifest(
+            id: id, createdAt: now, sourceDevice: .iPhone, audioFilename: "audio.aac",
+            durationMs: 2_000, audioByteCount: Int64(bytes.count), audioSHA256: AudioDigest.sha256Hex(data: bytes)
+        )
+        _ = try await repo.saveRecording(manifest: manifest, audioSourceURL: sourceAudio)
+        let transcript = Transcript(
+            recordingId: id, engine: "apple-speech", localeIdentifier: "en_US", completedAt: now,
+            segments: [TranscriptSegment(startMs: 0, endMs: 2_000, text: "Keep this transcript.")]
+        )
+        try await repo.saveTranscript(transcript)
+
+        let trashed = try await repo.trashRecording(id: id, at: now)
+        let renamed = try await repo.updateTitle(id: id, title: "Field notes")
+        #expect(renamed.title == "Field notes")
+        #expect(renamed.withTitle(nil) == trashed)
+        #expect(try await repo.loadRecording(id: id)?.manifest == renamed)
+
+        let manifestURL = repo.layout.manifestURL(for: id)
+        let transcriptURL = repo.layout.transcriptURL(for: id, engineKey: transcript.engine)
+        let manifestBytes = try Data(contentsOf: manifestURL)
+        let transcriptBytes = try Data(contentsOf: transcriptURL)
+        try await repo.removeLocalAudio(id: id)
+        try await repo.removeLocalAudio(id: id)
+        #expect(!FileManager.default.fileExists(atPath: repo.layout.audioURL(for: id, filename: "audio.aac").path))
+        #expect(try Data(contentsOf: manifestURL) == manifestBytes)
+        #expect(try Data(contentsOf: transcriptURL) == transcriptBytes)
+        #expect(try await repo.loadRecording(id: id)?.hasLocalAudio == false)
+        #expect(try await repo.updateTitle(id: id, title: nil) == trashed)
+
+        let missingID = UUID()
+        await #expect(throws: RecordingRepositoryError.recordingNotFound(missingID)) {
+            try await repo.removeLocalAudio(id: missingID)
+        }
+        await #expect(throws: RecordingRepositoryError.recordingNotFound(missingID)) {
+            try await repo.updateTitle(id: missingID, title: "Missing")
+        }
+        try await repo.purgeToTombstone(id: id, at: now)
+        await #expect(throws: RecordingRepositoryError.recordingNotLive(id)) {
+            try await repo.updateTitle(id: id, title: "Deleted")
+        }
+    }
+
+    @Test("Trash expiration excludes live recordings, tombstones, and the exact cutoff")
+    func expiredTrash() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = FileRecordingRepository(rootURL: root)
+        let now = Date(timeIntervalSince1970: 1_796_060_000)
+        let cutoff = now.addingTimeInterval(-30 * 24 * 60 * 60)
+
+        func saveManifest(trashedAt: Date?) async throws -> RecordingManifest {
+            let manifest = RecordingManifest(
+                id: UUID(), createdAt: cutoff, sourceDevice: .iPhone, audioFilename: "audio.aac",
+                durationMs: 2_000, audioByteCount: 3, audioSHA256: AudioDigest.sha256Hex(data: Data([1, 2, 3])),
+                trashedAt: trashedAt
+            )
+            try await repo.saveManifestOnly(manifest)
+            return manifest
+        }
+
+        let expired = try await saveManifest(trashedAt: cutoff.addingTimeInterval(-1))
+        let atCutoff = try await saveManifest(trashedAt: cutoff)
+        _ = try await saveManifest(trashedAt: now.addingTimeInterval(-1))
+        _ = try await saveManifest(trashedAt: nil)
+        let purged = try await saveManifest(trashedAt: cutoff.addingTimeInterval(-2))
+        try await repo.purgeToTombstone(id: purged.id, at: now)
+
+        #expect(try await repo.expiredTrashedRecordings(now: now).map(\.id) == [expired.id])
+        let customRetention = try await repo.expiredTrashedRecordings(retentionInterval: 60, now: now)
+        #expect(Set(customRetention.map(\.id)) == [expired.id, atCutoff.id])
+    }
 }
