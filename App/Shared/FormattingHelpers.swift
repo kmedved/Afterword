@@ -46,10 +46,9 @@ enum AfterwordFormatters {
     static func deliveryLabel(for state: WatchOutboxItem.DeliveryState) -> String {
         switch state {
         case .savedOnWatch: return "Saved on Watch"
-        case .transferQueued: return "Syncing to iPhone…"
-        case .delivered: return "Delivered · Awaiting Receipt"
-        case .confirmedByPhone: return "Confirmed by iPhone"
-        case .reclaimed: return "Synced to iPhone"
+        case .transferQueued: return "Sending to iPhone…"
+        case .delivered: return "Confirming…"
+        case .confirmedByPhone, .reclaimed: return "Sent to iPhone"
         }
     }
 

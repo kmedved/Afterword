@@ -2,7 +2,16 @@
 import AfterwordCore
 import SwiftUI
 
-private let libraryTint = Color(red: 0.03, green: 0.46, blue: 0.43)
+private let libraryTint = Color(uiColor: UIColor { traits in
+    traits.userInterfaceStyle == .dark
+        ? UIColor(red: 0.34, green: 0.85, blue: 0.80, alpha: 1.0)
+        : UIColor(red: 0.03, green: 0.45, blue: 0.42, alpha: 1.0)
+})
+private let libraryButtonFill = Color(uiColor: UIColor { traits in
+    traits.userInterfaceStyle == .dark
+        ? UIColor(red: 0.07, green: 0.50, blue: 0.47, alpha: 1.0)
+        : UIColor(red: 0.03, green: 0.46, blue: 0.43, alpha: 1.0)
+})
 private let recordTint = Color(red: 0.78, green: 0.14, blue: 0.20)
 
 struct iPhoneRootView: View {
@@ -198,13 +207,17 @@ private struct PhoneRecordingRow: View {
                     .font(.headline)
                     .foregroundStyle(.primary)
                 ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
                         date.fixedSize()
+                        endReasonBadge
                         Spacer(minLength: 8)
                         duration.fixedSize()
                     }
                     VStack(alignment: .leading, spacing: 4) {
-                        date
+                        HStack(spacing: 6) {
+                            date
+                            endReasonBadge
+                        }
                         duration
                     }
                 }
@@ -214,7 +227,7 @@ private struct PhoneRecordingRow: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
-                } else if !isDownloading {
+                } else if !isDownloading && !manifest.isTrashed {
                     PhoneTag(status.label, symbol: "text.bubble")
                 }
 
@@ -232,6 +245,27 @@ private struct PhoneRecordingRow: View {
             }
         }
         .padding(.vertical, 8)
+    }
+
+    @ViewBuilder
+    private var endReasonBadge: some View {
+        if manifest.endReason == .interrupted {
+            HStack(spacing: 3) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                Text("Interrupted")
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.orange)
+            .fixedSize()
+        } else if manifest.endReason == .recovered {
+            HStack(spacing: 3) {
+                Image(systemName: "arrow.counterclockwise")
+                Text("Recovered")
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.orange)
+            .fixedSize()
+        }
     }
 
     private var date: some View {
@@ -256,9 +290,9 @@ private struct PhoneRecordingRow: View {
             .font(.caption)
             .foregroundStyle(.secondary)
         } else if recording.hasLocalAudio {
-            PhoneTag("On iPhone", symbol: "checkmark.circle", tint: libraryTint)
+            PhoneTag("Audio on iPhone", symbol: "checkmark.circle", tint: libraryTint)
         } else {
-            PhoneTag("iCloud", symbol: "icloud", tint: .indigo)
+            PhoneTag("Audio in iCloud", symbol: "icloud", tint: .indigo)
         }
     }
 
@@ -766,6 +800,7 @@ private struct PhoneAudioPlayer: View {
                     .frame(width: 32, height: 32)
             }
             .buttonStyle(.borderedProminent)
+            .tint(libraryButtonFill)
             .buttonBorderShape(.circle)
             .accessibilityLabel(isPlaying ? "Pause" : "Play")
 
@@ -782,16 +817,31 @@ private struct PhoneAudioPlayer: View {
 
     private var speedButton: some View {
         let label = playback.playbackRate.formatted(.number.precision(.fractionLength(1...2))) + "×"
-        return Button {
-            let index = rates.firstIndex(of: playback.playbackRate) ?? -1
-            playback.setPlaybackRate(rates[(index + 1) % rates.count])
+        return Menu {
+            ForEach(rates, id: \.self) { rate in
+                Button {
+                    playback.setPlaybackRate(rate)
+                } label: {
+                    let rateLabel = rate.formatted(.number.precision(.fractionLength(1...2))) + "×"
+                    if abs(playback.playbackRate - rate) < 0.01 {
+                        Label(rateLabel, systemImage: "checkmark")
+                    } else {
+                        Text(rateLabel)
+                    }
+                }
+            }
         } label: {
-            Text(label)
-                .font(.subheadline.monospacedDigit().weight(.semibold))
-                .frame(minHeight: 28)
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .foregroundStyle(libraryTint)
+            .background(libraryTint.opacity(0.14), in: Capsule())
         }
-        .buttonStyle(.bordered)
-        .buttonBorderShape(.capsule)
         .accessibilityLabel("Playback speed")
         .accessibilityValue(label)
     }
@@ -810,11 +860,12 @@ private struct PhoneAudioPlayer: View {
             Button {
                 Task { await store.ensureLocalAudioDownloaded(for: recording.id) }
             } label: {
-                Label("Download Audio", systemImage: "arrow.down.circle")
+                Label("Download from iCloud", systemImage: "arrow.down.circle")
                     .font(.subheadline.weight(.semibold))
-                    .frame(minHeight: 28)
+                    .frame(minHeight: 32)
             }
             .buttonStyle(.borderedProminent)
+            .tint(libraryButtonFill)
             .buttonBorderShape(.capsule)
         }
     }
@@ -872,7 +923,7 @@ private struct PhoneSettingsView: View {
                         Text("1 GB").tag(1_024)
                         Text("2 GB").tag(2_048)
                     }
-                    Button("Clear Evictable Cache", systemImage: "trash") {
+                    Button("Remove Downloaded Audio", systemImage: "trash") {
                         isClearingCache = true
                         Task {
                             await store.clearEvictableAudioCache()
@@ -883,7 +934,7 @@ private struct PhoneSettingsView: View {
                 } header: {
                     Text("Local Audio Cache")
                 } footer: {
-                    Text("Recordings that haven’t uploaded to iCloud stay on this iPhone. Cache limit changes take effect after relaunch.")
+                    Text("Recordings that haven’t uploaded to iCloud stay on this iPhone. Changing the cache limit applies immediately.")
                 }
 
                 Section("Diagnostics") {

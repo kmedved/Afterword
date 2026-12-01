@@ -31,7 +31,8 @@ final class TranscriptionCoordinator: ObservableObject {
     nonisolated(unsafe) private var activeCancel: (() -> Void)?
     private var activeTaskAttemptID: UUID?
     private var workerLoopRunning = false
-    nonisolated(unsafe) private var terminateObserver: NSObjectProtocol?
+    private var needsAnotherDrain = false
+    private var isTerminating = false
 
     init(
         repository: FileRecordingRepository,
@@ -47,23 +48,9 @@ final class TranscriptionCoordinator: ObservableObject {
         self.log = log
         self.onTranscriptSaved = onTranscriptSaved
         self.onQueueChanged = onQueueChanged
-
-        terminateObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor in
-                await self.handleGracefulTermination()
-            }
-        }
     }
 
     deinit {
-        if let terminateObserver {
-            NotificationCenter.default.removeObserver(terminateObserver)
-        }
         activeCancel?()
     }
 
@@ -75,28 +62,32 @@ final class TranscriptionCoordinator: ObservableObject {
         } catch {
             log.error("Failed recovering transcription queue: \(error)")
         }
-        await refreshEngines()
+        await refreshEngines(discoverModels: true)
         await refreshPublishedQueueState()
         scheduleDrain()
     }
 
-    func refreshEngines() async {
+    func refreshEngines(discoverModels: Bool = true) async {
         let appleSpeech = AppleSpeechTranscriptionEngine()
         let runner = ProcessCommandRunner()
         let mwExecutable = CommandLineTranscriptionEngine.macWhisperDefaultExecutableURL
         let mwAvailable = await runner.isExecutableAvailable(at: mwExecutable)
         macWhisperInstalled = mwAvailable
 
-        if mwAvailable {
-            let discovery = MacWhisperModelDiscovery(executableURL: mwExecutable, runner: runner)
-            do {
-                macWhisperModels = try await discovery.installedModels()
-                log.info("Discovered \(macWhisperModels.count) MacWhisper local models")
-            } catch {
-                log.warning("Could not list MacWhisper models: \(error.localizedDescription)")
+        if discoverModels {
+            if mwAvailable {
+                let discovery = MacWhisperModelDiscovery(executableURL: mwExecutable, runner: runner)
+                do {
+                    macWhisperModels = try await discovery.installedModels()
+                    log.info("Discovered \(macWhisperModels.count) MacWhisper local models")
+                } catch {
+                    log.warning("Could not list MacWhisper models: \(error.localizedDescription)")
+                    macWhisperModels = []
+                }
+            } else {
                 macWhisperModels = []
             }
-        } else {
+        } else if !mwAvailable {
             macWhisperModels = []
         }
 
@@ -123,7 +114,7 @@ final class TranscriptionCoordinator: ObservableObject {
         engineID: String,
         localeIdentifier: String? = nil
     ) async {
-        await refreshEngines()
+        await refreshEngines(discoverModels: false)
         do {
             try await queue.requestRetry(
                 recordingId: recordingID,
@@ -155,6 +146,8 @@ final class TranscriptionCoordinator: ObservableObject {
     }
 
     func scheduleDrain() {
+        guard !isTerminating else { return }
+        needsAnotherDrain = true
         guard !workerLoopRunning else { return }
         workerLoopRunning = true
         isWorkerRunning = true
@@ -162,6 +155,19 @@ final class TranscriptionCoordinator: ObservableObject {
             guard let self else { return }
             await self.drainLoop()
         }
+    }
+
+    var hasActiveWorkForTermination: Bool {
+        activeAttempt != nil || activeCancel != nil
+    }
+
+    func prepareForGracefulTermination() async {
+        isTerminating = true
+        activeCancel?()
+        activeCancel = nil
+        activeTaskAttemptID = nil
+        try? await queue.releaseActiveAttemptForGracefulShutdown()
+        activeAttempt = nil
     }
 
     func failure(for recordingID: UUID, engineID: String? = nil) -> TranscriptionFailureRecord? {
@@ -178,100 +184,97 @@ final class TranscriptionCoordinator: ObservableObject {
             activeAttempt = nil
         }
 
-        while !Task.isCancelled {
-            await refreshEngines()
-            do {
-                let recordings = try await repository.listRecordings(includeTrashed: false, includeTombstones: false)
-                let defaultID = settings.defaultEngineID
-                guard let attempt = try await queue.nextAttempt(
-                    from: recordings,
-                    defaultEngineID: defaultID,
-                    includeAutomatic: settings.autoTranscribeOnThisMac
-                ) else {
-                    break
-                }
-
-                activeAttempt = attempt
-                await refreshPublishedQueueState()
-                await onQueueChanged()
-
-                // Per-job userInitiated assertion: prevents App Nap AND short AC idle sleep while active,
-                // then lets the Mac sleep normally as soon as the job ends.
-                let activity = ProcessInfo.processInfo.beginActivity(
-                    options: [.userInitiated],
-                    reason: "Transcribing Afterword recording \(attempt.key.recordingId.uuidString)"
-                )
-                defer { ProcessInfo.processInfo.endActivity(activity) }
-
-                let jobTask = Task<Transcript, Error> {
-                    let engine = try await self.registry.resolveEngine(requestedID: attempt.key.engineId)
-                    let locale = attempt.localeIdentifier.map(Locale.init(identifier:)) ?? self.settings.effectiveLocale
-                    return try await engine.transcribe(
-                        recordingId: attempt.key.recordingId,
-                        audioURL: attempt.audioURL,
-                        locale: locale
-                    )
-                }
-
-                activeCancel = { jobTask.cancel() }
-                activeTaskAttemptID = attempt.attemptId
-
-                let result = await jobTask.result
-                activeCancel = nil
-                activeTaskAttemptID = nil
-
-                // Attempt fencing: discard result if recording was trashed/purged or replaced.
-                guard await queue.activeAttempt()?.attemptId == attempt.attemptId else {
-                    log.info("Discarded stale transcription completion for \(attempt.key.recordingId)")
-                    await refreshPublishedQueueState()
-                    continue
-                }
-
-                switch result {
-                case .success(let transcript):
-                    do {
-                        try await repository.saveTranscript(transcript)
-                        _ = try await queue.markCompleted(attemptId: attempt.attemptId)
-                        log.info("Completed transcription for \(transcript.recordingId) via \(transcript.engine) (\(transcript.segments.count) segments)")
-                        await refreshPublishedQueueState()
-                        await onTranscriptSaved(transcript.recordingId, transcript.engine)
-                    } catch {
-                        _ = try? await queue.markFailed(
-                            attemptId: attempt.attemptId,
-                            kind: .failed,
-                            message: error.localizedDescription
-                        )
-                        log.error("Failed saving transcript for \(attempt.key.recordingId): \(error)")
+        while needsAnotherDrain && !Task.isCancelled && !isTerminating {
+            needsAnotherDrain = false
+            while !Task.isCancelled && !isTerminating {
+                await refreshEngines(discoverModels: false)
+                do {
+                    let recordings = try await repository.listRecordings(includeTrashed: false, includeTombstones: false)
+                    let defaultID = settings.defaultEngineID
+                    guard let attempt = try await queue.nextAttempt(
+                        from: recordings,
+                        defaultEngineID: defaultID,
+                        includeAutomatic: settings.autoTranscribeOnThisMac
+                    ) else {
+                        break
                     }
 
-                case .failure(let error):
-                    if error is CancellationError || (error as? TranscriptionError) == .cancelled {
-                        log.info("Transcription attempt \(attempt.attemptId) cancelled")
-                    } else {
-                        let (kind, message) = Self.classifyFailure(error)
-                        _ = try? await queue.markFailed(
-                            attemptId: attempt.attemptId,
-                            kind: kind,
-                            message: message
-                        )
-                        log.warning("Transcription failed for \(attempt.key.recordingId) (\(kind.rawValue)): \(message)")
-                    }
+                    activeAttempt = attempt
                     await refreshPublishedQueueState()
                     await onQueueChanged()
+
+                    // Per-job userInitiated assertion: prevents App Nap AND short AC idle sleep while active,
+                    // then lets the Mac sleep normally as soon as the job ends.
+                    let activity = ProcessInfo.processInfo.beginActivity(
+                        options: [.userInitiated],
+                        reason: "Transcribing Afterword recording \(attempt.key.recordingId.uuidString)"
+                    )
+                    defer { ProcessInfo.processInfo.endActivity(activity) }
+
+                    let jobTask = Task<Transcript, Error> {
+                        let engine = try await self.registry.resolveEngine(requestedID: attempt.key.engineId)
+                        let locale = attempt.localeIdentifier.map(Locale.init(identifier:)) ?? self.settings.effectiveLocale
+                        return try await engine.transcribe(
+                            recordingId: attempt.key.recordingId,
+                            audioURL: attempt.audioURL,
+                            locale: locale
+                        )
+                    }
+
+                    activeCancel = { jobTask.cancel() }
+                    activeTaskAttemptID = attempt.attemptId
+
+                    let result = await jobTask.result
+                    activeCancel = nil
+                    activeTaskAttemptID = nil
+
+                    // Attempt fencing: discard result if recording was trashed/purged or replaced.
+                    guard await queue.activeAttempt()?.attemptId == attempt.attemptId else {
+                        log.info("Discarded stale transcription completion for \(attempt.key.recordingId)")
+                        await refreshPublishedQueueState()
+                        continue
+                    }
+
+                    switch result {
+                    case .success(let transcript):
+                        do {
+                            try await repository.saveTranscript(transcript)
+                            _ = try await queue.markCompleted(attemptId: attempt.attemptId)
+                            log.info("Completed transcription for \(transcript.recordingId) via \(transcript.engine) (\(transcript.segments.count) segments)")
+                            await refreshPublishedQueueState()
+                            await onTranscriptSaved(transcript.recordingId, transcript.engine)
+                        } catch {
+                            _ = try? await queue.markFailed(
+                                attemptId: attempt.attemptId,
+                                kind: .failed,
+                                message: error.localizedDescription
+                            )
+                            log.error("Failed saving transcript for \(attempt.key.recordingId): \(error)")
+                        }
+
+                    case .failure(let error):
+                        if error is CancellationError || (error as? TranscriptionError) == .cancelled {
+                            log.info("Transcription attempt \(attempt.attemptId) cancelled")
+                        } else {
+                            let (kind, message) = Self.classifyFailure(error)
+                            _ = try? await queue.markFailed(
+                                attemptId: attempt.attemptId,
+                                kind: kind,
+                                message: message
+                            )
+                            log.warning("Transcription failed for \(attempt.key.recordingId) (\(kind.rawValue)): \(message)")
+                        }
+                        await refreshPublishedQueueState()
+                        await onQueueChanged()
+                    }
+                } catch {
+                    log.error("Transcription queue loop error: \(error)")
+                    break
                 }
-            } catch {
-                log.error("Transcription queue loop error: \(error)")
-                break
             }
         }
         await refreshPublishedQueueState()
         await onQueueChanged()
-    }
-
-    private func handleGracefulTermination() async {
-        activeCancel?()
-        activeCancel = nil
-        try? await queue.releaseActiveAttemptForGracefulShutdown()
     }
 
     private func refreshPublishedQueueState() async {

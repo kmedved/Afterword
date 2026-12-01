@@ -123,13 +123,21 @@ struct WatchRootView: View {
         Button {
             page = .outbox
         } label: {
-            Label(waitingCount == 0 ? "All synced" : "\(waitingCount) waiting",
-                  systemImage: waitingCount == 0 ? "checkmark.circle.fill" : "arrow.up.circle")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(waitingCount == 0 ? .green : waitingTint)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.white.opacity(0.11), in: Capsule())
+            HStack(spacing: 5) {
+                Image(systemName: waitingCount == 0 ? "checkmark.circle.fill" : "arrow.up.circle")
+                    .foregroundStyle(waitingCount == 0 ? .green : waitingTint)
+                Text(waitingCount == 0 ? "Outbox · All sent" : "Outbox · \(waitingCount) waiting")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 40)
+            .background(.white.opacity(0.14), in: Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityHint("Opens the Watch outbox")

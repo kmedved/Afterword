@@ -761,29 +761,27 @@ private struct MacRecordingDetailView: View {
     @ViewBuilder
     private var headerActions: some View {
         HStack(spacing: 8) {
-            ControlGroup {
+            Menu {
                 Button {
                     copy(.plain)
                 } label: {
-                    Label(
-                        copied == .plain ? "Copied" : "Copy Text",
-                        systemImage: copied == .plain ? "checkmark" : "doc.on.doc"
-                    )
+                    Label("Plain Text", systemImage: "doc.on.doc")
                 }
-                .help("Copy transcript as plain text")
                 Button {
                     copy(.timestamped)
                 } label: {
-                    Label(
-                        copied == .timestamped ? "Copied" : "Copy with Timestamps",
-                        systemImage: copied == .timestamped ? "checkmark" : "clock"
-                    )
+                    Label("With Timestamps", systemImage: "clock")
                 }
-                .help("Copy transcript with timestamps")
+            } label: {
+                Label(
+                    copied != nil ? "Copied" : "Copy Transcript",
+                    systemImage: copied != nil ? "checkmark" : "doc.on.doc"
+                )
             }
-            .labelStyle(.titleAndIcon)
+            .menuStyle(.borderedButton)
             .fixedSize()
             .disabled(selectedTranscript == nil)
+            .help("Copy transcript as plain text or with timestamps")
             .animation(.snappy(duration: 0.2), value: copied)
 
             if isTrash {

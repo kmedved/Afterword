@@ -288,7 +288,7 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
         }
         try? fileManager.removeItem(at: cafURL)
 
-        // Priority 3: AVAudioEngine input tap -> ADTS `.aac` via AVAudioFile
+        // Priority 3: AVAudioEngine input tap -> converted to file.processingFormat -> ADTS `.aac`
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
@@ -298,11 +298,45 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
         let file = try AVAudioFile(
             forWriting: adtsURL,
             settings: AudioCaptureConfiguration.voiceDefault.avAudioRecorderAACSettings(),
-            commonFormat: inputFormat.commonFormat,
-            interleaved: inputFormat.isInterleaved
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
         )
+        let targetFormat = file.processingFormat
+        let converter = AVAudioConverter(from: inputFormat, to: targetFormat)
+        let tapLog = self.log
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { buffer, _ in
-            try? file.write(from: buffer)
+            do {
+                if inputFormat.sampleRate == targetFormat.sampleRate,
+                   inputFormat.channelCount == targetFormat.channelCount,
+                   inputFormat.commonFormat == targetFormat.commonFormat,
+                   inputFormat.isInterleaved == targetFormat.isInterleaved {
+                    try file.write(from: buffer)
+                } else if let converter {
+                    let ratio = targetFormat.sampleRate / inputFormat.sampleRate
+                    let capacity = max(1, AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 64)
+                    guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
+                    var didProvide = false
+                    var convertError: NSError?
+                    let status = converter.convert(to: converted, error: &convertError) { _, outStatus in
+                        if didProvide {
+                            outStatus.pointee = .noDataNow
+                            return nil
+                        }
+                        didProvide = true
+                        outStatus.pointee = .haveData
+                        return buffer
+                    }
+                    if let convertError {
+                        tapLog.error("AVAudioEngine conversion error: \(convertError.localizedDescription)")
+                        return
+                    }
+                    if status != .error, converted.frameLength > 0 {
+                        try file.write(from: converted)
+                    }
+                }
+            } catch {
+                tapLog.error("AVAudioEngine tap write error: \(error.localizedDescription)")
+            }
         }
         engine.prepare()
         try engine.start()

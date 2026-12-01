@@ -42,8 +42,9 @@ final class AfterwordSettings: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        // Default OFF on fresh Macs so the user explicitly designates one always-on hub (docs/DECISIONS.md).
         if defaults.object(forKey: Keys.autoTranscribeOnThisMac) == nil {
-            self.autoTranscribeOnThisMac = true
+            self.autoTranscribeOnThisMac = false
         } else {
             self.autoTranscribeOnThisMac = defaults.bool(forKey: Keys.autoTranscribeOnThisMac)
         }

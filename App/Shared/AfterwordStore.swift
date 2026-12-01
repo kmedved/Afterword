@@ -176,7 +176,7 @@ final class AfterwordStore: ObservableObject {
         #if os(iOS) || os(macOS)
         if !DemoSeedService.shouldSeedOnLaunch {
             do {
-                cloudSync = try AfterwordCloudSync(
+                let sync = try AfterwordCloudSync(
                     role: device == .iPhone ? .phone : .mac,
                     repository: repository,
                     rootURL: rootURL.appendingPathComponent("CloudKit", isDirectory: true),
@@ -195,6 +195,9 @@ final class AfterwordStore: ObservableObject {
                         }
                     }
                 )
+                cloudSync = sync
+                // Start CKSyncEngine eagerly so silent push/background wakes process even before UI opens.
+                Task { await sync.startIfNeeded() }
             } catch {
                 log.error("Failed initializing AfterwordCloudSync: \(error)")
                 syncStatus = .error(error.localizedDescription)
@@ -259,10 +262,15 @@ final class AfterwordStore: ObservableObject {
         await refreshLibrary()
         #if os(macOS)
         await transcription?.startup()
-        await purgeExpiredTrashIfNeeded()
         #endif
         if !DemoSeedService.shouldSeedOnLaunch {
-            await syncNow()
+            let syncedLive = await syncNow()
+            #if os(macOS)
+            // Only auto-purge 30-day expired Trash AFTER a fresh CloudKit fetch AND only on the designated hub Mac.
+            if syncedLive && settings.autoTranscribeOnThisMac {
+                await purgeExpiredTrashIfNeeded()
+            }
+            #endif
         }
         #endif
     }
@@ -317,6 +325,10 @@ final class AfterwordStore: ObservableObject {
         capture.cleanupDraftDirectory(clip.draftDirectoryURL)
         #else
         _ = try await repository.saveRecording(manifest: clip.manifest, audioSourceURL: clip.audioURL)
+        if !DemoSeedService.shouldSeedOnLaunch {
+            // Persist upload intent BEFORE deleting the draft directory so a crash never strands audio.
+            await cloudSync?.recordLocalUploadIntent(id: clip.manifest.id)
+        }
         capture.cleanupDraftDirectory(clip.draftDirectoryURL)
         await refreshLibrary()
         #if os(macOS)
@@ -376,9 +388,11 @@ final class AfterwordStore: ObservableObject {
         }
     }
 
-    func syncNow() async {
-        await cloudSync?.syncNow(sendOnly: false)
+    @discardableResult
+    func syncNow() async -> Bool {
+        let succeeded = await cloudSync?.syncNow(sendOnly: false) ?? false
         await refreshLibrary()
+        return succeeded
     }
 
     func status(for recording: StoredRecording) -> RecordingStatus {
@@ -527,11 +541,12 @@ final class AfterwordStore: ObservableObject {
 
     func trashRecording(id: UUID) async {
         playback.stopIfPlaying(recordingID: id)
-        #if os(macOS)
-        await transcription?.handleRecordingRemoved(recordingID: id)
-        #endif
         do {
+            // Persist Trash state BEFORE cancelling the Mac queue so the drain loop can never pick it up again.
             _ = try await repository.trashRecording(id: id)
+            #if os(macOS)
+            await transcription?.handleRecordingRemoved(recordingID: id)
+            #endif
             await refreshLibrary()
             if !DemoSeedService.shouldSeedOnLaunch {
                 await cloudSync?.markManifestUpdated(id: id)
@@ -556,20 +571,25 @@ final class AfterwordStore: ObservableObject {
         }
     }
 
-    func deletePermanently(id: UUID) async {
+    func deletePermanently(id: UUID, isAutoExpiry: Bool = false) async {
         playback.stopIfPlaying(recordingID: id)
-        #if os(macOS)
-        await transcription?.handleRecordingRemoved(recordingID: id)
-        #endif
         if DemoSeedService.shouldSeedOnLaunch || cloudSync == nil {
             _ = try? await repository.purgeToTombstone(id: id)
+            #if os(macOS)
+            await transcription?.handleRecordingRemoved(recordingID: id)
+            #endif
             await refreshLibrary()
             return
         }
-        // Ensure locally trashed first so it immediately leaves the live library even if offline.
-        _ = try? await repository.trashRecording(id: id)
-        // Mac ordered purge: confirms `deletedAt` on server BEFORE deleting AudioFile/Transcripts and local files.
-        await cloudSync?.requestPermanentPurge(recordingID: id)
+        // For explicit user Delete Now, ensure locally trashed first (never bump trashedModifiedAt for auto-expiry!).
+        if !isAutoExpiry {
+            _ = try? await repository.trashRecording(id: id)
+        }
+        #if os(macOS)
+        await transcription?.handleRecordingRemoved(recordingID: id)
+        #endif
+        // Ordered purge: confirms `deletedAt` on server BEFORE deleting AudioFile/Transcripts and local files.
+        await cloudSync?.requestPermanentPurge(recordingID: id, isAutoExpiry: isAutoExpiry)
         await refreshLibrary()
     }
 
@@ -599,10 +619,11 @@ final class AfterwordStore: ObservableObject {
     }
 
     private func purgeExpiredTrashIfNeeded() async {
+        guard settings.autoTranscribeOnThisMac else { return }
         guard let expired = try? await repository.expiredTrashedRecordings() else { return }
         for item in expired {
             log.info("Auto-purging 30-day expired recording \(item.id)")
-            await deletePermanently(id: item.id)
+            await deletePermanently(id: item.id, isAutoExpiry: true)
         }
     }
     #endif

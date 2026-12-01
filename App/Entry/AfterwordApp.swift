@@ -97,13 +97,27 @@ final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
         }
         Task { @MainActor in
             await AfterwordStore.shared.performLaunchRecovery()
+            #if DEBUG
             await MacSnapshotExporter.exportIfRequested(store: AfterwordStore.shared)
+            #endif
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let coordinator = AfterwordStore.shared.transcription,
+              coordinator.hasActiveWorkForTermination else {
+            return .terminateNow
+        }
+        Task { @MainActor in
+            await coordinator.prepareForGracefulTermination()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }
 
-/// Optional CLI-only snapshot exporter (`--snapshot-dir <path>`) used for automated visual UI verification
-/// of the live macOS views without requiring macOS Screen Recording permissions.
+#if DEBUG
+/// Optional CLI-only snapshot exporter (`--snapshot-dir <path>`) used for automated visual UI verification.
 @MainActor
 private enum MacSnapshotExporter {
     static func exportIfRequested(store: AfterwordStore) async {
@@ -175,4 +189,5 @@ private enum MacSnapshotExporter {
         }
     }
 }
+#endif
 #endif
