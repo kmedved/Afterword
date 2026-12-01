@@ -55,6 +55,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         var knownTranscriptNames: [UUID: Set<String>] = [:]
         var pendingStrayDeletes: Set<String> = [] // "<zoneName>|<recordName>"
         var quarantinedRecords: Set<String> = []
+        /// Set when the user deleted Afterword's iCloud data (zone `.purged`). Persisted so a relaunch never
+        /// silently recreates zones and re-uploads everything; cleared only by `resumeAfterUserPurge()`.
+        var isPausedForUserPurge: Bool = false
+        /// Fetched records whose local apply failed transiently (disk/I-O), keyed "<zoneName>|<recordName>"
+        /// with an attempt count. Re-fetched directly after each sync pass instead of being lost forever
+        /// once the change token advances.
+        var pendingRefetches: [String: Int] = [:]
 
         init() {}
 
@@ -72,6 +79,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             knownTranscriptNames = try c.decodeIfPresent([UUID: Set<String>].self, forKey: .knownTranscriptNames) ?? [:]
             pendingStrayDeletes = try c.decodeIfPresent(Set<String>.self, forKey: .pendingStrayDeletes) ?? []
             quarantinedRecords = try c.decodeIfPresent(Set<String>.self, forKey: .quarantinedRecords) ?? []
+            isPausedForUserPurge = try c.decodeIfPresent(Bool.self, forKey: .isPausedForUserPurge) ?? false
+            pendingRefetches = try c.decodeIfPresent([String: Int].self, forKey: .pendingRefetches) ?? [:]
         }
     }
 
@@ -118,6 +127,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try fm.createDirectory(at: serverRecordsDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        // Staging holds transient CloudKit asset copies (up to full audio files): never back them up.
+        var stagingValues = URLResourceValues()
+        stagingValues.isExcludedFromBackup = true
+        var mutableStagingDir = stagingDir
+        try? mutableStagingDir.setResourceValues(stagingValues)
 
         let stateURL = rootURL.appendingPathComponent("SyncState.json")
         if fm.fileExists(atPath: stateURL.path) {
@@ -134,7 +148,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         } else {
             self.state = DurableSyncState()
         }
+        self.paused = state.isPausedForUserPurge
     }
+
+    private static let maxRefetchAttempts = 5
 
     private var stateURL: URL { rootURL.appendingPathComponent("SyncState.json") }
     private var fetchZones: [CKRecordZone.ID] {
@@ -155,6 +172,35 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     func isAudioUploadPending(recordingID: UUID) -> Bool {
         state.pendingAudioUploads.contains(recordingID)
+    }
+
+    func isPausedAfterUserPurge() -> Bool {
+        state.isPausedForUserPurge
+    }
+
+    /// Explicit user choice after deleting Afterword's iCloud data elsewhere: recreate the zones and
+    /// re-upload this device's local library (including tombstones, so deletions stay fenced).
+    func resumeAfterUserPurge() async {
+        guard state.isPausedForUserPurge else { return }
+        log.warning("User resumed CloudKit sync after iCloud data purge; re-seeding zones from local library")
+        state.isPausedForUserPurge = false
+        paused = false
+        state.createdZones.removeAll()
+        state.confirmedAudioUploads.removeAll()
+        state.pendingRefetches.removeAll()
+        clearServerRecordCache()
+        if let recordings = try? await repository.listRecordings(includeTrashed: true, includeTombstones: true) {
+            for rec in recordings {
+                state.dirtyRecordings.insert(rec.id)
+            }
+        }
+        await reconcileUnsyncedLocalData(includeTombstones: true)
+        persistState()
+        onStatusChanged(.idle)
+        if let engine {
+            enqueuePendingChanges(on: engine)
+        }
+        _ = await syncNow(sendOnly: false)
     }
 
     /// Starts `CKSyncEngine` eagerly (including during silent push/background launches) and
@@ -361,7 +407,12 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         var didCompleteLivePass = false
         repeat {
             needsAnotherSyncPass = false
-            guard !paused else { return didCompleteLivePass }
+            guard !paused else {
+                if state.isPausedForUserPurge {
+                    onStatusChanged(.error("iCloud data was deleted; sync is paused to protect local recordings."))
+                }
+                return didCompleteLivePass
+            }
             onStatusChanged(.syncing)
             do {
                 let status = try await container.accountStatus()
@@ -380,21 +431,30 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
                 // Multi-pass send loop: ensures `Recording` -> `AudioFile` (and Mac purge step 1 -> step 2)
                 // can complete inside the same iPhone background task lease.
+                // Progress is judged by identity, not counts: a confirmed `Recording` that unlocks its
+                // `AudioFile` keeps the pending count at 1 yet is real progress.
                 var passes = 0
                 while passes < 4 && !paused {
                     passes += 1
-                    let pendingBefore = engine.state.pendingRecordZoneChanges.count + engine.state.pendingDatabaseChanges.count
-                    guard pendingBefore > 0 else { break }
+                    let recordsBefore = Set(engine.state.pendingRecordZoneChanges)
+                    let databaseBefore = engine.state.pendingDatabaseChanges.count
+                    guard !recordsBefore.isEmpty || databaseBefore > 0 else { break }
                     try await engine.sendChanges()
                     enqueuePendingChanges(on: engine)
-                    let pendingAfter = engine.state.pendingRecordZoneChanges.count + engine.state.pendingDatabaseChanges.count
-                    if pendingAfter == 0 || pendingAfter >= pendingBefore {
+                    let recordsAfter = Set(engine.state.pendingRecordZoneChanges)
+                    let databaseAfter = engine.state.pendingDatabaseChanges.count
+                    if recordsAfter.isEmpty && databaseAfter == 0 {
+                        break
+                    }
+                    let completedSomething = !recordsBefore.isSubset(of: recordsAfter) || databaseAfter < databaseBefore
+                    if !completedSomething {
                         break
                     }
                 }
 
                 if !sendOnly && !paused {
                     try await engine.fetchChanges(.init(scope: .zoneIDs(fetchZones)))
+                    await retryPendingRefetches(on: engine)
                 }
 
                 if !paused {
@@ -441,15 +501,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 didMutate = true
             }
 
-            if role == .mac {
-                for transcript in rec.transcriptsByEngine.values {
-                    let safeEngine = RecordingStoreLayout.sanitizeEngineKey(transcript.engine)
-                    let txID = CloudKitSchema.RecordKind.transcript(recordingID: rec.id, engineKey: safeEngine).recordID
-                    if !hasCachedServerRecord(txID) {
-                        state.dirtyTranscriptKeys.insert("\(rec.id.uuidString.lowercased())|\(safeEngine)")
-                        state.knownTranscriptNames[rec.id, default: []].insert(txID.recordName)
-                        didMutate = true
-                    }
+            // Both Mac and iPhone transcribe (and rename speakers) locally, so either may hold an unsent transcript.
+            for transcript in rec.transcriptsByEngine.values {
+                let safeEngine = RecordingStoreLayout.sanitizeEngineKey(transcript.engine)
+                let txID = CloudKitSchema.RecordKind.transcript(recordingID: rec.id, engineKey: safeEngine).recordID
+                if !hasCachedServerRecord(txID) {
+                    state.dirtyTranscriptKeys.insert("\(rec.id.uuidString.lowercased())|\(safeEngine)")
+                    state.knownTranscriptNames[rec.id, default: []].insert(txID.recordName)
+                    didMutate = true
                 }
             }
         }
@@ -670,6 +729,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             for deletion in result.deletions {
                 if deletion.reason == .purged {
                     paused = true
+                    state.isPausedForUserPurge = true
                     onStatusChanged(.error("iCloud data was purged; sync paused to protect local recordings."))
                     log.warning("CloudKit zone \(deletion.zoneID.zoneName) was purged by user; pausing sync")
                 } else {
@@ -699,21 +759,28 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         case .fetchedRecordZoneChanges(let result):
             var changed = false
             for modification in result.modifications {
+                let recordID = modification.record.recordID
                 do {
                     try await acceptFetchedRecord(modification.record, syncEngine: syncEngine)
+                    state.pendingRefetches.removeValue(forKey: Self.refetchToken(recordID))
                     changed = true
                 } catch {
-                    // Quarantine single bad record so the checkpoint still advances.
-                    let name = modification.record.recordID.recordName
-                    state.quarantinedRecords.insert(name)
-                    log.error("Quarantined malformed CloudKit record \(name): \(error)")
+                    handleAcceptFailure(error, recordID: recordID)
                 }
             }
             for deletion in result.deletions {
                 if case .recording(let id) = CloudKitSchema.RecordKind(recordID: deletion.recordID) {
-                    log.warning("Unexpected server deletion of Recording \(id); tombstoning locally")
-                    _ = try? await repository.purgeToTombstone(id: id)
+                    log.warning("Unexpected server deletion of Recording \(id); tombstoning locally and re-uploading tombstone")
                     removeCachedServerRecord(deletion.recordID)
+                    if (try? await repository.purgeToTombstone(id: id)) != nil {
+                        // Re-create the server tombstone so late writers (stale devices, Watch retries via a
+                        // reinstalled iPhone) cannot resurrect this UUID (Invariant #4).
+                        state.dirtyRecordings.insert(id)
+                        state.pendingAudioUploads.remove(id)
+                        let prefix = "\(id.uuidString.lowercased())|"
+                        state.dirtyTranscriptKeys = state.dirtyTranscriptKeys.filter { !$0.hasPrefix(prefix) }
+                    }
+                    cleanupIncomingStaging(for: id)
                     changed = true
                 } else {
                     removeCachedServerRecord(deletion.recordID)
@@ -745,7 +812,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         case .signIn(let user):
             if state.accountRecordName == nil || state.accountRecordName == user.recordName {
                 state.accountRecordName = user.recordName
-                paused = false
+                // A user-initiated iCloud purge stays paused until `resumeAfterUserPurge()`.
+                paused = state.isPausedForUserPurge
                 persistState()
                 onStatusChanged(.idle)
                 log.info("CloudKit signed in with matching account; sync active")
@@ -1056,6 +1124,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             for file in files {
                 do {
                     let transcript = try CloudKitSchema.decodeTranscript(from: file, expectedRecordingID: recordingID)
+                    if let existing = stored.transcriptsByEngine[transcript.engine],
+                       existing.completedAt > transcript.completedAt {
+                        // A newer local transcript (re-transcription or speaker rename) wins; make sure it
+                        // gets pushed so the server converges on it instead of overwriting it locally.
+                        let safeEngine = RecordingStoreLayout.sanitizeEngineKey(transcript.engine)
+                        state.dirtyTranscriptKeys.insert("\(recordingID.uuidString.lowercased())|\(safeEngine)")
+                        try? fm.removeItem(at: file)
+                        log.info("Kept newer local Transcript \(recordingID) (\(transcript.engine)) over older CloudKit copy")
+                        continue
+                    }
                     try await repository.saveTranscript(transcript, allowTrashed: true)
                     try? fm.removeItem(at: file)
                     log.info("Committed CloudKit Transcript \(recordingID) (\(transcript.engine))")
@@ -1184,6 +1262,145 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             return true
         }
         return false
+    }
+
+    // MARK: - Fetched-record apply failures & direct re-fetch
+
+    private static func refetchToken(_ recordID: CKRecord.ID) -> String {
+        "\(recordID.zoneID.zoneName)|\(recordID.recordName)"
+    }
+
+    private static func isPermanentApplyError(_ error: Error) -> Bool {
+        error is CloudKitSchema.SchemaError || error is DecodingError || error is RecordingRepositoryError
+    }
+
+    /// Quarantines only malformed records; transient local failures (disk full, I/O) are queued for a
+    /// bounded number of direct re-fetches because the engine's change token has already moved past them.
+    private func handleAcceptFailure(_ error: Error, recordID: CKRecord.ID) {
+        let token = Self.refetchToken(recordID)
+        if Self.isPermanentApplyError(error) {
+            state.pendingRefetches.removeValue(forKey: token)
+            state.quarantinedRecords.insert(recordID.recordName)
+            log.error("Quarantined malformed CloudKit record \(recordID.recordName): \(error)")
+            return
+        }
+        let attempts = (state.pendingRefetches[token] ?? 0) + 1
+        if attempts > Self.maxRefetchAttempts {
+            state.pendingRefetches.removeValue(forKey: token)
+            state.quarantinedRecords.insert(recordID.recordName)
+            log.error("Giving up on CloudKit record \(recordID.recordName) after \(attempts - 1) local apply failures: \(error)")
+        } else {
+            state.pendingRefetches[token] = attempts
+            log.warning("Transient failure applying CloudKit record \(recordID.recordName) (attempt \(attempts)); will re-fetch: \(error)")
+        }
+    }
+
+    private func retryPendingRefetches(on engine: CKSyncEngine) async {
+        guard !paused, !state.pendingRefetches.isEmpty else { return }
+        let recordIDs: [CKRecord.ID] = state.pendingRefetches.keys.compactMap { token in
+            let parts = token.split(separator: "|", maxSplits: 1)
+            guard parts.count == 2 else { return nil }
+            let zoneID = CKRecordZone.ID(zoneName: String(parts[0]))
+            guard fetchZones.contains(zoneID) else { return nil }
+            return CKRecord.ID(recordName: String(parts[1]), zoneID: zoneID)
+        }
+        let invalidTokens = Set(state.pendingRefetches.keys).subtracting(recordIDs.map(Self.refetchToken))
+        for token in invalidTokens {
+            state.pendingRefetches.removeValue(forKey: token)
+        }
+        guard !recordIDs.isEmpty else {
+            persistState()
+            return
+        }
+
+        let fetched: [(CKRecord, URL?)]
+        let missing: [CKRecord.ID]
+        do {
+            (fetched, missing) = try await fetchRecordsCopyingAssets(recordIDs)
+        } catch {
+            log.warning("Direct re-fetch of \(recordIDs.count) CloudKit record(s) failed; will retry next sync: \(error)")
+            return
+        }
+
+        var changed = false
+        for missingID in missing {
+            // Deleted on the server meanwhile: nothing left to apply.
+            state.pendingRefetches.removeValue(forKey: Self.refetchToken(missingID))
+        }
+        for (record, assetCopy) in fetched {
+            defer {
+                if let assetCopy { try? FileManager.default.removeItem(at: assetCopy) }
+            }
+            do {
+                try await acceptFetchedRecord(record, syncEngine: engine)
+                state.pendingRefetches.removeValue(forKey: Self.refetchToken(record.recordID))
+                changed = true
+                log.info("Applied re-fetched CloudKit record \(record.recordID.recordName)")
+            } catch {
+                handleAcceptFailure(error, recordID: record.recordID)
+            }
+        }
+        enqueuePendingChanges(on: engine)
+        persistState()
+        if changed {
+            onLibraryChanged()
+        }
+    }
+
+    /// Fetches records directly and synchronously copies each `file` asset (CloudKit deletes its asset
+    /// files when the operation finishes) into staging, re-pointing the record's asset at the copy.
+    private func fetchRecordsCopyingAssets(_ recordIDs: [CKRecord.ID]) async throws -> ([(CKRecord, URL?)], [CKRecord.ID]) {
+        let staging = stagingDir
+        return try await withCheckedThrowingContinuation { continuation in
+            let operation = CKFetchRecordsOperation(recordIDs: recordIDs)
+            operation.qualityOfService = .utility
+            let lock = NSLock()
+            var fetched: [(CKRecord, URL?)] = []
+            var missing: [CKRecord.ID] = []
+            var firstError: Error?
+
+            operation.perRecordResultBlock = { recordID, result in
+                switch result {
+                case .success(let record):
+                    var copyURL: URL?
+                    if let assetURL = (record["file"] as? CKAsset)?.fileURL {
+                        let destination = staging.appendingPathComponent("refetch-\(UUID().uuidString)")
+                        do {
+                            try FileManager.default.copyItem(at: assetURL, to: destination)
+                            record["file"] = CKAsset(fileURL: destination)
+                            copyURL = destination
+                        } catch {
+                            lock.lock(); firstError = firstError ?? error; lock.unlock()
+                            return
+                        }
+                    }
+                    lock.lock(); fetched.append((record, copyURL)); lock.unlock()
+                case .failure(let error):
+                    if (error as? CKError)?.code == .unknownItem {
+                        lock.lock(); missing.append(recordID); lock.unlock()
+                    } else {
+                        lock.lock(); firstError = firstError ?? error; lock.unlock()
+                    }
+                }
+            }
+            operation.fetchRecordsResultBlock = { result in
+                lock.lock()
+                let records = fetched
+                let gone = missing
+                let error = firstError
+                lock.unlock()
+                if case .failure(let opError) = result, records.isEmpty, gone.isEmpty {
+                    continuation.resume(throwing: opError)
+                    return
+                }
+                if records.isEmpty, gone.isEmpty, let error {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                continuation.resume(returning: (records, gone))
+            }
+            container.privateCloudDatabase.add(operation)
+        }
     }
 
     private func persistState() {

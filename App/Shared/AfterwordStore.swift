@@ -62,6 +62,14 @@ final class AfterwordStore: ObservableObject {
 
     private var didStart = false
     private var didPerformLaunchRecovery = false
+    #if os(iOS)
+    private var isIngestingSharedInbox = false
+    #endif
+    #if os(macOS)
+    private static let lastTrashPurgeKey = "afterword.mac.lastExpiredTrashPurgeAt"
+    private var isPurgingExpiredTrash = false
+    private var trashPurgeTimer: Timer?
+    #endif
     private var cancellables: Set<AnyCancellable> = []
 
     init(rootURL: URL? = nil) {
@@ -129,7 +137,7 @@ final class AfterwordStore: ObservableObject {
                 let bytes = Int64(max(50, newLimitMB)) * 1024 * 1024
                 Task { @MainActor in
                     await self.audioCache.updateMaxCacheBytes(bytes)
-                    await self.enforcePhoneAudioCacheLimit(protectedID: self.playback.loadedRecordingID)
+                    await self.enforcePhoneAudioCacheLimit()
                     await self.refreshLibrary()
                 }
             }
@@ -209,12 +217,18 @@ final class AfterwordStore: ObservableObject {
         #endif
 
         #if !os(watchOS)
+        // Multi-GB CoreML models are re-downloadable: keep the whole `Models/` tree out of iCloud/iTunes
+        // device backups and Time Machine.
+        let modelsRoot = rootURL.appendingPathComponent("Models", isDirectory: true)
+        Self.excludeFromBackup(modelsRoot)
         do {
             let coordinator = try TranscriptionCoordinator(
                 repository: repository,
                 stateFileURL: rootURL.appendingPathComponent("TranscriptionQueue.json"),
-                modelsRootURL: rootURL.appendingPathComponent("Models/WhisperKit", isDirectory: true),
-                parakeetModelsRootURL: rootURL.appendingPathComponent("Models/Parakeet", isDirectory: true),
+                modelsRootURL: modelsRoot.appendingPathComponent("WhisperKit", isDirectory: true),
+                parakeetModelsRootURL: modelsRoot.appendingPathComponent("Parakeet", isDirectory: true),
+                denoiseModelsRootURL: modelsRoot.appendingPathComponent("Denoiser", isDirectory: true),
+                diarizerModelsRootURL: modelsRoot.appendingPathComponent("Diarizer", isDirectory: true),
                 settings: settings,
                 supportsAutomaticQueue: device == .mac,
                 log: log,
@@ -237,6 +251,24 @@ final class AfterwordStore: ObservableObject {
             log.error("Failed initializing TranscriptionCoordinator: \(error)")
         }
         #endif
+
+        #if os(macOS)
+        // An always-on hub rarely relaunches or re-activates its window: check 30-day Trash expiry hourly
+        // (the purge itself is throttled to once per 24 h and only runs after a fresh CloudKit fetch).
+        trashPurgeTimer = Timer.scheduledTimer(withTimeInterval: 3_600, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.purgeExpiredTrashIfDue(requireFreshSync: true)
+            }
+        }
+        #endif
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var mutableURL = url
+        try? mutableURL.setResourceValues(values)
     }
 
     func performLaunchRecovery() async {
@@ -276,6 +308,9 @@ final class AfterwordStore: ObservableObject {
             }
             #endif
         }
+        #if os(iOS)
+        await ingestSharedInboxIfNeeded()
+        #endif
         #endif
     }
 
@@ -287,8 +322,18 @@ final class AfterwordStore: ObservableObject {
         #if !os(watchOS)
         await refreshLibrary()
         transcription?.scheduleDrain()
+        #if os(iOS)
+        await ingestSharedInboxIfNeeded()
+        #endif
         if !DemoSeedService.shouldSeedOnLaunch {
-            await syncNow()
+            let syncedLive = await syncNow()
+            #if os(macOS)
+            if syncedLive {
+                await purgeExpiredTrashIfDue(requireFreshSync: false)
+            }
+            #else
+            _ = syncedLive
+            #endif
         }
         #endif
     }
@@ -393,6 +438,13 @@ final class AfterwordStore: ObservableObject {
         }
     }
 
+    /// Explicit user action after Afterword's iCloud data was deleted elsewhere: re-create the CloudKit
+    /// zones and re-upload this device's library. Sync stays paused (persisted) until this is called.
+    func resumeCloudSyncAfterUserPurge() async {
+        await cloudSync?.resumeAfterUserPurge()
+        await refreshLibrary()
+    }
+
     @discardableResult
     func syncNow() async -> Bool {
         let succeeded = await cloudSync?.syncNow(sendOnly: false) ?? false
@@ -471,7 +523,7 @@ final class AfterwordStore: ObservableObject {
             let downloaded = try await cloudSync.downloadAudioOnDemand(recordingID: recordingID)
             #if os(iOS)
             await audioCache.markAccessed(recordingID: recordingID)
-            await enforcePhoneAudioCacheLimit(protectedID: recordingID)
+            await enforcePhoneAudioCacheLimit(additionalProtectedIDs: [recordingID])
             #endif
             await refreshLibrary()
             return downloaded
@@ -484,21 +536,36 @@ final class AfterwordStore: ObservableObject {
 
     #if os(iOS)
     func clearEvictableAudioCache() async {
-        await enforcePhoneAudioCacheLimit(protectedID: playback.loadedRecordingID, targetBytes: 0)
+        await enforcePhoneAudioCacheLimit(targetBytes: 0)
         await refreshLibrary()
     }
 
-    private func enforcePhoneAudioCacheLimit(protectedID: UUID?, targetBytes: Int64? = nil) async {
+    /// Audio that must never be evicted right now: playback, the active transcription job, active speaker
+    /// identification, and every queued manual retry (which waits for local audio to exist).
+    private func protectedAudioIDs() -> Set<UUID> {
+        var ids: Set<UUID> = []
+        if let playing = playback.loadedRecordingID { ids.insert(playing) }
+        if let active = transcription?.activeAttempt?.key.recordingId { ids.insert(active) }
+        if let diarizing = transcription?.activeDiarizationRecordingID { ids.insert(diarizing) }
+        for retry in transcription?.pendingManualRetries ?? [] {
+            ids.insert(retry.key.recordingId)
+        }
+        return ids
+    }
+
+    private func enforcePhoneAudioCacheLimit(additionalProtectedIDs: Set<UUID> = [], targetBytes: Int64? = nil) async {
         guard let cloudSync else { return }
         let confirmed = await cloudSync.confirmedAudioUploadIDs()
         let all = (try? await repository.listRecordings(includeTrashed: true, includeTombstones: false)) ?? []
         let victims = await audioCache.evictionCandidates(
             from: all,
             confirmedCloudAudioIDs: confirmed,
-            protectedID: protectedID,
+            protectedIDs: protectedAudioIDs().union(additionalProtectedIDs),
             targetBytes: targetBytes
         )
         for id in victims {
+            // Re-check after the awaits above: a job, retry, or playback may have claimed this audio meanwhile.
+            if protectedAudioIDs().contains(id) { continue }
             if await cloudSync.isAudioUploadPending(recordingID: id) { continue }
             try? await repository.removeLocalAudio(id: id)
             await audioCache.removeTracking(recordingID: id)
@@ -599,14 +666,26 @@ final class AfterwordStore: ObservableObject {
     /// Imports an external audio file (`.aac`, `.m4a`, `.caf`, `.wav`, `.mp3`, etc.) into Afterword
     /// and queues it for sync and (if auto-transcribe is enabled on Mac) transcription.
     @discardableResult
-    func importAudioFile(from sourceURL: URL) async -> UUID? {
+    func importAudioFile(from sourceURL: URL, titleOverride: String? = nil) async -> UUID? {
+        do {
+            return try await importAudioFileOrThrow(from: sourceURL, titleOverride: titleOverride)
+        } catch {
+            bannerMessage = "Import failed: \(error.localizedDescription)"
+            log.error("Audio import failed for \(sourceURL.lastPathComponent): \(error)")
+            return nil
+        }
+    }
+
+    private func importAudioFileOrThrow(from sourceURL: URL, titleOverride: String?) async throws -> UUID {
         isImportingAudio = true
         defer { isImportingAudio = false }
         let targetDevice = device
         do {
-            let prepared = try await Task.detached(priority: .userInitiated) {
-                try AudioImportService.prepareImport(from: sourceURL, device: targetDevice)
-            }.value
+            let prepared = try await AudioImportService.prepareImport(
+                from: sourceURL,
+                device: targetDevice,
+                titleOverride: titleOverride
+            )
             defer { try? FileManager.default.removeItem(at: prepared.tempDirectoryURL) }
 
             _ = try await repository.saveRecording(manifest: prepared.manifest, audioSourceURL: prepared.audioURL)
@@ -628,15 +707,17 @@ final class AfterwordStore: ObservableObject {
             }
             log.info("Imported audio file '\(sourceURL.lastPathComponent)' as \(prepared.manifest.id)")
             return prepared.manifest.id
-        } catch {
-            bannerMessage = "Import failed: \(error.localizedDescription)"
-            log.error("Audio import failed for \(sourceURL.lastPathComponent): \(error)")
-            return nil
         }
     }
 
     /// Runs local on-device transcription on Mac or iPhone (automatically downloading audio from iCloud first if needed).
-    func requestRetranscription(recordingID: UUID, engineID: String, localeIdentifier: String? = nil) async {
+    func requestRetranscription(
+        recordingID: UUID,
+        engineID: String,
+        localeIdentifier: String? = nil,
+        denoiseOverride: Bool? = nil,
+        diarizeOverride: Bool? = nil
+    ) async {
         if let local = try? await repository.loadRecording(id: recordingID), !local.hasLocalAudio {
             guard await ensureLocalAudioDownloaded(for: recordingID) != nil else {
                 return
@@ -645,9 +726,109 @@ final class AfterwordStore: ObservableObject {
         await transcription?.requestManualTranscription(
             recordingID: recordingID,
             engineID: engineID,
-            localeIdentifier: localeIdentifier
+            localeIdentifier: localeIdentifier,
+            denoiseOverride: denoiseOverride,
+            diarizeOverride: diarizeOverride
         )
     }
+
+    /// Runs on-device speaker identification on an existing transcript (downloading audio on demand first).
+    func identifySpeakers(recordingID: UUID, engineID: String) async {
+        guard let transcription else { return }
+        guard await ensureLocalAudioDownloaded(for: recordingID) != nil else {
+            if bannerMessage == nil {
+                bannerMessage = "Audio for this recording isn't available on this device yet."
+            }
+            return
+        }
+        do {
+            guard let latest = try await repository.loadRecording(id: recordingID),
+                  !latest.manifest.isTombstoned,
+                  let audioURL = latest.audioURL,
+                  let transcript = latest.transcriptsByEngine[engineID] else {
+                bannerMessage = "Could not find that transcript to identify speakers."
+                return
+            }
+            _ = try await transcription.identifySpeakers(
+                recordingID: recordingID,
+                engineID: engineID,
+                audioURL: audioURL,
+                existingTranscript: transcript
+            )
+            await refreshLibrary()
+        } catch is CancellationError {
+            log.info("Speaker identification cancelled for \(recordingID)")
+        } catch {
+            bannerMessage = "Speaker identification failed: \(error.localizedDescription)"
+            log.error("Speaker identification failed for \(recordingID): \(error)")
+            await refreshLibrary()
+        }
+    }
+
+    /// Renames (or resets with `nil`) a diarized speaker label on one transcript and syncs it.
+    func renameSpeaker(recordingID: UUID, engineID: String, rawSpeaker: String, newName: String?) async {
+        do {
+            guard let recording = try await repository.loadRecording(id: recordingID),
+                  !recording.manifest.isTombstoned,
+                  let transcript = recording.transcriptsByEngine[engineID] else {
+                bannerMessage = "Could not find that transcript to rename the speaker."
+                return
+            }
+            // `renamingSpeaker` bumps `completedAt` monotonically so CloudKit's newest-wins merge keeps the rename.
+            let updated = transcript.renamingSpeaker(rawSpeaker, to: newName)
+            try await repository.saveTranscript(updated, allowTrashed: recording.manifest.isTrashed)
+            await refreshLibrary()
+            if !DemoSeedService.shouldSeedOnLaunch {
+                await cloudSync?.markTranscriptCreated(recordingID: recordingID, engineID: updated.engine)
+            }
+        } catch {
+            bannerMessage = "Could not rename speaker: \(error.localizedDescription)"
+            log.error("Speaker rename failed for \(recordingID): \(error)")
+        }
+    }
+
+    #if os(iOS)
+    /// Imports files staged by the Share Extension in the App Group inbox. A staged item is removed only
+    /// after a successful import, or when the file itself is unreadable (it would fail forever).
+    /// Transient failures (disk full, I/O) keep the item for the next launch/activation.
+    func ingestSharedInboxIfNeeded() async {
+        guard !isIngestingSharedInbox else { return }
+        isIngestingSharedInbox = true
+        defer { isIngestingSharedInbox = false }
+
+        let pending = SharedInboxService.pendingImports()
+        guard !pending.isEmpty else { return }
+        log.info("Importing \(pending.count) item(s) from the shared inbox")
+        var imported = 0
+        for item in pending {
+            do {
+                _ = try await importAudioFileOrThrow(from: item.fileURL, titleOverride: item.item.suggestedTitle)
+                SharedInboxService.removeStagedItem(item)
+                imported += 1
+            } catch let error as AudioImportService.ImportError {
+                SharedInboxService.removeStagedItem(item)
+                bannerMessage = "Couldn't import shared file \"\(item.item.filename)\": \(error.localizedDescription)"
+                log.error("Discarded unreadable shared inbox item \(item.item.id): \(error)")
+            } catch {
+                bannerMessage = "Import failed: \(error.localizedDescription)"
+                log.error("Keeping shared inbox item \(item.item.id) for retry after error: \(error)")
+            }
+        }
+        if imported > 0 {
+            log.info("Imported \(imported) shared inbox item(s)")
+        }
+    }
+
+    func handleIncomingURL(_ url: URL) async {
+        guard url.scheme?.lowercased() == "afterword" else { return }
+        if url.host?.lowercased() == "import-shared" {
+            startServices()
+            await ingestSharedInboxIfNeeded()
+        } else {
+            log.info("Ignoring unsupported Afterword URL \(url.absoluteString)")
+        }
+    }
+    #endif
 
     #if os(macOS)
     func setAutoTranscribeOnThisMac(_ enabled: Bool) {
@@ -658,12 +839,29 @@ final class AfterwordStore: ObservableObject {
     }
 
     private func purgeExpiredTrashIfNeeded() async {
-        guard settings.autoTranscribeOnThisMac else { return }
+        guard settings.autoTranscribeOnThisMac, !isPurgingExpiredTrash else { return }
+        isPurgingExpiredTrash = true
+        defer { isPurgingExpiredTrash = false }
+        UserDefaults.standard.set(Date(), forKey: Self.lastTrashPurgeKey)
         guard let expired = try? await repository.expiredTrashedRecordings() else { return }
         for item in expired {
             log.info("Auto-purging 30-day expired recording \(item.id)")
             await deletePermanently(id: item.id, isAutoExpiry: true)
         }
+    }
+
+    /// Hub-only, at most once per 24 h, and only right after a live CloudKit fetch so a restore made on
+    /// another device is seen before auto-expiry runs.
+    private func purgeExpiredTrashIfDue(requireFreshSync: Bool) async {
+        guard settings.autoTranscribeOnThisMac, !DemoSeedService.shouldSeedOnLaunch, !isPurgingExpiredTrash else { return }
+        if let last = UserDefaults.standard.object(forKey: Self.lastTrashPurgeKey) as? Date,
+           Date().timeIntervalSince(last) < 24 * 3_600 {
+            return
+        }
+        if requireFreshSync {
+            guard await syncNow() else { return }
+        }
+        await purgeExpiredTrashIfNeeded()
     }
     #endif
     #endif

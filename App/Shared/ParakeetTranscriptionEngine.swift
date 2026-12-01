@@ -40,6 +40,7 @@ actor ParakeetModelStore {
     private var loadedManager: AsrManager?
     private var loadedDecoderLayers: Int = 2
     private var busyVariants: Set<String> = []
+    private var activeTranscriptionCount: Int = 0
 
     init(modelsRootURL: URL, log: AppLog) {
         self.modelsRootURL = modelsRootURL
@@ -51,19 +52,20 @@ actor ParakeetModelStore {
         try? excludedURL.setResourceValues(values)
     }
 
-    static func modelVersion(for variant: String) -> AsrModelVersion {
+    static func modelVersion(for variant: String) throws -> AsrModelVersion {
         switch variant {
         case "parakeet-tdt-v2": return .v2
         case "parakeet-ultra": return .ultra
         case "parakeet-redux": return .redux
         case "parakeet-tdt-v3": return .v3
-        default: return .v3
+        default:
+            throw TranscriptionError.engineUnavailable(reason: "Unknown Parakeet model variant '\(variant)'.")
         }
     }
 
     /// Resolves the canonical on-disk directory inside `modelsRootURL` for a given Parakeet variant.
-    func modelDirectory(for variant: String) -> URL {
-        let version = Self.modelVersion(for: variant)
+    func modelDirectory(for variant: String) throws -> URL {
+        let version = try Self.modelVersion(for: variant)
         let folderName = AsrModels.defaultCacheDirectory(for: version).lastPathComponent
         return modelsRootURL.appendingPathComponent(folderName, isDirectory: true)
     }
@@ -72,8 +74,10 @@ actor ParakeetModelStore {
     func installedVariants() -> Set<String> {
         var found: Set<String> = []
         for preset in ParakeetModelCatalog.presets {
-            let version = Self.modelVersion(for: preset.id)
-            let dir = modelDirectory(for: preset.id)
+            guard let version = try? Self.modelVersion(for: preset.id),
+                  let dir = try? modelDirectory(for: preset.id) else {
+                continue
+            }
             if AsrModels.modelsExist(at: dir, version: version) {
                 found.insert(preset.id)
             }
@@ -89,6 +93,8 @@ actor ParakeetModelStore {
         guard !busyVariants.contains(variant) else {
             throw TranscriptionError.failed(reason: "Parakeet model '\(variant)' is already being updated.")
         }
+        let version = try Self.modelVersion(for: variant)
+        let targetDir = try modelDirectory(for: variant)
         busyVariants.insert(variant)
         defer { busyVariants.remove(variant) }
 
@@ -98,8 +104,6 @@ actor ParakeetModelStore {
         var excludedURL = modelsRootURL
         try? excludedURL.setResourceValues(values)
 
-        let version = Self.modelVersion(for: variant)
-        let targetDir = modelDirectory(for: variant)
         let aggregator = ParakeetProgressAggregator(totalComponents: version.hasFusedEncoder ? 3 : 4)
         log.info("Downloading Parakeet model '\(variant)' into \(targetDir.lastPathComponent)")
         let downloaded = try await AsrModels.download(
@@ -117,7 +121,7 @@ actor ParakeetModelStore {
     }
 
     func removeModel(variant: String) async throws {
-        guard !busyVariants.contains(variant) else {
+        guard !busyVariants.contains(variant), !(activeTranscriptionCount > 0 && loadedVariant == variant) else {
             throw TranscriptionError.failed(reason: "Parakeet model '\(variant)' is currently in use.")
         }
         if loadedVariant == variant {
@@ -125,7 +129,7 @@ actor ParakeetModelStore {
             loadedManager = nil
             loadedVariant = nil
         }
-        let dir = modelDirectory(for: variant)
+        let dir = try modelDirectory(for: variant)
         if FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.removeItem(at: dir)
             log.info("Removed downloaded Parakeet model '\(variant)'")
@@ -133,6 +137,7 @@ actor ParakeetModelStore {
     }
 
     func unloadCachedManager() async {
+        guard activeTranscriptionCount == 0 else { return }
         await loadedManager?.cleanup()
         loadedManager = nil
         loadedVariant = nil
@@ -143,11 +148,15 @@ actor ParakeetModelStore {
         audioURL: URL,
         locale: Locale?,
         variant: String,
+        diarizedTurns: [DiarizedTurn]? = nil,
         progressHandler: (@Sendable (Double) -> Void)? = nil
     ) async throws -> Transcript {
         guard ParakeetModelCatalog.supportsLocale(locale, for: variant) else {
             throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
         }
+
+        activeTranscriptionCount += 1
+        defer { activeTranscriptionCount = max(0, activeTranscriptionCount - 1) }
 
         let manager: AsrManager
         let decoderLayers: Int
@@ -193,7 +202,13 @@ actor ParakeetModelStore {
                 let endMs = max(startMs, Int((word.endTime * 1_000.0).rounded()))
                 return TimedTextPiece(startMs: startMs, endMs: endMs, text: trimmed)
             }
-            segments = TranscriptSegmentBuilder.buildSegments(from: pieces)
+            let alignedPieces: [TimedTextPiece]
+            if let diarizedTurns, !diarizedTurns.isEmpty {
+                alignedPieces = SpeakerAlignment.assignSpeakers(to: pieces, turns: diarizedTurns)
+            } else {
+                alignedPieces = pieces
+            }
+            segments = TranscriptSegmentBuilder.buildSegments(from: alignedPieces)
         }
 
         // Preserve non-empty engine text even if token/word timings were absent or unusable.
@@ -232,8 +247,8 @@ actor ParakeetModelStore {
             return (loadedManager, loadedDecoderLayers)
         }
 
-        let version = Self.modelVersion(for: variant)
-        let targetDir = modelDirectory(for: variant)
+        let version = try Self.modelVersion(for: variant)
+        let targetDir = try modelDirectory(for: variant)
 
         if !AsrModels.modelsExist(at: targetDir, version: version) {
             _ = try await downloadModel(variant: variant) { fraction in
@@ -305,6 +320,20 @@ struct ParakeetTranscriptionEngine: TranscriptionEngine, Sendable {
         audioURL: URL,
         locale: Locale?
     ) async throws -> Transcript {
+        try await transcribe(
+            recordingId: recordingId,
+            audioURL: audioURL,
+            locale: locale,
+            diarizedTurns: nil
+        )
+    }
+
+    func transcribe(
+        recordingId: UUID,
+        audioURL: URL,
+        locale: Locale?,
+        diarizedTurns: [DiarizedTurn]?
+    ) async throws -> Transcript {
         guard FileManager.default.fileExists(atPath: audioURL.path) else {
             throw TranscriptionError.unreadableAudio(reason: "Audio file does not exist at \(audioURL.path).")
         }
@@ -315,7 +344,8 @@ struct ParakeetTranscriptionEngine: TranscriptionEngine, Sendable {
             recordingId: recordingId,
             audioURL: audioURL,
             locale: locale,
-            variant: variant
+            variant: variant,
+            diarizedTurns: diarizedTurns
         ) { fraction in
             progressCallback?(variant, fraction)
         }

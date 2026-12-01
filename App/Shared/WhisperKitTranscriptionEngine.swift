@@ -29,6 +29,11 @@ actor WhisperKitModelStore {
     private var loadedVariant: String?
     private var loadedPipeline: WhisperKit?
     private var busyVariants: Set<String> = []
+    /// Number of in-flight `transcribe` calls. Guards `removeModel`/`unloadCachedPipeline` against actor
+    /// reentrancy releasing or deleting the pipeline while a suspended transcription still uses it.
+    private var activeTranscriptionCount: Int = 0
+
+    var isTranscribing: Bool { activeTranscriptionCount > 0 }
 
     init(modelsRootURL: URL, log: AppLog) {
         self.modelsRootURL = modelsRootURL
@@ -38,6 +43,16 @@ actor WhisperKitModelStore {
         values.isExcludedFromBackup = true
         var excludedURL = modelsRootURL
         try? excludedURL.setResourceValues(values)
+    }
+
+    /// iPhone decodes VAD chunks serially so only one decoder KV cache is resident at a time
+    /// (bounds peak memory under jetsam limits); Mac keeps WhisperKit's default parallelism.
+    private static var concurrentWorkerCount: Int? {
+        #if os(iOS)
+        return 1
+        #else
+        return nil
+        #endif
     }
 
     /// Maps an Afterword preset variant ID to WhisperKit's `ModelVariant` for tokenizer resolution.
@@ -179,7 +194,8 @@ actor WhisperKitModelStore {
     }
 
     func removeModel(variant: String) throws {
-        guard !busyVariants.contains(variant) else {
+        guard !busyVariants.contains(variant),
+              !(activeTranscriptionCount > 0 && loadedVariant == variant) else {
             throw TranscriptionError.failed(reason: "Whisper model '\(variant)' is currently in use.")
         }
         if loadedVariant == variant {
@@ -192,6 +208,7 @@ actor WhisperKitModelStore {
     }
 
     func unloadCachedPipeline() {
+        guard activeTranscriptionCount == 0 else { return }
         loadedPipeline = nil
         loadedVariant = nil
     }
@@ -208,6 +225,8 @@ actor WhisperKitModelStore {
         guard WhisperModelCatalog.supportsLocale(locale, for: variant) else {
             throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
         }
+        activeTranscriptionCount += 1
+        defer { activeTranscriptionCount = max(0, activeTranscriptionCount - 1) }
 
         let pipe: WhisperKit
         do {
@@ -234,6 +253,7 @@ actor WhisperKitModelStore {
             skipSpecialTokens: true,
             withoutTimestamps: false,
             wordTimestamps: false,
+            concurrentWorkerCount: Self.concurrentWorkerCount,
             chunkingStrategy: .vad
         )
 

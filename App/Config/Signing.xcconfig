@@ -2,4 +2,5 @@ CODE_SIGN_STYLE = Automatic
 CODE_SIGN_IDENTITY = Apple Development
 AFTERWORD_BUNDLE_ID = com.kmedved.afterword
 AFTERWORD_CLOUDKIT_CONTAINER = iCloud.$(AFTERWORD_BUNDLE_ID)
+AFTERWORD_APP_GROUP = group.$(AFTERWORD_BUNDLE_ID)
 #include? "Signing.local.xcconfig"

@@ -12,6 +12,9 @@ final class AfterwordSettings: ObservableObject {
         static let parakeetModelVariant = "afterword.parakeetModelVariant"
         static let defaultLocaleIdentifier = "afterword.defaultLocaleIdentifier"
         static let iPhoneAudioCacheLimitMB = "afterword.iphone.audioCacheLimitMB"
+        static let denoiseBeforeTranscription = "afterword.denoiseBeforeTranscription"
+        static let denoiseQuality = "afterword.denoiseQuality"
+        static let diarizeDuringTranscription = "afterword.diarizeDuringTranscription"
     }
 
     private let defaults: UserDefaults
@@ -46,6 +49,21 @@ final class AfterwordSettings: ObservableObject {
         didSet { defaults.set(iPhoneAudioCacheLimitMB, forKey: Keys.iPhoneAudioCacheLimitMB) }
     }
 
+    /// Run the built-in background noise cleaner on a temporary copy before transcription (archive untouched).
+    @Published var denoiseBeforeTranscription: Bool {
+        didSet { defaults.set(denoiseBeforeTranscription, forKey: Keys.denoiseBeforeTranscription) }
+    }
+
+    /// Noise cleaner model raw value (`"v1.3"` best quality, `"v1.2"` fast & light).
+    @Published var denoiseQuality: String {
+        didSet { defaults.set(denoiseQuality, forKey: Keys.denoiseQuality) }
+    }
+
+    /// Identify speakers (on-device diarization) after each transcription.
+    @Published var diarizeDuringTranscription: Bool {
+        didSet { defaults.set(diarizeDuringTranscription, forKey: Keys.diarizeDuringTranscription) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         // Default OFF on fresh Macs so the user explicitly designates one always-on hub (docs/DECISIONS.md).
@@ -73,6 +91,16 @@ final class AfterwordSettings: ObservableObject {
         self.defaultLocaleIdentifier = defaults.string(forKey: Keys.defaultLocaleIdentifier) ?? ""
         let savedCacheMB = defaults.integer(forKey: Keys.iPhoneAudioCacheLimitMB)
         self.iPhoneAudioCacheLimitMB = savedCacheMB > 0 ? savedCacheMB : 500
+        self.denoiseBeforeTranscription = defaults.bool(forKey: Keys.denoiseBeforeTranscription)
+        #if os(iOS)
+        let defaultDenoiseQuality = "v1.2"
+        #else
+        let defaultDenoiseQuality = "v1.3"
+        #endif
+        let savedDenoiseQuality = defaults.string(forKey: Keys.denoiseQuality)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.denoiseQuality = (savedDenoiseQuality?.isEmpty == false) ? savedDenoiseQuality! : defaultDenoiseQuality
+        self.diarizeDuringTranscription = defaults.bool(forKey: Keys.diarizeDuringTranscription)
     }
 
     var effectiveWhisperModelVariant: String {
@@ -99,6 +127,12 @@ final class AfterwordSettings: ObservableObject {
         let trimmed = defaultLocaleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : Locale(identifier: trimmed)
     }
+
+    #if !os(watchOS)
+    var effectiveDenoiseQuality: DenoiseQuality {
+        DenoiseQuality.resolve(denoiseQuality)
+    }
+    #endif
 
     var iPhoneAudioCacheLimitBytes: Int64 {
         Int64(max(50, iPhoneAudioCacheLimitMB)) * 1024 * 1024

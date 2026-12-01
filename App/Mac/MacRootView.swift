@@ -77,17 +77,17 @@ struct MacRootView: View {
                     if store.isImportingAudio {
                         ProgressView().controlSize(.small)
                     } else {
-                        Label("Import Audio…", systemImage: "square.and.arrow.down")
+                        Label("Import Audio or Video…", systemImage: "square.and.arrow.down")
                     }
                 }
                 .disabled(store.isImportingAudio)
                 .keyboardShortcut("i", modifiers: [.command])
-                .help("Import an audio file to transcribe (⌘I)")
+                .help("Import Audio or Video… (⌘I)")
             }
         }
         .fileImporter(
             isPresented: $showsAudioImporter,
-            allowedContentTypes: [.audio],
+            allowedContentTypes: [.audio, .movie, .audiovisualContent],
             allowsMultipleSelection: true
         ) { result in
             switch result {
@@ -105,7 +105,7 @@ struct MacRootView: View {
                     }
                 }
             case .failure(let error):
-                store.log.error("Audio file importer failed: \(error)")
+                store.log.error("Media file importer failed: \(error)")
             }
         }
         .onAppear(perform: ensureValidSelection)
@@ -169,7 +169,7 @@ struct MacRootView: View {
                         Button {
                             showsAudioImporter = true
                         } label: {
-                            Label("Import Audio…", systemImage: "square.and.arrow.down")
+                            Label("Import Audio or Video…", systemImage: "square.and.arrow.down")
                         }
                         .disabled(store.isImportingAudio)
                     }
@@ -537,7 +537,8 @@ private struct MacSidebarFooter: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(store.isImportingAudio)
-                .help("Import Audio File… (⌘I)")
+                .accessibilityLabel("Import Audio or Video")
+                .help("Import Audio or Video… (⌘I)")
 
                 Button {
                     Task { await store.syncNow() }
@@ -667,31 +668,51 @@ private struct MacBanner<Accessory: View>: View {
 
 // MARK: - Detail
 
-private enum MacCopyKind: Equatable {
+private enum MacTranscriptFormat: CaseIterable, Hashable {
     case plain
     case timestamped
     case srt
     case vtt
-}
+    case markdown
+    case json
 
-private enum MacExportFormat {
-    case txt
-    case srt
-    case vtt
+    var title: String {
+        switch self {
+        case .plain: "Plain Text"
+        case .timestamped: "With Timestamps"
+        case .srt: "SRT Subtitles"
+        case .vtt: "WebVTT Subtitles"
+        case .markdown: "Markdown"
+        case .json: "JSON"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .plain: "doc.on.doc"
+        case .timestamped: "clock"
+        case .srt: "captions.bubble"
+        case .vtt: "text.bubble"
+        case .markdown: "doc.text"
+        case .json: "curlybraces"
+        }
+    }
 
     var fileExtension: String {
         switch self {
-        case .txt: return "txt"
-        case .srt: return "srt"
-        case .vtt: return "vtt"
+        case .plain, .timestamped: "txt"
+        case .srt: "srt"
+        case .vtt: "vtt"
+        case .markdown: "md"
+        case .json: "json"
         }
     }
 
     var contentType: UTType {
         switch self {
-        case .txt: return .plainText
-        case .srt: return UTType(filenameExtension: "srt") ?? .plainText
-        case .vtt: return UTType(filenameExtension: "vtt") ?? .plainText
+        case .plain, .timestamped: .plainText
+        case .json: .json
+        default: UTType(filenameExtension: fileExtension) ?? .plainText
         }
     }
 }
@@ -703,7 +724,8 @@ private struct MacRecordingDetailView: View {
     let actions: MacRecordingActions
 
     @State private var selectedEngineID: String?
-    @State private var copied: MacCopyKind?
+    @State private var copied: MacTranscriptFormat?
+    @State private var exportError: String?
     @State private var copyResetTask: Task<Void, Never>?
     @State private var isHoveringTitle = false
 
@@ -756,6 +778,14 @@ private struct MacRecordingDetailView: View {
         .navigationTitle(AfterwordFormatters.displayTitle(for: manifest))
         .navigationSubtitle(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
         .onDisappear { copyResetTask?.cancel() }
+        .alert("Couldn’t Export Transcript", isPresented: Binding(
+            get: { exportError != nil },
+            set: { if !$0 { exportError = nil } }
+        ), presenting: exportError) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { error in
+            Text(error)
+        }
     }
 
     // MARK: Header
@@ -851,42 +881,17 @@ private struct MacRecordingDetailView: View {
         HStack(spacing: 8) {
             Menu {
                 Section("Copy to Clipboard") {
-                    Button {
-                        copy(.plain)
-                    } label: {
-                        Label("Plain Text", systemImage: "doc.on.doc")
-                    }
-                    Button {
-                        copy(.timestamped)
-                    } label: {
-                        Label("With Timestamps", systemImage: "clock")
-                    }
-                    Button {
-                        copy(.srt)
-                    } label: {
-                        Label("SRT Subtitles", systemImage: "captions.bubble")
-                    }
-                    Button {
-                        copy(.vtt)
-                    } label: {
-                        Label("WebVTT Subtitles", systemImage: "text.bubble")
+                    ForEach(MacTranscriptFormat.allCases, id: \.self) { format in
+                        Button { copy(format) } label: {
+                            Label(format.title, systemImage: format.symbol)
+                        }
                     }
                 }
                 Section("Export File") {
-                    Button {
-                        exportTranscript(.txt)
-                    } label: {
-                        Label("Export Text (.txt)…", systemImage: "square.and.arrow.up")
-                    }
-                    Button {
-                        exportTranscript(.srt)
-                    } label: {
-                        Label("Export Subtitles (.srt)…", systemImage: "square.and.arrow.up")
-                    }
-                    Button {
-                        exportTranscript(.vtt)
-                    } label: {
-                        Label("Export WebVTT (.vtt)…", systemImage: "square.and.arrow.up")
+                    ForEach(MacTranscriptFormat.allCases, id: \.self) { format in
+                        Button { exportTranscript(format) } label: {
+                            Label("\(format.title) (.\(format.fileExtension))…", systemImage: "square.and.arrow.up")
+                        }
                     }
                 }
             } label: {
@@ -898,7 +903,7 @@ private struct MacRecordingDetailView: View {
             .menuStyle(.borderedButton)
             .fixedSize()
             .disabled(selectedTranscript == nil)
-            .help("Copy or export transcript as text, timestamps, SRT, or WebVTT")
+            .help("Copy text or export a transcript file")
             .animation(.snappy(duration: 0.2), value: copied)
 
             if isTrash {
@@ -927,17 +932,10 @@ private struct MacRecordingDetailView: View {
         }
     }
 
-    private func copy(_ kind: MacCopyKind) {
-        guard let transcript = selectedTranscript else { return }
-        let payload: String
-        switch kind {
-        case .plain: payload = transcript.plainText
-        case .timestamped: payload = transcript.timestampedText
-        case .srt: payload = transcript.srtText
-        case .vtt: payload = transcript.vttText
-        }
+    private func copy(_ format: MacTranscriptFormat) {
+        guard let payload = payload(for: format) else { return }
         store.copyToClipboard(payload)
-        copied = kind
+        copied = format
         copyResetTask?.cancel()
         copyResetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.6))
@@ -946,34 +944,47 @@ private struct MacRecordingDetailView: View {
         }
     }
 
-    private func exportTranscript(_ format: MacExportFormat) {
-        guard let transcript = selectedTranscript else { return }
-        let payload: String
-        switch format {
-        case .txt: payload = transcript.plainText
-        case .srt: payload = transcript.srtText
-        case .vtt: payload = transcript.vttText
-        }
-
-        let rawName = AfterwordFormatters.displayTitle(for: manifest)
-        let sanitized = rawName
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseName = sanitized.isEmpty ? "Afterword Transcript" : sanitized
-
+    private func exportTranscript(_ format: MacTranscriptFormat) {
+        guard let payload = payload(for: format) else { return }
+        let title = AfterwordFormatters.displayTitle(for: manifest)
+        let filenameTitle = format == .timestamped ? "\(title) (Timestamped)" : title
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format.contentType]
-        panel.nameFieldStringValue = "\(baseName).\(format.fileExtension)"
+        panel.nameFieldStringValue = AfterwordFormatters.sanitizedExportFilename(from: filenameTitle, ext: format.fileExtension)
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
             do {
                 try payload.write(to: url, atomically: true, encoding: .utf8)
             } catch {
+                exportError = error.localizedDescription
                 store.log.error("Failed exporting transcript to \(url.lastPathComponent): \(error)")
             }
         }
     }
+
+    private func payload(for format: MacTranscriptFormat) -> String? {
+        guard let transcript = selectedTranscript else { return nil }
+        let title = AfterwordFormatters.displayTitle(for: manifest)
+        let device = manifest.sourceDevice.displayName
+        let engine = AfterwordFormatters.engineDisplayName(for: transcript.engine)
+
+        switch format {
+        case .plain: return transcript.plainText
+        case .timestamped: return transcript.timestampedText
+        case .srt: return transcript.srtText
+        case .vtt: return transcript.vttText
+        case .markdown:
+            return transcript.markdownText(title: title, createdAt: manifest.createdAt, deviceName: device, engineDisplayName: engine)
+        case .json:
+            do {
+                return try transcript.exportedJSON(title: title, createdAt: manifest.createdAt, deviceName: device, engineDisplayName: engine)
+            } catch {
+                exportError = error.localizedDescription
+                return nil
+            }
+        }
+    }
+
 }
 
 // MARK: Player
@@ -1208,6 +1219,16 @@ private struct MacTranscriptionBar: View {
         return attempt
     }
 
+    private var isIdentifyingSpeakers: Bool {
+        store.transcription?.activeDiarizationRecordingID == recording.id
+    }
+
+    private var stageDescription: String {
+        if let stage = store.transcription?.activeStageDescription { return stage }
+        if isIdentifyingSpeakers { return "Identifying speakers…" }
+        return "Transcribing…"
+    }
+
     private var queuedRetries: [PendingManualRetry] {
         (store.transcription?.pendingManualRetries ?? []).filter {
             $0.key.recordingId == recording.id && $0.key != activeAttempt?.key
@@ -1222,7 +1243,24 @@ private struct MacTranscriptionBar: View {
                 retranscribeMenu
             }
 
-            if let downloading = store.transcription?.downloadingParakeetVariant {
+            if activeAttempt != nil || isIdentifyingSpeakers {
+                MacCallout(tint: .accentColor) {
+                    ProgressView().controlSize(.small)
+                } content: {
+                    Text(stageDescription)
+                        .font(.callout.weight(.medium))
+                    if let progress = store.transcription?.activeStageProgress {
+                        ProgressView(value: progress)
+                            .progressViewStyle(.linear)
+                            .accessibilityLabel(stageDescription)
+                    }
+                    if let activeAttempt {
+                        Text(AfterwordFormatters.engineDisplayName(for: activeAttempt.key.engineId))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if let downloading = store.transcription?.downloadingParakeetVariant {
                 let progress = store.transcription?.parakeetDownloadProgress ?? 0
                 MacCallout(tint: .accentColor) {
                     ProgressView().controlSize(.small)
@@ -1251,16 +1289,6 @@ private struct MacTranscriptionBar: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                }
-            } else if let activeAttempt {
-                MacCallout(tint: .accentColor) {
-                    ProgressView().controlSize(.small)
-                } content: {
-                    Text("Transcribing with \(AfterwordFormatters.engineDisplayName(for: activeAttempt.key.engineId))…")
-                        .font(.callout.weight(.medium))
-                    Text("Started \(activeAttempt.startedAt.formatted(.relative(presentation: .named)))\(activeAttempt.localeIdentifier.map { " · \($0)" } ?? "")")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             } else if let failure = store.transcription?.failure(for: recording.id) {
                 MacCallout(tint: .red) {
@@ -1356,6 +1384,27 @@ private struct MacTranscriptionBar: View {
             } label: {
                 Label("Whisper · \(selectedWhisperModelName)", systemImage: "waveform.badge.mic")
             }
+
+            Divider()
+
+            Menu("Clean Noise & Transcribe", systemImage: "waveform.badge.mic") {
+                cleanNoiseButton("Apple Speech", engineID: appleSpeechID)
+                cleanNoiseButton("Parakeet", engineID: parakeetID)
+                cleanNoiseButton("Whisper", engineID: whisperID)
+            }
+
+            if let selectedTranscript {
+                Button("Identify Speakers", systemImage: "person.2") {
+                    Task {
+                        await store.identifySpeakers(recordingID: recording.id, engineID: selectedTranscript.engine)
+                    }
+                }
+                .disabled(
+                    selectedTranscript.segments.isEmpty
+                    || store.transcription?.activeDiarizationRecordingID != nil
+                    || store.transcription?.activeAttempt != nil
+                )
+            }
         } label: {
             Label(
                 recording.transcriptsByEngine.isEmpty ? "Transcribe" : "Re-transcribe",
@@ -1364,8 +1413,20 @@ private struct MacTranscriptionBar: View {
         }
         .menuStyle(.button)
         .fixedSize()
-        .disabled(isTrash || activeAttempt != nil)
+        .disabled(isTrash || activeAttempt != nil || isIdentifyingSpeakers)
         .help(isTrash ? "Restore this recording to transcribe it" : "Run local transcription on this Mac")
+    }
+
+    private func cleanNoiseButton(_ title: String, engineID: String) -> some View {
+        Button(title) {
+            Task {
+                await store.requestRetranscription(
+                    recordingID: recording.id,
+                    engineID: engineID,
+                    denoiseOverride: true
+                )
+            }
+        }
     }
 
     @ViewBuilder
@@ -1411,21 +1472,43 @@ private struct MacTranscriptReader: View {
     let transcript: Transcript?
     let isTrash: Bool
 
+    @State private var speakerToRename: MacSpeakerRenameTarget?
+
     private var activeIndex: Int? {
         store.playback.activeSegmentIndex(in: transcript, for: recording.id)
     }
 
     var body: some View {
         if let transcript, !transcript.segments.isEmpty {
-            let showsSpeakers = Set(transcript.segments.compactMap(\.speaker)).count > 0
+            let speakers = transcript.orderedSpeakers
+            let ordinals = Dictionary(uniqueKeysWithValues: speakers.enumerated().map { ($0.element, $0.offset) })
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
+                        if !speakers.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Click a speaker to rename")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                MacFlowLayout(spacing: 6, lineSpacing: 6) {
+                                    ForEach(speakers, id: \.self) { speaker in
+                                        speakerPill(speaker, ordinal: ordinals[speaker] ?? 0, transcript: transcript)
+                                    }
+                                }
+                            }
+                            .padding(.leading, 10)
+                            .padding(.bottom, 8)
+                        }
+
                         ForEach(transcript.segments) { segment in
+                            let rawSpeaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let speaker = rawSpeaker.flatMap { raw in
+                                ordinals[raw].map { speakerPill(raw, ordinal: $0, transcript: transcript) }
+                            }
                             MacSegmentRow(
                                 segment: segment,
                                 isActive: activeIndex == segment.index,
-                                showsSpeaker: showsSpeakers
+                                speaker: speaker
                             ) {
                                 Task {
                                     await store.playOrToggle(recording: recording, seekToMilliseconds: segment.startMs)
@@ -1448,6 +1531,18 @@ private struct MacTranscriptReader: View {
                     }
                 }
             }
+            .sheet(item: $speakerToRename) { target in
+                MacSpeakerRenameSheet(name: target.displayName) { newName in
+                    Task {
+                        await store.renameSpeaker(
+                            recordingID: recording.id,
+                            engineID: target.engineID,
+                            rawSpeaker: target.rawSpeaker,
+                            newName: newName
+                        )
+                    }
+                }
+            }
         } else if transcript != nil {
             ContentUnavailableView(
                 "Empty Transcript",
@@ -1456,6 +1551,17 @@ private struct MacTranscriptReader: View {
             )
         } else {
             emptyState
+        }
+    }
+
+    private func speakerPill(_ speaker: String, ordinal: Int, transcript: Transcript) -> MacSpeakerPill {
+        let displayName = transcript.displaySpeakerName(for: speaker)
+        return MacSpeakerPill(name: displayName, color: AfterwordFormatters.speakerColor(forOrdinal: ordinal)) {
+            speakerToRename = MacSpeakerRenameTarget(
+                engineID: transcript.engine,
+                rawSpeaker: speaker,
+                displayName: displayName
+            )
         }
     }
 
@@ -1499,7 +1605,7 @@ private struct MacTranscriptReader: View {
 private struct MacSegmentRow: View {
     let segment: TranscriptSegment
     let isActive: Bool
-    let showsSpeaker: Bool
+    let speaker: MacSpeakerPill?
     let onActivate: () -> Void
     let onCopy: () -> Void
 
@@ -1511,22 +1617,23 @@ private struct MacSegmentRow: View {
                 .font(.system(.callout, design: .monospaced))
                 .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
                 .frame(width: 70, alignment: .trailing)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onActivate)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 4) {
-                if showsSpeaker, let speaker = segment.speaker, !speaker.isEmpty {
-                    Text(speaker)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                if let speaker { speaker }
+                Button(action: onActivate) {
+                    Text(segment.text)
+                        .font(.system(size: 15))
+                        .lineSpacing(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
-                Text(segment.text)
-                    .font(.system(size: 15))
-                    .lineSpacing(4)
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                .buttonStyle(.plain)
+                .pointerStyle(.link)
+                .accessibilityHint("Plays from \(segment.formattedStartTimestamp)")
             }
         }
         .padding(.horizontal, 10)
@@ -1549,17 +1656,84 @@ private struct MacSegmentRow: View {
         }
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
-        .pointerStyle(.link)
-        .onTapGesture(perform: onActivate)
         .contextMenu {
             Button("Play from \(segment.formattedStartTimestamp)", systemImage: "play.fill", action: onActivate)
             Button("Copy Segment", systemImage: "doc.on.doc", action: onCopy)
         }
         .animation(.easeOut(duration: 0.15), value: isActive)
         .animation(.easeOut(duration: 0.1), value: isHovering)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityHint("Plays from \(segment.formattedStartTimestamp)")
+    }
+}
+
+private struct MacSpeakerPill: View {
+    let name: String
+    let color: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(color)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(name)
+                    .foregroundStyle(.primary)
+            }
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(color.opacity(0.15), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Rename speaker \(name)")
+        .help("Rename speaker \(name)")
+    }
+}
+
+private struct MacSpeakerRenameTarget: Identifiable {
+    let engineID: String
+    let rawSpeaker: String
+    let displayName: String
+
+    var id: String { rawSpeaker }
+}
+
+private struct MacSpeakerRenameSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var isFocused: Bool
+    @State private var name: String
+    let onRename: (String?) -> Void
+
+    init(name: String, onRename: @escaping (String?) -> Void) {
+        _name = State(initialValue: name)
+        self.onRename = onRename
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Rename Speaker").font(.headline)
+            TextField("Speaker Name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .focused($isFocused)
+            HStack {
+                Button("Reset to Default") { finish(nil) }
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") { finish(name) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+        .onAppear { isFocused = true }
+    }
+
+    private func finish(_ name: String?) {
+        onRename(name)
+        dismiss()
     }
 }
 

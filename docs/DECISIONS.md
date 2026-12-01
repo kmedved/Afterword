@@ -94,12 +94,30 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 
 ---
 
-## 6. Deferred Until After Core Pipeline Works
+## 6. Audio Enhancement, Speaker Diarization, Video Import, & Share Sheet
 
-Intentionally out of scope for Spike 0 and Milestone 1:
+**Empirical findings (M5 Max macOS 27.3, FluidAudio v0.18.5):**
+- **Background Noise Cleaner (`AudioDenoiseService`, LocalVQE `v1.3` 4.8M / `v1.2` 1.3M):**
+  - Never modifies archived `audio.aac`; streams 16 kHz mono Float32 in bounded 4-second chunks through `LocalVqeStream` (`256 ms` batch) + `flush()` into a temporary 16-bit PCM WAV deleted in `defer`, guaranteeing exact 1:1 sample count (`0 ms` timestamp drift).
+  - `.cpuOnly` matches `.cpuAndGPU` to `-144 dB` while avoiding a ~2.3 s Metal cold-compile stall (`0.27 s` vs `2.58 s`) and running safely in iOS background tasks.
+  - **Speech-preserving 85/15 phase-aligned blend + peak-safe active-speech normalization (`-18 dBFS` target, `-1.0 dBFS` ceiling):** Testing 100% raw LocalVQE across Apple Speech, Parakeet, and Whisper on noisy Watch/reverb recordings showed over-damped unvoiced consonants and `-83 dB` digital silence occasionally tripping ASR VAD (dropping initial words or trailing clauses). Blending `85%` LocalVQE + `15%` phase-aligned original (bounded `<20 KB` dry queue) still reduces noise power by ~16.5 dB while restoring 100% word-for-word ASR accuracy across all 3 engines (`0.586 s` / `RTF 0.048` on 12.1 s noisy audio), backed by an over-suppression safety fallback (`>34 dB` collapse preserves original audio).
+- **On-Device Speaker Diarization (`SpeakerDiarizationService`, `OfflineDiarizerManager`):**
+  - Uses FluidAudio's disk-backed Pyannote + WeSpeaker VBx pipeline (`Models/Diarizer/`, `isExcludedFromBackup = true`) with unlimited speakers and bounded RAM.
+  - When enabled with Parakeet, runs before segment grouping so `SpeakerAlignment.assignSpeakers(to: [TimedTextPiece], turns:)` splits turns at exact word boundaries (`0.669 s` diarization + `0.200 s` Parakeet on a 32 s 2-speaker conversation: 4/4 turns exact). Standalone post-hoc **Identify Speakers** aligns existing transcripts without re-running ASR.
+  - User custom speaker names persist in `Transcript.speakerNames`, monotonically advancing `completedAt` so CloudKit syncs renames across devices.
+- **Video-to-Audio Import & iOS Share Extension (`AudioImportService`, `Afterword-Share`):**
+  - `AVAssetReader` extracts the first enabled audio track from `.mp4`/`.mov`/`.m4v`/etc. into 24 kHz mono ADTS `.aac` (with `AVAudioConverter.downmix = true` so stereo interviews never drop channel 1, and strict `reader.status == .completed` validation). Videos are never archived into CloudKit.
+  - `Afterword-Share` stays lightweight (zero ML dependencies) and copies shared media synchronously inside `loadFileRepresentation` into `group.com.kmedved.afterword/SharedInbox/` with atomic `.ready.json` manifests ingested by `Afterword-iPhone` on launch, foreground, or `afterword://import-shared`.
+- **Single-model iOS memory discipline:** `TranscriptionCoordinator` unloads sibling CoreML models (`WhisperKit`, `Parakeet`, `Denoiser`, `Diarizer`) before each stage on iOS, responds to `didReceiveMemoryWarningNotification`, enables `com.apple.developer.kernel.increased-memory-limit`, sets WhisperKit `concurrentWorkerCount = 1` on iOS, and protects active & queued transcription jobs from LRU cache eviction.
+
+---
+
+## 7. Deferred Until After Core Pipeline Works
+
+Intentionally out of scope for now:
 - Watch complications, Action Button, and `AudioRecordingIntent` (note: `AudioRecordingIntent` requires ActivityKit / Live Activities, which are unavailable on watchOS).
+- Custom iOS dictation keyboard (requires Full Access + main-app mic handoff) and karaoke subtitle video burn-in editor.
 - Generic user-configurable CLI recipes and HTTP transcription endpoints.
-- Speaker diarization (canonical `TranscriptSegment.speaker` field is already present so it drops in with zero schema migration later).
 
 ---
 

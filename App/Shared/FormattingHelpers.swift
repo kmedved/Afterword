@@ -1,5 +1,6 @@
 import AfterwordCore
 import Foundation
+import SwiftUI
 
 enum AfterwordFormatters {
     static func displayTitle(for manifest: RecordingManifest) -> String {
@@ -45,6 +46,20 @@ enum AfterwordFormatters {
         case "macwhisper-cli": return "MacWhisper (Legacy)"
         default: return engineID
         }
+    }
+
+    static func speakerColor(forOrdinal ordinal: Int) -> Color {
+        let palette: [Color] = [.blue, .purple, .teal, .orange, .pink, .indigo]
+        return palette[Int(ordinal.magnitude % UInt(palette.count))]
+    }
+
+    static func sanitizedExportFilename(from title: String, ext: String) -> String {
+        let illegal = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\:*?\"<>|"))
+        let padding = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "."))
+        let basename = title.components(separatedBy: illegal).joined().trimmingCharacters(in: padding)
+        let suffix = ext.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        let title = basename.isEmpty ? "Transcript" : basename
+        return suffix.isEmpty ? title : "\(title).\(suffix)"
     }
 
     static func deliveryLabel(for state: WatchOutboxItem.DeliveryState) -> String {

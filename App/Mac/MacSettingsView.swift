@@ -245,9 +245,102 @@ private struct MacTranscriptionSettings: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            enhancementSettings
         }
         .formStyle(.grouped)
         .task { refreshEngines() }
+    }
+
+    @ViewBuilder
+    private var enhancementSettings: some View {
+        let quality = settings.effectiveDenoiseQuality
+        let transcription = store.transcription
+
+        Section("Audio Enhancement & Speakers") {
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Clean Background Noise", isOn: $settings.denoiseBeforeTranscription)
+                Text("Cleans wind, fan, café chatter, and room echo on a temporary copy before transcribing. Your original recording stays untouched.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Picker("Noise Cleaner Quality", selection: $settings.denoiseQuality) {
+                ForEach(DenoiseQuality.allCases) { preset in
+                    Text(preset.displayName).tag(preset.rawValue)
+                }
+            }
+
+            enhancementModelRow(
+                "Noise Cleaner Model",
+                size: quality.approximateSizeLabel,
+                installed: transcription?.installedDenoiseQualities.contains(quality) == true,
+                progress: transcription?.downloadingDenoiseQuality == quality ? transcription?.denoiseDownloadProgress : nil,
+                error: transcription?.denoiseDownloadError,
+                download: { Task { await transcription?.downloadDenoiseModel(quality: quality) } },
+                remove: { Task { await transcription?.removeDenoiseModel(quality: quality) } }
+            )
+
+            Toggle("Identify Speakers", isOn: $settings.diarizeDuringTranscription)
+
+            enhancementModelRow(
+                "Speaker Identification Model",
+                size: SpeakerDiarizationService.approximateModelSizeLabel,
+                installed: transcription?.isDiarizerInstalled == true,
+                progress: transcription?.isDownloadingDiarizer == true ? transcription?.diarizerDownloadProgress : nil,
+                error: transcription?.diarizerDownloadError,
+                download: { Task { await transcription?.downloadDiarizerModels() } },
+                remove: { Task { await transcription?.removeDiarizerModels() } }
+            )
+        }
+    }
+
+    private func enhancementModelRow(
+        _ title: String,
+        size: String,
+        installed: Bool,
+        progress: Double?,
+        error: String?,
+        download: @escaping () -> Void,
+        remove: @escaping () -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Text(title)
+                Text(size)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if progress == nil {
+                    if installed {
+                        MacPill(text: "Ready", symbol: "checkmark", tint: .green)
+                        Button(role: .destructive, action: remove) {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(isAnyDownloadActive)
+                        .accessibilityLabel("Remove \(title)")
+                        .help("Remove \(title)")
+                    } else {
+                        Button("Download", action: download)
+                            .controlSize(.small)
+                            .disabled(store.transcription == nil || isAnyDownloadActive)
+                            .accessibilityLabel("Download \(title)")
+                    }
+                }
+            }
+            if let progress {
+                ProgressView("Downloading \(title)", value: progress)
+                    .progressViewStyle(.linear)
+                    .controlSize(.small)
+            }
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
+        }
     }
 
     private func parakeetPresetRow(_ preset: ParakeetModelPreset) -> some View {

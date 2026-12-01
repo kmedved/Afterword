@@ -59,6 +59,8 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
     public let localeIdentifier: String
     public let completedAt: Date
     public let segments: [TranscriptSegment]
+    /// Optional user-assigned custom display names keyed by raw speaker label (e.g., `"Speaker 1": "Alex"`).
+    public let speakerNames: [String: String]?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -67,7 +69,8 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         model: String? = nil,
         localeIdentifier: String,
         completedAt: Date,
-        segments: [TranscriptSegment]
+        segments: [TranscriptSegment],
+        speakerNames: [String: String]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.recordingId = recordingId
@@ -84,6 +87,79 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
                 speaker: segment.speaker
             )
         }
+        let cleaned = speakerNames?.reduce(into: [String: String]()) { acc, pair in
+            let key = pair.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = pair.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty && !value.isEmpty {
+                acc[key] = value
+            }
+        }
+        self.speakerNames = (cleaned?.isEmpty == false) ? cleaned : nil
+    }
+
+    public func displaySpeakerName(for rawSpeaker: String) -> String {
+        let trimmedKey = rawSpeaker.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let custom = speakerNames?[trimmedKey]?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        return trimmedKey
+    }
+
+    /// Unique raw speaker labels ordered deterministically by first appearance in the transcript.
+    public var orderedSpeakers: [String] {
+        var seen: Set<String> = []
+        var ordered: [String] = []
+        for segment in segments {
+            guard let raw = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                continue
+            }
+            if seen.insert(raw).inserted {
+                ordered.append(raw)
+            }
+        }
+        return ordered
+    }
+
+    public func speakerOrdinal(for rawSpeaker: String) -> Int {
+        let trimmed = rawSpeaker.trimmingCharacters(in: .whitespacesAndNewlines)
+        return orderedSpeakers.firstIndex(of: trimmed) ?? 0
+    }
+
+    public func renamingSpeaker(_ rawSpeaker: String, to newName: String?, updatedAt: Date = Date()) -> Transcript {
+        let key = rawSpeaker.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return self }
+        var updated = speakerNames ?? [:]
+        let cleaned = newName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if cleaned.isEmpty || cleaned == key {
+            updated.removeValue(forKey: key)
+        } else {
+            updated[key] = cleaned
+        }
+        let nextTimestamp = max(updatedAt, completedAt.addingTimeInterval(0.001))
+        return Transcript(
+            schemaVersion: schemaVersion,
+            recordingId: recordingId,
+            engine: engine,
+            model: model,
+            localeIdentifier: localeIdentifier,
+            completedAt: nextTimestamp,
+            segments: segments,
+            speakerNames: updated.isEmpty ? nil : updated
+        )
+    }
+
+    public func withSegments(_ newSegments: [TranscriptSegment], updatedAt: Date = Date()) -> Transcript {
+        let nextTimestamp = max(updatedAt, completedAt.addingTimeInterval(0.001))
+        return Transcript(
+            schemaVersion: schemaVersion,
+            recordingId: recordingId,
+            engine: engine,
+            model: model,
+            localeIdentifier: localeIdentifier,
+            completedAt: nextTimestamp,
+            segments: newSegments,
+            speakerNames: speakerNames
+        )
     }
 
     public var plainText: String {
@@ -101,7 +177,8 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
                 guard !trimmed.isEmpty else { return nil }
                 if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !speaker.isEmpty {
-                    return "[\(segment.formattedStartTimestamp)] \(speaker): \(trimmed)"
+                    let display = displaySpeakerName(for: speaker)
+                    return "[\(segment.formattedStartTimestamp)] \(display): \(trimmed)"
                 }
                 return "[\(segment.formattedStartTimestamp)] \(trimmed)"
             }
@@ -115,7 +192,7 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             let start = Self.formatSubtitleTimestamp(milliseconds: segment.startMs, decimalSeparator: ",")
             let end = Self.formatSubtitleTimestamp(milliseconds: max(segment.endMs, segment.startMs + 100), decimalSeparator: ",")
             let body = if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
-                "[\(speaker)]: \(trimmed)"
+                "[\(displaySpeakerName(for: speaker))]: \(trimmed)"
             } else {
                 trimmed
             }
@@ -131,7 +208,7 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             let start = Self.formatSubtitleTimestamp(milliseconds: segment.startMs, decimalSeparator: ".")
             let end = Self.formatSubtitleTimestamp(milliseconds: max(segment.endMs, segment.startMs + 100), decimalSeparator: ".")
             let body = if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
-                "<v \(speaker)>\(trimmed)</v>"
+                "<v \(displaySpeakerName(for: speaker))>\(trimmed)</v>"
             } else {
                 trimmed
             }
@@ -139,6 +216,119 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         }
         .joined(separator: "\n\n")
         return cues.isEmpty ? "WEBVTT\n" : "WEBVTT\n\n\(cues)\n"
+    }
+
+    /// Formats the transcript as clean Markdown (ready for Obsidian, Notion, Apple Notes, or LLMs).
+    public func markdownText(
+        title: String,
+        createdAt: Date? = nil,
+        deviceName: String? = nil,
+        engineDisplayName: String? = nil
+    ) -> String {
+        var lines: [String] = []
+        let heading = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        lines.append("# \(heading.isEmpty ? "Afterword Transcript" : heading)")
+        lines.append("")
+
+        if let createdAt {
+            let formattedDate = createdAt.formatted(date: .abbreviated, time: .shortened)
+            if let deviceName, !deviceName.isEmpty {
+                lines.append("- **Recorded:** \(formattedDate) · \(deviceName)")
+            } else {
+                lines.append("- **Recorded:** \(formattedDate)")
+            }
+        }
+        let engineLabel = engineDisplayName ?? engine
+        let modelPart = model.flatMap { $0.isEmpty ? nil : " (`\($0)`)" } ?? ""
+        lines.append("- **Engine:** \(engineLabel)\(modelPart) · `\(localeIdentifier)`")
+        if !orderedSpeakers.isEmpty {
+            let names = orderedSpeakers.map { displaySpeakerName(for: $0) }.joined(separator: ", ")
+            lines.append("- **Speakers:** \(names)")
+        }
+        lines.append("")
+        lines.append("---")
+        lines.append("")
+
+        for segment in segments {
+            let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let rawSpeaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSpeaker.isEmpty {
+                let speaker = displaySpeakerName(for: rawSpeaker)
+                lines.append("- **`\(segment.formattedStartTimestamp)`** **\(speaker):** \(trimmed)")
+            } else {
+                lines.append("- **`\(segment.formattedStartTimestamp)`** \(trimmed)")
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Versioned structured JSON export document for scripts, automation, and LLM pipelines.
+    public struct ExportedJSONDocument: Codable, Sendable, Equatable {
+        public struct ExportedSegment: Codable, Sendable, Equatable {
+            public let index: Int
+            public let startMs: Int
+            public let endMs: Int
+            public let timestamp: String
+            public let speakerId: String?
+            public let speaker: String?
+            public let text: String
+        }
+
+        public let schemaVersion: Int
+        public let recordingId: UUID
+        public let title: String?
+        public let recordedAt: Date?
+        public let sourceDevice: String?
+        public let engine: String
+        public let engineDisplayName: String?
+        public let model: String?
+        public let localeIdentifier: String
+        public let completedAt: Date
+        public let speakers: [String: String]
+        public let plainText: String
+        public let segments: [ExportedSegment]
+    }
+
+    public func exportedJSON(
+        title: String? = nil,
+        createdAt: Date? = nil,
+        deviceName: String? = nil,
+        engineDisplayName: String? = nil
+    ) throws -> String {
+        var resolvedSpeakers: [String: String] = [:]
+        for raw in orderedSpeakers {
+            resolvedSpeakers[raw] = displaySpeakerName(for: raw)
+        }
+        let exportedSegments = segments.map { segment in
+            let raw = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolved = raw.flatMap { $0.isEmpty ? nil : displaySpeakerName(for: $0) }
+            return ExportedJSONDocument.ExportedSegment(
+                index: segment.index,
+                startMs: segment.startMs,
+                endMs: segment.endMs,
+                timestamp: segment.formattedStartTimestamp,
+                speakerId: raw?.isEmpty == true ? nil : raw,
+                speaker: resolved,
+                text: segment.text
+            )
+        }
+        let document = ExportedJSONDocument(
+            schemaVersion: Self.currentSchemaVersion,
+            recordingId: recordingId,
+            title: title,
+            recordedAt: createdAt,
+            sourceDevice: deviceName,
+            engine: engine,
+            engineDisplayName: engineDisplayName,
+            model: model,
+            localeIdentifier: localeIdentifier,
+            completedAt: completedAt,
+            speakers: resolvedSpeakers,
+            plainText: plainText,
+            segments: exportedSegments
+        )
+        let data = try AfterwordJSONCoding.makeEncoder().encode(document)
+        return String(decoding: data, as: UTF8.self) + "\n"
     }
 
     private static func formatSubtitleTimestamp(milliseconds: Int, decimalSeparator: String) -> String {
@@ -154,7 +344,14 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         let needle = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return true }
         return segments.contains { segment in
-            segment.text.localizedCaseInsensitiveContains(needle)
+            if segment.text.localizedCaseInsensitiveContains(needle) {
+                return true
+            }
+            if let raw = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return raw.localizedCaseInsensitiveContains(needle)
+                    || displaySpeakerName(for: raw).localizedCaseInsensitiveContains(needle)
+            }
+            return false
         }
     }
 }

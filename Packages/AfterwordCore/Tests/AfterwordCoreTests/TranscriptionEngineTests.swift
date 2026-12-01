@@ -139,4 +139,57 @@ struct TranscriptionEngineTests {
         #expect(ParakeetModelCatalog.supportsLocale(Locale(identifier: "en_US"), for: "parakeet-tdt-v2"))
         #expect(!ParakeetModelCatalog.supportsLocale(Locale(identifier: "es_ES"), for: "parakeet-tdt-v2"))
     }
+
+    @Test("SpeakerAlignment normalizes IDs by first appearance, aligns by overlap, and handles boundary fallback")
+    func speakerAlignmentAndExports() throws {
+        let turns = [
+            DiarizedTurn(speakerId: "S2", startMs: 0, endMs: 2_500),
+            DiarizedTurn(speakerId: "S0", startMs: 2_600, endMs: 5_200),
+            DiarizedTurn(speakerId: "S2", startMs: 5_400, endMs: 7_000)
+        ]
+        let normalized = SpeakerAlignment.normalizeTurns(turns)
+        #expect(normalized.map(\.speakerId) == ["Speaker 1", "Speaker 2", "Speaker 1"])
+
+        let segments = [
+            TranscriptSegment(index: 0, startMs: 100, endMs: 2_200, text: "Welcome everyone."),
+            TranscriptSegment(index: 1, startMs: 2_520, endMs: 2_580, text: "Yeah."), // tiny boundary gap -> nearest
+            TranscriptSegment(index: 2, startMs: 2_700, endMs: 5_000, text: "Thanks for having me."),
+            TranscriptSegment(index: 3, startMs: 5_500, endMs: 6_800, text: "Let's dive in.")
+        ]
+        let labeled = SpeakerAlignment.assignSpeakers(to: segments, turns: turns)
+        #expect(labeled.map(\.speaker) == ["Speaker 1", "Speaker 1", "Speaker 2", "Speaker 1"])
+
+        let tx = Transcript(
+            recordingId: UUID(),
+            engine: ParakeetModelCatalog.engineID,
+            model: "parakeet-tdt-v3",
+            localeIdentifier: "en_US",
+            completedAt: Date(timeIntervalSince1970: 1_796_060_000),
+            segments: labeled
+        ).renamingSpeaker("Speaker 1", to: "Konstantin")
+         .renamingSpeaker("Speaker 2", to: "Alex")
+
+        #expect(tx.orderedSpeakers == ["Speaker 1", "Speaker 2"])
+        #expect(tx.displaySpeakerName(for: "Speaker 1") == "Konstantin")
+        #expect(tx.displaySpeakerName(for: "Speaker 2") == "Alex")
+        #expect(tx.matches(searchQuery: "Alex"))
+        #expect(tx.timestampedText.contains("[00:00] Konstantin: Welcome everyone."))
+        #expect(tx.srtText.contains("[Alex]: Thanks for having me."))
+        #expect(tx.vttText.contains("<v Alex>Thanks for having me.</v>"))
+
+        let md = tx.markdownText(title: "Product Sync", deviceName: "Mac", engineDisplayName: "Parakeet")
+        #expect(md.contains("# Product Sync"))
+        #expect(md.contains("**Speakers:** Konstantin, Alex"))
+        #expect(md.contains("**Konstantin:** Welcome everyone."))
+
+        let jsonString = try tx.exportedJSON(title: "Product Sync", deviceName: "Mac", engineDisplayName: "Parakeet")
+        let decoded = try AfterwordJSONCoding.makeDecoder().decode(
+            Transcript.ExportedJSONDocument.self,
+            from: Data(jsonString.utf8)
+        )
+        #expect(decoded.schemaVersion == Transcript.currentSchemaVersion)
+        #expect(decoded.speakers["Speaker 1"] == "Konstantin")
+        #expect(decoded.segments[2].speakerId == "Speaker 2")
+        #expect(decoded.segments[2].speaker == "Alex")
+    }
 }

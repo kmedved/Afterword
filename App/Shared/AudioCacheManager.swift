@@ -4,7 +4,7 @@ import Foundation
 
 /// Tracks recently played/accessed audio files on iPhone and computes safe LRU eviction candidates.
 /// Invariant: Never evicts a recording whose `AudioFile` has NOT been confirmed uploaded to CloudKit
-/// (or a recording currently loaded for playback).
+/// (or any recording the caller marks as protected: playback, transcription, diarization, queued retries).
 actor AudioCacheManager {
     private struct CacheIndex: Codable {
         var lastAccessedByID: [UUID: Date] = [:]
@@ -49,11 +49,12 @@ actor AudioCacheManager {
     }
 
     /// Computes recording IDs eligible for eviction to stay within `maxCacheBytes`.
-    /// Only evicts recordings present in `confirmedCloudAudioIDs` and NOT equal to `protectedID`.
+    /// Only evicts recordings present in `confirmedCloudAudioIDs` and NOT in `protectedIDs`
+    /// (playback, active transcription/diarization, and pending manual retries).
     func evictionCandidates(
         from recordings: [StoredRecording],
         confirmedCloudAudioIDs: Set<UUID>,
-        protectedID: UUID? = nil,
+        protectedIDs: Set<UUID> = [],
         targetBytes: Int64? = nil
     ) -> [UUID] {
         let limit = targetBytes ?? maxCacheBytes
@@ -63,7 +64,7 @@ actor AudioCacheManager {
         let evictable = recordings
             .filter { rec in
                 rec.hasLocalAudio
-                    && rec.id != protectedID
+                    && !protectedIDs.contains(rec.id)
                     && confirmedCloudAudioIDs.contains(rec.id)
             }
             .sorted { lhs, rhs in

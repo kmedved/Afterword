@@ -8,6 +8,9 @@ struct MacMenuBarView: View {
     @Environment(\.openWindow) private var openWindow
 
     private var isSyncing: Bool { store.syncStatus == .syncing }
+    private var activeRecordingID: UUID? {
+        store.transcription?.activeDiarizationRecordingID ?? store.transcription?.activeAttempt?.key.recordingId
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -108,7 +111,7 @@ struct MacMenuBarView: View {
 
     @ViewBuilder
     private var queueIcon: some View {
-        if store.transcription?.activeAttempt != nil {
+        if activeRecordingID != nil || store.transcription?.isDownloadingAnyModel == true {
             ProgressView().controlSize(.small)
         } else if failureCount > 0 {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -121,11 +124,14 @@ struct MacMenuBarView: View {
 
     @ViewBuilder
     private var queueTitle: some View {
-        if let attempt = store.transcription?.activeAttempt {
-            Text(title(for: attempt.key.recordingId))
+        if let activeRecordingID {
+            Text(title(for: activeRecordingID))
                 .font(.callout.weight(.medium))
                 .lineLimit(1)
                 .truncationMode(.tail)
+        } else if store.transcription?.isDownloadingAnyModel == true {
+            Text("Preparing Model")
+                .font(.callout.weight(.medium))
         } else if store.transcription == nil {
             Text("Transcription unavailable")
                 .font(.callout.weight(.medium))
@@ -142,20 +148,34 @@ struct MacMenuBarView: View {
             Text(parts.joined(separator: " · "))
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private var subtitleParts: [String] {
         var parts: [String] = []
-        if let downloading = store.transcription?.downloadingParakeetVariant {
-            let pct = Int(((store.transcription?.parakeetDownloadProgress ?? 0) * 100).rounded())
-            parts.append("Downloading \(ParakeetModelCatalog.displayName(for: downloading)) (\(pct)%)")
-        } else if let downloading = store.transcription?.downloadingWhisperVariant {
-            let pct = Int(((store.transcription?.whisperDownloadProgress ?? 0) * 100).rounded())
-            parts.append("Downloading \(WhisperModelCatalog.displayName(for: downloading)) (\(pct)%)")
-        } else if let attempt = store.transcription?.activeAttempt {
-            parts.append("Transcribing with \(AfterwordFormatters.engineDisplayName(for: attempt.key.engineId))")
+        if let transcription = store.transcription {
+            if let stage = transcription.activeStageDescription, activeRecordingID != nil {
+                parts.append(stage)
+            } else if transcription.activeDiarizationRecordingID != nil {
+                parts.append("Identifying speakers…")
+            } else if let attempt = transcription.activeAttempt {
+                parts.append("Transcribing with \(AfterwordFormatters.engineDisplayName(for: attempt.key.engineId))")
+            }
+
+            if let quality = transcription.downloadingDenoiseQuality {
+                let pct = Int((transcription.denoiseDownloadProgress * 100).rounded())
+                parts.append("Downloading noise cleaner (\(quality.shortLabel), \(pct)%)")
+            } else if transcription.isDownloadingDiarizer {
+                let pct = Int((transcription.diarizerDownloadProgress * 100).rounded())
+                parts.append("Downloading speaker model (\(pct)%)")
+            } else if let downloading = transcription.downloadingParakeetVariant {
+                let pct = Int((transcription.parakeetDownloadProgress * 100).rounded())
+                parts.append("Downloading \(ParakeetModelCatalog.displayName(for: downloading)) (\(pct)%)")
+            } else if let downloading = transcription.downloadingWhisperVariant {
+                let pct = Int((transcription.whisperDownloadProgress * 100).rounded())
+                parts.append("Downloading \(WhisperModelCatalog.displayName(for: downloading)) (\(pct)%)")
+            }
         }
         let queued = store.transcription?.pendingManualRetries.count ?? 0
         if queued > 0 {

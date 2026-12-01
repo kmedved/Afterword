@@ -14,6 +14,7 @@
 		AF0000000000000000000106 /* WhisperKit in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000413 /* WhisperKit */; };
 		AF0000000000000000000107 /* FluidAudio in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000421 /* FluidAudio */; };
 		AF0000000000000000000108 /* FluidAudio in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000423 /* FluidAudio */; };
+		AF0000000000000000000109 /* Afterword-Share.appex in Embed Foundation Extensions */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000024 /* Afterword-Share.appex */; settings = { ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 
 		/* iPhone Sources */
 		AF0000000000000000000201 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
@@ -33,6 +34,9 @@
 		AF000000000000000000020F /* WhisperKitTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */; };
 		AF0000000000000000000210 /* AudioImportService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000015 /* AudioImportService.swift */; };
 		AF0000000000000000000211 /* ParakeetTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */; };
+		AF0000000000000000000212 /* AudioDenoiseService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000017 /* AudioDenoiseService.swift */; };
+		AF0000000000000000000213 /* SpeakerDiarizationService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000018 /* SpeakerDiarizationService.swift */; };
+		AF0000000000000000000214 /* SharedInboxService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000019 /* SharedInboxService.swift */; };
 
 		/* Watch Sources */
 		AF0000000000000000000221 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
@@ -63,6 +67,11 @@
 		AF0000000000000000000250 /* WhisperKitTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */; };
 		AF0000000000000000000251 /* AudioImportService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000015 /* AudioImportService.swift */; };
 		AF0000000000000000000252 /* ParakeetTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */; };
+		AF0000000000000000000253 /* AudioDenoiseService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000017 /* AudioDenoiseService.swift */; };
+		AF0000000000000000000254 /* SpeakerDiarizationService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000018 /* SpeakerDiarizationService.swift */; };
+
+		/* Share Extension Sources */
+		AF0000000000000000000261 /* ShareViewController.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000020 /* ShareViewController.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -72,6 +81,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = AF0000000000000000000602;
 			remoteInfo = "Afterword-Watch";
+		};
+		AF0000000000000000000304 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AF0000000000000000000500 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AF0000000000000000000604;
+			remoteInfo = "Afterword-Share";
 		};
 /* End PBXContainerItemProxy section */
 
@@ -83,6 +99,15 @@
 			dstSubfolderSpec = 16;
 			files = (AF0000000000000000000101 /* Afterword-Watch.app in Embed Watch Content */,);
 			name = "Embed Watch Content";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AF0000000000000000000305 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (AF0000000000000000000109 /* Afterword-Share.appex in Embed Foundation Extensions */,);
+			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXCopyFilesBuildPhase section */
@@ -110,6 +135,10 @@
 		AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WhisperKitTranscriptionEngine.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000015 /* AudioImportService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioImportService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ParakeetTranscriptionEngine.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000017 /* AudioDenoiseService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioDenoiseService.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000018 /* SpeakerDiarizationService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SpeakerDiarizationService.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000019 /* SharedInboxService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SharedInboxService.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000020 /* ShareViewController.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ShareViewController.swift"; sourceTree = "<group>"; };
 
 		AF000000000000000000001A /* Signing.xcconfig */ = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Signing.xcconfig"; sourceTree = "<group>"; };
 		AF000000000000000000001B /* iPhone-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "iPhone-Info.plist"; sourceTree = "<group>"; };
@@ -117,10 +146,13 @@
 		AF000000000000000000001D /* Mac-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Mac-Info.plist"; sourceTree = "<group>"; };
 		AF000000000000000000001E /* iPhone.entitlements */ = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "iPhone.entitlements"; sourceTree = "<group>"; };
 		AF000000000000000000001F /* Mac.entitlements */ = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "Mac.entitlements"; sourceTree = "<group>"; };
+		AF0000000000000000000025 /* ShareExtension-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "ShareExtension-Info.plist"; sourceTree = "<group>"; };
+		AF0000000000000000000026 /* ShareExtension.entitlements */ = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "ShareExtension.entitlements"; sourceTree = "<group>"; };
 
 		AF0000000000000000000021 /* Afterword-iPhone.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-iPhone.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AF0000000000000000000022 /* Afterword-Watch.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-Watch.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AF0000000000000000000023 /* Afterword-Mac.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-Mac.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		AF0000000000000000000024 /* Afterword-Share.appex */ = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Afterword-Share.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -150,6 +182,12 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AF0000000000000000000704 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -162,6 +200,8 @@
 				AF000000000000000000001D /* Mac-Info.plist */,
 				AF000000000000000000001E /* iPhone.entitlements */,
 				AF000000000000000000001F /* Mac.entitlements */,
+				AF0000000000000000000025 /* ShareExtension-Info.plist */,
+				AF0000000000000000000026 /* ShareExtension.entitlements */,
 			);
 			path = Config;
 			sourceTree = "<group>";
@@ -192,6 +232,9 @@
 				AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */,
 				AF0000000000000000000015 /* AudioImportService.swift */,
 				AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */,
+				AF0000000000000000000017 /* AudioDenoiseService.swift */,
+				AF0000000000000000000018 /* SpeakerDiarizationService.swift */,
+				AF0000000000000000000019 /* SharedInboxService.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -223,6 +266,14 @@
 			path = Watch;
 			sourceTree = "<group>";
 		};
+		AF000000000000000000080A /* ShareExtension */ = {
+			isa = PBXGroup;
+			children = (
+				AF0000000000000000000020 /* ShareViewController.swift */,
+			);
+			path = ShareExtension;
+			sourceTree = "<group>";
+		};
 		AF0000000000000000000807 /* App */ = {
 			isa = PBXGroup;
 			children = (
@@ -232,6 +283,7 @@
 				AF0000000000000000000804 /* Mac */,
 				AF0000000000000000000805 /* iPhone */,
 				AF0000000000000000000806 /* Watch */,
+				AF000000000000000000080A /* ShareExtension */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -242,6 +294,7 @@
 				AF0000000000000000000021 /* Afterword-iPhone.app */,
 				AF0000000000000000000022 /* Afterword-Watch.app */,
 				AF0000000000000000000023 /* Afterword-Mac.app */,
+				AF0000000000000000000024 /* Afterword-Share.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -265,9 +318,13 @@
 				AF0000000000000000000701 /* Frameworks */,
 				AF0000000000000000000721 /* Resources */,
 				AF0000000000000000000302 /* Embed Watch Content */,
+				AF0000000000000000000305 /* Embed Foundation Extensions */,
 			);
 			buildRules = ();
-			dependencies = (AF0000000000000000000303 /* PBXTargetDependency */,);
+			dependencies = (
+				AF0000000000000000000303 /* PBXTargetDependency */,
+				AF0000000000000000000306 /* PBXTargetDependency */,
+			);
 			name = "Afterword-iPhone";
 			packageProductDependencies = (
 				AF0000000000000000000401 /* AfterwordCore */,
@@ -314,6 +371,22 @@
 			productReference = AF0000000000000000000023 /* Afterword-Mac.app */;
 			productType = "com.apple.product-type.application";
 		};
+		AF0000000000000000000604 /* Afterword-Share */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AF0000000000000000000905 /* Build configuration list for PBXNativeTarget "Afterword-Share" */;
+			buildPhases = (
+				AF0000000000000000000714 /* Sources */,
+				AF0000000000000000000704 /* Frameworks */,
+				AF0000000000000000000724 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = "Afterword-Share";
+			packageProductDependencies = ();
+			productName = "Afterword-Share";
+			productReference = AF0000000000000000000024 /* Afterword-Share.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -323,9 +396,10 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 2700;
 				TargetAttributes = {
-					AF0000000000000000000601 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.BackgroundModes = { enabled = 1; }; com.apple.Push = { enabled = 1; }; com.apple.iCloud = { enabled = 1; }; }; };
+					AF0000000000000000000601 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.ApplicationGroups.iOS = { enabled = 1; }; com.apple.BackgroundModes = { enabled = 1; }; com.apple.Push = { enabled = 1; }; com.apple.iCloud = { enabled = 1; }; }; };
 					AF0000000000000000000602 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.BackgroundModes = { enabled = 1; }; }; };
 					AF0000000000000000000603 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.Push = { enabled = 1; }; com.apple.iCloud = { enabled = 1; }; }; };
+					AF0000000000000000000604 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.ApplicationGroups.iOS = { enabled = 1; }; }; };
 				};
 			};
 			buildConfigurationList = AF0000000000000000000901 /* Build configuration list for PBXProject "Afterword" */;
@@ -346,6 +420,7 @@
 				AF0000000000000000000601 /* Afterword-iPhone */,
 				AF0000000000000000000602 /* Afterword-Watch */,
 				AF0000000000000000000603 /* Afterword-Mac */,
+				AF0000000000000000000604 /* Afterword-Share */,
 			);
 		};
 /* End PBXProject section */
@@ -364,6 +439,12 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		AF0000000000000000000723 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AF0000000000000000000724 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = ();
@@ -393,6 +474,9 @@
 				AF000000000000000000020F /* WhisperKitTranscriptionEngine.swift in Sources */,
 				AF0000000000000000000210 /* AudioImportService.swift in Sources */,
 				AF0000000000000000000211 /* ParakeetTranscriptionEngine.swift in Sources */,
+				AF0000000000000000000212 /* AudioDenoiseService.swift in Sources */,
+				AF0000000000000000000213 /* SpeakerDiarizationService.swift in Sources */,
+				AF0000000000000000000214 /* SharedInboxService.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -433,6 +517,16 @@
 				AF0000000000000000000250 /* WhisperKitTranscriptionEngine.swift in Sources */,
 				AF0000000000000000000251 /* AudioImportService.swift in Sources */,
 				AF0000000000000000000252 /* ParakeetTranscriptionEngine.swift in Sources */,
+				AF0000000000000000000253 /* AudioDenoiseService.swift in Sources */,
+				AF0000000000000000000254 /* SpeakerDiarizationService.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AF0000000000000000000714 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AF0000000000000000000261 /* ShareViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -443,6 +537,11 @@
 			isa = PBXTargetDependency;
 			target = AF0000000000000000000602 /* Afterword-Watch */;
 			targetProxy = AF0000000000000000000301 /* PBXContainerItemProxy */;
+		};
+		AF0000000000000000000306 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AF0000000000000000000604 /* Afterword-Share */;
+			targetProxy = AF0000000000000000000304 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -567,6 +666,38 @@
 			};
 			name = Release;
 		};
+		AF0000000000000000000A41 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).share";
+				CODE_SIGN_ENTITLEMENTS = App/Config/ShareExtension.entitlements;
+				INFOPLIST_FILE = "App/Config/ShareExtension-Info.plist";
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				SKIP_INSTALL = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+			};
+			name = Debug;
+		};
+		AF0000000000000000000A42 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).share";
+				CODE_SIGN_ENTITLEMENTS = App/Config/ShareExtension.entitlements;
+				INFOPLIST_FILE = "App/Config/ShareExtension-Info.plist";
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				SKIP_INSTALL = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -591,6 +722,12 @@
 		AF0000000000000000000904 /* Build configuration list for PBXNativeTarget "Afterword-Mac" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (AF0000000000000000000A31 /* Debug */, AF0000000000000000000A32 /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AF0000000000000000000905 /* Build configuration list for PBXNativeTarget "Afterword-Share" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AF0000000000000000000A41 /* Debug */, AF0000000000000000000A42 /* Release */,);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};

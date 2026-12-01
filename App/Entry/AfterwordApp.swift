@@ -1,5 +1,8 @@
 import AfterwordCore
 import SwiftUI
+#if os(macOS) && DEBUG
+import AVFoundation
+#endif
 #if os(iOS)
 import UIKit
 #elseif os(watchOS)
@@ -46,6 +49,9 @@ struct AfterwordApp: App {
         WindowGroup("Afterword") {
             iPhoneRootView(store: store)
                 .task { await store.performLaunchRecovery() }
+                .onOpenURL { url in
+                    Task { await store.handleIncomingURL(url) }
+                }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         Task { await store.handleSceneBecameActive() }
@@ -97,8 +103,8 @@ final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
         }
         Task { @MainActor in
             #if DEBUG
-            if await MacEngineVerifier.runIfRequested() {
-                exit(0)
+            if let status = await MacEngineVerifier.runIfRequested() {
+                exit(status)
             }
             #endif
             await AfterwordStore.shared.performLaunchRecovery()
@@ -195,121 +201,304 @@ private enum MacSnapshotExporter {
     }
 }
 
-/// Optional CLI-only end-to-end verification (`--seed-demo --verify-engines <audioPath> [--models-dir <dir>] [--variant <id>]`)
-/// that exercises `AudioImportService`, `AppleSpeechTranscriptionEngine`, and `WhisperKitTranscriptionEngine` on real audio.
+/// Runs the requested debug checks against real media without adding recordings to the library.
 @MainActor
 private enum MacEngineVerifier {
-    static func runIfRequested() async -> Bool {
+    private enum Check: String, CaseIterable {
+        case engines = "--verify-engines"
+        case denoise = "--verify-denoise"
+        case diarize = "--verify-diarize"
+        case video = "--verify-video"
+    }
+
+    private struct VerificationError: LocalizedError {
+        let message: String
+
+        init(_ message: String) {
+            self.message = message
+        }
+
+        var errorDescription: String? { message }
+    }
+
+    static func runIfRequested() async -> Int32? {
         let args = ProcessInfo.processInfo.arguments
-        guard let idx = args.firstIndex(of: "--verify-engines"), args.indices.contains(idx + 1) else {
-            return false
-        }
-        let sourceURL = URL(fileURLWithPath: args[idx + 1])
-        let modelsDir: URL
-        if let mIdx = args.firstIndex(of: "--models-dir"), args.indices.contains(mIdx + 1) {
-            modelsDir = URL(fileURLWithPath: args[mIdx + 1], isDirectory: true)
-        } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? URL.applicationSupportDirectory
-            modelsDir = appSupport.appendingPathComponent("Afterword/Models/WhisperKit", isDirectory: true)
-        }
-        let variant: String
-        if let vIdx = args.firstIndex(of: "--variant"), args.indices.contains(vIdx + 1) {
-            variant = args[vIdx + 1]
-        } else {
-            variant = WhisperModelCatalog.recommendedMacDefault
-        }
-
+        let checks = Check.allCases.filter { args.contains($0.rawValue) }
+        guard !checks.isEmpty else { return nil }
+        let modelsRoot = URL.applicationSupportDirectory.appendingPathComponent("Afterword/Models", isDirectory: true)
         let log = AppLog(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("AfterwordVerify", isDirectory: true))
-        print("=== Afterword Engine Verification ===")
-        print("Source: \(sourceURL.path)")
-        print("Models dir: \(modelsDir.path)")
-        print("Whisper variant: \(variant)")
-        fflush(stdout)
-
+        let modelsDir: URL
+        let variant: String
         do {
-            let prepared = try AudioImportService.prepareImport(from: sourceURL, device: .mac)
-            defer { try? FileManager.default.removeItem(at: prepared.tempDirectoryURL) }
-            print("[OK] AudioImportService -> \(prepared.manifest.audioFilename) (\(prepared.manifest.durationMs) ms, \(prepared.manifest.audioByteCount) bytes, sha256=\(prepared.manifest.audioSHA256.prefix(12))...)")
-            fflush(stdout)
-
-            // 1. Apple Speech
-            if #available(macOS 26.0, *) {
-                let start = Date()
-                let appleEngine = AppleSpeechTranscriptionEngine(automaticallyDownloadsModel: true)
-                do {
-                    let tx = try await appleEngine.transcribe(
-                        recordingId: prepared.manifest.id,
-                        audioURL: prepared.audioURL,
-                        locale: Locale(identifier: "en_US")
-                    )
-                    let elapsed = String(format: "%.2f", Date().timeIntervalSince(start))
-                    print("[OK] Apple Speech (\(elapsed)s, \(tx.segments.count) segments): \(tx.plainText)")
-                } catch {
-                    print("[WARN] Apple Speech failed: \(error)")
-                }
-                fflush(stdout)
-            }
-
-            // 2. Built-in WhisperKit CoreML
-            let store = WhisperKitModelStore(modelsRootURL: modelsDir, log: log)
-            let start = Date()
-            let lastBucket = LockBox()
-            let whisperEngine = WhisperKitTranscriptionEngine(
-                modelVariant: variant,
-                modelStore: store,
-                downloadProgressHandler: { _, fraction in
-                    let pct = Int((fraction * 100).rounded())
-                    if lastBucket.shouldEmit(pct) {
-                        print("[WhisperKit download] \(pct)%")
-                        fflush(stdout)
-                    }
-                }
-            )
-            let tx = try await whisperEngine.transcribe(
-                recordingId: prepared.manifest.id,
-                audioURL: prepared.audioURL,
-                locale: Locale(identifier: "en_US")
-            )
-            let elapsed = String(format: "%.2f", Date().timeIntervalSince(start))
-            let installed = await store.installedVariants()
-            print("[OK] WhisperKit '\(variant)' (\(elapsed)s, \(tx.segments.count) segments, installed=\(installed.sorted())): \(tx.plainText)")
-            fflush(stdout)
-
-            // 3. Built-in Parakeet TDT CoreML (FluidAudio)
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? URL.applicationSupportDirectory
-            let parakeetDir = appSupport.appendingPathComponent("Afterword/Models/Parakeet", isDirectory: true)
-            let parakeetVariant = ParakeetModelCatalog.recommendedMacDefault
-            let parakeetStore = ParakeetModelStore(modelsRootURL: parakeetDir, log: log)
-            let parakeetStart = Date()
-            let parakeetBucket = LockBox()
-            let parakeetEngine = ParakeetTranscriptionEngine(
-                modelVariant: parakeetVariant,
-                modelStore: parakeetStore,
-                downloadProgressHandler: { _, fraction in
-                    let pct = Int((fraction * 100).rounded())
-                    if parakeetBucket.shouldEmit(pct) {
-                        print("[Parakeet download] \(pct)%")
-                        fflush(stdout)
-                    }
-                }
-            )
-            let parakeetTx = try await parakeetEngine.transcribe(
-                recordingId: prepared.manifest.id,
-                audioURL: prepared.audioURL,
-                locale: Locale(identifier: "en_US")
-            )
-            let parakeetElapsed = String(format: "%.2f", Date().timeIntervalSince(parakeetStart))
-            let installedParakeet = await parakeetStore.installedVariants()
-            print("[OK] Parakeet '\(parakeetVariant)' (\(parakeetElapsed)s, \(parakeetTx.segments.count) segments, installed=\(installedParakeet.sorted())): \(parakeetTx.plainText)")
-            fflush(stdout)
+            modelsDir = try argumentValue(for: "--models-dir", in: args)
+                .map { URL(fileURLWithPath: $0, isDirectory: true) }
+                ?? modelsRoot.appendingPathComponent("WhisperKit", isDirectory: true)
+            variant = try argumentValue(for: "--variant", in: args) ?? WhisperModelCatalog.recommendedMacDefault
         } catch {
-            print("[FAIL] Engine verification failed: \(error)")
-            fflush(stdout)
-            exit(1)
+            print("[FAIL] \(error.localizedDescription)")
+            return 1
         }
-        return true
+
+        let whisperStore = WhisperKitModelStore(modelsRootURL: modelsDir, log: log)
+        let parakeet = ParakeetTranscriptionEngine(
+            modelVariant: ParakeetModelCatalog.recommendedMacDefault,
+            modelStore: ParakeetModelStore(
+                modelsRootURL: modelsRoot.appendingPathComponent("Parakeet", isDirectory: true),
+                log: log
+            ),
+            downloadProgressHandler: { [bucket = LockBox()] _, fraction in
+                reportDownloadProgress(fraction, model: "Parakeet", bucket: bucket)
+            }
+        )
+
+        var status: Int32 = 0
+        for check in checks {
+            do {
+                guard let path = try argumentValue(for: check.rawValue, in: args) else { continue }
+                let sourceURL = URL(fileURLWithPath: path)
+                print("=== Afterword \(check.rawValue) \(sourceURL.path) ===")
+                fflush(nil)
+
+                let prepared = try await AudioImportService.prepareImport(from: sourceURL, device: .mac)
+                defer { try? FileManager.default.removeItem(at: prepared.tempDirectoryURL) }
+                let manifest = prepared.manifest
+                print("[OK] Import \(manifest.audioFilename), \(manifest.durationMs) ms, \(manifest.audioByteCount) bytes")
+
+                switch check {
+                case .engines:
+                    try await verifyEngines(prepared, parakeet: parakeet, whisperStore: whisperStore, variant: variant)
+                case .denoise:
+                    let rawQuality = try argumentValue(for: "--denoise-quality", in: args) ?? DenoiseQuality.best.rawValue
+                    guard let quality = DenoiseQuality(rawValue: rawQuality) else {
+                        throw VerificationError("--denoise-quality must be v1.3 or v1.2.")
+                    }
+                    try await verifyDenoise(
+                        prepared, quality: quality, parakeet: parakeet, whisperStore: whisperStore, variant: variant,
+                        service: AudioDenoiseService(
+                            modelsRootURL: modelsRoot.appendingPathComponent("Denoiser", isDirectory: true), log: log
+                        )
+                    )
+                case .diarize:
+                    try await verifyDiarization(
+                        prepared, parakeet: parakeet,
+                        service: SpeakerDiarizationService(
+                            modelsRootURL: modelsRoot.appendingPathComponent("Diarizer", isDirectory: true), log: log
+                        )
+                    )
+                case .video:
+                    try await verifyVideo(prepared, sourceURL: sourceURL, parakeet: parakeet)
+                }
+            } catch {
+                print("[FAIL] \(check.rawValue) \(error.localizedDescription)")
+                status = 1
+            }
+            fflush(nil)
+        }
+        return status
+    }
+
+    private static func argumentValue(for flag: String, in args: [String]) throws -> String? {
+        guard let index = args.firstIndex(of: flag) else { return nil }
+        guard args.indices.contains(index + 1), !args[index + 1].isEmpty, !args[index + 1].hasPrefix("--") else {
+            throw VerificationError("Missing value for \(flag).")
+        }
+        return args[index + 1]
+    }
+
+    private static func verifyEngines(
+        _ prepared: AudioImportService.PreparedImport,
+        parakeet: ParakeetTranscriptionEngine,
+        whisperStore: WhisperKitModelStore,
+        variant: String
+    ) async throws {
+        let locale = Locale(identifier: "en_US")
+        if #available(macOS 26.0, *) {
+            let apple = AppleSpeechTranscriptionEngine(automaticallyDownloadsModel: true)
+            do {
+                _ = try await transcribe(prepared, using: apple, label: "Apple Speech", locale: locale)
+            } catch {
+                print("[WARN] Apple Speech failed: \(error.localizedDescription)")
+            }
+        }
+        let whisper = WhisperKitTranscriptionEngine(
+            modelVariant: variant,
+            modelStore: whisperStore,
+            downloadProgressHandler: { [bucket = LockBox()] _, fraction in
+                reportDownloadProgress(fraction, model: "WhisperKit", bucket: bucket)
+            }
+        )
+        _ = try await transcribe(prepared, using: whisper, label: "WhisperKit '\(variant)'", locale: locale)
+        _ = try await transcribe(prepared, using: parakeet, label: "Parakeet", locale: locale)
+    }
+
+    private static func verifyDenoise(
+        _ prepared: AudioImportService.PreparedImport,
+        quality: DenoiseQuality,
+        parakeet: ParakeetTranscriptionEngine,
+        whisperStore: WhisperKitModelStore,
+        variant: String,
+        service: AudioDenoiseService
+    ) async throws {
+        let before = try await transcribe(prepared, using: parakeet, label: "Before Denoising (Parakeet)")
+        let result = try await service.denoiseToTemporaryWAV(
+            from: prepared.audioURL, quality: quality,
+            downloadProgressHandler: { [bucket = LockBox()] fraction in
+                reportDownloadProgress(fraction, model: "Denoiser", bucket: bucket)
+            }
+        )
+        defer { try? FileManager.default.removeItem(at: result.tempDirectoryURL) }
+
+        let rtf = result.processingSeconds / result.durationSeconds
+        print(String(
+            format: "[Denoise %@] duration %.3f s, processing %.3f s, RTF %.3f, RMS %.1f → %.1f dBFS",
+            result.quality.rawValue, result.durationSeconds, result.processingSeconds, rtf,
+            result.inputRMSdB, result.outputRMSdB
+        ))
+        print("[Denoise] usedFallbackOriginalPCM=\(result.usedFallbackOriginalPCM)")
+
+        if !result.usedFallbackOriginalPCM {
+            let cleaned = try AVAudioFile(forReading: result.audioURL)
+            let rate = AudioDenoiseService.targetSampleRate
+            let expectedFrames = AVAudioFramePosition((result.durationSeconds * rate).rounded())
+            guard result.audioURL.pathExtension.lowercased() == "wav",
+                  cleaned.fileFormat.sampleRate == rate,
+                  cleaned.fileFormat.channelCount == 1,
+                  cleaned.fileFormat.commonFormat == .pcmFormatInt16,
+                  cleaned.length > 0, cleaned.length == expectedFrames else {
+                throw VerificationError("Cleaned WAV has \(cleaned.length) frames at \(cleaned.fileFormat.sampleRate) Hz. Expected \(expectedFrames) frames of 16-bit mono PCM at \(rate) Hz.")
+            }
+            print("[OK] Cleaned WAV has exactly \(cleaned.length) samples at \(Int(rate)) Hz (\(result.durationSeconds) s)")
+        }
+
+        let after = try await transcribe(prepared, using: parakeet, label: "After Denoising (Parakeet)", audioURL: result.audioURL)
+        printComparison(before: before.plainText, after: after.plainText)
+
+        let installed = await whisperStore.installedVariants()
+        let installedVariant = installed.contains(variant)
+            ? variant : WhisperModelCatalog.presets.map(\.id).first(where: installed.contains)
+        if let installedVariant {
+            let whisper = WhisperKitTranscriptionEngine(modelVariant: installedVariant, modelStore: whisperStore)
+            _ = try await transcribe(
+                prepared, using: whisper, label: "After Denoising (WhisperKit '\(installedVariant)')", audioURL: result.audioURL
+            )
+        } else {
+            print("[SKIP] WhisperKit comparison requires an installed model.")
+        }
+        if result.usedFallbackOriginalPCM {
+            throw VerificationError("The safety check retained the original audio, so the cleaned WAV could not be verified.")
+        }
+    }
+
+    private static func verifyDiarization(
+        _ prepared: AudioImportService.PreparedImport,
+        parakeet: ParakeetTranscriptionEngine,
+        service: SpeakerDiarizationService
+    ) async throws {
+        let start = Date()
+        let turns = try await service.diarize(
+            audioURL: prepared.audioURL,
+            downloadProgressHandler: { [bucket = LockBox()] fraction in
+                reportDownloadProgress(fraction, model: "Diarizer", bucket: bucket)
+            }
+        )
+        let count = Set(turns.map(\.speakerId)).count
+        let elapsed = String(format: "%.3f", Date().timeIntervalSince(start))
+        print("[Diarize] \(count) speakers, \(turns.count) turns, \(elapsed) s")
+        for turn in turns {
+            print(String(format: "%@ [%.3f–%.3f s]", turn.speakerId, Double(turn.startMs) / 1_000, Double(turn.endMs) / 1_000))
+        }
+
+        let txStart = Date()
+        let labeled = try await parakeet.transcribe(
+            recordingId: prepared.manifest.id,
+            audioURL: prepared.audioURL,
+            locale: nil,
+            diarizedTurns: turns
+        )
+        let txElapsed = String(format: "%.3f", Date().timeIntervalSince(txStart))
+        print("[OK] Parakeet word-aligned (\(txElapsed) s, \(labeled.segments.count) segments)")
+        guard labeled.segments.contains(where: { $0.speaker != nil }) else {
+            throw VerificationError("Diarization yielded no speaker-aligned transcript segments.")
+        }
+        print(labeled.markdownText(
+            title: AfterwordFormatters.displayTitle(for: prepared.manifest),
+            createdAt: prepared.manifest.createdAt,
+            deviceName: prepared.manifest.sourceDevice.displayName,
+            engineDisplayName: "Parakeet"
+        ))
+    }
+
+    private static func verifyVideo(
+        _ prepared: AudioImportService.PreparedImport,
+        sourceURL: URL,
+        parakeet: ParakeetTranscriptionEngine
+    ) async throws {
+        let tracks = try await AVURLAsset(url: sourceURL).loadTracks(withMediaType: .video)
+        guard !tracks.isEmpty else { throw VerificationError("The source has no video track.") }
+
+        let manifest = prepared.manifest
+        let archive = try AVAudioFile(forReading: prepared.audioURL)
+        let durationMs = Int((Double(archive.length) / archive.fileFormat.sampleRate * 1_000).rounded())
+        let bytes = Int64((try prepared.audioURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        let digest = try AudioDigest.sha256Hex(fileURL: prepared.audioURL)
+        guard manifest.audioFilename == AudioCaptureConfiguration.adtsAACFilename,
+              archive.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatMPEG4AAC,
+              durationMs > 0, durationMs == manifest.durationMs,
+              bytes > 0, bytes == manifest.audioByteCount, digest == manifest.audioSHA256 else {
+            throw VerificationError("Extracted audio does not match the manifest's ADTS format, duration, byte count, or SHA-256.")
+        }
+        print("[OK] Extracted ADTS AAC, \(durationMs) ms, \(bytes) bytes, SHA-256 \(digest)")
+        _ = try await transcribe(prepared, using: parakeet, label: "Video audio (Parakeet)")
+    }
+
+    private static func transcribe(
+        _ prepared: AudioImportService.PreparedImport,
+        using engine: any TranscriptionEngine,
+        label: String,
+        audioURL: URL? = nil,
+        locale: Locale? = nil
+    ) async throws -> Transcript {
+        let start = Date()
+        let transcript = try await engine.transcribe(
+            recordingId: prepared.manifest.id, audioURL: audioURL ?? prepared.audioURL, locale: locale
+        )
+        let elapsed = String(format: "%.3f", Date().timeIntervalSince(start))
+        print("[OK] \(label) (\(elapsed) s, \(transcript.segments.count) segments): \(transcript.plainText)")
+        fflush(nil)
+        return transcript
+    }
+
+    private static func printComparison(before: String, after: String) {
+        let width = 56
+        func rows(_ text: String) -> [String] {
+            text.split(separator: "\n").flatMap { line in
+                var remaining = line
+                var rows: [String] = []
+                while !remaining.isEmpty {
+                    let chunk = remaining.prefix(width)
+                    rows.append(String(chunk))
+                    remaining = remaining.dropFirst(chunk.count)
+                }
+                return rows
+            }
+        }
+
+        let left = ["Before Denoising (Parakeet)"] + rows(before)
+        let right = ["After Denoising (Parakeet)"] + rows(after)
+        for index in 0..<max(left.count, right.count) {
+            let row = index < left.count ? left[index] : ""
+            let padding = String(repeating: " ", count: width - row.count)
+            print("\(row)\(padding) | \(index < right.count ? right[index] : "")")
+        }
+    }
+
+    private nonisolated static func reportDownloadProgress(_ fraction: Double, model: String, bucket: LockBox) {
+        guard fraction.isFinite else { return }
+        let percent = Int((min(max(0, fraction), 1) * 100).rounded())
+        if bucket.shouldEmit(percent) {
+            print("[\(model) download] \(percent)%")
+            fflush(nil)
+        }
     }
 
     private final class LockBox: @unchecked Sendable {
@@ -318,7 +507,7 @@ private enum MacEngineVerifier {
         func shouldEmit(_ pct: Int) -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            if pct == 100 || pct >= lastPrinted + 10 {
+            if pct > lastPrinted && (pct == 100 || pct >= lastPrinted + 10) {
                 lastPrinted = pct
                 return true
             }
