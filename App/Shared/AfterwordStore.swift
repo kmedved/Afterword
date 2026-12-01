@@ -60,6 +60,7 @@ final class AfterwordStore: ObservableObject {
     #endif
 
     private var didStart = false
+    private var didPerformLaunchRecovery = false
     private var cancellables: Set<AnyCancellable> = []
 
     init(rootURL: URL? = nil) {
@@ -119,6 +120,20 @@ final class AfterwordStore: ObservableObject {
         settings.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        #if os(iOS)
+        settings.$iPhoneAudioCacheLimitMB
+            .dropFirst()
+            .sink { [weak self] newLimitMB in
+                guard let self else { return }
+                let bytes = Int64(max(50, newLimitMB)) * 1024 * 1024
+                Task { @MainActor in
+                    await self.audioCache.updateMaxCacheBytes(bytes)
+                    await self.enforcePhoneAudioCacheLimit(protectedID: self.playback.loadedRecordingID)
+                    await self.refreshLibrary()
+                }
+            }
+            .store(in: &cancellables)
+        #endif
     }
 
     // MARK: - Lifecycle
@@ -217,6 +232,8 @@ final class AfterwordStore: ObservableObject {
 
     func performLaunchRecovery() async {
         startServices()
+        guard !didPerformLaunchRecovery else { return }
+        didPerformLaunchRecovery = true
 
         // Recover any interrupted/killed drafts first
         let recovered = await capture.recoverLeftoverDrafts()

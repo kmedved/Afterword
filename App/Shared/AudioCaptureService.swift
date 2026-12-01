@@ -424,10 +424,6 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
                 let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                 rawType == AVAudioSession.InterruptionType.began.rawValue
             else { return }
-            if let rawReason = notification.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt,
-               rawReason == AVAudioSession.InterruptionReason.appWasSuspended.rawValue {
-                return
-            }
             Task { @MainActor [weak self] in
                 guard let self, self.isRecording else { return }
                 self.log.warning("Audio session interrupted; finalizing recording safely")

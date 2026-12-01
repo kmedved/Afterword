@@ -10,7 +10,7 @@ actor AudioCacheManager {
         var lastAccessedByID: [UUID: Date] = [:]
     }
 
-    let maxCacheBytes: Int64
+    private(set) var maxCacheBytes: Int64
     private let indexURL: URL
     private var index: CacheIndex
 
@@ -23,6 +23,10 @@ actor AudioCacheManager {
         } else {
             self.index = CacheIndex()
         }
+    }
+
+    func updateMaxCacheBytes(_ bytes: Int64) {
+        maxCacheBytes = max(10 * 1024 * 1024, bytes)
     }
 
     func markAccessed(recordingID: UUID, at date: Date = Date()) {
