@@ -1,12 +1,1676 @@
 #if os(macOS)
+import AfterwordCore
+import AppKit
 import SwiftUI
+
+// MARK: - Root
+
+/// Which slice of the library the sidebar is showing.
+enum MacLibraryScope: String, CaseIterable, Identifiable {
+    case library
+    case recentlyDeleted
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .library: return "Library"
+        case .recentlyDeleted: return "Recently Deleted"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .library: return "waveform"
+        case .recentlyDeleted: return "trash"
+        }
+    }
+}
 
 struct MacRootView: View {
     @ObservedObject var store: AfterwordStore
 
+    @State private var scope: MacLibraryScope = .library
+    @State private var selection: UUID?
+    @State private var renameTarget: StoredRecording?
+    @State private var pendingPermanentDelete: StoredRecording?
+
+    private var scopeRecordings: [StoredRecording] {
+        scope == .library ? store.liveRecordings : store.trashedRecordings
+    }
+
+    private var visibleRecordings: [StoredRecording] {
+        scope == .library ? store.filteredLiveRecordings : store.filteredTrashedRecordings
+    }
+
+    private var selectedRecording: StoredRecording? {
+        guard let selection else { return nil }
+        return scopeRecordings.first { $0.id == selection }
+    }
+
     var body: some View {
-        Text("Afterword Mac (\(store.liveRecordings.count) recordings)")
-            .padding()
+        NavigationSplitView {
+            MacSidebar(
+                store: store,
+                scope: $scope,
+                selection: $selection,
+                recordings: visibleRecordings,
+                actions: actions
+            )
+            .navigationSplitViewColumnWidth(min: 290, ideal: 330, max: 480)
+        } detail: {
+            VStack(spacing: 0) {
+                MacBannerStack(store: store)
+                detailContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+        }
+        .searchable(text: $store.searchQuery, placement: .sidebar, prompt: "Titles, devices, transcripts")
+        .onAppear(perform: ensureValidSelection)
+        .onChange(of: scope) { _, _ in
+            selection = visibleRecordings.first?.id
+        }
+        .onChange(of: scopeRecordings.map(\.id)) { _, _ in
+            ensureValidSelection()
+        }
+        .sheet(item: $renameTarget) { recording in
+            MacRenameSheet(recording: recording) { newTitle in
+                Task { await store.renameRecording(id: recording.id, title: newTitle) }
+            }
+        }
+        .alert(
+            "Delete Permanently?",
+            isPresented: Binding(
+                get: { pendingPermanentDelete != nil },
+                set: { if !$0 { pendingPermanentDelete = nil } }
+            ),
+            presenting: pendingPermanentDelete
+        ) { recording in
+            Button("Delete Permanently", role: .destructive) {
+                if selection == recording.id { selection = nil }
+                Task { await store.deletePermanently(id: recording.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { recording in
+            Text("“\(AfterwordFormatters.displayTitle(for: recording.manifest))” and its audio and transcripts will be removed from all your devices. This can’t be undone.")
+        }
+    }
+
+    @ViewBuilder
+    private var detailContent: some View {
+        if let recording = selectedRecording {
+            MacRecordingDetailView(
+                store: store,
+                recording: recording,
+                isTrash: scope == .recentlyDeleted,
+                actions: actions
+            )
+            .id(recording.id)
+        } else if scopeRecordings.isEmpty {
+            switch scope {
+            case .library:
+                ContentUnavailableView {
+                    Label("No Recordings Yet", systemImage: "waveform")
+                } description: {
+                    Text("Record on this Mac, your iPhone, or Apple Watch. Recordings sync here automatically and are transcribed locally.")
+                } actions: {
+                    Button {
+                        Task { await store.startRecording() }
+                    } label: {
+                        Label("Start Recording", systemImage: "record.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(store.capture.isRecording)
+                }
+            case .recentlyDeleted:
+                MacTrashEmptyState()
+            }
+        } else if visibleRecordings.isEmpty {
+            ContentUnavailableView.search(text: store.searchQuery)
+        } else {
+            ContentUnavailableView(
+                "No Recording Selected",
+                systemImage: "text.below.photo",
+                description: Text("Choose a recording from the sidebar to play it and read its transcript.")
+            )
+        }
+    }
+
+    private var actions: MacRecordingActions {
+        MacRecordingActions(
+            rename: { renameTarget = $0 },
+            requestPermanentDelete: { pendingPermanentDelete = $0 },
+            select: { id in
+                if !store.liveRecordings.contains(where: { $0.id == id }) { return }
+                scope = .library
+                selection = id
+            }
+        )
+    }
+
+    private func ensureValidSelection() {
+        if let selection, scopeRecordings.contains(where: { $0.id == selection }) {
+            return
+        }
+        selection = visibleRecordings.first?.id
+    }
+}
+
+/// Callbacks for actions that need root-level presentation state (sheets, alerts, selection).
+struct MacRecordingActions {
+    let rename: (StoredRecording) -> Void
+    let requestPermanentDelete: (StoredRecording) -> Void
+    let select: (UUID) -> Void
+}
+
+// MARK: - Sidebar
+
+private struct MacSidebar: View {
+    @ObservedObject var store: AfterwordStore
+    @Binding var scope: MacLibraryScope
+    @Binding var selection: UUID?
+    let recordings: [StoredRecording]
+    let actions: MacRecordingActions
+
+    var body: some View {
+        List(selection: $selection) {
+            ForEach(recordings) { recording in
+                MacRecordingRow(
+                    store: store,
+                    recording: recording,
+                    isTrash: scope == .recentlyDeleted
+                )
+                .tag(recording.id)
+                .contextMenu { contextMenu(for: recording) }
+            }
+        }
+        .listStyle(.sidebar)
+        .overlay {
+            if recordings.isEmpty {
+                sidebarEmptyState
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            MacScopeSwitcher(
+                scope: $scope,
+                libraryCount: store.liveRecordings.count,
+                trashCount: store.trashedRecordings.count
+            )
+            .padding(.horizontal, 10)
+            .padding(.top, 4)
+            .padding(.bottom, 8)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            MacSidebarFooter(store: store)
+        }
+    }
+
+    @ViewBuilder
+    private var sidebarEmptyState: some View {
+        let hasQuery = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        VStack(spacing: 6) {
+            Image(systemName: hasQuery ? "magnifyingglass" : scope.symbol)
+                .font(.title2)
+                .foregroundStyle(.tertiary)
+            Text(hasQuery ? "No Matches" : (scope == .library ? "No Recordings" : "Nothing Deleted"))
+                .font(.headline)
+                .foregroundStyle(.secondary)
+            if scope == .recentlyDeleted && !hasQuery {
+                Text("Deleted recordings stay here for 30 days.")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .padding()
+    }
+
+    @ViewBuilder
+    private func contextMenu(for recording: StoredRecording) -> some View {
+        let transcript = recording.preferredTranscript(preferredEngineID: store.settings.defaultEngineID)
+        if scope == .library {
+            Button("Rename…", systemImage: "pencil") { actions.rename(recording) }
+            Button("Copy Transcript", systemImage: "doc.on.doc") {
+                if let transcript { store.copyToClipboard(transcript.plainText) }
+            }
+            .disabled(transcript == nil)
+            Divider()
+            Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                Task { await store.trashRecording(id: recording.id) }
+            }
+        } else {
+            Button("Restore", systemImage: "arrow.uturn.backward") {
+                Task { await store.restoreRecording(id: recording.id) }
+            }
+            Button("Copy Transcript", systemImage: "doc.on.doc") {
+                if let transcript { store.copyToClipboard(transcript.plainText) }
+            }
+            .disabled(transcript == nil)
+            Divider()
+            Button("Delete Permanently…", systemImage: "trash.slash", role: .destructive) {
+                actions.requestPermanentDelete(recording)
+            }
+        }
+    }
+}
+
+private struct MacScopeSwitcher: View {
+    @Binding var scope: MacLibraryScope
+    let libraryCount: Int
+    let trashCount: Int
+
+    @Namespace private var selectionNamespace
+
+    var body: some View {
+        HStack(spacing: 2) {
+            segment(.library, count: libraryCount)
+            segment(.recentlyDeleted, count: trashCount)
+        }
+        .padding(3)
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    private func segment(_ value: MacLibraryScope, count: Int) -> some View {
+        let isSelected = scope == value
+        return Button {
+            withAnimation(.snappy(duration: 0.22)) { scope = value }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: value.symbol)
+                    .imageScale(.small)
+                Text(value.title)
+                    .lineLimit(1)
+                Text("\(count)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule().fill(isSelected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.08))
+                    )
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .contentTransition(.numericText())
+            }
+            .font(.callout.weight(isSelected ? .semibold : .regular))
+            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .shadow(color: .black.opacity(0.12), radius: 1.5, y: 0.5)
+                        .matchedGeometryEffect(id: "scope", in: selectionNamespace)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityLabel("\(value.title), \(count) recordings")
+    }
+}
+
+private struct MacRecordingRow: View {
+    @ObservedObject var store: AfterwordStore
+    let recording: StoredRecording
+    let isTrash: Bool
+
+    private var manifest: RecordingManifest { recording.manifest }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: AfterwordFormatters.sfSymbol(for: manifest.sourceDevice))
+                .font(.system(size: 15))
+                .foregroundStyle(.secondary)
+                .frame(width: 20, height: 20)
+                .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(AfterwordFormatters.displayTitle(for: manifest))
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Text(AfterwordFormatters.duration(milliseconds: manifest.durationMs))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 6) {
+                    Text(manifest.createdAt.formatted(.relative(presentation: .named)))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if manifest.endReason == .interrupted {
+                        MacPill(text: "Interrupted", symbol: "exclamationmark.triangle.fill", tint: .orange)
+                    }
+                    if manifest.continuationOf != nil {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .help("Follow-up recording")
+                    }
+                }
+
+                statusLine
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var statusLine: some View {
+        if isTrash, let trashedAt = manifest.trashedAt {
+            let days = AfterwordFormatters.daysRemainingInTrash(trashedAt: trashedAt)
+            MacPill(
+                text: days == 1 ? "1 day left" : "\(days) days left",
+                symbol: "clock",
+                tint: days <= 3 ? .red : .secondary
+            )
+        } else {
+            switch store.status(for: recording) {
+            case .transcribing:
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text("Transcribing…")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            case .downloadingAudio:
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text("Downloading audio…")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            case .transcriptionFailed, .missingLanguageModel:
+                HStack(spacing: 5) {
+                    Circle().fill(.red).frame(width: 6, height: 6)
+                    Text(store.status(for: recording).label)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            case .transcriptReady:
+                if let snippet = previewSnippet {
+                    Text(snippet)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                } else {
+                    MacPill(text: "Empty transcript", symbol: "text.alignleft", tint: .secondary)
+                }
+            default:
+                MacPill(
+                    text: recording.hasLocalAudio ? "Waiting to transcribe" : "Audio in iCloud",
+                    symbol: recording.hasLocalAudio ? "hourglass" : "icloud",
+                    tint: .secondary
+                )
+            }
+        }
+    }
+
+    private var previewSnippet: String? {
+        guard let transcript = recording.preferredTranscript(preferredEngineID: store.settings.defaultEngineID) else {
+            return nil
+        }
+        let text = transcript.plainText
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        return String(text.prefix(220))
+    }
+}
+
+private struct MacSidebarFooter: View {
+    @ObservedObject var store: AfterwordStore
+
+    private var isSyncing: Bool { store.syncStatus == .syncing }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if store.capture.isRecording {
+                HStack(spacing: 10) {
+                    MacRecordingDot()
+                    Text(AfterwordFormatters.duration(seconds: store.capture.elapsedSeconds))
+                        .font(.system(.body, design: .monospaced).weight(.medium))
+                        .contentTransition(.numericText())
+                    MacLevelMeter(level: store.capture.normalizedLevel)
+                        .frame(height: 6)
+                    Button {
+                        Task { await store.stopRecording() }
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .help("Stop recording (⇧⌘R)")
+                }
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else {
+                Button {
+                    Task { await store.startRecording() }
+                } label: {
+                    Label("Record", systemImage: "record.circle")
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.large)
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .help("Start recording on this Mac (⇧⌘R)")
+                .transition(.opacity)
+            }
+
+            HStack(spacing: 6) {
+                MacSyncStatusIcon(status: store.syncStatus)
+                Text(store.syncStatus.label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(store.syncStatus.label)
+                Spacer(minLength: 4)
+                Button {
+                    Task { await store.syncNow() }
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.borderless)
+                .disabled(isSyncing)
+                .help("Sync Now")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+        .animation(.snappy(duration: 0.25), value: store.capture.isRecording)
+    }
+}
+
+// MARK: - Banners
+
+private struct MacBannerStack: View {
+    @ObservedObject var store: AfterwordStore
+    @State private var dismissedCaptureError: String?
+    @State private var dismissedPlaybackError: String?
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let message = store.bannerMessage {
+                MacBanner(symbol: "info.circle.fill", tint: .accentColor, message: message) {
+                    store.dismissBanner()
+                }
+            }
+            if let error = store.capture.lastError, error != dismissedCaptureError {
+                MacBanner(symbol: "exclamationmark.triangle.fill", tint: .red, message: error) {
+                    dismissedCaptureError = error
+                }
+            }
+            if let error = store.playback.lastError, error != dismissedPlaybackError {
+                MacBanner(symbol: "speaker.slash.fill", tint: .orange, message: error) {
+                    dismissedPlaybackError = error
+                }
+            }
+            if store.capture.lastInterruptedRecordingID != nil, !store.capture.isRecording {
+                MacBanner(
+                    symbol: "waveform.badge.exclamationmark",
+                    tint: .orange,
+                    message: "Your last recording was interrupted. The audio up to that point was saved."
+                ) {
+                    store.capture.dismissInterruptionBanner()
+                } accessory: {
+                    Button("Record Follow-up") {
+                        Task { await store.startFollowUpAfterInterruption() }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, hasAnyBanner ? 12 : 0)
+        .animation(.snappy(duration: 0.25), value: hasAnyBanner)
+    }
+
+    private var hasAnyBanner: Bool {
+        store.bannerMessage != nil
+            || (store.capture.lastError != nil && store.capture.lastError != dismissedCaptureError)
+            || (store.playback.lastError != nil && store.playback.lastError != dismissedPlaybackError)
+            || (store.capture.lastInterruptedRecordingID != nil && !store.capture.isRecording)
+    }
+}
+
+private struct MacBanner<Accessory: View>: View {
+    let symbol: String
+    let tint: Color
+    let message: String
+    let onDismiss: () -> Void
+    @ViewBuilder var accessory: () -> Accessory
+
+    init(
+        symbol: String,
+        tint: Color,
+        message: String,
+        onDismiss: @escaping () -> Void,
+        @ViewBuilder accessory: @escaping () -> Accessory
+    ) {
+        self.symbol = symbol
+        self.tint = tint
+        self.message = message
+        self.onDismiss = onDismiss
+        self.accessory = accessory
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .foregroundStyle(tint)
+                .font(.body)
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            Spacer(minLength: 8)
+            accessory()
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(tint.opacity(0.25), lineWidth: 0.5)
+        )
+        .transition(.move(edge: .top).combined(with: .opacity))
+    }
+}
+
+// MARK: - Detail
+
+private enum MacCopyKind: Equatable {
+    case plain
+    case timestamped
+}
+
+private struct MacRecordingDetailView: View {
+    @ObservedObject var store: AfterwordStore
+    let recording: StoredRecording
+    let isTrash: Bool
+    let actions: MacRecordingActions
+
+    @State private var selectedEngineID: String?
+    @State private var copied: MacCopyKind?
+    @State private var copyResetTask: Task<Void, Never>?
+    @State private var isHoveringTitle = false
+
+    private var manifest: RecordingManifest { recording.manifest }
+
+    private var transcripts: [Transcript] {
+        recording.transcriptsByEngine.values.sorted {
+            AfterwordFormatters.engineDisplayName(for: $0.engine)
+                < AfterwordFormatters.engineDisplayName(for: $1.engine)
+        }
+    }
+
+    private var selectedTranscript: Transcript? {
+        if let selectedEngineID, let exact = recording.transcriptsByEngine[selectedEngineID] {
+            return exact
+        }
+        return recording.preferredTranscript(preferredEngineID: store.settings.defaultEngineID)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 14) {
+                header
+                MacPlayerBar(store: store, recording: recording)
+                MacTranscriptionBar(
+                    store: store,
+                    recording: recording,
+                    isTrash: isTrash,
+                    transcripts: transcripts,
+                    selectedTranscript: selectedTranscript,
+                    selectedEngineID: Binding(
+                        get: { selectedTranscript?.engine },
+                        set: { selectedEngineID = $0 }
+                    )
+                )
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            Divider()
+
+            MacTranscriptReader(
+                store: store,
+                recording: recording,
+                transcript: selectedTranscript,
+                isTrash: isTrash
+            )
+        }
+        .navigationTitle(AfterwordFormatters.displayTitle(for: manifest))
+        .navigationSubtitle(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
+        .onDisappear { copyResetTask?.cancel() }
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(AfterwordFormatters.displayTitle(for: manifest))
+                        .font(.title2.weight(.semibold))
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                        .onTapGesture(count: 2) {
+                            if !isTrash { actions.rename(recording) }
+                        }
+                    if !isTrash {
+                        Button {
+                            actions.rename(recording)
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.callout)
+                        }
+                        .buttonStyle(.borderless)
+                        .opacity(isHoveringTitle ? 1 : 0.0)
+                        .help("Rename")
+                    }
+                }
+                .onHover { isHoveringTitle = $0 }
+
+                Spacer(minLength: 12)
+                headerActions
+            }
+
+            MacFlowLayout(spacing: 6, lineSpacing: 6) {
+                MacChip(
+                    text: manifest.sourceDevice.displayName,
+                    symbol: AfterwordFormatters.sfSymbol(for: manifest.sourceDevice)
+                )
+                MacChip(
+                    text: manifest.createdAt.formatted(date: .abbreviated, time: .shortened),
+                    symbol: "calendar"
+                )
+                MacChip(
+                    text: AfterwordFormatters.duration(milliseconds: manifest.durationMs),
+                    symbol: "timer",
+                    monospaced: true
+                )
+                MacChip(text: AfterwordFormatters.byteSize(manifest.audioByteCount), symbol: "internaldrive")
+                switch manifest.endReason {
+                case .interrupted:
+                    MacChip(text: "Interrupted", symbol: "exclamationmark.triangle.fill", tint: .orange)
+                case .recovered:
+                    MacChip(text: "Recovered after crash", symbol: "bandage.fill", tint: .orange)
+                case .userStopped:
+                    EmptyView()
+                }
+                if let parentID = manifest.continuationOf {
+                    let parentExists = store.liveRecordings.contains { $0.id == parentID }
+                    Button {
+                        actions.select(parentID)
+                    } label: {
+                        MacChip(
+                            text: parentExists ? "Follow-up · Show original" : "Follow-up recording",
+                            symbol: "arrow.turn.down.right",
+                            tint: .accentColor
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!parentExists)
+                    .help(parentExists ? "Show the recording this continues" : "Continues an earlier recording")
+                }
+                if !recording.hasLocalAudio {
+                    MacChip(text: "Audio in iCloud", symbol: "icloud")
+                }
+            }
+
+            if isTrash, let trashedAt = manifest.trashedAt {
+                let days = AfterwordFormatters.daysRemainingInTrash(trashedAt: trashedAt)
+                Label(
+                    days == 0
+                        ? "This recording will be permanently deleted soon."
+                        : "This recording will be permanently deleted in \(days) \(days == 1 ? "day" : "days").",
+                    systemImage: "clock.badge.exclamationmark"
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var headerActions: some View {
+        HStack(spacing: 8) {
+            ControlGroup {
+                Button {
+                    copy(.plain)
+                } label: {
+                    Label(
+                        copied == .plain ? "Copied" : "Copy Text",
+                        systemImage: copied == .plain ? "checkmark" : "doc.on.doc"
+                    )
+                }
+                .help("Copy transcript as plain text")
+                Button {
+                    copy(.timestamped)
+                } label: {
+                    Label(
+                        copied == .timestamped ? "Copied" : "Copy with Timestamps",
+                        systemImage: copied == .timestamped ? "checkmark" : "clock"
+                    )
+                }
+                .help("Copy transcript with timestamps")
+            }
+            .labelStyle(.titleAndIcon)
+            .fixedSize()
+            .disabled(selectedTranscript == nil)
+            .animation(.snappy(duration: 0.2), value: copied)
+
+            if isTrash {
+                Button {
+                    Task { await store.restoreRecording(id: recording.id) }
+                } label: {
+                    Label("Restore", systemImage: "arrow.uturn.backward")
+                }
+                .help("Restore to Library")
+                Button(role: .destructive) {
+                    actions.requestPermanentDelete(recording)
+                } label: {
+                    Label("Delete Permanently", systemImage: "trash.slash")
+                }
+                .tint(.red)
+                .help("Delete permanently from all devices")
+            } else {
+                Button(role: .destructive) {
+                    Task { await store.trashRecording(id: recording.id) }
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .keyboardShortcut(.delete, modifiers: [.command])
+                .help("Move to Trash (⌘⌫)")
+            }
+        }
+    }
+
+    private func copy(_ kind: MacCopyKind) {
+        guard let transcript = selectedTranscript else { return }
+        store.copyToClipboard(kind == .plain ? transcript.plainText : transcript.timestampedText)
+        copied = kind
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.6))
+            guard !Task.isCancelled else { return }
+            copied = nil
+        }
+    }
+}
+
+// MARK: Player
+
+private struct MacPlayerBar: View {
+    @ObservedObject var store: AfterwordStore
+    let recording: StoredRecording
+
+    @State private var isScrubbing = false
+    @State private var scrubSeconds: Double = 0
+
+    private static let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+
+    private var playback: AudioPlaybackService { store.playback }
+    private var isLoaded: Bool { playback.loadedRecordingID == recording.id }
+    private var isPlaying: Bool { isLoaded && playback.isPlaying }
+    private var isDownloading: Bool { store.downloadingAudioIDs.contains(recording.id) }
+
+    private var totalSeconds: Double {
+        if isLoaded, playback.durationSeconds > 0 { return playback.durationSeconds }
+        return max(0, recording.manifest.durationSeconds)
+    }
+
+    private var displayedSeconds: Double {
+        if isScrubbing { return scrubSeconds }
+        return isLoaded ? playback.currentTimeSeconds : 0
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            transportControls
+
+            if !recording.hasLocalAudio && !isLoaded {
+                downloadPrompt
+            } else {
+                scrubber
+            }
+
+            ratePicker
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(.separator, lineWidth: 0.5)
+        )
+    }
+
+    private var transportControls: some View {
+        HStack(spacing: 6) {
+            Button {
+                playback.skip(bySeconds: -15)
+            } label: {
+                Image(systemName: "gobackward.15")
+                    .font(.system(size: 15, weight: .medium))
+                    .frame(width: 26, height: 26)
+            }
+            .buttonStyle(.borderless)
+            .disabled(!isLoaded)
+            .help("Back 15 seconds")
+
+            Button {
+                Task { await store.playOrToggle(recording: recording) }
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 34, height: 34)
+                    if isDownloading {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.white)
+                            .offset(x: isPlaying ? 0 : 1)
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                }
+                .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.capture.isRecording || isDownloading)
+            .help(store.capture.isRecording ? "Stop recording to play audio" : (isPlaying ? "Pause" : "Play"))
+
+            Button {
+                playback.skip(bySeconds: 15)
+            } label: {
+                Image(systemName: "goforward.15")
+                    .font(.system(size: 15, weight: .medium))
+                    .frame(width: 26, height: 26)
+            }
+            .buttonStyle(.borderless)
+            .disabled(!isLoaded)
+            .help("Forward 15 seconds")
+        }
+    }
+
+    private var scrubber: some View {
+        HStack(spacing: 10) {
+            Text(AfterwordFormatters.duration(seconds: displayedSeconds))
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 52, alignment: .trailing)
+
+            Slider(
+                value: Binding(
+                    get: { min(displayedSeconds, max(totalSeconds, 0.001)) },
+                    set: { newValue in
+                        scrubSeconds = newValue
+                        if !isScrubbing { commitSeek(to: newValue) }
+                    }
+                ),
+                in: 0...max(totalSeconds, 0.001),
+                onEditingChanged: { editing in
+                    if editing {
+                        scrubSeconds = displayedSeconds
+                        isScrubbing = true
+                    } else {
+                        commitSeek(to: scrubSeconds)
+                        isScrubbing = false
+                    }
+                }
+            )
+            .controlSize(.small)
+            .disabled(store.capture.isRecording || isDownloading)
+            .accessibilityLabel("Playback position")
+
+            Text(AfterwordFormatters.duration(seconds: totalSeconds))
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 52, alignment: .leading)
+        }
+    }
+
+    private var downloadPrompt: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "icloud")
+                .foregroundStyle(.secondary)
+            Text(isDownloading ? "Downloading audio from iCloud…" : "Audio is stored in iCloud.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            if isDownloading {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Button {
+                    Task { await store.ensureLocalAudioDownloaded(for: recording.id) }
+                } label: {
+                    Label("Download Audio", systemImage: "icloud.and.arrow.down")
+                }
+                .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var ratePicker: some View {
+        Picker(
+            "Speed",
+            selection: Binding(
+                get: { Self.rates.min(by: { abs($0 - playback.playbackRate) < abs($1 - playback.playbackRate) }) ?? 1.0 },
+                set: { playback.setPlaybackRate($0) }
+            )
+        ) {
+            ForEach(Self.rates, id: \.self) { rate in
+                Text(Self.rateLabel(rate)).tag(rate)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .fixedSize()
+        .help("Playback speed")
+    }
+
+    private static func rateLabel(_ rate: Float) -> String {
+        let text = rate == rate.rounded() ? String(format: "%.1f", rate) : String(format: "%g", rate)
+        return "\(text)×"
+    }
+
+    private func commitSeek(to seconds: Double) {
+        if isLoaded {
+            playback.seek(toSeconds: seconds)
+        } else {
+            Task { await store.playOrToggle(recording: recording, seekToMilliseconds: Int(seconds * 1_000)) }
+        }
+    }
+}
+
+// MARK: Transcription bar
+
+private struct MacLocaleOption: Identifiable, Hashable {
+    let identifier: String?
+    let label: String
+    var id: String { identifier ?? "default" }
+
+    static let all: [MacLocaleOption] = [
+        MacLocaleOption(identifier: nil, label: "Recording / System Default"),
+        MacLocaleOption(identifier: "en_US", label: "English (en_US)"),
+        MacLocaleOption(identifier: "es_ES", label: "Spanish (es_ES)"),
+        MacLocaleOption(identifier: "fr_FR", label: "French (fr_FR)"),
+        MacLocaleOption(identifier: "de_DE", label: "German (de_DE)"),
+        MacLocaleOption(identifier: "ja_JP", label: "Japanese (ja_JP)"),
+    ]
+}
+
+private struct MacTranscriptionBar: View {
+    @ObservedObject var store: AfterwordStore
+    let recording: StoredRecording
+    let isTrash: Bool
+    let transcripts: [Transcript]
+    let selectedTranscript: Transcript?
+    @Binding var selectedEngineID: String?
+
+    private var appleSpeechID: String { AppleSpeechTranscriptionEngine.engineID }
+    private var macWhisperID: String { CommandLineTranscriptionEngine.macWhisperEngineID }
+    private var macWhisperInstalled: Bool { store.transcription?.macWhisperInstalled == true }
+
+    private var activeAttempt: TranscriptionAttempt? {
+        guard let attempt = store.transcription?.activeAttempt, attempt.key.recordingId == recording.id else {
+            return nil
+        }
+        return attempt
+    }
+
+    private var queuedRetries: [PendingManualRetry] {
+        (store.transcription?.pendingManualRetries ?? []).filter {
+            $0.key.recordingId == recording.id && $0.key != activeAttempt?.key
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                engineSwitcher
+                Spacer(minLength: 8)
+                retranscribeMenu
+            }
+
+            if let activeAttempt {
+                MacCallout(tint: .accentColor) {
+                    ProgressView().controlSize(.small)
+                } content: {
+                    Text("Transcribing with \(AfterwordFormatters.engineDisplayName(for: activeAttempt.key.engineId))…")
+                        .font(.callout.weight(.medium))
+                    Text("Started \(activeAttempt.startedAt.formatted(.relative(presentation: .named)))\(activeAttempt.localeIdentifier.map { " · \($0)" } ?? "")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let failure = store.transcription?.failure(for: recording.id) {
+                MacCallout(tint: .red) {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .foregroundStyle(.red)
+                } content: {
+                    Text("\(AfterwordFormatters.engineDisplayName(for: failure.key.engineId)) couldn’t transcribe this recording")
+                        .font(.callout.weight(.medium))
+                    Text(failure.message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                } accessory: {
+                    Button("Retry") {
+                        Task {
+                            await store.requestRetranscription(
+                                recordingID: recording.id,
+                                engineID: failure.key.engineId
+                            )
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(isTrash)
+                }
+            }
+
+            if !queuedRetries.isEmpty {
+                Label(
+                    "Queued: " + queuedRetries
+                        .map { AfterwordFormatters.engineDisplayName(for: $0.key.engineId) }
+                        .joined(separator: ", "),
+                    systemImage: "clock.arrow.circlepath"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var engineSwitcher: some View {
+        HStack(spacing: 10) {
+            if transcripts.count > 1 {
+                Picker("Engine", selection: $selectedEngineID) {
+                    ForEach(transcripts, id: \.engine) { transcript in
+                        Text(AfterwordFormatters.engineDisplayName(for: transcript.engine))
+                            .tag(Optional(transcript.engine))
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+            } else if let selectedTranscript {
+                Label(
+                    AfterwordFormatters.engineDisplayName(for: selectedTranscript.engine),
+                    systemImage: "text.quote"
+                )
+                .font(.callout.weight(.medium))
+            } else {
+                Label("No transcript", systemImage: "text.quote")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let selectedTranscript {
+                Text(caption(for: selectedTranscript))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(caption(for: selectedTranscript))
+            }
+        }
+    }
+
+    private var retranscribeMenu: some View {
+        Menu {
+            Menu {
+                localeButtons(engineID: appleSpeechID)
+            } label: {
+                Label("Apple Speech", systemImage: "apple.logo")
+            }
+
+            Menu {
+                localeButtons(engineID: macWhisperID)
+            } label: {
+                Label(
+                    macWhisperInstalled ? "MacWhisper" : "MacWhisper (Install MacWhisper)",
+                    systemImage: "waveform.badge.mic"
+                )
+            }
+            .disabled(!macWhisperInstalled)
+        } label: {
+            Label(
+                recording.transcriptsByEngine.isEmpty ? "Transcribe" : "Re-transcribe",
+                systemImage: "arrow.clockwise"
+            )
+        }
+        .menuStyle(.button)
+        .fixedSize()
+        .disabled(isTrash || activeAttempt != nil)
+        .help(isTrash ? "Restore this recording to transcribe it" : "Run a transcription engine on this Mac")
+    }
+
+    @ViewBuilder
+    private func localeButtons(engineID: String) -> some View {
+        ForEach(MacLocaleOption.all) { option in
+            Button(option.label) {
+                Task {
+                    await store.requestRetranscription(
+                        recordingID: recording.id,
+                        engineID: engineID,
+                        localeIdentifier: option.identifier
+                    )
+                }
+            }
+        }
+    }
+
+    private func caption(for transcript: Transcript) -> String {
+        var parts: [String] = []
+        if let model = transcript.model, !model.isEmpty { parts.append(model) }
+        parts.append(transcript.localeIdentifier)
+        parts.append(transcript.completedAt.formatted(date: .abbreviated, time: .shortened))
+        return parts.joined(separator: " · ")
+    }
+}
+
+// MARK: Transcript reader
+
+private struct MacTranscriptReader: View {
+    @ObservedObject var store: AfterwordStore
+    let recording: StoredRecording
+    let transcript: Transcript?
+    let isTrash: Bool
+
+    private var activeIndex: Int? {
+        store.playback.activeSegmentIndex(in: transcript, for: recording.id)
+    }
+
+    var body: some View {
+        if let transcript, !transcript.segments.isEmpty {
+            let showsSpeakers = Set(transcript.segments.compactMap(\.speaker)).count > 0
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(transcript.segments) { segment in
+                            MacSegmentRow(
+                                segment: segment,
+                                isActive: activeIndex == segment.index,
+                                showsSpeaker: showsSpeakers
+                            ) {
+                                Task {
+                                    await store.playOrToggle(recording: recording, seekToMilliseconds: segment.startMs)
+                                }
+                            } onCopy: {
+                                store.copyToClipboard(segment.text)
+                            }
+                            .id(segment.index)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    .frame(maxWidth: 820, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                }
+                .onChange(of: activeIndex) { _, newValue in
+                    guard let newValue, store.playback.isPlaying else { return }
+                    withAnimation(.easeInOut(duration: 0.3)) {
+                        proxy.scrollTo(newValue, anchor: .center)
+                    }
+                }
+            }
+        } else if transcript != nil {
+            ContentUnavailableView(
+                "Empty Transcript",
+                systemImage: "text.badge.xmark",
+                description: Text("The engine didn’t detect any speech in this recording.")
+            )
+        } else {
+            emptyState
+        }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if store.transcription?.activeAttempt?.key.recordingId == recording.id {
+            ContentUnavailableView {
+                ProgressView()
+                    .controlSize(.large)
+            } description: {
+                Text("Transcribing locally on this Mac…")
+            }
+        } else if store.transcription?.failure(for: recording.id) != nil {
+            ContentUnavailableView(
+                "No Transcript",
+                systemImage: "exclamationmark.bubble",
+                description: Text("The last attempt failed. Retry above or choose a different engine.")
+            )
+        } else if isTrash {
+            ContentUnavailableView(
+                "No Transcript",
+                systemImage: "text.quote",
+                description: Text("Restore this recording to transcribe it.")
+            )
+        } else if store.settings.autoTranscribeOnThisMac {
+            ContentUnavailableView(
+                "Waiting to Transcribe",
+                systemImage: "hourglass",
+                description: Text("This recording is queued for local transcription on this Mac.")
+            )
+        } else {
+            ContentUnavailableView(
+                "No Transcript Yet",
+                systemImage: "text.quote",
+                description: Text("Auto-transcribe is off on this Mac, so your transcription hub will handle it. Use Transcribe above to run it here now.")
+            )
+        }
+    }
+}
+
+private struct MacSegmentRow: View {
+    let segment: TranscriptSegment
+    let isActive: Bool
+    let showsSpeaker: Bool
+    let onActivate: () -> Void
+    let onCopy: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 14) {
+            Text(segment.formattedStartTimestamp)
+                .font(.system(.callout, design: .monospaced))
+                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                .frame(width: 70, alignment: .trailing)
+
+            VStack(alignment: .leading, spacing: 4) {
+                if showsSpeaker, let speaker = segment.speaker, !speaker.isEmpty {
+                    Text(speaker)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                }
+                Text(segment.text)
+                    .font(.system(size: 15))
+                    .lineSpacing(4)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(
+                    isActive
+                        ? Color.accentColor.opacity(0.14)
+                        : (isHovering ? Color.primary.opacity(0.05) : Color.clear)
+                )
+        )
+        .overlay(alignment: .leading) {
+            if isActive {
+                Capsule()
+                    .fill(Color.accentColor)
+                    .frame(width: 3)
+                    .padding(.vertical, 6)
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
+        .pointerStyle(.link)
+        .onTapGesture(perform: onActivate)
+        .contextMenu {
+            Button("Play from \(segment.formattedStartTimestamp)", systemImage: "play.fill", action: onActivate)
+            Button("Copy Segment", systemImage: "doc.on.doc", action: onCopy)
+        }
+        .animation(.easeOut(duration: 0.15), value: isActive)
+        .animation(.easeOut(duration: 0.1), value: isHovering)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint("Plays from \(segment.formattedStartTimestamp)")
+    }
+}
+
+// MARK: - Rename sheet
+
+private struct MacRenameSheet: View {
+    let recording: StoredRecording
+    let onRename: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Rename Recording")
+                .font(.headline)
+            TextField(
+                "Title",
+                text: $title,
+                prompt: Text(AfterwordFormatters.defaultTitle(
+                    for: recording.manifest.createdAt,
+                    device: recording.manifest.sourceDevice
+                ))
+            )
+            .textFieldStyle(.roundedBorder)
+            .focused($isFocused)
+            .onSubmit(commit)
+            Text("Leave empty to use the default title.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Rename", action: commit)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+        .onAppear {
+            title = recording.manifest.title ?? ""
+            isFocused = true
+        }
+    }
+
+    private func commit() {
+        onRename(title)
+        dismiss()
+    }
+}
+
+// MARK: - Empty states
+
+private struct MacTrashEmptyState: View {
+    var body: some View {
+        ContentUnavailableView(
+            "Recently Deleted is Empty",
+            systemImage: "trash",
+            description: Text("Recordings you delete stay here for 30 days, then they’re permanently removed from all your devices.")
+        )
+    }
+}
+
+// MARK: - Shared components (also used by the menu bar & settings)
+
+struct MacRecordingDot: View {
+    var body: some View {
+        Image(systemName: "circle.fill")
+            .font(.system(size: 9))
+            .foregroundStyle(.red)
+            .symbolEffect(.pulse, options: .repeating)
+            .accessibilityLabel("Recording")
+    }
+}
+
+/// Smoothly animated horizontal input-level meter.
+struct MacLevelMeter: View {
+    let level: Float
+
+    var body: some View {
+        GeometryReader { proxy in
+            let fraction = CGFloat(min(max(level, 0), 1))
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.1))
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [.green, .yellow, .red],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .mask(alignment: .leading) {
+                        Capsule()
+                            .frame(width: max(proxy.size.height, proxy.size.width * fraction))
+                    }
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: level)
+        .accessibilityLabel("Input level")
+        .accessibilityValue("\(Int(min(max(level, 0), 1) * 100)) percent")
+    }
+}
+
+struct MacSyncStatusIcon: View {
+    let status: CloudSyncStatus
+
+    var body: some View {
+        switch status {
+        case .syncing:
+            ProgressView()
+                .controlSize(.mini)
+                .frame(width: 14, height: 14)
+        default:
+            Image(systemName: Self.symbol(for: status))
+                .foregroundStyle(Self.tint(for: status))
+                .frame(width: 14, height: 14)
+        }
+    }
+
+    static func symbol(for status: CloudSyncStatus) -> String {
+        switch status {
+        case .idle: return "icloud"
+        case .syncing: return "arrow.triangle.2.circlepath.icloud"
+        case .synced: return "checkmark.icloud"
+        case .noAccount: return "icloud.slash"
+        case .quotaExceeded: return "exclamationmark.icloud"
+        case .accountChanged: return "person.crop.circle.badge.exclamationmark"
+        case .error: return "exclamationmark.icloud"
+        }
+    }
+
+    static func tint(for status: CloudSyncStatus) -> Color {
+        switch status {
+        case .idle, .syncing: return .secondary
+        case .synced: return .green
+        case .noAccount, .quotaExceeded, .accountChanged: return .orange
+        case .error: return .red
+        }
+    }
+}
+
+struct MacSyncStatusPill: View {
+    let status: CloudSyncStatus
+
+    var body: some View {
+        HStack(spacing: 5) {
+            MacSyncStatusIcon(status: status)
+                .font(.caption)
+            Text(status.label)
+                .font(.caption)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(MacSyncStatusIcon.tint(for: status).opacity(0.12), in: Capsule())
+        .foregroundStyle(.secondary)
+        .help(status.label)
+    }
+}
+
+struct MacPill: View {
+    let text: String
+    let symbol: String
+    var tint: Color = .secondary
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol)
+            Text(text)
+        }
+        .font(.caption2.weight(.medium))
+        .foregroundStyle(tint)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(tint.opacity(0.12), in: Capsule())
+    }
+}
+
+private struct MacChip: View {
+    let text: String
+    let symbol: String
+    var tint: Color = .secondary
+    var monospaced = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol)
+                .imageScale(.small)
+            Text(text)
+                .font(monospaced ? .callout.monospacedDigit() : .callout)
+        }
+        .foregroundStyle(tint == .secondary ? Color.secondary : tint)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(
+            (tint == .secondary ? Color.primary.opacity(0.06) : tint.opacity(0.12)),
+            in: Capsule()
+        )
+    }
+}
+
+private extension MacBanner where Accessory == EmptyView {
+    init(symbol: String, tint: Color, message: String, onDismiss: @escaping () -> Void) {
+        self.init(symbol: symbol, tint: tint, message: message, onDismiss: onDismiss) { EmptyView() }
+    }
+}
+
+private extension MacCallout where Accessory == EmptyView {
+    init(
+        tint: Color,
+        @ViewBuilder leading: @escaping () -> Leading,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.init(tint: tint, leading: leading, content: content) { EmptyView() }
+    }
+}
+
+private struct MacCallout<Leading: View, Content: View, Accessory: View>: View {
+    let tint: Color
+    @ViewBuilder var leading: () -> Leading
+    @ViewBuilder var content: () -> Content
+    @ViewBuilder var accessory: () -> Accessory
+
+    init(
+        tint: Color,
+        @ViewBuilder leading: @escaping () -> Leading,
+        @ViewBuilder content: @escaping () -> Content,
+        @ViewBuilder accessory: @escaping () -> Accessory
+    ) {
+        self.tint = tint
+        self.leading = leading
+        self.content = content
+        self.accessory = accessory
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            leading()
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 2) {
+                content()
+            }
+            Spacer(minLength: 8)
+            accessory()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(tint.opacity(0.22), lineWidth: 0.5)
+        )
+    }
+}
+
+/// Minimal wrapping layout for metadata chips.
+private struct MacFlowLayout: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = arrange(maxWidth: proposal.width ?? .infinity, subviews: subviews)
+        let height = rows.reduce(CGFloat(0)) { $0 + $1.height } + lineSpacing * CGFloat(max(0, rows.count - 1))
+        let width = rows.map(\.width).max() ?? 0
+        return CGSize(width: proposal.width ?? width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = arrange(maxWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.minX
+            for index in row.indices {
+                let size = subviews[index].sizeThatFits(.unspecified)
+                subviews[index].place(
+                    at: CGPoint(x: x, y: y + (row.height - size.height) / 2),
+                    proposal: ProposedViewSize(size)
+                )
+                x += size.width + spacing
+            }
+            y += row.height + lineSpacing
+        }
+    }
+
+    private struct Row {
+        var indices: [Int] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func arrange(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        var rows: [Row] = []
+        var current = Row()
+        for index in subviews.indices {
+            let size = subviews[index].sizeThatFits(.unspecified)
+            let proposedWidth = current.indices.isEmpty ? size.width : current.width + spacing + size.width
+            if proposedWidth > maxWidth, !current.indices.isEmpty {
+                rows.append(current)
+                current = Row()
+            }
+            current.width = current.indices.isEmpty ? size.width : current.width + spacing + size.width
+            current.height = max(current.height, size.height)
+            current.indices.append(index)
+        }
+        if !current.indices.isEmpty { rows.append(current) }
+        return rows
     }
 }
 #endif

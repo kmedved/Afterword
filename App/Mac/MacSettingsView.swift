@@ -1,18 +1,296 @@
 #if os(macOS)
+import AfterwordCore
+import AppKit
 import SwiftUI
 
 struct MacSettingsView: View {
     @ObservedObject var store: AfterwordStore
 
     var body: some View {
-        Form {
-            Toggle("Auto-transcribe on this Mac", isOn: Binding(
-                get: { store.settings.autoTranscribeOnThisMac },
-                set: { store.setAutoTranscribeOnThisMac($0) }
-            ))
+        TabView {
+            Tab("General", systemImage: "gearshape") {
+                MacGeneralSettings(loginItem: store.loginItem)
+            }
+            Tab("Transcription", systemImage: "text.quote") {
+                MacTranscriptionSettings(store: store, settings: store.settings)
+            }
+            Tab("Sync & Logs", systemImage: "icloud") {
+                MacSyncLogsSettings(store: store)
+            }
         }
-        .padding()
-        .frame(width: 440, height: 320)
+        .scenePadding()
+        .frame(width: 520, height: 400)
+    }
+}
+
+// MARK: - General
+
+private struct MacGeneralSettings: View {
+    @ObservedObject var loginItem: LoginItemService
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(
+                    "Launch at Login",
+                    isOn: Binding(
+                        get: { loginItem.isEnabled },
+                        set: { loginItem.setEnabled($0) }
+                    )
+                )
+                LabeledContent("Status") {
+                    Text(loginItem.statusDescription)
+                        .foregroundStyle(.secondary)
+                }
+                if let error = loginItem.lastError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+            } footer: {
+                Text("Launch at login keeps a transcription hub Mac ready to sync and transcribe new recordings, even after a restart.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { loginItem.refreshStatus() }
+    }
+}
+
+// MARK: - Transcription
+
+private struct MacTranscriptionSettings: View {
+    @ObservedObject var store: AfterwordStore
+    @ObservedObject var settings: AfterwordSettings
+
+    @State private var isRefreshing = false
+
+    private static let macWhisperPath = "/Applications/MacWhisper.app/Contents/MacOS/mw"
+
+    private static let localeOptions: [(id: String, label: String)] = [
+        ("", "Recording / System Default"),
+        ("en_US", "English (en_US)"),
+        ("es_ES", "Spanish (es_ES)"),
+        ("fr_FR", "French (fr_FR)"),
+        ("de_DE", "German (de_DE)"),
+        ("ja_JP", "Japanese (ja_JP)"),
+    ]
+
+    private var macWhisperInstalled: Bool { store.transcription?.macWhisperInstalled == true }
+    private var models: [MacWhisperModel] { store.transcription?.macWhisperModels ?? [] }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(
+                    "Auto-transcribe on this Mac",
+                    isOn: Binding(
+                        get: { settings.autoTranscribeOnThisMac },
+                        set: { store.setAutoTranscribeOnThisMac($0) }
+                    )
+                )
+                Text("Keep on for an always-on Mac that acts as the transcription hub; turn off on laptops. Manual re-transcribe always works.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Engine") {
+                Picker("Default engine", selection: Binding(
+                    get: { settings.defaultEngineID },
+                    set: { newValue in
+                        settings.defaultEngineID = newValue
+                        refreshEngines()
+                    }
+                )) {
+                    Text("Apple Speech").tag(AppleSpeechTranscriptionEngine.engineID)
+                    Text(macWhisperInstalled ? "MacWhisper" : "MacWhisper (Not Installed)")
+                        .tag(CommandLineTranscriptionEngine.macWhisperEngineID)
+                }
+
+                LabeledContent("MacWhisper") {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(macWhisperInstalled ? Color.green : Color.secondary.opacity(0.5))
+                            .frame(width: 7, height: 7)
+                        Text(macWhisperInstalled ? "Installed" : "Not installed")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack {
+                    Picker("MacWhisper model", selection: Binding(
+                        get: { settings.macWhisperModelID },
+                        set: { newValue in
+                            settings.macWhisperModelID = newValue
+                            refreshEngines()
+                        }
+                    )) {
+                        Text("MacWhisper Default").tag("")
+                        ForEach(models) { model in
+                            Text(model.displayName).tag(model.id)
+                        }
+                        if !settings.macWhisperModelID.isEmpty,
+                           !models.contains(where: { $0.id == settings.macWhisperModelID }) {
+                            Text("\(settings.macWhisperModelID) (unavailable)").tag(settings.macWhisperModelID)
+                        }
+                    }
+                    .disabled(!macWhisperInstalled)
+
+                    Button {
+                        refreshEngines()
+                    } label: {
+                        if isRefreshing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isRefreshing)
+                    .help("Refresh MacWhisper installation and local models")
+                }
+
+                if !macWhisperInstalled {
+                    Text("Install MacWhisper to use its local Whisper models. Afterword looks for its command-line tool at \(Self.macWhisperPath).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+
+            Section("Language") {
+                Picker("Default locale", selection: $settings.defaultLocaleIdentifier) {
+                    ForEach(Self.localeOptions, id: \.id) { option in
+                        Text(option.label).tag(option.id)
+                    }
+                    if !Self.localeOptions.contains(where: { $0.id == settings.defaultLocaleIdentifier }) {
+                        Text(settings.defaultLocaleIdentifier).tag(settings.defaultLocaleIdentifier)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func refreshEngines() {
+        guard let transcription = store.transcription, !isRefreshing else { return }
+        isRefreshing = true
+        Task {
+            await transcription.refreshEngines()
+            isRefreshing = false
+        }
+    }
+}
+
+// MARK: - Sync & Logs
+
+private struct MacSyncLogsSettings: View {
+    @ObservedObject var store: AfterwordStore
+
+    @State private var logLines: [String] = []
+    @State private var didCopy = false
+
+    var body: some View {
+        Form {
+            Section("iCloud Sync") {
+                LabeledContent("Status") {
+                    MacSyncStatusPill(status: store.syncStatus)
+                }
+                HStack {
+                    Spacer()
+                    Button("Sync Now") {
+                        Task { await store.syncNow() }
+                    }
+                    .disabled(store.syncStatus == .syncing)
+                }
+            }
+
+            Section("Local Library") {
+                LabeledContent("Audio on this Mac", value: AfterwordFormatters.byteSize(store.cachedAudioBytes))
+                LabeledContent("Recordings") {
+                    Text("\(store.liveRecordings.count) in Library · \(store.trashedRecordings.count) Recently Deleted")
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent("Data folder") {
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([store.rootURL])
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+
+            Section {
+                ScrollViewReader { proxy in
+                    ScrollView([.vertical, .horizontal]) {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            if logLines.isEmpty {
+                                Text("No log entries yet.")
+                                    .foregroundStyle(.secondary)
+                            }
+                            ForEach(Array(logLines.enumerated()), id: \.offset) { index, line in
+                                Text(line)
+                                    .foregroundStyle(color(for: line))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .id(index)
+                            }
+                        }
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 170)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    .onChange(of: logLines.count) { _, count in
+                        if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Recent Log")
+                    Spacer()
+                    Button {
+                        loadLogs()
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    Button {
+                        store.copyToClipboard(logLines.joined(separator: "\n"))
+                        didCopy = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            didCopy = false
+                        }
+                    } label: {
+                        Label(didCopy ? "Copied" : "Copy Logs", systemImage: didCopy ? "checkmark" : "doc.on.doc")
+                    }
+                    .disabled(logLines.isEmpty)
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+            }
+        }
+        .formStyle(.grouped)
+        .task { loadLogs() }
+    }
+
+    private func loadLogs() {
+        let log = store.log
+        Task {
+            let lines = await Task.detached(priority: .userInitiated) {
+                log.recentLines(maxLines: 300)
+            }.value
+            logLines = lines
+        }
+    }
+
+    private func color(for line: String) -> Color {
+        if line.contains("[ERROR]") { return .red }
+        if line.contains("[WARN]") { return .orange }
+        return .primary
     }
 }
 #endif
