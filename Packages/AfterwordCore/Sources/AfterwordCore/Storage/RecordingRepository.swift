@@ -139,13 +139,14 @@ public actor FileRecordingRepository {
         try data.write(to: layout.manifestURL(for: manifest.id), options: [.atomic])
     }
 
-    /// Saves a transcript for an existing, live recording. Throws if the recording is missing,
-    /// trashed, or tombstoned so late transcription completions can never recreate deleted recordings.
-    public func saveTranscript(_ transcript: Transcript) throws {
+    /// Saves a transcript for an existing recording. Throws if the recording is missing or
+    /// tombstoned (or trashed unless `allowTrashed == true` for incoming sync payloads) so late
+    /// completions can never recreate deleted recordings.
+    public func saveTranscript(_ transcript: Transcript, allowTrashed: Bool = false) throws {
         guard let manifest = try loadManifest(for: transcript.recordingId) else {
             throw RecordingRepositoryError.recordingNotFound(transcript.recordingId)
         }
-        guard manifest.isLive else {
+        guard !manifest.isTombstoned, (manifest.isLive || (allowTrashed && manifest.isTrashed)) else {
             throw RecordingRepositoryError.recordingNotLive(transcript.recordingId)
         }
 
@@ -183,14 +184,14 @@ public actor FileRecordingRepository {
     }
 
     @discardableResult
-    public func updateTitle(id: UUID, title: String?) throws -> RecordingManifest {
+    public func updateTitle(id: UUID, title: String?, modifiedAt: Date? = nil) throws -> RecordingManifest {
         guard let manifest = try loadManifest(for: id) else {
             throw RecordingRepositoryError.recordingNotFound(id)
         }
         guard !manifest.isTombstoned else {
             throw RecordingRepositoryError.recordingNotLive(id)
         }
-        let updated = manifest.withTitle(title)
+        let updated = manifest.withTitle(title, modifiedAt: modifiedAt)
         let data = try AfterwordJSONCoding.makeEncoder().encode(updated)
         try data.write(to: layout.manifestURL(for: id), options: [.atomic])
         return updated
@@ -264,21 +265,21 @@ public actor FileRecordingRepository {
         guard !manifest.isTombstoned else {
             return manifest
         }
-        let updated = manifest.withTrashedAt(manifest.trashedAt ?? date)
+        let updated = manifest.withTrashedAt(manifest.trashedAt ?? date, modifiedAt: date)
         let data = try AfterwordJSONCoding.makeEncoder().encode(updated)
         try data.write(to: layout.manifestURL(for: id), options: [.atomic])
         return updated
     }
 
     @discardableResult
-    public func restoreRecording(id: UUID) throws -> RecordingManifest {
+    public func restoreRecording(id: UUID, at date: Date = Date()) throws -> RecordingManifest {
         guard let manifest = try loadManifest(for: id) else {
             throw RecordingRepositoryError.recordingNotFound(id)
         }
         guard !manifest.isTombstoned else {
             throw RecordingRepositoryError.recordingNotLive(id)
         }
-        let updated = manifest.withTrashedAt(nil)
+        let updated = manifest.withTrashedAt(nil, modifiedAt: date)
         let data = try AfterwordJSONCoding.makeEncoder().encode(updated)
         try data.write(to: layout.manifestURL(for: id), options: [.atomic])
         return updated

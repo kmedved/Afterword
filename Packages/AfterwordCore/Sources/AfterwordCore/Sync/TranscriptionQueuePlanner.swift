@@ -290,12 +290,33 @@ public actor TranscriptionQueuePlanner {
         return true
     }
 
+    /// Releases any active in-flight attempt during a graceful app termination or explicit cancellation
+    /// without penalizing the job's crash counter.
+    public func releaseActiveAttemptForGracefulShutdown() throws {
+        guard let active = inFlightAttempt else { return }
+        inFlightAttempt = nil
+        if active.isManualRetry {
+            manualRetryQueue.removeAll { $0.key == active.key }
+            manualRetryQueue.insert(
+                PendingManualRetry(
+                    key: active.key,
+                    localeIdentifier: active.localeIdentifier,
+                    requestedAt: active.startedAt
+                ),
+                at: 0
+            )
+        }
+        try persistState()
+    }
+
     /// Picks the next eligible job, persists it as `inFlightAttempt` before returning, and returns it.
     /// Manual retries take priority (and remain queued if audio is still downloading); automatic work
-    /// selects the oldest live recording with local audio missing a transcript for `defaultEngineID`.
+    /// selects the oldest live recording with local audio missing a transcript for `defaultEngineID`
+    /// when `includeAutomatic` is `true`.
     public func nextAttempt(
         from recordings: [StoredRecording],
         defaultEngineID: String,
+        includeAutomatic: Bool = true,
         now: Date = Date()
     ) throws -> TranscriptionAttempt? {
         guard inFlightAttempt == nil else {
@@ -339,6 +360,10 @@ public actor TranscriptionQueuePlanner {
 
         if didMutate {
             try persistState()
+        }
+
+        guard includeAutomatic else {
+            return nil
         }
 
         let eligible = recordings

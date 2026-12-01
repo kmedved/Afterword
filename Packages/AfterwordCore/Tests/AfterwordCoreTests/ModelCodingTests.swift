@@ -111,4 +111,35 @@ struct ModelCodingTests {
         #expect(fileDigest == dataDigest)
         #expect(AudioDigest.isValidSHA256Hex(fileDigest))
     }
+
+    @Test("RecordingManifest.merge keeps tombstones sticky and merges title/trash last-writer-wins")
+    func manifestConflictMergeRules() {
+        let t0 = Date(timeIntervalSince1970: 1_796_060_000)
+        let digest = AudioDigest.sha256Hex(data: Data("audio".utf8))
+        let base = RecordingManifest(
+            id: UUID(),
+            createdAt: t0,
+            sourceDevice: .iPhone,
+            audioFilename: "audio.aac",
+            durationMs: 5_000,
+            audioByteCount: 1_000,
+            audioSHA256: digest,
+            title: "Original",
+            titleModifiedAt: t0
+        )
+
+        let localRenamed = base.withTitle("Local Title", modifiedAt: t0.addingTimeInterval(30))
+        let serverTrashed = base.withTrashedAt(t0.addingTimeInterval(20), modifiedAt: t0.addingTimeInterval(20))
+        let merged = RecordingManifest.merge(local: localRenamed, server: serverTrashed)
+        #expect(merged.title == "Local Title")
+        #expect(merged.isTrashed)
+        #expect(!merged.isTombstoned)
+
+        // Sticky tombstone beats local restore
+        let serverTombstone = base.strippedTombstone(deletedAt: t0.addingTimeInterval(40))
+        let localRestored = serverTrashed.withTrashedAt(nil, modifiedAt: t0.addingTimeInterval(60))
+        let mergedAfterDelete = RecordingManifest.merge(local: localRestored, server: serverTombstone)
+        #expect(mergedAfterDelete.isTombstoned)
+        #expect(mergedAfterDelete.deletedAt == t0.addingTimeInterval(40))
+    }
 }

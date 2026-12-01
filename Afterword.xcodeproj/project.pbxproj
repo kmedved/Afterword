@@ -1,0 +1,580 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		AF0000000000000000000101 /* Afterword-Watch.app in Embed Watch Content */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000022 /* Afterword-Watch.app */; };
+		AF0000000000000000000102 /* AfterwordCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000401 /* AfterwordCore */; };
+		AF0000000000000000000103 /* AfterwordCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000402 /* AfterwordCore */; };
+		AF0000000000000000000104 /* AfterwordCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000403 /* AfterwordCore */; };
+
+		/* iPhone Sources */
+		AF0000000000000000000201 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
+		AF0000000000000000000202 /* AppLog.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000002 /* AppLog.swift */; };
+		AF0000000000000000000203 /* AppSettings.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000003 /* AppSettings.swift */; };
+		AF0000000000000000000204 /* AudioCaptureService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000004 /* AudioCaptureService.swift */; };
+		AF0000000000000000000205 /* AudioPlaybackService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000005 /* AudioPlaybackService.swift */; };
+		AF0000000000000000000206 /* AudioCacheManager.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000006 /* AudioCacheManager.swift */; };
+		AF0000000000000000000207 /* WatchTransferService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000007 /* WatchTransferService.swift */; };
+		AF0000000000000000000208 /* CloudKitSchema.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000008 /* CloudKitSchema.swift */; };
+		AF0000000000000000000209 /* CloudSyncEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000009 /* CloudSyncEngine.swift */; };
+		AF000000000000000000020A /* DemoSeedService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000A /* DemoSeedService.swift */; };
+		AF000000000000000000020B /* FormattingHelpers.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000B /* FormattingHelpers.swift */; };
+		AF000000000000000000020C /* AfterwordStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000C /* AfterwordStore.swift */; };
+		AF000000000000000000020D /* iPhoneRootView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000D /* iPhoneRootView.swift */; };
+
+		/* Watch Sources */
+		AF0000000000000000000221 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
+		AF0000000000000000000222 /* AppLog.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000002 /* AppLog.swift */; };
+		AF0000000000000000000223 /* AppSettings.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000003 /* AppSettings.swift */; };
+		AF0000000000000000000224 /* AudioCaptureService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000004 /* AudioCaptureService.swift */; };
+		AF0000000000000000000225 /* WatchTransferService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000007 /* WatchTransferService.swift */; };
+		AF0000000000000000000226 /* FormattingHelpers.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000B /* FormattingHelpers.swift */; };
+		AF0000000000000000000227 /* AfterwordStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000C /* AfterwordStore.swift */; };
+		AF0000000000000000000228 /* WatchRootView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000E /* WatchRootView.swift */; };
+
+		/* Mac Sources */
+		AF0000000000000000000241 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
+		AF0000000000000000000242 /* AppLog.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000002 /* AppLog.swift */; };
+		AF0000000000000000000243 /* AppSettings.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000003 /* AppSettings.swift */; };
+		AF0000000000000000000244 /* AudioCaptureService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000004 /* AudioCaptureService.swift */; };
+		AF0000000000000000000245 /* AudioPlaybackService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000005 /* AudioPlaybackService.swift */; };
+		AF0000000000000000000246 /* CloudKitSchema.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000008 /* CloudKitSchema.swift */; };
+		AF0000000000000000000247 /* CloudSyncEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000009 /* CloudSyncEngine.swift */; };
+		AF0000000000000000000248 /* DemoSeedService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000A /* DemoSeedService.swift */; };
+		AF0000000000000000000249 /* FormattingHelpers.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000B /* FormattingHelpers.swift */; };
+		AF000000000000000000024A /* AfterwordStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000C /* AfterwordStore.swift */; };
+		AF000000000000000000024B /* LoginItemService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000F /* LoginItemService.swift */; };
+		AF000000000000000000024C /* TranscriptionCoordinator.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000010 /* TranscriptionCoordinator.swift */; };
+		AF000000000000000000024D /* MacRootView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000011 /* MacRootView.swift */; };
+		AF000000000000000000024E /* MacMenuBarView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000012 /* MacMenuBarView.swift */; };
+		AF000000000000000000024F /* MacSettingsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000013 /* MacSettingsView.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		AF0000000000000000000301 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AF0000000000000000000500 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AF0000000000000000000602;
+			remoteInfo = "Afterword-Watch";
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		AF0000000000000000000302 /* Embed Watch Content */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
+			dstSubfolderSpec = 16;
+			files = (AF0000000000000000000101 /* Afterword-Watch.app in Embed Watch Content */,);
+			name = "Embed Watch Content";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		AF0000000000000000000001 /* AfterwordApp.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AfterwordApp.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000002 /* AppLog.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppLog.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000003 /* AppSettings.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppSettings.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000004 /* AudioCaptureService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioCaptureService.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000005 /* AudioPlaybackService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioPlaybackService.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000006 /* AudioCacheManager.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioCacheManager.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000007 /* WatchTransferService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WatchTransferService.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000008 /* CloudKitSchema.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CloudKitSchema.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000009 /* CloudSyncEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CloudSyncEngine.swift"; sourceTree = "<group>"; };
+		AF000000000000000000000A /* DemoSeedService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DemoSeedService.swift"; sourceTree = "<group>"; };
+		AF000000000000000000000B /* FormattingHelpers.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FormattingHelpers.swift"; sourceTree = "<group>"; };
+		AF000000000000000000000C /* AfterwordStore.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AfterwordStore.swift"; sourceTree = "<group>"; };
+		AF000000000000000000000D /* iPhoneRootView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "iPhoneRootView.swift"; sourceTree = "<group>"; };
+		AF000000000000000000000E /* WatchRootView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WatchRootView.swift"; sourceTree = "<group>"; };
+		AF000000000000000000000F /* LoginItemService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LoginItemService.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000010 /* TranscriptionCoordinator.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TranscriptionCoordinator.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000011 /* MacRootView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacRootView.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000012 /* MacMenuBarView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacMenuBarView.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000013 /* MacSettingsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacSettingsView.swift"; sourceTree = "<group>"; };
+
+		AF000000000000000000001A /* Signing.xcconfig */ = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Signing.xcconfig"; sourceTree = "<group>"; };
+		AF000000000000000000001B /* iPhone-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "iPhone-Info.plist"; sourceTree = "<group>"; };
+		AF000000000000000000001C /* Watch-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Watch-Info.plist"; sourceTree = "<group>"; };
+		AF000000000000000000001D /* Mac-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Mac-Info.plist"; sourceTree = "<group>"; };
+		AF000000000000000000001E /* iPhone.entitlements */ = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "iPhone.entitlements"; sourceTree = "<group>"; };
+		AF000000000000000000001F /* Mac.entitlements */ = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "Mac.entitlements"; sourceTree = "<group>"; };
+
+		AF0000000000000000000021 /* Afterword-iPhone.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-iPhone.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		AF0000000000000000000022 /* Afterword-Watch.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-Watch.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		AF0000000000000000000023 /* Afterword-Mac.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-Mac.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AF0000000000000000000701 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AF0000000000000000000102 /* AfterwordCore in Frameworks */,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AF0000000000000000000702 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AF0000000000000000000103 /* AfterwordCore in Frameworks */,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AF0000000000000000000703 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AF0000000000000000000104 /* AfterwordCore in Frameworks */,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AF0000000000000000000801 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				AF000000000000000000001A /* Signing.xcconfig */,
+				AF000000000000000000001B /* iPhone-Info.plist */,
+				AF000000000000000000001C /* Watch-Info.plist */,
+				AF000000000000000000001D /* Mac-Info.plist */,
+				AF000000000000000000001E /* iPhone.entitlements */,
+				AF000000000000000000001F /* Mac.entitlements */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		AF0000000000000000000802 /* Entry */ = {
+			isa = PBXGroup;
+			children = (
+				AF0000000000000000000001 /* AfterwordApp.swift */,
+			);
+			path = Entry;
+			sourceTree = "<group>";
+		};
+		AF0000000000000000000803 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				AF0000000000000000000002 /* AppLog.swift */,
+				AF0000000000000000000003 /* AppSettings.swift */,
+				AF0000000000000000000004 /* AudioCaptureService.swift */,
+				AF0000000000000000000005 /* AudioPlaybackService.swift */,
+				AF0000000000000000000006 /* AudioCacheManager.swift */,
+				AF0000000000000000000007 /* WatchTransferService.swift */,
+				AF0000000000000000000008 /* CloudKitSchema.swift */,
+				AF0000000000000000000009 /* CloudSyncEngine.swift */,
+				AF000000000000000000000A /* DemoSeedService.swift */,
+				AF000000000000000000000B /* FormattingHelpers.swift */,
+				AF000000000000000000000C /* AfterwordStore.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		AF0000000000000000000804 /* Mac */ = {
+			isa = PBXGroup;
+			children = (
+				AF000000000000000000000F /* LoginItemService.swift */,
+				AF0000000000000000000010 /* TranscriptionCoordinator.swift */,
+				AF0000000000000000000011 /* MacRootView.swift */,
+				AF0000000000000000000012 /* MacMenuBarView.swift */,
+				AF0000000000000000000013 /* MacSettingsView.swift */,
+			);
+			path = Mac;
+			sourceTree = "<group>";
+		};
+		AF0000000000000000000805 /* iPhone */ = {
+			isa = PBXGroup;
+			children = (
+				AF000000000000000000000D /* iPhoneRootView.swift */,
+			);
+			path = iPhone;
+			sourceTree = "<group>";
+		};
+		AF0000000000000000000806 /* Watch */ = {
+			isa = PBXGroup;
+			children = (
+				AF000000000000000000000E /* WatchRootView.swift */,
+			);
+			path = Watch;
+			sourceTree = "<group>";
+		};
+		AF0000000000000000000807 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				AF0000000000000000000801 /* Config */,
+				AF0000000000000000000802 /* Entry */,
+				AF0000000000000000000803 /* Shared */,
+				AF0000000000000000000804 /* Mac */,
+				AF0000000000000000000805 /* iPhone */,
+				AF0000000000000000000806 /* Watch */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		AF0000000000000000000808 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AF0000000000000000000021 /* Afterword-iPhone.app */,
+				AF0000000000000000000022 /* Afterword-Watch.app */,
+				AF0000000000000000000023 /* Afterword-Mac.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		AF0000000000000000000809 = {
+			isa = PBXGroup;
+			children = (
+				AF0000000000000000000807 /* App */,
+				AF0000000000000000000808 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AF0000000000000000000601 /* Afterword-iPhone */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AF0000000000000000000902 /* Build configuration list for PBXNativeTarget "Afterword-iPhone" */;
+			buildPhases = (
+				AF0000000000000000000711 /* Sources */,
+				AF0000000000000000000701 /* Frameworks */,
+				AF0000000000000000000721 /* Resources */,
+				AF0000000000000000000302 /* Embed Watch Content */,
+			);
+			buildRules = ();
+			dependencies = (AF0000000000000000000303 /* PBXTargetDependency */,);
+			name = "Afterword-iPhone";
+			packageProductDependencies = (AF0000000000000000000401 /* AfterwordCore */,);
+			productName = "Afterword";
+			productReference = AF0000000000000000000021 /* Afterword-iPhone.app */;
+			productType = "com.apple.product-type.application";
+		};
+		AF0000000000000000000602 /* Afterword-Watch */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AF0000000000000000000903 /* Build configuration list for PBXNativeTarget "Afterword-Watch" */;
+			buildPhases = (
+				AF0000000000000000000712 /* Sources */,
+				AF0000000000000000000702 /* Frameworks */,
+				AF0000000000000000000722 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = "Afterword-Watch";
+			packageProductDependencies = (AF0000000000000000000402 /* AfterwordCore */,);
+			productName = "Afterword";
+			productReference = AF0000000000000000000022 /* Afterword-Watch.app */;
+			productType = "com.apple.product-type.application";
+		};
+		AF0000000000000000000603 /* Afterword-Mac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AF0000000000000000000904 /* Build configuration list for PBXNativeTarget "Afterword-Mac" */;
+			buildPhases = (
+				AF0000000000000000000713 /* Sources */,
+				AF0000000000000000000703 /* Frameworks */,
+				AF0000000000000000000723 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = "Afterword-Mac";
+			packageProductDependencies = (AF0000000000000000000403 /* AfterwordCore */,);
+			productName = "Afterword";
+			productReference = AF0000000000000000000023 /* Afterword-Mac.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AF0000000000000000000500 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					AF0000000000000000000601 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.BackgroundModes = { enabled = 1; }; com.apple.Push = { enabled = 1; }; com.apple.iCloud = { enabled = 1; }; }; };
+					AF0000000000000000000602 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.BackgroundModes = { enabled = 1; }; }; };
+					AF0000000000000000000603 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.Push = { enabled = 1; }; com.apple.iCloud = { enabled = 1; }; }; };
+				};
+			};
+			buildConfigurationList = AF0000000000000000000901 /* Build configuration list for PBXProject "Afterword" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base,);
+			mainGroup = AF0000000000000000000809;
+			packageReferences = (AF0000000000000000000400 /* AfterwordCore */,);
+			productRefGroup = AF0000000000000000000808 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AF0000000000000000000601 /* Afterword-iPhone */,
+				AF0000000000000000000602 /* Afterword-Watch */,
+				AF0000000000000000000603 /* Afterword-Mac */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AF0000000000000000000721 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AF0000000000000000000722 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AF0000000000000000000723 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AF0000000000000000000711 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AF0000000000000000000201 /* AfterwordApp.swift in Sources */,
+				AF0000000000000000000202 /* AppLog.swift in Sources */,
+				AF0000000000000000000203 /* AppSettings.swift in Sources */,
+				AF0000000000000000000204 /* AudioCaptureService.swift in Sources */,
+				AF0000000000000000000205 /* AudioPlaybackService.swift in Sources */,
+				AF0000000000000000000206 /* AudioCacheManager.swift in Sources */,
+				AF0000000000000000000207 /* WatchTransferService.swift in Sources */,
+				AF0000000000000000000208 /* CloudKitSchema.swift in Sources */,
+				AF0000000000000000000209 /* CloudSyncEngine.swift in Sources */,
+				AF000000000000000000020A /* DemoSeedService.swift in Sources */,
+				AF000000000000000000020B /* FormattingHelpers.swift in Sources */,
+				AF000000000000000000020C /* AfterwordStore.swift in Sources */,
+				AF000000000000000000020D /* iPhoneRootView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AF0000000000000000000712 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AF0000000000000000000221 /* AfterwordApp.swift in Sources */,
+				AF0000000000000000000222 /* AppLog.swift in Sources */,
+				AF0000000000000000000223 /* AppSettings.swift in Sources */,
+				AF0000000000000000000224 /* AudioCaptureService.swift in Sources */,
+				AF0000000000000000000225 /* WatchTransferService.swift in Sources */,
+				AF0000000000000000000226 /* FormattingHelpers.swift in Sources */,
+				AF0000000000000000000227 /* AfterwordStore.swift in Sources */,
+				AF0000000000000000000228 /* WatchRootView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AF0000000000000000000713 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AF0000000000000000000241 /* AfterwordApp.swift in Sources */,
+				AF0000000000000000000242 /* AppLog.swift in Sources */,
+				AF0000000000000000000243 /* AppSettings.swift in Sources */,
+				AF0000000000000000000244 /* AudioCaptureService.swift in Sources */,
+				AF0000000000000000000245 /* AudioPlaybackService.swift in Sources */,
+				AF0000000000000000000246 /* CloudKitSchema.swift in Sources */,
+				AF0000000000000000000247 /* CloudSyncEngine.swift in Sources */,
+				AF0000000000000000000248 /* DemoSeedService.swift in Sources */,
+				AF0000000000000000000249 /* FormattingHelpers.swift in Sources */,
+				AF000000000000000000024A /* AfterwordStore.swift in Sources */,
+				AF000000000000000000024B /* LoginItemService.swift in Sources */,
+				AF000000000000000000024C /* TranscriptionCoordinator.swift in Sources */,
+				AF000000000000000000024D /* MacRootView.swift in Sources */,
+				AF000000000000000000024E /* MacMenuBarView.swift in Sources */,
+				AF000000000000000000024F /* MacSettingsView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		AF0000000000000000000303 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AF0000000000000000000602 /* Afterword-Watch */;
+			targetProxy = AF0000000000000000000301 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		AF0000000000000000000A01 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = AF000000000000000000001A /* Signing.xcconfig */;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Afterword";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Afterword uses your microphone to record voice notes and transcribe them locally.";
+				MARKETING_VERSION = 1.0;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 6.0;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		AF0000000000000000000A02 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = AF000000000000000000001A /* Signing.xcconfig */;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Afterword";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Afterword uses your microphone to record voice notes and transcribe them locally.";
+				MARKETING_VERSION = 1.0;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 6.0;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		AF0000000000000000000A11 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID)";
+				CODE_SIGN_ENTITLEMENTS = App/Config/iPhone.entitlements;
+				INFOPLIST_FILE = "App/Config/iPhone-Info.plist";
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+			};
+			name = Debug;
+		};
+		AF0000000000000000000A12 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID)";
+				CODE_SIGN_ENTITLEMENTS = App/Config/iPhone.entitlements;
+				INFOPLIST_FILE = "App/Config/iPhone-Info.plist";
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+			};
+			name = Release;
+		};
+		AF0000000000000000000A21 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = watchos;
+				SUPPORTED_PLATFORMS = "watchos watchsimulator";
+				WATCHOS_DEPLOYMENT_TARGET = 11.0;
+				TARGETED_DEVICE_FAMILY = 4;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).watchkitapp";
+				INFOPLIST_FILE = "App/Config/Watch-Info.plist";
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		AF0000000000000000000A22 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = watchos;
+				SUPPORTED_PLATFORMS = "watchos watchsimulator";
+				WATCHOS_DEPLOYMENT_TARGET = 11.0;
+				TARGETED_DEVICE_FAMILY = 4;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).watchkitapp";
+				INFOPLIST_FILE = "App/Config/Watch-Info.plist";
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		AF0000000000000000000A31 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).mac";
+				CODE_SIGN_ENTITLEMENTS = App/Config/Mac.entitlements;
+				INFOPLIST_FILE = "App/Config/Mac-Info.plist";
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+			};
+			name = Debug;
+		};
+		AF0000000000000000000A32 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).mac";
+				CODE_SIGN_ENTITLEMENTS = App/Config/Mac.entitlements;
+				INFOPLIST_FILE = "App/Config/Mac-Info.plist";
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AF0000000000000000000901 /* Build configuration list for PBXProject "Afterword" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AF0000000000000000000A01 /* Debug */, AF0000000000000000000A02 /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AF0000000000000000000902 /* Build configuration list for PBXNativeTarget "Afterword-iPhone" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AF0000000000000000000A11 /* Debug */, AF0000000000000000000A12 /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AF0000000000000000000903 /* Build configuration list for PBXNativeTarget "Afterword-Watch" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AF0000000000000000000A21 /* Debug */, AF0000000000000000000A22 /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AF0000000000000000000904 /* Build configuration list for PBXNativeTarget "Afterword-Mac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AF0000000000000000000A31 /* Debug */, AF0000000000000000000A32 /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		AF0000000000000000000400 /* AfterwordCore */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/AfterwordCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AF0000000000000000000401 /* AfterwordCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF0000000000000000000400 /* AfterwordCore */;
+			productName = AfterwordCore;
+		};
+		AF0000000000000000000402 /* AfterwordCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF0000000000000000000400 /* AfterwordCore */;
+			productName = AfterwordCore;
+		};
+		AF0000000000000000000403 /* AfterwordCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF0000000000000000000400 /* AfterwordCore */;
+			productName = AfterwordCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = AF0000000000000000000500 /* Project object */;
+}

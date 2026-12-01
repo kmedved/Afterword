@@ -138,4 +138,33 @@ struct TranscriptionQueuePlannerTests {
         #expect(attempt?.localeIdentifier == "fr_FR")
         #expect(attempt?.isManualRetry == true)
     }
+
+    @Test("Auto-transcribe off skips automatic jobs while running manual retries, and graceful quit does not penalize crashes")
+    func manualOnlyModeAndGracefulShutdown() async throws {
+        let stateURL = try makeTempStateURL()
+        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
+
+        let rec = makeRecording(createdAtOffset: 10, hasAudio: true)
+        let key = TranscriptionJobKey(recordingId: rec.id, engineId: "apple-speech")
+        let planner = try TranscriptionQueuePlanner(stateFileURL: stateURL, maxCrashAttempts: 2)
+
+        // With includeAutomatic == false, automatic transcription does not run
+        #expect(try await planner.nextAttempt(from: [rec], defaultEngineID: "apple-speech", includeAutomatic: false) == nil)
+
+        // Explicit manual retry STILL runs even with includeAutomatic == false
+        try await planner.requestRetry(recordingId: rec.id, engineId: "apple-speech")
+        let attempt = try await planner.nextAttempt(from: [rec], defaultEngineID: "apple-speech", includeAutomatic: false)
+        #expect(attempt?.isManualRetry == true)
+
+        // Graceful shutdown releases active attempt and re-queues manual retry without incrementing crash count
+        try await planner.releaseActiveAttemptForGracefulShutdown()
+        #expect(await planner.crashCount(for: key) == 0)
+        #expect(await planner.activeAttempt() == nil)
+
+        let reopened = try TranscriptionQueuePlanner(stateFileURL: stateURL, maxCrashAttempts: 2)
+        #expect(try await reopened.recoverFromInterruptedLaunch() == nil)
+        #expect(await reopened.crashCount(for: key) == 0)
+        let resumed = try await reopened.nextAttempt(from: [rec], defaultEngineID: "apple-speech", includeAutomatic: false)
+        #expect(resumed?.isManualRetry == true)
+    }
 }
