@@ -112,12 +112,14 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 
 ---
 
-## 7. Deferred Until After Core Pipeline Works
+## 7. Deferred to v2 / Out of Scope
 
-Intentionally out of scope for now:
-- Watch complications, Action Button, and `AudioRecordingIntent` (note: `AudioRecordingIntent` requires ActivityKit / Live Activities, which are unavailable on watchOS).
-- Custom iOS dictation keyboard (requires Full Access + main-app mic handoff) and karaoke subtitle video burn-in editor.
-- Generic user-configurable CLI recipes and HTTP transcription endpoints.
+- **Planned for v2 (documented in [docs/V2_DICTATION_ROADMAP.md](V2_DICTATION_ROADMAP.md)):**
+  - Full on-device **Hex / Superwhisper / Aqua Voice–class system-wide dictation**: Mac global push-to-talk hotkey + clipboard-safe auto-paste, on-device cleanup modes (filler removal, self-corrections, app-aware formatting) + CloudKit-synced personal dictionary, **iOS 26+ in-keyboard dictation** (`UIInputViewController` with zero app switching using iOS 26 on-device speech within extension memory bounds), and iPhone Action Button / Dynamic Island shortcuts.
+  - Watch complications and Action Button recording trigger (note: `AudioRecordingIntent` requires ActivityKit / Live Activities, which are unavailable on watchOS).
+- **Intentionally out of scope:**
+  - Subtitle Studio / karaoke video burn-in editor (Afterword already exports `.srt` and `.vtt` caption files).
+  - Generic user-configurable CLI recipes and HTTP transcription endpoints.
 
 ---
 

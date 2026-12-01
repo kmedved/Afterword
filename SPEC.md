@@ -135,4 +135,5 @@ Do not build full app UI or expand `AfterwordCore` beyond core contracts until *
 ### Milestones
 1. **M1 — End-to-end longest path:** Watch record → locked iPhone → CloudKit (`Library` + `Audio`) → Mac (`SpeechTranscriber` / `WhisperKit`) → transcript visible on iPhone.
 2. **M2 — Full self-contained suite:** Direct iPhone and Mac capture, external audio file import, built-in WhisperKit model manager & local transcription on both Mac & iPhone, on-demand audio playback with click-to-seek, search, `.txt`/`.srt`/`.vtt` export, soft delete/restore/purge, Mac menu bar + Launch at Login.
-3. **M3 — Recovery & polish:** Full recovery drills (mid-recording kill, reboot mid-transfer, crash mid-transcription, iCloud full, account sign-out), then optional add-ons (Watch complication, Action Button, speaker diarization).
+3. **M3 — Recovery & polish:** Full recovery drills (mid-recording kill, reboot mid-transfer, crash mid-transcription, iCloud full, account sign-out), then optional add-ons (Watch complication, Action Button).
+4. **v2 — System-wide on-device dictation (Hex / Superwhisper / Aqua Voice class):** Mac global push-to-talk hotkey, on-device cleanup modes & personal dictionary, and iOS 26+ zero-app-switch custom dictation keyboard — see [docs/V2_DICTATION_ROADMAP.md](docs/V2_DICTATION_ROADMAP.md).
