@@ -275,6 +275,35 @@ private enum MacEngineVerifier {
             let installed = await store.installedVariants()
             print("[OK] WhisperKit '\(variant)' (\(elapsed)s, \(tx.segments.count) segments, installed=\(installed.sorted())): \(tx.plainText)")
             fflush(stdout)
+
+            // 3. Built-in Parakeet TDT CoreML (FluidAudio)
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL.applicationSupportDirectory
+            let parakeetDir = appSupport.appendingPathComponent("Afterword/Models/Parakeet", isDirectory: true)
+            let parakeetVariant = ParakeetModelCatalog.recommendedMacDefault
+            let parakeetStore = ParakeetModelStore(modelsRootURL: parakeetDir, log: log)
+            let parakeetStart = Date()
+            let parakeetBucket = LockBox()
+            let parakeetEngine = ParakeetTranscriptionEngine(
+                modelVariant: parakeetVariant,
+                modelStore: parakeetStore,
+                downloadProgressHandler: { _, fraction in
+                    let pct = Int((fraction * 100).rounded())
+                    if parakeetBucket.shouldEmit(pct) {
+                        print("[Parakeet download] \(pct)%")
+                        fflush(stdout)
+                    }
+                }
+            )
+            let parakeetTx = try await parakeetEngine.transcribe(
+                recordingId: prepared.manifest.id,
+                audioURL: prepared.audioURL,
+                locale: Locale(identifier: "en_US")
+            )
+            let parakeetElapsed = String(format: "%.2f", Date().timeIntervalSince(parakeetStart))
+            let installedParakeet = await parakeetStore.installedVariants()
+            print("[OK] Parakeet '\(parakeetVariant)' (\(parakeetElapsed)s, \(parakeetTx.segments.count) segments, installed=\(installedParakeet.sorted())): \(parakeetTx.plainText)")
+            fflush(stdout)
         } catch {
             print("[FAIL] Engine verification failed: \(error)")
             fflush(stdout)

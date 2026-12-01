@@ -639,7 +639,24 @@ private struct PhoneRecordingDetail: View {
                 }
             }
 
-            if let downloading = store.transcription?.downloadingWhisperVariant {
+            if let downloading = store.transcription?.downloadingParakeetVariant {
+                let progress = store.transcription?.parakeetDownloadProgress ?? 0
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Downloading \(ParakeetModelCatalog.displayName(for: downloading))…")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: progress, total: 1.0)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(libraryTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
+            } else if let downloading = store.transcription?.downloadingWhisperVariant {
                 let progress = store.transcription?.whisperDownloadProgress ?? 0
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
@@ -737,16 +754,17 @@ private struct PhoneRecordingDetail: View {
                     .font(.headline)
 
                     if !recording.manifest.isTrashed {
-                        Text("Transcribe locally on this iPhone using built-in Whisper or Apple Speech, or let your Mac hub sync one automatically.")
+                        Text("Transcribe locally on this iPhone using built-in Parakeet, Whisper, or Apple Speech, or let your Mac hub sync one automatically.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
 
                         HStack(spacing: 10) {
                             Button {
-                                let engine = appleSpeechSupported
-                                    ? store.settings.defaultEngineID
-                                    : WhisperModelCatalog.engineID
+                                let configured = store.settings.defaultEngineID
+                                let engine = (!appleSpeechSupported && configured == AfterwordFormatters.appleSpeechEngineID)
+                                    ? ParakeetModelCatalog.engineID
+                                    : configured
                                 Task {
                                     await store.requestRetranscription(recordingID: recording.id, engineID: engine)
                                 }
@@ -772,8 +790,20 @@ private struct PhoneRecordingDetail: View {
     }
 
     private func transcribeMenu(_ recording: StoredRecording, compact: Bool) -> some View {
-        let modelName = WhisperModelCatalog.displayName(for: store.settings.effectiveWhisperModelVariant)
+        let parakeetName = ParakeetModelCatalog.displayName(for: store.settings.effectiveParakeetModelVariant)
+        let whisperName = WhisperModelCatalog.displayName(for: store.settings.effectiveWhisperModelVariant)
         return Menu {
+            Button {
+                Task {
+                    await store.requestRetranscription(
+                        recordingID: recording.id,
+                        engineID: ParakeetModelCatalog.engineID
+                    )
+                }
+            } label: {
+                Label("Parakeet (\(parakeetName))", systemImage: "bolt.horizontal.circle")
+            }
+
             Button {
                 Task {
                     await store.requestRetranscription(
@@ -782,7 +812,7 @@ private struct PhoneRecordingDetail: View {
                     )
                 }
             } label: {
-                Label("Whisper (\(modelName))", systemImage: "waveform.badge.mic")
+                Label("Whisper (\(whisperName))", systemImage: "waveform.badge.mic")
             }
 
             if appleSpeechSupported {
@@ -799,6 +829,20 @@ private struct PhoneRecordingDetail: View {
             }
 
             Divider()
+
+            Menu("Parakeet Language…", systemImage: "globe") {
+                ForEach(Self.localeOptions, id: \.label) { option in
+                    Button(option.label) {
+                        Task {
+                            await store.requestRetranscription(
+                                recordingID: recording.id,
+                                engineID: ParakeetModelCatalog.engineID,
+                                localeIdentifier: option.id
+                            )
+                        }
+                    }
+                }
+            }
 
             Menu("Whisper Language…", systemImage: "globe") {
                 ForEach(Self.localeOptions, id: \.label) { option in
@@ -1179,6 +1223,22 @@ private struct PhoneSettingsView: View {
         store.transcription?.whisperDownloadProgress ?? 0
     }
 
+    private var installedParakeetVariants: Set<String> {
+        store.transcription?.installedParakeetVariants ?? []
+    }
+
+    private var downloadingParakeetVariant: String? {
+        store.transcription?.downloadingParakeetVariant
+    }
+
+    private var parakeetDownloadProgress: Double {
+        store.transcription?.parakeetDownloadProgress ?? 0
+    }
+
+    private var isAnyDownloadActive: Bool {
+        store.transcription?.isDownloadingAnyModel == true
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -1193,6 +1253,7 @@ private struct PhoneSettingsView: View {
                         if store.transcription?.isAppleSpeechSupportedOnDevice == true {
                             Text("Apple Speech").tag(AfterwordFormatters.appleSpeechEngineID)
                         }
+                        Text("Parakeet (Built-in)").tag(ParakeetModelCatalog.engineID)
                         Text("Whisper (Built-in)").tag(WhisperModelCatalog.engineID)
                     }
 
@@ -1207,6 +1268,22 @@ private struct PhoneSettingsView: View {
                             Text(store.settings.defaultLocaleIdentifier).tag(store.settings.defaultLocaleIdentifier)
                         }
                     }
+                }
+
+                Section {
+                    if let error = store.transcription?.parakeetDownloadError {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+
+                    ForEach(ParakeetModelCatalog.presets) { preset in
+                        parakeetModelRow(preset)
+                    }
+                } header: {
+                    Text("Built-in Parakeet Models")
+                } footer: {
+                    Text("NVIDIA Parakeet runs natively on the Apple Neural Engine via CoreML — ultra-fast offline transcription. Parakeet Redux (~220 MB) is recommended on iPhone.")
                 }
 
                 Section {
@@ -1292,6 +1369,86 @@ private struct PhoneSettingsView: View {
         .tint(libraryTint)
     }
 
+    private func parakeetModelRow(_ preset: ParakeetModelPreset) -> some View {
+        let isSelected = store.settings.effectiveParakeetModelVariant == preset.id
+        let isInstalled = installedParakeetVariants.contains(preset.id)
+        let isDownloading = downloadingParakeetVariant == preset.id
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                Button {
+                    store.settings.parakeetModelVariant = preset.id
+                    Task { await store.transcription?.refreshEngines() }
+                } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isSelected ? libraryTint : Color.secondary)
+                            .padding(.top, 1)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(preset.displayName)
+                                    .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                                    .foregroundStyle(.primary)
+                                Text(preset.approximateSize)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(preset.summary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if isInstalled {
+                                PhoneTag("Installed", symbol: "checkmark.circle.fill", tint: libraryTint)
+                                    .padding(.top, 2)
+                            }
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 8)
+
+                if isDownloading {
+                    ProgressView()
+                } else if isInstalled {
+                    Button(role: .destructive) {
+                        Task { await store.transcription?.removeParakeetModel(variant: preset.id) }
+                    } label: {
+                        Image(systemName: "trash")
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isAnyDownloadActive)
+                    .accessibilityLabel("Remove \(preset.displayName)")
+                } else {
+                    Button {
+                        Task { await store.transcription?.downloadParakeetModel(variant: preset.id) }
+                    } label: {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.title3)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isAnyDownloadActive)
+                    .accessibilityLabel("Download \(preset.displayName)")
+                }
+            }
+
+            if isDownloading {
+                HStack(spacing: 8) {
+                    ProgressView(value: parakeetDownloadProgress, total: 1.0)
+                    Text("\(Int((parakeetDownloadProgress * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
     private func whisperModelRow(_ preset: WhisperModelPreset) -> some View {
         let isSelected = store.settings.effectiveWhisperModelVariant == preset.id
         let isInstalled = installedVariants.contains(preset.id)
@@ -1344,7 +1501,7 @@ private struct PhoneSettingsView: View {
                             .frame(width: 36, height: 36)
                     }
                     .buttonStyle(.borderless)
-                    .disabled(downloadingVariant != nil)
+                    .disabled(isAnyDownloadActive)
                     .accessibilityLabel("Remove \(preset.displayName)")
                 } else {
                     Button {
@@ -1355,7 +1512,7 @@ private struct PhoneSettingsView: View {
                             .frame(width: 36, height: 36)
                     }
                     .buttonStyle(.borderless)
-                    .disabled(downloadingVariant != nil)
+                    .disabled(isAnyDownloadActive)
                     .accessibilityLabel("Download \(preset.displayName)")
                 }
             }

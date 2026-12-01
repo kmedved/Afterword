@@ -1192,7 +1192,11 @@ private struct MacTranscriptionBar: View {
     @Binding var selectedEngineID: String?
 
     private var appleSpeechID: String { AfterwordFormatters.appleSpeechEngineID }
+    private var parakeetID: String { ParakeetModelCatalog.engineID }
     private var whisperID: String { WhisperModelCatalog.engineID }
+    private var selectedParakeetModelName: String {
+        ParakeetModelCatalog.displayName(for: store.settings.effectiveParakeetModelVariant)
+    }
     private var selectedWhisperModelName: String {
         WhisperModelCatalog.displayName(for: store.settings.effectiveWhisperModelVariant)
     }
@@ -1218,7 +1222,22 @@ private struct MacTranscriptionBar: View {
                 retranscribeMenu
             }
 
-            if let downloading = store.transcription?.downloadingWhisperVariant {
+            if let downloading = store.transcription?.downloadingParakeetVariant {
+                let progress = store.transcription?.parakeetDownloadProgress ?? 0
+                MacCallout(tint: .accentColor) {
+                    ProgressView().controlSize(.small)
+                } content: {
+                    Text("Downloading \(ParakeetModelCatalog.displayName(for: downloading))…")
+                        .font(.callout.weight(.medium))
+                    HStack(spacing: 8) {
+                        ProgressView(value: progress, total: 1.0)
+                            .progressViewStyle(.linear)
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if let downloading = store.transcription?.downloadingWhisperVariant {
                 let progress = store.transcription?.whisperDownloadProgress ?? 0
                 MacCallout(tint: .accentColor) {
                     ProgressView().controlSize(.small)
@@ -1324,6 +1343,12 @@ private struct MacTranscriptionBar: View {
                 localeButtons(engineID: appleSpeechID)
             } label: {
                 Label("Apple Speech", systemImage: "apple.logo")
+            }
+
+            Menu {
+                localeButtons(engineID: parakeetID)
+            } label: {
+                Label("Parakeet (\(selectedParakeetModelName))", systemImage: "bolt.horizontal.circle")
             }
 
             Menu {

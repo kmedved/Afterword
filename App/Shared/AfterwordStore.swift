@@ -214,6 +214,7 @@ final class AfterwordStore: ObservableObject {
                 repository: repository,
                 stateFileURL: rootURL.appendingPathComponent("TranscriptionQueue.json"),
                 modelsRootURL: rootURL.appendingPathComponent("Models/WhisperKit", isDirectory: true),
+                parakeetModelsRootURL: rootURL.appendingPathComponent("Models/Parakeet", isDirectory: true),
                 settings: settings,
                 supportsAutomaticQueue: device == .mac,
                 log: log,

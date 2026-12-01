@@ -7,11 +7,12 @@ import UIKit
 #endif
 
 /// Local on-device transcription coordinator shared across macOS and iOS.
-/// - Runs a persisted serial queue (`TranscriptionQueuePlanner`) across **Apple Speech** and **Built-in Whisper (WhisperKit)**.
+/// - Runs a persisted serial queue (`TranscriptionQueuePlanner`) across **Apple Speech**, **Built-in Parakeet (FluidAudio)**,
+///   and **Built-in Whisper (WhisperKit)**.
 /// - On macOS: supports automatic background hub transcription (`Auto-transcribe on this Mac`), per-job
 ///   `ProcessInfo.beginActivity(options: .userInitiated)`, and graceful quit via `applicationShouldTerminate`.
 /// - On iOS: runs user-initiated **Transcribe Now** / **Re-transcribe** requests locally on-device with
-///   built-in Apple Speech (iOS 26+) or WhisperKit CoreML, wrapped in a `UIBackgroundTask`.
+///   built-in Apple Speech (iOS 26+), Parakeet CoreML, or WhisperKit CoreML, wrapped in a `UIBackgroundTask`.
 @MainActor
 final class TranscriptionCoordinator: ObservableObject {
     @Published private(set) var activeAttempt: TranscriptionAttempt?
@@ -22,12 +23,17 @@ final class TranscriptionCoordinator: ObservableObject {
     @Published private(set) var downloadingWhisperVariant: String?
     @Published private(set) var whisperDownloadProgress: Double = 0
     @Published private(set) var whisperDownloadError: String?
+    @Published private(set) var installedParakeetVariants: Set<String> = []
+    @Published private(set) var downloadingParakeetVariant: String?
+    @Published private(set) var parakeetDownloadProgress: Double = 0
+    @Published private(set) var parakeetDownloadError: String?
     @Published private(set) var isWorkerRunning = false
 
     private let repository: FileRecordingRepository
     private let queue: TranscriptionQueuePlanner
     private let settings: AfterwordSettings
     private let modelStore: WhisperKitModelStore
+    private let parakeetStore: ParakeetModelStore
     private let log: AppLog
     private let supportsAutomaticQueue: Bool
     private let onTranscriptSaved: @MainActor (UUID, String) async -> Void
@@ -44,6 +50,7 @@ final class TranscriptionCoordinator: ObservableObject {
         repository: FileRecordingRepository,
         stateFileURL: URL,
         modelsRootURL: URL,
+        parakeetModelsRootURL: URL,
         settings: AfterwordSettings,
         supportsAutomaticQueue: Bool,
         log: AppLog,
@@ -53,6 +60,7 @@ final class TranscriptionCoordinator: ObservableObject {
         self.repository = repository
         self.queue = try TranscriptionQueuePlanner(stateFileURL: stateFileURL)
         self.modelStore = WhisperKitModelStore(modelsRootURL: modelsRootURL, log: log)
+        self.parakeetStore = ParakeetModelStore(modelsRootURL: parakeetModelsRootURL, log: log)
         self.settings = settings
         self.supportsAutomaticQueue = supportsAutomaticQueue
         self.log = log
@@ -86,6 +94,7 @@ final class TranscriptionCoordinator: ObservableObject {
 
     func refreshEngines() async {
         installedWhisperVariants = await modelStore.installedVariants()
+        installedParakeetVariants = await parakeetStore.installedVariants()
 
         let selectedVariant = settings.effectiveWhisperModelVariant
         let whisperEngine = WhisperKitTranscriptionEngine(
@@ -108,18 +117,44 @@ final class TranscriptionCoordinator: ObservableObject {
             }
         )
 
+        let selectedParakeetVariant = settings.effectiveParakeetModelVariant
+        let parakeetEngine = ParakeetTranscriptionEngine(
+            modelVariant: selectedParakeetVariant,
+            modelStore: parakeetStore,
+            downloadProgressHandler: { [weak self] variant, fraction in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if fraction >= 1.0 {
+                        if self.downloadingParakeetVariant == variant {
+                            self.downloadingParakeetVariant = nil
+                            self.parakeetDownloadProgress = 0
+                        }
+                        self.installedParakeetVariants = await self.parakeetStore.installedVariants()
+                    } else {
+                        self.downloadingParakeetVariant = variant
+                        self.parakeetDownloadProgress = fraction
+                    }
+                }
+            }
+        )
+
         var engines: [any TranscriptionEngine] = []
         if #available(macOS 26.0, iOS 26.0, *) {
             engines.append(AppleSpeechTranscriptionEngine())
         }
+        engines.append(parakeetEngine)
         engines.append(whisperEngine)
 
         registry = TranscriptionEngineRegistry(engines: engines, defaultEngineID: settings.defaultEngineID)
         availableEngines = await registry.availableDescriptors()
     }
 
+    var isDownloadingAnyModel: Bool {
+        downloadingWhisperVariant != nil || downloadingParakeetVariant != nil
+    }
+
     func downloadWhisperModel(variant: String) async {
-        guard downloadingWhisperVariant == nil else { return }
+        guard !isDownloadingAnyModel else { return }
         whisperDownloadError = nil
         downloadingWhisperVariant = variant
         whisperDownloadProgress = 0
@@ -148,6 +183,39 @@ final class TranscriptionCoordinator: ObservableObject {
         } catch {
             whisperDownloadError = "Could not remove model: \(error.localizedDescription)"
             log.error("Failed removing WhisperKit model '\(variant)': \(error)")
+        }
+    }
+
+    func downloadParakeetModel(variant: String) async {
+        guard !isDownloadingAnyModel else { return }
+        parakeetDownloadError = nil
+        downloadingParakeetVariant = variant
+        parakeetDownloadProgress = 0
+        defer {
+            downloadingParakeetVariant = nil
+            parakeetDownloadProgress = 0
+        }
+        do {
+            _ = try await parakeetStore.downloadModel(variant: variant) { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    self?.parakeetDownloadProgress = fraction
+                }
+            }
+            installedParakeetVariants = await parakeetStore.installedVariants()
+        } catch {
+            parakeetDownloadError = "Download failed: \(error.localizedDescription)"
+            log.error("Parakeet model download failed for '\(variant)': \(error)")
+        }
+    }
+
+    func removeParakeetModel(variant: String) async {
+        parakeetDownloadError = nil
+        do {
+            try await parakeetStore.removeModel(variant: variant)
+            installedParakeetVariants = await parakeetStore.installedVariants()
+        } catch {
+            parakeetDownloadError = "Could not remove model: \(error.localizedDescription)"
+            log.error("Failed removing Parakeet model '\(variant)': \(error)")
         }
     }
 
@@ -300,6 +368,7 @@ final class TranscriptionCoordinator: ObservableObject {
                             try await repository.saveTranscript(transcript)
                             _ = try await queue.markCompleted(attemptId: attempt.attemptId)
                             installedWhisperVariants = await modelStore.installedVariants()
+                            installedParakeetVariants = await parakeetStore.installedVariants()
                             log.info("Completed transcription for \(transcript.recordingId) via \(transcript.engine) (\(transcript.segments.count) segments)")
                             await refreshPublishedQueueState()
                             await onTranscriptSaved(transcript.recordingId, transcript.engine)

@@ -1,0 +1,265 @@
+#if !os(watchOS)
+import AfterwordCore
+import FluidAudio
+import Foundation
+
+/// Manages locally stored CoreML NVIDIA Parakeet TDT models (`FluidAudio`) and caches the loaded
+/// `AsrManager` across macOS and iOS so Parakeet runs completely offline on the Apple Neural Engine.
+actor ParakeetModelStore {
+    let modelsRootURL: URL
+    private let log: AppLog
+    private var loadedVariant: String?
+    private var loadedManager: AsrManager?
+    private var loadedDecoderLayers: Int = 2
+
+    init(modelsRootURL: URL, log: AppLog) {
+        self.modelsRootURL = modelsRootURL
+        self.log = log
+        try? FileManager.default.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
+    }
+
+    static func modelVersion(for variant: String) -> AsrModelVersion {
+        switch variant {
+        case "parakeet-tdt-v2": return .v2
+        case "parakeet-ultra": return .ultra
+        case "parakeet-redux": return .redux
+        case "parakeet-tdt-v3": return .v3
+        default: return .v3
+        }
+    }
+
+    /// Resolves the canonical on-disk directory inside `modelsRootURL` for a given Parakeet variant.
+    func modelDirectory(for variant: String) -> URL {
+        let version = Self.modelVersion(for: variant)
+        let folderName = AsrModels.defaultCacheDirectory(for: version).lastPathComponent
+        return modelsRootURL.appendingPathComponent(folderName, isDirectory: true)
+    }
+
+    /// Scans `modelsRootURL` for complete, load-ready Parakeet model bundles.
+    func installedVariants() -> Set<String> {
+        var found: Set<String> = []
+        for preset in ParakeetModelCatalog.presets {
+            let version = Self.modelVersion(for: preset.id)
+            let dir = modelDirectory(for: preset.id)
+            if AsrModels.modelsExist(at: dir, version: version) {
+                found.insert(preset.id)
+            }
+        }
+        return found
+    }
+
+    /// Downloads (and compile-warms) a Parakeet CoreML model into `modelsRootURL` with progress updates.
+    func downloadModel(
+        variant: String,
+        progressHandler: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        try FileManager.default.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
+        let version = Self.modelVersion(for: variant)
+        let targetDir = modelDirectory(for: variant)
+        log.info("Downloading Parakeet model '\(variant)' into \(targetDir.lastPathComponent)")
+        let downloaded = try await AsrModels.download(
+            to: targetDir,
+            force: false,
+            version: version,
+            progressHandler: { progress in
+                progressHandler(min(max(progress.fractionCompleted, 0), 1))
+            }
+        )
+        progressHandler(1.0)
+        log.info("Downloaded Parakeet model '\(variant)' at \(downloaded.lastPathComponent)")
+        return downloaded
+    }
+
+    func removeModel(variant: String) async throws {
+        if loadedVariant == variant {
+            await loadedManager?.cleanup()
+            loadedManager = nil
+            loadedVariant = nil
+        }
+        let dir = modelDirectory(for: variant)
+        if FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.removeItem(at: dir)
+            log.info("Removed downloaded Parakeet model '\(variant)'")
+        }
+    }
+
+    func unloadCachedManager() async {
+        await loadedManager?.cleanup()
+        loadedManager = nil
+        loadedVariant = nil
+    }
+
+    func transcribe(
+        recordingId: UUID,
+        audioURL: URL,
+        locale: Locale?,
+        variant: String,
+        progressHandler: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> Transcript {
+        let manager: AsrManager
+        let decoderLayers: Int
+        do {
+            (manager, decoderLayers) = try await loadManager(for: variant, progressHandler: progressHandler)
+        } catch is CancellationError {
+            throw TranscriptionError.cancelled
+        } catch {
+            throw TranscriptionError.failed(reason: "Could not load Parakeet model '\(variant)': \(error.localizedDescription)")
+        }
+
+        if Task.isCancelled {
+            throw TranscriptionError.cancelled
+        }
+
+        let languageHint = Self.parakeetLanguage(for: locale)
+        let result: ASRResult
+        do {
+            var decoderState = try TdtDecoderState(decoderLayers: decoderLayers)
+            result = try await manager.transcribe(audioURL, decoderState: &decoderState, language: languageHint)
+        } catch is CancellationError {
+            throw TranscriptionError.cancelled
+        } catch {
+            throw TranscriptionError.failed(reason: error.localizedDescription)
+        }
+
+        if Task.isCancelled {
+            throw TranscriptionError.cancelled
+        }
+
+        let segments: [TranscriptSegment]
+        if let tokenTimings = result.tokenTimings, !tokenTimings.isEmpty {
+            let wordTimings = buildWordTimings(from: tokenTimings)
+            let pieces = wordTimings.compactMap { word -> TimedTextPiece? in
+                let trimmed = word.word.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                let startMs = max(0, Int((word.startTime * 1_000.0).rounded()))
+                let endMs = max(startMs, Int((word.endTime * 1_000.0).rounded()))
+                return TimedTextPiece(startMs: startMs, endMs: endMs, text: trimmed)
+            }
+            segments = TranscriptSegmentBuilder.buildSegments(from: pieces)
+        } else {
+            let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.isEmpty {
+                segments = []
+            } else {
+                let endMs = max(0, Int((result.duration * 1_000.0).rounded()))
+                segments = [TranscriptSegment(index: 0, startMs: 0, endMs: endMs, text: cleaned)]
+            }
+        }
+
+        let resolvedLocale: String
+        if let id = locale?.identifier, !id.isEmpty {
+            resolvedLocale = id
+        } else if variant == "parakeet-tdt-v2" {
+            resolvedLocale = "en_US"
+        } else {
+            resolvedLocale = "auto"
+        }
+
+        return Transcript(
+            recordingId: recordingId,
+            engine: ParakeetModelCatalog.engineID,
+            model: variant,
+            localeIdentifier: resolvedLocale,
+            completedAt: Date(),
+            segments: segments
+        )
+    }
+
+    private func loadManager(
+        for variant: String,
+        progressHandler: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> (AsrManager, Int) {
+        if let loadedManager, loadedVariant == variant {
+            return (loadedManager, loadedDecoderLayers)
+        }
+
+        let version = Self.modelVersion(for: variant)
+        let targetDir = modelDirectory(for: variant)
+
+        if !AsrModels.modelsExist(at: targetDir, version: version) {
+            _ = try await downloadModel(variant: variant) { fraction in
+                progressHandler?(fraction)
+            }
+        }
+
+        try Task.checkCancellation()
+
+        // Release any previous model before loading a new one to bound peak memory on iPhone & Mac.
+        if let existing = loadedManager {
+            await existing.cleanup()
+        }
+        loadedManager = nil
+        loadedVariant = nil
+
+        log.info("Loading Parakeet CoreML model '\(variant)'")
+        let models = try await AsrModels.load(from: targetDir, version: version)
+        try Task.checkCancellation()
+
+        let manager = AsrManager(config: .default, models: models)
+        loadedManager = manager
+        loadedVariant = variant
+        loadedDecoderLayers = version.decoderLayers
+        return (manager, version.decoderLayers)
+    }
+
+    private static func parakeetLanguage(for locale: Locale?) -> Language? {
+        guard let code = locale?.language.languageCode?.identifier.lowercased(), !code.isEmpty else {
+            return nil
+        }
+        return Language(rawValue: code)
+    }
+}
+
+/// Built-in on-device NVIDIA Parakeet TDT engine running natively on the Apple Neural Engine via FluidAudio.
+/// Runs completely in-process on both macOS and iOS — zero external app dependency.
+struct ParakeetTranscriptionEngine: TranscriptionEngine, Sendable {
+    let modelVariant: String
+    private let modelStore: ParakeetModelStore
+    private let downloadProgressHandler: (@Sendable (String, Double) -> Void)?
+
+    init(
+        modelVariant: String,
+        modelStore: ParakeetModelStore,
+        downloadProgressHandler: (@Sendable (String, Double) -> Void)? = nil
+    ) {
+        self.modelVariant = modelVariant
+        self.modelStore = modelStore
+        self.downloadProgressHandler = downloadProgressHandler
+    }
+
+    var descriptor: TranscriptionEngineDescriptor {
+        TranscriptionEngineDescriptor(
+            id: ParakeetModelCatalog.engineID,
+            displayName: "Parakeet (Built-in)",
+            kind: .inProcessModel,
+            supportsOffline: true,
+            supportsAutomaticLanguageDetection: true
+        )
+    }
+
+    func isAvailable() async -> Bool {
+        true
+    }
+
+    func transcribe(
+        recordingId: UUID,
+        audioURL: URL,
+        locale: Locale?
+    ) async throws -> Transcript {
+        guard FileManager.default.fileExists(atPath: audioURL.path) else {
+            throw TranscriptionError.unreadableAudio(reason: "Audio file does not exist at \(audioURL.path).")
+        }
+
+        let variant = modelVariant
+        let progressCallback = downloadProgressHandler
+        return try await modelStore.transcribe(
+            recordingId: recordingId,
+            audioURL: audioURL,
+            locale: locale,
+            variant: variant
+        ) { fraction in
+            progressCallback?(variant, fraction)
+        }
+    }
+}
+#endif

@@ -148,7 +148,10 @@ struct MacMenuBarView: View {
 
     private var subtitleParts: [String] {
         var parts: [String] = []
-        if let downloading = store.transcription?.downloadingWhisperVariant {
+        if let downloading = store.transcription?.downloadingParakeetVariant {
+            let pct = Int(((store.transcription?.parakeetDownloadProgress ?? 0) * 100).rounded())
+            parts.append("Downloading \(ParakeetModelCatalog.displayName(for: downloading)) (\(pct)%)")
+        } else if let downloading = store.transcription?.downloadingWhisperVariant {
             let pct = Int(((store.transcription?.whisperDownloadProgress ?? 0) * 100).rounded())
             parts.append("Downloading \(WhisperModelCatalog.displayName(for: downloading)) (\(pct)%)")
         } else if let attempt = store.transcription?.activeAttempt {

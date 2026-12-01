@@ -41,6 +41,7 @@ enum AfterwordFormatters {
         switch engineID {
         case appleSpeechEngineID: return "Apple Speech"
         case WhisperModelCatalog.engineID: return "Whisper"
+        case ParakeetModelCatalog.engineID: return "Parakeet"
         default: return engineID
         }
     }

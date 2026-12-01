@@ -47,11 +47,12 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 
 ---
 
-## 3. Built-in Transcription Engines: Native Apple Speech + In-Process `WhisperKit` (Zero External App Dependencies)
+## 3. Built-in Transcription Engines: Apple Speech + In-Process `Parakeet` (`FluidAudio`) + `WhisperKit` (Zero External App Dependencies)
 
 **Decision:** Afterword is a **self-contained replacement** for third-party transcription apps across **Mac and iPhone**, with **Apple Watch** kept as a lightweight recording client:
 - **Built-in Apple Speech (`SpeechAnalyzer` / `SpeechTranscriber`):** Native on-device Apple transcription on macOS 26+ and iOS 26+.
-- **Built-in Whisper (`WhisperKit` via `argmaxinc/argmax-oss-swift`):** In-process CoreML Whisper engine linked into `Afterword-Mac` and `Afterword-iPhone` (omitted from `Afterword-Watch`). Models and tokenizers download directly into `Application Support/Afterword/Models/WhisperKit` via the integrated Whisper Model Manager (`Large v3 Turbo` default on Mac, `Large v3 Turbo Compact` default on iPhone, plus `Small`, `Base`, `Tiny`), execute offline once downloaded, and stream long audio via `.incremental` VAD chunking inside the `WhisperKitModelStore` actor.
+- **Built-in NVIDIA Parakeet TDT (`FluidAudio`):** In-process CoreML Parakeet engine linked into `Afterword-Mac` and `Afterword-iPhone` (omitted from `Afterword-Watch`). Models download directly into `Application Support/Afterword/Models/Parakeet` (`Parakeet TDT v3` default on Mac, `Parakeet Redux` `~220 MB` default on iPhone, plus `Parakeet Ultra` and `Parakeet TDT v2 English`) and run natively on the Apple Neural Engine (empirically measured at 0.14 s cold-load + decode on a 7 s ADTS `.aac` clip on M5 Max).
+- **Built-in Whisper (`WhisperKit` via `argmaxinc/argmax-oss-swift`):** In-process CoreML Whisper engine linked into `Afterword-Mac` and `Afterword-iPhone` (omitted from `Afterword-Watch`). Models and tokenizers download directly into `Application Support/Afterword/Models/WhisperKit` (`Large v3 Turbo` default on Mac, `Large v3 Turbo Compact` default on iPhone, plus `Small`, `Base`, `Tiny`), execute offline once downloaded, and stream long audio via `.incremental` VAD chunking inside the `WhisperKitModelStore` actor.
 - **Audio import & export:** Both Mac and iPhone import external audio files (`.aac`, `.m4a`, `.caf`, `.wav`, `.mp3`, etc., transcoding non-archive formats to 24 kHz mono ADTS `.aac`) and export/copy transcripts as Plain Text, Timestamped, SRT, and WebVTT.
 
 **Why:**

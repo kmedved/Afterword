@@ -100,6 +100,22 @@ private struct MacTranscriptionSettings: View {
         store.transcription?.whisperDownloadProgress ?? 0
     }
 
+    private var installedParakeetVariants: Set<String> {
+        store.transcription?.installedParakeetVariants ?? []
+    }
+
+    private var downloadingParakeetVariant: String? {
+        store.transcription?.downloadingParakeetVariant
+    }
+
+    private var parakeetDownloadProgress: Double {
+        store.transcription?.parakeetDownloadProgress ?? 0
+    }
+
+    private var isAnyDownloadActive: Bool {
+        store.transcription?.isDownloadingAnyModel == true
+    }
+
     var body: some View {
         Form {
             Section {
@@ -124,6 +140,7 @@ private struct MacTranscriptionSettings: View {
                     }
                 )) {
                     Text("Apple Speech").tag(AfterwordFormatters.appleSpeechEngineID)
+                    Text("Parakeet (Built-in)").tag(ParakeetModelCatalog.engineID)
                     Text("Whisper (Built-in)").tag(WhisperModelCatalog.engineID)
                 }
 
@@ -138,19 +155,19 @@ private struct MacTranscriptionSettings: View {
             }
 
             Section {
-                if let error = store.transcription?.whisperDownloadError {
+                if let error = store.transcription?.parakeetDownloadError {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
                         .foregroundStyle(.red)
                         .textSelection(.enabled)
                 }
 
-                ForEach(WhisperModelCatalog.presets) { preset in
-                    whisperPresetRow(preset)
+                ForEach(ParakeetModelCatalog.presets) { preset in
+                    parakeetPresetRow(preset)
                 }
             } header: {
                 HStack {
-                    Text("Built-in Whisper Models")
+                    Text("Built-in Parakeet Models")
                     Spacer()
                     Button {
                         refreshEngines()
@@ -163,8 +180,27 @@ private struct MacTranscriptionSettings: View {
                     }
                     .buttonStyle(.borderless)
                     .disabled(isRefreshing)
-                    .help("Rescan installed local Whisper models")
+                    .help("Rescan installed local models")
                 }
+            } footer: {
+                Text("NVIDIA Parakeet runs natively on the Apple Neural Engine via CoreML — ultra-fast offline transcription with zero external apps.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                if let error = store.transcription?.whisperDownloadError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+
+                ForEach(WhisperModelCatalog.presets) { preset in
+                    whisperPresetRow(preset)
+                }
+            } header: {
+                Text("Built-in Whisper Models")
             } footer: {
                 Text("Whisper runs completely offline on Apple Silicon using CoreML — no external app or cloud API required. Selecting a model downloads it automatically on first use, or pre-download it here.")
                     .font(.caption)
@@ -173,6 +209,77 @@ private struct MacTranscriptionSettings: View {
         }
         .formStyle(.grouped)
         .task { refreshEngines() }
+    }
+
+    private func parakeetPresetRow(_ preset: ParakeetModelPreset) -> some View {
+        let isSelected = settings.effectiveParakeetModelVariant == preset.id
+        let isInstalled = installedParakeetVariants.contains(preset.id)
+        let isDownloading = downloadingParakeetVariant == preset.id
+
+        return HStack(alignment: .center, spacing: 10) {
+            Button {
+                settings.parakeetModelVariant = preset.id
+                refreshEngines()
+            } label: {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 16))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(isSelected ? "Active Parakeet model" : "Select \(preset.displayName)")
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(preset.displayName)
+                        .font(.body.weight(isSelected ? .semibold : .medium))
+                    Text(preset.approximateSize)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    if isInstalled {
+                        MacPill(text: "Installed", symbol: "checkmark", tint: .green)
+                    }
+                }
+                Text(preset.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if isDownloading {
+                    HStack(spacing: 8) {
+                        ProgressView(value: parakeetDownloadProgress, total: 1.0)
+                            .progressViewStyle(.linear)
+                        Text("\(Int((parakeetDownloadProgress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if isDownloading {
+                ProgressView()
+                    .controlSize(.small)
+            } else if isInstalled {
+                Button(role: .destructive) {
+                    Task { await store.transcription?.removeParakeetModel(variant: preset.id) }
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .disabled(isAnyDownloadActive)
+                .help("Remove downloaded Parakeet model from this Mac")
+            } else {
+                Button("Download") {
+                    Task { await store.transcription?.downloadParakeetModel(variant: preset.id) }
+                }
+                .controlSize(.small)
+                .disabled(isAnyDownloadActive)
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     private func whisperPresetRow(_ preset: WhisperModelPreset) -> some View {
@@ -233,14 +340,14 @@ private struct MacTranscriptionSettings: View {
                     Image(systemName: "trash")
                 }
                 .buttonStyle(.borderless)
-                .disabled(downloadingVariant != nil)
+                .disabled(isAnyDownloadActive)
                 .help("Remove downloaded model from this Mac")
             } else {
                 Button("Download") {
                     Task { await store.transcription?.downloadWhisperModel(variant: preset.id) }
                 }
                 .controlSize(.small)
-                .disabled(downloadingVariant != nil)
+                .disabled(isAnyDownloadActive)
             }
         }
         .padding(.vertical, 2)

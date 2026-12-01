@@ -120,4 +120,13 @@ struct TranscriptionEngineTests {
         #expect(WhisperModelCatalog.whisperLanguageCode(for: Locale(identifier: "ja_JP")) == "ja")
         #expect(WhisperModelCatalog.whisperLanguageCode(for: nil) == nil)
     }
+
+    @Test("ParakeetModelCatalog exposes recommended Mac and compact iPhone presets")
+    func parakeetCatalogHelpers() {
+        #expect(ParakeetModelCatalog.engineID == "parakeet")
+        #expect(ParakeetModelCatalog.preset(for: ParakeetModelCatalog.recommendedMacDefault)?.displayName == "Parakeet TDT v3 (Multilingual)")
+        #expect(ParakeetModelCatalog.preset(for: ParakeetModelCatalog.recommendedCompactDefault)?.displayName == "Parakeet Redux (Compact)")
+        #expect(ParakeetModelCatalog.presets.count == 4)
+        #expect(ParakeetModelCatalog.displayName(for: "unknown-parakeet") == "unknown-parakeet")
+    }
 }
