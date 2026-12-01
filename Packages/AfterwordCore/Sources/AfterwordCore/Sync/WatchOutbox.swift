@@ -139,8 +139,7 @@ public actor WatchOutbox {
             deliveryState: .savedOnWatch,
             enqueuedAt: now
         )
-        itemsByID[item.id] = item
-        try persistIndex()
+        try persist(item)
 
         if removeStagedSource && stagedAudioURL.standardizedFileURL != destinationAudioURL.standardizedFileURL {
             try? fm.removeItem(at: stagedAudioURL)
@@ -154,8 +153,7 @@ public actor WatchOutbox {
         }
         item.deliveryState = .transferQueued
         item.lastTransferAttemptAt = now
-        itemsByID[id] = item
-        try persistIndex()
+        try persist(item)
     }
 
     /// Called from `WCSessionDelegate.session(_:didFinish:error:)`.
@@ -171,8 +169,7 @@ public actor WatchOutbox {
         } else {
             item.deliveryState = .savedOnWatch
         }
-        itemsByID[id] = item
-        try persistIndex()
+        try persist(item)
     }
 
     /// Returns items that need a `WCSession.transferFile` call.
@@ -272,9 +269,8 @@ public actor WatchOutbox {
         if item.deliveryState != .reclaimed {
             item.deliveryState = .confirmedByPhone
             item.confirmedAt = item.confirmedAt ?? ack.receivedAt
-            itemsByID[ack.recordingId] = item
             // Step 1: persist confirmation BEFORE touching local audio.
-            try persistIndex()
+            try persist(item)
         }
 
         if reclaimAudioImmediately && item.deliveryState == .confirmedByPhone {
@@ -282,8 +278,7 @@ public actor WatchOutbox {
             try removeAudioDirectoryIfPresent(for: ack.recordingId)
             item.deliveryState = .reclaimed
             item.reclaimedAt = now
-            itemsByID[ack.recordingId] = item
-            try persistIndex()
+            try persist(item)
         }
 
         return true
@@ -309,5 +304,15 @@ public actor WatchOutbox {
     private func persistIndex() throws {
         let data = try AfterwordJSONCoding.makeEncoder().encode(allItems())
         try data.write(to: indexFileURL, options: [.atomic])
+    }
+
+    private func persist(_ item: WatchOutboxItem) throws {
+        let previous = itemsByID.updateValue(item, forKey: item.id)
+        do {
+            try persistIndex()
+        } catch {
+            itemsByID[item.id] = previous
+            throw error
+        }
     }
 }

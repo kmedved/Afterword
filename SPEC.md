@@ -101,7 +101,7 @@ All engines implement `TranscriptionEngine` in `AfterwordCore` and register in `
   - **Crash-loop guard:** If the app crashes or is killed twice on the same `(recordingId, engineId)`, mark it permanently failed until an explicit manual retry.
   - **Attempt fencing:** Stale completions whose `attemptId` no longer matches the active job (e.g., after delete or a newer retry) are discarded and never write to disk or CloudKit.
   - Deleting or cancelling a recording immediately terminates any running child `Process`.
-  - Wrap active jobs in `ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, ...)` so macOS App Nap doesn't throttle transcription when the library window is closed.
+  - Wrap active jobs in `ProcessInfo.processInfo.beginActivity(options: .userInitiated, ...)` so macOS App Nap and short AC idle-sleep timers don't interrupt active transcription when the library window is closed.
 
 ### Local files and canonical schemas
 

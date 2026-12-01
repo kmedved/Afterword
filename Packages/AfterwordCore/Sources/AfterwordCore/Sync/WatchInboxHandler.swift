@@ -145,6 +145,11 @@ public actor WatchInboxHandler {
                 )
             }
 
+            let stored = if existingRecording.hasLocalAudio {
+                existingRecording
+            } else {
+                try await repository.saveRecording(manifest: existingRecording.manifest, audioSourceURL: durableFileURL)
+            }
             try appendLedgerEntry(
                 WatchIngestLedgerEntry(recordingId: manifest.id, audioSHA256: actualDigest, ingestedAt: now)
             )
@@ -152,7 +157,7 @@ public actor WatchInboxHandler {
                 recordingId: manifest.id,
                 disposition: .deduplicatedMatchingDigest,
                 acknowledgment: ack,
-                storedRecording: existingRecording
+                storedRecording: stored
             )
         }
 
@@ -174,8 +179,9 @@ public actor WatchInboxHandler {
     }
 
     private func appendLedgerEntry(_ entry: WatchIngestLedgerEntry) throws {
-        ledgerByID[entry.recordingId] = entry
-        let sorted = ledgerByID.values.sorted { lhs, rhs in
+        var updated = ledgerByID
+        updated[entry.recordingId] = entry
+        let sorted = updated.values.sorted { lhs, rhs in
             if lhs.ingestedAt != rhs.ingestedAt {
                 return lhs.ingestedAt < rhs.ingestedAt
             }
@@ -183,5 +189,6 @@ public actor WatchInboxHandler {
         }
         let data = try AfterwordJSONCoding.makeEncoder().encode(sorted)
         try data.write(to: ledgerFileURL, options: [.atomic])
+        ledgerByID = updated
     }
 }

@@ -92,8 +92,19 @@ struct WatchSyncTests {
         let outboxAudioPath = await outbox2.audioURL(for: item).path
         #expect(FileManager.default.fileExists(atPath: outboxAudioPath))
 
-        // Simulate crash between persisting confirmation and deleting audio
         let validAck = WatchTransferAck(recordingId: id, audioSHA256: digest, receivedAt: t0.addingTimeInterval(4_100))
+        let index = outboxDir.appendingPathComponent("outbox.json")
+        try FileManager.default.removeItem(at: index)
+        try FileManager.default.createDirectory(at: index, withIntermediateDirectories: false)
+        await #expect(throws: (any Error).self) {
+            _ = try await outbox2.applyAcknowledgment(validAck)
+        }
+        _ = try await outbox2.reconcileOnLaunch(outstandingTransferRecordingIDs: [])
+        #expect(await outbox2.item(for: id)?.deliveryState == .delivered)
+        #expect(FileManager.default.fileExists(atPath: outboxAudioPath))
+        try FileManager.default.removeItem(at: index)
+
+        // Simulate crash between persisting confirmation and deleting audio
         let applied = try await outbox2.applyAcknowledgment(validAck, reclaimAudioImmediately: false)
         #expect(applied)
         #expect(await outbox2.item(for: id)?.deliveryState == .confirmedByPhone)
@@ -104,6 +115,37 @@ struct WatchSyncTests {
         _ = try await outbox3.reconcileOnLaunch(outstandingTransferRecordingIDs: [], now: t0.addingTimeInterval(4_200))
         #expect(await outbox3.item(for: id)?.deliveryState == .reclaimed)
         #expect(!FileManager.default.fileExists(atPath: outboxAudioPath))
+    }
+
+    @Test("A metadata-only Watch recording receives a receipt only after audio and ledger writes")
+    func watchInboxCompletesMetadataOnlyRecording() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("library"))
+        let ledger = root.appendingPathComponent("ledger.json")
+        let inbox = try WatchInboxHandler(repository: repo, ledgerFileURL: ledger)
+        let audio = Data(repeating: 0x2A, count: 128)
+        let source = root.appendingPathComponent("taken.aac")
+        try audio.write(to: source)
+        let manifest = RecordingManifest(
+            id: UUID(), createdAt: Date(), sourceDevice: .appleWatch, audioFilename: "audio.aac",
+            durationMs: 1_000, audioByteCount: Int64(audio.count), audioSHA256: AudioDigest.sha256Hex(data: audio)
+        )
+        try await repo.saveManifestOnly(manifest)
+        let metadata = WatchTransferMetadata(manifest: manifest)
+
+        try FileManager.default.createDirectory(at: ledger, withIntermediateDirectories: false)
+        await #expect(throws: (any Error).self) {
+            _ = try await inbox.commitTakenFile(durableFileURL: source, metadata: metadata)
+        }
+        #expect(await inbox.ledgerEntry(for: manifest.id) == nil)
+        #expect(try await repo.loadRecording(id: manifest.id)?.hasLocalAudio == true)
+        try FileManager.default.removeItem(at: ledger)
+
+        let outcome = try await inbox.commitTakenFile(durableFileURL: source, metadata: metadata)
+        #expect(outcome.acknowledgment.audioSHA256 == manifest.audioSHA256)
+        let reopened = try WatchInboxHandler(repository: repo, ledgerFileURL: ledger)
+        #expect(await reopened.ledgerEntry(for: manifest.id)?.audioSHA256 == manifest.audioSHA256)
     }
 
     @Test("WatchInboxHandler refuses corrupt audio, deduplicates matching retries, and blocks resurrection after purge")

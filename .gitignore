@@ -24,6 +24,7 @@ xcuserdata/
 *.ipa
 *.dSYM.zip
 *.dSYM
+*.local.xcconfig
 
 # Swift Package Manager
 .build/
@@ -31,6 +32,7 @@ xcuserdata/
 Packages/*/Package.resolved
 
 # Local test recordings / artifacts
+*.aac
 *.caf
 *.m4a
 *.wav
