@@ -8,7 +8,7 @@
 	</array>
 	<key>WKBackgroundModes</key>
 	<array>
-		<string>mindfulness</string>
+		<string>physical-therapy</string>
 	</array>
 	<key>WKApplication</key>
 	<true/>

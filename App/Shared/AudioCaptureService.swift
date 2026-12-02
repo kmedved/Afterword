@@ -956,8 +956,9 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
 // MARK: - watchOS wrist-down runtime
 
 extension AudioCaptureService: WKExtendedRuntimeSessionDelegate {
-    /// Started in the foreground with the recording; keeps the app running wrist-down (Watch-Info.plist
-    /// declares `WKBackgroundModes: mindfulness`). Recording continues even if the session can't start.
+    /// Started in the foreground with the recording; keeps the app running wrist-down and behind the watch face
+    /// for up to 1 hour (Watch-Info.plist declares `WKBackgroundModes: physical-therapy`, a background session
+    /// rather than a frontmost-only session like `mindfulness`). Recording continues even if the session can't start.
     @discardableResult
     fileprivate func startExtendedRuntimeSession() -> Bool {
         guard runtimeSession == nil else { return true }
@@ -983,9 +984,14 @@ extension AudioCaptureService: WKExtendedRuntimeSessionDelegate {
     }
 
     nonisolated func extendedRuntimeSessionDidStart(_ extendedRuntimeSession: WKExtendedRuntimeSession) {
+        let remainingSeconds = extendedRuntimeSession.expirationDate.map { Int($0.timeIntervalSinceNow.rounded()) }
         Task { @MainActor [weak self] in
             self?.runtimeSessionRestarts = 0
-            self?.log.info("watchOS extended runtime session started for wrist-down recording")
+            if let remainingSeconds {
+                self?.log.info("watchOS extended runtime session started for background recording (expires in \(remainingSeconds) s)")
+            } else {
+                self?.log.info("watchOS extended runtime session started for background recording")
+            }
         }
     }
 
