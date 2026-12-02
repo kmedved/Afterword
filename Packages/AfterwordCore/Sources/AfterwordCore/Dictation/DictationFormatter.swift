@@ -1,0 +1,102 @@
+import Foundation
+
+/// Deterministic, offline transcript cleanup for dictation (adapted from MIT-licensed
+/// anomalyco/hex `TranscriptFormatter` and its spoken-formatting rules; see
+/// THIRD_PARTY_NOTICES.md).
+///
+/// Pipeline, in order:
+/// 1. Word replacements from the personal dictionary (`DictationVocabulary`), every style.
+/// 2. Spoken symbols and counts ("john at gmail dot com", "test one, 2, 3"), and optionally
+///    numbers said in words as digits — every style but Verbatim.
+/// 3. The style's own rules: filler removal, spoken lists and punctuation, capitalization and
+///    sentence endings (`DictationTextRules`).
+/// 4. The dictionary's custom terms' spellings restored ("iphone" -> "iPhone"), since a style can
+///    re-case a term at a sentence start.
+///
+/// Guardrails: text that already contains digits, URLs, e-mail addresses, code-like tokens
+/// (`snake_case`, `camelCase`, paths) keeps them as written; only whole spoken words are rewritten.
+public enum DictationFormatter {
+    public struct Options: Codable, Equatable, Sendable {
+        /// BCP 47 language of the transcript; nil is English.
+        public var language: String?
+        /// "new line", "bullet", "first … second …" become lines.
+        public var formatsLists: Bool
+        /// "comma", "question mark", "open quote" become marks.
+        public var spokenPunctuation: Bool
+        /// "twenty five" becomes "25" (English).
+        public var numbersAsDigits: Bool
+        /// Off, no line ends with a full stop (questions and exclamations keep theirs).
+        public var endsWithPeriod: Bool
+
+        public init(
+            language: String? = nil,
+            formatsLists: Bool = true,
+            spokenPunctuation: Bool = true,
+            numbersAsDigits: Bool = true,
+            endsWithPeriod: Bool = true
+        ) {
+            self.language = language
+            self.formatsLists = formatsLists
+            self.spokenPunctuation = spokenPunctuation
+            self.numbersAsDigits = numbersAsDigits
+            self.endsWithPeriod = endsWithPeriod
+        }
+
+        public static let standard = Options()
+    }
+
+    /// `raw` cleaned up in `style`, with `vocabulary`'s replacements and spellings applied.
+    public static func format(
+        _ raw: String,
+        style: DictationStyle,
+        vocabulary: DictationVocabulary = DictationVocabulary(),
+        options: Options = .standard
+    ) -> String {
+        guard style != .verbatim else {
+            // Verbatim keeps the model's tabs and indentation (`DictationTextRules.verbatim`).
+            let kept = DictationTextRules.verbatim(raw)
+            guard !kept.isEmpty else { return "" }
+            return DictationTextRules.verbatim(vocabulary.applyingReplacements(to: kept))
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let replaced = vocabulary.applyingReplacements(to: trimmed)
+        let symbols = SpokenCleanupRules.spokenSymbols(in: replaced, language: options.language)
+        let counted = SpokenCleanupRules.spokenCounts(in: symbols, language: options.language)
+        let numbered = options.numbersAsDigits
+            ? SpokenNumbers.digits(in: counted, language: options.language, protectedTerms: vocabulary.recognitionHints)
+            : counted
+        let cleaned = SpokenCleanupRules.clean(numbered, language: options.language)
+        let styled = DictationTextRules.format(
+            cleaned,
+            style: style,
+            language: options.language,
+            lists: options.formatsLists,
+            punctuation: options.spokenPunctuation,
+            endsWithPeriod: options.endsWithPeriod
+        )
+        return vocabulary.restoringTermSpellings(in: styled)
+    }
+
+    /// `formatted` joined cleanly to the text around the cursor: one space between it and a
+    /// word before it, a space before a following word, and (mid-sentence) a lowercase first
+    /// word when `isWord` says the lowercase form is a dictionary word.
+    public static func insertionText(
+        for formatted: String,
+        before: String?,
+        after: String?,
+        isWord: ((String) -> Bool)? = nil
+    ) -> String {
+        DictationTextRules.insertionText(
+            for: formatted,
+            beforeContext: before,
+            afterContext: after,
+            isWord: isWord
+        )
+    }
+
+    /// Whether text before the cursor leaves the next words at a sentence start.
+    public static func startsSentence(after before: String?) -> Bool {
+        DictationTextRules.startsSentence(after: before)
+    }
+}

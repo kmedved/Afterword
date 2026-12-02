@@ -1,0 +1,208 @@
+import AfterwordCore
+import SwiftUI
+import UIKit
+
+/// The one entry point to Afterword's full keyboard (QWERTY keys, suggestion strip, Dictate key,
+/// recording strip, style menu and Undo chip). The keyboard extension's controller builds one
+/// for its text document proxy; the iPhone app's Keyboard Sandbox builds one for a
+/// `KeyboardTextBuffer`. The host owns the dictation itself: it drives `model` and inserts
+/// finished dictations with `insertDictation(_:)`.
+@MainActor
+public final class AfterwordKeyboardHost {
+    public let model: KeyboardDictationModel
+    let keyboard: FullKeyboardView
+    private lazy var wordChecker = SystemTextChecker(language: "en_US")
+
+    /// The keyboard's view, to mount edge to edge in the host's view.
+    public var view: UIView { keyboard }
+
+    /// The height the keys want (strip, keys, and the emoji search row while it's open).
+    public var preferredHeight: CGFloat { keyboard.preferredHeight }
+
+    /// The keyboard wants another height (`preferredHeight`), as the emoji search opens or closes.
+    public var onPreferredHeightChange: (() -> Void)? {
+        get { keyboard.onPreferredHeightChange }
+        set { keyboard.onPreferredHeightChange = newValue }
+    }
+
+    /// Whether key haptics may play (they need Full Access in an extension, and the Haptics setting).
+    public var allowsHaptics: () -> Bool {
+        get { keyboard.allowsHaptics }
+        set { keyboard.allowsHaptics = newValue }
+    }
+
+    /// The keys typed, deleted, or pasted something.
+    public var onTextEdit: (() -> Void)? {
+        get { keyboard.onTextEdit }
+        set { keyboard.onTextEdit = newValue }
+    }
+
+    /// The keyboard extension's keys, typing into `controller.textDocumentProxy`. The globe key
+    /// follows `controller.needsInputModeSwitchKey` and lists input modes through
+    /// `handleInputModeList(from:with:)`.
+    public convenience init(inputViewController controller: UIInputViewController, model: KeyboardDictationModel) {
+        let target = DocumentProxyTextTarget { [weak controller] in controller?.textDocumentProxy }
+        self.init(model: model, target: target)
+        model.needsGlobeKey = controller.needsInputModeSwitchKey
+        keyboard.hostController = controller
+    }
+
+    /// Keys typing into `buffer` (the app's Keyboard Sandbox): no globe key, and a backdrop of
+    /// their own, since no system keyboard panel is behind them.
+    public convenience init(buffer: KeyboardTextBuffer, model: KeyboardDictationModel) {
+        self.init(model: model, target: buffer)
+        model.needsGlobeKey = false
+        keyboard.drawsBackdrop = true
+        buffer.onExternalChange = { [weak self] in self?.textDidChange() }
+    }
+
+    init(model: KeyboardDictationModel, target: KeyboardTextTarget) {
+        self.model = model
+        KeyboardKitPreferences.applyTypingSettings()
+        keyboard = FullKeyboardView(model: model, target: target)
+    }
+
+    // MARK: - Lifecycle
+
+    /// The keyboard is about to show for a (possibly new) field.
+    public func prepareForField() {
+        KeyboardKitPreferences.applyTypingSettings()
+        keyboard.prepareForField()
+    }
+
+    /// The keyboard is on screen.
+    public func keyboardDidAppear() {
+        keyboard.keyboardDidAppear()
+        keyboard.warmUpTextCheckerAsync()
+    }
+
+    /// The keyboard is going away: what it learned is saved, and key haptics stop.
+    public func keyboardWillDisappear() {
+        model.dismissDictationBlock()
+        keyboard.engine.commitHangulComposition()
+        keyboard.tearDownKeyHaptics()
+        TypingJournal.sharedIfEnabled()?.save()
+        AdaptiveTouch.current?.save()
+    }
+
+    /// The field's text, selection, or traits changed outside the keys.
+    public func textDidChange() {
+        keyboard.textDidChange()
+    }
+
+    /// Re-reads Afterword's keyboard settings (typing switches and the personal dictionary).
+    public func syncSettings() {
+        KeyboardKitPreferences.applyTypingSettings()
+        keyboard.syncSettings()
+    }
+
+    /// Frees optional memory (emoji index, haptics, an idle recording panel).
+    public func handleMemoryWarning() {
+        keyboard.handleMemoryWarning()
+    }
+
+    /// Supplies the user's lexicon (contacts' names, text replacements) to autocorrect.
+    public func loadLexicon(_ lexicon: UILexicon) {
+        keyboard.loadLexicon(lexicon)
+    }
+
+    /// The text around the cursor, as the field reports it.
+    public var textAroundCursor: (before: String, after: String) {
+        (keyboard.engine.target.documentContextBeforeInput ?? "", keyboard.engine.target.documentContextAfterInput ?? "")
+    }
+
+    // MARK: - Dictation
+
+    /// Types a finished, formatted dictation at the cursor: a two-thumb Dictate's range is
+    /// replaced first, the words are joined to the text around them
+    /// (`DictationFormatter.insertionText`), and the strip offers Undo. Returns what went in.
+    /// Verbatim (`style == .verbatim`) keeps the dictation's leading tabs and indentation and
+    /// goes in exactly as written.
+    @discardableResult
+    public func insertDictation(_ formatted: String, style: DictationStyle? = nil) -> String {
+        let trimmed = Self.insertableText(formatted, style: style)
+        guard !trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        keyboard.engine.commitHangulComposition()
+        keyboard.applyPendingSelectionDictation()
+        let before = keyboard.engine.target.documentContextBeforeInput ?? ""
+        let after = keyboard.engine.target.documentContextAfterInput ?? ""
+        let checker = wordChecker
+        let indented = trimmed.first == " " || trimmed.first == "\t"
+        let insertion = indented ? trimmed : DictationFormatter.insertionText(
+            for: trimmed,
+            before: before,
+            after: after,
+            isWord: { checker.isWordValid($0) }
+        )
+        keyboard.engine.target.insertText(insertion)
+        keyboard.didInsertDictation(insertion, before: before, after: after)
+        return insertion
+    }
+
+    /// The text that goes in: trimmed, except that Verbatim keeps its leading indentation
+    /// (only blank lines and trailing spaces go).
+    static func insertableText(_ formatted: String, style: DictationStyle?) -> String {
+        guard style == .verbatim else { return formatted.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var text = Substring(formatted)
+        while let first = text.first, first.isNewline { text = text.dropFirst() }
+        while let last = text.last, last.isWhitespace { text = text.dropLast() }
+        return String(text)
+    }
+
+    /// The keyboard couldn't type here without Full Access: shows the strip's setup hint.
+    public func showFullAccessHint() {
+        keyboard.showFullAccessHint()
+    }
+}
+
+/// The live keyboard in SwiftUI, typing into a `KeyboardTextBuffer` (the app's Keyboard Sandbox).
+public struct AfterwordKeyboardSandboxView: UIViewRepresentable {
+    private let host: AfterwordKeyboardHost
+
+    public init(host: AfterwordKeyboardHost) {
+        self.host = host
+    }
+
+    public func makeUIView(context: Context) -> UIView {
+        let container = SandboxContainer(host: host)
+        host.prepareForField()
+        return container
+    }
+
+    public func updateUIView(_ uiView: UIView, context: Context) {}
+
+    public func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? uiView.bounds.width, height: host.preferredHeight)
+    }
+
+    private final class SandboxContainer: UIView {
+        private let host: AfterwordKeyboardHost
+
+        init(host: AfterwordKeyboardHost) {
+            self.host = host
+            super.init(frame: .zero)
+            let keys = host.view
+            keys.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(keys)
+            NSLayoutConstraint.activate([
+                keys.leadingAnchor.constraint(equalTo: leadingAnchor),
+                keys.trailingAnchor.constraint(equalTo: trailingAnchor),
+                keys.topAnchor.constraint(equalTo: topAnchor),
+                keys.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+            host.onPreferredHeightChange = { [weak self] in self?.invalidateIntrinsicContentSize() }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override var intrinsicContentSize: CGSize {
+            CGSize(width: UIView.noIntrinsicMetric, height: host.preferredHeight)
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { host.keyboardDidAppear() }
+        }
+    }
+}

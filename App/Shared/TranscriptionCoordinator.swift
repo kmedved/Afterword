@@ -200,6 +200,53 @@ final class TranscriptionCoordinator: ObservableObject {
         activeDiarizationCancel?()
     }
 
+    #if os(iOS)
+    enum WarmDictationError: LocalizedError, Equatable {
+        /// A library transcription, speaker identification, or model download is running; the
+        /// keyboard's dictation never waits behind it (or loads a second model beside it).
+        case libraryBusy
+        case modelNotInstalled
+
+        var errorDescription: String? {
+            switch self {
+            case .libraryBusy: "Afterword is busy transcribing; try again shortly"
+            case .modelNotInstalled: "Download a Parakeet model in Settings first"
+            }
+        }
+    }
+
+    /// Keyboard warm-session dictations being transcribed with Parakeet right now. While any
+    /// runs, nothing else loads a model beside it (the library queue, speaker identification,
+    /// and Settings' noise cleaner and diarizer downloads, which load what they download).
+    private(set) var activeWarmDictations = 0
+    var isWarmDictationRunning: Bool { activeWarmDictations > 0 }
+    /// The queue stood aside for a warm dictation and drains again when it's done.
+    private var drainDeferredForWarmDictation = false
+
+    /// Transcribes a keyboard warm-session dictation with Parakeet, admitted like any other model
+    /// use on iPhone: it fails fast (never queues) while library transcription, speaker
+    /// identification, or a model download runs, and unloads WhisperKit, the noise cleaner, and
+    /// the diarizer before Parakeet loads, so only one model is ever resident. The library queue
+    /// waits while it runs.
+    func transcribeWarmDictationWithParakeet(audioURL: URL, locale: Locale, variant: String) async throws -> Transcript {
+        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil,
+              !isDownloadingAnyModel, !isWarmDictationRunning else {
+            throw WarmDictationError.libraryBusy
+        }
+        guard installedParakeetVariants.contains(variant) else { throw WarmDictationError.modelNotInstalled }
+        activeWarmDictations += 1
+        defer {
+            activeWarmDictations -= 1
+            if activeWarmDictations == 0, drainDeferredForWarmDictation {
+                drainDeferredForWarmDictation = false
+                scheduleDrain()
+            }
+        }
+        await prepareMemory(for: .parakeet)
+        return try await parakeetStore.transcribe(recordingId: UUID(), audioURL: audioURL, locale: locale, variant: variant)
+    }
+    #endif
+
     var isAppleSpeechSupportedOnDevice: Bool {
         if #available(macOS 26.0, iOS 26.0, *) {
             return true
@@ -361,8 +408,8 @@ final class TranscriptionCoordinator: ObservableObject {
         guard !isDownloadingAnyModel else { return }
         #if os(iOS)
         // `downloadModel` loads the model; iPhone keeps one model resident, so never alongside a running job.
-        guard activeAttempt == nil, activeDiarizationRecordingID == nil else {
-            denoiseDownloadError = "Wait for the current transcription or speaker identification to finish."
+        guard activeAttempt == nil, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
+            denoiseDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
             return
         }
         #endif
@@ -409,8 +456,8 @@ final class TranscriptionCoordinator: ObservableObject {
     func downloadDiarizerModels() async {
         guard !isDownloadingAnyModel else { return }
         #if os(iOS)
-        guard activeAttempt == nil, activeDiarizationRecordingID == nil else {
-            diarizerDownloadError = "Wait for the current transcription or speaker identification to finish."
+        guard activeAttempt == nil, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
+            diarizerDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
             return
         }
         #endif
@@ -682,7 +729,7 @@ final class TranscriptionCoordinator: ObservableObject {
         #if os(iOS)
         // iPhone keeps one model resident at a time; never load the diarizer next to an active ASR model or a
         // model being downloaded (and loaded) from Settings.
-        guard activeAttempt == nil else {
+        guard activeAttempt == nil, !isWarmDictationRunning else {
             throw SpeakerIdentificationError.transcriptionInProgress
         }
         guard !isDownloadingAnyModel else {
@@ -809,6 +856,10 @@ final class TranscriptionCoordinator: ObservableObject {
                 // iPhone keeps one ML model resident: never start a job while speaker identification or a Settings
                 // model download runs. Both reschedule the queue when they finish.
                 if activeDiarizationRecordingID != nil || isDownloadingAnyModel { break drain }
+                if isWarmDictationRunning {
+                    drainDeferredForWarmDictation = true
+                    break drain
+                }
                 #endif
                 await refreshEngines()
                 do {

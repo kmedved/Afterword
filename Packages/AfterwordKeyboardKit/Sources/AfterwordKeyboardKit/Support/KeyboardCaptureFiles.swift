@@ -1,0 +1,66 @@
+import Foundation
+
+/// The keyboard's temporary capture files: one per in-keyboard dictation in the extension's own
+/// temporary directory, deleted once transcribed. They never reach the recordings library or
+/// iCloud.
+///
+/// Every WAV being captured or transcribed is `protect`ed in a process-wide set, so a sweep by a
+/// newer keyboard controller in the same process (iOS makes a new one for each presentation)
+/// never deletes an earlier controller's WAV before Apple Speech has read it.
+public enum KeyboardCaptureFiles {
+    public static let prefix = "afterword-keyboard-"
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var protected: Set<String> = []
+
+    /// A new capture file's URL (not yet created) in `directory`.
+    public static func makeURL(in directory: URL = FileManager.default.temporaryDirectory) -> URL {
+        directory
+            .appendingPathComponent("\(prefix)\(UUID().uuidString)")
+            .appendingPathExtension("wav")
+    }
+
+    /// Keeps `url` from every sweep until `unprotect(_:)` (or `discard(_:)`).
+    public static func protect(_ url: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        protected.insert(key(url))
+    }
+
+    public static func unprotect(_ url: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        protected.remove(key(url))
+    }
+
+    public static func isProtected(_ url: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return protected.contains(key(url))
+    }
+
+    /// Deletes a capture file that is done with, and stops protecting it.
+    public static func discard(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+        unprotect(url)
+    }
+
+    /// Deletes every unprotected capture file right away: one left by a keyboard iOS terminated
+    /// mid-dictation holds speech and must not linger. Returns how many went.
+    @discardableResult
+    public static func sweepStale(in directory: URL = FileManager.default.temporaryDirectory) -> Int {
+        let fileManager = FileManager.default
+        guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else { return 0 }
+        var removed = 0
+        for name in names where name.hasPrefix(prefix) && name.hasSuffix(".wav") {
+            let url = directory.appendingPathComponent(name)
+            guard !isProtected(url) else { continue }
+            if (try? fileManager.removeItem(at: url)) != nil { removed += 1 }
+        }
+        return removed
+    }
+
+    private static func key(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+}

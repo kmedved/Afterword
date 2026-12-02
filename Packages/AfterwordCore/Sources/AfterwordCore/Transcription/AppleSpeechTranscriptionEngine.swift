@@ -10,9 +10,13 @@ public struct AppleSpeechTranscriptionEngine: TranscriptionEngine, Sendable {
     public static let engineID = "apple-speech"
 
     public let automaticallyDownloadsModel: Bool
+    /// Words the recognizer should favor (the personal dictionary's terms), passed as the
+    /// analyzer's general contextual strings.
+    public let contextualStrings: [String]
 
-    public init(automaticallyDownloadsModel: Bool = true) {
+    public init(automaticallyDownloadsModel: Bool = true, contextualStrings: [String] = []) {
         self.automaticallyDownloadsModel = automaticallyDownloadsModel
+        self.contextualStrings = contextualStrings
     }
 
     public var descriptor: TranscriptionEngineDescriptor {
@@ -27,6 +31,43 @@ public struct AppleSpeechTranscriptionEngine: TranscriptionEngine, Sendable {
 
     public func isAvailable() async -> Bool {
         SpeechTranscriber.isAvailable
+    }
+
+    /// Whether the speech model for a locale is on the device, checked before anything records.
+    public enum ModelReadiness: Equatable, Sendable {
+        case installed
+        /// Not installed yet; an install was started (`installIfNeeded`) or is already running.
+        case installing
+        case unsupportedLocale
+        case unavailable
+    }
+
+    /// Checks the model for `locale` (default: the current locale) and, when it's missing and
+    /// `installIfNeeded`, starts installing it in the background without waiting for it.
+    public static func modelReadiness(locale: Locale? = nil, installIfNeeded: Bool) async -> ModelReadiness {
+        guard SpeechTranscriber.isAvailable else { return .unavailable }
+        let requested = locale ?? Locale.current
+        guard let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: requested) else {
+            return .unsupportedLocale
+        }
+        let transcriber = SpeechTranscriber(locale: resolved, transcriptionOptions: [], reportingOptions: [], attributeOptions: [])
+        switch await AssetInventory.status(forModules: [transcriber]) {
+        case .installed:
+            return .installed
+        case .unsupported:
+            return .unsupportedLocale
+        case .supported, .downloading:
+            if installIfNeeded {
+                Task.detached(priority: .utility) {
+                    if let request = try? await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                        try? await request.downloadAndInstall()
+                    }
+                }
+            }
+            return .installing
+        @unknown default:
+            return .installed
+        }
     }
 
     public func transcribe(
@@ -85,6 +126,11 @@ public struct AppleSpeechTranscriptionEngine: TranscriptionEngine, Sendable {
         }
 
         let analyzer = SpeechAnalyzer(modules: [transcriber])
+        if !contextualStrings.isEmpty {
+            let context = AnalysisContext()
+            context.contextualStrings[.general] = contextualStrings
+            try? await analyzer.setContext(context)
+        }
 
         let collectTask = Task<[TimedTextPiece], Error> {
             var collected: [TimedTextPiece] = []

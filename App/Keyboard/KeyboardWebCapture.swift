@@ -1,0 +1,399 @@
+import AVFAudio
+import AfterwordCore
+import Foundation
+import UIKit
+import WebKit
+
+// In-keyboard microphone capture through a hidden web view. Adapted from MIT-licensed
+// anomalyco/hex `KeyboardWebCapture` (see THIRD_PARTY_NOTICES.md).
+//
+// A keyboard extension can't run `AVAudioEngine` input, but from iOS 26 a `WKWebView` inside
+// it can open the microphone with `getUserMedia`. The page posts 16-bit mono PCM chunks to the
+// "afterword" script message handler; `KeyboardPCMFile` writes them to a temporary WAV that
+// `KeyboardSpeechEngine` transcribes and deletes.
+
+/// 16-bit mono PCM chunks from the page, written as a WAV file.
+@MainActor
+final class KeyboardPCMFile {
+    let url: URL
+    private var file: AVAudioFile?
+    private let format: AVAudioFormat
+    /// Frames that reached the file (a failed write never counts toward the duration).
+    private(set) var frames: AVAudioFramePosition = 0
+    private(set) var writeErrors = 0
+
+    init(url: URL, sampleRate: Double) throws {
+        self.url = url
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: true) else {
+            throw CocoaError(.featureUnsupported)
+        }
+        self.format = format
+        file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true)
+    }
+
+    func append(_ data: Data) {
+        let count = data.count / 2
+        guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else { return }
+        buffer.frameLength = AVAudioFrameCount(count)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress, let target = buffer.int16ChannelData?[0] else { return }
+            memcpy(target, base, count * 2)
+        }
+        guard let file else { return }
+        do {
+            try file.write(from: buffer)
+            frames += AVAudioFramePosition(count)
+        } catch {
+            writeErrors += 1
+        }
+    }
+
+    var sampleRate: Double { format.sampleRate }
+
+    var duration: TimeInterval { Double(frames) / max(1, format.sampleRate) }
+
+    /// Closes the file (flushing its header) and returns the frames written.
+    @discardableResult
+    func close() -> AVAudioFramePosition {
+        file = nil
+        return frames
+    }
+}
+
+@MainActor
+final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    enum Event {
+        case started(sampleRate: Double)
+        case samples(Data, peak: Float)
+        case stopped
+        case failed(String)
+        case processTerminated
+    }
+
+    static let messageHandlerName = "afterword"
+    static let pageHost = KeyboardCapturePagePolicy.host
+    static let baseURL = URL(string: "https://\(pageHost)/")
+    /// The page holds at most this many PCM chunks posted but not yet acknowledged
+    /// (`afterwordAck`), so a busy keyboard never piles audio up in its own memory.
+    static let maxUnackedChunks = 16
+
+    /// At stop the page sends what it still holds, but never more than this (the newest ones), so
+    /// a stalled keyboard can't be handed a burst of audio at once.
+    static let maxStopFlushChunks = 16
+
+    var onEvent: ((Event) -> Void)?
+    private let webView: WKWebView
+    private var isLoaded = false
+    private var startWhenLoaded = false
+
+    init(host: UIView) {
+        let configuration = WKWebViewConfiguration()
+        configuration.allowsInlineMediaPlayback = true
+        configuration.mediaTypesRequiringUserActionForPlayback = []
+        webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 2, height: 2), configuration: configuration)
+        super.init()
+        configuration.userContentController.add(WeakMessageHandler(self), name: Self.messageHandlerName)
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.isUserInteractionEnabled = false
+        webView.isAccessibilityElement = false
+        webView.alpha = 0.02
+        host.addSubview(webView)
+        webView.loadHTMLString(Self.page, baseURL: Self.baseURL)
+    }
+
+    /// Opens the microphone (once the page has loaded) and starts posting PCM.
+    func start() {
+        guard isLoaded else {
+            startWhenLoaded = true
+            return
+        }
+        webView.evaluateJavaScript("afterwordStart()")
+    }
+
+    /// Stops after the page flushes the buffer its processor still holds (at most 250 ms).
+    func stop() {
+        startWhenLoaded = false
+        webView.evaluateJavaScript("afterwordStop()")
+    }
+
+    func attach(to host: UIView) {
+        if webView.superview !== host { host.addSubview(webView) }
+    }
+
+    /// Takes the web view out of the keyboard and releases its content process.
+    func tearDown() {
+        onEvent = nil
+        startWhenLoaded = false
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageHandlerName)
+        webView.removeFromSuperview()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isLoaded = true
+        if startWhenLoaded {
+            startWhenLoaded = false
+            start()
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
+    ) {
+        // Only the keyboard's own page; the system microphone permission still applies.
+        // Its exact origin (https, its host, the default port) in its main frame.
+        let granted = KeyboardCapturePagePolicy.grantsMicrophone(
+            scheme: origin.protocol,
+            host: origin.host,
+            port: origin.port,
+            isMainFrame: frame.isMainFrame,
+            isMicrophone: type == .microphone
+        )
+        decisionHandler(granted ? .grant : .deny)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        isLoaded = false
+        onEvent?(.processTerminated)
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+        switch type {
+        case "started":
+            onEvent?(.started(sampleRate: (body["rate"] as? Double) ?? 48_000))
+        case "pcm":
+            if let sequence = body["seq"] as? Int {
+                // Acknowledge first, so the page can post the next chunk while this one is written.
+                webView.evaluateJavaScript("afterwordAck(\(sequence))")
+            }
+            guard let encoded = body["data"] as? String, let data = Data(base64Encoded: encoded) else { return }
+            onEvent?(.samples(data, peak: Float((body["peak"] as? Double) ?? 0)))
+        case "stopped":
+            onEvent?(.stopped)
+        case "error":
+            onEvent?(.failed((body["message"] as? String) ?? "unknown"))
+        default:
+            break
+        }
+    }
+
+    private static let page = """
+    <!doctype html><meta charset="utf-8"><script>
+    let ctx, stream, source, node, running = false, generation = 0, revive = null, rate = 0;
+    // A stop waiting for the buffer the processor still holds, and its end, which a new start waits for.
+    let flushed = null, stopping = null;
+    let constraints = null, mutedAt = 0, reopening = false, nextReopen = 0, backoff = 1000;
+    // PCM chunks posted but not acknowledged by the keyboard (at most \(maxUnackedChunks)), and
+    // those waiting for room (the oldest go past 64, about five seconds).
+    let sequence = 0, unacked = 0, pending = [];
+    const post = (m) => webkit.messageHandlers.afterword.postMessage(m);
+    function postChunk(chunk) {
+      if (unacked >= \(maxUnackedChunks) || pending.length) {
+        pending.push(chunk);
+        if (pending.length > 64) pending.shift();
+        return;
+      }
+      unacked++;
+      post(chunk);
+    }
+    function afterwordAck(seq) {
+      unacked = Math.max(0, unacked - 1);
+      while (pending.length && unacked < \(maxUnackedChunks)) { unacked++; post(pending.shift()); }
+    }
+    function flushPending() {
+      if (pending.length > \(maxStopFlushChunks)) pending.splice(0, pending.length - \(maxStopFlushChunks));
+      while (pending.length) post(pending.shift());
+      unacked = 0;
+    }
+    const release = (s, c) => {
+      if (s) s.getTracks().forEach((t) => t.stop());
+      if (c) c.close().catch(() => {});
+    };
+    const audio = { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    const track = () => stream && stream.getAudioTracks()[0];
+    function listen(t) {
+      t.onmute = () => { if (t === track()) mutedAt = Date.now(); };
+    }
+    function makeNode(c) {
+      const n = c.createScriptProcessor(4096, 1, 1);
+      n.onaudioprocess = (event) => {
+        if (!running && !flushed) return;
+        const input = event.inputBuffer.getChannelData(0);
+        const pcm = new Int16Array(input.length);
+        let peak = 0;
+        for (let i = 0; i < input.length; i++) {
+          const v = Math.max(-1, Math.min(1, input[i]));
+          peak = Math.max(peak, Math.abs(v));
+          pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+        }
+        const bytes = new Uint8Array(pcm.buffer);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        postChunk({ type: "pcm", data: btoa(binary), peak, seq: ++sequence });
+        if (flushed) flushed();
+      };
+      return n;
+    }
+    // Another sound (a notification, an alarm, a call) can suspend the context and mute or end
+    // the track. Every 250 ms: resume a context that isn't running, rebuild one that closed,
+    // then reopen the microphone for a track that ended or stayed muted 3 s, backing off 1, 2,
+    // 4, then every 8 s.
+    function heal() {
+      if (!running || !ctx) return;
+      if (ctx.state === "closed") {
+        if (!reopening) rebuild();
+        return;
+      }
+      if (ctx.state !== "running") {
+        ctx.resume().catch(() => {});
+        return;
+      }
+      const t = track();
+      const ended = !t || t.readyState === "ended";
+      if (!ended && !(t.muted && Date.now() - mutedAt >= 3000)) return;
+      if (reopening || Date.now() < nextReopen) return;
+      reopen();
+    }
+    // A closed context can't resume: open a new one at the same sample rate (so the recording
+    // keeps its rate) on the same microphone, or report the capture as failed.
+    async function rebuild() {
+      reopening = true;
+      const start = generation;
+      try {
+        const c = new AudioContext({ sampleRate: rate });
+        await c.resume();
+        if (start !== generation || !running) return release(null, c);
+        try { node && node.disconnect(); source && source.disconnect(); } catch (e) {}
+        if (!track() || track().readyState === "ended") {
+          const s = await navigator.mediaDevices.getUserMedia(constraints);
+          if (start !== generation || !running) return release(s, c);
+          release(stream);
+          stream = s;
+          listen(track());
+        }
+        ctx = c;
+        source = ctx.createMediaStreamSource(stream);
+        node = makeNode(ctx);
+        source.connect(node);
+        node.connect(ctx.destination);
+        mutedAt = Date.now();
+      } catch (error) {
+        if (start !== generation) return;
+        running = false;
+        if (revive) { clearInterval(revive); revive = null; }
+        post({ type: "error", message: "audio context closed: " + ((error && error.message) || String(error)) });
+      } finally {
+        reopening = false;
+      }
+    }
+    async function reopen() {
+      reopening = true;
+      const start = generation;
+      try {
+        const s = await navigator.mediaDevices.getUserMedia(constraints);
+        if (start !== generation || !running) return release(s);
+        const old = stream;
+        try { source.disconnect(); } catch (e) {}
+        stream = s;
+        source = ctx.createMediaStreamSource(s);
+        source.connect(node);
+        listen(track());
+        mutedAt = Date.now();
+        if (!track().muted) backoff = 1000;
+        release(old);
+      } catch (error) {
+      } finally {
+        reopening = false;
+        nextReopen = Date.now() + backoff;
+        backoff = Math.min(8000, backoff * 2);
+      }
+    }
+    async function afterwordStart() {
+      while (stopping) await stopping;
+      if (running) return;
+      running = true;
+      // A stop while this start waits makes it stale: it releases what it opened.
+      const start = ++generation;
+      const stale = () => start !== generation;
+      let s = null, c = null;
+      try {
+        s = await navigator.mediaDevices.getUserMedia({ audio });
+        if (stale()) return release(s);
+        c = new AudioContext();
+        await c.resume();
+        if (stale()) return release(s, c);
+        stream = s;
+        ctx = c;
+        rate = ctx.sampleRate;
+        constraints = { audio };
+        mutedAt = Date.now();
+        sequence = 0;
+        unacked = 0;
+        pending = [];
+        listen(track());
+        source = ctx.createMediaStreamSource(stream);
+        node = makeNode(ctx);
+        source.connect(node);
+        node.connect(ctx.destination);
+        revive = setInterval(heal, 250);
+        post({ type: "started", rate: ctx.sampleRate });
+      } catch (error) {
+        if (stale()) return release(s, c);
+        running = false;
+        if (s !== stream) release(s, c);
+        post({ type: "error", message: (error && (error.name + ": " + error.message)) || String(error) });
+      }
+    }
+    // The processor hands audio over 4,096 samples at a time, so at a stop it still holds the
+    // end of what was said: wait for that buffer (at most 250 ms) before releasing the microphone.
+    async function afterwordStop() {
+      generation++;
+      const wasRunning = running;
+      running = false;
+      if (revive) { clearInterval(revive); revive = null; }
+      if (flushed) flushed();
+      let done = () => {};
+      if (wasRunning) stopping = new Promise((resolve) => (done = resolve));
+      if (wasRunning && node && ctx && ctx.state === "running") {
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => flushed && flushed(), 250);
+          flushed = () => { clearTimeout(timer); flushed = null; resolve(); };
+        });
+      }
+      try { node && node.disconnect(); source && source.disconnect(); } catch (e) {}
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      if (ctx) { try { await ctx.close(); } catch (e) {} }
+      ctx = stream = source = node = constraints = null;
+      reopening = false;
+      nextReopen = 0;
+      backoff = 1000;
+      // Everything still waiting goes before "stopped", so the recording keeps its end.
+      flushPending();
+      if (wasRunning) post({ type: "stopped" });
+      if (wasRunning) stopping = null;
+      done();
+    }
+    </script>
+    """
+}
+
+/// Holds the capture weakly so the web view's user content controller doesn't retain it.
+private final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+
+    init(_ target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(controller, didReceive: message)
+    }
+}

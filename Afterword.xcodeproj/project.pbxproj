@@ -18,6 +18,10 @@
 		AF000000000000000000010A /* Assets.xcassets in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000027 /* Assets.xcassets */; };
 		AF000000000000000000010B /* Assets.xcassets in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000027 /* Assets.xcassets */; };
 		AF000000000000000000010C /* Assets.xcassets in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000027 /* Assets.xcassets */; };
+		AF000000000000000000010D /* Afterword-Keyboard.appex in Embed Foundation Extensions */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000030 /* Afterword-Keyboard.appex */; settings = { ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AF000000000000000000010E /* AfterwordCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000404 /* AfterwordCore */; };
+		AF000000000000000000010F /* AfterwordKeyboardKit in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000431 /* AfterwordKeyboardKit */; };
+		AF0000000000000000000110 /* AfterwordKeyboardKit in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000432 /* AfterwordKeyboardKit */; };
 
 		/* iPhone Sources */
 		AF0000000000000000000201 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
@@ -40,6 +44,8 @@
 		AF0000000000000000000212 /* AudioDenoiseService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000017 /* AudioDenoiseService.swift */; };
 		AF0000000000000000000213 /* SpeakerDiarizationService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000018 /* SpeakerDiarizationService.swift */; };
 		AF0000000000000000000214 /* SharedInboxService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000019 /* SharedInboxService.swift */; };
+		AF0000000000000000000215 /* PhoneDictationSessionService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000031 /* PhoneDictationSessionService.swift */; };
+		AF0000000000000000000216 /* iPhoneKeyboardSettingsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */; };
 
 		/* Watch Sources */
 		AF0000000000000000000221 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
@@ -75,6 +81,14 @@
 
 		/* Share Extension Sources */
 		AF0000000000000000000261 /* ShareViewController.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000020 /* ShareViewController.swift */; };
+
+		/* Keyboard Extension Sources */
+		AF0000000000000000000271 /* KeyboardViewController.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000028 /* KeyboardViewController.swift */; };
+		AF0000000000000000000272 /* KeyboardInputView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000029 /* KeyboardInputView.swift */; };
+		AF0000000000000000000273 /* ContainingAppOpener.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002A /* ContainingAppOpener.swift */; };
+		AF0000000000000000000274 /* KeyboardWebCapture.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002B /* KeyboardWebCapture.swift */; };
+		AF0000000000000000000275 /* KeyboardSpeechEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002C /* KeyboardSpeechEngine.swift */; };
+		AF0000000000000000000276 /* KeyboardLocalDictation.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002D /* KeyboardLocalDictation.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -91,6 +105,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = AF0000000000000000000604;
 			remoteInfo = "Afterword-Share";
+		};
+		AF0000000000000000000307 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AF0000000000000000000500 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AF0000000000000000000605;
+			remoteInfo = "Afterword-Keyboard";
 		};
 /* End PBXContainerItemProxy section */
 
@@ -109,7 +130,10 @@
 			buildActionMask = 2147483647;
 			dstPath = "";
 			dstSubfolderSpec = 13;
-			files = (AF0000000000000000000109 /* Afterword-Share.appex in Embed Foundation Extensions */,);
+			files = (
+				AF0000000000000000000109 /* Afterword-Share.appex in Embed Foundation Extensions */,
+				AF000000000000000000010D /* Afterword-Keyboard.appex in Embed Foundation Extensions */,
+			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -142,6 +166,14 @@
 		AF0000000000000000000018 /* SpeakerDiarizationService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SpeakerDiarizationService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000019 /* SharedInboxService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SharedInboxService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000020 /* ShareViewController.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ShareViewController.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000028 /* KeyboardViewController.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardViewController.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000029 /* KeyboardInputView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardInputView.swift"; sourceTree = "<group>"; };
+		AF000000000000000000002A /* ContainingAppOpener.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ContainingAppOpener.swift"; sourceTree = "<group>"; };
+		AF000000000000000000002B /* KeyboardWebCapture.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardWebCapture.swift"; sourceTree = "<group>"; };
+		AF000000000000000000002C /* KeyboardSpeechEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardSpeechEngine.swift"; sourceTree = "<group>"; };
+		AF000000000000000000002D /* KeyboardLocalDictation.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardLocalDictation.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000031 /* PhoneDictationSessionService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PhoneDictationSessionService.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "iPhoneKeyboardSettingsView.swift"; sourceTree = "<group>"; };
 
 		AF000000000000000000001A /* Signing.xcconfig */ = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Signing.xcconfig"; sourceTree = "<group>"; };
 		AF000000000000000000001B /* iPhone-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "iPhone-Info.plist"; sourceTree = "<group>"; };
@@ -152,11 +184,14 @@
 		AF0000000000000000000025 /* ShareExtension-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "ShareExtension-Info.plist"; sourceTree = "<group>"; };
 		AF0000000000000000000026 /* ShareExtension.entitlements */ = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "ShareExtension.entitlements"; sourceTree = "<group>"; };
 		AF0000000000000000000027 /* Assets.xcassets */ = { isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Assets.xcassets"; sourceTree = "<group>"; };
+		AF000000000000000000002E /* Keyboard-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Keyboard-Info.plist"; sourceTree = "<group>"; };
+		AF000000000000000000002F /* Keyboard.entitlements */ = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "Keyboard.entitlements"; sourceTree = "<group>"; };
 
 		AF0000000000000000000021 /* Afterword-iPhone.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-iPhone.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AF0000000000000000000022 /* Afterword-Watch.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-Watch.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AF0000000000000000000023 /* Afterword-Mac.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-Mac.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AF0000000000000000000024 /* Afterword-Share.appex */ = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Afterword-Share.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
+		AF0000000000000000000030 /* Afterword-Keyboard.appex */ = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Afterword-Keyboard.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -165,6 +200,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AF0000000000000000000102 /* AfterwordCore in Frameworks */,
+				AF0000000000000000000110 /* AfterwordKeyboardKit in Frameworks */,
 				AF0000000000000000000105 /* WhisperKit in Frameworks */,
 				AF0000000000000000000107 /* FluidAudio in Frameworks */,
 			);
@@ -192,6 +228,15 @@
 			files = ();
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AF0000000000000000000705 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AF000000000000000000010E /* AfterwordCore in Frameworks */,
+				AF000000000000000000010F /* AfterwordKeyboardKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -206,6 +251,8 @@
 				AF000000000000000000001F /* Mac.entitlements */,
 				AF0000000000000000000025 /* ShareExtension-Info.plist */,
 				AF0000000000000000000026 /* ShareExtension.entitlements */,
+				AF000000000000000000002E /* Keyboard-Info.plist */,
+				AF000000000000000000002F /* Keyboard.entitlements */,
 			);
 			path = Config;
 			sourceTree = "<group>";
@@ -258,6 +305,8 @@
 			isa = PBXGroup;
 			children = (
 				AF000000000000000000000D /* iPhoneRootView.swift */,
+				AF0000000000000000000031 /* PhoneDictationSessionService.swift */,
+				AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */,
 			);
 			path = iPhone;
 			sourceTree = "<group>";
@@ -278,6 +327,19 @@
 			path = ShareExtension;
 			sourceTree = "<group>";
 		};
+		AF000000000000000000080C /* Keyboard */ = {
+			isa = PBXGroup;
+			children = (
+				AF0000000000000000000028 /* KeyboardViewController.swift */,
+				AF0000000000000000000029 /* KeyboardInputView.swift */,
+				AF000000000000000000002A /* ContainingAppOpener.swift */,
+				AF000000000000000000002B /* KeyboardWebCapture.swift */,
+				AF000000000000000000002C /* KeyboardSpeechEngine.swift */,
+				AF000000000000000000002D /* KeyboardLocalDictation.swift */,
+			);
+			path = Keyboard;
+			sourceTree = "<group>";
+		};
 		AF000000000000000000080B /* Resources */ = {
 			isa = PBXGroup;
 			children = (
@@ -296,6 +358,7 @@
 				AF0000000000000000000805 /* iPhone */,
 				AF0000000000000000000806 /* Watch */,
 				AF000000000000000000080A /* ShareExtension */,
+				AF000000000000000000080C /* Keyboard */,
 				AF000000000000000000080B /* Resources */,
 			);
 			path = App;
@@ -308,6 +371,7 @@
 				AF0000000000000000000022 /* Afterword-Watch.app */,
 				AF0000000000000000000023 /* Afterword-Mac.app */,
 				AF0000000000000000000024 /* Afterword-Share.appex */,
+				AF0000000000000000000030 /* Afterword-Keyboard.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -337,10 +401,12 @@
 			dependencies = (
 				AF0000000000000000000303 /* PBXTargetDependency */,
 				AF0000000000000000000306 /* PBXTargetDependency */,
+				AF0000000000000000000308 /* PBXTargetDependency */,
 			);
 			name = "Afterword-iPhone";
 			packageProductDependencies = (
 				AF0000000000000000000401 /* AfterwordCore */,
+				AF0000000000000000000432 /* AfterwordKeyboardKit */,
 				AF0000000000000000000411 /* WhisperKit */,
 				AF0000000000000000000421 /* FluidAudio */,
 			);
@@ -400,6 +466,25 @@
 			productReference = AF0000000000000000000024 /* Afterword-Share.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		AF0000000000000000000605 /* Afterword-Keyboard */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AF0000000000000000000906 /* Build configuration list for PBXNativeTarget "Afterword-Keyboard" */;
+			buildPhases = (
+				AF0000000000000000000715 /* Sources */,
+				AF0000000000000000000705 /* Frameworks */,
+				AF0000000000000000000725 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = "Afterword-Keyboard";
+			packageProductDependencies = (
+				AF0000000000000000000404 /* AfterwordCore */,
+				AF0000000000000000000431 /* AfterwordKeyboardKit */,
+			);
+			productName = "Afterword-Keyboard";
+			productReference = AF0000000000000000000030 /* Afterword-Keyboard.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -413,6 +498,7 @@
 					AF0000000000000000000602 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.BackgroundModes = { enabled = 1; }; }; };
 					AF0000000000000000000603 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.Push = { enabled = 1; }; com.apple.iCloud = { enabled = 1; }; }; };
 					AF0000000000000000000604 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.ApplicationGroups.iOS = { enabled = 1; }; }; };
+					AF0000000000000000000605 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.ApplicationGroups.iOS = { enabled = 1; }; }; };
 				};
 			};
 			buildConfigurationList = AF0000000000000000000901 /* Build configuration list for PBXProject "Afterword" */;
@@ -423,6 +509,7 @@
 			mainGroup = AF0000000000000000000809;
 			packageReferences = (
 				AF0000000000000000000400 /* AfterwordCore */,
+				AF0000000000000000000430 /* AfterwordKeyboardKit */,
 				AF0000000000000000000410 /* XCRemoteSwiftPackageReference "argmax-oss-swift" */,
 				AF0000000000000000000420 /* XCRemoteSwiftPackageReference "FluidAudio" */,
 			);
@@ -434,6 +521,7 @@
 				AF0000000000000000000602 /* Afterword-Watch */,
 				AF0000000000000000000603 /* Afterword-Mac */,
 				AF0000000000000000000604 /* Afterword-Share */,
+				AF0000000000000000000605 /* Afterword-Keyboard */,
 			);
 		};
 /* End PBXProject section */
@@ -469,6 +557,12 @@
 			files = ();
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AF0000000000000000000725 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -496,6 +590,8 @@
 				AF0000000000000000000212 /* AudioDenoiseService.swift in Sources */,
 				AF0000000000000000000213 /* SpeakerDiarizationService.swift in Sources */,
 				AF0000000000000000000214 /* SharedInboxService.swift in Sources */,
+				AF0000000000000000000215 /* PhoneDictationSessionService.swift in Sources */,
+				AF0000000000000000000216 /* iPhoneKeyboardSettingsView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -549,6 +645,19 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AF0000000000000000000715 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AF0000000000000000000271 /* KeyboardViewController.swift in Sources */,
+				AF0000000000000000000272 /* KeyboardInputView.swift in Sources */,
+				AF0000000000000000000273 /* ContainingAppOpener.swift in Sources */,
+				AF0000000000000000000274 /* KeyboardWebCapture.swift in Sources */,
+				AF0000000000000000000275 /* KeyboardSpeechEngine.swift in Sources */,
+				AF0000000000000000000276 /* KeyboardLocalDictation.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -561,6 +670,11 @@
 			isa = PBXTargetDependency;
 			target = AF0000000000000000000604 /* Afterword-Share */;
 			targetProxy = AF0000000000000000000304 /* PBXContainerItemProxy */;
+		};
+		AF0000000000000000000308 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AF0000000000000000000605 /* Afterword-Keyboard */;
+			targetProxy = AF0000000000000000000307 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -575,6 +689,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "Afterword";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Afterword uses your microphone to record voice notes and transcribe them locally.";
 				MARKETING_VERSION = 1.0;
+				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 6.0;
 				DEBUG_INFORMATION_FORMAT = dwarf;
@@ -723,6 +838,42 @@
 			};
 			name = Release;
 		};
+		AF0000000000000000000A51 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).keyboard";
+				CODE_SIGN_ENTITLEMENTS = App/Config/Keyboard.entitlements;
+				INFOPLIST_FILE = "App/Config/Keyboard-Info.plist";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "The Afterword keyboard uses your microphone to dictate. The audio is transcribed on your iPhone and discarded right after; it never leaves the device.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "The Afterword keyboard transcribes your dictation with Apple's on-device speech recognition. The audio stays on your iPhone and is discarded after transcription.";
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				SKIP_INSTALL = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+			};
+			name = Debug;
+		};
+		AF0000000000000000000A52 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).keyboard";
+				CODE_SIGN_ENTITLEMENTS = App/Config/Keyboard.entitlements;
+				INFOPLIST_FILE = "App/Config/Keyboard-Info.plist";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "The Afterword keyboard uses your microphone to dictate. The audio is transcribed on your iPhone and discarded right after; it never leaves the device.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "The Afterword keyboard transcribes your dictation with Apple's on-device speech recognition. The audio stays on your iPhone and is discarded after transcription.";
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				SKIP_INSTALL = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -756,12 +907,22 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
+		AF0000000000000000000906 /* Build configuration list for PBXNativeTarget "Afterword-Keyboard" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AF0000000000000000000A51 /* Debug */, AF0000000000000000000A52 /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
 		AF0000000000000000000400 /* AfterwordCore */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Packages/AfterwordCore;
+		};
+		AF0000000000000000000430 /* AfterwordKeyboardKit */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/AfterwordKeyboardKit;
 		};
 /* End XCLocalSwiftPackageReference section */
 
@@ -799,6 +960,21 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AF0000000000000000000400 /* AfterwordCore */;
 			productName = AfterwordCore;
+		};
+		AF0000000000000000000404 /* AfterwordCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF0000000000000000000400 /* AfterwordCore */;
+			productName = AfterwordCore;
+		};
+		AF0000000000000000000431 /* AfterwordKeyboardKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF0000000000000000000430 /* AfterwordKeyboardKit */;
+			productName = AfterwordKeyboardKit;
+		};
+		AF0000000000000000000432 /* AfterwordKeyboardKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF0000000000000000000430 /* AfterwordKeyboardKit */;
+			productName = AfterwordKeyboardKit;
 		};
 		AF0000000000000000000411 /* WhisperKit */ = {
 			isa = XCSwiftPackageProductDependency;

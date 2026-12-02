@@ -58,6 +58,10 @@ final class AfterwordStore: ObservableObject {
 
     #if os(iOS)
     private let audioCache: AudioCacheManager
+    /// The keyboard's warm dictation session (never part of the recordings library).
+    private(set) var dictationSession: PhoneDictationSessionService?
+    /// `afterword://keyboard/setup` asked for the Keyboard settings.
+    @Published var keyboardSetupRequested = false
     #endif
 
     #if os(macOS)
@@ -157,8 +161,18 @@ final class AfterwordStore: ObservableObject {
             .store(in: &cancellables)
         // Never release the shared audio session out from under an active recording.
         playback.shouldDeactivateSessionOnStop = { [weak self] in
-            !(self?.capture.isRecording ?? false)
+            guard let self else { return true }
+            #if os(iOS)
+            // Nor out from under the keyboard's warm dictation session.
+            if self.dictationSession?.isWarm == true { return false }
+            #endif
+            return !self.capture.isRecording && !self.capture.isTransitioning
         }
+        #if os(iOS)
+        playback.onWillActivatePlayback = { [weak self] in
+            self?.dictationSession?.yieldToPlayback()
+        }
+        #endif
         #endif
         settings.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
@@ -308,6 +322,45 @@ final class AfterwordStore: ObservableObject {
         }
         #endif
 
+        #if os(iOS)
+        if !Self.isDemoMode {
+            let session = PhoneDictationSessionService(
+                log: log,
+                // Starting or stopping counts as recording: the session is changing hands.
+                isRecordingLibraryAudio: { [weak self] in
+                    guard let self else { return false }
+                    return self.capture.isRecording || self.capture.isTransitioning
+                },
+                isPlayingLibraryAudio: { [weak self] in self?.playback.isPlaying ?? false },
+                parakeetVariant: { [weak self] in
+                    self?.settings.effectiveParakeetModelVariant ?? ParakeetModelCatalog.recommendedCompactDefault
+                },
+                installedParakeetVariants: { [weak self] in self?.transcription?.installedParakeetVariants ?? [] },
+                transcribeWithParakeet: { [weak self] url, locale, variant in
+                    guard let coordinator = self?.transcription else {
+                        throw TranscriptionCoordinator.WarmDictationError.modelNotInstalled
+                    }
+                    return try await coordinator.transcribeWarmDictationWithParakeet(audioURL: url, locale: locale, variant: variant)
+                },
+                // The warm session never opens the microphone under library playback.
+                onWillStartWarmSession: { [weak self] in
+                    guard let playback = self?.playback, playback.isPlaying else { return }
+                    playback.stop()
+                }
+            )
+            session.objectWillChange
+                .sink { [weak self] _ in self?.objectWillChange.send() }
+                .store(in: &cancellables)
+            session.activate()
+            dictationSession = session
+            // Backstop for any capture path that doesn't go through `startRecording`.
+            capture.$isRecording
+                .filter { $0 }
+                .sink { [weak self] _ in self?.dictationSession?.yieldToRecording() }
+                .store(in: &cancellables)
+        }
+        #endif
+
         #if os(macOS)
         // An always-on hub rarely relaunches or re-activates its window: check 30-day Trash expiry hourly
         // (the purge itself is throttled to once per 24 h and only runs after a fresh CloudKit fetch).
@@ -436,6 +489,10 @@ final class AfterwordStore: ObservableObject {
         // and invalidate any playback request still waiting on a download.
         playbackRequestGeneration += 1
         playback.stop()
+        #endif
+        #if os(iOS)
+        // A real recording always wins the microphone over keyboard dictation.
+        dictationSession?.yieldToRecording()
         #endif
         _ = await capture.startRecording(continuationOf: continuationOf)
     }
@@ -628,6 +685,14 @@ final class AfterwordStore: ObservableObject {
             return
         }
 
+        #if os(iOS)
+        // Playback takes the audio session as `.playback`: the keyboard's warm session gives
+        // the microphone back first (a dictation under way is still transcribed).
+        // Every start does, switching recordings included; only pausing the recording that's
+        // playing leaves the session alone.
+        let pausesPlayback = seekToMilliseconds == nil && playback.isPlaying && playback.loadedRecordingID == target.id
+        if !pausesPlayback { dictationSession?.yieldToPlayback() }
+        #endif
         if let ms = seekToMilliseconds {
             playback.seek(
                 toMilliseconds: ms,
@@ -1061,6 +1126,16 @@ final class AfterwordStore: ObservableObject {
         if url.host?.lowercased() == "import-shared" {
             startServices()
             await ingestSharedInboxIfNeeded()
+        } else if let request = KeyboardLaunchRequest(url: url) {
+            startServices()
+            switch request {
+            case .setup:
+                keyboardSetupRequested = true
+            case .home:
+                break
+            case .startSession, .startRecording:
+                dictationSession?.handle(request)
+            }
         } else {
             log.info("Ignoring unsupported Afterword URL \(url.absoluteString)")
         }

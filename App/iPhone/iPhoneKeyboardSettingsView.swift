@@ -1,0 +1,540 @@
+#if os(iOS)
+import AfterwordCore
+import AfterwordKeyboardKit
+import AVFAudio
+import Combine
+import SwiftUI
+import UIKit
+
+private let keyboardTint = Color(uiColor: UIColor { traits in
+    traits.userInterfaceStyle == .dark
+        ? UIColor(red: 0.34, green: 0.85, blue: 0.80, alpha: 1.0)
+        : UIColor(red: 0.03, green: 0.45, blue: 0.42, alpha: 1.0)
+})
+private let keyboardRecordTint = Color(red: 0.78, green: 0.14, blue: 0.20)
+
+/// The keyboard's preferences as the app edits them. Each edit is one targeted change applied
+/// to the App Group bridge's current preferences under its cross-process lock
+/// (`KeyboardBridge.updatePreferences`), never a copy written back over them, so a word the
+/// keyboard added meanwhile survives. A Darwin notification tells a keyboard on screen (and the
+/// warm session), and the keyboard's own changes come back the same way.
+@MainActor
+final class KeyboardSettingsModel: ObservableObject {
+    @Published private(set) var preferences: KeyboardPreferences
+    let bridge: KeyboardBridge?
+    private var observer: KeyboardBridgeSignalObserver?
+
+    init(bridge: KeyboardBridge?) {
+        self.bridge = bridge
+        preferences = bridge?.preferences ?? .default
+        observer = bridge.map { _ in
+            KeyboardBridgeSignalObserver(.preferences) { [weak self] in
+                MainActor.assumeIsolated { self?.reload() }
+            }
+        }
+    }
+
+    func reload() {
+        guard let stored = bridge?.preferences, stored != preferences else { return }
+        preferences = stored
+    }
+
+    /// A binding that writes only its own field.
+    func binding<Value: Equatable>(_ keyPath: WritableKeyPath<KeyboardPreferences, Value>) -> Binding<Value> {
+        Binding(
+            get: { self.preferences[keyPath: keyPath] },
+            set: { value in
+                guard self.preferences[keyPath: keyPath] != value else { return }
+                self.update { $0[keyPath: keyPath] = value }
+            }
+        )
+    }
+
+    func addTerm(_ term: String) {
+        update { _ = $0.addTerm(term) }
+    }
+
+    func removeTerms(_ terms: [String]) {
+        update { $0.removeTerms(terms) }
+    }
+
+    func addReplacement(_ replacement: DictationReplacement) {
+        update { _ = $0.addReplacement(replacement) }
+    }
+
+    func removeReplacements(ids: Set<UUID>) {
+        update { $0.removeReplacements(ids: ids) }
+    }
+
+    /// Applies `change` to the stored preferences (or, with no App Group, to the local copy).
+    func update(_ change: (inout KeyboardPreferences) -> Void) {
+        guard let bridge else {
+            change(&preferences)
+            KeyboardKitPreferences.applyTypingSettings(preferences)
+            return
+        }
+        let stored = bridge.updatePreferences(change)
+        KeyboardKitPreferences.applyTypingSettings(stored)
+        if stored != preferences { preferences = stored }
+        KeyboardBridgeSignal.preferences.post()
+    }
+}
+
+/// Settings › Keyboard: setup checklist, dictation capture and warm session, engine, default
+/// style, personal dictionary and replacements, typing switches, and the Keyboard Sandbox.
+struct iPhoneKeyboardSettingsView: View {
+    @ObservedObject var store: AfterwordStore
+    @StateObject private var model: KeyboardSettingsModel
+    @State private var newTerm = ""
+    @State private var newFrom = ""
+    @State private var newTo = ""
+    @State private var microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
+    @State private var now = Date()
+    private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    init(store: AfterwordStore) {
+        self.store = store
+        _model = StateObject(wrappedValue: KeyboardSettingsModel(
+            bridge: store.dictationSession?.bridge ?? KeyboardBridge.shared()
+        ))
+    }
+
+    private var fullAccessReport: KeyboardBridge.FullAccessReport? {
+        model.bridge?.fullAccessReport
+    }
+
+    var body: some View {
+        Form {
+            setupSection
+            dictationSection
+            styleSection
+            dictionarySection
+            replacementsSection
+            typingSection
+            Section {
+                NavigationLink {
+                    KeyboardSandboxView(store: store)
+                } label: {
+                    Label("Try Keyboard Sandbox", systemImage: "keyboard")
+                }
+            } footer: {
+                Text("Type, swipe and dictate with the live keyboard without switching keyboards.")
+            }
+        }
+        .navigationTitle("Keyboard")
+        .navigationBarTitleDisplayMode(.inline)
+        .tint(keyboardTint)
+        .onAppear { model.reload() }
+        .onReceive(clock) { now = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            model.reload()
+            microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
+        }
+    }
+
+    // MARK: - Setup
+
+    private var setupSection: some View {
+        Section {
+            checklistRow(
+                "Add the Afterword keyboard",
+                detail: "Settings › General › Keyboard › Keyboards › Add New Keyboard › Afterword",
+                done: fullAccessReport != nil
+            )
+            checklistRow(
+                "Allow Full Access",
+                detail: fullAccessDetail,
+                done: fullAccessReport?.isOn == true
+            )
+            checklistRow(
+                "Allow the microphone",
+                detail: "Afterword asks the first time you dictate.",
+                done: microphoneGranted
+            )
+            Button("Open Settings", systemImage: "gear") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            if model.bridge == nil {
+                Label("The App Group isn't available, so settings can't reach the keyboard.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .font(.footnote)
+            }
+        } header: {
+            Text("Setup")
+        } footer: {
+            Text("The keyboard reports its setup each time it's shown in another app. Without Full Access it can't report at all, so if you turn Full Access off later, this list keeps showing the last report until the keyboard is shown with it on again.")
+        }
+    }
+
+    private var fullAccessDetail: String {
+        let purpose = "Needed for dictation and shared settings. Typing works without it."
+        guard let report = fullAccessReport, report.isOn else { return purpose }
+        let reported = Date(timeIntervalSince1970: report.at).formatted(.relative(presentation: .named))
+        return "\(purpose) Last reported on \(reported)."
+    }
+
+    private func checklistRow(_ title: String, detail: String, done: Bool) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(done ? keyboardTint : .secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(detail).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(done ? "Done" : "Not done")
+    }
+
+    // MARK: - Dictation
+
+    private var dictationSection: some View {
+        Section {
+            Picker("Capture Mode", selection: model.binding(\.captureMode)) {
+                ForEach(KeyboardCaptureMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            Picker("Keep Warm", selection: model.binding(\.warmDuration)) {
+                ForEach(WarmSessionDuration.allCases) { duration in
+                    Text(duration.title).tag(duration)
+                }
+            }
+            HStack {
+                warmStatusBadge
+                Spacer()
+                if store.dictationSession?.isWarm == true {
+                    Button("Stop", systemImage: "stop.fill") {
+                        store.dictationSession?.stopWarmSession(reason: "stopped in Settings")
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    Button("Start", systemImage: "mic.fill") {
+                        Task { await store.dictationSession?.startWarmSession(keepWarm: true) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(store.dictationSession == nil || store.capture.isRecording)
+                }
+            }
+            Picker("Engine", selection: model.binding(\.warmEngine)) {
+                ForEach(WarmSessionEngine.allCases) { engine in
+                    Text(engine.displayName).tag(engine)
+                }
+            }
+        } header: {
+            Text("Dictation")
+        } footer: {
+            Text("Automatic dictates inside the keyboard on iOS 26 and later, and uses the warm session otherwise. The warm session keeps Afterword's microphone open in the background so the Dictate key starts instantly; dictation audio is transcribed on this iPhone and deleted, never saved as a recording or synced.")
+        }
+    }
+
+    private var warmStatusBadge: some View {
+        let session = store.dictationSession
+        let state = session?.state ?? .offline
+        let title: String
+        let symbol: String
+        let tint: Color
+        switch state {
+        case .offline:
+            (title, symbol, tint) = ("Off", "mic.slash", .secondary)
+        case .ready:
+            let remaining = max(0, (session?.expiresAt ?? now).timeIntervalSince(now))
+            let minutes = Int(remaining / 60), seconds = Int(remaining) % 60
+            (title, symbol, tint) = (String(format: "Warm · %d:%02d", minutes, seconds), "mic.fill", keyboardTint)
+        case .starting:
+            (title, symbol, tint) = ("Starting…", "mic.fill", keyboardTint)
+        case .recording:
+            (title, symbol, tint) = ("Dictating", "waveform", keyboardRecordTint)
+        case .transcribing:
+            (title, symbol, tint) = ("Transcribing…", "text.bubble", keyboardTint)
+        case .failed:
+            (title, symbol, tint) = (session?.lastMessage ?? "Failed", "exclamationmark.triangle", .orange)
+        }
+        return Label(title, systemImage: symbol)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(tint)
+            .accessibilityLabel("Warm session: \(title)")
+    }
+
+    private var styleSection: some View {
+        Section {
+            Picker("Default Style", selection: model.binding(\.style)) {
+                ForEach(DictationStyle.allCases) { style in
+                    Text(style.displayName).tag(style)
+                }
+            }
+        } footer: {
+            Text(model.preferences.style.shortDescription)
+        }
+    }
+
+    // MARK: - Personal dictionary
+
+    private var dictionarySection: some View {
+        Section {
+            ForEach(Array(model.preferences.vocabulary.terms.enumerated()), id: \.offset) { _, term in
+                Text(term)
+            }
+            .onDelete { offsets in
+                let terms = model.preferences.vocabulary.terms
+                model.removeTerms(offsets.compactMap { terms.indices.contains($0) ? terms[$0] : nil })
+            }
+            HStack {
+                TextField("Add a word or name", text: $newTerm)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onSubmit(addTerm)
+                Button("Add", action: addTerm)
+                    .disabled(newTerm.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        } header: {
+            Text("Personal Dictionary")
+        } footer: {
+            Text("Never autocorrected, offered while typing, and spelled exactly in dictation.")
+        }
+    }
+
+    private func addTerm() {
+        let term = newTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return }
+        model.addTerm(term)
+        newTerm = ""
+    }
+
+    private var replacementsSection: some View {
+        Section {
+            ForEach(model.preferences.vocabulary.replacements) { replacement in
+                LabeledContent(replacement.from) {
+                    Text(replacement.to).foregroundStyle(.secondary)
+                }
+            }
+            .onDelete { offsets in
+                let replacements = model.preferences.vocabulary.replacements
+                model.removeReplacements(ids: Set(offsets.compactMap { replacements.indices.contains($0) ? replacements[$0].id : nil }))
+            }
+            VStack(spacing: 8) {
+                TextField("When I say…", text: $newFrom)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("Type…", text: $newTo)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if DictationReplacement(from: newFrom, to: newTo).isTooLong {
+                    Text("Use \(DictationVocabulary.maxReplacementWords) words or fewer; longer phrases are never matched.")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button("Add Replacement", action: addReplacement)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .disabled(!Self.canAdd(DictationReplacement(from: newFrom, to: newTo)))
+            }
+        } header: {
+            Text("Replacements")
+        } footer: {
+            Text("Whole words, any capitalization, applied to every dictation.")
+        }
+    }
+
+    private func addReplacement() {
+        let replacement = DictationReplacement(
+            from: newFrom.trimmingCharacters(in: .whitespacesAndNewlines),
+            to: newTo.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        guard Self.canAdd(replacement) else { return }
+        model.addReplacement(replacement)
+        newFrom = ""
+        newTo = ""
+    }
+
+    private static func canAdd(_ replacement: DictationReplacement) -> Bool {
+        replacement.isUsable && !replacement.isTooLong
+    }
+
+    // MARK: - Typing
+
+    private var typingSection: some View {
+        Section("Typing") {
+            Toggle("Autocorrect", isOn: model.binding(\.autocorrect))
+            Toggle("Swipe Typing", isOn: model.binding(\.swipeTyping))
+            Toggle("Haptics", isOn: model.binding(\.haptics))
+            Toggle("Auto-Capitalization", isOn: model.binding(\.autoCapitalization))
+        }
+    }
+}
+
+// MARK: - Keyboard Sandbox
+
+/// The live Afterword keyboard inside the app, typing into a buffer, next to a native text field
+/// for comparison. Dictation goes through the same App Group bridge and warm session the
+/// keyboard extension uses.
+private struct KeyboardSandboxView: View {
+    @ObservedObject var store: AfterwordStore
+    @StateObject private var sandbox = KeyboardSandboxModel()
+    @State private var nativeText = ""
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section("Native Text Field") {
+                    TextField("Type with the system keyboard", text: $nativeText, axis: .vertical)
+                        .lineLimit(2...4)
+                }
+                Section {
+                    Text(sandbox.buffer.text.isEmpty ? "Type below…" : sandbox.buffer.text)
+                        .foregroundStyle(sandbox.buffer.text.isEmpty ? .secondary : .primary)
+                        .frame(maxWidth: .infinity, minHeight: 88, alignment: .topLeading)
+                        .textSelection(.enabled)
+                    Button("Clear", systemImage: "xmark.circle") { sandbox.buffer.replace(with: "") }
+                        .disabled(sandbox.buffer.text.isEmpty)
+                } header: {
+                    Text("Afterword Keyboard")
+                } footer: {
+                    if let message = sandbox.message {
+                        Text(message)
+                    }
+                }
+            }
+            AfterwordKeyboardSandboxView(host: sandbox.host)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .navigationTitle("Keyboard Sandbox")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { sandbox.attach(session: store.dictationSession) }
+        .onDisappear { sandbox.detach() }
+    }
+}
+
+/// Drives the Sandbox's keyboard: typing goes into `buffer`; Dictate sends the warm session a
+/// command over the bridge and types its result, exactly as the keyboard extension does.
+@MainActor
+private final class KeyboardSandboxModel: ObservableObject {
+    let buffer = KeyboardTextBuffer()
+    let dictation = KeyboardDictationModel()
+    let host: AfterwordKeyboardHost
+    @Published var message: String?
+    private weak var session: PhoneDictationSessionService?
+    private var jobID: String?
+    private var startSent = false
+    private var progress = WarmJobProgress()
+    private var cancellables: Set<AnyCancellable> = []
+
+    init() {
+        host = AfterwordKeyboardHost(buffer: buffer, model: dictation)
+        host.allowsHaptics = { KeyboardKitPreferences.current.haptics }
+        buffer.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        dictation.hasFullAccess = true
+        dictation.isWarmAvailable = true
+        dictation.style = KeyboardKitPreferences.current.style
+        dictation.onDictateTap = { [weak self] in self?.startDictation() }
+        dictation.onLocalDictateTap = { [weak self] in self?.startDictation() }
+        dictation.onOpenAppToDictate = { [weak self] in self?.startDictation() }
+        dictation.onStopTap = { [weak self] in self?.stopOrAbort() }
+        dictation.onCancelTap = { [weak self] in
+            self?.cancelDictation()
+        }
+        dictation.onStyleSelected = { [weak self] style in self?.dictation.style = style }
+        dictation.onOpenURL = { _ in }
+    }
+
+    func attach(session: PhoneDictationSessionService?) {
+        self.session = session
+        host.syncSettings()
+        session?.$state
+            .receive(on: RunLoop.main)
+            .sink { [weak self] state in self?.sessionChanged(state) }
+            .store(in: &cancellables)
+    }
+
+    func detach() {
+        cancelDictation()
+    }
+
+    private func startDictation() {
+        guard let session, let bridge = session.bridge else {
+            message = "Dictation needs the App Group; typing still works."
+            return
+        }
+        guard jobID == nil else { return }
+        message = nil
+        let job = UUID().uuidString
+        jobID = job
+        startSent = false
+        progress = WarmJobProgress()
+        dictation.stagePhase = .starting
+        Task { [weak self] in
+            if !session.isWarm {
+                guard await session.startWarmSession(keepWarm: true, jobID: job) else {
+                    guard let self, self.jobID == job else { return }
+                    self.jobID = nil
+                    self.startSent = false
+                    self.dictation.stagePhase = .idle
+                    self.message = session.lastMessage ?? "Couldn't open the microphone."
+                    return
+                }
+            }
+            guard let self, self.jobID == job else { return }
+            self.startSent = true
+            bridge.send(.start, jobID: job, style: self.dictation.style, document: self.buffer.documentIdentifier)
+            KeyboardBridgeSignal.command.post()
+        }
+    }
+
+    private func stopOrAbort() {
+        guard jobID != nil else { return }
+        if !startSent {
+            // Released before cold startup sent `.start`: abort cleanly so we don't send Stop ahead of Start.
+            jobID = nil
+            dictation.stagePhase = .idle
+            return
+        }
+        send(.stop)
+    }
+
+    private func cancelDictation() {
+        if startSent, jobID != nil { send(.cancel) }
+        jobID = nil
+        startSent = false
+        dictation.stagePhase = .idle
+    }
+
+    private func send(_ kind: KeyboardCommandKind) {
+        guard let job = jobID, let bridge = session?.bridge else { return }
+        bridge.send(kind, jobID: job, style: dictation.style)
+        KeyboardBridgeSignal.command.post()
+    }
+
+    private func sessionChanged(_ state: KeyboardDictationState) {
+        guard let job = jobID else { return }
+        switch state {
+        case .starting: dictation.stagePhase = .starting
+        case .recording: dictation.stagePhase = .recording
+        case .transcribing: dictation.stagePhase = .transcribing
+        case .ready, .offline, .failed: break
+        }
+        // The session's idle `.ready` before this job begins is not its end.
+        switch progress.observe(state) {
+        case nil:
+            return
+        case .finished:
+            jobID = nil
+            startSent = false
+            dictation.stagePhase = .idle
+            if let bridge = session?.bridge, let result = bridge.pendingResult(), result.jobID == job,
+               bridge.claimResult(result.id) {
+                host.insertDictation(result.text, style: result.style)
+            }
+        case .failed:
+            jobID = nil
+            startSent = false
+            message = session?.lastMessage
+            dictation.stagePhase = .idle
+        }
+    }
+}
+#endif

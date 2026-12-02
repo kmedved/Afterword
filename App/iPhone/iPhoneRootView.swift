@@ -20,6 +20,7 @@ struct iPhoneRootView: View {
     @ObservedObject var store: AfterwordStore
     @State private var showsTrash = false
     @State private var showsSettings = false
+    @State private var showsKeyboardSetup = false
     @State private var showsAudioImporter = false
     @State private var showingPhotosPicker = false
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -173,8 +174,30 @@ struct iPhoneRootView: View {
             .navigationDestination(for: UUID.self) { id in
                 PhoneRecordingDetail(store: store, id: id)
             }
-            .sheet(isPresented: $showsSettings) {
+            .sheet(isPresented: $showsSettings, onDismiss: {
+                // Keyboard setup asked for while Settings was open shows once it's gone.
+                if store.keyboardSetupRequested { showsKeyboardSetup = true }
+            }) {
                 PhoneSettingsView(store: store)
+            }
+            .sheet(isPresented: $showsKeyboardSetup, onDismiss: { store.keyboardSetupRequested = false }) {
+                NavigationStack {
+                    iPhoneKeyboardSettingsView(store: store)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showsKeyboardSetup = false }
+                            }
+                        }
+                }
+            }
+            .onChange(of: store.keyboardSetupRequested, initial: true) { _, requested in
+                guard requested, !showsKeyboardSetup else { return }
+                // Only one sheet shows at a time: Settings steps aside for keyboard setup.
+                if showsSettings {
+                    showsSettings = false
+                } else {
+                    showsKeyboardSetup = true
+                }
             }
             .confirmationDialog("Resume iCloud Sync?", isPresented: $confirmsResumeSync, titleVisibility: .visible) {
                 Button("Resume and Re-upload Library") {
@@ -1731,6 +1754,16 @@ private struct PhoneSettingsView: View {
                     Button("Cancel", role: .cancel) {}
                 } message: {
                     Text("Afterword will recreate its iCloud storage and upload this iPhone's recordings and transcripts again.")
+                }
+
+                Section {
+                    NavigationLink {
+                        iPhoneKeyboardSettingsView(store: store)
+                    } label: {
+                        Label("Keyboard", systemImage: "keyboard")
+                    }
+                } footer: {
+                    Text("Afterword's QWERTY keyboard with on-device dictation.")
                 }
 
                 Section("Apple Watch") {

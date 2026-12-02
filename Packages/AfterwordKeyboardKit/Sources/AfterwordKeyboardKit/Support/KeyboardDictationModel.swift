@@ -1,0 +1,132 @@
+import AfterwordCore
+import Combine
+import Foundation
+
+/// Why a Dictate tap can't dictate where you are: one line in the strip, with an action button
+/// (Open Afterword / Warm Session) and ✕.
+public enum KeyboardDictationBlock: Equatable, Sendable {
+    /// Less memory left than a dictation needs (`KeyboardMemoryGuard`).
+    case memory
+    /// Apple Speech's on-device model for the language has to be downloaded by Afterword first.
+    case speechModel
+    /// In-keyboard capture failed; the warm session can take it.
+    case captureUnavailable(String)
+
+    public var line: String {
+        switch self {
+        case .memory: KeyboardMemoryGuard.insufficientMessage
+        case .speechModel: "Open Afterword to download the speech model"
+        case .captureUnavailable(let reason): reason
+        }
+    }
+
+    public var buttonTitle: String {
+        switch self {
+        case .memory: "Warm Session"
+        case .speechModel, .captureUnavailable: "Open Afterword"
+        }
+    }
+}
+
+/// Which dictation starts when a finger lands on the Dictate key.
+public enum KeyboardDictationTapRoute: Equatable, Sendable {
+    /// Full Access is off: the strip says so, with Open Setup.
+    case setUp
+    /// The containing app's warm session takes the dictation.
+    case warm
+    /// In-keyboard dictation (iOS 26+).
+    case inKeyboard
+    /// Neither: open Afterword (warm session) or show why (`dictationBlock`).
+    case opensApp
+}
+
+/// Dictation state the full keyboard shows (Dictate key, recording strip, notices) and the
+/// callbacks it fires. The host (the keyboard extension's controller, or the app's Keyboard
+/// Sandbox) owns one, drives its published state, and handles the callbacks.
+@MainActor
+public final class KeyboardDictationModel: ObservableObject {
+    public enum StagePhase: Equatable, Sendable {
+        case idle
+        case starting
+        case recording
+        case transcribing
+        case failed
+    }
+
+    @Published public var hasFullAccess = true
+    @Published public var needsGlobeKey = true
+    @Published public var stagePhase: StagePhase = .idle
+    @Published public var style: DictationStyle = .polished
+    /// A warm session in Afterword is live: the Dictate key shows its teal core.
+    @Published public var isWarmAvailable = false
+    /// In-keyboard dictation can take a tap now (iOS 26+, Automatic capture mode).
+    @Published public var canDictateInKeyboard = false
+    /// A short failure shown in the strip's status slot.
+    @Published public var failureMessage: String?
+    @Published public var dictationBlock: KeyboardDictationBlock?
+    /// A finished dictation that didn't go in by itself, offered as Paste in the strip.
+    @Published public var offeredDictation: String?
+    /// Input loudness in dBFS while recording (about -62 silent).
+    public var liveLoudnessDB: Float = -62
+
+    /// The finger landed on the Dictate key (wall clock), before it is a tap, hold, or slide:
+    /// in-keyboard capture arms here so the first words aren't lost.
+    public var onDictateKeyPress: ((TimeInterval) -> Void)?
+    /// That press became a slide (the style menu) or was cancelled.
+    public var onDictateKeyAbandon: (() -> Void)?
+    /// Dictation through the warm session.
+    public var onDictateTap: (() -> Void)?
+    /// Dictation inside the keyboard.
+    public var onLocalDictateTap: (() -> Void)?
+    /// Neither path can take it: open Afterword.
+    public var onOpenAppToDictate: (() -> Void)?
+    public var onStopTap: (() -> Void)?
+    public var onCancelTap: (() -> Void)?
+    public var onStyleSelected: ((DictationStyle) -> Void)?
+    public var onOpenURL: ((URL) -> Void)?
+    public var onPasteDictation: (() -> Void)?
+    /// The strip's dictation-block button (Open Afterword / Warm Session).
+    public var onDictationBlockAction: ((KeyboardDictationBlock) -> Void)?
+
+    public init() {}
+
+    /// The single precedence table for a Dictate tap.
+    public var route: KeyboardDictationTapRoute {
+        guard hasFullAccess else { return .setUp }
+        if isWarmAvailable { return .warm }
+        if canDictateInKeyboard { return .inKeyboard }
+        return .opensApp
+    }
+
+    /// The Dictate key wears the warm core while the warm session takes taps.
+    var dictatesThroughApp: Bool { route == .warm }
+
+    /// A tap opens Afterword to record there.
+    var dictationTapOpensApp: Bool { route == .opensApp }
+
+    var recordingPhase: RecordingPhase {
+        switch stagePhase {
+        case .idle: .idle
+        case .starting: .starting
+        case .recording: .recording
+        case .transcribing: .processing
+        case .failed: .failed
+        }
+    }
+
+    func dictateWhereUnavailable() {
+        if dictationBlock == nil {
+            onOpenAppToDictate?()
+        }
+    }
+
+    public func dismissDictationBlock() {
+        dictationBlock = nil
+    }
+
+    func performDictationBlockAction() {
+        guard let block = dictationBlock else { return }
+        dictationBlock = nil
+        onDictationBlockAction?(block)
+    }
+}

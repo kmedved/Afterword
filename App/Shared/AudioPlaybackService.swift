@@ -27,6 +27,10 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
     /// so pausing or stopping playback never deactivates it underneath that component.
     var shouldDeactivateSessionOnStop: @MainActor () -> Bool = { true }
 
+    /// Called right before playback activates `.playback` on the shared `AVAudioSession` (including
+    /// loading to scrub or resuming after an interruption), so a warm dictation session yields first.
+    var onWillActivatePlayback: @MainActor () -> Void = {}
+
     init(log: AppLog) {
         self.log = log
         super.init()
@@ -67,6 +71,7 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
         stop()
         #if os(iOS)
+        onWillActivatePlayback()
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .spokenAudio)
         try session.setActive(true)
@@ -110,6 +115,7 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
     func play() {
         guard let player else { return }
         #if os(iOS)
+        onWillActivatePlayback()
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio)
