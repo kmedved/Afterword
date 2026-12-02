@@ -20,9 +20,6 @@ final class KeyboardViewController: UIInputViewController {
     private var pollTimer: Timer?
     private var pollInterval: TimeInterval = 0
     private var isShown = false
-    /// Set on the run-loop turn after `viewDidAppear`, once UIKit has finished establishing
-    /// the host connection so `needsInputModeSwitchKey` never logs an early-query warning.
-    private var hasAppeared = false
     private var cachedBridge: KeyboardBridge?
     private var preferences = KeyboardPreferences.default
     /// In-keyboard dictation failed to capture, or Apple Speech's model needs Afterword: the warm
@@ -116,7 +113,6 @@ final class KeyboardViewController: UIInputViewController {
         reportFullAccess(force: true)
         reloadPreferences()
         model.style = preferences.style
-        if hasAppeared { syncGlobeKey() }
         host?.prepareForField()
         checkSpeechAssets()
         syncDictation()
@@ -160,7 +156,6 @@ final class KeyboardViewController: UIInputViewController {
         host?.keyboardDidAppear()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isShown else { return }
-            self.hasAppeared = true
             self.syncGlobeKey()
         }
         // UIKit invokes this completion on com.apple.TextInput.lexicon-request (not main);
