@@ -218,13 +218,11 @@ final class KeyboardViewController: UIInputViewController {
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        if hasAppeared { syncGlobeKey() }
         host?.textDidChange()
     }
 
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
-        if hasAppeared { syncGlobeKey() }
         host?.textDidChange()
     }
 

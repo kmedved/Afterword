@@ -430,10 +430,9 @@ actor ParakeetModelStore {
             }
             for (relativePath, expectedSize) in manifest.files {
                 let fileURL = directory.appendingPathComponent(relativePath, isDirectory: false)
-                guard let actualSize = regularNonEmptyFileSize(at: fileURL) else {
-                    return false
-                }
-                if expectedSize > 0, actualSize != expectedSize {
+                guard expectedSize > 0,
+                      let actualSize = regularNonEmptyFileSize(at: fileURL),
+                      actualSize == expectedSize else {
                     return false
                 }
             }

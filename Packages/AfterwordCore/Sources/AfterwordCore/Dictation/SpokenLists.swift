@@ -260,6 +260,8 @@ enum SpokenLists {
         let markers: [Marker]
         /// Marker positions by family and value, ascending.
         let positions: [Family: [Int: [Int]]]
+        /// For each marker index, the next strictly-later value-1 marker in the same family (O(1) lookup).
+        let nextStartAfter: [Int?]
         /// Bullet marker positions, ascending.
         let bullets: [Int]
         /// Words among the first `i` tokens.
@@ -281,6 +283,18 @@ enum SpokenLists {
             }
             self.positions = positions
             self.bullets = bullets
+            var nextStart = Array<Int?>(repeating: nil, count: markers.count)
+            var lastStartByFamily: [Family: Int] = [:]
+            for idx in markers.indices.reversed() {
+                let marker = markers[idx]
+                if marker.family != .bullet {
+                    nextStart[idx] = lastStartByFamily[marker.family]
+                    if marker.value == 1 {
+                        lastStartByFamily[marker.family] = idx
+                    }
+                }
+            }
+            self.nextStartAfter = nextStart
             var prefix = [0]
             prefix.reserveCapacity(words.tokens.count + 1)
             for token in words.tokens { prefix.append(prefix[prefix.count - 1] + (token.isWord ? 1 : 0)) }
@@ -312,7 +326,7 @@ enum SpokenLists {
             var run = [first]
             var current = position
             while true {
-                let nextStart = next(first.family, value: 1, after: current)
+                let nextStart = nextStartAfter[current]
                 var following = next(first.family, value: run.count + 1, after: current)
                 var finale = run.count >= 2 ? next(first.family, value: 0, after: current) : nil
                 if let nextStart {

@@ -352,7 +352,7 @@ final class PhoneDictationSessionService: ObservableObject {
 
     private func openEngine() async throws {
         let openGen = audioSessionGeneration.bump()
-        try await Self.activateAudioSession()
+        try await Self.activateAudioSession(expectedGeneration: openGen, generation: audioSessionGeneration)
         // Recording, playback, or another start may have taken the audio session while `setActive` ran.
         guard audioSessionGeneration.current() == openGen,
               !isRecordingLibraryAudio(),
@@ -391,9 +391,18 @@ final class PhoneDictationSessionService: ObservableObject {
         observeAudioSession()
     }
 
-    private nonisolated static func activateAudioSession() async throws {
-        try await withCheckedThrowingContinuation { continuation in
+    private nonisolated static func activateAudioSession(
+        expectedGeneration: UInt64,
+        generation: AudioSessionGeneration
+    ) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             audioSessionQueue.async {
+                // If library recording, playback, or another start already claimed the session while
+                // this activation was queued, never overwrite their category or active state.
+                guard generation.current() == expectedGeneration else {
+                    continuation.resume(throwing: CocoaError(.userCancelled))
+                    return
+                }
                 do {
                     let session = AVAudioSession.sharedInstance()
                     try session.setCategory(
@@ -401,6 +410,10 @@ final class PhoneDictationSessionService: ObservableObject {
                         mode: .default,
                         options: [.mixWithOthers, .allowBluetoothHFP, .defaultToSpeaker]
                     )
+                    guard generation.current() == expectedGeneration else {
+                        continuation.resume(throwing: CocoaError(.userCancelled))
+                        return
+                    }
                     try session.setActive(true)
                     continuation.resume()
                 } catch {
