@@ -130,7 +130,7 @@ struct TranscriptionEngineTests {
         #expect(ParakeetModelCatalog.preset(for: ParakeetModelCatalog.recommendedMacDefault)?.displayName == "Parakeet TDT v3 (Multilingual)")
         #expect(ParakeetModelCatalog.preset(for: ParakeetModelCatalog.recommendedCompactDefault)?.displayName == "Parakeet Redux (Compact)")
         #expect(ParakeetModelCatalog.shortName(for: "parakeet-redux") == "Redux")
-        #expect(ParakeetModelCatalog.presets.count == 4)
+        #expect(ParakeetModelCatalog.presets.count == 5)
         #expect(ParakeetModelCatalog.displayName(for: "unknown-parakeet") == "unknown-parakeet")
 
         #expect(ParakeetModelCatalog.supportsLocale(nil, for: "parakeet-tdt-v3"))

@@ -1,5 +1,6 @@
 #if !os(watchOS)
 import AfterwordCore
+@preconcurrency import CoreML
 import FluidAudio
 import Foundation
 
@@ -54,8 +55,35 @@ actor ParakeetModelStore {
         try? excludedURL.setResourceValues(values)
     }
 
+    private static let fluidSpeechProRepoID = "FluidVoice-Labs/fluid-speech-pro-coreml"
+    private static let fluidSpeechProFolderName = "fluid-speech-pro-coreml"
+    private static let fluidSpeechProRequiredEntries: [String] = [
+        "Preprocessor.mlmodelc",
+        "Encoder.mlmodelc",
+        "Decoder.mlmodelc",
+        "JointDecision.mlmodelc",
+        "parakeet_vocab.json"
+    ]
+    private static let fluidSpeechProDownloadPrefixes: [String] = [
+        "Preprocessor.mlmodelc/",
+        "Encoder.mlmodelc/",
+        "Decoder.mlmodelc/",
+        "JointDecision.mlmodelc/"
+    ]
+    private static let fluidSpeechProRootFiles: Set<String> = [
+        "parakeet_vocab.json",
+        "config.json",
+        "LICENSE",
+        "NOTICE"
+    ]
+
+    static func isFluidSpeechPro(_ variant: String) -> Bool {
+        variant == ParakeetModelCatalog.fluidSpeechProID
+    }
+
     static func modelVersion(for variant: String) throws -> AsrModelVersion {
         switch variant {
+        case ParakeetModelCatalog.fluidSpeechProID: return .v3
         case "parakeet-tdt-v2": return .v2
         case "parakeet-ultra": return .ultra
         case "parakeet-redux": return .redux
@@ -67,20 +95,28 @@ actor ParakeetModelStore {
 
     /// Resolves the canonical on-disk directory inside `modelsRootURL` for a given Parakeet variant.
     func modelDirectory(for variant: String) throws -> URL {
+        if Self.isFluidSpeechPro(variant) {
+            return modelsRootURL.appendingPathComponent(Self.fluidSpeechProFolderName, isDirectory: true)
+        }
         let version = try Self.modelVersion(for: variant)
         let folderName = AsrModels.defaultCacheDirectory(for: version).lastPathComponent
         return modelsRootURL.appendingPathComponent(folderName, isDirectory: true)
+    }
+
+    private func isVariantInstalled(_ variant: String) -> Bool {
+        guard let dir = try? modelDirectory(for: variant) else { return false }
+        if Self.isFluidSpeechPro(variant) {
+            return Self.fluidSpeechProBundleIsComplete(at: dir)
+        }
+        guard let version = try? Self.modelVersion(for: variant) else { return false }
+        return AsrModels.modelsExist(at: dir, version: version)
     }
 
     /// Scans `modelsRootURL` for complete, load-ready Parakeet model bundles.
     func installedVariants() -> Set<String> {
         var found: Set<String> = []
         for preset in ParakeetModelCatalog.presets {
-            guard let version = try? Self.modelVersion(for: preset.id),
-                  let dir = try? modelDirectory(for: preset.id) else {
-                continue
-            }
-            if AsrModels.modelsExist(at: dir, version: version) {
+            if isVariantInstalled(preset.id) {
                 found.insert(preset.id)
             }
         }
@@ -107,6 +143,18 @@ actor ParakeetModelStore {
         values.isExcludedFromBackup = true
         var excludedURL = modelsRootURL
         try? excludedURL.setResourceValues(values)
+
+        if Self.isFluidSpeechPro(variant) {
+            if Self.fluidSpeechProBundleIsComplete(at: targetDir) {
+                progressHandler(1.0)
+                return targetDir
+            }
+            log.info("Downloading Fluid Speech Pro CoreML model into \(targetDir.lastPathComponent)")
+            try await Self.downloadFluidSpeechPro(to: targetDir, progressHandler: progressHandler)
+            progressHandler(1.0)
+            log.info("Downloaded Fluid Speech Pro CoreML model at \(targetDir.lastPathComponent)")
+            return targetDir
+        }
 
         let aggregator = ParakeetProgressAggregator(totalComponents: version.hasFusedEncoder ? 3 : 4)
         log.info("Downloading Parakeet model '\(variant)' into \(targetDir.lastPathComponent)")
@@ -191,7 +239,9 @@ actor ParakeetModelStore {
             throw TranscriptionError.cancelled
         }
 
-        let languageHint = Self.parakeetLanguage(for: locale)
+        // Fluid Speech Pro's JointDecision emits (token_id, token_prob, duration) without top_k_ids,
+        // and detects all 25 European languages automatically, so pass `language: nil`.
+        let languageHint: Language? = Self.isFluidSpeechPro(variant) ? nil : Self.parakeetLanguage(for: locale)
         let result: ASRResult
         do {
             var decoderState = try TdtDecoderState(decoderLayers: decoderLayers)
@@ -271,7 +321,7 @@ actor ParakeetModelStore {
         while busyVariants.contains(variant) {
             try await Task.sleep(for: .milliseconds(250))
         }
-        if !AsrModels.modelsExist(at: targetDir, version: version) {
+        if !isVariantInstalled(variant) {
             _ = try await downloadModel(variant: variant) { fraction in
                 progressHandler?(fraction)
             }
@@ -288,7 +338,12 @@ actor ParakeetModelStore {
         await existing?.cleanup()
 
         log.info("Loading Parakeet CoreML model '\(variant)'")
-        let models = try await AsrModels.load(from: targetDir, version: version)
+        let models: AsrModels
+        if Self.isFluidSpeechPro(variant) {
+            models = try Self.loadFluidSpeechProModels(from: targetDir)
+        } else {
+            models = try await AsrModels.load(from: targetDir, version: version)
+        }
         try Task.checkCancellation()
 
         let manager = AsrManager(config: .default, models: models)
@@ -296,6 +351,150 @@ actor ParakeetModelStore {
         loadedVariant = variant
         loadedDecoderLayers = version.decoderLayers
         return (manager, version.decoderLayers)
+    }
+
+    // MARK: - Fluid Speech Pro (CC BY 4.0)
+
+    private struct HuggingFaceTreeEntry: Decodable {
+        let type: String
+        let path: String
+        let size: Int64?
+    }
+
+    private static func fluidSpeechProBundleIsComplete(at directory: URL) -> Bool {
+        let fm = FileManager.default
+        for entry in fluidSpeechProRequiredEntries {
+            let url = directory.appendingPathComponent(entry)
+            guard fm.fileExists(atPath: url.path) else { return false }
+            if entry.hasSuffix(".mlmodelc") {
+                let coreData = url.appendingPathComponent("coremldata.bin")
+                let weights = url.appendingPathComponent("weights/weight.bin")
+                guard fm.fileExists(atPath: coreData.path) || fm.fileExists(atPath: weights.path) else {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private static func downloadFluidSpeechPro(
+        to targetDir: URL,
+        progressHandler: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        let treeURL = URL(string: "https://huggingface.co/api/models/\(fluidSpeechProRepoID)/tree/main?recursive=true")!
+        let (treeData, treeResponse) = try await URLSession.shared.data(from: treeURL)
+        guard let http = treeResponse as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw TranscriptionError.failed(reason: "Could not list Fluid Speech Pro model files on Hugging Face.")
+        }
+        let allEntries = try JSONDecoder().decode([HuggingFaceTreeEntry].self, from: treeData)
+        let files = allEntries.filter { entry in
+            guard entry.type == "file" else { return false }
+            if fluidSpeechProRootFiles.contains(entry.path) { return true }
+            return fluidSpeechProDownloadPrefixes.contains { entry.path.hasPrefix($0) }
+        }
+        guard !files.isEmpty else {
+            throw TranscriptionError.failed(reason: "No CoreML files were listed for Fluid Speech Pro.")
+        }
+
+        let fm = FileManager.default
+        let stagingDir = targetDir.deletingLastPathComponent()
+            .appendingPathComponent("\(fluidSpeechProFolderName).staging-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stagingDir) }
+
+        let totalBytes = max(1, files.reduce(Int64(0)) { $0 + max(1, $1.size ?? 1) })
+        var downloadedBytes: Int64 = 0
+
+        for file in files {
+            try Task.checkCancellation()
+            // Guard against path traversal in remote tree listings.
+            let components = file.path.split(separator: "/")
+            guard !components.isEmpty,
+                  !components.contains(".."),
+                  !components.contains("."),
+                  !file.path.hasPrefix("/") else {
+                continue
+            }
+            guard let encodedPath = file.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+                  let fileURL = URL(string: "https://huggingface.co/\(fluidSpeechProRepoID)/resolve/main/\(encodedPath)") else {
+                continue
+            }
+            let (tempFileURL, fileResponse) = try await URLSession.shared.download(from: fileURL)
+            defer { try? fm.removeItem(at: tempFileURL) }
+            guard let fileHTTP = fileResponse as? HTTPURLResponse, (200..<300).contains(fileHTTP.statusCode) else {
+                throw TranscriptionError.failed(reason: "Failed downloading Fluid Speech Pro file '\(file.path)'.")
+            }
+            let destination = stagingDir.appendingPathComponent(file.path)
+            try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: destination.path) {
+                try fm.removeItem(at: destination)
+            }
+            try fm.moveItem(at: tempFileURL, to: destination)
+
+            downloadedBytes += max(1, file.size ?? 1)
+            progressHandler(min(0.99, Double(downloadedBytes) / Double(totalBytes)))
+        }
+
+        guard fluidSpeechProBundleIsComplete(at: stagingDir) else {
+            throw TranscriptionError.failed(reason: "Downloaded Fluid Speech Pro bundle was incomplete.")
+        }
+        _ = try parseFluidSpeechProVocabulary(at: stagingDir.appendingPathComponent("parakeet_vocab.json"))
+
+        var excluded = stagingDir
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? excluded.setResourceValues(values)
+
+        if fm.fileExists(atPath: targetDir.path) {
+            _ = try fm.replaceItemAt(targetDir, withItemAt: stagingDir)
+        } else {
+            try fm.moveItem(at: stagingDir, to: targetDir)
+        }
+    }
+
+    private static func loadFluidSpeechProModels(from directory: URL) throws -> AsrModels {
+        func loadComponent(_ name: String, computeUnits: MLComputeUnits) throws -> MLModel {
+            let url = directory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw TranscriptionError.failed(reason: "Missing Fluid Speech Pro component '\(name)'.")
+            }
+            let cfg = MLModelConfiguration()
+            cfg.computeUnits = computeUnits
+            cfg.allowLowPrecisionAccumulationOnGPU = true
+            return try MLModel(contentsOf: url, configuration: cfg)
+        }
+
+        let vocabulary = try parseFluidSpeechProVocabulary(at: directory.appendingPathComponent("parakeet_vocab.json"))
+        let baseConfig = MLModelConfiguration()
+        baseConfig.computeUnits = .cpuAndNeuralEngine
+        baseConfig.allowLowPrecisionAccumulationOnGPU = true
+
+        return AsrModels(
+            encoder: try loadComponent("Encoder.mlmodelc", computeUnits: .cpuAndNeuralEngine),
+            preprocessor: try loadComponent("Preprocessor.mlmodelc", computeUnits: .cpuOnly),
+            decoder: try loadComponent("Decoder.mlmodelc", computeUnits: .cpuAndNeuralEngine),
+            joint: try loadComponent("JointDecision.mlmodelc", computeUnits: .cpuAndNeuralEngine),
+            configuration: baseConfig,
+            vocabulary: vocabulary,
+            version: .v3
+        )
+    }
+
+    private static func parseFluidSpeechProVocabulary(at url: URL) throws -> [Int: String] {
+        let data = try Data(contentsOf: url)
+        let raw = try JSONDecoder().decode([String: String].self, from: data)
+        var vocabulary: [Int: String] = [:]
+        vocabulary.reserveCapacity(raw.count)
+        for (key, token) in raw {
+            if let id = Int(key) {
+                vocabulary[id] = token
+            }
+        }
+        let blankId = AsrModelVersion.v3.blankId
+        guard (0..<blankId).allSatisfy({ vocabulary[$0] != nil }) else {
+            throw TranscriptionError.failed(reason: "Fluid Speech Pro vocabulary is incomplete.")
+        }
+        return vocabulary
     }
 
     private static func parakeetLanguage(for locale: Locale?) -> Language? {

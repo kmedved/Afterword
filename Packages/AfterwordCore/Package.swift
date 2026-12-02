@@ -13,11 +13,19 @@ let package = Package(
         .library(
             name: "AfterwordCore",
             targets: ["AfterwordCore"]
+        ),
+        .executable(
+            name: "afterword",
+            targets: ["AfterwordCLI"]
         )
     ],
     targets: [
         .target(
             name: "AfterwordCore"
+        ),
+        .executableTarget(
+            name: "AfterwordCLI",
+            dependencies: ["AfterwordCore"]
         ),
         .testTarget(
             name: "AfterwordCoreTests",

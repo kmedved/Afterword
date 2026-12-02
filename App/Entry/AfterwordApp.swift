@@ -269,11 +269,13 @@ private enum MacEngineVerifier {
         let log = AppLog(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("AfterwordVerify", isDirectory: true))
         let modelsDir: URL
         let variant: String
+        let parakeetVariant: String
         do {
             modelsDir = try argumentValue(for: "--models-dir", in: args)
                 .map { URL(fileURLWithPath: $0, isDirectory: true) }
                 ?? modelsRoot.appendingPathComponent("WhisperKit", isDirectory: true)
             variant = try argumentValue(for: "--variant", in: args) ?? WhisperModelCatalog.recommendedMacDefault
+            parakeetVariant = try argumentValue(for: "--parakeet-variant", in: args) ?? ParakeetModelCatalog.recommendedMacDefault
         } catch {
             print("[FAIL] \(error.localizedDescription)")
             return 1
@@ -281,7 +283,7 @@ private enum MacEngineVerifier {
 
         let whisperStore = WhisperKitModelStore(modelsRootURL: modelsDir, log: log)
         let parakeet = ParakeetTranscriptionEngine(
-            modelVariant: ParakeetModelCatalog.recommendedMacDefault,
+            modelVariant: parakeetVariant,
             modelStore: ParakeetModelStore(
                 modelsRootURL: modelsRoot.appendingPathComponent("Parakeet", isDirectory: true),
                 log: log

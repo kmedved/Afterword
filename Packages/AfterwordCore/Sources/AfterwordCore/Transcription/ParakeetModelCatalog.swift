@@ -30,6 +30,7 @@ public struct ParakeetModelPreset: Codable, Sendable, Equatable, Hashable, Ident
 /// Built-in Parakeet TDT CoreML model catalog and display helpers.
 public enum ParakeetModelCatalog {
     public static let engineID = "parakeet"
+    public static let fluidSpeechProID = "fluid-speech-pro"
     public static let recommendedMacDefault = "parakeet-tdt-v3"
     public static let recommendedCompactDefault = "parakeet-redux"
 
@@ -40,6 +41,14 @@ public enum ParakeetModelCatalog {
     ]
 
     public static let presets: [ParakeetModelPreset] = [
+        ParakeetModelPreset(
+            id: "fluid-speech-pro",
+            displayName: "Fluid Speech Pro (Multilingual)",
+            shortName: "Fluid Pro",
+            approximateSize: "~650 MB",
+            isMultilingual: true,
+            summary: "Highest-accuracy open model under 1B (CC BY 4.0) — 25 European languages on the Neural Engine."
+        ),
         ParakeetModelPreset(
             id: "parakeet-tdt-v3",
             displayName: "Parakeet TDT v3 (Multilingual)",

@@ -1,0 +1,608 @@
+import Foundation
+
+/// Read-only command-line interface over the local synced Afterword library
+/// (`~/Library/Application Support/Afterword` by default). Designed for both
+/// terminal use and local coding-agent transcript queries, even while Afterword.app is closed.
+public enum AfterwordCLI {
+    public struct Output: Sendable, Equatable {
+        public let exitCode: Int32
+        public let stdout: String
+        public let stderr: String
+
+        public init(exitCode: Int32, stdout: String = "", stderr: String = "") {
+            self.exitCode = exitCode
+            self.stdout = stdout
+            self.stderr = stderr
+        }
+    }
+
+    public enum ShowFormat: String, CaseIterable, Sendable {
+        case text
+        case timestamped
+        case markdown
+        case srt
+        case vtt
+        case json
+    }
+
+    public static func defaultRootURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        if let override = environment["AFTERWORD_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return URL(fileURLWithPath: (override as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL.applicationSupportDirectory
+        return appSupport.appendingPathComponent("Afterword", isDirectory: true)
+    }
+
+    public static let usageText = """
+    afterword — read and search local synced Afterword recordings and transcripts
+
+    USAGE:
+      afterword status [--root PATH] [--json]
+      afterword list [--since 7d|24h|30m|YYYY-MM-DD] [--device watch|iphone|mac] [--limit N] [--include-trash] [--root PATH] [--json]
+      afterword show <id-or-prefix|latest> [--engine parakeet|whisperkit|apple-speech] [--format markdown|text|timestamped|srt|vtt|json] [--include-trash] [--root PATH]
+      afterword search <query> [--since 7d|24h|30m|YYYY-MM-DD] [--device watch|iphone|mac] [--limit N] [--include-trash] [--root PATH] [--json]
+
+    OPTIONS:
+      --root PATH        Override Afterword data directory (default: ~/Library/Application Support/Afterword or $AFTERWORD_DATA_DIR)
+      --since WINDOW     Filter recordings on or after a relative window (30m, 24h, 7d, 2w) or ISO date (YYYY-MM-DD)
+      --device DEVICE    Filter by source device: watch, iphone, or mac
+      --engine ENGINE    Select a specific transcript engine: parakeet, whisperkit, or apple-speech
+      --format FORMAT    Output format for `show`: markdown (default), text, timestamped, srt, vtt, or json
+      --limit N          Maximum number of results to print
+      --include-trash    Include recordings currently in Trash
+      --json             Emit structured JSON output
+      -h, --help         Show this help message
+    """
+
+    public static func run(
+        arguments: [String],
+        defaultRootURL: URL = defaultRootURL(),
+        now: Date = Date()
+    ) async -> Output {
+        guard let first = arguments.first else {
+            return Output(exitCode: 0, stdout: usageText + "\n")
+        }
+        if first == "-h" || first == "--help" || first == "help" {
+            return Output(exitCode: 0, stdout: usageText + "\n")
+        }
+
+        let subcommand = first.lowercased()
+        let rest = Array(arguments.dropFirst())
+        if rest.contains("-h") || rest.contains("--help") {
+            return Output(exitCode: 0, stdout: usageText + "\n")
+        }
+
+        let parsed: ParsedFlags
+        do {
+            parsed = try parseFlags(rest, now: now)
+        } catch let error as CLIError {
+            return Output(exitCode: 2, stderr: "error: \(error.message)\n")
+        } catch {
+            return Output(exitCode: 2, stderr: "error: \(error.localizedDescription)\n")
+        }
+
+        let rootURL = parsed.rootURL ?? defaultRootURL
+        let allRecordings = await loadRecordingsReadOnly(rootURL: rootURL)
+
+        switch subcommand {
+        case "status":
+            return runStatus(rootURL: rootURL, recordings: allRecordings, asJSON: parsed.asJSON)
+        case "list", "ls":
+            return runList(recordings: allRecordings, flags: parsed)
+        case "show":
+            guard let target = parsed.positionals.first, !target.isEmpty else {
+                return Output(exitCode: 2, stderr: "error: `show` requires a recording ID, prefix, or `latest`.\n")
+            }
+            return runShow(target: target, recordings: allRecordings, flags: parsed)
+        case "search":
+            let query = parsed.positionals.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty else {
+                return Output(exitCode: 2, stderr: "error: `search` requires a query string.\n")
+            }
+            return runSearch(query: query, recordings: allRecordings, flags: parsed)
+        default:
+            return Output(exitCode: 2, stderr: "error: unknown command '\(first)'. Run `afterword --help` for usage.\n")
+        }
+    }
+
+    // MARK: - Subcommands
+
+    private struct StatusReport: Codable {
+        let dataDirectory: String
+        let exists: Bool
+        let liveCount: Int
+        let trashedCount: Int
+        let transcribedCount: Int
+        let totalDurationMs: Int
+        let latestRecordingId: UUID?
+        let latestRecordedAt: Date?
+        let latestTitle: String?
+        let latestDevice: String?
+    }
+
+    private static func runStatus(rootURL: URL, recordings: [StoredRecording], asJSON: Bool) -> Output {
+        let exists = FileManager.default.fileExists(atPath: rootURL.path)
+        let live = recordings.filter(\.manifest.isLive)
+        let trashed = recordings.filter(\.manifest.isTrashed)
+        let transcribed = live.filter { !$0.transcriptsByEngine.isEmpty }
+        let totalMs = live.reduce(0) { $0 + max(0, $1.manifest.durationMs) }
+        let latest = live.first
+
+        if asJSON {
+            let report = StatusReport(
+                dataDirectory: rootURL.path,
+                exists: exists,
+                liveCount: live.count,
+                trashedCount: trashed.count,
+                transcribedCount: transcribed.count,
+                totalDurationMs: totalMs,
+                latestRecordingId: latest?.id,
+                latestRecordedAt: latest?.manifest.createdAt,
+                latestTitle: latest.map(displayTitle(for:)),
+                latestDevice: latest?.manifest.sourceDevice.displayName
+            )
+            return encodeJSON(report)
+        }
+
+        var lines: [String] = [
+            "Data directory: \(rootURL.path)\(exists ? "" : " (not created yet)")",
+            "Recordings:     \(live.count) live (\(transcribed.count) transcribed), \(trashed.count) in Trash",
+            "Total audio:    \(formatDuration(milliseconds: totalMs))"
+        ]
+        if let latest {
+            lines.append(
+                "Latest:         \(shortID(latest.id)) · \(formatDate(latest.manifest.createdAt)) · "
+                    + "\(latest.manifest.sourceDevice.displayName) · \(displayTitle(for: latest))"
+            )
+        }
+        return Output(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
+    }
+
+    private struct ListItem: Codable {
+        let id: UUID
+        let shortId: String
+        let createdAt: Date
+        let device: String
+        let durationMs: Int
+        let title: String
+        let isTrashed: Bool
+        let hasLocalAudio: Bool
+        let engines: [String]
+        let preview: String?
+    }
+
+    private static func runList(recordings: [StoredRecording], flags: ParsedFlags) -> Output {
+        var filtered = applyFilters(recordings, flags: flags)
+        if let limit = flags.limit {
+            filtered = Array(filtered.prefix(limit))
+        }
+
+        if flags.asJSON {
+            let items = filtered.map { rec -> ListItem in
+                let engines = rec.transcriptsByEngine.keys.sorted()
+                let preview = rec.preferredTranscript()?.plainText
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .prefix(160)
+                return ListItem(
+                    id: rec.id,
+                    shortId: shortID(rec.id),
+                    createdAt: rec.manifest.createdAt,
+                    device: rec.manifest.sourceDevice.displayName,
+                    durationMs: rec.manifest.durationMs,
+                    title: displayTitle(for: rec),
+                    isTrashed: rec.manifest.isTrashed,
+                    hasLocalAudio: rec.hasLocalAudio,
+                    engines: engines,
+                    preview: preview.map(String.init)
+                )
+            }
+            return encodeJSON(items)
+        }
+
+        guard !filtered.isEmpty else {
+            return Output(exitCode: 0, stdout: "No matching recordings.\n")
+        }
+
+        let lines = filtered.map { rec -> String in
+            let engines = rec.transcriptsByEngine.keys.sorted()
+            let engineSummary = engines.isEmpty ? "no transcript" : engines.joined(separator: ",")
+            let trashTag = rec.manifest.isTrashed ? " [Trash]" : ""
+            return "\(shortID(rec.id))  \(formatDate(rec.manifest.createdAt))  "
+                + "\(pad(rec.manifest.sourceDevice.displayName, to: 11))  "
+                + "\(pad(formatDuration(milliseconds: rec.manifest.durationMs), to: 7))  "
+                + "\(displayTitle(for: rec))\(trashTag)  (\(engineSummary))"
+        }
+        return Output(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
+    }
+
+    private static func runShow(target: String, recordings: [StoredRecording], flags: ParsedFlags) -> Output {
+        let pool = flags.includeTrash
+            ? recordings.filter { !$0.manifest.isTombstoned }
+            : recordings.filter(\.manifest.isLive)
+
+        let recording: StoredRecording
+        if target.lowercased() == "latest" {
+            guard let latest = pool.first else {
+                return Output(exitCode: 1, stderr: "error: no recordings found.\n")
+            }
+            recording = latest
+        } else if let exactUUID = UUID(uuidString: target),
+                  let exact = pool.first(where: { $0.id == exactUUID }) {
+            recording = exact
+        } else {
+            let needle = target.lowercased()
+            let matches = pool.filter { $0.id.uuidString.lowercased().hasPrefix(needle) }
+            guard !matches.isEmpty else {
+                return Output(exitCode: 1, stderr: "error: no recording matching '\(target)'.\n")
+            }
+            guard matches.count == 1, let only = matches.first else {
+                let ids = matches.prefix(5).map { shortID($0.id) }.joined(separator: ", ")
+                return Output(exitCode: 2, stderr: "error: ambiguous prefix '\(target)' matches \(matches.count) recordings (\(ids)).\n")
+            }
+            recording = only
+        }
+
+        let transcript: Transcript
+        if let requestedEngine = flags.engine {
+            guard let matched = recording.transcriptsByEngine[requestedEngine] else {
+                let available = recording.transcriptsByEngine.keys.sorted()
+                let hint = available.isEmpty ? "none" : available.joined(separator: ", ")
+                return Output(exitCode: 1, stderr: "error: recording \(shortID(recording.id)) has no '\(requestedEngine)' transcript (available: \(hint)).\n")
+            }
+            transcript = matched
+        } else {
+            guard let preferred = recording.preferredTranscript() else {
+                return Output(exitCode: 1, stderr: "error: recording \(shortID(recording.id)) has no transcript yet.\n")
+            }
+            transcript = preferred
+        }
+
+        let format = flags.asJSON ? .json : (flags.format ?? .markdown)
+        let title = displayTitle(for: recording)
+        let engineLabel = engineDisplayName(engine: transcript.engine, model: transcript.model)
+
+        switch format {
+        case .text:
+            return Output(exitCode: 0, stdout: transcript.plainText + "\n")
+        case .timestamped:
+            return Output(exitCode: 0, stdout: transcript.timestampedText + "\n")
+        case .markdown:
+            return Output(
+                exitCode: 0,
+                stdout: transcript.markdownText(
+                    title: title,
+                    createdAt: recording.manifest.createdAt,
+                    deviceName: recording.manifest.sourceDevice.displayName,
+                    engineDisplayName: engineLabel
+                )
+            )
+        case .srt:
+            return Output(exitCode: 0, stdout: transcript.srtText)
+        case .vtt:
+            return Output(exitCode: 0, stdout: transcript.vttText)
+        case .json:
+            do {
+                let json = try transcript.exportedJSON(
+                    title: title,
+                    createdAt: recording.manifest.createdAt,
+                    deviceName: recording.manifest.sourceDevice.displayName,
+                    engineDisplayName: engineLabel
+                )
+                return Output(exitCode: 0, stdout: json)
+            } catch {
+                return Output(exitCode: 1, stderr: "error: failed encoding transcript JSON: \(error.localizedDescription)\n")
+            }
+        }
+    }
+
+    private struct SearchSnippet: Codable {
+        let engine: String
+        let timestamp: String
+        let speaker: String?
+        let text: String
+    }
+
+    private struct SearchResult: Codable {
+        let id: UUID
+        let shortId: String
+        let createdAt: Date
+        let device: String
+        let durationMs: Int
+        let title: String
+        let matchedTitle: Bool
+        let snippets: [SearchSnippet]
+    }
+
+    private static func runSearch(query: String, recordings: [StoredRecording], flags: ParsedFlags) -> Output {
+        let filtered = applyFilters(recordings, flags: flags)
+        var results: [SearchResult] = []
+
+        for rec in filtered {
+            let title = displayTitle(for: rec)
+            let matchedTitle = title.localizedCaseInsensitiveContains(query)
+                || rec.manifest.sourceDevice.displayName.localizedCaseInsensitiveContains(query)
+            var snippets: [SearchSnippet] = []
+
+            let orderedTranscripts: [Transcript] = {
+                var list: [Transcript] = []
+                if let preferred = rec.preferredTranscript() {
+                    list.append(preferred)
+                }
+                for key in rec.transcriptsByEngine.keys.sorted() {
+                    if let tx = rec.transcriptsByEngine[key], tx.engine != list.first?.engine {
+                        list.append(tx)
+                    }
+                }
+                return list
+            }()
+
+            for tx in orderedTranscripts {
+                for segment in tx.segments {
+                    let rawSpeaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let displaySpeaker = rawSpeaker.flatMap { $0.isEmpty ? nil : tx.displaySpeakerName(for: $0) }
+                    let matchesSegment = segment.text.localizedCaseInsensitiveContains(query)
+                        || (rawSpeaker?.localizedCaseInsensitiveContains(query) == true)
+                        || (displaySpeaker?.localizedCaseInsensitiveContains(query) == true)
+                    if matchesSegment {
+                        snippets.append(SearchSnippet(
+                            engine: tx.engine,
+                            timestamp: segment.formattedStartTimestamp,
+                            speaker: displaySpeaker,
+                            text: segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ))
+                        if snippets.count >= 3 { break }
+                    }
+                }
+                if !snippets.isEmpty { break }
+            }
+
+            if matchedTitle || !snippets.isEmpty {
+                results.append(SearchResult(
+                    id: rec.id,
+                    shortId: shortID(rec.id),
+                    createdAt: rec.manifest.createdAt,
+                    device: rec.manifest.sourceDevice.displayName,
+                    durationMs: rec.manifest.durationMs,
+                    title: title,
+                    matchedTitle: matchedTitle,
+                    snippets: snippets
+                ))
+            }
+        }
+
+        if let limit = flags.limit {
+            results = Array(results.prefix(limit))
+        }
+
+        if flags.asJSON {
+            return encodeJSON(results)
+        }
+
+        guard !results.isEmpty else {
+            return Output(exitCode: 0, stdout: "No matches for \"\(query)\".\n")
+        }
+
+        var blocks: [String] = []
+        for item in results {
+            var lines = [
+                "\(item.shortId)  \(formatDate(item.createdAt))  \(item.device)  (\(formatDuration(milliseconds: item.durationMs)))  \(item.title)"
+            ]
+            for snippet in item.snippets {
+                if let speaker = snippet.speaker {
+                    lines.append("  [\(snippet.timestamp)] \(speaker): \(snippet.text)")
+                } else {
+                    lines.append("  [\(snippet.timestamp)] \(snippet.text)")
+                }
+            }
+            blocks.append(lines.joined(separator: "\n"))
+        }
+        return Output(exitCode: 0, stdout: blocks.joined(separator: "\n\n") + "\n")
+    }
+
+    // MARK: - Helpers
+
+    private struct CLIError: Error {
+        let message: String
+    }
+
+    private struct ParsedFlags {
+        var rootURL: URL?
+        var sinceDate: Date?
+        var device: SourceDevice?
+        var engine: String?
+        var format: ShowFormat?
+        var limit: Int?
+        var includeTrash = false
+        var asJSON = false
+        var positionals: [String] = []
+    }
+
+    private static func parseFlags(_ args: [String], now: Date) throws -> ParsedFlags {
+        var result = ParsedFlags()
+        var index = 0
+        while index < args.count {
+            let arg = args[index]
+            func requireValue(for flag: String) throws -> String {
+                guard index + 1 < args.count else {
+                    throw CLIError(message: "missing value for \(flag).")
+                }
+                index += 1
+                return args[index]
+            }
+
+            switch arg {
+            case "--root":
+                let path = try requireValue(for: "--root")
+                result.rootURL = URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+            case "--since":
+                let raw = try requireValue(for: "--since")
+                guard let cutoff = parseSince(raw, now: now) else {
+                    throw CLIError(message: "invalid --since value '\(raw)'. Expected e.g. 7d, 24h, 30m, 2w, or YYYY-MM-DD.")
+                }
+                result.sinceDate = cutoff
+            case "--device":
+                let raw = try requireValue(for: "--device").lowercased()
+                switch raw {
+                case "watch", "applewatch", "apple-watch": result.device = .appleWatch
+                case "iphone", "phone": result.device = .iPhone
+                case "mac", "macos": result.device = .mac
+                default:
+                    throw CLIError(message: "invalid --device '\(raw)'. Expected watch, iphone, or mac.")
+                }
+            case "--engine":
+                let raw = try requireValue(for: "--engine").lowercased()
+                switch raw {
+                case "parakeet", "fluid": result.engine = ParakeetModelCatalog.engineID
+                case "whisper", "whisperkit": result.engine = WhisperModelCatalog.engineID
+                case "apple", "apple-speech", "applespeech": result.engine = "apple-speech"
+                default:
+                    result.engine = raw
+                }
+            case "--format":
+                let raw = try requireValue(for: "--format").lowercased()
+                guard let fmt = ShowFormat(rawValue: raw) else {
+                    let allowed = ShowFormat.allCases.map(\.rawValue).joined(separator: ", ")
+                    throw CLIError(message: "invalid --format '\(raw)'. Expected one of: \(allowed).")
+                }
+                result.format = fmt
+            case "--limit":
+                let raw = try requireValue(for: "--limit")
+                guard let count = Int(raw), count > 0 else {
+                    throw CLIError(message: "invalid --limit '\(raw)'. Expected a positive integer.")
+                }
+                result.limit = count
+            case "--include-trash":
+                result.includeTrash = true
+            case "--json":
+                result.asJSON = true
+            case "--":
+                result.positionals.append(contentsOf: args[(index + 1)...])
+                index = args.count
+            default:
+                if arg.hasPrefix("-") {
+                    throw CLIError(message: "unknown option '\(arg)'.")
+                }
+                result.positionals.append(arg)
+            }
+            index += 1
+        }
+        return result
+    }
+
+    static func parseSince(_ raw: String, now: Date) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+
+        if let unit = trimmed.last, ["m", "h", "d", "w"].contains(unit),
+           let amount = Double(trimmed.dropLast()), amount > 0 {
+            let secondsPerUnit: Double
+            switch unit {
+            case "m": secondsPerUnit = 60
+            case "h": secondsPerUnit = 3_600
+            case "d": secondsPerUnit = 86_400
+            case "w": secondsPerUnit = 604_800
+            default: return nil
+            }
+            return now.addingTimeInterval(-(amount * secondsPerUnit))
+        }
+
+        let isoDay = DateFormatter()
+        isoDay.calendar = Calendar(identifier: .gregorian)
+        isoDay.locale = Locale(identifier: "en_US_POSIX")
+        isoDay.timeZone = TimeZone.current
+        isoDay.dateFormat = "yyyy-MM-dd"
+        if let date = isoDay.date(from: trimmed) {
+            return date
+        }
+
+        let iso8601 = ISO8601DateFormatter()
+        if let date = iso8601.date(from: raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return date
+        }
+        return nil
+    }
+
+    private static func loadRecordingsReadOnly(rootURL: URL) async -> [StoredRecording] {
+        let layout = RecordingStoreLayout(rootURL: rootURL)
+        guard FileManager.default.fileExists(atPath: layout.recordingsDirectoryURL.path) else {
+            return []
+        }
+        let repo = FileRecordingRepository(rootURL: rootURL)
+        return (try? await repo.listRecordings(includeTrashed: true, includeTombstones: false)) ?? []
+    }
+
+    private static func applyFilters(_ recordings: [StoredRecording], flags: ParsedFlags) -> [StoredRecording] {
+        recordings.filter { rec in
+            guard !rec.manifest.isTombstoned else { return false }
+            if !flags.includeTrash && !rec.manifest.isLive { return false }
+            if let since = flags.sinceDate, rec.manifest.createdAt < since { return false }
+            if let device = flags.device, rec.manifest.sourceDevice != device { return false }
+            return true
+        }
+    }
+
+    private static func displayTitle(for recording: StoredRecording) -> String {
+        if let title = recording.manifest.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
+        return "\(recording.manifest.sourceDevice.displayName) Recording"
+    }
+
+    private static func engineDisplayName(engine: String, model: String?) -> String {
+        switch engine {
+        case ParakeetModelCatalog.engineID:
+            if let model, let preset = ParakeetModelCatalog.preset(for: model) {
+                return "Parakeet (\(preset.shortName))"
+            }
+            return "Parakeet"
+        case WhisperModelCatalog.engineID:
+            if let model {
+                return "Whisper (\(WhisperModelCatalog.shortName(for: model)))"
+            }
+            return "Whisper"
+        case "apple-speech":
+            return "Apple Speech"
+        default:
+            return engine
+        }
+    }
+
+    private static func shortID(_ id: UUID) -> String {
+        String(id.uuidString.prefix(8)).lowercased()
+    }
+
+    private static func formatDuration(milliseconds: Int) -> String {
+        let totalSeconds = max(0, Int((Double(milliseconds) / 1_000.0).rounded()))
+        let hours = totalSeconds / 3_600
+        let minutes = (totalSeconds % 3_600) / 60
+        let seconds = totalSeconds % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%02d:%02d", minutes, seconds)
+    }
+
+    private static func formatDate(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.string(from: date)
+    }
+
+    private static func pad(_ text: String, to width: Int) -> String {
+        if text.count >= width { return text }
+        return text + String(repeating: " ", count: width - text.count)
+    }
+
+    private static func encodeJSON<T: Encodable>(_ value: T) -> Output {
+        do {
+            let data = try AfterwordJSONCoding.makeEncoder().encode(value)
+            return Output(exitCode: 0, stdout: String(decoding: data, as: UTF8.self) + "\n")
+        } catch {
+            return Output(exitCode: 1, stderr: "error: failed encoding JSON: \(error.localizedDescription)\n")
+        }
+    }
+}

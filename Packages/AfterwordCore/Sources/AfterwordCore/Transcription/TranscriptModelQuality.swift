@@ -19,6 +19,7 @@ public enum TranscriptModelQuality {
             }
         case ParakeetModelCatalog.engineID:
             switch model {
+            case "fluid-speech-pro": return 4
             case "parakeet-ultra": return 3
             case "parakeet-tdt-v3", "parakeet-tdt-v2": return 2
             case "parakeet-redux": return 1

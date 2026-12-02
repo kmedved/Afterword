@@ -213,3 +213,20 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 ```
+
+## Fluid Speech Pro (FluidVoice Labs)
+
+Afterword offers optional on-device downloads of **Fluid Speech Pro** Core ML weights
+(<https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-coreml>), licensed under
+[Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/):
+
+```
+Fluid Speech Pro
+Copyright (c) 2026 FluidVoice. Licensed under CC BY 4.0.
+
+This model is built on:
+- NVIDIA Parakeet TDT 0.6B v3 (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), CC BY 4.0, NVIDIA Corporation.
+- Moondream Parakeet Ultra (https://huggingface.co/moondream/parakeet-ultra), CC BY 4.0, Moondream.
+
+Attribution for use: "Fluid Speech Pro by FluidVoice. Built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra."
+```

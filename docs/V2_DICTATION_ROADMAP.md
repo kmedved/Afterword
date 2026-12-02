@@ -1,8 +1,13 @@
 # Afterword v2 Roadmap — System-Wide Dictation (Replacing Hex, Superwhisper, and Aqua Voice)
 
-**Status:** Planned. Decisions below locked on 2026-12-01.
+**Status:** In progress. Decisions below locked on 2026-12-01 (updated 2026-12-02).
 
-**Order relative to v1:** v2.1 (Mac) touches no iPhone or Watch code, so it can run in parallel with v1 physical-hardware verification. Fix the v1 engine-identity bug first (transcripts keyed only by `whisperkit` / `parakeet`, so a smaller iPhone model's later result overwrites the Mac's better one), because v2 reuses the same engines.
+**Progress:**
+- v1 prerequisite (model-quality ranking so smaller iPhone models never overwrite stronger Mac transcripts): **Done.**
+- **Fluid Speech Pro (CC BY 4.0)** Core ML model preset in `ParakeetModelCatalog` / `ParakeetModelStore`: **Built.**
+- **`afterword` CLI** (`list`, `show`, `search`, `status` over local synced transcripts for terminal and agent workflows): **Built.**
+- **v2.3 (`Afterword-Keyboard`):** Core dictation formatter/bridge, `AfterwordKeyboardKit` everyday QWERTY + dictation keyboard, `Afterword-Keyboard.appex`, and iPhone warm session + Sandbox are **built and unit/Simulator verified**; awaiting physical iPhone iOS 27.2 hardware pass.
+- **v2.1 / v2.2 (Mac push-to-talk, modes, Edit Mode, cloud cleanup):** Next up.
 
 ---
 
@@ -31,9 +36,10 @@
 
 **Scope**
 - **Hotkey:** hold-to-talk and tap-to-toggle, default **Right Option**. Avoid `Fn`/Globe, which macOS claims for its own dictation and emoji picker. Needs Accessibility (and likely Input Monitoring) permission.
-- **HUD:** small floating pill with mic level, engine, and active mode.
+- **Hold Space to Mute (optional):** while dictating, holding Space pauses mic capture while you think and releasing Space resumes the same utterance without stopping; quick taps still type normal spaces.
+- **HUD:** small floating pill with mic level, engine, and active mode (showing a muted state while Space is held).
 - **Capture:** an always-ready `AVAudioEngine` session held in memory. Keep recording ~150–250 ms after key release so the last word isn't clipped. Dictation audio is never written to disk and never goes through `AudioCaptureService` (v1's crash-safe recording path is for recordings, not dictation).
-- **Engine:** a dedicated, permanently loaded Parakeet instance (Apple Speech as an option). Dictation **never waits in the transcription queue**, which may be busy with a multi-hour job on the hub Mac.
+- **Engine:** a dedicated, permanently loaded Parakeet-family instance (**Parakeet TDT v3**, **Fluid Speech Pro** CC BY 4.0, or **Apple Speech**). Dictation **never waits in the transcription queue**, which may be busy with a multi-hour job on the hub Mac.
 - **Insertion:** Accessibility insertion where it works, otherwise pasteboard → synthetic `Cmd+V` → delayed restore. Mark the temporary pasteboard item transient/concealed so clipboard managers ignore it.
 - **History:** local, text-only history (on by default, auto-pruned, never synced unless the user opts in) plus a **"paste last dictation"** hotkey for when a paste lands in the wrong window.
 - **Signing:** keep a stable signing identity; macOS ties Accessibility permission to the signature.
@@ -57,6 +63,10 @@
 **Personal dictionary:** names, jargon, and replacements. Engine biasing where supported (Apple Speech contextual strings, Whisper prompt tokens) plus post-transcription replacement for every engine, including Parakeet. Syncs through the CloudKit `Library` zone as small records with their own delete handling (recording tombstones don't cover them). Never triggers audio downloads (Invariant #3).
 
 **Context (opt-in):** read text near the cursor through Accessibility so names, spelling, and capitalization match the document. Separate toggle from cloud cleanup, because enabling both sends that surrounding text to the cloud provider.
+
+**Select-to-Rewrite Edit Mode (Mac):** highlight text in any Mac app, invoke dictation (dedicated Edit hotkey or automatic selection-aware trigger), and speak a rewrite instruction (e.g., *"make this more concise"*, *"turn into bullet points"*, *"change Tuesday to Wednesday"*). Runs via on-device Apple Foundation Models / local MLX LLM by default, or opt-in text-only cloud cleanup, replacing the selected text in place with safe clipboard restoration and Undo. Never runs inside secure/password fields or deny-listed apps.
+
+**Terminal / Agent CLI (`afterword`):** lightweight read-only macOS CLI reading `~/Library/Application Support/Afterword` (`afterword list`, `afterword show`, `afterword search`, `afterword status`, with `--since`, `--device`, `--format text|timestamped|markdown|srt|vtt|json`, and `--json`) so terminal workflows and coding agents can query synced Watch, iPhone, and Mac transcripts even while Afterword.app is closed.
 
 **Live preview (optional, late):** FluidAudio streaming Parakeet for text-as-you-speak. Lower priority than context awareness.
 
