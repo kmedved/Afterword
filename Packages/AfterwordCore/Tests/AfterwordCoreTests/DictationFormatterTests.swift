@@ -282,4 +282,19 @@ struct DictationFormatterRegressionTests {
             "nine hundred ninety nine trillion nine hundred ninety nine billion nine hundred ninety nine", style: .polished
         )
     }
+
+    @Test("An earlier unpaired 'first' never absorbs a later numbered list, and consecutive lists stay separate")
+    func earlierFirstDoesNotAbsorbLaterList() {
+        let single = DictationFormatter.format(
+            "First, check the date. First apples, second pears.",
+            style: .polished
+        )
+        #expect(single == "First, check the date.\n1. Apples.\n2. Pears.", "\(single)")
+
+        let consecutive = DictationFormatter.format(
+            "First apples, second pears. First red, second blue, third green.",
+            style: .polished
+        )
+        #expect(consecutive == "1. Apples.\n2. Pears.\n1. Red.\n2. Blue.\n3. Green.", "\(consecutive)")
+    }
 }

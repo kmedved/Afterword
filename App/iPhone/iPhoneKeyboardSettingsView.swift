@@ -419,6 +419,7 @@ private final class KeyboardSandboxModel: ObservableObject {
     private weak var session: PhoneDictationSessionService?
     private var jobID: String?
     private var startSent = false
+    private var startTask: Task<Void, Never>?
     private var progress = WarmJobProgress()
     private var cancellables: Set<AnyCancellable> = []
 
@@ -467,19 +468,33 @@ private final class KeyboardSandboxModel: ObservableObject {
         startSent = false
         progress = WarmJobProgress()
         dictation.stagePhase = .starting
-        Task { [weak self] in
-            if !session.isWarm {
-                guard await session.startWarmSession(keepWarm: true, jobID: job) else {
-                    guard let self, self.jobID == job else { return }
+        startTask?.cancel()
+        startTask = Task { [weak self] in
+            // Re-check before opening the microphone: releasing Dictate right after tap can clear
+            // `jobID` before this Task begins executing.
+            guard let self, !Task.isCancelled, self.jobID == job else { return }
+            let openedCold = !session.isWarm
+            let keepWarm = session.preferences.warmDuration.seconds != nil
+            if openedCold {
+                guard await session.startWarmSession(keepWarm: keepWarm, jobID: job) else {
+                    guard self.jobID == job else { return }
                     self.jobID = nil
                     self.startSent = false
+                    self.startTask = nil
                     self.dictation.stagePhase = .idle
                     self.message = session.lastMessage ?? "Couldn't open the microphone."
                     return
                 }
             }
-            guard let self, self.jobID == job else { return }
+            guard !Task.isCancelled, self.jobID == job else {
+                // Released/cancelled while warming from cold with Keep Warm Off: release the mic.
+                if openedCold, session.preferences.warmDuration.seconds == nil {
+                    session.stopWarmSession(reason: "sandbox dictation aborted during startup")
+                }
+                return
+            }
             self.startSent = true
+            self.startTask = nil
             bridge.send(.start, jobID: job, style: self.dictation.style, document: self.buffer.documentIdentifier)
             KeyboardBridgeSignal.command.post()
         }
@@ -488,7 +503,10 @@ private final class KeyboardSandboxModel: ObservableObject {
     private func stopOrAbort() {
         guard jobID != nil else { return }
         if !startSent {
-            // Released before cold startup sent `.start`: abort cleanly so we don't send Stop ahead of Start.
+            // Released before cold startup sent `.start`: abort cleanly so we neither open the
+            // microphone after release nor send Stop ahead of Start.
+            startTask?.cancel()
+            startTask = nil
             jobID = nil
             dictation.stagePhase = .idle
             return
@@ -497,6 +515,8 @@ private final class KeyboardSandboxModel: ObservableObject {
     }
 
     private func cancelDictation() {
+        startTask?.cancel()
+        startTask = nil
         if startSent, jobID != nil { send(.cancel) }
         jobID = nil
         startSent = false

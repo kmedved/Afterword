@@ -304,14 +304,21 @@ enum SpokenLists {
         }
 
         /// The numbered run starting at marker `position` (value 1): each next number in order,
-        /// ended early by "finally" once it has two items.
+        /// ended early by "finally" once it has two items, and never crossing a fresh value-1
+        /// marker in the same family (so an earlier prose "First, ..." cannot absorb a later
+        /// "First apples, second pears." list).
         func numberedRun(from position: Int) -> [Marker] {
             let first = markers[position]
             var run = [first]
             var current = position
             while true {
-                let following = next(first.family, value: run.count + 1, after: current)
-                let finale = run.count >= 2 ? next(first.family, value: 0, after: current) : nil
+                let nextStart = next(first.family, value: 1, after: current)
+                var following = next(first.family, value: run.count + 1, after: current)
+                var finale = run.count >= 2 ? next(first.family, value: 0, after: current) : nil
+                if let nextStart {
+                    if let f = following, f > nextStart { following = nil }
+                    if let fin = finale, fin > nextStart { finale = nil }
+                }
                 switch (following, finale) {
                 case let (following?, finale?) where finale < following:
                     run.append(markers[finale])

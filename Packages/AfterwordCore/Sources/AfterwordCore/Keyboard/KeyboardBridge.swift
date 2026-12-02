@@ -85,7 +85,7 @@ public final class KeyboardBridge: @unchecked Sendable {
     /// made by the app is never lost.
     @discardableResult
     public func updatePreferences(_ change: (inout KeyboardPreferences) -> Void) -> KeyboardPreferences {
-        withExclusiveAccess {
+        withExclusiveAccess(onLockFailure: { self.unlockedRead(.preferences) ?? .default }) {
             var value: KeyboardPreferences = unlockedRead(.preferences) ?? .default
             change(&value)
             unlockedWrite(value, to: .preferences)
@@ -107,7 +107,7 @@ public final class KeyboardBridge: @unchecked Sendable {
     ) -> KeyboardCommand {
         let style = style ?? preferences.style
         let command = KeyboardCommand(kind: kind, jobID: jobID, style: style, sentAt: sentAt, document: document)
-        withExclusiveAccess {
+        withExclusiveAccess(onLockFailure: { () }) {
             var queue = unlockedCommandQueue()
             queue.append(command)
             unlockedWrite(Array(queue.suffix(Self.commandQueueLimit)), to: .command)
@@ -149,7 +149,7 @@ public final class KeyboardBridge: @unchecked Sendable {
     @discardableResult
     public func registerHandoff(_ intent: KeyboardHandoffIntent, at now: Date = Date()) -> Bool {
         guard let target = handoffURL(for: intent.id), let data = try? encoder.encode(intent) else { return false }
-        return withExclusiveAccess {
+        return withExclusiveAccess(onLockFailure: { false }) {
             let folder = target.deletingLastPathComponent()
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -166,7 +166,7 @@ public final class KeyboardBridge: @unchecked Sendable {
     /// The pending handoff with this id, if any.
     public func pendingHandoff(id: String) -> KeyboardHandoffIntent? {
         guard let target = handoffURL(for: id) else { return nil }
-        return withExclusiveAccess {
+        return withExclusiveAccess(onLockFailure: { nil }) {
             guard let data = try? Data(contentsOf: target) else { return nil }
             return try? decoder.decode(KeyboardHandoffIntent.self, from: data)
         }
@@ -187,7 +187,7 @@ public final class KeyboardBridge: @unchecked Sendable {
         guard let requestedAt, requestedAt.isFinite else { return .badTimestamp }
         if requestedAt - now > KeyboardHandoffIntent.maxFutureSkew { return .futureDated }
         if now - requestedAt > KeyboardLaunchRequest.handoffWindow { return .expired }
-        return withExclusiveAccess {
+        return withExclusiveAccess(onLockFailure: { .missing }) {
             let consumed: [String] = unlockedRead(.consumedHandoffs) ?? []
             if consumed.contains(id) { return .replayed }
             guard let data = try? Data(contentsOf: target),
@@ -362,29 +362,27 @@ public final class KeyboardBridge: @unchecked Sendable {
     }
 
     /// Runs `body` under the in-process lock and an exclusive `flock` on the bridge's lock file,
-    /// so the app and the keyboard (two processes) never interleave a read-modify-write. Without
-    /// a lock file (no App Group access) the in-process lock alone applies.
-    private func withExclusiveAccess<T>(_ body: () -> T) -> T {
+    /// so the app and the keyboard (two processes) never interleave a read-modify-write. If the
+    /// lock file cannot be opened or locked (e.g. no App Group access or a corrupted lock path),
+    /// `body` does not run and `fallback()` is returned instead so unlocked writes never race.
+    private func withExclusiveAccess<T>(onLockFailure fallback: () -> T, _ body: () -> T) -> T {
         lock.lock()
         defer { lock.unlock() }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let descriptor = open(directory.appendingPathComponent(Self.lockFileName).path, O_CREAT | O_RDWR, 0o600)
+        let lockPath = directory.appendingPathComponent(Self.lockFileName, isDirectory: false).path
+        let descriptor = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { return fallback() }
+        defer { close(descriptor) }
         var locked = false
-        if descriptor >= 0 {
-            while true {
-                if flock(descriptor, LOCK_EX) == 0 {
-                    locked = true
-                    break
-                }
-                if errno != EINTR { break }
+        while true {
+            if flock(descriptor, LOCK_EX) == 0 {
+                locked = true
+                break
             }
+            if errno != EINTR { break }
         }
-        defer {
-            if descriptor >= 0 {
-                if locked { _ = flock(descriptor, LOCK_UN) }
-                close(descriptor)
-            }
-        }
+        guard locked else { return fallback() }
+        defer { _ = flock(descriptor, LOCK_UN) }
         return body()
     }
 

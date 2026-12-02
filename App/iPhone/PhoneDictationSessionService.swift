@@ -62,6 +62,15 @@ final class PhoneDictationSessionService: ObservableObject {
     /// interruption, a route change, or playback): the session closes when it's delivered.
     private var closesAfterTranscription = false
     private var isOpeningSession = false
+    /// Dedicated serial queue for `AVAudioSession` activation/deactivation so synchronous
+    /// CoreAudio XPC calls never block the main thread or interleave out of order.
+    private nonisolated static let audioSessionQueue = DispatchQueue(
+        label: "com.kmedved.afterword.dictation.audioSession",
+        qos: .userInitiated
+    )
+    /// Monotonic counter bumped on every open/yield so a queued off-main deactivation can never
+    /// deactivate an audio session that recording, playback, or a newer warm session just claimed.
+    private let audioSessionGeneration = AudioSessionGeneration()
 
     private static let filePrefix = "afterword-dictation-"
 
@@ -208,9 +217,9 @@ final class PhoneDictationSessionService: ObservableObject {
                 return false
             }
             if engine != nil, jobID != nil {
-            guard await speechModelReady(jobID: jobID) else { return false }
-        }
-        if engine == nil {
+                guard await speechModelReady(jobID: jobID) else { return false }
+            }
+            if engine == nil {
                 // Library playback stops first; the warm session never plays under it.
                 onWillStartWarmSession()
                 guard !isPlayingLibraryAudio() else {
@@ -218,7 +227,7 @@ final class PhoneDictationSessionService: ObservableObject {
                     return false
                 }
                 do {
-                    try openEngine()
+                    try await openEngine()
                 } catch {
                     log.error("Keyboard warm session failed to start: \(error.localizedDescription)")
                     fail("Couldn't open the microphone", jobID: jobID)
@@ -236,10 +245,10 @@ final class PhoneDictationSessionService: ObservableObject {
     }
 
     /// Ends the warm session; a dictation under way is cancelled.
-    func stopWarmSession(reason: String) {
+    func stopWarmSession(reason: String, deactivateAudioSession: Bool = true) {
         guard engine != nil || state != .offline || activeJob != nil else { return }
         cancelActiveJob()
-        closeSession()
+        closeSession(deactivateAudioSession: deactivateAudioSession)
         state = .offline
         publishSnapshot(signal: true)
         log.info("Keyboard warm session ended (\(reason))")
@@ -247,15 +256,23 @@ final class PhoneDictationSessionService: ObservableObject {
 
     /// A real recording is starting: dictation gives the microphone back first.
     func yieldToRecording() {
+        // Always cancel any queued off-main deactivation before library recording takes the session.
+        _ = audioSessionGeneration.bump()
         guard engine != nil || activeJob != nil else { return }
-        stopWarmSession(reason: "recording started")
+        stopWarmSession(reason: "recording started", deactivateAudioSession: false)
     }
 
     /// Library playback is starting: the microphone closes, and a dictation under way is
     /// transcribed and delivered instead of lost.
     func yieldToPlayback() {
+        // Always cancel any queued off-main deactivation before library playback takes the session.
+        _ = audioSessionGeneration.bump()
         guard engine != nil || activeJob != nil else { return }
-        releaseMicrophone(action: WarmDictationPolicy.interruptionAction(for: state), reason: "playback started")
+        releaseMicrophone(
+            action: WarmDictationPolicy.interruptionAction(for: state),
+            reason: "playback started",
+            deactivateAudioSession: false
+        )
     }
 
     /// The engine problem that stops a dictation before it records, if any (never a fallback).
@@ -333,10 +350,19 @@ final class PhoneDictationSessionService: ObservableObject {
         }
     }
 
-    private func openEngine() throws {
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .allowBluetoothHFP, .defaultToSpeaker])
-        try session.setActive(true)
+    private func openEngine() async throws {
+        let openGen = audioSessionGeneration.bump()
+        try await Self.activateAudioSession()
+        // Recording, playback, or another start may have taken the audio session while `setActive` ran.
+        guard audioSessionGeneration.current() == openGen,
+              !isRecordingLibraryAudio(),
+              !isPlayingLibraryAudio(),
+              engine == nil else {
+            if audioSessionGeneration.current() == openGen {
+                deactivateAudioSessionIfUnused()
+            }
+            throw CocoaError(.userCancelled)
+        }
         do {
             let engine = AVAudioEngine()
             let input = engine.inputNode
@@ -363,6 +389,25 @@ final class PhoneDictationSessionService: ObservableObject {
             throw error
         }
         observeAudioSession()
+    }
+
+    private nonisolated static func activateAudioSession() async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            audioSessionQueue.async {
+                do {
+                    let session = AVAudioSession.sharedInstance()
+                    try session.setCategory(
+                        .playAndRecord,
+                        mode: .default,
+                        options: [.mixWithOthers, .allowBluetoothHFP, .defaultToSpeaker]
+                    )
+                    try session.setActive(true)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     private func observeAudioSession() {
@@ -421,29 +466,33 @@ final class PhoneDictationSessionService: ObservableObject {
 
     /// Gives the microphone back. A recording is transcribed (and delivered) first; a
     /// transcription under way keeps running; the session then closes.
-    private func releaseMicrophone(action: WarmDictationPolicy.InterruptionAction, reason: String) {
+    private func releaseMicrophone(
+        action: WarmDictationPolicy.InterruptionAction,
+        reason: String,
+        deactivateAudioSession: Bool = true
+    ) {
         switch action {
         case .stopSession:
-            stopWarmSession(reason: reason)
+            stopWarmSession(reason: reason, deactivateAudioSession: deactivateAudioSession)
         case .finishAndTranscribe:
             finish()
             if transcription != nil {
-                closeMicrophoneKeepingTranscription(reason: reason)
+                closeMicrophoneKeepingTranscription(reason: reason, deactivateAudioSession: deactivateAudioSession)
             } else {
                 // Nothing to transcribe: close, keeping a "No speech heard" on screen.
-                closeSession()
+                closeSession(deactivateAudioSession: deactivateAudioSession)
                 if state != .failed { state = .offline }
                 publishSnapshot(signal: true)
                 log.info("Keyboard warm session ended (\(reason))")
             }
         case .releaseMicrophone:
-            closeMicrophoneKeepingTranscription(reason: reason)
+            closeMicrophoneKeepingTranscription(reason: reason, deactivateAudioSession: deactivateAudioSession)
         }
     }
 
-    private func closeMicrophoneKeepingTranscription(reason: String) {
+    private func closeMicrophoneKeepingTranscription(reason: String, deactivateAudioSession: Bool = true) {
         closesAfterTranscription = true
-        closeEngine()
+        closeEngine(deactivateAudioSession: deactivateAudioSession)
         expiryTimer?.invalidate()
         expiryTimer = nil
         expiresAt = nil
@@ -451,8 +500,8 @@ final class PhoneDictationSessionService: ObservableObject {
         log.info("Keyboard warm session closed the microphone (\(reason)); the dictation is still transcribing")
     }
 
-    private func closeSession() {
-        closeEngine()
+    private func closeSession(deactivateAudioSession: Bool = true) {
+        closeEngine(deactivateAudioSession: deactivateAudioSession)
         expiryTimer?.invalidate()
         expiryTimer = nil
         heartbeat?.invalidate()
@@ -461,7 +510,7 @@ final class PhoneDictationSessionService: ObservableObject {
         closesAfterTranscription = false
     }
 
-    private func closeEngine() {
+    private func closeEngine(deactivateAudioSession: Bool = true) {
         for observer in [interruptionObserver, configurationObserver].compactMap({ $0 }) {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -471,7 +520,9 @@ final class PhoneDictationSessionService: ObservableObject {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         self.engine = nil
-        deactivateAudioSessionIfUnused()
+        if deactivateAudioSession {
+            deactivateAudioSessionIfUnused()
+        }
     }
 
     private func deactivateAudioSessionIfUnused() {
@@ -479,7 +530,18 @@ final class PhoneDictationSessionService: ObservableObject {
             isRecordingLibraryAudio: isRecordingLibraryAudio(),
             isPlayingLibraryAudio: isPlayingLibraryAudio()
         ) else { return }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        let expected = audioSessionGeneration.current()
+        Self.deactivateAudioSessionOffMain(expectedGeneration: expected, generation: audioSessionGeneration)
+    }
+
+    private nonisolated static func deactivateAudioSessionOffMain(
+        expectedGeneration: UInt64,
+        generation: AudioSessionGeneration
+    ) {
+        audioSessionQueue.async {
+            guard generation.current() == expectedGeneration else { return }
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     // MARK: - Commands
@@ -884,5 +946,25 @@ final class DictationTapWriter: @unchecked Sendable {
         writeErrors = 0
         loudest = 0
         return captured
+    }
+}
+
+/// Thread-safe monotonic counter so off-main `AVAudioSession` deactivation skips when a newer
+/// warm open, library recording, or library playback has already claimed the audio session.
+private final class AudioSessionGeneration: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+
+    func bump() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        value &+= 1
+        return value
+    }
+
+    func current() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

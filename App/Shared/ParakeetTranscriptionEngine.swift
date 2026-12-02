@@ -64,6 +64,15 @@ actor ParakeetModelStore {
         "JointDecision.mlmodelc",
         "parakeet_vocab.json"
     ]
+    /// Every compiled CoreML component in Fluid Speech Pro must contain all four files, non-empty.
+    /// Checking `coremldata.bin` alone would miss a missing `weights/weight.bin` and crash CoreML.
+    private static let fluidSpeechProComponentFiles: [String] = [
+        "coremldata.bin",
+        "model.mil",
+        "metadata.json",
+        "weights/weight.bin"
+    ]
+    private static let fluidSpeechProManifestName = ".afterword-manifest.json"
     private static let fluidSpeechProDownloadPrefixes: [String] = [
         "Preprocessor.mlmodelc/",
         "Encoder.mlmodelc/",
@@ -198,7 +207,7 @@ actor ParakeetModelStore {
     }
 
     func unloadCachedManager() async {
-        guard activeTranscriptionCount == 0 else { return }
+        guard activeTranscriptionCount == 0, loadingVariant == nil else { return }
         let manager = loadedManager
         loadedManager = nil
         loadedVariant = nil
@@ -217,13 +226,10 @@ actor ParakeetModelStore {
             throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
         }
 
-        activeTranscriptionCount += 1
-        defer { activeTranscriptionCount = max(0, activeTranscriptionCount - 1) }
-
         let manager: AsrManager
         let decoderLayers: Int
         do {
-            (manager, decoderLayers) = try await loadManager(for: variant, progressHandler: progressHandler)
+            (manager, decoderLayers) = try await acquireManager(for: variant, progressHandler: progressHandler)
         } catch is CancellationError {
             throw TranscriptionError.cancelled
         } catch let txError as TranscriptionError {
@@ -234,6 +240,7 @@ actor ParakeetModelStore {
             }
             throw TranscriptionError.failed(reason: "Could not load Parakeet model '\(variant)': \(error.localizedDescription)")
         }
+        defer { activeTranscriptionCount = max(0, activeTranscriptionCount - 1) }
 
         if Task.isCancelled {
             throw TranscriptionError.cancelled
@@ -306,51 +313,69 @@ actor ParakeetModelStore {
         )
     }
 
-    private func loadManager(
+    /// Acquires `AsrManager` for `variant` and increments `activeTranscriptionCount` atomically.
+    /// Never tears down or overlaps with an active transcription of another variant.
+    private func acquireManager(
         for variant: String,
         progressHandler: (@Sendable (Double) -> Void)? = nil
     ) async throws -> (AsrManager, Int) {
-        if let loadedManager, loadedVariant == variant {
-            return (loadedManager, loadedDecoderLayers)
-        }
-
-        let version = try Self.modelVersion(for: variant)
-        let targetDir = try modelDirectory(for: variant)
-
-        // Wait out a download or removal of this variant before touching its directory.
-        while busyVariants.contains(variant) {
-            try await Task.sleep(for: .milliseconds(250))
-        }
-        if !isVariantInstalled(variant) {
-            _ = try await downloadModel(variant: variant) { fraction in
-                progressHandler?(fraction)
+        while true {
+            try Task.checkCancellation()
+            if let loadedManager, loadedVariant == variant, loadingVariant == nil {
+                activeTranscriptionCount += 1
+                return (loadedManager, loadedDecoderLayers)
             }
+            if loadingVariant != nil || activeTranscriptionCount > 0 {
+                try await Task.sleep(for: .milliseconds(100))
+                continue
+            }
+
+            let version = try Self.modelVersion(for: variant)
+            let targetDir = try modelDirectory(for: variant)
+
+            // Reserve loading before any suspension so another variant can't race in.
+            loadingVariant = variant
+            defer {
+                if loadingVariant == variant {
+                    loadingVariant = nil
+                }
+            }
+
+            // Wait out a download or removal of this variant before touching its directory.
+            while busyVariants.contains(variant) {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            if !isVariantInstalled(variant) {
+                _ = try await downloadModel(variant: variant) { fraction in
+                    progressHandler?(fraction)
+                }
+            }
+
+            try Task.checkCancellation()
+
+            // Release any previous model before loading a new one to bound peak memory on iPhone & Mac.
+            let existing = loadedManager
+            loadedManager = nil
+            loadedVariant = nil
+            await existing?.cleanup()
+
+            log.info("Loading Parakeet CoreML model '\(variant)'")
+            let models: AsrModels
+            if Self.isFluidSpeechPro(variant) {
+                models = try Self.loadFluidSpeechProModels(from: targetDir)
+            } else {
+                models = try await AsrModels.load(from: targetDir, version: version)
+            }
+            try Task.checkCancellation()
+
+            let manager = AsrManager(config: .default, models: models)
+            loadedManager = manager
+            loadedVariant = variant
+            loadedDecoderLayers = version.decoderLayers
+            loadingVariant = nil
+            activeTranscriptionCount += 1
+            return (manager, version.decoderLayers)
         }
-
-        try Task.checkCancellation()
-
-        // Release any previous model before loading a new one to bound peak memory on iPhone & Mac.
-        let existing = loadedManager
-        loadedManager = nil
-        loadedVariant = nil
-        loadingVariant = variant
-        defer { loadingVariant = nil }
-        await existing?.cleanup()
-
-        log.info("Loading Parakeet CoreML model '\(variant)'")
-        let models: AsrModels
-        if Self.isFluidSpeechPro(variant) {
-            models = try Self.loadFluidSpeechProModels(from: targetDir)
-        } else {
-            models = try await AsrModels.load(from: targetDir, version: version)
-        }
-        try Task.checkCancellation()
-
-        let manager = AsrManager(config: .default, models: models)
-        loadedManager = manager
-        loadedVariant = variant
-        loadedDecoderLayers = version.decoderLayers
-        return (manager, version.decoderLayers)
     }
 
     // MARK: - Fluid Speech Pro (CC BY 4.0)
@@ -361,15 +386,54 @@ actor ParakeetModelStore {
         let size: Int64?
     }
 
-    private static func fluidSpeechProBundleIsComplete(at directory: URL) -> Bool {
+    private struct FluidSpeechProManifest: Codable {
+        let files: [String: Int64]
+    }
+
+    private static func regularNonEmptyFileSize(at url: URL) -> Int64? {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize,
+              size > 0 else {
+            return nil
+        }
+        return Int64(size)
+    }
+
+    static func fluidSpeechProBundleIsComplete(at directory: URL) -> Bool {
         let fm = FileManager.default
         for entry in fluidSpeechProRequiredEntries {
             let url = directory.appendingPathComponent(entry)
-            guard fm.fileExists(atPath: url.path) else { return false }
             if entry.hasSuffix(".mlmodelc") {
-                let coreData = url.appendingPathComponent("coremldata.bin")
-                let weights = url.appendingPathComponent("weights/weight.bin")
-                guard fm.fileExists(atPath: coreData.path) || fm.fileExists(atPath: weights.path) else {
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+                    return false
+                }
+                for relativeFile in fluidSpeechProComponentFiles {
+                    let fileURL = url.appendingPathComponent(relativeFile, isDirectory: false)
+                    guard regularNonEmptyFileSize(at: fileURL) != nil else {
+                        return false
+                    }
+                }
+            } else {
+                guard regularNonEmptyFileSize(at: url) != nil else {
+                    return false
+                }
+            }
+        }
+        let manifestURL = directory.appendingPathComponent(fluidSpeechProManifestName, isDirectory: false)
+        if fm.fileExists(atPath: manifestURL.path) {
+            guard let data = try? Data(contentsOf: manifestURL),
+                  let manifest = try? JSONDecoder().decode(FluidSpeechProManifest.self, from: data),
+                  !manifest.files.isEmpty else {
+                return false
+            }
+            for (relativePath, expectedSize) in manifest.files {
+                let fileURL = directory.appendingPathComponent(relativePath, isDirectory: false)
+                guard let actualSize = regularNonEmptyFileSize(at: fileURL) else {
+                    return false
+                }
+                if expectedSize > 0, actualSize != expectedSize {
                     return false
                 }
             }
@@ -404,6 +468,7 @@ actor ParakeetModelStore {
 
         let totalBytes = max(1, files.reduce(Int64(0)) { $0 + max(1, $1.size ?? 1) })
         var downloadedBytes: Int64 = 0
+        var manifestFiles: [String: Int64] = [:]
 
         for file in files {
             try Task.checkCancellation()
@@ -431,9 +496,20 @@ actor ParakeetModelStore {
             }
             try fm.moveItem(at: tempFileURL, to: destination)
 
+            guard let actualSize = regularNonEmptyFileSize(at: destination) else {
+                throw TranscriptionError.failed(reason: "Downloaded Fluid Speech Pro file '\(file.path)' was empty.")
+            }
+            if let expectedSize = file.size, expectedSize > 0, actualSize != expectedSize {
+                throw TranscriptionError.failed(reason: "Downloaded Fluid Speech Pro file '\(file.path)' was truncated.")
+            }
+            manifestFiles[file.path] = actualSize
+
             downloadedBytes += max(1, file.size ?? 1)
             progressHandler(min(0.99, Double(downloadedBytes) / Double(totalBytes)))
         }
+
+        let manifestData = try JSONEncoder().encode(FluidSpeechProManifest(files: manifestFiles))
+        try manifestData.write(to: stagingDir.appendingPathComponent(fluidSpeechProManifestName, isDirectory: false), options: [.atomic])
 
         guard fluidSpeechProBundleIsComplete(at: stagingDir) else {
             throw TranscriptionError.failed(reason: "Downloaded Fluid Speech Pro bundle was incomplete.")
@@ -453,6 +529,11 @@ actor ParakeetModelStore {
     }
 
     private static func loadFluidSpeechProModels(from directory: URL) throws -> AsrModels {
+        // Validate every compiled bundle (including weights/weight.bin) before handing to CoreML,
+        // because CoreML can segfault in MIL compilation if a weights blob is missing.
+        guard fluidSpeechProBundleIsComplete(at: directory) else {
+            throw TranscriptionError.failed(reason: "Fluid Speech Pro model files are incomplete. Re-download the model in Settings.")
+        }
         func loadComponent(_ name: String, computeUnits: MLComputeUnits) throws -> MLModel {
             let url = directory.appendingPathComponent(name)
             guard FileManager.default.fileExists(atPath: url.path) else {

@@ -233,7 +233,14 @@ final class TranscriptionCoordinator: ObservableObject {
               !isDownloadingAnyModel, !isWarmDictationRunning else {
             throw WarmDictationError.libraryBusy
         }
-        guard installedParakeetVariants.contains(variant) else { throw WarmDictationError.modelNotInstalled }
+        // Re-check disk completeness so a damaged/removed bundle fails fast instead of triggering a download.
+        let installed = await parakeetStore.installedVariants()
+        installedParakeetVariants = installed
+        guard installed.contains(variant) else { throw WarmDictationError.modelNotInstalled }
+        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil,
+              !isDownloadingAnyModel, !isWarmDictationRunning else {
+            throw WarmDictationError.libraryBusy
+        }
         activeWarmDictations += 1
         defer {
             activeWarmDictations -= 1
@@ -332,6 +339,13 @@ final class TranscriptionCoordinator: ObservableObject {
 
     func downloadWhisperModel(variant: String) async {
         guard !isDownloadingAnyModel else { return }
+        #if os(iOS)
+        // iPhone keeps one ML model resident at a time; never download/prewarm beside an active job or warm dictation.
+        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
+            whisperDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
+            return
+        }
+        #endif
         whisperDownloadError = nil
         downloadingWhisperVariant = variant
         whisperDownloadProgress = 0
@@ -341,6 +355,7 @@ final class TranscriptionCoordinator: ObservableObject {
             // Jobs wait while a Settings download runs (iPhone); resume the queue now.
             scheduleDrain()
         }
+        await prepareMemory(for: .whisper)
         do {
             _ = try await modelStore.downloadModel(variant: variant) { [weak self] fraction in
                 Task { @MainActor [weak self] in
@@ -368,6 +383,14 @@ final class TranscriptionCoordinator: ObservableObject {
 
     func downloadParakeetModel(variant: String) async {
         guard !isDownloadingAnyModel else { return }
+        #if os(iOS)
+        // iPhone keeps one ML model resident at a time; never download or compile another Parakeet
+        // model while library transcription, speaker identification, or warm dictation is running.
+        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
+            parakeetDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
+            return
+        }
+        #endif
         parakeetDownloadError = nil
         downloadingParakeetVariant = variant
         parakeetDownloadProgress = 0
@@ -377,6 +400,7 @@ final class TranscriptionCoordinator: ObservableObject {
             // Jobs wait while a Settings download runs (iPhone); resume the queue now.
             scheduleDrain()
         }
+        await prepareMemory(for: .parakeet)
         do {
             _ = try await parakeetStore.downloadModel(variant: variant) { [weak self] fraction in
                 Task { @MainActor [weak self] in
@@ -408,7 +432,7 @@ final class TranscriptionCoordinator: ObservableObject {
         guard !isDownloadingAnyModel else { return }
         #if os(iOS)
         // `downloadModel` loads the model; iPhone keeps one model resident, so never alongside a running job.
-        guard activeAttempt == nil, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
+        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
             denoiseDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
             return
         }
@@ -456,7 +480,7 @@ final class TranscriptionCoordinator: ObservableObject {
     func downloadDiarizerModels() async {
         guard !isDownloadingAnyModel else { return }
         #if os(iOS)
-        guard activeAttempt == nil, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
+        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
             diarizerDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
             return
         }

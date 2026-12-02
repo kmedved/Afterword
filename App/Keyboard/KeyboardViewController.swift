@@ -20,6 +20,9 @@ final class KeyboardViewController: UIInputViewController {
     private var pollTimer: Timer?
     private var pollInterval: TimeInterval = 0
     private var isShown = false
+    /// Set on the run-loop turn after `viewDidAppear`, once UIKit has finished establishing
+    /// the host connection so `needsInputModeSwitchKey` never logs an early-query warning.
+    private var hasAppeared = false
     private var cachedBridge: KeyboardBridge?
     private var preferences = KeyboardPreferences.default
     /// In-keyboard dictation failed to capture, or Apple Speech's model needs Afterword: the warm
@@ -113,9 +116,7 @@ final class KeyboardViewController: UIInputViewController {
         reportFullAccess(force: true)
         reloadPreferences()
         model.style = preferences.style
-        if view.window != nil {
-            model.needsGlobeKey = needsInputModeSwitchKey
-        }
+        if hasAppeared { syncGlobeKey() }
         host?.prepareForField()
         checkSpeechAssets()
         syncDictation()
@@ -149,28 +150,47 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         // iOS delays touches near the screen's side edges in a keyboard's window while it waits
-        // for system gestures; the edge keys would lag.
-        view.window?.gestureRecognizers?.forEach { $0.delaysTouchesBegan = false }
+        // for system gestures; the edge keys would lag. Skip UIKit's system gate recognizers,
+        // which warn on `delaysTouchesBegan` changes.
+        for recognizer in view.window?.gestureRecognizers ?? [] {
+            let className = String(describing: type(of: recognizer))
+            guard !className.contains("SystemGestureGate") else { continue }
+            recognizer.delaysTouchesBegan = false
+        }
         host?.keyboardDidAppear()
-        if model.needsGlobeKey != needsInputModeSwitchKey {
-            model.needsGlobeKey = needsInputModeSwitchKey
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isShown else { return }
+            self.hasAppeared = true
+            self.syncGlobeKey()
         }
         // UIKit invokes this completion on com.apple.TextInput.lexicon-request (not main);
         // building the closure in a nonisolated helper prevents Swift 6's @MainActor thunk
-        // from trapping on the background XPC reply queue.
-        requestSupplementaryLexicon(completion: Self.lexiconCompletion { [weak self] entries in
-            self?.host?.loadLexiconEntries(entries)
+        // from trapping on the background XPC reply queue, and hopping before reading
+        // `UILexicon` avoids off-main UIKit property warnings.
+        requestSupplementaryLexicon(completion: Self.lexiconCompletion { [weak self] lexicon in
+            self?.host?.loadLexicon(lexicon)
         })
     }
 
+    private struct LexiconBox: @unchecked Sendable {
+        let lexicon: UILexicon
+    }
+
     private nonisolated static func lexiconCompletion(
-        deliver: @escaping @MainActor ([(userInput: String, documentText: String)]) -> Void
+        deliver: @escaping @MainActor (UILexicon) -> Void
     ) -> (UILexicon) -> Void {
         { lexicon in
-            let entries = lexicon.entries.map { (userInput: $0.userInput, documentText: $0.documentText) }
+            let box = LexiconBox(lexicon: lexicon)
             Task { @MainActor in
-                deliver(entries)
+                deliver(box.lexicon)
             }
+        }
+    }
+
+    private func syncGlobeKey() {
+        let needsGlobe = needsInputModeSwitchKey
+        if model.needsGlobeKey != needsGlobe {
+            model.needsGlobeKey = needsGlobe
         }
     }
 
@@ -193,19 +213,18 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
-        if view.window != nil, model.needsGlobeKey != needsInputModeSwitchKey {
-            model.needsGlobeKey = needsInputModeSwitchKey
-        }
         if let host { applyHeight(host.preferredHeight) }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        if hasAppeared { syncGlobeKey() }
         host?.textDidChange()
     }
 
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
+        if hasAppeared { syncGlobeKey() }
         host?.textDidChange()
     }
 
@@ -230,7 +249,14 @@ final class KeyboardViewController: UIInputViewController {
 
     private func configureModel() {
         model.onDictateKeyPress = { [weak self] _ in self?.dictateKeyPressed() }
-        model.onDictateKeyAbandon = { [weak self] in self?.localDictation?.discard() }
+        model.onDictateKeyAbandon = { [weak self] in
+            guard let self else { return }
+            if self.dictateAwaitsAssetCheck {
+                self.dictateAwaitsAssetCheck = false
+                self.setPhase(.idle)
+            }
+            self.localDictation?.discard()
+        }
         model.onDictateTap = { [weak self] in self?.dictateTapped() }
         model.onLocalDictateTap = { [weak self] in self?.dictateTapped() }
         model.onOpenAppToDictate = { [weak self] in self?.dictateTapped() }
@@ -239,8 +265,11 @@ final class KeyboardViewController: UIInputViewController {
         model.onStyleSelected = { [weak self] style in self?.select(style) }
         model.onOpenURL = { [weak self] url in
             guard let self else { return }
-            ContainingAppOpener.open(url, from: self) { [weak self] opened in
+            let opening = ContainingAppOpener.open(url, from: self) { [weak self] opened in
                 guard let self, !opened else { return }
+                self.showFailure("Open Afterword to continue")
+            }
+            if !opening {
                 self.showFailure("Open Afterword to continue")
             }
         }
@@ -471,6 +500,11 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func stopTapped() {
+        if dictateAwaitsAssetCheck {
+            dictateAwaitsAssetCheck = false
+            setPhase(.idle)
+            return
+        }
         if let local = localDictation, local.isVisible {
             local.stop()
         } else if let job = warmJobID, let bridge {

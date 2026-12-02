@@ -629,4 +629,28 @@ struct KeyboardPreferencesEditTests {
         #expect(!eight.isTooLong)
         #expect(DictationVocabulary.maxReplacementWords == 8)
     }
+
+    @Test("When the cross-process lock file cannot be opened, exclusive bridge operations fail closed without unlocked writes")
+    func lockFailureFailsClosed() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        bridge.setPreferences(KeyboardPreferences(vocabulary: DictationVocabulary(terms: ["KeepMe"])))
+
+        // Replace `.bridge.lock` with a directory so `open(..., O_RDWR)` fails with EISDIR.
+        let lockURL = directory.appendingPathComponent(KeyboardBridge.lockFileName)
+        try? FileManager.default.removeItem(at: lockURL)
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: true)
+
+        let returned = bridge.updatePreferences { $0.addTerm("ShouldNotWrite") }
+        #expect(returned.vocabulary.terms == ["KeepMe"])
+        #expect(bridge.preferences.vocabulary.terms == ["KeepMe"])
+
+        _ = bridge.send(.start, jobID: "blocked-job")
+        #expect(bridge.commandQueue().isEmpty)
+
+        let intent = KeyboardHandoffIntent(id: "blocked-handoff", kind: .startRecording, createdAt: 100, document: nil)
+        #expect(!bridge.registerHandoff(intent, at: Date(timeIntervalSince1970: 100)))
+        #expect(bridge.pendingHandoff(id: "blocked-handoff") == nil)
+        #expect(bridge.consumeHandoff(id: "blocked-handoff", kind: .startRecording, requestedAt: 100, at: 100) == .missing)
+    }
 }
