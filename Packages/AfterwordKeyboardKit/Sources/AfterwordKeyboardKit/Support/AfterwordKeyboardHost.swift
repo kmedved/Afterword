@@ -43,7 +43,6 @@ public final class AfterwordKeyboardHost {
     public convenience init(inputViewController controller: UIInputViewController, model: KeyboardDictationModel) {
         let target = DocumentProxyTextTarget { [weak controller] in controller?.textDocumentProxy }
         self.init(model: model, target: target)
-        model.needsGlobeKey = controller.needsInputModeSwitchKey
         keyboard.hostController = controller
     }
 
@@ -104,6 +103,11 @@ public final class AfterwordKeyboardHost {
     /// Supplies the user's lexicon (contacts' names, text replacements) to autocorrect.
     public func loadLexicon(_ lexicon: UILexicon) {
         keyboard.loadLexicon(lexicon)
+    }
+
+    /// Supplies extracted lexicon entries (`userInput`, `documentText`) to autocorrect.
+    public func loadLexiconEntries(_ entries: [(userInput: String, documentText: String)]) {
+        keyboard.loadLexiconEntries(entries)
     }
 
     /// The text around the cursor, as the field reports it.

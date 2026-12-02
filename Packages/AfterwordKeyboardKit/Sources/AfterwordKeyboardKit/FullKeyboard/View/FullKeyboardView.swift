@@ -430,6 +430,11 @@ final class FullKeyboardView: UIView {
         engine.refreshSuggestions()
     }
 
+    func loadLexiconEntries(_ entries: [(userInput: String, documentText: String)]) {
+        engine.autocorrect.loadLexiconEntries(entries)
+        engine.refreshSuggestions()
+    }
+
     // MARK: - Language
 
     /// Fixtures pin one layout; otherwise Settings › Keyboard › Languages, whose Automatic

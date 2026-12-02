@@ -26,11 +26,19 @@ enum ContainingAppOpener {
         }
         let implementation = application.method(for: selector)
         let open = unsafeBitCast(implementation, to: OpenFunction.self)
-        let handler: Completion = { opened in
-            Task { @MainActor in completion?(opened) }
-        }
+        let handler = makeCompletion(completion)
         open(application, selector, url as NSURL, NSDictionary(), handler)
         return true
+    }
+
+    /// Built outside `@MainActor` so Swift 6 emits no main-actor executor check if iOS calls the
+    /// ObjC completion block on a background queue.
+    private nonisolated static func makeCompletion(
+        _ completion: (@MainActor (Bool) -> Void)?
+    ) -> Completion {
+        { opened in
+            Task { @MainActor in completion?(opened) }
+        }
     }
 
     private static func application(from responder: UIResponder) -> UIResponder? {

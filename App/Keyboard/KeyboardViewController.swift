@@ -113,7 +113,9 @@ final class KeyboardViewController: UIInputViewController {
         reportFullAccess(force: true)
         reloadPreferences()
         model.style = preferences.style
-        model.needsGlobeKey = needsInputModeSwitchKey
+        if view.window != nil {
+            model.needsGlobeKey = needsInputModeSwitchKey
+        }
         host?.prepareForField()
         checkSpeechAssets()
         syncDictation()
@@ -150,8 +152,25 @@ final class KeyboardViewController: UIInputViewController {
         // for system gestures; the edge keys would lag.
         view.window?.gestureRecognizers?.forEach { $0.delaysTouchesBegan = false }
         host?.keyboardDidAppear()
-        requestSupplementaryLexicon { [weak self] lexicon in
-            self?.host?.loadLexicon(lexicon)
+        if model.needsGlobeKey != needsInputModeSwitchKey {
+            model.needsGlobeKey = needsInputModeSwitchKey
+        }
+        // UIKit invokes this completion on com.apple.TextInput.lexicon-request (not main);
+        // building the closure in a nonisolated helper prevents Swift 6's @MainActor thunk
+        // from trapping on the background XPC reply queue.
+        requestSupplementaryLexicon(completion: Self.lexiconCompletion { [weak self] entries in
+            self?.host?.loadLexiconEntries(entries)
+        })
+    }
+
+    private nonisolated static func lexiconCompletion(
+        deliver: @escaping @MainActor ([(userInput: String, documentText: String)]) -> Void
+    ) -> (UILexicon) -> Void {
+        { lexicon in
+            let entries = lexicon.entries.map { (userInput: $0.userInput, documentText: $0.documentText) }
+            Task { @MainActor in
+                deliver(entries)
+            }
         }
     }
 
@@ -174,7 +193,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
-        if model.needsGlobeKey != needsInputModeSwitchKey {
+        if view.window != nil, model.needsGlobeKey != needsInputModeSwitchKey {
             model.needsGlobeKey = needsInputModeSwitchKey
         }
         if let host { applyHeight(host.preferredHeight) }

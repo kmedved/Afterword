@@ -2,6 +2,7 @@ import Foundation
 import AfterwordCore
 @testable import AfterwordKeyboardKit
 import Testing
+import UIKit
 
 @Suite("Keyboard Kit Resources")
 struct KeyboardKitResourceTests {
@@ -242,5 +243,147 @@ struct KeyboardCaptureFilesTests {
         #expect(!KeyboardCaptureFiles.isProtected(active))
         #expect(!FileManager.default.fileExists(atPath: active.path))
         #expect(KeyboardCaptureFiles.sweepStale(in: directory) == 0)
+    }
+}
+
+@MainActor
+@Suite("Keyboard Live Simulator Flows")
+struct KeyboardSimulatorFlowTests {
+    private func makeMountedHost(
+        style: UIUserInterfaceStyle = .light,
+        width: CGFloat = 440
+    ) -> (window: UIWindow, buffer: KeyboardTextBuffer, model: KeyboardDictationModel, host: AfterwordKeyboardHost) {
+        let buffer = KeyboardTextBuffer()
+        let model = KeyboardDictationModel()
+        model.hasFullAccess = true
+        model.canDictateInKeyboard = true
+        let host = AfterwordKeyboardHost(buffer: buffer, model: model)
+        host.prepareForField()
+
+        let height = max(host.preferredHeight, 260)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: height))
+        window.overrideUserInterfaceStyle = style
+        host.view.overrideUserInterfaceStyle = style
+        host.view.frame = window.bounds
+        host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        window.addSubview(host.view)
+        window.makeKeyAndVisible()
+        host.keyboardDidAppear()
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        // Re-apply measured height once width is known.
+        let measured = host.preferredHeight
+        window.frame = CGRect(x: 0, y: 0, width: width, height: measured)
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        return (window, buffer, model, host)
+    }
+
+    private func layout(_ host: AfterwordKeyboardHost, in window: UIWindow) {
+        let height = host.preferredHeight
+        if window.frame.height != height {
+            window.frame = CGRect(x: 0, y: 0, width: window.frame.width, height: height)
+            host.view.frame = window.bounds
+        }
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+
+    private func tap(_ key: KeyKind, on host: AfterwordKeyboardHost, id: Int = 1) throws {
+        let frame = try #require(host.keyboard.engine.layout.key(key)?.frame, "key \(key) missing from current plane")
+        let point = CGPoint(x: frame.midX, y: frame.midY)
+        host.keyboard.engine.touchBegan(id: id, at: point)
+        host.keyboard.engine.touchEnded(id: id, at: point)
+    }
+
+    private func saveSnapshot(_ name: String, view: UIView) {
+        guard let dir = ProcessInfo.processInfo.environment["AFTERWORD_KEYBOARD_SNAPSHOT_DIR"], !dir.isEmpty else {
+            return
+        }
+        let folder = URL(fileURLWithPath: dir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(bounds: view.bounds, format: format)
+        let image = renderer.image { ctx in
+            view.layer.render(in: ctx.cgContext)
+        }
+        if let png = image.pngData() {
+            try? png.write(to: folder.appendingPathComponent("\(name).png"), options: .atomic)
+        }
+    }
+
+    @Test("Live Simulator typing, autocorrect, accents, numbers, emoji panel, and dictation states")
+    func fullInteractiveFlows() throws {
+        let (window, buffer, model, host) = makeMountedHost(style: .light)
+        host.loadLexiconEntries([(userInput: "omw", documentText: "On my way!")])
+        layout(host, in: window)
+        #expect(host.preferredHeight > 200)
+        saveSnapshot("01-qwerty-light", view: host.view)
+
+        // 1. Type "teh " via real touch coordinates -> autocorrect produces "The " (or "the ").
+        try tap(.character("t"), on: host, id: 1)
+        try tap(.character("e"), on: host, id: 2)
+        try tap(.character("h"), on: host, id: 3)
+        layout(host, in: window)
+        #expect(buffer.text.lowercased() == "teh")
+        try tap(.space, on: host, id: 4)
+        layout(host, in: window)
+        #expect(buffer.text == "The " || buffer.text == "the ", "Expected autocorrect for 'teh ', got '\(buffer.text)'")
+
+        // 2. Long-press accent picker on "e" selecting "é".
+        let eFrame = try #require(host.keyboard.engine.layout.key(.character("e"))?.frame)
+        host.keyboard.debugHoldAccent("e", selecting: "é")
+        layout(host, in: window)
+        saveSnapshot("02-accent-picker", view: host.view)
+        #expect(host.keyboard.engine.activeAccentMenu?.options.contains("é") == true)
+        host.keyboard.engine.touchEnded(id: -2, at: CGPoint(x: eFrame.midX, y: eFrame.midY))
+        layout(host, in: window)
+
+        // 3. Switch to Numbers (123) plane and type "26".
+        try tap(.layerSwitch(.numbers), on: host, id: 5)
+        layout(host, in: window)
+        saveSnapshot("03-numbers-plane", view: host.view)
+        try tap(.character("2"), on: host, id: 6)
+        try tap(.character("6"), on: host, id: 7)
+        layout(host, in: window)
+        #expect(buffer.text.hasSuffix("26"))
+        try tap(.layerSwitch(.letters), on: host, id: 8)
+        layout(host, in: window)
+
+        // 4. Open Emoji panel, search "coffee", and verify Emoji panel renders cleanly.
+        host.keyboard.debugOpenEmoji(search: "coffee")
+        layout(host, in: window)
+        #expect(host.keyboard.isShowingEmoji)
+        saveSnapshot("04-emoji-search", view: host.view)
+        host.keyboard.closeEmojiPanel()
+        layout(host, in: window)
+        #expect(!host.keyboard.isShowingEmoji)
+
+        // 5. Dictation recording waveform state, memory block banner, Full Access banner, and Undo chip.
+        model.stagePhase = .recording
+        model.liveLoudnessDB = -14
+        layout(host, in: window)
+        saveSnapshot("05-dictation-recording", view: host.view)
+
+        model.stagePhase = .idle
+        model.dictationBlock = .memory
+        layout(host, in: window)
+        saveSnapshot("06-memory-block", view: host.view)
+        model.dismissDictationBlock()
+
+        host.insertDictation("Meet at noon.")
+        layout(host, in: window)
+        #expect(host.keyboard.hasDictationUndo)
+        #expect(buffer.text.localizedCaseInsensitiveContains("meet at noon."))
+        saveSnapshot("07-dictation-undo", view: host.view)
+
+        // 6. Dark mode QWERTY render check.
+        let (darkWindow, _, _, darkHost) = makeMountedHost(style: .dark)
+        layout(darkHost, in: darkWindow)
+        saveSnapshot("08-qwerty-dark", view: darkHost.view)
     }
 }
