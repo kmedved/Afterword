@@ -6,7 +6,7 @@
 - v1 prerequisite (model-quality ranking so smaller iPhone models never overwrite stronger Mac transcripts): **Done.**
 - **Fluid Speech Pro (CC BY 4.0)** Core ML model preset in `ParakeetModelCatalog` / `ParakeetModelStore`: **Built.**
 - **`afterword` CLI** (`list`, `show`, `search`, `status` over local synced transcripts for terminal and agent workflows): **Built.**
-- **v2.3 (`Afterword-Keyboard`):** Core dictation formatter/bridge, `AfterwordKeyboardKit` everyday QWERTY + dictation keyboard, `Afterword-Keyboard.appex`, and iPhone warm session + Sandbox are **built and unit/Simulator verified**; awaiting physical iPhone iOS 27.2 hardware pass.
+- **v2.3 (`Afterword-Keyboard`):** Core dictation formatter/bridge, `AfterwordKeyboardKit` everyday QWERTY + dictation keyboard, `Afterword-Keyboard.appex`, and iPhone warm session + Sandbox are **built and unit/Simulator verified**; awaiting physical iPhone iOS 27.2 hardware pass; the keyboard is synced with Hex's Dec 8 autocorrect (typing policy H1 that leaves code tokens alone, and **Smart context autocorrect**: the on-device HexTypingLM-38M model, downloaded once over Wi-Fi by the app; see [`Packages/AfterwordKeyboardKit/UPSTREAM.md`](../Packages/AfterwordKeyboardKit/UPSTREAM.md)).
 - **v2.1 (Mac push-to-talk):** In progress — see [MAC_DICTATION.md](MAC_DICTATION.md) for the architecture, the phase plan, and gate G1.
 - **v2.2 (modes, dictionary, context, Edit Mode, cloud cleanup):** Planned as Phases 2–4 in [MAC_DICTATION.md](MAC_DICTATION.md).
 

@@ -1,5 +1,6 @@
 #if os(iOS)
 import AfterwordCore
+import AfterwordKeyboardKit
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -210,6 +211,12 @@ struct iPhoneRootView: View {
             .permanentDeletionAlert(recording: $pendingDeletion, store: store)
         }
         .tint(libraryTint)
+        // Smart context autocorrect's typing model downloads by itself on Wi-Fi (the keyboard
+        // never downloads anything); checked at launch and each time Afterword comes forward.
+        .task { TypingModelDownload.shared.startAutomaticallyIfNeeded() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            TypingModelDownload.shared.startAutomaticallyIfNeeded()
+        }
     }
 
     private func importPhotoVideo(_ item: PhotosPickerItem) async {

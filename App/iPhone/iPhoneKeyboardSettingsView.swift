@@ -111,6 +111,7 @@ struct iPhoneKeyboardSettingsView: View {
             dictionarySection
             replacementsSection
             typingSection
+            SmartContextAutocorrectSection()
             Section {
                 NavigationLink {
                     KeyboardSandboxView(store: store)

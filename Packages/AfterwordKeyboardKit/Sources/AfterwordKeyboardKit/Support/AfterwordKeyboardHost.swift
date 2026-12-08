@@ -82,6 +82,7 @@ public final class AfterwordKeyboardHost {
         keyboard.tearDownKeyHaptics()
         TypingJournal.sharedIfEnabled()?.save()
         AdaptiveTouch.current?.save()
+        KeyboardNeuralLM.shared.clearPrefetch()
     }
 
     /// The field's text, selection, or traits changed outside the keys.
@@ -97,7 +98,34 @@ public final class AfterwordKeyboardHost {
 
     /// Frees optional memory (emoji index, haptics, an idle recording panel).
     public func handleMemoryWarning() {
+        // First: the typing model is the cheapest of the keyboard's models to load again.
+        KeyboardNeuralLM.shared.handleMemoryWarning()
         keyboard.handleMemoryWarning()
+    }
+
+    // MARK: - Smart context autocorrect (the neural typing model)
+
+    /// Loads the neural typing model (`KeyboardNeuralLM`, adapted from Hex) when Settings ›
+    /// Keyboard › Smart context autocorrect is on, on an iPhone that runs it, with Full Access
+    /// (the model lives in the App Group, where the Afterword app installs it; the keyboard
+    /// never downloads or compiles anything). Call it about once a second while the keyboard
+    /// shows and isn't dictating. A loaded model, a missing one, or one this process set aside
+    /// after a memory warning or a load it didn't survive makes it a no-op.
+    public func syncTypingModel(hasFullAccess: Bool, memoryWarned: Bool) {
+        guard hasFullAccess, TypingLMHardwareGate.isEligible(),
+              FullKeyboardSettings().smartContextAutocorrect else { return }
+        KeyboardNeuralLM.shared.warmUp(memoryWarned: memoryWarned)
+    }
+
+    /// In-keyboard dictation is about to record: where the keyboard's memory limit is tight
+    /// (`TypingLMBudget.yieldsForDictation`), the typing model makes room for it.
+    public func typingModelYieldsForDictation() {
+        KeyboardNeuralLM.shared.yieldForDictation()
+    }
+
+    /// The keyboard's own dictation is over: a typing model set aside for it loads again.
+    public func typingModelResumesAfterDictation(memoryWarned: Bool) {
+        KeyboardNeuralLM.shared.resumeAfterDictation(memoryWarned: memoryWarned)
     }
 
     /// Supplies the user's lexicon (contacts' names, text replacements) to autocorrect.

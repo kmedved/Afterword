@@ -34,6 +34,8 @@ let package = Package(
                 .copy("Resources/en.hxkg"),
                 .copy("Resources/en.spellings"),
                 .copy("Resources/en.valid"),
+                // English proper-name capitalization shares for the typing policy's guards.
+                .copy("Resources/en.names"),
                 .copy("Resources/emoji-index-en.txt"),
                 .copy("Resources/never-suggest.tsv"),
                 // A copy of the repository's THIRD_PARTY_NOTICES.md, shipped with the data it
@@ -43,7 +45,9 @@ let package = Package(
         ),
         .testTarget(
             name: "AfterwordKeyboardKitTests",
-            dependencies: ["AfterwordKeyboardKit"]
+            dependencies: ["AfterwordKeyboardKit"],
+            // Hex's CC0 typing-policy suites, read in place by `SmartAutocorrectTests`.
+            exclude: ["TypingPolicySuites"]
         )
     ]
 )

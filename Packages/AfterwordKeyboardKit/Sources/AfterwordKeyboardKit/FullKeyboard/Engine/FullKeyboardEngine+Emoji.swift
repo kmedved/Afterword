@@ -11,12 +11,22 @@ extension FullKeyboardEngine {
     /// (`offeringRevert`). Learn how I type learns nothing from it, neither a typing fix nor
     /// the taps (`TypingJournal`, `AdaptiveTouch`).
     func acceptEmoji(_ suggestion: KeyboardSuggestion) {
-        let token = AutocorrectEngine.currentToken(in: textBefore)
+        let token = AutocorrectEngine.currentToken(in: typingContext)
+        typingLog?.edit("suggestion", [
+            TypingLogField("slot", suggestions.firstIndex(of: suggestion).map { .int($0) } ?? .null),
+            TypingLogField("text", .string(suggestion.displayText)),
+            TypingLogField("deleted", .string(token ?? "")),
+            TypingLogField("inserted", .string(suggestion.replacement + " ")),
+            TypingLogField("candidates", TypingLogger.candidates(suggestions)),
+        ])
         journal?.didFinish(word: nil)
         adaptiveTouch?.forget()
         if let token {
-            for _ in 0..<token.count {
-                target.deleteBackward()
+            rememberShadowDelete(before: typingContext, count: token.count)
+            withOwnEdit {
+                for _ in 0..<token.count {
+                    target.deleteBackward()
+                }
             }
         }
         insertPicked(suggestion.replacement)

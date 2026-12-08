@@ -20,6 +20,10 @@ final class KeyboardViewController: UIInputViewController {
     private var pollTimer: Timer?
     private var pollInterval: TimeInterval = 0
     private var isShown = false
+    /// iOS warned this keyboard process about memory (the typing model then waits before loading).
+    private var memoryWarned = false
+    /// When the neural typing model's load was last offered (`syncTypingModel`), throttled to 1 s.
+    private var lastTypingModelSync: TimeInterval = 0
     private var cachedBridge: KeyboardBridge?
     private var preferences = KeyboardPreferences.default
     /// In-keyboard dictation failed to capture, or Apple Speech's model needs Afterword: the warm
@@ -202,6 +206,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
+        memoryWarned = true
         host?.handleMemoryWarning()
         localDictation?.handleMemoryWarning()
     }
@@ -361,7 +366,19 @@ final class KeyboardViewController: UIInputViewController {
         } else if model.stagePhase != .failed {
             setPhase(.idle)
         }
+        syncTypingModel(now: now)
         schedulePoll()
+    }
+
+    /// Smart context autocorrect: about once a second while the keys show, offers the neural
+    /// typing model a load (after the keys are up, never while the keyboard dictates), and
+    /// brings back one set aside for a dictation that has ended.
+    private func syncTypingModel(now: TimeInterval) {
+        guard isShown, let host, now - lastTypingModelSync >= 1 else { return }
+        lastTypingModelSync = now
+        guard localDictation?.isVisible != true else { return }
+        host.typingModelResumesAfterDictation(memoryWarned: memoryWarned)
+        host.syncTypingModel(hasFullAccess: hasFullAccess, memoryWarned: memoryWarned)
     }
 
     /// A dictation the warm session is recording that this keyboard didn't start (one handed to
@@ -438,6 +455,8 @@ final class KeyboardViewController: UIInputViewController {
     /// Touch-down: in-keyboard capture opens the microphone now so the first words aren't lost.
     private func dictateKeyPressed() {
         guard model.route == .inKeyboard, warmJobID == nil, speechAssets == .ready else { return }
+        // Where the keyboard's memory is tight, the typing model makes room before capture opens.
+        host?.typingModelYieldsForDictation()
         _ = makeLocalDictation().arm()
     }
 
@@ -457,6 +476,8 @@ final class KeyboardViewController: UIInputViewController {
                 return
             }
         }
+        // Where the keyboard's memory is tight, the typing model makes room before the memory check.
+        host?.typingModelYieldsForDictation()
         let memory: KeyboardMemoryGuard.Decision
         if let local = localDictation {
             // A capture the touch-down already opened has its memory.

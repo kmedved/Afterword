@@ -21,7 +21,7 @@ extension FullKeyboardEngine {
             }
             return [revert] + others.prefix(2)
         }
-        if !spacePending, let correction = autocorrect.revertibleCorrection(before: textBefore) {
+        if !spacePending, let correction = autocorrect.revertibleCorrection(before: typingContext) {
             let revert = KeyboardSuggestion(displayText: correction.original, replacement: correction.original, kind: .revert)
             let others = suggestions.filter {
                 $0.kind != .keepLiteral && $0.replacement.caseInsensitiveCompare(correction.original) != .orderedSame
@@ -45,22 +45,29 @@ extension FullKeyboardEngine {
         if undoRetroactiveRepairIfNeeded(fromStrip: true) {
             return
         }
-        guard let correction = autocorrect.revertibleCorrection(before: textBefore) else {
+        let before = typingContext
+        guard let correction = autocorrect.revertibleCorrection(before: before) else {
             return refreshSuggestions()
         }
         retroactiveRepair.clearTransient()
         autocorrect.forgetCorrection()
-        rememberTypingContext(
-            before: textBefore.map { String($0.dropLast(correction.corrected.count)) },
-            inserted: correction.original
-        )
-        for _ in 0..<correction.corrected.count {
-            target.deleteBackward()
-        }
+        typingLog?.edit("autocorrect_undo", [
+            TypingLogField("deleted", .string(correction.corrected)),
+            TypingLogField("inserted", .string(correction.original)),
+            TypingLogField("src", .string("strip")),
+        ])
+        let prefix = before.map { String($0.dropLast(correction.corrected.count)) }
+        let rendered = smartened(correction.original, after: .some(prefix?.last))
+        rememberTypingContext(before: prefix, inserted: rendered)
         tokenTaps.removeAll()
         finishedWord = nil
         adaptiveLearning?.undone(original: correction.original)
-        target.insertText(smartened(correction.original))
+        withOwnEdit {
+            for _ in 0..<correction.corrected.count {
+                target.deleteBackward()
+            }
+            target.insertText(rendered)
+        }
         for change in correction.changes {
             if change.isRetroactiveRevision {
                 retroactiveRepair.suppress(wrong: change.from, right: change.to)

@@ -72,7 +72,7 @@ struct OffensiveWords: Equatable, Sendable {
         entries.compactMap { word, kind in kind == .slur || !allowSwearing ? word : nil }
     }
 
-    /// The list for a keyboard layout's language ("en", "es", "de", "nb"; the shared `*` lines
+    /// The list for a keyboard layout's language (en, es, de, nb, fr, it, pt; the shared `*` lines
     /// for the others), read once per process from the bundle (the keyboard's, or the app's
     /// for its keyboard preview).
     @MainActor static func bundled(_ language: String) -> OffensiveWords {

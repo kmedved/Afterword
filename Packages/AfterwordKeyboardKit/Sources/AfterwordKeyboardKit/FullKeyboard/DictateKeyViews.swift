@@ -33,6 +33,8 @@ final class DictateKeyControl: UIControl {
     var onMenuOpen: ((CGPoint) -> Void)?
     var onMenuDrag: ((CGPoint) -> Void)?
     var onMenuRelease: ((CGPoint) -> Void)?
+    /// Yields a new touch in the strip's bottom rim to row 1 while actively typing.
+    var yieldsTouch: ((CGPoint) -> Bool)?
 
     private var gesture = DictateKeyGesture()
     private var holdWork: DispatchWorkItem?
@@ -69,6 +71,21 @@ final class DictateKeyControl: UIControl {
     override func accessibilityActivate() -> Bool {
         onHold?()
         return true
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard super.point(inside: point, with: event) else { return false }
+        if !isTracking, yieldsTouch?(point) == true { return false }
+        return true
+    }
+
+    /// Drawn mark size: 30 pt in Apple's 34 pt strip capsule, 25–26 pt on docked iPad keycaps,
+    /// and 22 pt on 42–45 pt phone keycaps.
+    nonisolated static func markSize(inStrip: Bool, room: CGFloat) -> CGFloat {
+        if inStrip {
+            return min(30, min(room, max(room * 0.85, room - 4)))
+        }
+        return room >= 50 ? min(26, max(25, room * 0.44)) : min(22, room * 0.53)
     }
 
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
@@ -137,7 +154,8 @@ final class DictateKeyControl: UIControl {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         let cap = keycapFrame == .zero ? bounds : keycapFrame
         // In the strip the mark sits on the suggestions' line, as tall as fits evenly around it
-        // there (19 pt, or less where the line leaves less room), and so does its pressed chip.
+        // there (27 pt, the height of iOS's globe and dictation glyphs below the keyboard, or less
+        // where the line leaves less room), and so does its pressed chip.
         let markMidY = inStrip ? (markCenterY ?? cap.midY) : cap.midY
         let room = inStrip ? 2 * min(markMidY - cap.minY, cap.maxY - markMidY) : cap.height
         if !inStrip {
@@ -148,12 +166,13 @@ final class DictateKeyControl: UIControl {
                 radius: cornerRadius
             )
         } else if isHighlighted {
-            // In the strip the chip is on iOS's glass, not a key: the system's pressed grey.
-            palette.systemPressedFill.setFill()
+            // In the strip the mark floats on iOS's glass at rest; draw its capsule only while pressed.
+            let fill = isWarm ? palette.stripHexWarmPressedFill : palette.stripHexPressedFill
+            fill.setFill()
             let chip = CGRect(x: cap.minX, y: markMidY - room / 2, width: cap.width, height: room)
             UIBezierPath(roundedRect: chip, cornerRadius: room / 2).fill()
         }
-        let markSize: CGFloat = inStrip ? min(19, room) : min(19, cap.height * 0.56)
+        let markSize = Self.markSize(inStrip: inStrip, room: room)
         let markRect = CGRect(x: cap.midX - markSize / 2, y: markMidY - markSize / 2, width: markSize, height: markSize)
         if isWarm {
             DictateMarkPath.draw(in: context, rect: markRect, color: ink, coreColor: palette.warmCore)
@@ -166,6 +185,26 @@ final class DictateKeyControl: UIControl {
     /// The mark's colour: a key's label on its keycap, the glass's ink in the strip.
     private var ink: UIColor { inStrip ? palette.textBase : palette.keyText }
 
+    /// "EN" in a small capsule at the keycap's top trailing corner, over the mark's edge.
+    private func drawTranslationBadge(_ code: String, keycap cap: CGRect, mark: CGRect) {
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 8.5, weight: .bold),
+            .foregroundColor: (inStrip ? palette.isDark : palette.keysAreDark) ? UIColor.black : UIColor.white,
+        ]
+        let size = (code as NSString).size(withAttributes: attributes)
+        let height: CGFloat = 12
+        let width = max(height, ceil(size.width) + 6)
+        // Inside the keycap, clear of its corner radius; in the strip (no keycap) beside the mark.
+        let x = inStrip ? mark.maxX - width / 2 : min(cap.maxX - width - 2, mark.maxX - 3)
+        let y = inStrip ? max(0, mark.minY - height / 2) : cap.minY + 2
+        let badge = CGRect(x: x, y: y, width: width, height: height)
+        ink.setFill()
+        UIBezierPath(roundedRect: badge, cornerRadius: height / 2).fill()
+        (code as NSString).draw(
+            at: CGPoint(x: badge.midX - size.width / 2, y: badge.midY - size.height / 2),
+            withAttributes: attributes
+        )
+    }
 }
 
 /// Launch arguments for the snapshot stage's motion scenes (`ios/scripts/motion-capture.sh`):
@@ -198,7 +237,13 @@ enum StripMotion {
     /// ✕, ✓ and the Dictate key start this much smaller and grow into place as they fade in.
     static let controlScale: CGFloat = 0.86
 
-    @MainActor static var reduced: Bool { UIAccessibility.isReduceMotionEnabled || MotionDebug.reduceMotion }
+    /// Settings › Keyboard › Animate suggestions, as the keyboard last synced it
+    /// (`FullKeyboardView.syncSettings`): off, everything here fades as under Reduce Motion.
+    @MainActor static var animatesSuggestions = true
+
+    @MainActor static var reduced: Bool {
+        !animatesSuggestions || UIAccessibility.isReduceMotionEnabled || MotionDebug.reduceMotion
+    }
 
     /// A no-bounce spring. Durations stretch with `--motion-slow` through the window's layer
     /// speed; UIKit counts delays in real time, so those are stretched here. `fresh`: the values
