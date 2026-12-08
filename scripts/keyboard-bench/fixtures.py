@@ -92,10 +92,27 @@ def download(name, downloads):
 
 
 def read_wav(path):
-    with wave.open(str(path), "rb") as audio:
-        assert audio.getnchannels() == 1 and audio.getsampwidth() == 2 and audio.getframerate() == RATE, path
-        samples = array.array("h")
-        samples.frombytes(audio.readframes(audio.getnframes()))
+    """16 kHz mono 16-bit PCM samples from a RIFF WAV, plain or WAVE_FORMAT_EXTENSIBLE (which
+    afconvert writes for some sources and Python 3.9's `wave` rejects)."""
+    data = Path(path).read_bytes()
+    assert data[:4] == b"RIFF" and data[8:12] == b"WAVE", path
+    position, fmt, pcm = 12, None, None
+    while position + 8 <= len(data):
+        chunk, size = data[position:position + 4], int.from_bytes(data[position + 4:position + 8], "little")
+        body = data[position + 8:position + 8 + size]
+        if chunk == b"fmt ":
+            fmt = body
+        elif chunk == b"data":
+            pcm = body
+        position += 8 + size + (size & 1)
+    assert fmt is not None and pcm is not None, path
+    tag = int.from_bytes(fmt[0:2], "little")
+    channels = int.from_bytes(fmt[2:4], "little")
+    rate = int.from_bytes(fmt[4:8], "little")
+    bits = int.from_bytes(fmt[14:16], "little")
+    assert tag in (1, 0xFFFE) and channels == 1 and rate == RATE and bits == 16, (path, tag, channels, rate, bits)
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) // 2 * 2])
     return samples
 
 
@@ -126,6 +143,16 @@ def fit(samples, length, rng):
     for index in range(length):
         out[index] = samples[(start + index) % len(samples)]
     return out
+
+
+def level(samples, target_rms=1600, peak=30000):
+    """`samples` at `target_rms` (about -26 dBFS, a phone microphone's speech level), without
+    letting the loudest sample pass `peak`."""
+    current = rms(samples)
+    if current <= 0:
+        return samples
+    gain = min(target_rms / current, peak / max(1, max(abs(v) for v in samples)))
+    return array.array("h", (max(-32768, min(32767, int(round(v * gain)))) for v in samples))
 
 
 def mix(speech, noise, snr_db):
@@ -359,7 +386,9 @@ def build_downloaded_sets(args, rng, downloads, scratch, out, index, add, clean_
                 samples = read_wav(wav)
                 if len(samples) > 30 * RATE:
                     continue
-                add("fleurs", f"fleurs-{Path(name).stem}", samples, text)
+                # FLEURS was recorded at very low levels (often -60 dBFS); a phone's microphone
+                # delivers speech near -26 dBFS.
+                add("fleurs", f"fleurs-{Path(name).stem}", level(samples), text)
 
 
 
