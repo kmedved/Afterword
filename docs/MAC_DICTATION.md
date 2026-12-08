@@ -149,12 +149,14 @@ Edit Mode. Cleanup stays off by default for prompt targets.
 
 ### Phase 5 — polish & live transcription
 
-Live preview polish (growing-window `~0.3 s` partials with `20 s` max segment + `2 s` word-boundary
-holdback on forced commits, skipping word timing heads on partials and running them only on commits;
-reusable for opt-in live transcription while recording on Mac with Parakeet / Fluid Speech Pro or
-8-bit Core ML `Cohere 2.0 Nano`), `afterword dictation last` in the CLI, optional
-press-Return-after-insert per profile, and an inline multi-engine transcript diff view in the Mac
-library (`tx-<uuid>-<engine>`).
+Live preview & live recording transcription via a shared `AfterwordCore` adaptive-VAD state machine
+(30 ms RMS VAD with cold-start floor guard, 500 ms pre-roll, serial `0.3 s` non-timestamped rolling
+partials, `1.0 s` pause commits keeping trailing silence, forced word-boundary commits with `2.0 s`
+holdback — `15 s` cap for `Cohere 2.0 Nano` to stay inside its fast `5/15 s` ANE shapes, `20 s`
+otherwise — and `continuing`-sentence decapitalization, driving Parakeet / Fluid Speech Pro or
+8-bit Core ML `Cohere 2.0 Nano`; full parameters in [DECISIONS.md](DECISIONS.md#8-candidate-engine-cohere-transcribe-2-and-20-nano-evaluated-2026-12-07-recommended-via-direct-8-bit-core-ml)),
+`afterword dictation last` in the CLI, optional press-Return-after-insert per profile, and an inline
+multi-engine transcript diff view in the Mac library (`tx-<uuid>-<engine>`).
 
 **Out until decided otherwise:** any new `DictationStyle` case; iPhone or Watch changes beyond
 dictionary sync; noise cleaning in the dictation path; auto-submit by default; any cloud call before
