@@ -1,0 +1,1070 @@
+#if os(macOS)
+import AfterwordCore
+import AppKit
+import AVFoundation
+import SwiftUI
+
+// CONTRACT (v2.1 Mac push-to-talk). Owner: UI agent. API is frozen.
+
+/// Settings → Dictation.
+struct MacDictationSettingsView: View {
+    @ObservedObject var controller: MacDictationController
+
+    @State private var newTerm = ""
+    @State private var newReplacementFrom = ""
+    @State private var newReplacementTo = ""
+    @State private var showsAppStyles = false
+    @State private var confirmsClearHistory = false
+    @State private var appInfo: [String: MacDictationAppInfo] = [:]
+
+    private static let visibleHistoryLimit = 50
+
+    private static let retentionOptions: [(days: Int, label: String)] = [
+        (7, "1 Week"),
+        (30, "30 Days"),
+        (90, "90 Days"),
+        (365, "1 Year"),
+    ]
+
+    /// Locales offered for dictation; Parakeet models filter this to the languages they support.
+    private static let localeCandidates = [
+        "en_US", "en_GB", "en_AU", "de_DE", "fr_FR", "es_ES", "es_MX", "it_IT", "pt_BR", "pt_PT",
+        "nl_NL", "pl_PL", "sv_SE", "da_DK", "fi_FI", "cs_CZ", "uk_UA", "ru_RU", "ja_JP", "ko_KR", "zh_CN",
+    ]
+
+    private var preferences: MacDictationPreferences { controller.preferences }
+
+    var body: some View {
+        Form {
+            statusSection
+            permissionsSection
+            shortcutSection
+            engineSection
+            styleSection
+            insertionSection
+            microphoneSection
+            dictionarySection
+            historySection
+            performanceSection
+        }
+        .formStyle(.grouped)
+        .onAppear { controller.refreshPermissions() }
+        // Coming back from System Settings after granting a permission.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            controller.refreshPermissions()
+        }
+        .task { appInfo = MacDictationAppInfo.lookup(bundleIDs: Array(effectiveAppProfiles.keys)) }
+        .confirmationDialog("Clear Dictation History?", isPresented: $confirmsClearHistory, titleVisibility: .visible) {
+            Button("Clear History", role: .destructive) { controller.clearHistory() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Every saved dictation on this Mac is deleted. This can't be undone.")
+        }
+    }
+
+    // MARK: - Status
+
+    private var statusSection: some View {
+        let status = MacDictationStatusSummary(controller: controller)
+        return Section {
+            Toggle("Enable Dictation", isOn: $controller.preferences.isEnabled)
+            LabeledContent("Status") {
+                HStack(spacing: 6) {
+                    Image(systemName: status.symbol)
+                        .foregroundStyle(status.tint)
+                    Text(status.title)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let detail = status.detail {
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if controller.permissions.secureInputActive {
+                warning("Secure keyboard entry is on in another app; the hotkey can't work until it's off.")
+            }
+        } footer: {
+            footnote("Dictate into any app with a hotkey. Audio stays in memory and is never saved, added to your library, or synced.")
+        }
+    }
+
+    // MARK: - Permissions
+
+    private var permissionsSection: some View {
+        Section {
+            LabeledContent {
+                if controller.permissions.accessibility {
+                    MacPill(text: "Granted", symbol: "checkmark", tint: .green)
+                } else {
+                    Button("Grant…") { controller.requestAccessibility() }
+                        .controlSize(.small)
+                }
+            } label: {
+                Text("Accessibility")
+                Text("For the hotkey and typing into other apps")
+            }
+
+            LabeledContent {
+                microphoneControl
+            } label: {
+                Text("Microphone")
+                Text("To hear you while you hold the hotkey")
+            }
+
+            if controller.permissions.needsInputMonitoring {
+                LabeledContent {
+                    Button("Grant…") { controller.requestInputMonitoring() }
+                        .controlSize(.small)
+                } label: {
+                    Text("Input Monitoring")
+                    Text("macOS is withholding key presses: Space to mute, Escape, and shortcuts need it")
+                }
+            }
+        } header: {
+            HStack {
+                Text("Permissions")
+                Spacer()
+                Button {
+                    controller.refreshPermissions()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help("Check permissions again")
+            }
+        } footer: {
+            footnote("macOS ties Accessibility to the app's signature, so grant it to a signed build (the installed Afterword) for it to stick across updates.")
+        }
+    }
+
+    @ViewBuilder
+    private var microphoneControl: some View {
+        switch controller.permissions.microphone {
+        case .authorized:
+            MacPill(text: "Granted", symbol: "checkmark", tint: .green)
+        case .denied, .restricted:
+            HStack(spacing: 8) {
+                MacPill(text: "Denied", symbol: "xmark", tint: .red)
+                Button("Open Settings…") { MacDictationPermissions.openMicrophoneSettings() }
+                    .controlSize(.small)
+            }
+        case .notDetermined:
+            Button("Allow…") {
+                Task { await controller.requestMicrophone() }
+            }
+            .controlSize(.small)
+        @unknown default:
+            Button("Allow…") {
+                Task { await controller.requestMicrophone() }
+            }
+            .controlSize(.small)
+        }
+    }
+
+    // MARK: - Shortcut
+
+    private var shortcutSection: some View {
+        Section("Shortcut") {
+            Picker("Hotkey", selection: $controller.preferences.hotkey) {
+                ForEach(PushToTalkHotkey.allCases) { hotkey in
+                    Text(hotkey.displayName).tag(hotkey)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("Activation", selection: $controller.preferences.activation) {
+                    ForEach(PushToTalkActivation.allCases) { activation in
+                        Text(activation.displayName).tag(activation)
+                    }
+                }
+                caption(preferences.activation.shortDescription)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Hold Space to Mute", isOn: $controller.preferences.holdSpaceToMute)
+                caption("While dictating, hold Space to pause the microphone and release it to carry on. A quick tap still types a space.")
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(isOn: $controller.preferences.pasteLastShortcutEnabled) {
+                    HStack(spacing: 6) {
+                        Text("Paste Last Dictation")
+                        MacDictationKeycap(controller.pasteLastShortcutDisplay)
+                    }
+                }
+                caption("Pastes your most recent dictation into the focused app, for when one lands in the wrong place.")
+                if preferences.isEnabled, preferences.pasteLastShortcutEnabled, !controller.isPasteLastShortcutRegistered {
+                    warning("\(controller.pasteLastShortcutDisplay) isn't available; another app may be using it. Paste Last is still in the menu bar.")
+                }
+            }
+        }
+    }
+
+    // MARK: - Engine
+
+    private var engineSection: some View {
+        Section {
+            Picker("Engine", selection: $controller.preferences.engine) {
+                ForEach(MacDictationEngineChoice.allCases) { choice in
+                    Text(choice.displayName).tag(choice)
+                }
+            }
+
+            if preferences.engine == .parakeet {
+                Picker("Model", selection: $controller.preferences.parakeetVariant) {
+                    ForEach(ParakeetModelCatalog.presets) { preset in
+                        let installed = controller.installedParakeetVariants.contains(preset.id)
+                        Text(installed ? preset.displayName : "\(preset.displayName) — Not Downloaded")
+                            .tag(preset.id)
+                            .disabled(!installed)
+                    }
+                    if ParakeetModelCatalog.preset(for: preferences.parakeetVariant) == nil {
+                        Text(preferences.parakeetVariant).tag(preferences.parakeetVariant)
+                    }
+                }
+                if !controller.installedParakeetVariants.contains(preferences.parakeetVariant) {
+                    warning("\(ParakeetModelCatalog.displayName(for: preferences.parakeetVariant)) isn't on this Mac. Download it in Transcription settings.")
+                } else if let preset = ParakeetModelCatalog.preset(for: preferences.parakeetVariant) {
+                    caption(preset.summary)
+                }
+            }
+
+            Picker("Language", selection: $controller.preferences.localeIdentifier) {
+                Text("Automatic").tag("")
+                Divider()
+                ForEach(localeOptions, id: \.self) { identifier in
+                    Text(Self.localeName(identifier)).tag(identifier)
+                }
+            }
+            if let unsupported = unsupportedLocaleMessage {
+                warning(unsupported)
+            }
+
+            LabeledContent("Engine Status") {
+                HStack(spacing: 8) {
+                    Text(controller.engineStatus)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
+                    Button("Reload") { controller.reloadEngine() }
+                        .controlSize(.small)
+                        .help("Load the dictation engine again")
+                }
+            }
+        } header: {
+            Text("Engine")
+        } footer: {
+            footnote("Dictation keeps its own copy of the model loaded, so it never waits behind recordings in the transcription queue. Automatic lets Parakeet detect the language and uses your system language for Apple Speech.")
+        }
+    }
+
+    private var localeOptions: [String] {
+        var options = Self.localeCandidates
+        if preferences.engine == .parakeet {
+            options = options.filter {
+                ParakeetModelCatalog.supportsLocale(Locale(identifier: $0), for: preferences.parakeetVariant)
+            }
+        }
+        let current = preferences.localeIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !current.isEmpty, !options.contains(current) {
+            options.insert(current, at: 0)
+        }
+        return options
+    }
+
+    private var unsupportedLocaleMessage: String? {
+        guard preferences.engine == .parakeet,
+              let locale = preferences.locale,
+              !ParakeetModelCatalog.supportsLocale(locale, for: preferences.parakeetVariant) else { return nil }
+        return "\(ParakeetModelCatalog.shortName(for: preferences.parakeetVariant)) doesn't support \(Self.localeName(locale.identifier)). Choose Automatic or another language."
+    }
+
+    private static func localeName(_ identifier: String) -> String {
+        Locale.current.localizedString(forIdentifier: identifier) ?? identifier
+    }
+
+    // MARK: - Style
+
+    private var styleSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("Default Style", selection: $controller.preferences.style) {
+                    ForEach(DictationStyle.allCases) { style in
+                        Label(style.displayName, systemImage: style.symbolName).tag(style)
+                    }
+                }
+                caption(preferences.style.shortDescription)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Per-App Styles", isOn: $controller.preferences.perAppProfiles)
+                caption("AI prompt boxes and terminals get clean text without a final period (terminals on one line), chat apps get Casual, and Mail gets Polished.")
+            }
+
+            DisclosureGroup(isExpanded: $showsAppStyles) {
+                ForEach(sortedAppProfiles, id: \.bundleID) { item in
+                    appProfileRow(bundleID: item.bundleID, profile: item.profile)
+                }
+            } label: {
+                HStack {
+                    Text("App Styles")
+                    Spacer()
+                    Text("\(effectiveAppProfiles.count) apps")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(!preferences.perAppProfiles)
+        } header: {
+            Text("Style")
+        }
+    }
+
+    /// Built-in profiles with the user's overrides on top.
+    private var effectiveAppProfiles: [String: DictationAppProfile] {
+        DictationAppProfiles.builtInDefaults.merging(preferences.appProfiles.overrides) { _, override in override }
+    }
+
+    private var sortedAppProfiles: [(bundleID: String, profile: DictationAppProfile)] {
+        effectiveAppProfiles
+            .map { (bundleID: $0.key, profile: $0.value) }
+            .sorted { lhs, rhs in
+                let lhsGroup = Self.profileGroupOrder(lhs.profile)
+                let rhsGroup = Self.profileGroupOrder(rhs.profile)
+                if lhsGroup != rhsGroup { return lhsGroup < rhsGroup }
+                return appName(for: lhs.bundleID).localizedStandardCompare(appName(for: rhs.bundleID)) == .orderedAscending
+            }
+    }
+
+    private func appProfileRow(bundleID: String, profile: DictationAppProfile) -> some View {
+        let info = appInfo[bundleID]
+        let style = profile.style ?? preferences.style
+        return HStack(spacing: 10) {
+            Group {
+                if let icon = info?.icon {
+                    Image(nsImage: icon)
+                        .resizable()
+                } else {
+                    Image(systemName: "app.dashed")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .frame(width: 20, height: 20)
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    Text(appName(for: bundleID))
+                    if preferences.appProfiles.overrides[bundleID] != nil {
+                        MacPill(text: "Custom", symbol: "slider.horizontal.3", tint: .blue)
+                    }
+                }
+                Text(bundleID)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 1) {
+                Label(style.displayName, systemImage: style.symbolName)
+                    .labelStyle(.titleAndIcon)
+                    .font(.callout)
+                let options = Self.optionsDescription(profile)
+                if !options.isEmpty {
+                    Text(options)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.vertical, 1)
+        .opacity(info?.isInstalled == false ? 0.65 : 1)
+    }
+
+    private func appName(for bundleID: String) -> String {
+        appInfo[bundleID]?.name ?? MacDictationAppInfo.knownNames[bundleID] ?? bundleID
+    }
+
+    private static func optionsDescription(_ profile: DictationAppProfile) -> String {
+        var parts: [String] = []
+        if profile.endsWithPeriod == false { parts.append("No final period") }
+        if profile.flattensNewlines { parts.append("One line") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Prompt boxes, terminals, chat, mail, then anything else.
+    private static func profileGroupOrder(_ profile: DictationAppProfile) -> Int {
+        if profile.flattensNewlines { return 1 }
+        if profile.endsWithPeriod == false { return 0 }
+        switch profile.style {
+        case .casual: return 2
+        case .polished: return 3
+        default: return 4
+        }
+    }
+
+    // MARK: - Insertion
+
+    private var insertionSection: some View {
+        Section("Insertion") {
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("Method", selection: $controller.preferences.insertion) {
+                    ForEach(MacInsertionMethod.allCases) { method in
+                        Text(method.displayName).tag(method)
+                    }
+                }
+                caption(preferences.insertion.shortDescription)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Restore Clipboard After Pasting", isOn: $controller.preferences.restoreClipboard)
+                caption("Puts back whatever was on your clipboard. Dictated text is marked temporary so clipboard managers skip it.")
+            }
+        }
+    }
+
+    // MARK: - Microphone
+
+    private var microphoneSection: some View {
+        Section("Microphone") {
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Keep Microphone Warm", isOn: $controller.preferences.keepMicrophoneWarm)
+                caption("Dictation starts instantly, but the microphone indicator stays on and AirPods stay in their lower-quality hands-free mode. Off, the microphone starts when you press the hotkey; your first words are still kept.")
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Use Built-in Mic with Bluetooth Headphones", isOn: $controller.preferences.preferBuiltInMicWithBluetooth)
+                caption("Records from the Mac's microphone while AirPods or other Bluetooth headphones are playing, so their audio doesn't drop to call quality.")
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                LabeledContent("Tail After Release") {
+                    HStack(spacing: 10) {
+                        Slider(value: tailPaddingBinding, in: 0...500, step: 25)
+                            .frame(minWidth: 160, maxWidth: 220)
+                        Text("\(preferences.effectiveTailPaddingMs) ms")
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 54, alignment: .trailing)
+                    }
+                }
+                caption("Keeps listening briefly after you let go so your last word isn't cut off. It stops early once you're quiet.")
+            }
+        }
+    }
+
+    private var tailPaddingBinding: Binding<Double> {
+        Binding(
+            get: { Double(controller.preferences.effectiveTailPaddingMs) },
+            set: { newValue in
+                let snapped = Int((newValue / 25).rounded()) * 25
+                let clamped = min(max(snapped, 0), 500)
+                if clamped != controller.preferences.tailPaddingMs {
+                    controller.preferences.tailPaddingMs = clamped
+                }
+            }
+        )
+    }
+
+    // MARK: - Personal Dictionary
+
+    private var dictionarySection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Words & Names")
+                let terms = preferences.vocabulary.terms
+                if terms.isEmpty {
+                    caption("Add names, product terms, and jargon the engine should listen for and spell your way.")
+                } else {
+                    MacDictationFlowLayout(spacing: 6) {
+                        ForEach(Array(terms.enumerated()), id: \.offset) { index, term in
+                            MacDictationTermChip(term: term) { removeTerm(at: index) }
+                        }
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("Word or name", text: $newTerm, prompt: Text("Add a word or name"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(addTerms)
+                    Button("Add", action: addTerms)
+                        .disabled(newTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Replacements")
+                let replacements = preferences.vocabulary.replacements
+                if replacements.isEmpty {
+                    caption("Swap what's heard for what you want written, like \"post gress\" → \"Postgres\".")
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(replacements) { replacement in
+                            replacementRow(replacement)
+                            if replacement.id != replacements.last?.id {
+                                Divider()
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                HStack(spacing: 8) {
+                    TextField("Heard", text: $newReplacementFrom, prompt: Text("When I say"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(addReplacement)
+                    Image(systemName: "arrow.right")
+                        .foregroundStyle(.secondary)
+                    TextField("Written", text: $newReplacementTo, prompt: Text("Write"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(addReplacement)
+                    Button("Add", action: addReplacement)
+                        .disabled(!canAddReplacement)
+                }
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("Personal Dictionary")
+        } footer: {
+            footnote("Words are hints for the speech engine and keep their exact spelling. Replacements match whole words in any case, after transcription.")
+        }
+    }
+
+    private func replacementRow(_ replacement: DictationReplacement) -> some View {
+        HStack(spacing: 8) {
+            Text(replacement.from)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Image(systemName: "arrow.right")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if replacement.to.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text("(removed)")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(replacement.to)
+                    .fontWeight(.medium)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 8)
+            if replacement.isTooLong {
+                MacPill(text: "Over \(DictationVocabulary.maxReplacementWords) words", symbol: "exclamationmark.triangle", tint: .orange)
+            } else if !replacement.isUsable {
+                MacPill(text: "Has no effect", symbol: "exclamationmark.triangle", tint: .orange)
+            }
+            Button {
+                removeReplacement(id: replacement.id)
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Remove replacement")
+            .accessibilityLabel("Remove replacement \(replacement.from)")
+        }
+        .padding(.vertical, 6)
+    }
+
+    private var canAddReplacement: Bool {
+        let from = newReplacementFrom.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !from.isEmpty && from != newReplacementTo.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Adds the typed term; commas or new lines add several at once.
+    private func addTerms() {
+        let candidates = newTerm
+            .split(whereSeparator: { $0 == "," || $0.isNewline })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !candidates.isEmpty else { return }
+        var terms = controller.preferences.vocabulary.terms
+        var known = Set(terms.map { $0.lowercased() })
+        for candidate in candidates where known.insert(candidate.lowercased()).inserted {
+            terms.append(candidate)
+        }
+        if terms != controller.preferences.vocabulary.terms {
+            controller.preferences.vocabulary.terms = terms
+        }
+        newTerm = ""
+    }
+
+    private func removeTerm(at index: Int) {
+        guard controller.preferences.vocabulary.terms.indices.contains(index) else { return }
+        controller.preferences.vocabulary.terms.remove(at: index)
+    }
+
+    private func addReplacement() {
+        guard canAddReplacement else { return }
+        let from = newReplacementFrom.trimmingCharacters(in: .whitespacesAndNewlines)
+        let to = newReplacementTo.trimmingCharacters(in: .whitespacesAndNewlines)
+        var replacements = controller.preferences.vocabulary.replacements
+        if let index = replacements.firstIndex(where: { $0.from.caseInsensitiveCompare(from) == .orderedSame }) {
+            replacements[index].to = to
+        } else {
+            replacements.append(DictationReplacement(from: from, to: to))
+        }
+        controller.preferences.vocabulary.replacements = replacements
+        newReplacementFrom = ""
+        newReplacementTo = ""
+    }
+
+    private func removeReplacement(id: UUID) {
+        controller.preferences.vocabulary.replacements.removeAll { $0.id == id }
+    }
+
+    // MARK: - History
+
+    private var historySection: some View {
+        let entries = controller.history.entries
+        return Section {
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Keep Dictation History", isOn: $controller.preferences.historyEnabled)
+                caption("Text only, kept on this Mac and never synced. Paste Last works from it.")
+            }
+            Picker("Keep For", selection: $controller.preferences.historyRetentionDays) {
+                ForEach(Self.retentionOptions, id: \.days) { option in
+                    Text(option.label).tag(option.days)
+                }
+                if !Self.retentionOptions.contains(where: { $0.days == preferences.historyRetentionDays }) {
+                    Text("\(preferences.historyRetentionDays) Days").tag(preferences.historyRetentionDays)
+                }
+            }
+            .disabled(!preferences.historyEnabled)
+
+            if entries.isEmpty {
+                HStack {
+                    Spacer()
+                    VStack(spacing: 4) {
+                        Image(systemName: "text.bubble")
+                            .font(.title3)
+                            .foregroundStyle(.tertiary)
+                        Text("No dictations yet")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 8)
+            } else {
+                ForEach(entries.prefix(Self.visibleHistoryLimit)) { entry in
+                    MacDictationHistoryRow(
+                        entry: entry,
+                        copy: { controller.copy(entry) },
+                        paste: { controller.paste(entry) },
+                        delete: { controller.deleteHistoryEntry(id: entry.id) }
+                    )
+                }
+                if entries.count > Self.visibleHistoryLimit {
+                    caption("Showing the latest \(Self.visibleHistoryLimit) of \(entries.count) dictations.")
+                }
+            }
+        } header: {
+            HStack {
+                Text("History")
+                Spacer()
+                Button("Clear History…", role: .destructive) { confirmsClearHistory = true }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .disabled(entries.isEmpty)
+            }
+        }
+    }
+
+    // MARK: - Performance
+
+    private var performanceSection: some View {
+        let stats = controller.latency
+        let eligible = stats.samples.filter { $0.audioDurationMs <= DictationLatencyStats.gateMaxUtteranceMs }.count
+        return Section {
+            LabeledContent("Release to Insert") {
+                if let p50 = stats.p50, let p95 = stats.p95 {
+                    Text("p50 \(p50) ms · p95 \(p95) ms")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("No measurements yet")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            LabeledContent("Dictations Measured") {
+                Text("\(stats.count)")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent("Latency Goal") {
+                switch stats.meetsProofGate {
+                case .some(true):
+                    MacPill(text: "Met: p95 under \(DictationLatencyStats.gateMs) ms", symbol: "checkmark", tint: .green)
+                case .some(false):
+                    MacPill(text: "Not met: p95 \(DictationLatencyStats.gateMs) ms or more", symbol: "exclamationmark.triangle", tint: .orange)
+                case .none:
+                    let needed = max(1, DictationLatencyStats.minimumGateSamples - eligible)
+                    Text(needed == 1 ? "Needs 1 more dictation" : "Needs \(needed) more dictations")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let summary = controller.lastResult?.timingSummary, !summary.isEmpty {
+                LabeledContent("Last Dictation") {
+                    Text(summary)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                        .textSelection(.enabled)
+                }
+            }
+        } header: {
+            HStack {
+                Text("Performance")
+                Spacer()
+                Button {
+                    controller.clearLatencyStats()
+                } label: {
+                    Label("Reset", systemImage: "arrow.counterclockwise")
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .disabled(stats.count == 0)
+            }
+        } footer: {
+            footnote("Time from releasing the hotkey to the text appearing, over your last \(DictationLatencyStats.window) dictations. The goal is p95 under \(DictationLatencyStats.gateMs) ms for dictations up to \(DictationLatencyStats.gateMaxUtteranceMs / 1_000) seconds.")
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func caption(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func footnote(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    private func warning(_ text: String) -> some View {
+        Label {
+            Text(text)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+        }
+        .font(.callout)
+    }
+}
+
+// MARK: - Status summary (Settings and the menu bar)
+
+/// One line describing whether push-to-talk can be used right now, and what to do if not.
+struct MacDictationStatusSummary {
+    let title: String
+    let symbol: String
+    let tint: Color
+    /// What to do about it, or how to use it.
+    let detail: String?
+    /// Whether the hotkey is expected to work.
+    let isReady: Bool
+
+    @MainActor
+    init(controller: MacDictationController) {
+        let preferences = controller.preferences
+        let permissions = controller.permissions
+        let howTo = Self.howToUse(preferences)
+
+        switch controller.phase {
+        case .listening:
+            self.init(title: controller.isMuted ? "Muted" : "Listening", symbol: "mic.fill", tint: .red, detail: nil, isReady: true)
+            return
+        case .transcribing:
+            self.init(title: "Transcribing", symbol: "waveform", tint: .secondary, detail: nil, isReady: true)
+            return
+        default:
+            break
+        }
+
+        if !preferences.isEnabled || controller.phase == .off {
+            self.init(title: "Off", symbol: "mic.slash", tint: .secondary, detail: "Turn on Dictation in Settings to use the hotkey.", isReady: false)
+        } else if let ownership = controller.ownershipProblem {
+            self.init(title: "In use by another Afterword", symbol: "exclamationmark.triangle.fill", tint: .orange, detail: ownership, isReady: false)
+        } else if !permissions.accessibility {
+            self.init(title: "Needs Accessibility", symbol: "lock.fill", tint: .orange, detail: "Afterword needs Accessibility to see the hotkey and type into other apps.", isReady: false)
+        } else if permissions.microphone == .denied || permissions.microphone == .restricted {
+            self.init(title: "Needs Microphone", symbol: "mic.slash.fill", tint: .orange, detail: "Allow microphone access in System Settings → Privacy & Security.", isReady: false)
+        } else if permissions.secureInputActive {
+            self.init(title: "Secure input on", symbol: "lock.shield", tint: .orange, detail: "Secure keyboard entry is on in another app; the hotkey can't work until it's off.", isReady: false)
+        } else if case .unavailable(let reason) = controller.phase {
+            self.init(title: "Unavailable", symbol: "exclamationmark.triangle.fill", tint: .orange, detail: reason, isReady: false)
+        } else if !controller.isHotkeyActive {
+            self.init(title: "Hotkey inactive", symbol: "exclamationmark.triangle.fill", tint: .orange, detail: "Afterword couldn't watch the hotkey. Check Accessibility, then turn Dictation off and on.", isReady: false)
+        } else if case .failed(let message) = controller.phase {
+            self.init(title: "Ready", symbol: "checkmark.circle.fill", tint: .green, detail: "Last dictation failed: \(message)", isReady: true)
+        } else {
+            self.init(title: "Ready", symbol: "checkmark.circle.fill", tint: .green, detail: howTo, isReady: true)
+        }
+    }
+
+    private init(title: String, symbol: String, tint: Color, detail: String?, isReady: Bool) {
+        self.title = title
+        self.symbol = symbol
+        self.tint = tint
+        self.detail = detail
+        self.isReady = isReady
+    }
+
+    /// "Hold Right Option (⌥) to talk, or tap it to start and stop."
+    static func howToUse(_ preferences: MacDictationPreferences) -> String {
+        let key = preferences.hotkey.displayName
+        switch preferences.activation {
+        case .holdOrToggle: return "Hold \(key) to talk, or tap it to start and stop."
+        case .holdOnly: return "Hold \(key) to talk."
+        case .toggleOnly: return "Tap \(key) to start and stop."
+        }
+    }
+}
+
+// MARK: - Pieces
+
+/// A shortcut drawn as a keycap, e.g. ⌃⌥⌘V.
+struct MacDictationKeycap: View {
+    let keys: String
+
+    init(_ keys: String) {
+        self.keys = keys
+    }
+
+    var body: some View {
+        Text(keys)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color.primary.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.5)
+            )
+            .fixedSize()
+            .accessibilityLabel("Shortcut \(keys)")
+    }
+}
+
+private struct MacDictationTermChip: View {
+    let term: String
+    let remove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(term)
+                .lineLimit(1)
+            Button(action: remove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 14, height: 14)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Remove \(term)")
+            .accessibilityLabel("Remove \(term)")
+        }
+        .font(.callout)
+        .padding(.leading, 9)
+        .padding(.trailing, 4)
+        .padding(.vertical, 3)
+        .background(Color.accentColor.opacity(0.12), in: Capsule())
+    }
+}
+
+private struct MacDictationHistoryRow: View {
+    let entry: DictationHistoryEntry
+    let copy: () -> Void
+    let paste: () -> Void
+    let delete: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(Self.timestamp(entry.createdAt))
+                        .monospacedDigit()
+                    if let app = entry.appName, !app.isEmpty {
+                        Text("·")
+                        Text(app)
+                            .lineLimit(1)
+                    }
+                    Text("·")
+                    Label(entry.style.displayName, systemImage: entry.style.symbolName)
+                        .labelStyle(.titleAndIcon)
+                    Text("·")
+                    Label(Self.insertionLabel(entry.insertion), systemImage: Self.insertionSymbol(entry.insertion))
+                        .labelStyle(.titleAndIcon)
+                        .foregroundStyle(entry.insertion == .notInserted ? Color.orange : Color.secondary)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                Text(entry.text.isEmpty ? "(empty)" : entry.text)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .foregroundStyle(entry.text.isEmpty ? .secondary : .primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .help(entry.text)
+            }
+
+            HStack(spacing: 2) {
+                iconButton("doc.on.doc", help: "Copy", action: copy)
+                    .disabled(entry.text.isEmpty)
+                iconButton("arrow.down.doc", help: "Paste into the focused app", action: paste)
+                    .disabled(entry.text.isEmpty)
+                iconButton("trash", help: "Delete", action: delete)
+            }
+            .padding(.top, 1)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func iconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .frame(width: 22, height: 20)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(help)
+        .accessibilityLabel(help)
+    }
+
+    private static func timestamp(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) {
+            return date.formatted(date: .omitted, time: .shortened)
+        }
+        return date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+    }
+
+    private static func insertionLabel(_ insertion: DictationHistoryEntry.Insertion) -> String {
+        switch insertion {
+        case .accessibility: "Typed"
+        case .paste: "Pasted"
+        case .notInserted: "Not inserted"
+        }
+    }
+
+    private static func insertionSymbol(_ insertion: DictationHistoryEntry.Insertion) -> String {
+        switch insertion {
+        case .accessibility: "character.cursor.ibeam"
+        case .paste: "doc.on.clipboard"
+        case .notInserted: "exclamationmark.circle"
+        }
+    }
+}
+
+/// Wraps its children onto as many lines as needed.
+private struct MacDictationFlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = arrange(width: proposal.width ?? .infinity, subviews: subviews)
+        let width = rows.map(\.width).max() ?? 0
+        let height = rows.map(\.height).reduce(0, +) + spacing * CGFloat(max(rows.count - 1, 0))
+        return CGSize(width: proposal.width ?? width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for row in arrange(width: bounds.width, subviews: subviews) {
+            var x = bounds.minX
+            for index in row.indices {
+                let size = subviews[index].sizeThatFits(.unspecified)
+                subviews[index].place(at: CGPoint(x: x, y: y + (row.height - size.height) / 2), proposal: ProposedViewSize(size))
+                x += size.width + spacing
+            }
+            y += row.height + spacing
+        }
+    }
+
+    private struct Row {
+        var indices: [Int] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func arrange(width maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        var rows: [Row] = []
+        var current = Row()
+        for index in subviews.indices {
+            let size = subviews[index].sizeThatFits(.unspecified)
+            let needed = current.indices.isEmpty ? size.width : current.width + spacing + size.width
+            if needed > maxWidth, !current.indices.isEmpty {
+                rows.append(current)
+                current = Row()
+            }
+            current.width = current.indices.isEmpty ? size.width : current.width + spacing + size.width
+            current.height = max(current.height, size.height)
+            current.indices.append(index)
+        }
+        if !current.indices.isEmpty { rows.append(current) }
+        return rows
+    }
+}
+
+/// Name and icon for a bundle ID, from Launch Services when the app is installed.
+struct MacDictationAppInfo {
+    let name: String
+    let icon: NSImage?
+    let isInstalled: Bool
+
+    /// Names for the built-in profiles' apps when they aren't installed.
+    static let knownNames: [String: String] = [
+        "com.t3tools.t3code": "T3 Code",
+        "com.anthropic.claudefordesktop": "Claude",
+        "com.openai.codex": "Codex",
+        "com.apple.Terminal": "Terminal",
+        "com.googlecode.iterm2": "iTerm",
+        "com.mitchellh.ghostty": "Ghostty",
+        "dev.warp.Warp-Stable": "Warp",
+        "com.apple.MobileSMS": "Messages",
+        "com.tinyspeck.slackmacgap": "Slack",
+        "com.hnc.Discord": "Discord",
+        "net.whatsapp.WhatsApp": "WhatsApp",
+        "ru.keepcoder.Telegram": "Telegram",
+        "com.apple.mail": "Mail",
+        "com.microsoft.Outlook": "Outlook",
+    ]
+
+    @MainActor
+    static func lookup(bundleIDs: [String]) -> [String: MacDictationAppInfo] {
+        var result: [String: MacDictationAppInfo] = [:]
+        for bundleID in bundleIDs {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                let name = FileManager.default.displayName(atPath: url.path)
+                let trimmed = name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+                result[bundleID] = MacDictationAppInfo(
+                    name: trimmed,
+                    icon: NSWorkspace.shared.icon(forFile: url.path),
+                    isInstalled: true
+                )
+            } else {
+                result[bundleID] = MacDictationAppInfo(
+                    name: knownNames[bundleID] ?? bundleID,
+                    icon: nil,
+                    isInstalled: false
+                )
+            }
+        }
+        return result
+    }
+}
+#endif

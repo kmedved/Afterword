@@ -66,6 +66,8 @@ final class AfterwordStore: ObservableObject {
 
     #if os(macOS)
     let loginItem = LoginItemService()
+    /// System-wide push-to-talk dictation (never part of the recordings library).
+    private(set) var dictation: MacDictationController?
     #endif
 
     private var didStart = false
@@ -362,6 +364,33 @@ final class AfterwordStore: ObservableObject {
         #endif
 
         #if os(macOS)
+        // Push-to-talk runs from launch (Login Item, library window closed), never from a window's task.
+        // Demo runs never install a global hotkey or touch the real dictation history.
+        if !Self.isDemoMode {
+            let controller = MacDictationController(
+                rootURL: rootURL,
+                parakeetModelsRootURL: rootURL
+                    .appendingPathComponent("Models", isDirectory: true)
+                    .appendingPathComponent("Parakeet", isDirectory: true),
+                defaults: defaults,
+                log: log
+            )
+            dictation = controller
+            controller.start()
+            if let coordinator = transcription {
+                // Settings' Remove unloads the model from dictation first; a download (or removal)
+                // refreshes dictation's installed list and warms the selected model when it arrives.
+                coordinator.willRemoveParakeetModel = { [weak controller] variant in
+                    await controller?.modelWillBeRemoved(variant: variant)
+                }
+                coordinator.$installedParakeetVariants
+                    .removeDuplicates()
+                    .dropFirst()
+                    .sink { [weak controller] _ in controller?.refreshInstalledModels() }
+                    .store(in: &cancellables)
+            }
+        }
+
         // An always-on hub rarely relaunches or re-activates its window: check 30-day Trash expiry hourly
         // (the purge itself is throttled to once per 24 h and only runs after a fresh CloudKit fetch).
         trashPurgeTimer = Timer.scheduledTimer(withTimeInterval: 3_600, repeats: true) { [weak self] _ in

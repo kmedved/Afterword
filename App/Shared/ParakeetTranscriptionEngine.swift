@@ -652,4 +652,207 @@ struct ParakeetTranscriptionEngine: TranscriptionEngine, Sendable {
         }
     }
 }
+
+// MARK: - Dictation (read-only)
+
+/// A dictation asked for a Parakeet model that isn't on disk. Dictation never downloads one.
+enum ParakeetDictationModelError: Error, Equatable {
+    case notInstalled(variant: String)
+}
+
+/// Where Mac dictation runs each Parakeet component.
+enum ParakeetDictationCompute: String, Sendable, CaseIterable {
+    /// The library's placement: encoder, decoder, and joint on the Neural Engine.
+    case neuralEngine = "ane"
+    /// Encoder on the Neural Engine; the small per-token decoder and joint on the CPU.
+    case cpuDecoder = "ane-cpu"
+    /// Encoder on the GPU (FluidAudio: WER-neutral); decoder and joint on the Neural Engine.
+    case gpuEncoder = "gpu"
+    /// Encoder on the GPU, decoder and joint on the CPU: nothing waits behind library work on
+    /// the Neural Engine.
+    case gpuEncoderCPUDecoder = "gpu-cpu"
+
+    var encoderUnits: MLComputeUnits {
+        switch self {
+        case .neuralEngine, .cpuDecoder: .cpuAndNeuralEngine
+        case .gpuEncoder, .gpuEncoderCPUDecoder: .cpuAndGPU
+        }
+    }
+
+    var decoderUnits: MLComputeUnits {
+        switch self {
+        case .neuralEngine, .gpuEncoder: .cpuAndNeuralEngine
+        case .cpuDecoder, .gpuEncoderCPUDecoder: .cpuOnly
+        }
+    }
+}
+
+/// The read-only surface Mac dictation uses on its own, dedicated `ParakeetModelStore`: it only
+/// loads a model that is already installed and never downloads, removes, or switches to another
+/// one (Invariant 5). It decodes in-memory 16 kHz samples; nothing touches disk. A dedicated
+/// dictation store keys its loaded model by variant and compute placement.
+extension ParakeetModelStore {
+    /// Model input rate.
+    static let dictationSampleRate = ASRConstants.sampleRate
+    /// Samples one encoder pass covers (15 s). FluidAudio zero-pads shorter input to this length,
+    /// so any clip up to it costs one pass; longer clips are decoded as several windows.
+    static let dictationWindowSamples = ASRConstants.maxModelSamples
+    /// The shortest clip FluidAudio accepts (0.3 s); shorter input throws `invalidAudioData`.
+    static let dictationMinimumSamples = ASRConstants.minimumRequiredSamples(forSampleRate: ASRConstants.sampleRate)
+
+    /// Whether `variant`'s complete bundle is on disk (no download, no load). Nonisolated, so it
+    /// answers at once even while this store is busy loading a model.
+    nonisolated func isInstalledForDictation(variant: String) -> Bool {
+        if Self.isFluidSpeechPro(variant) {
+            return Self.fluidSpeechProBundleIsComplete(
+                at: modelsRootURL.appendingPathComponent(Self.fluidSpeechProFolderName, isDirectory: true)
+            )
+        }
+        guard let version = try? Self.modelVersion(for: variant) else { return false }
+        let folderName = AsrModels.defaultCacheDirectory(for: version).lastPathComponent
+        return AsrModels.modelsExist(at: modelsRootURL.appendingPathComponent(folderName, isDirectory: true), version: version)
+    }
+
+    /// Every installed variant (nonisolated; see `isInstalledForDictation`).
+    nonisolated func installedVariantsForDictation() -> Set<String> {
+        Set(ParakeetModelCatalog.presets.map(\.id).filter { isInstalledForDictation(variant: $0) })
+    }
+
+    /// Loads an installed `variant` and runs one silent warm-up decode so the first dictation
+    /// doesn't pay CoreML's first-prediction cost. Throws `ParakeetDictationModelError.notInstalled`
+    /// when it isn't installed; never downloads.
+    func loadInstalledForDictation(variant: String, compute: ParakeetDictationCompute) async throws {
+        let key = Self.dictationKey(variant, compute)
+        let wasLoaded = loadingVariant == nil && loadedVariant == key
+        let (manager, decoderLayers) = try await acquireInstalledManagerForDictation(variant: variant, compute: compute)
+        defer { activeTranscriptionCount = max(0, activeTranscriptionCount - 1) }
+        guard !wasLoaded else { return }
+        let silence = [Float](repeating: 0, count: Self.dictationSampleRate)
+        var decoderState = try TdtDecoderState(decoderLayers: decoderLayers)
+        _ = try? await manager.transcribe(silence, decoderState: &decoderState, language: nil)
+    }
+
+    /// Decodes one in-memory 16 kHz mono clip with an installed `variant` and returns its text.
+    /// Clips shorter than `dictationMinimumSamples` are the caller's to pad.
+    func transcribeDictationSamples(
+        _ samples: [Float],
+        locale: Locale?,
+        variant: String,
+        compute: ParakeetDictationCompute
+    ) async throws -> String {
+        guard ParakeetModelCatalog.supportsLocale(locale, for: variant) else {
+            throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
+        }
+        let (manager, decoderLayers) = try await acquireInstalledManagerForDictation(variant: variant, compute: compute)
+        defer { activeTranscriptionCount = max(0, activeTranscriptionCount - 1) }
+        // Same language handling as `transcribe`: Fluid Speech Pro detects the language itself.
+        let languageHint: Language? = Self.isFluidSpeechPro(variant) ? nil : Self.parakeetLanguage(for: locale)
+        var decoderState = try TdtDecoderState(decoderLayers: decoderLayers)
+        let result = try await manager.transcribe(samples, decoderState: &decoderState, language: languageHint)
+        return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Frees the loaded model once in-flight dictation decodes finish (waits up to `timeout`).
+    func unloadDictationModel(timeout: Duration = .seconds(10)) async {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while activeTranscriptionCount > 0 || loadingVariant != nil {
+            guard ContinuousClock.now < deadline else {
+                log.warning("Dictation model unload timed out waiting for an in-flight decode")
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        await unloadCachedManager()
+    }
+
+    private static func dictationKey(_ variant: String, _ compute: ParakeetDictationCompute) -> String {
+        "\(variant)@\(compute.rawValue)"
+    }
+
+    /// `acquireManager` without its download path (a missing model throws instead), loading with
+    /// `compute`'s placement.
+    private func acquireInstalledManagerForDictation(
+        variant: String,
+        compute: ParakeetDictationCompute
+    ) async throws -> (AsrManager, Int) {
+        let key = Self.dictationKey(variant, compute)
+        while true {
+            try Task.checkCancellation()
+            if let loadedManager, loadedVariant == key, loadingVariant == nil {
+                activeTranscriptionCount += 1
+                return (loadedManager, loadedDecoderLayers)
+            }
+            if loadingVariant != nil || activeTranscriptionCount > 0 || busyVariants.contains(variant) {
+                try await Task.sleep(for: .milliseconds(20))
+                continue
+            }
+            let version = try Self.modelVersion(for: variant)
+            let targetDir = try modelDirectory(for: variant)
+            guard isVariantInstalled(variant) else {
+                throw ParakeetDictationModelError.notInstalled(variant: variant)
+            }
+            try Task.checkCancellation()
+
+            loadingVariant = key
+            defer {
+                if loadingVariant == key {
+                    loadingVariant = nil
+                }
+            }
+
+            let existing = loadedManager
+            loadedManager = nil
+            loadedVariant = nil
+            await existing?.cleanup()
+
+            log.info("Loading Parakeet CoreML model '\(variant)' for dictation (\(compute.rawValue))")
+            let models: AsrModels
+            if Self.isFluidSpeechPro(variant) {
+                models = try Self.loadFluidSpeechProModelsForDictation(from: targetDir, compute: compute)
+            } else if compute == .neuralEngine {
+                models = try await AsrModels.load(from: targetDir, version: version)
+            } else {
+                models = try await AsrModels.load(
+                    from: targetDir,
+                    configuration: MLModelConfigurationUtils.defaultConfiguration(computeUnits: compute.decoderUnits),
+                    version: version,
+                    encoderComputeUnits: compute.encoderUnits
+                )
+            }
+            try Task.checkCancellation()
+
+            let manager = AsrManager(config: .default, models: models)
+            loadedManager = manager
+            loadedVariant = key
+            loadedDecoderLayers = version.decoderLayers
+            loadingVariant = nil
+            activeTranscriptionCount += 1
+            return (manager, version.decoderLayers)
+        }
+    }
+
+    /// `loadFluidSpeechProModels` with `compute`'s placement (the preprocessor stays on the CPU).
+    private static func loadFluidSpeechProModelsForDictation(
+        from directory: URL,
+        compute: ParakeetDictationCompute
+    ) throws -> AsrModels {
+        guard compute != .neuralEngine else { return try loadFluidSpeechProModels(from: directory) }
+        guard fluidSpeechProBundleIsComplete(at: directory) else {
+            throw TranscriptionError.failed(reason: "Fluid Speech Pro model files are incomplete. Re-download the model in Settings.")
+        }
+        func loadComponent(_ name: String, computeUnits: MLComputeUnits) throws -> MLModel {
+            let config = MLModelConfigurationUtils.defaultConfiguration(computeUnits: computeUnits)
+            return try MLModel(contentsOf: directory.appendingPathComponent(name), configuration: config)
+        }
+        return AsrModels(
+            encoder: try loadComponent("Encoder.mlmodelc", computeUnits: compute.encoderUnits),
+            preprocessor: try loadComponent("Preprocessor.mlmodelc", computeUnits: .cpuOnly),
+            decoder: try loadComponent("Decoder.mlmodelc", computeUnits: compute.decoderUnits),
+            joint: try loadComponent("JointDecision.mlmodelc", computeUnits: compute.decoderUnits),
+            configuration: MLModelConfigurationUtils.defaultConfiguration(computeUnits: compute.decoderUnits),
+            vocabulary: try parseFluidSpeechProVocabulary(at: directory.appendingPathComponent("parakeet_vocab.json")),
+            version: .v3
+        )
+    }
+}
 #endif

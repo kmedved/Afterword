@@ -5,8 +5,18 @@ import SwiftUI
 
 enum MacSettingsTab: Hashable {
     case general
+    case dictation
     case transcription
     case syncAndLogs
+}
+
+/// Lets other windows (the menu bar) open Settings on a specific tab.
+@MainActor
+final class MacSettingsNavigation: ObservableObject {
+    static let shared = MacSettingsNavigation()
+
+    /// Consumed by `MacSettingsView` as soon as it sees it.
+    @Published var requestedTab: MacSettingsTab?
 }
 
 struct MacSettingsView: View {
@@ -23,6 +33,11 @@ struct MacSettingsView: View {
             Tab("General", systemImage: "gearshape", value: MacSettingsTab.general) {
                 MacGeneralSettings(loginItem: store.loginItem)
             }
+            if let dictation = store.dictation {
+                Tab("Dictation", systemImage: "mic", value: MacSettingsTab.dictation) {
+                    MacDictationSettingsView(controller: dictation)
+                }
+            }
             Tab("Transcription", systemImage: "text.quote", value: MacSettingsTab.transcription) {
                 MacTranscriptionSettings(store: store, settings: store.settings)
             }
@@ -33,6 +48,19 @@ struct MacSettingsView: View {
         .scenePadding()
         // Resizable, with room for the Audio Enhancement section without clipping.
         .frame(minWidth: 580, idealWidth: 620, minHeight: 580, idealHeight: 640)
+        // Fires on subscribe too, so a request made just before this window opened still lands.
+        .onReceive(MacSettingsNavigation.shared.$requestedTab) { tab in
+            guard let tab else { return }
+            if tab != .dictation || store.dictation != nil {
+                selectedTab = tab
+            }
+            // Cleared after this delivery, not re-entrantly inside it.
+            Task { @MainActor in
+                if MacSettingsNavigation.shared.requestedTab == tab {
+                    MacSettingsNavigation.shared.requestedTab = nil
+                }
+            }
+        }
     }
 }
 

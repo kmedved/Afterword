@@ -7,7 +7,8 @@
 - **Fluid Speech Pro (CC BY 4.0)** Core ML model preset in `ParakeetModelCatalog` / `ParakeetModelStore`: **Built.**
 - **`afterword` CLI** (`list`, `show`, `search`, `status` over local synced transcripts for terminal and agent workflows): **Built.**
 - **v2.3 (`Afterword-Keyboard`):** Core dictation formatter/bridge, `AfterwordKeyboardKit` everyday QWERTY + dictation keyboard, `Afterword-Keyboard.appex`, and iPhone warm session + Sandbox are **built and unit/Simulator verified**; awaiting physical iPhone iOS 27.2 hardware pass.
-- **v2.1 / v2.2 (Mac push-to-talk, modes, Edit Mode, cloud cleanup):** Next up.
+- **v2.1 (Mac push-to-talk):** In progress — see [MAC_DICTATION.md](MAC_DICTATION.md) for the architecture, the phase plan, and gate G1.
+- **v2.2 (modes, dictionary, context, Edit Mode, cloud cleanup):** Planned as Phases 2–4 in [MAC_DICTATION.md](MAC_DICTATION.md).
 
 ---
 
@@ -38,7 +39,7 @@
 - **Hotkey:** hold-to-talk and tap-to-toggle, default **Right Option**. Avoid `Fn`/Globe, which macOS claims for its own dictation and emoji picker. Needs Accessibility (and likely Input Monitoring) permission.
 - **Hold Space to Mute (optional):** while dictating, holding Space pauses mic capture while you think and releasing Space resumes the same utterance without stopping; quick taps still type normal spaces.
 - **HUD:** small floating pill with mic level, engine, and active mode (showing a muted state while Space is held).
-- **Capture:** an always-ready `AVAudioEngine` session held in memory. Keep recording ~150–250 ms after key release so the last word isn't clipped. Dictation audio is never written to disk and never goes through `AudioCaptureService` (v1's crash-safe recording path is for recordings, not dictation).
+- **Capture:** an in-memory `AVAudioEngine` session, prepared ahead and started on the key press (samples are buffered until the recognition session attaches, so the first word isn't lost); an always-running microphone is an opt-in **Keep microphone warm** setting, because it keeps the mic indicator on and holds Bluetooth headsets in their hands-free profile. When the output is Bluetooth, dictation records from the built-in mic. An adaptive tail (up to ~250 ms, ending early on quiet) keeps the last word from being clipped. Dictation audio is never written to disk and never goes through `AudioCaptureService` (v1's crash-safe recording path is for recordings, not dictation).
 - **Engine:** a dedicated, permanently loaded Parakeet-family instance (**Parakeet TDT v3**, **Fluid Speech Pro** CC BY 4.0, or **Apple Speech**). Dictation **never waits in the transcription queue**, which may be busy with a multi-hour job on the hub Mac.
 - **Insertion:** Accessibility insertion where it works, otherwise pasteboard → synthetic `Cmd+V` → delayed restore. Mark the temporary pasteboard item transient/concealed so clipboard managers ignore it.
 - **History:** local, text-only history (on by default, auto-pruned, never synced unless the user opts in) plus a **"paste last dictation"** hotkey for when a paste lands in the wrong window.

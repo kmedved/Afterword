@@ -209,6 +209,43 @@ private enum MacSnapshotExporter {
             to: dirURL.appendingPathComponent("mac-settings.png")
         )
 
+        // 4. Push-to-talk: Settings → Dictation and the HUD pill in each state. Demo runs (the only
+        // way an unsigned build gets past CloudKit) have no live controller: use a throwaway one
+        // that is never started (no hotkey, no microphone, temporary folder, own defaults suite).
+        let snapshotDictation = store.dictation ?? MacDictationController(
+            rootURL: dirURL.appendingPathComponent(".dictation-snapshot", isDirectory: true),
+            parakeetModelsRootURL: store.rootURL
+                .appendingPathComponent("Models", isDirectory: true)
+                .appendingPathComponent("Parakeet", isDirectory: true),
+            defaults: UserDefaults(suiteName: "com.kmedved.afterword.snapshot") ?? .standard,
+            log: store.log
+        )
+        do {
+            let dictation = snapshotDictation
+            renderOffscreen(
+                MacDictationSettingsView(controller: dictation),
+                size: NSSize(width: 620, height: 900),
+                to: dirURL.appendingPathComponent("mac-settings-dictation.png")
+            )
+            let hudStates: [(String, MacDictationController.Phase, Bool, String?)] = [
+                ("listening", .listening, false, nil),
+                ("listening-partial", .listening, false, "Refactor the transcription queue so"),
+                ("muted", .listening, true, nil),
+                ("transcribing", .transcribing, false, nil),
+                ("inserted", .inserted(.paste), false, nil),
+                ("not-inserted", .notInserted("Focus changed"), false, nil),
+                ("failed", .failed("Download the Fluid Speech Pro model in Settings → Transcription"), false, nil),
+            ]
+            for (name, phase, muted, partial) in hudStates {
+                dictation.debugSetPreviewState(phase: phase, isMuted: muted, partialText: partial)
+                renderOffscreen(
+                    MacDictationHUDView(controller: dictation).padding(24),
+                    size: NSSize(width: 520, height: 140),
+                    to: dirURL.appendingPathComponent("mac-hud-\(name).png")
+                )
+            }
+        }
+
         exit(0)
     }
 
@@ -249,6 +286,7 @@ private enum MacEngineVerifier {
         case denoise = "--verify-denoise"
         case diarize = "--verify-diarize"
         case video = "--verify-video"
+        case dictation = "--verify-dictation"
     }
 
     private struct VerificationError: LocalizedError {
@@ -301,6 +339,15 @@ private enum MacEngineVerifier {
                 print("=== Afterword \(check.rawValue) \(sourceURL.path) ===")
                 fflush(nil)
 
+                if check == .dictation {
+                    // Replays the file through a live dictation session; nothing is imported.
+                    try await verifyDictation(
+                        sourceURL, args: args, modelsRoot: modelsRoot, parakeetVariant: parakeetVariant, log: log
+                    )
+                    fflush(nil)
+                    continue
+                }
+
                 let prepared = try await AudioImportService.prepareImport(from: sourceURL, device: .mac)
                 defer { try? FileManager.default.removeItem(at: prepared.tempDirectoryURL) }
                 let manifest = prepared.manifest
@@ -329,6 +376,8 @@ private enum MacEngineVerifier {
                     )
                 case .video:
                     try await verifyVideo(prepared, sourceURL: sourceURL, parakeet: parakeet)
+                case .dictation:
+                    break
                 }
             } catch {
                 print("[FAIL] \(check.rawValue) \(error.localizedDescription)")
@@ -337,6 +386,238 @@ private enum MacEngineVerifier {
             fflush(nil)
         }
         return status
+    }
+
+    /// Push-to-talk latency bench: replays `sourceURL` through a real dictation session in 100 ms
+    /// chunks paced in real time (so phrase decoding behaves as with a live microphone), then
+    /// times `finish()`. No microphone, no insertion, nothing added to the library.
+    ///
+    /// `--runs N` (5), `--dictation-engine parakeet|apple-speech`, `--parakeet-variant ID`,
+    /// `--locale ID`, `--trailing-silence-ms N` (silence after the file, like the release tail),
+    /// `--release-before-end-ms N` (with `--dictation-via-capture`: release while still speaking),
+    /// `--no-warmup` (first run pays the model load), and `--dictation-contend <file>` with
+    /// `--contend-variant ID` (a library-style Parakeet transcription looping on its own store
+    /// for the whole bench, as the hub Mac's queue would).
+    private static func verifyDictation(
+        _ sourceURL: URL,
+        args: [String],
+        modelsRoot: URL,
+        parakeetVariant: String,
+        log: AppLog
+    ) async throws {
+        let runs = try argumentValue(for: "--runs", in: args).map { Int($0) ?? 0 } ?? 5
+        guard runs > 0 else { throw VerificationError("--runs must be a positive integer.") }
+        let engine: MacDictationEngineChoice
+        switch try argumentValue(for: "--dictation-engine", in: args) ?? "parakeet" {
+        case "parakeet": engine = .parakeet
+        case "apple-speech", "appleSpeech": engine = .appleSpeech
+        case let other: throw VerificationError("Unknown --dictation-engine '\(other)' (parakeet or apple-speech).")
+        }
+        let trailingSilenceMs = try argumentValue(for: "--trailing-silence-ms", in: args).flatMap { Int($0) } ?? 0
+        // Release this long before the file ends (still speaking), so the adaptive tail runs.
+        let releaseBeforeEndMs = try argumentValue(for: "--release-before-end-ms", in: args).flatMap { Int($0) } ?? 0
+        let locale = try argumentValue(for: "--locale", in: args).map { Locale(identifier: $0) }
+        let samples = try MacDictationAudioFile.read16kMono(sourceURL)
+        let audioMs = samples.count / 16
+        print("[OK] Loaded \(audioMs) ms of 16 kHz mono audio")
+
+        let parakeetRoot = modelsRoot.appendingPathComponent("Parakeet", isDirectory: true)
+        let transcriber = MacDictationTranscriber(parakeetModelsRootURL: parakeetRoot, log: log)
+        let installed = await transcriber.installedParakeetVariants()
+        print("[Dictation] Installed Parakeet models: \(installed.sorted().joined(separator: ", "))")
+        let computeLabel = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_COMPUTE"] ?? MacDictationTranscriber.defaultCompute.rawValue
+        let label = engine == .parakeet ? "parakeet \(parakeetVariant) [\(computeLabel)]" : "apple-speech"
+
+        var contention: Task<Void, Never>?
+        defer { contention?.cancel() }
+        if let contendPath = try argumentValue(for: "--dictation-contend", in: args) {
+            let contendVariant = try argumentValue(for: "--contend-variant", in: args) ?? ParakeetModelCatalog.recommendedMacDefault
+            guard installed.contains(contendVariant) else {
+                throw VerificationError("Contention model '\(contendVariant)' isn't installed (the bench never downloads).")
+            }
+            let library = ParakeetTranscriptionEngine(
+                modelVariant: contendVariant,
+                modelStore: ParakeetModelStore(modelsRootURL: parakeetRoot, log: log)
+            )
+            let contendURL = URL(fileURLWithPath: contendPath)
+            contention = Task.detached(priority: .utility) {
+                var passes = 0
+                while !Task.isCancelled {
+                    let start = ContinuousClock.now
+                    do {
+                        _ = try await library.transcribe(recordingId: UUID(), audioURL: contendURL, locale: nil)
+                    } catch {
+                        if !Task.isCancelled { print("[WARN] Contention pass failed: \(error.localizedDescription)") }
+                        break
+                    }
+                    passes += 1
+                    print("[Contend] library pass \(passes) (\(MacDictationTranscriber.milliseconds(ContinuousClock.now - start)) ms)")
+                    fflush(nil)
+                }
+            }
+            print("[Dictation] Contention: library Parakeet '\(contendVariant)' looping on \(contendURL.lastPathComponent)")
+            try await Task.sleep(for: .seconds(4))
+        }
+
+        if args.contains("--dictation-sweep"), engine == .parakeet {
+            // One decode per clip length (the release-time cost of a tail that long).
+            let store = ParakeetModelStore(modelsRootURL: parakeetRoot, log: log)
+            let compute = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_COMPUTE"]
+                .flatMap(ParakeetDictationCompute.init(rawValue:)) ?? MacDictationTranscriber.defaultCompute
+            try await store.loadInstalledForDictation(variant: parakeetVariant, compute: compute)
+            for seconds in [0.5, 1, 2, 4, 6, 8, 10, 12, 14.9] {
+                let count = min(samples.count, Int(seconds * 16_000))
+                let clip = Array(samples.prefix(count))
+                var times: [Int] = []
+                for _ in 0..<5 {
+                    let start = ContinuousClock.now
+                    _ = try await store.transcribeDictationSamples(clip, locale: locale, variant: parakeetVariant, compute: compute)
+                    times.append(MacDictationTranscriber.milliseconds(ContinuousClock.now - start))
+                }
+                times.sort()
+                print("[Sweep \(parakeetVariant)] \(count / 16) ms clip: median \(times[2]) ms, min \(times[0]) ms, max \(times[4]) ms")
+                fflush(nil)
+            }
+            await store.unloadDictationModel()
+        }
+
+        if !args.contains("--no-warmup") {
+            let start = ContinuousClock.now
+            try await transcriber.warmUp(engine: engine, parakeetVariant: parakeetVariant, locale: locale)
+            let elapsed = MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
+            print("[Dictation] warmUp \(elapsed) ms → \(await transcriber.status())")
+        }
+
+        // `--dictation-via-capture`: feed through `MacDictationAudioCapture`'s DEBUG fixture path
+        // (requires AFTERWORD_DICTATION_FIXTURE set to the same file) instead of direct appends.
+        var capture: MacDictationAudioCapture?
+        if args.contains("--dictation-via-capture") {
+            guard let fixture = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_FIXTURE"],
+                  URL(fileURLWithPath: fixture).standardizedFileURL == sourceURL.standardizedFileURL else {
+                throw VerificationError("--dictation-via-capture needs AFTERWORD_DICTATION_FIXTURE=\(sourceURL.path).")
+            }
+            capture = MacDictationAudioCapture(log: log)
+        }
+        defer { capture?.shutdown() }
+
+        let chunkSamples = 1_600
+        var finishTimes: [Int] = []
+        // G1: key-up → paste posted (tail + finish + pipeline + paste) and capture end → paste posted.
+        var keyUpToPasteTimes: [Int] = []
+        var captureEndToPasteTimes: [Int] = []
+        var pipelinePreferences = MacDictationPreferences()
+        pipelinePreferences.engine = engine
+        pipelinePreferences.parakeetVariant = parakeetVariant
+        let benchPasteboard = NSPasteboard(name: NSPasteboard.Name("com.kmedved.afterword.dictation-bench"))
+        defer { benchPasteboard.releaseGlobally() }
+        for run in 1...runs {
+            let beginStart = ContinuousClock.now
+            let session = try await transcriber.beginSession(
+                engine: engine,
+                parakeetVariant: parakeetVariant,
+                context: MacDictationRecognitionContext(locale: locale, contextualStrings: [])
+            )
+            let beginMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - beginStart)
+            let partialCount = Task.detached { () -> Int in
+                var count = 0
+                if let partials = session.partials {
+                    for await _ in partials { count += 1 }
+                }
+                return count
+            }
+
+            var captureDetail = ""
+            var keyUp = ContinuousClock.now
+            var captureEnd = keyUp
+            if let capture {
+                // The capture's DEBUG fixture feeds the file (then silence) in real time; release
+                // when the file has played, then the adaptive tail runs as on a real release.
+                let levels = LevelCount()
+                capture.onLevel = { _ in levels.count += 1 }
+                try await capture.begin(sink: session)
+                try await Task.sleep(for: .milliseconds(max(0, audioMs + trailingSilenceMs - releaseBeforeEndMs)))
+                let release = ContinuousClock.now
+                keyUp = release
+                let summary = await capture.finish(tailMs: 250)
+                captureEnd = ContinuousClock.now
+                let tailMs = MacDictationTranscriber.milliseconds(captureEnd - release)
+                captureDetail = ", adaptive tail \(tailMs) ms, captured \(summary.durationMs) ms, peak \(String(format: "%.2f", summary.peakLevel)), "
+                    + "levels \(levels.count), device \(summary.deviceName ?? "-")"
+            } else {
+                var stream = samples
+                stream.append(contentsOf: repeatElement(0, count: trailingSilenceMs * 16))
+                let start = ContinuousClock.now
+                var index = 0
+                var chunk = 0
+                while index < stream.count {
+                    chunk += 1
+                    // A live tap delivers each chunk once its audio has been captured.
+                    try await Task.sleep(until: start.advanced(by: .milliseconds(100 * chunk)), clock: .continuous)
+                    let end = min(stream.count, index + chunkSamples)
+                    session.append(Array(stream[index..<end]))
+                    index = end
+                }
+                // Direct appends: the release is the last chunk (its trailing silence is the tail).
+                keyUp = ContinuousClock.now
+                captureEnd = keyUp
+            }
+            let finishStart = ContinuousClock.now
+            let result = try await session.finish()
+            let finishMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - finishStart)
+            finishTimes.append(finishMs)
+
+            // The rest of the release path, as the controller runs it for a prompt box (T3 Code):
+            // pipeline, then the paste's pasteboard write and ⌘V events (on a private pasteboard,
+            // events built but not posted, so nothing reaches the focused app).
+            let output = await DictationPipeline.process(DictationPipeline.Input(
+                rawText: result.rawText, appBundleID: "com.t3tools.t3code",
+                textBefore: nil, textAfter: nil, preferences: pipelinePreferences
+            ))
+            let item = NSPasteboardItem()
+            item.setString(output.insertionText, forType: .string)
+            benchPasteboard.clearContents()
+            _ = benchPasteboard.writeObjects([item])
+            let source = CGEventSource(stateID: .privateState)
+            for down in [true, false] {
+                let event = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: down)
+                event?.flags = .maskCommand
+            }
+            let pastePosted = ContinuousClock.now
+            let keyUpToPaste = MacDictationTranscriber.milliseconds(pastePosted - keyUp)
+            let captureEndToPaste = MacDictationTranscriber.milliseconds(pastePosted - captureEnd)
+            keyUpToPasteTimes.append(keyUpToPaste)
+            captureEndToPasteTimes.append(captureEndToPaste)
+            let partials = await partialCount.value
+
+            var detail = "partials \(partials)"
+            if let stats = (session as? MacParakeetDictationSession)?.stats {
+                let phraseAverage = stats.phraseDecodeMs.isEmpty
+                    ? 0 : stats.phraseDecodeMs.reduce(0, +) / stats.phraseDecodeMs.count
+                let tail = stats.tailDecodeMs.map { "tail \($0) ms on \(stats.tailSamples / 16) ms" } ?? "no tail"
+                detail = "phrases \(stats.closedPhrases)+\(stats.tailDecodeMs == nil ? 0 : 1), backlog \(stats.backlogWaitMs) ms, \(tail), "
+                    + "phrase decode avg \(phraseAverage) ms max \(stats.phraseDecodeMs.max() ?? 0) ms, \(detail)"
+            }
+            print("[Run \(run)/\(runs)] key-up→paste \(keyUpToPaste) ms, capture-end→paste \(captureEndToPaste) ms, finish \(finishMs) ms (session \(result.finishMs) ms), pipeline \(output.formatMs) ms, begin \(beginMs) ms, audio \(result.audioDurationMs) ms, \(detail)\(captureDetail)")
+            print("    \"\(result.rawText)\"")
+            fflush(nil)
+        }
+
+        func percentile(_ values: [Int], _ p: Double) -> Int {
+            let sorted = values.sorted()
+            return sorted[max(0, min(sorted.count - 1, Int((p * Double(sorted.count)).rounded(.up)) - 1))]
+        }
+        func summary(_ values: [Int]) -> String {
+            "p50 \(percentile(values, 0.5)) ms, p95 \(percentile(values, 0.95)) ms, max \(values.max() ?? 0) ms"
+        }
+        let mode = capture == nil ? "direct" : "via-capture"
+        print("[Dictation \(label)] \(audioMs) ms audio × \(runs) runs (\(mode)): finish \(summary(finishTimes))")
+        print("[G1 \(label)] \(sourceURL.lastPathComponent) \(audioMs) ms × \(runs) (\(mode)): key-up→paste \(summary(keyUpToPasteTimes)); capture-end→paste \(summary(captureEndToPasteTimes)); gate p95 < 300 ms: \(percentile(keyUpToPasteTimes, 0.95) < 300 ? "PASS" : "FAIL")")
+        await transcriber.unload()
+    }
+
+    @MainActor
+    private final class LevelCount {
+        var count = 0
     }
 
     private static func argumentValue(for flag: String, in args: [String]) throws -> String? {

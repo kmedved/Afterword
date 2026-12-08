@@ -1,0 +1,401 @@
+import Foundation
+import Synchronization
+
+// CONTRACT (v2.1 Mac push-to-talk). Owner: Core agent. Public API is frozen; bodies are stubs to implement.
+
+/// Per-app dictation behavior. Code- and prompt-aware behavior lives here as options, never as
+/// new `DictationStyle` cases (the iPhone keyboard persists and cycles those).
+public struct DictationAppProfile: Codable, Equatable, Sendable {
+    /// nil: the preferences' default style.
+    public var style: DictationStyle?
+    /// nil: the formatter's default (end lines with a period).
+    public var endsWithPeriod: Bool?
+    /// Newlines become spaces (terminals: a pasted newline could run a command).
+    public var flattensNewlines: Bool
+
+    public init(style: DictationStyle? = nil, endsWithPeriod: Bool? = nil, flattensNewlines: Bool = false) {
+        self.style = style
+        self.endsWithPeriod = endsWithPeriod
+        self.flattensNewlines = flattensNewlines
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case style
+        case endsWithPeriod
+        case flattensNewlines
+    }
+
+    /// Tolerant: a missing or mistyped key keeps its default and an unknown style is nil.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawStyle = (try? container.decodeIfPresent(String.self, forKey: .style)) ?? nil
+        style = rawStyle.flatMap(DictationStyle.init(rawValue:))
+        endsWithPeriod = (try? container.decodeIfPresent(Bool.self, forKey: .endsWithPeriod)) ?? nil
+        flattensNewlines = ((try? container.decodeIfPresent(Bool.self, forKey: .flattensNewlines)) ?? nil) ?? false
+    }
+
+    public static let chat = DictationAppProfile(style: .casual)
+    public static let mail = DictationAppProfile(style: .polished)
+    /// AI prompt boxes: clean text, no forced trailing period.
+    public static let prompt = DictationAppProfile(style: .clean, endsWithPeriod: false)
+    /// Terminals running TUI agents or shells: a prompt, on one line.
+    public static let terminal = DictationAppProfile(style: .clean, endsWithPeriod: false, flattensNewlines: true)
+}
+
+/// Per-app profiles keyed by bundle ID.
+public struct DictationAppProfiles: Codable, Equatable, Sendable {
+    /// User overrides; win over `builtInDefaults`.
+    public var overrides: [String: DictationAppProfile]
+
+    public init(overrides: [String: DictationAppProfile] = [:]) {
+        self.overrides = overrides
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case overrides
+    }
+
+    /// Tolerant: an override that can't be read is dropped, never the whole set.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let lossy = (try? container.decodeIfPresent([String: LossyProfile].self, forKey: .overrides)) ?? nil
+        overrides = (lossy ?? [:]).compactMapValues(\.profile)
+    }
+
+    private struct LossyProfile: Decodable {
+        let profile: DictationAppProfile?
+
+        init(from decoder: Decoder) throws {
+            profile = try? DictationAppProfile(from: decoder)
+        }
+    }
+
+    /// Hard-coded defaults. Apps not listed use the preferences' default style and options.
+    public static let builtInDefaults: [String: DictationAppProfile] = [
+        // AI prompt boxes
+        "com.t3tools.t3code": .prompt,
+        "com.anthropic.claudefordesktop": .prompt,
+        "com.openai.codex": .prompt,
+        // Terminals
+        "com.apple.Terminal": .terminal,
+        "com.googlecode.iterm2": .terminal,
+        "com.mitchellh.ghostty": .terminal,
+        "dev.warp.Warp-Stable": .terminal,
+        // Chat
+        "com.apple.MobileSMS": .chat,
+        "com.tinyspeck.slackmacgap": .chat,
+        "com.hnc.Discord": .chat,
+        "net.whatsapp.WhatsApp": .chat,
+        "ru.keepcoder.Telegram": .chat,
+        // Mail
+        "com.apple.mail": .mail,
+        "com.microsoft.Outlook": .mail,
+    ]
+
+    /// The override, else the built-in default, else nil.
+    public func profile(forBundleID bundleID: String?) -> DictationAppProfile? {
+        guard let bundleID else { return nil }
+        return overrides[bundleID] ?? Self.builtInDefaults[bundleID]
+    }
+}
+
+/// What an optional cleanup stage (Foundation Models, MLX, opt-in cloud — v2.2) sees.
+public struct DictationCleanupRequest: Sendable, Equatable {
+    public var text: String
+    public var style: DictationStyle
+    public var appBundleID: String?
+    public var vocabulary: DictationVocabulary
+
+    public init(text: String, style: DictationStyle, appBundleID: String?, vocabulary: DictationVocabulary) {
+        self.text = text
+        self.style = style
+        self.appBundleID = appBundleID
+        self.vocabulary = vocabulary
+    }
+}
+
+/// The async cleanup slot between the formatter and insertion. A no-op in v2.1.
+public protocol DictationCleanupStage: Sendable {
+    /// Short display name for the HUD ("On-device", "Claude").
+    var displayName: String { get }
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String
+}
+
+/// How the cleanup slot went.
+public enum DictationCleanupOutcome: String, Codable, Equatable, Sendable {
+    /// No cleanup stage configured.
+    case skipped
+    case applied
+    /// It missed the deadline; the formatter's text was used.
+    case timedOut
+    /// It threw (offline, refusal, …); the formatter's text was used.
+    case failed
+}
+
+/// Raw transcript in, text to insert out, in a fixed stage order:
+/// raw → profile (per-app style + options) → `DictationFormatter.format` → cleanup slot
+/// (deadline, falls back to its input) → newline flattening (profile) →
+/// `DictationFormatter.insertionText(before:after:)`. Never adds a trailing newline or Return.
+public enum DictationPipeline {
+    public struct Input: Sendable {
+        public var rawText: String
+        public var appBundleID: String?
+        /// Text just before / after the cursor in the target, when readable (never from secure fields).
+        public var textBefore: String?
+        public var textAfter: String?
+        public var preferences: MacDictationPreferences
+
+        public init(
+            rawText: String,
+            appBundleID: String?,
+            textBefore: String?,
+            textAfter: String?,
+            preferences: MacDictationPreferences
+        ) {
+            self.rawText = rawText
+            self.appBundleID = appBundleID
+            self.textBefore = textBefore
+            self.textAfter = textAfter
+            self.preferences = preferences
+        }
+    }
+
+    public struct Output: Sendable, Equatable {
+        public var style: DictationStyle
+        /// After the formatter (before cleanup).
+        public var formattedText: String
+        /// After cleanup (equals `formattedText` unless cleanup applied).
+        public var cleanedText: String
+        /// Joined to the surrounding text; what gets inserted. Empty means nothing to insert.
+        public var insertionText: String
+        public var cleanup: DictationCleanupOutcome
+        public var formatMs: Int
+        public var cleanupMs: Int
+
+        public init(
+            style: DictationStyle,
+            formattedText: String,
+            cleanedText: String,
+            insertionText: String,
+            cleanup: DictationCleanupOutcome,
+            formatMs: Int,
+            cleanupMs: Int
+        ) {
+            self.style = style
+            self.formattedText = formattedText
+            self.cleanedText = cleanedText
+            self.insertionText = insertionText
+            self.cleanup = cleanup
+            self.formatMs = formatMs
+            self.cleanupMs = cleanupMs
+        }
+    }
+
+    /// Runs every stage. `cleanup` nil skips the slot. A cleanup stage that throws or misses
+    /// `cleanupDeadline` falls back to the formatter's text; nothing is ever lost or blocked.
+    ///
+    /// Details:
+    /// - Blank formatter output skips the cleanup slot (`skipped`) and inserts nothing.
+    /// - Cleanup output is trimmed; blank output counts as `failed`. A stage that misses the
+    ///   deadline is cancelled and never awaited, so a stage that ignores cancellation can't
+    ///   block insertion. Cancelling the caller's task counts as `failed`. The stage sees the
+    ///   resolved style (including Verbatim) and decides itself whether to change anything.
+    /// - Flattening turns every whitespace run that holds a line break into one space and
+    ///   keeps list markers ("1. a 2. b", "- a - b"), which still read as a list on one line.
+    /// - Trailing whitespace and line breaks are dropped before the join, so the inserted text
+    ///   never ends with a newline.
+    public static func process(
+        _ input: Input,
+        cleanup: (any DictationCleanupStage)? = nil,
+        cleanupDeadline: Duration = .milliseconds(1_500)
+    ) async -> Output {
+        let clock = ContinuousClock()
+        let preferences = input.preferences
+        let resolved = preferences.resolvedProfile(forBundleID: input.appBundleID)
+        let style = resolved.style
+
+        let formatStart = clock.now
+        let formatted = DictationFormatter.format(
+            input.rawText,
+            style: style,
+            vocabulary: preferences.vocabulary,
+            options: resolved.options
+        )
+        let formatMs = milliseconds(formatStart.duration(to: clock.now))
+
+        var cleaned = formatted
+        var outcome = DictationCleanupOutcome.skipped
+        var cleanupMs = 0
+        if let cleanup, !isBlank(formatted) {
+            let request = DictationCleanupRequest(
+                text: formatted,
+                style: style,
+                appBundleID: input.appBundleID,
+                vocabulary: preferences.vocabulary
+            )
+            let cleanupStart = clock.now
+            let race = await runCleanup(cleanup, request: request, deadline: cleanupDeadline)
+            cleanupMs = milliseconds(cleanupStart.duration(to: clock.now))
+            switch race {
+            case let .finished(.success(text)):
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    outcome = .failed
+                } else {
+                    cleaned = trimmed
+                    outcome = .applied
+                }
+            case .finished(.failure), .cancelled:
+                outcome = .failed
+            case .timedOut:
+                outcome = .timedOut
+            }
+        }
+
+        var text = resolved.flattensNewlines ? flatteningNewlines(cleaned) : cleaned
+        while let last = text.last, last.isWhitespace || last.isNewline {
+            text.removeLast()
+        }
+        let insertion = text.isEmpty
+            ? ""
+            : DictationFormatter.insertionText(for: text, before: input.textBefore, after: input.textAfter)
+
+        return Output(
+            style: style,
+            formattedText: formatted,
+            cleanedText: cleaned,
+            insertionText: insertion,
+            cleanup: outcome,
+            formatMs: formatMs,
+            cleanupMs: cleanupMs
+        )
+    }
+
+    /// Every whitespace run that holds a line break becomes one space; then trimmed.
+    static func flatteningNewlines(_ text: String) -> String {
+        var output = ""
+        output.reserveCapacity(text.utf8.count)
+        var run = ""
+        var runHasBreak = false
+        func flushRun() {
+            output += runHasBreak ? " " : run
+            run = ""
+            runHasBreak = false
+        }
+        for character in text {
+            if character.isWhitespace || character.isNewline {
+                run.append(character)
+                if character.isNewline { runHasBreak = true }
+            } else {
+                if !run.isEmpty { flushRun() }
+                output.append(character)
+            }
+        }
+        if !run.isEmpty { flushRun() }
+        return output.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isBlank(_ text: String) -> Bool {
+        text.allSatisfy { $0.isWhitespace || $0.isNewline }
+    }
+
+    private static func milliseconds(_ duration: Duration) -> Int {
+        let components = duration.components
+        let ms = Double(components.seconds) * 1_000 + Double(components.attoseconds) / 1e15
+        return max(0, Int(ms.rounded()))
+    }
+
+    // MARK: Cleanup race
+
+    enum CleanupRace: Sendable {
+        case finished(Result<String, any Error>)
+        case timedOut
+        case cancelled
+    }
+
+    /// Runs `stage` against `deadline` without ever waiting on a stage that overruns it.
+    static func runCleanup(
+        _ stage: any DictationCleanupStage,
+        request: DictationCleanupRequest,
+        deadline: Duration
+    ) async -> CleanupRace {
+        if Task.isCancelled { return .cancelled }
+        let race = CleanupRaceBox()
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<CleanupRace, Never>) in
+                guard race.install(continuation) else { return }
+                let work = Task {
+                    let result: Result<String, any Error>
+                    do {
+                        result = .success(try await stage.cleanup(request))
+                    } catch {
+                        result = .failure(error)
+                    }
+                    race.deliver(.finished(result))
+                }
+                let timer = Task {
+                    try? await Task.sleep(for: deadline)
+                    race.deliver(.timedOut)
+                }
+                race.track([work, timer])
+            }
+        } onCancel: {
+            race.deliver(.cancelled)
+        }
+        race.cancelTasks()
+        return result
+    }
+}
+
+/// The first of the cleanup, the deadline, or cancellation wins; the rest are ignored.
+private final class CleanupRaceBox: Sendable {
+    private struct State {
+        var continuation: CheckedContinuation<DictationPipeline.CleanupRace, Never>?
+        var result: DictationPipeline.CleanupRace?
+        var tasks: [Task<Void, Never>] = []
+        var tasksCancelled = false
+    }
+
+    private let state = Mutex(State())
+
+    /// Stores the continuation, or resumes it at once if the race is already decided (returns false).
+    func install(_ continuation: CheckedContinuation<DictationPipeline.CleanupRace, Never>) -> Bool {
+        let decided: DictationPipeline.CleanupRace? = state.withLock { state in
+            if let result = state.result { return result }
+            state.continuation = continuation
+            return nil
+        }
+        if let decided {
+            continuation.resume(returning: decided)
+            return false
+        }
+        return true
+    }
+
+    func deliver(_ outcome: DictationPipeline.CleanupRace) {
+        let continuation: CheckedContinuation<DictationPipeline.CleanupRace, Never>? = state.withLock { state in
+            guard state.result == nil else { return nil }
+            state.result = outcome
+            defer { state.continuation = nil }
+            return state.continuation
+        }
+        continuation?.resume(returning: outcome)
+    }
+
+    func track(_ tasks: [Task<Void, Never>]) {
+        let cancelNow = state.withLock { state in
+            state.tasks += tasks
+            return state.tasksCancelled
+        }
+        if cancelNow { tasks.forEach { $0.cancel() } }
+    }
+
+    func cancelTasks() {
+        let tasks = state.withLock { state in
+            state.tasksCancelled = true
+            defer { state.tasks = [] }
+            return state.tasks
+        }
+        tasks.forEach { $0.cancel() }
+    }
+}

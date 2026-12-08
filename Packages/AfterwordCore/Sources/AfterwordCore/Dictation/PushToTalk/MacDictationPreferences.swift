@@ -1,0 +1,240 @@
+import Foundation
+
+// CONTRACT (v2.1 Mac push-to-talk). Owner: Core agent. Public API is frozen; bodies are stubs to implement.
+
+/// The speech engine Mac dictation uses (never a silent fallback between them).
+public enum MacDictationEngineChoice: String, Codable, CaseIterable, Sendable, Identifiable {
+    case parakeet
+    case appleSpeech
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .parakeet: "Parakeet (Neural Engine)"
+        case .appleSpeech: "Apple Speech"
+        }
+    }
+
+    /// The transcript engine ID (`ParakeetModelCatalog.engineID` / `"apple-speech"`).
+    public var engineID: String {
+        switch self {
+        case .parakeet: ParakeetModelCatalog.engineID
+        case .appleSpeech: "apple-speech"
+        }
+    }
+}
+
+/// How dictated text gets into the focused app.
+public enum MacInsertionMethod: String, Codable, CaseIterable, Sendable, Identifiable {
+    /// Accessibility insertion where it can be verified, otherwise paste.
+    case automatic
+    /// Always paste (pasteboard → ⌘V → restore).
+    case paste
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .automatic: "Automatic"
+        case .paste: "Always Paste"
+        }
+    }
+
+    public var shortDescription: String {
+        switch self {
+        case .automatic: "Types through Accessibility where it can be verified, pastes everywhere else"
+        case .paste: "Pastes with ⌘V and restores your clipboard"
+        }
+    }
+}
+
+/// Mac push-to-talk preferences, stored as one JSON blob in `UserDefaults`.
+///
+/// Decoding is tolerant: a missing key keeps its default and an unknown enum value falls back to
+/// the default, so older and newer app versions never lose the whole blob.
+public struct MacDictationPreferences: Codable, Equatable, Sendable {
+    public static let defaultsKey = "afterword.mac.dictation.preferences"
+    /// Longest dictation; capture stops (and transcribes) at this length.
+    public static let maxUtteranceSeconds: TimeInterval = 300
+
+    public var isEnabled: Bool = true
+    public var hotkey: PushToTalkHotkey = .rightOption
+    public var activation: PushToTalkActivation = .holdOrToggle
+    public var holdSpaceToMute: Bool = true
+    public var engine: MacDictationEngineChoice = .parakeet
+    public var parakeetVariant: String = ParakeetModelCatalog.fluidSpeechProID
+    /// Empty: automatic language (Parakeet) or the system locale (Apple Speech).
+    public var localeIdentifier: String = ""
+    /// The style for apps without a per-app style.
+    public var style: DictationStyle = .clean
+    /// Use `appProfiles` (prompt boxes and terminals, Casual in chat apps, Polished in Mail).
+    public var perAppProfiles: Bool = true
+    public var appProfiles: DictationAppProfiles = DictationAppProfiles()
+    public var insertion: MacInsertionMethod = .automatic
+    public var restoreClipboard: Bool = true
+    /// Keep the microphone engine running between dictations (instant start, but the mic indicator
+    /// stays on and Bluetooth headsets stay in their hands-free profile).
+    public var keepMicrophoneWarm: Bool = false
+    /// When the output is a Bluetooth device, record from the built-in microphone instead, so
+    /// AirPods don't drop to the hands-free profile.
+    public var preferBuiltInMicWithBluetooth: Bool = true
+    /// Longest tail recorded after release so the last word isn't clipped (clamped 0...500). The
+    /// tail is adaptive: it ends early once the input has been quiet ~120 ms.
+    public var tailPaddingMs: Int = 250
+    public var historyEnabled: Bool = true
+    /// History older than this is pruned (clamped 1...365).
+    public var historyRetentionDays: Int = 30
+    public var pasteLastShortcutEnabled: Bool = true
+    public var showsHUD: Bool = true
+    public var vocabulary: DictationVocabulary = DictationVocabulary()
+
+    public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled
+        case hotkey
+        case activation
+        case holdSpaceToMute
+        case engine
+        case parakeetVariant
+        case localeIdentifier
+        case style
+        case perAppProfiles
+        case appProfiles
+        case insertion
+        case restoreClipboard
+        case keepMicrophoneWarm
+        case preferBuiltInMicWithBluetooth
+        case tailPaddingMs
+        case historyEnabled
+        case historyRetentionDays
+        case pasteLastShortcutEnabled
+        case showsHUD
+        case vocabulary
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // A missing key, a wrong type, or an unknown enum value keeps the default.
+        func value<T: Decodable>(_ key: CodingKeys) -> T? {
+            (try? container.decodeIfPresent(T.self, forKey: key)) ?? nil
+        }
+        func choice<T: RawRepresentable>(_ key: CodingKeys) -> T? where T.RawValue == String {
+            let raw: String? = value(key)
+            return raw.flatMap(T.init(rawValue:))
+        }
+        if let v: Bool = value(.isEnabled) { isEnabled = v }
+        if let v: PushToTalkHotkey = choice(.hotkey) { hotkey = v }
+        if let v: PushToTalkActivation = choice(.activation) { activation = v }
+        if let v: Bool = value(.holdSpaceToMute) { holdSpaceToMute = v }
+        if let v: MacDictationEngineChoice = choice(.engine) { engine = v }
+        if let v: String = value(.parakeetVariant) { parakeetVariant = v }
+        if let v: String = value(.localeIdentifier) { localeIdentifier = v }
+        if let v: DictationStyle = choice(.style) { style = v }
+        if let v: Bool = value(.perAppProfiles) { perAppProfiles = v }
+        if let v: DictationAppProfiles = value(.appProfiles) { appProfiles = v }
+        if let v: MacInsertionMethod = choice(.insertion) { insertion = v }
+        if let v: Bool = value(.restoreClipboard) { restoreClipboard = v }
+        if let v: Bool = value(.keepMicrophoneWarm) { keepMicrophoneWarm = v }
+        if let v: Bool = value(.preferBuiltInMicWithBluetooth) { preferBuiltInMicWithBluetooth = v }
+        if let v: Int = value(.tailPaddingMs) { tailPaddingMs = v }
+        if let v: Bool = value(.historyEnabled) { historyEnabled = v }
+        if let v: Int = value(.historyRetentionDays) { historyRetentionDays = v }
+        if let v: Bool = value(.pasteLastShortcutEnabled) { pasteLastShortcutEnabled = v }
+        if let v: Bool = value(.showsHUD) { showsHUD = v }
+        if let v: DictationVocabulary = value(.vocabulary) { vocabulary = v }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(isEnabled, forKey: .isEnabled)
+        try container.encode(hotkey, forKey: .hotkey)
+        try container.encode(activation, forKey: .activation)
+        try container.encode(holdSpaceToMute, forKey: .holdSpaceToMute)
+        try container.encode(engine, forKey: .engine)
+        try container.encode(parakeetVariant, forKey: .parakeetVariant)
+        try container.encode(localeIdentifier, forKey: .localeIdentifier)
+        try container.encode(style, forKey: .style)
+        try container.encode(perAppProfiles, forKey: .perAppProfiles)
+        try container.encode(appProfiles, forKey: .appProfiles)
+        try container.encode(insertion, forKey: .insertion)
+        try container.encode(restoreClipboard, forKey: .restoreClipboard)
+        try container.encode(keepMicrophoneWarm, forKey: .keepMicrophoneWarm)
+        try container.encode(preferBuiltInMicWithBluetooth, forKey: .preferBuiltInMicWithBluetooth)
+        try container.encode(tailPaddingMs, forKey: .tailPaddingMs)
+        try container.encode(historyEnabled, forKey: .historyEnabled)
+        try container.encode(historyRetentionDays, forKey: .historyRetentionDays)
+        try container.encode(pasteLastShortcutEnabled, forKey: .pasteLastShortcutEnabled)
+        try container.encode(showsHUD, forKey: .showsHUD)
+        try container.encode(vocabulary, forKey: .vocabulary)
+    }
+
+    /// `tailPaddingMs` clamped to 0...500.
+    public var effectiveTailPaddingMs: Int { min(max(tailPaddingMs, 0), 500) }
+
+    /// `historyRetentionDays` clamped to 1...365, in seconds.
+    public var historyRetention: TimeInterval {
+        TimeInterval(min(max(historyRetentionDays, 1), 365)) * 86_400
+    }
+
+    /// The configured locale, or nil when automatic.
+    public var locale: Locale? {
+        let trimmed = localeIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : Locale(identifier: trimmed)
+    }
+
+    /// Formatter options for this configuration (language from `localeIdentifier`).
+    public var formatterOptions: DictationFormatter.Options {
+        DictationFormatter.Options(language: locale?.identifier)
+    }
+
+    /// What a target app gets: its profile (when `perAppProfiles`) layered over `style` and
+    /// `formatterOptions`.
+    public struct ResolvedProfile: Equatable, Sendable {
+        public var style: DictationStyle
+        public var options: DictationFormatter.Options
+        public var flattensNewlines: Bool
+
+        public init(style: DictationStyle, options: DictationFormatter.Options, flattensNewlines: Bool) {
+            self.style = style
+            self.options = options
+            self.flattensNewlines = flattensNewlines
+        }
+    }
+
+    public func resolvedProfile(forBundleID bundleID: String?) -> ResolvedProfile {
+        var options = formatterOptions
+        guard perAppProfiles, let profile = appProfiles.profile(forBundleID: bundleID) else {
+            return ResolvedProfile(style: style, options: options, flattensNewlines: false)
+        }
+        if let endsWithPeriod = profile.endsWithPeriod {
+            options.endsWithPeriod = endsWithPeriod
+        }
+        return ResolvedProfile(
+            style: profile.style ?? style,
+            options: options,
+            flattensNewlines: profile.flattensNewlines
+        )
+    }
+
+    /// The push-to-talk machine configuration for these preferences.
+    public var machineConfiguration: PushToTalkMachine.Configuration {
+        PushToTalkMachine.Configuration(activation: activation, holdSpaceToMute: holdSpaceToMute)
+    }
+
+    public static func load(from defaults: UserDefaults) -> MacDictationPreferences {
+        guard let data = defaults.data(forKey: defaultsKey),
+              let preferences = try? JSONDecoder().decode(MacDictationPreferences.self, from: data)
+        else { return MacDictationPreferences() }
+        return preferences
+    }
+
+    public func save(to defaults: UserDefaults) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(self) else { return }
+        defaults.set(data, forKey: Self.defaultsKey)
+    }
+}

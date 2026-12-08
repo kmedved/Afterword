@@ -72,6 +72,15 @@
 		AF000000000000000000024C /* TranscriptionCoordinator.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000010 /* TranscriptionCoordinator.swift */; };
 		AF000000000000000000024D /* MacRootView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000011 /* MacRootView.swift */; };
 		AF000000000000000000024E /* MacMenuBarView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000012 /* MacMenuBarView.swift */; };
+		AF0000000000000000000280 /* MacDictationController.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000040 /* MacDictationController.swift */; };
+		AF0000000000000000000281 /* MacDictationHUD.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000041 /* MacDictationHUD.swift */; };
+		AF0000000000000000000282 /* MacDictationSettingsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000042 /* MacDictationSettingsView.swift */; };
+		AF0000000000000000000283 /* MacDictationAudioCapture.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000043 /* MacDictationAudioCapture.swift */; };
+		AF0000000000000000000284 /* MacDictationTranscriber.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000044 /* MacDictationTranscriber.swift */; };
+		AF0000000000000000000285 /* MacHotkeyMonitor.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000045 /* MacHotkeyMonitor.swift */; };
+		AF0000000000000000000286 /* MacTextInserter.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000046 /* MacTextInserter.swift */; };
+		AF0000000000000000000287 /* MacDictationPermissions.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000047 /* MacDictationPermissions.swift */; };
+		AF0000000000000000000288 /* MacGlobalShortcut.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000048 /* MacGlobalShortcut.swift */; };
 		AF000000000000000000024F /* MacSettingsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000013 /* MacSettingsView.swift */; };
 		AF0000000000000000000250 /* WhisperKitTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */; };
 		AF0000000000000000000251 /* AudioImportService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000015 /* AudioImportService.swift */; };
@@ -158,6 +167,15 @@
 		AF0000000000000000000010 /* TranscriptionCoordinator.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TranscriptionCoordinator.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000011 /* MacRootView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacRootView.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000012 /* MacMenuBarView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacMenuBarView.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000040 /* MacDictationController.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationController.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000041 /* MacDictationHUD.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationHUD.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000042 /* MacDictationSettingsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationSettingsView.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000043 /* MacDictationAudioCapture.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationAudioCapture.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000044 /* MacDictationTranscriber.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationTranscriber.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000045 /* MacHotkeyMonitor.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacHotkeyMonitor.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000046 /* MacTextInserter.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacTextInserter.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000047 /* MacDictationPermissions.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationPermissions.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000048 /* MacGlobalShortcut.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacGlobalShortcut.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000013 /* MacSettingsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacSettingsView.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WhisperKitTranscriptionEngine.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000015 /* AudioImportService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioImportService.swift"; sourceTree = "<group>"; };
@@ -297,8 +315,25 @@
 				AF0000000000000000000011 /* MacRootView.swift */,
 				AF0000000000000000000012 /* MacMenuBarView.swift */,
 				AF0000000000000000000013 /* MacSettingsView.swift */,
+				AF000000000000000000080D /* Dictation */,
 			);
 			path = Mac;
+			sourceTree = "<group>";
+		};
+		AF000000000000000000080D /* Dictation */ = {
+			isa = PBXGroup;
+			children = (
+				AF0000000000000000000040 /* MacDictationController.swift */,
+				AF0000000000000000000041 /* MacDictationHUD.swift */,
+				AF0000000000000000000042 /* MacDictationSettingsView.swift */,
+				AF0000000000000000000043 /* MacDictationAudioCapture.swift */,
+				AF0000000000000000000044 /* MacDictationTranscriber.swift */,
+				AF0000000000000000000045 /* MacHotkeyMonitor.swift */,
+				AF0000000000000000000046 /* MacTextInserter.swift */,
+				AF0000000000000000000047 /* MacDictationPermissions.swift */,
+				AF0000000000000000000048 /* MacGlobalShortcut.swift */,
+			);
+			path = Dictation;
 			sourceTree = "<group>";
 		};
 		AF0000000000000000000805 /* iPhone */ = {
@@ -629,6 +664,15 @@
 				AF000000000000000000024D /* MacRootView.swift in Sources */,
 				AF000000000000000000024E /* MacMenuBarView.swift in Sources */,
 				AF000000000000000000024F /* MacSettingsView.swift in Sources */,
+				AF0000000000000000000280 /* MacDictationController.swift in Sources */,
+				AF0000000000000000000281 /* MacDictationHUD.swift in Sources */,
+				AF0000000000000000000282 /* MacDictationSettingsView.swift in Sources */,
+				AF0000000000000000000283 /* MacDictationAudioCapture.swift in Sources */,
+				AF0000000000000000000284 /* MacDictationTranscriber.swift in Sources */,
+				AF0000000000000000000285 /* MacHotkeyMonitor.swift in Sources */,
+				AF0000000000000000000286 /* MacTextInserter.swift in Sources */,
+				AF0000000000000000000287 /* MacDictationPermissions.swift in Sources */,
+				AF0000000000000000000288 /* MacGlobalShortcut.swift in Sources */,
 				AF0000000000000000000250 /* WhisperKitTranscriptionEngine.swift in Sources */,
 				AF0000000000000000000251 /* AudioImportService.swift in Sources */,
 				AF0000000000000000000252 /* ParakeetTranscriptionEngine.swift in Sources */,
@@ -786,6 +830,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).mac";
 				CODE_SIGN_ENTITLEMENTS = App/Config/Mac.entitlements;
 				INFOPLIST_FILE = "App/Config/Mac-Info.plist";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Afterword uses your microphone to record voice notes and for push-to-talk dictation. Everything is transcribed locally on this Mac; dictation audio is never saved.";
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 			};
@@ -801,6 +846,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).mac";
 				CODE_SIGN_ENTITLEMENTS = App/Config/Mac.entitlements;
 				INFOPLIST_FILE = "App/Config/Mac-Info.plist";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Afterword uses your microphone to record voice notes and for push-to-talk dictation. Everything is transcribed locally on this Mac; dictation audio is never saved.";
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 			};

@@ -1,0 +1,859 @@
+#if os(macOS)
+import AfterwordCore
+import AVFoundation
+import Foundation
+import os
+import Speech
+
+// CONTRACT (v2.1 Mac push-to-talk). Owner: Audio agent. API is frozen.
+
+/// What one recognition session is primed with. `contextualStrings` are the personal dictionary's
+/// terms (Apple Speech contextual strings today; FluidAudio vocabulary boosting later).
+struct MacDictationRecognitionContext: Sendable, Equatable {
+    var locale: Locale?
+    var contextualStrings: [String]
+}
+
+struct MacDictationTranscription: Sendable, Equatable {
+    var rawText: String
+    var engineID: String
+    /// Parakeet variant, or nil for Apple Speech.
+    var model: String?
+    /// Audio the engine received (excludes muted time).
+    var audioDurationMs: Int
+    /// `finish()` → text, in ms (the ASR share of release-to-insert).
+    var finishMs: Int
+}
+
+/// One dictation's recognition, fed while the user speaks. Parakeet decodes phrase by phrase in
+/// the background (cut at pauses) and decodes only the open tail on `finish()`; Apple Speech
+/// streams buffers into `SpeechAnalyzer` as they arrive. Both publish `partials`.
+protocol MacDictationRecognitionSession: MacDictationSampleSink {
+    /// Live partial text, if the engine produces it.
+    var partials: AsyncStream<String>? { get }
+    func finish() async throws -> MacDictationTranscription
+    func cancel()
+}
+
+/// Mac dictation's dedicated, permanently warm speech engine. It has its own Parakeet
+/// `ParakeetModelStore` (its own `AsrManager`), so dictation never waits behind the library's
+/// transcription queue. It never downloads models (Settings → Transcription does); a missing
+/// model is an error, never a silent switch to another engine.
+actor MacDictationTranscriber {
+    enum TranscriberError: LocalizedError, Equatable {
+        case modelNotInstalled(String)
+        case appleSpeechUnavailable
+        case appleSpeechModelInstalling(String)
+        case unsupportedLocale(String)
+        case failed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .modelNotInstalled(let variant):
+                "Download the \(ParakeetModelCatalog.preset(for: variant)?.displayName ?? variant) model in Settings → Transcription"
+            case .appleSpeechUnavailable: "Apple Speech isn't available on this Mac"
+            case .appleSpeechModelInstalling(let locale): "Apple Speech is still installing \(locale)"
+            case .unsupportedLocale(let locale): "\(locale) isn't supported by this engine"
+            case .failed(let reason): reason
+            }
+        }
+    }
+
+    private enum EngineState {
+        case notLoaded
+        case loading(String)
+        case ready(String)
+        case installing(String, String)
+        case failed(String, String)
+    }
+
+    private let log: AppLog
+    private let parakeetStore: ParakeetModelStore
+    /// Where the dedicated Parakeet model runs (see `ParakeetDictationCompute`).
+    private let compute: ParakeetDictationCompute
+    private let decodeGate = MacDictationDecodeGate()
+    private var engineState: EngineState = .notLoaded
+    /// Bumped by every warm-up/unload so a slow, superseded load can't overwrite newer state.
+    private var stateGeneration = 0
+    /// Apple Speech's resolved locale for the requested identifier ("" = system), once installed.
+    private var appleSpeechReady: (requested: String, resolved: Locale)?
+    /// Tracked here (not asked of the store) so `beginSession` never waits on a store that is
+    /// busy loading CoreML models.
+    private var parakeetLoaded: String?
+    private var parakeetLoad: (variant: String, task: Task<Void, Error>)?
+
+    init(parakeetModelsRootURL: URL, log: AppLog) {
+        self.log = log
+        self.parakeetStore = ParakeetModelStore(modelsRootURL: parakeetModelsRootURL, log: log)
+        var compute = Self.defaultCompute
+        #if DEBUG
+        if let override = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_COMPUTE"]
+            .flatMap(ParakeetDictationCompute.init(rawValue:)) {
+            compute = override
+        }
+        #endif
+        self.compute = compute
+    }
+
+    /// Encoder on the Neural Engine, per-token decoder and joint on the CPU. Same text as the
+    /// library's all-ANE placement and as fast idle, but the decoder's many small steps no longer
+    /// queue behind a library job's encoder passes: with a library Parakeet transcription
+    /// saturating the Neural Engine, Parakeet TDT v3's 28 s p95 finish fell from 588 to 183 ms.
+    /// (GPU-encoder placements did slightly better under that load but take 3-5 s to load on
+    /// every launch and change numerics.)
+    static let defaultCompute: ParakeetDictationCompute = .cpuDecoder
+
+    func installedParakeetVariants() async -> Set<String> {
+        parakeetStore.installedVariantsForDictation()
+    }
+
+    /// Loads the engine now so the first dictation is fast (Parakeet: the dedicated `AsrManager`;
+    /// Apple Speech: checks the locale model and starts its install if missing).
+    func warmUp(engine: MacDictationEngineChoice, parakeetVariant: String, locale: Locale?) async throws {
+        stateGeneration += 1
+        let generation = stateGeneration
+        switch engine {
+        case .parakeet:
+            try await warmUpParakeet(variant: parakeetVariant, locale: locale, generation: generation)
+        case .appleSpeech:
+            try await warmUpAppleSpeech(locale: locale, generation: generation)
+        }
+    }
+
+    /// Display string for Settings/HUD, e.g. "Fluid Speech Pro · ready".
+    func status() -> String {
+        switch engineState {
+        case .notLoaded: "Not loaded"
+        case .loading(let name): "\(name) · loading…"
+        case .ready(let name): "\(name) · ready"
+        case .installing(let name, let locale): "\(name) · installing \(locale)"
+        case .failed(let name, let reason): "\(name) · \(reason)"
+        }
+    }
+
+    /// Starts a session for one dictation. Must return quickly (the user is already speaking;
+    /// audio that arrives before it returns is buffered by the controller's sink).
+    func beginSession(
+        engine: MacDictationEngineChoice,
+        parakeetVariant: String,
+        context: MacDictationRecognitionContext
+    ) async throws -> any MacDictationRecognitionSession {
+        switch engine {
+        case .parakeet:
+            let variant = parakeetVariant
+            let locale = context.locale
+            guard ParakeetModelCatalog.supportsLocale(locale, for: variant) else {
+                throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
+            }
+            if parakeetLoaded != variant, parakeetLoad?.variant != variant {
+                guard parakeetStore.isInstalledForDictation(variant: variant) else {
+                    engineState = .failed(Self.displayName(.parakeet, variant), "not downloaded")
+                    throw TranscriberError.modelNotInstalled(variant)
+                }
+                // Not loaded yet (first press, or after a switch): load in the background; the
+                // first phrase decode waits for it.
+                _ = parakeetLoadTask(for: variant)
+                Task { try? await self.warmUp(engine: .parakeet, parakeetVariant: variant, locale: locale) }
+            }
+            let store = parakeetStore
+            let gate = decodeGate
+            let compute = compute
+            return MacParakeetDictationSession(variant: variant) { samples in
+                do {
+                    return try await gate.run {
+                        try await store.transcribeDictationSamples(samples, locale: locale, variant: variant, compute: compute)
+                    }
+                } catch {
+                    throw Self.mapError(error)
+                }
+            }
+        case .appleSpeech:
+            let resolved: Locale
+            if let ready = appleSpeechReady, ready.requested == Self.localeKey(context.locale) {
+                resolved = ready.resolved
+            } else {
+                resolved = try await resolveAppleSpeechLocale(context.locale)
+            }
+            return MacAppleSpeechDictationSession(locale: resolved, contextualStrings: context.contextualStrings)
+        }
+    }
+
+    /// Frees the model (dictation turned off).
+    func unload() async {
+        stateGeneration += 1
+        appleSpeechReady = nil
+        engineState = .notLoaded
+        await unloadParakeet()
+    }
+
+    // MARK: - Warm-up
+
+    private func warmUpParakeet(variant: String, locale: Locale?, generation: Int) async throws {
+        appleSpeechReady = nil
+        let name = Self.displayName(.parakeet, variant)
+        guard ParakeetModelCatalog.supportsLocale(locale, for: variant) else {
+            setState(.failed(name, "language not supported"), generation)
+            throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
+        }
+        if parakeetLoaded == variant {
+            setState(.ready(name), generation)
+            return
+        }
+        guard parakeetStore.isInstalledForDictation(variant: variant) else {
+            setState(.failed(name, "not downloaded"), generation)
+            throw TranscriberError.modelNotInstalled(variant)
+        }
+        setState(.loading(name), generation)
+        let start = ContinuousClock.now
+        let task = parakeetLoadTask(for: variant)
+        do {
+            try await task.value
+        } catch {
+            if parakeetLoad?.task == task { parakeetLoad = nil }
+            let mapped = Self.mapError(error)
+            setState(.failed(name, "couldn't load"), generation)
+            log.error("Dictation could not load Parakeet '\(variant)': \(mapped.localizedDescription)")
+            throw mapped
+        }
+        if parakeetLoad?.task == task {
+            parakeetLoad = nil
+            parakeetLoaded = variant
+            log.info("Dictation loaded Parakeet '\(variant)' in \(Self.milliseconds(ContinuousClock.now - start)) ms")
+        }
+        setState(.ready(name), generation)
+    }
+
+    /// One shared load per variant (warm-up and a first press await the same one).
+    private func parakeetLoadTask(for variant: String) -> Task<Void, Error> {
+        if let load = parakeetLoad, load.variant == variant { return load.task }
+        let store = parakeetStore
+        let compute = compute
+        let task = Task { try await store.loadInstalledForDictation(variant: variant, compute: compute) }
+        parakeetLoad = (variant, task)
+        parakeetLoaded = nil
+        return task
+    }
+
+    private func unloadParakeet() async {
+        parakeetLoad?.task.cancel()
+        parakeetLoad = nil
+        parakeetLoaded = nil
+        await parakeetStore.unloadDictationModel()
+    }
+
+    private func warmUpAppleSpeech(locale: Locale?, generation: Int) async throws {
+        let name = Self.displayName(.appleSpeech, nil)
+        // Switching engines frees the Parakeet model.
+        await unloadParakeet()
+        let resolved: Locale
+        do {
+            resolved = try await resolveAppleSpeechLocale(locale)
+        } catch let error as TranscriberError {
+            switch error {
+            case .appleSpeechModelInstalling(let id): setState(.installing(name, id), generation)
+            case .unsupportedLocale: setState(.failed(name, "language not supported"), generation)
+            default: setState(.failed(name, "unavailable"), generation)
+            }
+            throw error
+        }
+        setState(.loading(name), generation)
+        let start = ContinuousClock.now
+        await MacAppleSpeechDictationSession.prewarm(locale: resolved)
+        log.info("Dictation prepared Apple Speech (\(resolved.identifier)) in \(Self.milliseconds(ContinuousClock.now - start)) ms")
+        setState(.ready(name), generation)
+    }
+
+    /// Checks Apple's model for `locale` (starting its install if missing) and resolves it.
+    private func resolveAppleSpeechLocale(_ locale: Locale?) async throws -> Locale {
+        let requested = locale ?? Locale.current
+        switch await AppleSpeechTranscriptionEngine.modelReadiness(locale: requested, installIfNeeded: true) {
+        case .installed:
+            break
+        case .installing:
+            throw TranscriberError.appleSpeechModelInstalling(requested.identifier)
+        case .unsupportedLocale:
+            throw TranscriberError.unsupportedLocale(requested.identifier)
+        case .unavailable:
+            throw TranscriberError.appleSpeechUnavailable
+        }
+        guard let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: requested) else {
+            throw TranscriberError.unsupportedLocale(requested.identifier)
+        }
+        appleSpeechReady = (Self.localeKey(locale), resolved)
+        return resolved
+    }
+
+    private func setState(_ state: EngineState, _ generation: Int) {
+        guard generation == stateGeneration else { return }
+        engineState = state
+    }
+
+    // MARK: - Helpers
+
+    private static func localeKey(_ locale: Locale?) -> String {
+        locale?.identifier ?? ""
+    }
+
+    /// "Fluid Speech Pro", "Parakeet TDT v3", "Apple Speech".
+    static func displayName(_ engine: MacDictationEngineChoice, _ variant: String?) -> String {
+        switch engine {
+        case .appleSpeech:
+            return "Apple Speech"
+        case .parakeet:
+            let full = ParakeetModelCatalog.displayName(for: variant ?? "")
+            if let paren = full.range(of: " (") { return String(full[..<paren.lowerBound]) }
+            return full
+        }
+    }
+
+    static func mapError(_ error: Error) -> Error {
+        switch error {
+        case is CancellationError:
+            return error
+        case let error as TranscriberError:
+            return error
+        case ParakeetDictationModelError.notInstalled(let variant):
+            return TranscriberError.modelNotInstalled(variant)
+        case let error as TranscriptionError:
+            switch error {
+            case .unsupportedLocale(let locale): return TranscriberError.unsupportedLocale(locale)
+            case .cancelled: return CancellationError()
+            case .failed(let reason), .engineUnavailable(let reason), .unreadableAudio(let reason):
+                return TranscriberError.failed(reason)
+            default: return TranscriberError.failed(String(describing: error))
+            }
+        default:
+            return TranscriberError.failed(error.localizedDescription)
+        }
+    }
+
+    static func milliseconds(_ duration: Duration) -> Int {
+        let (seconds, attoseconds) = duration.components
+        return Int(seconds) * 1_000 + Int(attoseconds / 1_000_000_000_000_000)
+    }
+}
+
+// MARK: - Decode serialization
+
+/// Runs dictation decodes one at a time, in arrival order, on the one dedicated `AsrManager` (a
+/// cancelled session's in-flight decode finishes before the next session's starts).
+private actor MacDictationDecodeGate {
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func run<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        if busy {
+            await withCheckedContinuation { waiters.append($0) }
+        } else {
+            busy = true
+        }
+        defer {
+            if waiters.isEmpty {
+                busy = false
+            } else {
+                waiters.removeFirst().resume()
+            }
+        }
+        return try await operation()
+    }
+}
+
+// MARK: - Parakeet phrase decoding
+
+/// Parakeet session with phrase decoding. FluidAudio pads every clip to its 15 s window (one
+/// encoder pass is a fixed floor) and splits longer clips into several windows, so decoding the
+/// whole utterance on release would cost more the longer the user spoke. Instead the utterance is
+/// cut into phrases at pauses while the user speaks, each closed phrase is decoded in the
+/// background, and `finish()` decodes only the open tail: release-time work is at most one
+/// window regardless of length.
+final class MacParakeetDictationSession: MacDictationRecognitionSession, @unchecked Sendable {
+    typealias Decode = @Sendable ([Float]) async throws -> String
+
+    /// Bench/diagnostics numbers for one session (no text).
+    struct Stats: Sendable, Equatable {
+        /// Phrases closed while speaking (decoded in the background).
+        var closedPhrases = 0
+        /// Background phrase decode times.
+        var phraseDecodeMs: [Int] = []
+        /// The open tail decoded in `finish()` (nil when it had no speech).
+        var tailDecodeMs: Int?
+        var tailSamples = 0
+        /// Time `finish()` spent waiting for background phrases before its own tail decode.
+        var backlogWaitMs = 0
+    }
+
+    private struct Job: Sendable {
+        var samples: [Float]
+        var isTail: Bool
+    }
+
+    private struct State {
+        var segmenter = DictationPhraseSegmenter()
+        var closed = false
+    }
+
+    /// Shared with the worker task (which must not retain the session).
+    private final class Shared: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock(uncheckedState: (cancelled: false, stats: Stats(), finishStarted: ContinuousClock.Instant?.none))
+        var isCancelled: Bool { lock.withLockUnchecked { $0.cancelled } }
+        func cancel() { lock.withLockUnchecked { $0.cancelled = true } }
+        var stats: Stats { lock.withLockUnchecked { $0.stats } }
+        func update(_ body: (inout Stats) -> Void) { lock.withLockUnchecked { body(&$0.stats) } }
+        func markFinishStarted() { lock.withLockUnchecked { $0.finishStarted = .now } }
+        var finishStarted: ContinuousClock.Instant? { lock.withLockUnchecked { $0.finishStarted } }
+    }
+
+    private struct Outcome: Sendable {
+        var texts: [String]
+        var error: Error?
+    }
+
+    let partials: AsyncStream<String>?
+    let variant: String
+    private let partialsContinuation: AsyncStream<String>.Continuation
+    private let jobs: AsyncStream<Job>.Continuation
+    private let worker: Task<Outcome, Never>
+    private let shared: Shared
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+
+    init(variant: String, decode: @escaping Decode) {
+        self.variant = variant
+        let (partials, partialsContinuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.partials = partials
+        self.partialsContinuation = partialsContinuation
+        let (jobStream, jobs) = AsyncStream<Job>.makeStream()
+        self.jobs = jobs
+        let shared = Shared()
+        self.shared = shared
+        worker = Task.detached(priority: .userInitiated) {
+            var texts: [String] = []
+            var failure: Error?
+            for await job in jobStream {
+                guard !shared.isCancelled, failure == nil else { continue }
+                if job.isTail, let finishStarted = shared.finishStarted {
+                    let waited = MacDictationTranscriber.milliseconds(ContinuousClock.now - finishStarted)
+                    shared.update { $0.backlogWaitMs = waited }
+                }
+                let start = ContinuousClock.now
+                do {
+                    let text = try await decode(job.samples)
+                    let elapsed = MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
+                    shared.update { stats in
+                        if job.isTail {
+                            stats.tailDecodeMs = elapsed
+                        } else {
+                            stats.phraseDecodeMs.append(elapsed)
+                        }
+                    }
+                    if !text.isEmpty { texts.append(text) }
+                    if !job.isTail, !shared.isCancelled {
+                        partialsContinuation.yield(texts.joined(separator: " "))
+                    }
+                } catch {
+                    failure = error
+                }
+            }
+            return Outcome(texts: texts, error: failure)
+        }
+    }
+
+    deinit {
+        jobs.finish()
+        partialsContinuation.finish()
+    }
+
+    var stats: Stats { shared.stats }
+
+    /// Audio thread: buffers the chunk and queues any phrase that just closed. Never blocks on decoding.
+    func append(_ samples: [Float]) {
+        state.withLockUnchecked { state in
+            guard !state.closed else { return }
+            for phrase in state.segmenter.append(samples) {
+                shared.update { $0.closedPhrases += 1 }
+                jobs.yield(Job(samples: phrase, isTail: false))
+            }
+        }
+    }
+
+    func finish() async throws -> MacDictationTranscription {
+        let start = ContinuousClock.now
+        shared.markFinishStarted()
+        let (tail, totalSamples, wasClosed) = state.withLockUnchecked { state -> ([Float]?, Int, Bool) in
+            guard !state.closed else { return (nil, state.segmenter.totalSamples, true) }
+            state.closed = true
+            return (state.segmenter.closeTail(), state.segmenter.totalSamples, false)
+        }
+        guard !wasClosed else {
+            throw shared.isCancelled ? CancellationError() : MacDictationTranscriber.TranscriberError.failed("Dictation already finished")
+        }
+        if let tail {
+            shared.update { $0.tailSamples = tail.count }
+            jobs.yield(Job(samples: tail, isTail: true))
+        }
+        jobs.finish()
+        let outcome = await worker.value
+        partialsContinuation.finish()
+        if tail == nil {
+            shared.update { $0.backlogWaitMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - start) }
+        }
+        if shared.isCancelled { throw CancellationError() }
+        if let error = outcome.error { throw error }
+        let text = outcome.texts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return MacDictationTranscription(
+            rawText: text,
+            engineID: ParakeetModelCatalog.engineID,
+            model: variant,
+            audioDurationMs: Int((Double(totalSamples) / 16.0).rounded()),
+            finishMs: MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
+        )
+    }
+
+    func cancel() {
+        shared.cancel()
+        state.withLockUnchecked { $0.closed = true }
+        jobs.finish()
+        partialsContinuation.finish()
+    }
+}
+
+/// Splits one dictation (16 kHz mono) into phrases while it is spoken.
+///
+/// - A phrase closes at a pause once it holds ≥ 1 s: ≥ 360 ms below the speech threshold, or
+///   ≥ 200 ms once the phrase is past 6 s. The cut falls in the middle of the pause, so both sides
+///   keep some quiet around their words.
+/// - A phrase that reaches 12 s without such a pause is cut at the quietest 100 ms of its last
+///   2 s, so no phrase (and no tail) needs more than one 15 s window.
+/// - Quiet before the first speech is trimmed to 300 ms; a tail with no speech is skipped.
+struct DictationPhraseSegmenter: Sendable {
+    struct Configuration: Sendable {
+        var minimumPhraseSamples = 16_000
+        var pauseSamples = 5_760
+        var longPhraseSamples = 96_000
+        var longPhrasePauseSamples = 3_200
+        var forceCutSamples = 192_000
+        var forceSearchSamples = 32_000
+        var leadingQuietSamples = 4_800
+        var trailingQuietSamples = 4_800
+        /// Silence appended after an open tail so the decoder sees its last word end.
+        var tailPaddingSamples = 3_200
+        var minimumClipSamples = ParakeetModelStore.dictationMinimumSamples
+    }
+
+    private static let frame = MacDictationSpeechDetector.frameSamples
+
+    let configuration: Configuration
+    private var samples: [Float] = []
+    private var segmentStart = 0
+    private var analyzedSamples = 0
+    private var frameDB: [Float] = []
+    private var detector = MacDictationSpeechDetector()
+    private var openHasSpeech = false
+    private var quietRunFrames = 0
+
+    init(configuration: Configuration = Configuration()) {
+        self.configuration = configuration
+        samples.reserveCapacity(16_000 * 30)
+        frameDB.reserveCapacity(1_500)
+    }
+
+    var totalSamples: Int { samples.count }
+
+    /// Appends a chunk and returns the phrases that closed (each ready to decode).
+    mutating func append(_ chunk: [Float]) -> [[Float]] {
+        samples.append(contentsOf: chunk)
+        var closed: [[Float]] = []
+        let frame = Self.frame
+        while analyzedSamples + frame <= samples.count {
+            let start = analyzedSamples
+            let db = samples.withUnsafeBufferPointer {
+                MacDictationSpeechDetector.decibels(of: UnsafeBufferPointer(rebasing: $0[start..<(start + frame)]))
+            }
+            let isSpeech = detector.isSpeech(dB: db)
+            frameDB.append(db)
+            analyzedSamples += frame
+            if isSpeech {
+                openHasSpeech = true
+                quietRunFrames = 0
+            } else {
+                quietRunFrames += 1
+            }
+            if let phrase = cutIfReady() {
+                closed.append(phrase)
+            }
+        }
+        return closed
+    }
+
+    /// The open tail to decode on release (padded), or nil when it holds no speech.
+    mutating func closeTail() -> [Float]? {
+        var hasSpeech = openHasSpeech
+        if !hasSpeech, samples.count > analyzedSamples {
+            let start = analyzedSamples
+            let db = samples.withUnsafeBufferPointer {
+                MacDictationSpeechDetector.decibels(of: UnsafeBufferPointer(rebasing: $0[start...]))
+            }
+            hasSpeech = db > detector.thresholdDB
+        }
+        guard hasSpeech, samples.count > segmentStart else { return nil }
+        var end = samples.count
+        let trailingQuiet = quietRunFrames * Self.frame
+        if trailingQuiet > configuration.trailingQuietSamples {
+            end = max(segmentStart, analyzedSamples - trailingQuiet + configuration.trailingQuietSamples)
+        }
+        var tail = Array(samples[segmentStart..<end])
+        tail.append(contentsOf: repeatElement(0, count: configuration.tailPaddingSamples))
+        return padded(tail)
+    }
+
+    private mutating func cutIfReady() -> [Float]? {
+        let config = configuration
+        let openLength = analyzedSamples - segmentStart
+        guard openHasSpeech else {
+            // Only quiet so far: keep just enough lead-in for a soft first syllable.
+            if openLength > config.leadingQuietSamples + Self.frame {
+                segmentStart = analyzedSamples - config.leadingQuietSamples
+            }
+            return nil
+        }
+        let quietSamples = quietRunFrames * Self.frame
+        let pauseNeeded = openLength >= config.longPhraseSamples ? config.longPhrasePauseSamples : config.pauseSamples
+        if openLength >= config.minimumPhraseSamples, quietSamples >= pauseNeeded {
+            let cut = analyzedSamples - (quietSamples / 2 / Self.frame) * Self.frame
+            return close(at: cut, remainderHasSpeech: false)
+        }
+        if openLength >= config.forceCutSamples {
+            return close(at: quietestCut(), remainderHasSpeech: true)
+        }
+        return nil
+    }
+
+    private mutating func close(at cut: Int, remainderHasSpeech: Bool) -> [Float] {
+        let phrase = Array(samples[segmentStart..<cut])
+        segmentStart = cut
+        openHasSpeech = remainderHasSpeech
+        return padded(phrase)
+    }
+
+    /// Middle of the quietest 100 ms in the open phrase's last 2 s (never inside its first second).
+    private func quietestCut() -> Int {
+        let frame = Self.frame
+        let window = 5
+        let lastFrame = analyzedSamples / frame
+        let firstFrame = max(
+            (segmentStart + configuration.minimumPhraseSamples) / frame,
+            lastFrame - configuration.forceSearchSamples / frame
+        )
+        guard lastFrame - firstFrame >= window else { return analyzedSamples }
+        var best = firstFrame
+        var bestEnergy = Float.infinity
+        for start in firstFrame...(lastFrame - window) {
+            var sum: Float = 0
+            for index in start..<(start + window) { sum += frameDB[index] }
+            if sum < bestEnergy {
+                bestEnergy = sum
+                best = start
+            }
+        }
+        return (best + window / 2) * frame
+    }
+
+    private func padded(_ clip: [Float]) -> [Float] {
+        guard clip.count < configuration.minimumClipSamples + Self.frame else { return clip }
+        return clip + [Float](repeating: 0, count: configuration.minimumClipSamples + Self.frame - clip.count)
+    }
+}
+
+// MARK: - Apple Speech
+
+/// Apple Speech session: `SpeechAnalyzer` + `SpeechTranscriber` fed live from an
+/// `AsyncStream<AnalyzerInput>` (no temporary file), each chunk converted to the analyzer's best
+/// format. Volatile results feed `partials`; `finish()` finalizes and returns the final text.
+final class MacAppleSpeechDictationSession: MacDictationRecognitionSession, @unchecked Sendable {
+    let partials: AsyncStream<String>?
+    private let partialsContinuation: AsyncStream<String>.Continuation
+    private let input: AsyncStream<[Float]>.Continuation
+    private let pipeline: Task<String, Error>
+    private let state = OSAllocatedUnfairLock(uncheckedState: (closed: false, samples: 0))
+
+    private static func makeSourceFormat() -> AVAudioFormat? {
+        AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+    }
+
+    init(locale: Locale, contextualStrings: [String]) {
+        let (partials, partialsContinuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.partials = partials
+        self.partialsContinuation = partialsContinuation
+        let (chunks, input) = AsyncStream<[Float]>.makeStream()
+        self.input = input
+        pipeline = Task.detached(priority: .userInitiated) {
+            try await Self.run(
+                locale: locale,
+                contextualStrings: contextualStrings,
+                chunks: chunks,
+                partials: partialsContinuation
+            )
+        }
+    }
+
+    deinit {
+        input.finish()
+        partialsContinuation.finish()
+    }
+
+    /// Loads Apple's model for `locale` ahead of the first dictation (kept for the process lifetime).
+    static func prewarm(locale: Locale) async {
+        let transcriber = makeTranscriber(locale: locale)
+        let analyzer = SpeechAnalyzer(modules: [transcriber], options: analyzerOptions)
+        let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber], considering: makeSourceFormat())
+        try? await analyzer.prepareToAnalyze(in: format)
+    }
+
+    func append(_ samples: [Float]) {
+        state.withLockUnchecked { state in
+            guard !state.closed else { return }
+            state.samples += samples.count
+            input.yield(samples)
+        }
+    }
+
+    func finish() async throws -> MacDictationTranscription {
+        let start = ContinuousClock.now
+        let (samples, wasClosed) = state.withLockUnchecked { state -> (Int, Bool) in
+            defer { state.closed = true }
+            return (state.samples, state.closed)
+        }
+        guard !wasClosed else { throw CancellationError() }
+        input.finish()
+        let text: String
+        do {
+            text = try await pipeline.value
+        } catch {
+            partialsContinuation.finish()
+            throw MacDictationTranscriber.mapError(error)
+        }
+        partialsContinuation.finish()
+        return MacDictationTranscription(
+            rawText: text.trimmingCharacters(in: .whitespacesAndNewlines),
+            engineID: AppleSpeechTranscriptionEngine.engineID,
+            model: nil,
+            audioDurationMs: Int((Double(samples) / 16.0).rounded()),
+            finishMs: MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
+        )
+    }
+
+    func cancel() {
+        state.withLockUnchecked { $0.closed = true }
+        input.finish()
+        pipeline.cancel()
+        partialsContinuation.finish()
+    }
+
+    private static let analyzerOptions = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .processLifetime)
+
+    private static func makeTranscriber(locale: Locale) -> SpeechTranscriber {
+        SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [])
+    }
+
+    private static func run(
+        locale: Locale,
+        contextualStrings: [String],
+        chunks: AsyncStream<[Float]>,
+        partials: AsyncStream<String>.Continuation
+    ) async throws -> String {
+        guard let sourceFormat = makeSourceFormat() else { throw MacDictationTranscriber.TranscriberError.appleSpeechUnavailable }
+        let transcriber = makeTranscriber(locale: locale)
+        let analyzer = SpeechAnalyzer(modules: [transcriber], options: analyzerOptions)
+        if !contextualStrings.isEmpty {
+            let context = AnalysisContext()
+            context.contextualStrings[.general] = contextualStrings
+            try? await analyzer.setContext(context)
+        }
+        guard let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
+            compatibleWith: [transcriber],
+            considering: sourceFormat
+        ) else {
+            throw MacDictationTranscriber.TranscriberError.appleSpeechUnavailable
+        }
+        guard let converter = MacDictationStreamConverter(from: sourceFormat, to: targetFormat) else {
+            throw MacDictationTranscriber.TranscriberError.failed("Apple Speech can't take this audio format")
+        }
+
+        let collector = Task<String, Error> {
+            var finalized: [String] = []
+            for try await result in transcriber.results {
+                let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                if result.isFinal {
+                    if !text.isEmpty { finalized.append(text) }
+                    partials.yield(finalized.joined(separator: " "))
+                } else {
+                    partials.yield((finalized + (text.isEmpty ? [] : [text])).joined(separator: " "))
+                }
+            }
+            return finalized.joined(separator: " ")
+        }
+
+        let (analyzerInput, analyzerContinuation) = AsyncStream<AnalyzerInput>.makeStream()
+        do {
+            try await analyzer.start(inputSequence: analyzerInput)
+            for await chunk in chunks {
+                try Task.checkCancellation()
+                if let buffer = converter.convert(chunk) {
+                    analyzerContinuation.yield(AnalyzerInput(buffer: buffer))
+                }
+            }
+            try Task.checkCancellation()
+            analyzerContinuation.finish()
+            try await analyzer.finalizeAndFinishThroughEndOfInput()
+            return try await collector.value
+        } catch {
+            analyzerContinuation.finish()
+            await analyzer.cancelAndFinishNow()
+            collector.cancel()
+            throw error
+        }
+    }
+}
+
+/// Streaming format conversion for the Apple Speech feed (keeps resampler state across chunks).
+private final class MacDictationStreamConverter {
+    private let converter: AVAudioConverter?
+    private let source: AVAudioFormat
+    private let target: AVAudioFormat
+
+    init?(from source: AVAudioFormat, to target: AVAudioFormat) {
+        self.source = source
+        self.target = target
+        if source == target {
+            converter = nil
+        } else {
+            guard let converter = AVAudioConverter(from: source, to: target) else { return nil }
+            self.converter = converter
+        }
+    }
+
+    func convert(_ samples: [Float]) -> AVAudioPCMBuffer? {
+        guard !samples.isEmpty,
+              let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(samples.count)),
+              let channel = input.floatChannelData?[0] else { return nil }
+        input.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: samples.count) }
+        guard let converter else { return input }
+        let ratio = target.sampleRate / max(1, source.sampleRate)
+        let capacity = AVAudioFrameCount((Double(samples.count) * ratio).rounded(.up)) + 64
+        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
+        var provided = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, outStatus in
+            if provided {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            provided = true
+            outStatus.pointee = .haveData
+            return input
+        }
+        guard error == nil, status != .error, output.frameLength > 0 else { return nil }
+        return output
+    }
+}
+#endif

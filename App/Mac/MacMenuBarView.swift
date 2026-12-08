@@ -6,6 +6,7 @@ import SwiftUI
 struct MacMenuBarView: View {
     @ObservedObject var store: AfterwordStore
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     private var isSyncing: Bool { store.syncStatus == .syncing }
     private var activeRecordingID: UUID? {
@@ -17,6 +18,9 @@ struct MacMenuBarView: View {
             header
             recordControl
             captureNotices
+            if let dictation = store.dictation {
+                MacMenuBarDictationSection(controller: dictation, openDictationSettings: openDictationSettings)
+            }
             queueCard
             autoTranscribeToggle
             Divider()
@@ -274,6 +278,14 @@ struct MacMenuBarView: View {
         }
     }
 
+    // MARK: Dictation
+
+    private func openDictationSettings() {
+        MacSettingsNavigation.shared.requestedTab = .dictation
+        openSettings()
+        NSApp.activate()
+    }
+
     // MARK: Footer
 
     private var footer: some View {
@@ -306,6 +318,116 @@ struct MacMenuBarView: View {
         }
         .buttonStyle(.bordered)
         .controlSize(.regular)
+    }
+}
+
+/// Push-to-talk status and quick actions. Observes the controller on its own so its level updates
+/// redraw only this card.
+private struct MacMenuBarDictationSection: View {
+    @ObservedObject var controller: MacDictationController
+    let openDictationSettings: () -> Void
+
+    var body: some View {
+        let status = MacDictationStatusSummary(controller: controller)
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Image(systemName: status.symbol)
+                    .foregroundStyle(status.tint)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text("Dictation")
+                            .font(.callout.weight(.medium))
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text(status.title)
+                            .font(.callout)
+                            .foregroundStyle(status.isReady ? Color.secondary : status.tint)
+                            .lineLimit(1)
+                    }
+                    Text(subtitle(status))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                Button(action: openDictationSettings) {
+                    Image(systemName: "gearshape")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Dictation Settings")
+                .accessibilityLabel("Dictation Settings")
+            }
+
+            HStack(spacing: 8) {
+                Button { controller.toggleDictationFromMenu() } label: {
+                    Label(primaryTitle, systemImage: primarySymbol)
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(!canToggle)
+
+                Button { controller.pasteLastDictation() } label: {
+                    HStack(spacing: 5) {
+                        Text("Paste Last")
+                        if controller.preferences.pasteLastShortcutEnabled {
+                            Text(controller.pasteLastShortcutDisplay)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .disabled(controller.history.last == nil)
+                .help("Paste your most recent dictation into the focused app")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func subtitle(_ status: MacDictationStatusSummary) -> String {
+        switch controller.phase {
+        case .listening:
+            return controller.targetAppName.map { "Dictating into \($0)" } ?? "Dictating"
+        case .transcribing:
+            return "Inserting your text…"
+        default:
+            return status.detail ?? MacDictationStatusSummary.howToUse(controller.preferences)
+        }
+    }
+
+    private var primaryTitle: String {
+        switch controller.phase {
+        case .listening: "Stop Dictation"
+        case .transcribing: "Transcribing…"
+        default: "Start Dictation"
+        }
+    }
+
+    private var primarySymbol: String {
+        controller.phase == .listening ? "stop.fill" : "mic.fill"
+    }
+
+    /// Stopping always works; starting needs what a dictation needs to reach the focused app
+    /// (the hotkey itself isn't involved, so secure input doesn't block it).
+    private var canToggle: Bool {
+        switch controller.phase {
+        case .listening:
+            return true
+        case .off, .unavailable, .transcribing:
+            return false
+        case .idle, .inserted, .notInserted, .failed:
+            let permissions = controller.permissions
+            return controller.ownershipProblem == nil
+                && permissions.accessibility
+                && permissions.microphone != .denied
+                && permissions.microphone != .restricted
+        }
     }
 }
 #endif
