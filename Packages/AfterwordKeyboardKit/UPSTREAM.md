@@ -34,6 +34,21 @@ These stay out and are kept compiling as inert hooks
 
 Afterword also keeps its own dictation recording panel, with the style button that Hex removed.
 
+## Afterword fixes on top of Hex
+
+Keep these when merging Hex again (they are small edits inside upstream files):
+
+- `TypingJournal.blockedContentTypes`: also blocks every postal-address and payment-card
+  content type, so the typing model and learning stay out of them as Settings promises.
+- `TypingLMArchiveWriter` (in `Support/TypingModelDownload.swift`): keeps a completion that
+  arrives before `run` waits, so a cancel at the start can't hang the download.
+- `TypingModelDownload`: a stopped run winds down before the next one starts (they share the
+  `.partial` zip and unpacking folder); losing Wi-Fi while preparing no longer cancels; a
+  cancelled compile stays a cancel and keeps the verified zip.
+- `KeyboardNeuralLM.yieldForDictation` returns whether it stepped aside, and
+  `waitForQueuedWork(timeout:)` lets the host wait (at most 50 ms) for the release before
+  in-keyboard dictation's memory check.
+
 ## Syncing again
 
 ```bash

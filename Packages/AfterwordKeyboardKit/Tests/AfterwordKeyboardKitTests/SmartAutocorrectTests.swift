@@ -22,6 +22,49 @@ final class SmartAutocorrectTests: XCTestCase {
     /// centres, decided on space, then revised once the next word is in. Every literal trap
     /// (code and CLI tokens, URLs, paths, handles, `camelCase`, `snake_case`, chat slang) must
     /// stay exactly as typed.
+    /// Settings promises the typing model never reads password, one-time code, card or address
+    /// fields; `TypingJournal.allows` (which gates it and learning alike) must block them all.
+    func testTypingModelNeverReadsCredentialCardOrAddressFields() {
+        let promised: [UITextContentType] = [
+            .password, .newPassword, .oneTimeCode,
+            .creditCardNumber, .creditCardSecurityCode, .creditCardExpiration, .creditCardExpirationMonth,
+            .creditCardExpirationYear, .creditCardName, .creditCardType,
+            .fullStreetAddress, .streetAddressLine1, .streetAddressLine2, .addressCity, .addressState,
+            .addressCityAndState, .postalCode, .countryName, .sublocality,
+        ]
+        for type in promised {
+            XCTAssertTrue(TypingJournal.blockedContentTypes.contains(type), type.rawValue)
+        }
+    }
+
+    /// A download cancelled as it starts still finishes. (The writer also keeps a completion
+    /// that lands before it starts waiting, which Hex's waited on forever; that ordering is
+    /// timing-dependent, so this guards cancellation in general rather than reproducing it.)
+    func testTypingModelDownloadCancelledAsItStartsFinishes() async throws {
+        let release = TypingLMModelStore.Release(
+            tag: "test", asset: "stub.zip", bytes: 4096, sha256: String(repeating: "0", count: 64)
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubArchiveProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for attempt in 0..<60 {
+            let partial = folder.appendingPathComponent("\(attempt).partial")
+            let fetch = Task.detached {
+                try await TypingLMInstaller.fetchArchive(release: release, to: partial, session: session)
+            }
+            fetch.cancel()
+            let finished = expectation(description: "cancelled fetch \(attempt) finished")
+            Task.detached {
+                _ = await fetch.result
+                finished.fulfill()
+            }
+            await fulfillment(of: [finished], timeout: 5)
+        }
+    }
+
     func testPolicySuitesLeaveLiteralTokensAlone() throws {
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("TypingPolicySuites", isDirectory: true)
@@ -219,4 +262,23 @@ final class SmartAutocorrectTests: XCTestCase {
         XCTAssertEqual(with, cases.map(\.want))
         XCTAssertGreaterThan(right(with), right(without), "the model reads what the word pairs can't")
     }
+}
+
+/// Serves a 4 KB stand-in for the typing model's zip, without the network.
+private final class StubArchiveProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(count: 4096))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

@@ -233,9 +233,12 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
 
     /// The keyboard starts dictating. Where its limit is tight (a 6 GB iPhone's 131 MB) the
     /// model steps aside until `resumeAfterDictation`; with more room both stay loaded.
-    func yieldForDictation() {
+    /// Returns whether it stepped aside (its memory is then released on `queue`; see
+    /// `waitForQueuedWork`).
+    @discardableResult
+    func yieldForDictation() -> Bool {
         let measured = memory()
-        guard TypingLMBudget.yieldsForDictation(footprint: measured.footprint, available: measured.available) else { return }
+        guard TypingLMBudget.yieldsForDictation(footprint: measured.footprint, available: measured.available) else { return false }
         let yielded: Bool = lock.withLock {
             guard state == .ready || state == .loading else { return false }
             generation &+= 1
@@ -245,13 +248,23 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
             state = .yielded
             return true
         }
-        guard yielded else { return }
+        guard yielded else { return false }
         dispatch { [self] in runtime = nil }
         note("typing model: set aside for dictation \(measured)")
         reportLifecycle(LifecycleEvent(
             state: "yield_dictation", reason: nil, loadMS: nil,
             availMB: measured.available / TypingLMBudget.megabyte
         ))
+        return true
+    }
+
+    /// Afterword: waits up to `timeout` for the work already queued on the model's queue (a
+    /// yield's release) to run, so a memory check made right after a yield sees the room it
+    /// made. False when the queue is still busy (a load or prediction under way) at the timeout.
+    func waitForQueuedWork(timeout: TimeInterval) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        queue.async { done.signal() }
+        return done.wait(timeout: .now() + timeout) == .success
     }
 
     /// The keyboard's dictation ended: a model set aside for it loads again.

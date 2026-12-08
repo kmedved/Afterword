@@ -240,13 +240,21 @@ final class TypingJournal {
     /// never addresses, codes, or anything credential-shaped.
     static func allows(field: KeyboardFieldKind, target: KeyboardTextTarget) -> Bool {
         guard field.takesWords, target.autocorrectionType != .no else { return false }
-        let blocked: Set<UITextContentType> = [
-            .password, .newPassword, .oneTimeCode, .username, .emailAddress, .URL,
-            .creditCardNumber, .telephoneNumber,
-        ]
-        if let type = target.textContentType, blocked.contains(type) { return false }
+        if let type = target.textContentType, blockedContentTypes.contains(type) { return false }
         return true
     }
+
+    /// Content types no journal learns from and the typing model never reads: credentials and
+    /// codes, contact handles, and (Afterword) every postal-address and payment-card field.
+    static let blockedContentTypes: Set<UITextContentType> = [
+        .password, .newPassword, .oneTimeCode, .username, .emailAddress, .URL,
+        .creditCardNumber, .telephoneNumber,
+        .fullStreetAddress, .streetAddressLine1, .streetAddressLine2, .addressCity, .addressState,
+        .addressCityAndState, .sublocality, .countryName, .postalCode, .location,
+        .creditCardSecurityCode, .creditCardName, .creditCardGivenName, .creditCardMiddleName,
+        .creditCardFamilyName, .creditCardExpiration, .creditCardExpirationMonth,
+        .creditCardExpirationYear, .creditCardType,
+    ]
 
     var current: TypingJournalSnapshot {
         var merged = snapshot

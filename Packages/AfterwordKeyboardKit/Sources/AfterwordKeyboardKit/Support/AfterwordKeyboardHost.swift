@@ -85,6 +85,12 @@ public final class AfterwordKeyboardHost {
         KeyboardNeuralLM.shared.clearPrefetch()
     }
 
+    /// The keyboard is off screen: panels, menus, touches, a lingering callout and an idle
+    /// recording panel's Metal drawables go (the next `prepareForField` starts clean).
+    public func keyboardDidDisappear() {
+        keyboard.keyboardDidDisappear()
+    }
+
     /// The field's text, selection, or traits changed outside the keys.
     public func textDidChange() {
         keyboard.textDidChange()
@@ -118,9 +124,13 @@ public final class AfterwordKeyboardHost {
     }
 
     /// In-keyboard dictation is about to record: where the keyboard's memory limit is tight
-    /// (`TypingLMBudget.yieldsForDictation`), the typing model makes room for it.
+    /// (`TypingLMBudget.yieldsForDictation`), the typing model makes room for it. Call it
+    /// before the dictation's memory check: a model that steps aside is released on its own
+    /// queue, and this waits briefly (at most 50 ms, behind a prediction under way) so the
+    /// check sees the room.
     public func typingModelYieldsForDictation() {
-        KeyboardNeuralLM.shared.yieldForDictation()
+        guard KeyboardNeuralLM.shared.yieldForDictation() else { return }
+        _ = KeyboardNeuralLM.shared.waitForQueuedWork(timeout: 0.05)
     }
 
     /// The keyboard's own dictation is over: a typing model set aside for it loads again.

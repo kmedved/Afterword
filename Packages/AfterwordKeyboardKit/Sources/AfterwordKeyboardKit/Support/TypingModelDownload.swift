@@ -107,6 +107,8 @@ enum TypingLMInstaller {
             do {
                 compiled = try await compile(package)
             } catch {
+                // A cancel that interrupted the compile is a cancel: the verified zip stays.
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 throw InstallError.compileFailed(error.localizedDescription)
             }
             try fm.moveItem(at: compiled, to: staging.appendingPathComponent(release.compiledName, isDirectory: true))
@@ -225,6 +227,9 @@ private final class TypingLMArchiveWriter: NSObject, URLSessionDataDelegate, @un
     private var reported = 0.0
     private var failure: Error?
     private var continuation: CheckedContinuation<Void, Error>?
+    /// Set by `didCompleteWithError`, which can come before `run` stores its continuation (a
+    /// cancel landing first): `run` then finishes with it at once instead of waiting forever.
+    private var completion: Result<Void, Error>?
 
     init(url: URL, offset: Int64, expected: Int64, progress: @escaping @Sendable (Double) -> Void) {
         self.url = url
@@ -241,8 +246,16 @@ private final class TypingLMArchiveWriter: NSObject, URLSessionDataDelegate, @un
         task.delegate = self
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                lock.withLock { self.continuation = continuation }
-                task.resume()
+                let finished: Result<Void, Error>? = lock.withLock {
+                    if let completion { return completion }
+                    self.continuation = continuation
+                    return nil
+                }
+                if let finished {
+                    continuation.resume(with: finished)
+                } else {
+                    task.resume()
+                }
             }
         } onCancel: {
             task.cancel()
@@ -302,7 +315,9 @@ private final class TypingLMArchiveWriter: NSObject, URLSessionDataDelegate, @un
             handle = nil
             let continuation = self.continuation
             self.continuation = nil
-            return (continuation, failure ?? error)
+            let result = failure ?? error
+            completion = result.map { .failure($0) } ?? .success(())
+            return (continuation, result)
         }
         if let result {
             continuation?.resume(throwing: result)
@@ -372,6 +387,9 @@ public final class TypingModelDownload {
     /// Bumped when what is on the iPhone changed, so views read it again.
     private(set) var revision = 0
     @ObservationIgnored private var task: Task<Void, Never>?
+    /// The last run `stopTask` cancelled, until it has wound down: the next run waits for it, as
+    /// both use the same `.partial` zip and unpacking folder.
+    @ObservationIgnored private var stoppedTask: Task<Void, Never>?
     @ObservationIgnored private var runGeneration = 0
     @ObservationIgnored private var startedAutomatically = false
     /// Set when the user cancels or turns the switch off in this session.
@@ -478,8 +496,12 @@ public final class TypingModelDownload {
         let onPreparing: @Sendable () -> Void = { [weak self] in
             Task { @MainActor [weak self] in self?.show(.preparing, generation: generation) }
         }
+        let previous = stoppedTask
+        stoppedTask = nil
         task = Task.detached(priority: .utility) { [weak self] in
+            await previous?.value
             do {
+                try Task.checkCancellation()
                 try await TypingLMInstaller.install(
                     fetch: { partial in try await TypingLMInstaller.fetchArchive(to: partial, progress: onProgress) },
                     preparing: onPreparing
@@ -513,6 +535,7 @@ public final class TypingModelDownload {
         if unmetered {
             startAutomaticallyIfNeeded()
         } else if task != nil, startedAutomatically {
+            if case .preparing = state { return }
             stopTask()
         }
     }
@@ -550,6 +573,7 @@ public final class TypingModelDownload {
         task = nil
         startedAutomatically = false
         running.cancel()
+        stoppedTask = running
         state = .idle
     }
 

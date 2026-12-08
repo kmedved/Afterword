@@ -204,6 +204,12 @@ final class KeyboardViewController: UIInputViewController {
         pollTimer = nil
     }
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        guard !isShown else { return }
+        host?.keyboardDidDisappear()
+    }
+
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         memoryWarned = true
@@ -376,7 +382,8 @@ final class KeyboardViewController: UIInputViewController {
     private func syncTypingModel(now: TimeInterval) {
         guard isShown, let host, now - lastTypingModelSync >= 1 else { return }
         lastTypingModelSync = now
-        guard localDictation?.isVisible != true else { return }
+        // `isActive`, not `isVisible`: a touch-down's arming capture has already set the model aside.
+        guard localDictation?.isActive != true else { return }
         host.typingModelResumesAfterDictation(memoryWarned: memoryWarned)
         host.syncTypingModel(hasFullAccess: hasFullAccess, memoryWarned: memoryWarned)
     }
@@ -476,8 +483,18 @@ final class KeyboardViewController: UIInputViewController {
                 return
             }
         }
-        // Where the keyboard's memory is tight, the typing model makes room before the memory check.
-        host?.typingModelYieldsForDictation()
+        // Where the keyboard's memory is tight, the typing model makes room before the memory
+        // check, but only for a dictation that would record here (a warm session records in
+        // Afterword, and the model would only load again a second later).
+        let recordsHere = KeyboardDictationRoute.resolve(
+            hasFullAccess: hasFullAccess,
+            captureMode: preferences.captureMode,
+            supportsInKeyboardCapture: supportsInKeyboardCapture,
+            inKeyboardUnavailable: inKeyboardUnavailable,
+            isWarmSessionAvailable: model.isWarmAvailable,
+            memory: .allowed
+        ) == .inKeyboard
+        if recordsHere { host?.typingModelYieldsForDictation() }
         let memory: KeyboardMemoryGuard.Decision
         if let local = localDictation {
             // A capture the touch-down already opened has its memory.
