@@ -28,6 +28,14 @@ enum SharedSpeechModels {
         modelsRoot?.appendingPathComponent(CohereNanoModelStore.folderName, isDirectory: true)
     }
 
+    /// The keyboard's crash-loop guard for loading Parakeet `variant` (`KeyboardParakeet`), kept
+    /// in the App Group's defaults so the app can forget it when it downloads the model again.
+    static func parakeetLoadGuard(variant: String) -> KeyboardModelLoadGuard? {
+        KeyboardBridge.appGroupIdentifier()
+            .flatMap { UserDefaults(suiteName: $0) }
+            .map { KeyboardModelLoadGuard(model: "keyboardParakeet.\(variant)", defaults: $0) }
+    }
+
     /// Moves each model folder from the app's old `legacyRoot` into `sharedRoot`, unless one is
     /// already there; a folder that can't move stays where it was (the app downloads it again into
     /// the shared folder when it's next needed). Returns how many folders moved.

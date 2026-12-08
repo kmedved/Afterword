@@ -20,6 +20,7 @@ public final class KeyboardBridge: @unchecked Sendable {
         case result = "result.json"
         case consumedResult = "consumed-result.json"
         case heldDictation = "held-dictation.json"
+        case pendingRecording = "pending-recording.json"
         case fullAccess = "full-access.json"
         case consumedHandoffs = "consumed-handoffs.json"
     }
@@ -337,6 +338,34 @@ public final class KeyboardBridge: @unchecked Sendable {
         } else {
             remove(.heldDictation)
         }
+    }
+
+    // MARK: Pending recording (keyboard -> next keyboard)
+
+    /// The recording a keyboard is transcribing or couldn't transcribe (`KeyboardPendingRecording`):
+    /// its record only. Its audio stays in the keyboard's own temporary folder.
+    public var pendingRecording: KeyboardPendingRecording? {
+        read(.pendingRecording)
+    }
+
+    /// Saves `recording` (a newer one takes an older one's place), or forgets it.
+    public func setPendingRecording(_ recording: KeyboardPendingRecording?) {
+        if let recording {
+            write(recording, to: .pendingRecording, privateFile: true)
+        } else {
+            remove(.pendingRecording)
+        }
+    }
+
+    /// Forgets the pending recording if it is still `id` (a newer one is left alone). Returns
+    /// whether it went.
+    @discardableResult
+    public func clearPendingRecording(id: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let current: KeyboardPendingRecording = unlockedRead(.pendingRecording), current.id == id else { return false }
+        try? FileManager.default.removeItem(at: url(for: .pendingRecording))
+        return true
     }
 
     // MARK: Full Access (keyboard -> app)

@@ -10,8 +10,11 @@ text cleanup in `Packages/AfterwordCore/Sources/AfterwordCore/Dictation`, and th
 bridge in `Packages/AfterwordCore/Sources/AfterwordCore/Keyboard` are adapted from Hex
 (<https://github.com/anomalyco/hex>), including its English typing resources (`en.hextm`,
 `en.hxkg`, `en.spellings`, `en.valid`, `en.names`, `never-suggest.tsv`), its neural typing
-model runtime and installer (Smart context autocorrect), and its CC0-1.0 typing-policy test
-suites (`Packages/AfterwordKeyboardKit/Tests/AfterwordKeyboardKitTests/TypingPolicySuites`).
+model runtime and installer (Smart context autocorrect), its Cohere Transcribe 2.0 Nano
+runtime, in-keyboard loader and installer (keyboard dictation, `App/Shared/CohereNano`,
+`App/Keyboard/KeyboardCohereNano.swift`, `App/iPhone/CohereNanoInstaller.swift`), and its
+CC0-1.0 typing-policy test suites
+(`Packages/AfterwordKeyboardKit/Tests/AfterwordKeyboardKitTests/TypingPolicySuites`).
 
 ```
 MIT License
@@ -186,6 +189,27 @@ trained it from scratch (no base or teacher model) on these permissively license
   [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
 - **Aya Dataset** (Cohere Labs), licensed under the
   [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+
+## Cohere Transcribe 2.0 Nano for keyboard dictation (Hex's iOS conversion)
+
+Afterword's iPhone app downloads Hex's Core ML conversion of **Cohere Transcribe 2.0 Nano**
+(`CohereTranscribe2Nano-v1-int8.zip`: a pre-quantized 35 s `int8` encoder and an
+external-embedding decoder) from Hex's release `ios-cohere-nano-v1`
+(<https://github.com/anomalyco/hex/releases/tag/ios-cohere-nano-v1>), pinned by size and
+SHA-256, and compiles it on the iPhone for dictation in the keyboard and the warm session. It
+is not bundled with Afterword, and the release's own `LICENSES.md` is installed beside it. The
+model is Cohere Labs' **cohere-transcribe-2.0-nano**
+(<https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano>), licensed under the
+[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0); Hex converted and quantized
+it for the Neural Engine. The code that runs and installs it is adapted from Hex under the MIT
+License above.
+
+```
+Built by Cohere and Cohere Labs. iOS Core ML conversion by Hex (anomalyco/hex).
+
+Original model:
+- https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano (Apache License 2.0)
+```
 
 ## Unicode emoji data
 

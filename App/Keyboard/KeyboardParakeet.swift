@@ -12,7 +12,9 @@ import Foundation
 /// an iPhone 17 Pro, upstream); dictation never waits for it: until the model is ready, or when
 /// the keyboard's memory can't hold it (`KeyboardParakeetBudget`), `transcribe` says why and the
 /// dictation goes to Apple Speech, which the diagnostics log and the dictation's engine name show.
-/// Loading it unloads Cohere Nano first (`KeyboardCohereNano`): the keyboard never holds both.
+/// Loading it unloads Cohere Nano first (`KeyboardCohereNano`): the keyboard never holds both. Two
+/// loads of a variant in a row that ended the keyboard set it aside for a day
+/// (`KeyboardModelLoadGuard`), so a keyboard that can't hold it doesn't end on every open.
 @MainActor
 final class KeyboardParakeet {
     static let shared = KeyboardParakeet()
@@ -35,8 +37,11 @@ final class KeyboardParakeet {
     private var setAside: Set<String> = []
     private var memoryWarnedAt: Date?
     private var isTranscribing = false
-    private var releasesAfterTranscription = false
+    /// Why the model goes once the transcription under way ends (nil: it stays).
+    private var releaseAfterTranscription: String?
     private var lastNote = ""
+    /// Variants whose load guard has noted this process's launch (once per variant).
+    private var notedLaunch: Set<String> = []
     private lazy var store: ParakeetModelStore? = SharedSpeechModels.parakeetRoot.map {
         ParakeetModelStore(
             modelsRootURL: $0,
@@ -54,6 +59,9 @@ final class KeyboardParakeet {
         if case .ready(let variant) = state { return variant }
         return nil
     }
+
+    /// A load is under way (compiling for the Neural Engine, the first time).
+    var isLoading: Bool { loadTask != nil }
 
     /// Loaded, or loading: what `KeyboardCohereNano` unloads before it loads its own model.
     var isHoldingModel: Bool {
@@ -73,10 +81,16 @@ final class KeyboardParakeet {
     func warmUp(variant: String, memoryWarned: Bool = false) {
         guard let store else { return note("parakeet: no App Group") }
         if loadedVariant == variant || state == .loading(variant: variant) { return }
+        let loads = SharedSpeechModels.parakeetLoadGuard(variant: variant)
+        if notedLaunch.insert(variant).inserted { loads?.noteLaunch() }
         guard !setAside.contains(variant) else { return }
         guard store.isMarkedComplete(variant: variant) else {
             state = .unavailable(variant: variant, reason: "not downloaded")
             return note("parakeet: \(variant) not downloaded")
+        }
+        if loads?.isSetAside == true {
+            state = .unavailable(variant: variant, reason: "set aside after the keyboard closed while loading")
+            return note("parakeet: \(variant) set aside after two loads ended the keyboard")
         }
         if memoryWarned || memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
             state = .unavailable(variant: variant, reason: "memory warning")
@@ -98,9 +112,16 @@ final class KeyboardParakeet {
             if !Task.isCancelled, KeyboardCohereNano.shared.isHoldingModel {
                 await KeyboardCohereNano.shared.unload()
             }
+            if Task.isCancelled { return }
+            // Marked as running until it returns: a load that ends the keyboard stays marked,
+            // and the next keyboard counts it (`noteLaunch`).
+            loads?.begin()
+            var finishedOK = false
+            defer { loads?.end(loaded: finishedOK) }
             do {
                 try Task.checkCancellation()
                 try await store.loadInstalledForDictation(variant: variant, compute: .neuralEngine)
+                finishedOK = true
                 let after = Self.memory()
                 guard let self, !Task.isCancelled, self.memoryWarnedAt.map({ $0 < started }) ?? true else {
                     _ = await store.unloadDictationModel()
@@ -132,7 +153,7 @@ final class KeyboardParakeet {
         guard let store, loadedVariant == variant else {
             let reason: String
             switch state {
-            case .loading(let loading) where loading == variant: reason = "still loading"
+            case .loading(let loading) where loading == variant: reason = Unavailable.stillLoading
             case .unavailable(let unavailable, let why) where unavailable == variant: reason = why
             default: reason = "not loaded"
             }
@@ -150,9 +171,9 @@ final class KeyboardParakeet {
         isTranscribing = true
         defer {
             isTranscribing = false
-            if releasesAfterTranscription {
-                releasesAfterTranscription = false
-                release(reason: "memory warning")
+            if let reason = releaseAfterTranscription {
+                releaseAfterTranscription = nil
+                release(reason: reason)
             }
         }
         let started = Date()
@@ -180,6 +201,9 @@ final class KeyboardParakeet {
 
     struct Unavailable: Error {
         let reason: String
+
+        /// The model is loading (`KeyboardLocalDictation.recognize` may wait for it).
+        static let stillLoading = "still loading"
     }
 
     /// iOS warned the keyboard about memory: the model goes, now or once its transcription ends,
@@ -196,9 +220,36 @@ final class KeyboardParakeet {
         }
         guard loadedVariant != nil else { return }
         if isTranscribing {
-            releasesAfterTranscription = true
+            releaseAfterTranscription = "memory warning"
         } else {
             release(reason: "memory warning")
+        }
+    }
+
+    /// Waits up to `timeout` for a load of `variant` under way to finish. Returns whether `variant`
+    /// is loaded then. Used when a dictation has nothing else to take it (Apple Speech's model
+    /// isn't installed) and the alternative is losing what was said.
+    func waitForLoad(of variant: String, timeout: Duration) async throws -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while state == .loading(variant: variant), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        return loadedVariant == variant
+    }
+
+    /// Another engine is chosen: the model goes, now or once its transcription ends.
+    func releaseIfUnused() {
+        if let inFlight = loadTask {
+            loadTask = nil
+            inFlight.cancel()
+            state = .idle
+            KeyboardDiagnostics.log.info("parakeet: load cancelled, another engine chosen")
+        }
+        guard loadedVariant != nil else { return }
+        if isTranscribing {
+            releaseAfterTranscription = releaseAfterTranscription ?? "another engine chosen"
+        } else {
+            release(reason: "another engine chosen")
         }
     }
 
@@ -237,6 +288,16 @@ final class KeyboardParakeet {
         let neural: Int
 
         var limit: Int { footprint + available }
+
+        /// The same sample as key=value fields for a diagnostics line (`KeyboardDiagnosticsLine`).
+        var fields: [(String, String?)] {
+            [
+                ("footprintMB", KeyboardDiagnosticsLine.megabytes(footprint)),
+                ("availableMB", KeyboardDiagnosticsLine.megabytes(available)),
+                ("limitMB", KeyboardDiagnosticsLine.megabytes(limit)),
+                ("neuralMB", KeyboardDiagnosticsLine.megabytes(neural)),
+            ]
+        }
 
         var description: String {
             String(
