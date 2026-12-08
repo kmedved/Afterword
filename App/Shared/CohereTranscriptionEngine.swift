@@ -4,7 +4,9 @@ import AfterwordCore
 import AVFoundation
 import CoreML
 import CryptoKit
+import Darwin
 import Foundation
+import os
 
 // MARK: - Cohere Core ML Config & Runner
 
@@ -898,12 +900,13 @@ actor CohereModelStore {
     let metalModelsRootURL: URL
     private let log: AppLog
 
+    private static let activeStagingNames = OSAllocatedUnfairLock(initialState: Set<String>())
+
     private var batchRunner: (variant: String, runner: any CohereWindowRunner)?
     private var dictationRunner: (variant: String, runner: any CohereWindowRunner)?
     private var activeBatchCount = 0
     private var activeDictationCount = 0
     private var downloadingVariants: Set<String> = []
-    private var activeStagingNames: Set<String> = []
     /// Tracks variants whose Metal 4 load fell back to Core ML for a specific `index.json` mtime.
     private var metalFallbackModDates: [String: Date] = [:]
 
@@ -919,7 +922,7 @@ actor CohereModelStore {
             var excludedURL = dir
             try? excludedURL.setResourceValues(values)
         }
-        Self.sweepAbandonedStagingDirectories(in: [self.modelsRootURL, self.metalModelsRootURL], excluding: [])
+        Self.sweepAbandonedStagingDirectories(in: [self.modelsRootURL, self.metalModelsRootURL])
     }
 
     nonisolated func modelDirectory(for variant: String) -> URL {
@@ -1049,23 +1052,55 @@ actor CohereModelStore {
         return (try? FileManager.default.attributesOfItem(atPath: indexURL.path)[.modificationDate]) as? Date
     }
 
-    private func sweepAbandonedStagingDirectories() {
-        Self.sweepAbandonedStagingDirectories(
-            in: [modelsRootURL, metalModelsRootURL],
-            excluding: activeStagingNames
-        )
+    private static func makeStagingName(prefix: String, folderName: String) -> String {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        return "\(prefix)\(folderName)-p\(pid)-\(UUID().uuidString)"
     }
 
-    private static func sweepAbandonedStagingDirectories(in roots: [URL], excluding active: Set<String>) {
+    private static func registerActiveStaging(_ name: String) {
+        activeStagingNames.withLock { _ = $0.insert(name) }
+    }
+
+    private static func unregisterActiveStaging(_ name: String) {
+        activeStagingNames.withLock { _ = $0.remove(name) }
+    }
+
+    private static func isActiveStaging(_ name: String) -> Bool {
+        activeStagingNames.withLock { $0.contains(name) }
+    }
+
+    /// Parses the owning PID from a `.staging-<folder>-p<pid>-<uuid>` or `.raw-<folder>-p<pid>-<uuid>` name.
+    private static func owningPID(fromStagingName name: String) -> pid_t? {
+        // UUID suffix is 36 chars (8-4-4-4-12), preceded by "-p<pid>-".
+        guard name.count > 40 else { return nil }
+        let beforeUUID = name.dropLast(37) // strips "-<uuid>"
+        guard let marker = beforeUUID.range(of: "-p", options: .backwards) else { return nil }
+        let pidStr = beforeUUID[marker.upperBound...]
+        guard !pidStr.isEmpty, pidStr.allSatisfy(\.isNumber), let pid = pid_t(pidStr), pid > 0 else {
+            return nil
+        }
+        return pid
+    }
+
+    private func sweepAbandonedStagingDirectories() {
+        Self.sweepAbandonedStagingDirectories(in: [modelsRootURL, metalModelsRootURL])
+    }
+
+    private static func sweepAbandonedStagingDirectories(in roots: [URL]) {
         let fm = FileManager.default
+        let selfPID = ProcessInfo.processInfo.processIdentifier
         for root in roots {
             guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else {
                 continue
             }
             for item in items {
                 let name = item.lastPathComponent
-                guard (name.hasPrefix(".staging-") || name.hasPrefix(".raw-")), !active.contains(name) else {
-                    continue
+                guard name.hasPrefix(".staging-") || name.hasPrefix(".raw-") else { continue }
+                guard !isActiveStaging(name) else { continue }
+                if let ownerPID = owningPID(fromStagingName: name), ownerPID != selfPID {
+                    // Only remove another process's staging folder once that PID is confirmed gone.
+                    let alive = (kill(ownerPID, 0) == 0) || (errno != ESRCH)
+                    if alive { continue }
                 }
                 try? fm.removeItem(at: item)
             }
@@ -1133,11 +1168,11 @@ actor CohereModelStore {
         try FileManager.default.createDirectory(at: metalModelsRootURL, withIntermediateDirectories: true)
         sweepAbandonedStagingDirectories()
         let targetDir = metalModelDirectory(for: variant)
-        let stagingName = ".staging-\(preset.folderName)-\(UUID().uuidString)"
+        let stagingName = Self.makeStagingName(prefix: ".staging-", folderName: preset.folderName)
         let stagingDir = metalModelsRootURL.appendingPathComponent(stagingName, isDirectory: true)
-        activeStagingNames.insert(stagingName)
+        Self.registerActiveStaging(stagingName)
         defer {
-            activeStagingNames.remove(stagingName)
+            Self.unregisterActiveStaging(stagingName)
             try? FileManager.default.removeItem(at: stagingDir)
         }
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
@@ -1171,7 +1206,7 @@ actor CohereModelStore {
         guard let preset = CohereModelCatalog.preset(for: variant) else {
             throw TranscriptionError.engineUnavailable(reason: "Unknown Cohere model variant '\(variant)'.")
         }
-        let useMetal = CohereMetalAvailability.isSupported && (forceMetal4 || !isInstalled(variant: variant))
+        let useMetal = CohereMetalAvailability.canCompileShaders && (forceMetal4 || !isInstalled(variant: variant))
         if useMetal {
             let metalDir = metalModelDirectory(for: variant)
             if isMetalInstalled(variant: variant) {
@@ -1216,11 +1251,11 @@ actor CohereModelStore {
 
         try FileManager.default.createDirectory(at: metalModelsRootURL, withIntermediateDirectories: true)
         sweepAbandonedStagingDirectories()
-        let rawName = ".raw-\(preset.folderName)-\(UUID().uuidString)"
+        let rawName = Self.makeStagingName(prefix: ".raw-", folderName: preset.folderName)
         let rawStaging = metalModelsRootURL.appendingPathComponent(rawName, isDirectory: true)
-        activeStagingNames.insert(rawName)
+        Self.registerActiveStaging(rawName)
         defer {
-            activeStagingNames.remove(rawName)
+            Self.unregisterActiveStaging(rawName)
             try? FileManager.default.removeItem(at: rawStaging)
         }
         try FileManager.default.createDirectory(at: rawStaging, withIntermediateDirectories: true)
@@ -1349,11 +1384,11 @@ actor CohereModelStore {
         }
         let entries = try CohereModelCatalog.parseSHA256Sums(sumsText)
 
-        let stagingName = ".staging-\(preset.folderName)-\(UUID().uuidString)"
+        let stagingName = Self.makeStagingName(prefix: ".staging-", folderName: preset.folderName)
         let stagingDir = modelsRootURL.appendingPathComponent(stagingName, isDirectory: true)
-        activeStagingNames.insert(stagingName)
+        Self.registerActiveStaging(stagingName)
         defer {
-            activeStagingNames.remove(stagingName)
+            Self.unregisterActiveStaging(stagingName)
             try? FileManager.default.removeItem(at: stagingDir)
         }
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)

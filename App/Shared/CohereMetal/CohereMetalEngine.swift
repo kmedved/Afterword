@@ -21,16 +21,20 @@ private final class CohereMetalLibraryCache: @unchecked Sendable {
         lock.lock()
         let existingDevice = cachedDevice
         lock.unlock()
-        if existingDevice != nil {
-            return Bundle.main.url(forResource: "CohereMetalKernels", withExtension: "metal") != nil
+        let device: MTLDevice
+        if let existingDevice {
+            device = existingDevice
+        } else {
+            guard let created = MTLCreateSystemDefaultDevice() else { return false }
+            lock.lock()
+            if cachedDevice == nil { cachedDevice = created }
+            device = cachedDevice ?? created
+            lock.unlock()
         }
-        guard let device = MTLCreateSystemDefaultDevice(),
+        guard device.supportsFamily(.metal4), device.supportsFamily(.apple7),
               Bundle.main.url(forResource: "CohereMetalKernels", withExtension: "metal") != nil else {
             return false
         }
-        lock.lock()
-        if cachedDevice == nil { cachedDevice = device }
-        lock.unlock()
         return true
     }
 
@@ -85,9 +89,20 @@ enum CohereMetalError: LocalizedError, Sendable {
 
 /// Checks whether the current Mac can run the Metal 4 Cohere GPU backend without stalling on shader compilation.
 enum CohereMetalAvailability {
+    /// Fast hardware/bundle capability check safe for SwiftUI view bodies (no shader compilation).
     static var isSupported: Bool {
         if #available(macOS 26.0, *) {
             return CohereMetalLibraryCache.shared.isDeviceAndShaderAvailable()
+        }
+        return false
+    }
+
+    /// Full off-main-thread verification that the bundled Metal 4 shaders actually compile on this GPU.
+    /// Call from background/actor contexts (e.g. `CohereModelStore.downloadModel`) before downloading Metal weights.
+    static var canCompileShaders: Bool {
+        guard isSupported else { return false }
+        if #available(macOS 26.0, *) {
+            return (try? CohereMetalLibraryCache.shared.deviceAndLibrary()) != nil
         }
         return false
     }
