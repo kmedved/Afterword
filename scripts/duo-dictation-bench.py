@@ -234,9 +234,14 @@ def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_rea
                   "-default-test-execution-time-allowance", "180", "test-without-building")
     finally:
         if automatic:
-            after = keyboard_logs(device, output, "after-" + suffix)
-    if automatic:
-        verify_keyboard_routes(before, after, output, require_typing_ready)
+            xcode_failed = sys.exc_info()[0] is not None
+            try:
+                after = keyboard_logs(device, output, "after-" + suffix)
+                verify_keyboard_routes(before, after, output, require_typing_ready)
+            except (OSError, subprocess.SubprocessError, SystemExit) as error:
+                if not xcode_failed:
+                    raise
+                print(f"Engine route verification also failed. {error}", file=sys.stderr, flush=True)
     print(f"Keyboard test passed. Result: {result}", flush=True)
 
 
