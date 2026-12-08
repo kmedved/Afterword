@@ -9,7 +9,9 @@ Afterword's iPhone keyboard (`Packages/AfterwordKeyboardKit`, `App/Keyboard`), t
 text cleanup in `Packages/AfterwordCore/Sources/AfterwordCore/Dictation`, and the keyboard
 bridge in `Packages/AfterwordCore/Sources/AfterwordCore/Keyboard` are adapted from Hex
 (<https://github.com/anomalyco/hex>), including its English typing resources (`en.hextm`,
-`en.hxkg`, `en.spellings`, `en.valid`, `never-suggest.tsv`).
+`en.hxkg`, `en.spellings`, `en.valid`, `en.names`, `never-suggest.tsv`), its neural typing
+model runtime and installer (Smart context autocorrect), and its CC0-1.0 typing-policy test
+suites (`Packages/AfterwordKeyboardKit/Tests/AfterwordKeyboardKitTests/TypingPolicySuites`).
 
 ```
 MIT License
@@ -166,6 +168,24 @@ Hex's English resources carry these sources, which Afterword passes on unchanged
 
   Its other sources (12Dicts, Moby Words II, and Brian Kelk's UK English Wordlist) are in the
   public domain.
+
+`en.names` holds capitalization shares counted in the same Google Books Ngram data.
+
+## HexTypingLM-38M (Smart context autocorrect)
+
+Afterword's iPhone app downloads Hex's neural typing model, **HexTypingLM-38M v1** (fp16 Core ML),
+from Hex's release `ios-typing-lm-v1`
+(<https://github.com/anomalyco/hex/releases/tag/ios-typing-lm-v1>), pinned by size and SHA-256.
+It is not bundled with Afterword, and the release's own `LICENSES.md` is installed beside it. Anomaly
+trained it from scratch (no base or teacher model) on these permissively licensed datasets:
+
+- **FineWeb, FineWeb-Edu and FineWeb-2** (Hugging Face), licensed under the
+  [Open Data Commons Attribution License v1.0 (ODC-By)](https://opendatacommons.org/licenses/by/1-0/),
+  built from Common Crawl and subject to its terms of use.
+- **OpenAssistant oasst1 and oasst2**, licensed under the
+  [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+- **Aya Dataset** (Cohere Labs), licensed under the
+  [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
 
 ## Unicode emoji data
 
