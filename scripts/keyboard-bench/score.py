@@ -109,7 +109,7 @@ def score(results_path, index_path):
         if not line.strip():
             continue
         row = json.loads(line)
-        if row.get("event") == "load":
+        if row.get("event") in ("load", "reload"):
             loads.append(row)
         elif row.get("event") == "keyboard":
             keyboards.append(row)
@@ -208,10 +208,10 @@ def markdown(report, sets):
                      f"{fmt(o['shortClipMsP50'])} | {fmt(o['footprintPeakMB'], '{:.1f}')} | {fmt(o['availableMinMB'], '{:.1f}')} | "
                      f"{fmt(o['limitMB'])} | {o['failed']} | {o['keyboardEnded']} |")
     if report["loads"]:
-        lines += ["", "| Model load | seconds | footprint before → after MB | headroom after MB | Neural Engine rise MB | error |",
+        lines += ["", "| Model load (first compiles; reload is cached) | seconds | footprint before → after MB | headroom after MB | Neural Engine rise MB | error |",
                   "|---|---:|---:|---:|---:|---|"]
         for load in report["loads"]:
-            lines.append(f"| {load['engine']} | {load['seconds']:.1f} | {load['footprintBeforeMB']:.1f} → {load['footprintAfterMB']:.1f} | "
+            lines.append(f"| {load['engine']} {load['event']} | {load['seconds']:.1f} | {load['footprintBeforeMB']:.1f} → {load['footprintAfterMB']:.1f} | "
                          f"{load['availableAfterMB']:.1f} | {load['neuralRiseMB']:.0f} | {load.get('error', '')} |")
     for engine in engines:
         failures = report["engines"][engine]["failures"]

@@ -98,13 +98,19 @@ enum KeyboardBench {
                 let row = await measure(engine, fixture: fixture, pass: pass, url: fixtures.appendingPathComponent(fixture.file))
                 append(results, row)
             }
-            if engine != "apple-speech" { await KeyboardParakeet.shared.unload() }
+            if engine != "apple-speech" {
+                // A second load comes from Core ML's compiled copy, as in every later keyboard process.
+                await KeyboardParakeet.shared.unload()
+                if await load(engine, results: results, event: "reload") {
+                    await KeyboardParakeet.shared.unload()
+                }
+            }
         }
         try? FileManager.default.removeItem(at: progressURL)
     }
 
     /// Loads a Parakeet variant, waiting for it (a first load compiles for the Neural Engine).
-    private static func load(_ variant: String, results: URL) async -> Bool {
+    private static func load(_ variant: String, results: URL, event: String = "load") async -> Bool {
         let before = KeyboardParakeet.memory()
         let started = ContinuousClock.now
         KeyboardParakeet.shared.warmUp(variant: variant)
@@ -113,7 +119,7 @@ enum KeyboardBench {
         }
         let after = KeyboardParakeet.memory()
         var row: [String: Any] = [
-            "event": "load", "engine": variant, "seconds": seconds(started.duration(to: .now)),
+            "event": event, "engine": variant, "seconds": seconds(started.duration(to: .now)),
             "footprintBeforeMB": KeyboardParakeet.mb(before.footprint), "footprintAfterMB": KeyboardParakeet.mb(after.footprint),
             "availableAfterMB": KeyboardParakeet.mb(after.available), "neuralRiseMB": KeyboardParakeet.mb(after.neural - before.neural),
             "limitMB": KeyboardParakeet.mb(after.limit),

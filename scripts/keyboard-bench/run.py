@@ -152,15 +152,28 @@ def devicectl_copy_from(udid, source, destination):
     return result.returncode == 0 and destination.exists()
 
 
-def launch_host(udid):
-    result = run("xcrun", "devicectl", "device", "process", "launch", "--device", udid, "--terminate-existing",
-                 "--environment-variables", json.dumps({"AFTERWORD_BENCH_HOST": "1"}), "--timeout", "45", BUNDLE,
-                 check=False, capture=True, timeout=90)
-    if result.returncode != 0:
+def launch_host(udid, wait_for_unlock=1800):
+    """Launches the bench host, waiting (up to `wait_for_unlock` seconds) while the iPhone is locked:
+    iOS won't launch an app on a locked iPhone, and the host keeps the screen awake once it runs."""
+    deadline = time.monotonic() + wait_for_unlock
+    told = False
+    while True:
+        result = run("xcrun", "devicectl", "device", "process", "launch", "--device", udid, "--terminate-existing",
+                     "--environment-variables", json.dumps({"AFTERWORD_BENCH_HOST": "1"}), "--timeout", "45", BUNDLE,
+                     check=False, capture=True, timeout=90)
+        if result.returncode == 0:
+            if told:
+                print("The iPhone is unlocked; the bench is running.", flush=True)
+            return
         text = (result.stderr or result.stdout).lower()
-        if "locked" in text:
-            raise SystemExit("The iPhone is locked. Unlock it once; the bench keeps it awake after that.")
-        raise SystemExit(f"Couldn't launch Afterword's bench host:\n{(result.stderr or result.stdout)[-1500:]}")
+        if "locked" not in text:
+            raise SystemExit(f"Couldn't launch Afterword's bench host:\n{(result.stderr or result.stdout)[-1500:]}")
+        if time.monotonic() > deadline:
+            raise SystemExit("The iPhone stayed locked; the bench didn't start.")
+        if not told:
+            print("The iPhone is locked: waiting for it to be unlocked (the bench keeps it awake after that).", flush=True)
+            told = True
+        time.sleep(15)
 
 
 def main():
