@@ -164,6 +164,10 @@ private struct KeyboardFixtureView: View {
                     .accessibilityIdentifier("play-quick-message")
                 Button("Play long") { Task { await playFixture("keyboard-long") } }
                     .accessibilityIdentifier("play-keyboard-long")
+                if Bundle.main.url(forResource: "silence", withExtension: "wav", subdirectory: "Fixtures") != nil {
+                    Button("Play silence") { Task { await playFixture("silence") } }
+                        .accessibilityIdentifier("play-silence")
+                }
             }
             .disabled(player != nil)
             Button("Clear fixture field") { input = "" }
@@ -179,7 +183,8 @@ private struct KeyboardFixtureView: View {
         .task {
             UIApplication.shared.isIdleTimerDisabled = true
             defer { UIApplication.shared.isIdleTimerDisabled = false }
-            try? await Task.sleep(for: .seconds(205))
+            let parked = ProcessInfo.processInfo.environment["AFTERWORD_FIXTURE_KEEP_AWAKE"] == "1"
+            try? await Task.sleep(for: .seconds(parked ? 900 : 205))
         }
     }
 

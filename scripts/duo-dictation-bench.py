@@ -62,12 +62,14 @@ def duo_id(requested):
     return matches[0]
 
 
-def make_fixtures(folder, automatic=False, include_models=True):
+def make_fixtures(folder, automatic=False, include_models=True, silence=False):
     folder.mkdir(exist_ok=True)
     cases = []
     source = SPEECH_CASES if include_models else SPEECH_CASES[:1]
     if automatic:
         source += (LONG_KEYBOARD_CASE,)
+    if silence:
+        source = tuple(case for case in SPEECH_CASES if case[0] == "silence")
     for slug, voice, reference in source:
         wav = folder / (slug + ".wav")
         if voice is None:
@@ -193,7 +195,7 @@ def nano_fallback_reason(detail):
     return legacy[1] if legacy else None
 
 
-def verify_keyboard_routes(before, after, output, require_typing_ready):
+def fresh_keyboard_logs(before, after):
     if before:
         # AppLog may trim the beginning of the file during the run. Its tail identifies the boundary.
         anchor = before[-20:]
@@ -201,6 +203,11 @@ def verify_keyboard_routes(before, after, output, require_typing_ready):
         if len(ends) != 1:
             raise SystemExit("Could not uniquely match the pre-test diagnostics in the device log.")
         after = after[ends[0]:]
+    return after
+
+
+def verify_keyboard_routes(before, after, output, require_typing_ready):
+    after = fresh_keyboard_logs(before, after)
     events = [match for line in after if (match := re.search(r"\bdictation: engine=([\w-]+)(.*)", line))]
     rows = [match.group(0) for match in events]
     (output / "keyboard-routes.txt").write_text("\n".join(rows) + "\n")
@@ -230,10 +237,23 @@ def verify_keyboard_routes(before, after, output, require_typing_ready):
         print("Typing and dictation reached the field. The installed build did not report typing-model residency.", flush=True)
 
 
-def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_ready):
+def verify_keyboard_silence(before, after, output):
+    fresh = fresh_keyboard_logs(before, after)
+    results = [line.split("dictation: ", 1)[1] for line in fresh if "dictation: engine=" in line]
+    (output / "keyboard-silence.txt").write_text("\n".join(results) + "\n")
+    if len(results) != 1 or not results[0].startswith("engine=cohere-nano result=empty "):
+        raise SystemExit(f"Expected one empty Nano result. Found {results}.")
+    if " fallback=" in results[0] or any("inserted: " in line for line in fresh):
+        raise SystemExit("The silent recording fell back or inserted text.")
+    print(f"Silent recording produced no text and no fallback. {results[0]}", flush=True)
+
+
+def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_ready, silence=False):
     result = output / f"Keyboard-{uuid.uuid4().hex[:8]}.xcresult"
-    log = output / ("automatic.log" if automatic else "keyboard.log")
+    log = output / ("silence.log" if silence else "automatic.log" if automatic else "keyboard.log")
     method = "testAutomaticFromIdle" if automatic else "testDictateIntoAnotherApp"
+    if silence:
+        method = "testSilenceInKeyboard"
     print("Waiting for the Duo to be ready for the UI test.", flush=True)
     await_test_device(device, wait_for_unlock, open_settings=automatic)
     suffix = result.stem
@@ -249,7 +269,10 @@ def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_rea
             xcode_failed = sys.exc_info()[0] is not None
             try:
                 after = keyboard_logs(device, output, "after-" + suffix)
-                verify_keyboard_routes(before, after, output, require_typing_ready)
+                if silence:
+                    verify_keyboard_silence(before, after, output)
+                else:
+                    verify_keyboard_routes(before, after, output, require_typing_ready)
             except (OSError, subprocess.SubprocessError, SystemExit) as error:
                 if not xcode_failed:
                     raise
@@ -350,8 +373,8 @@ def main():
     parser.add_argument("--profile", default="iPhone Duo Development Wildcard")
     parser.add_argument("--output", type=Path, help="Run directory, defaults to a fresh temporary directory.")
     parser.add_argument("--team", help="Development team, defaults to App/Config/Signing.local.xcconfig.")
-    parser.add_argument("--lane", choices=("all", "models", "keyboard", "automatic"), default="all",
-                        help="Compare recognizers and test the configured route (all), or test the installed Duo's in-keyboard Nano routes (automatic).")
+    parser.add_argument("--lane", choices=("all", "models", "keyboard", "automatic", "silence"), default="all",
+                        help="Compare recognizers and test the configured route (all), run the in-keyboard Nano suite (automatic), or test silent capture.")
     parser.add_argument("--wait-for-unlock", type=int, default=240, help="Seconds to wait for the Duo's UI to become available.")
     parser.add_argument("--build-only", action="store_true", help="Sign the harness without installing or launching anything.")
     parser.add_argument("--require-typing-ready", action="store_true", help="Require the typing model to be loaded for the final Nano clip.")
@@ -363,7 +386,8 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     print(f"Results: {output}", flush=True)
     include_models = args.lane in ("models", "all")
-    fixtures = make_fixtures(output / "Fixtures", automatic=args.lane == "automatic", include_models=include_models)
+    silence = args.lane == "silence"
+    fixtures = make_fixtures(output / "Fixtures", automatic=args.lane == "automatic", include_models=include_models, silence=silence)
     generate_project(output, team, args.profile, include_models=include_models)
     build_for_device(output)
     if args.build_only:
@@ -375,10 +399,10 @@ def main():
         except (subprocess.SubprocessError, SystemExit) as error:
             print(f"Recognizer benchmark did not complete. {error}", file=sys.stderr, flush=True)
             passed = False
-    if args.lane in ("keyboard", "automatic", "all"):
+    if args.lane in ("keyboard", "automatic", "silence", "all"):
         try:
-            keyboard_test(device, output, automatic=args.lane == "automatic", wait_for_unlock=args.wait_for_unlock,
-                          require_typing_ready=args.require_typing_ready)
+            keyboard_test(device, output, automatic=args.lane in ("automatic", "silence"), wait_for_unlock=args.wait_for_unlock,
+                          require_typing_ready=args.require_typing_ready, silence=silence)
         except (subprocess.SubprocessError, SystemExit) as error:
             print(f"Keyboard test did not pass. {error}", file=sys.stderr, flush=True)
             passed = False

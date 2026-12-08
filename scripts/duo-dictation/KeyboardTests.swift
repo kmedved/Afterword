@@ -9,37 +9,55 @@ final class KeyboardTests: XCTestCase {
 
     @MainActor
     func testDictateIntoAnotherApp() {
-        runDictation(requireInKeyboard: false)
+        runDictation(requireInKeyboard: false, sequence: ["quick-message"])
     }
 
     @MainActor
     func testAutomaticFromIdle() {
+        guard prepareAutomatic() else { return }
+        runDictation(requireInKeyboard: true, sequence: ["quick-message", "keyboard-long", "quick-message"])
+    }
+
+    @MainActor
+    func testSilenceInKeyboard() {
+        guard prepareAutomatic() else { return }
+        runDictation(requireInKeyboard: true, sequence: ["silence"])
+    }
+
+    @MainActor
+    private func prepareAutomatic() -> Bool {
         let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
         settings.activate()
         guard settings.navigationBars["Keyboard"].waitForExistence(timeout: 5) else {
-            return XCTFail("The Afterword keyboard settings did not open.")
+            XCTFail("The Afterword keyboard settings did not open.")
+            return false
         }
         let start = settings.buttons["Start"].firstMatch
         let stop = settings.buttons["Stop"].firstMatch
         for _ in 0..<2 where !start.isHittable && !stop.isHittable { settings.swipeUp() }
         guard settings.staticTexts["Automatic (In-Keyboard)"].firstMatch.exists else {
-            return XCTFail("Capture Mode was not set to Automatic (In-Keyboard).")
+            XCTFail("Capture Mode was not set to Automatic (In-Keyboard).")
+            return false
         }
         if stop.isHittable {
             let ready = settings.descendants(matching: .any).matching(NSPredicate(
                 format: "label BEGINSWITH 'Warm session: Warm'"
             )).firstMatch
-            guard ready.exists else { return XCTFail("The warm session is busy.") }
+            guard ready.exists else {
+                XCTFail("The warm session is busy.")
+                return false
+            }
             stop.tap()
         }
         guard start.waitForExistence(timeout: 5), !stop.exists else {
-            return XCTFail("The warm session was still active.")
+            XCTFail("The warm session was still active.")
+            return false
         }
-        runDictation(requireInKeyboard: true)
+        return true
     }
 
     @MainActor
-    private func runDictation(requireInKeyboard: Bool) {
+    private func runDictation(requireInKeyboard: Bool, sequence: [String]) {
         let app = XCUIApplication()
         app.launch()
         let field = app.textFields["fixture-input"]
@@ -77,7 +95,6 @@ final class KeyboardTests: XCTestCase {
         } catch {
             return fail("Could not read the test fixtures. \(error.localizedDescription)", in: app)
         }
-        let sequence = requireInKeyboard ? ["quick-message", "keyboard-long", "quick-message"] : ["quick-message"]
         for (index, id) in sequence.enumerated() {
             guard let fixture = fixtures.first(where: { $0.id == id }) else {
                 return fail("Missing fixture \(id).", in: app)
@@ -149,6 +166,17 @@ final class KeyboardTests: XCTestCase {
 
         let finished = ProcessInfo.processInfo.systemUptime
         tapKeyboardKey(done, in: app)
+        if fixture.id == "silence" {
+            let notice = app.staticTexts["No speech heard"].firstMatch
+            guard notice.waitForExistence(timeout: 5) else {
+                fail("The keyboard did not report silence.", in: app)
+                return false
+            }
+            XCTAssertEqual(text(in: field), prefix)
+            XCTAssertEqual(app.state, .runningForeground)
+            XCTAssertEqual(app.staticTexts["fixture-backgrounds"].label, "Background transitions 0")
+            return true
+        }
         let inserted = NSPredicate { _, _ in
             guard let value = field.value as? String else { return false }
             return !value.isEmpty && value != "Fixture input" && value != prefix
