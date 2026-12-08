@@ -1,0 +1,52 @@
+#if os(iOS)
+import AfterwordCore
+import Foundation
+
+/// Where the iPhone keeps Parakeet's Core ML files: in the App Group, so the keyboard can load
+/// them as well as the app (in-keyboard dictation, no app switch). Before, they lived in the app's
+/// own Application Support, which the keyboard can't read; `moveLegacyParakeetModels` moves them
+/// once, never downloading them again.
+enum SharedSpeechModels {
+    /// `Library/Application Support/models/parakeet` in the App Group, beside the typing model
+    /// (devicectl can list `Library` inside a group container, not its root). Nil without an App
+    /// Group (an unsigned Simulator build).
+    static var parakeetRoot: URL? {
+        guard let group = KeyboardBridge.appGroupIdentifier(),
+              let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
+            return nil
+        }
+        return container
+            .appendingPathComponent("Library/Application Support/models/parakeet", isDirectory: true)
+    }
+
+    /// Moves each model folder from the app's old `legacyRoot` into `sharedRoot`, unless one is
+    /// already there; a folder that can't move stays where it was (the app downloads it again into
+    /// the shared folder when it's next needed). Returns how many folders moved.
+    @discardableResult
+    static func moveLegacyParakeetModels(from legacyRoot: URL, to sharedRoot: URL, log: AppLog) -> Int {
+        let fileManager = FileManager.default
+        guard legacyRoot.standardizedFileURL != sharedRoot.standardizedFileURL,
+              let folders = try? fileManager.contentsOfDirectory(
+                  at: legacyRoot,
+                  includingPropertiesForKeys: [.isDirectoryKey],
+                  options: [.skipsHiddenFiles]
+              ) else { return 0 }
+        try? fileManager.createDirectory(at: sharedRoot, withIntermediateDirectories: true)
+        var moved = 0
+        for folder in folders where (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            // A staging folder from an interrupted download is never moved.
+            guard !folder.lastPathComponent.contains(".staging-") else { continue }
+            let destination = sharedRoot.appendingPathComponent(folder.lastPathComponent, isDirectory: true)
+            guard !fileManager.fileExists(atPath: destination.path) else { continue }
+            do {
+                try fileManager.moveItem(at: folder, to: destination)
+                moved += 1
+                log.info("Moved Parakeet model folder \(folder.lastPathComponent) to the App Group")
+            } catch {
+                log.warning("Couldn't move Parakeet model folder \(folder.lastPathComponent) to the App Group: \(error.localizedDescription)")
+            }
+        }
+        return moved
+    }
+}
+#endif

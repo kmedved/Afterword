@@ -50,7 +50,7 @@ struct AfterwordApp: App {
         .windowResizability(.contentMinSize)
         #elseif os(iOS)
         WindowGroup("Afterword") {
-            iPhoneRootView(store: store)
+            iPhoneRoot
                 .task { await store.performLaunchRecovery() }
                 .onOpenURL { url in
                     Task { await store.handleIncomingURL(url) }
@@ -79,6 +79,21 @@ struct AfterwordApp: App {
         }
         #endif
     }
+
+    #if os(iOS)
+    @ViewBuilder
+    private var iPhoneRoot: some View {
+        #if AFTERWORD_BENCH
+        if KeyboardBenchHost.isRequested {
+            KeyboardBenchHostView(store: store)
+        } else {
+            iPhoneRootView(store: store)
+        }
+        #else
+        iPhoneRootView(store: store)
+        #endif
+    }
+    #endif
 }
 
 #if os(iOS)

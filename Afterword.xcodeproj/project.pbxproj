@@ -105,6 +105,14 @@
 		AF0000000000000000000274 /* KeyboardWebCapture.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002B /* KeyboardWebCapture.swift */; };
 		AF0000000000000000000275 /* KeyboardSpeechEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002C /* KeyboardSpeechEngine.swift */; };
 		AF0000000000000000000276 /* KeyboardLocalDictation.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002D /* KeyboardLocalDictation.swift */; };
+		AF0000000000000000000C16 /* KeyboardBench.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C03 /* KeyboardBench.swift */; };
+		AF0000000000000000000C11 /* KeyboardParakeet.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C01 /* KeyboardParakeet.swift */; };
+		AF0000000000000000000C12 /* SharedSpeechModels.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C02 /* SharedSpeechModels.swift */; };
+		AF0000000000000000000C13 /* AppLog.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000002 /* AppLog.swift */; };
+		AF0000000000000000000C14 /* ParakeetTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */; };
+		AF0000000000000000000C17 /* KeyboardBenchHost.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C04 /* KeyboardBenchHost.swift */; };
+		AF0000000000000000000C15 /* SharedSpeechModels.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C02 /* SharedSpeechModels.swift */; };
+		AF0000000000000000000C21 /* FluidAudio in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000C22 /* FluidAudio */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -204,6 +212,10 @@
 		AF000000000000000000002B /* KeyboardWebCapture.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardWebCapture.swift"; sourceTree = "<group>"; };
 		AF000000000000000000002C /* KeyboardSpeechEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardSpeechEngine.swift"; sourceTree = "<group>"; };
 		AF000000000000000000002D /* KeyboardLocalDictation.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardLocalDictation.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000C03 /* KeyboardBench.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardBench.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000C01 /* KeyboardParakeet.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardParakeet.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000C04 /* KeyboardBenchHost.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardBenchHost.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000C02 /* SharedSpeechModels.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SharedSpeechModels.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000031 /* PhoneDictationSessionService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PhoneDictationSessionService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "iPhoneKeyboardSettingsView.swift"; sourceTree = "<group>"; };
 
@@ -266,6 +278,7 @@
 			files = (
 				AF000000000000000000010E /* AfterwordCore in Frameworks */,
 				AF000000000000000000010F /* AfterwordKeyboardKit in Frameworks */,
+				AF0000000000000000000C21 /* FluidAudio in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -301,6 +314,7 @@
 			isa = PBXGroup;
 			children = (
 				AF0000000000000000000002 /* AppLog.swift */,
+				AF0000000000000000000C02 /* SharedSpeechModels.swift */,
 				AF0000000000000000000003 /* AppSettings.swift */,
 				AF0000000000000000000004 /* AudioCaptureService.swift */,
 				AF0000000000000000000005 /* AudioPlaybackService.swift */,
@@ -371,6 +385,7 @@
 				AF000000000000000000000D /* iPhoneRootView.swift */,
 				AF0000000000000000000031 /* PhoneDictationSessionService.swift */,
 				AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */,
+				AF0000000000000000000C04 /* KeyboardBenchHost.swift */,
 			);
 			path = iPhone;
 			sourceTree = "<group>";
@@ -400,6 +415,8 @@
 				AF000000000000000000002B /* KeyboardWebCapture.swift */,
 				AF000000000000000000002C /* KeyboardSpeechEngine.swift */,
 				AF000000000000000000002D /* KeyboardLocalDictation.swift */,
+				AF0000000000000000000C01 /* KeyboardParakeet.swift */,
+				AF0000000000000000000C03 /* KeyboardBench.swift */,
 			);
 			path = Keyboard;
 			sourceTree = "<group>";
@@ -544,6 +561,7 @@
 			packageProductDependencies = (
 				AF0000000000000000000404 /* AfterwordCore */,
 				AF0000000000000000000431 /* AfterwordKeyboardKit */,
+				AF0000000000000000000C22 /* FluidAudio */,
 			);
 			productName = "Afterword-Keyboard";
 			productReference = AF0000000000000000000030 /* Afterword-Keyboard.appex */;
@@ -635,6 +653,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AF0000000000000000000C15 /* SharedSpeechModels.swift in Sources */,
+				AF0000000000000000000C17 /* KeyboardBenchHost.swift in Sources */,
 				AF0000000000000000000201 /* AfterwordApp.swift in Sources */,
 				AF0000000000000000000202 /* AppLog.swift in Sources */,
 				AF0000000000000000000203 /* AppSettings.swift in Sources */,
@@ -735,6 +755,11 @@
 				AF0000000000000000000274 /* KeyboardWebCapture.swift in Sources */,
 				AF0000000000000000000275 /* KeyboardSpeechEngine.swift in Sources */,
 				AF0000000000000000000276 /* KeyboardLocalDictation.swift in Sources */,
+				AF0000000000000000000C11 /* KeyboardParakeet.swift in Sources */,
+				AF0000000000000000000C16 /* KeyboardBench.swift in Sources */,
+				AF0000000000000000000C12 /* SharedSpeechModels.swift in Sources */,
+				AF0000000000000000000C13 /* AppLog.swift in Sources */,
+				AF0000000000000000000C14 /* ParakeetTranscriptionEngine.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1074,6 +1099,11 @@
 			productName = FluidAudio;
 		};
 		AF0000000000000000000423 /* FluidAudio */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF0000000000000000000420 /* XCRemoteSwiftPackageReference "FluidAudio" */;
+			productName = FluidAudio;
+		};
+		AF0000000000000000000C22 /* FluidAudio */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = AF0000000000000000000420 /* XCRemoteSwiftPackageReference "FluidAudio" */;
 			productName = FluidAudio;

@@ -37,6 +37,7 @@ private final class ParakeetProgressAggregator: @unchecked Sendable {
 actor ParakeetModelStore {
     let modelsRootURL: URL
     private let log: AppLog
+    private let asrConfig: ASRConfig
     private var loadedVariant: String?
     private var loadedManager: AsrManager?
     private var loadedDecoderLayers: Int = 2
@@ -45,9 +46,12 @@ actor ParakeetModelStore {
     private var loadingVariant: String?
     private var activeTranscriptionCount: Int = 0
 
-    init(modelsRootURL: URL, log: AppLog) {
+    /// `asrConfig`: the keyboard decodes one chunk at a time (`parallelChunkConcurrency: 1`), so a
+    /// long dictation never holds several chunks' buffers inside its memory limit.
+    init(modelsRootURL: URL, log: AppLog, asrConfig: ASRConfig = .default) {
         self.modelsRootURL = modelsRootURL
         self.log = log
+        self.asrConfig = asrConfig
         // Keep FluidAudio internal debug logs (which may contain transcript tokens) quiet.
         AppLogger.minimumLevel = .warning
         AppLogger.mirrorsToConsole = false
@@ -89,6 +93,38 @@ actor ParakeetModelStore {
         "NOTICE"
     ]
 
+    /// Written in a variant's folder once every file is on disk (a finished download, or a
+    /// complete folder found by `markInstalledVariantsComplete`). The keyboard, which can't tell a
+    /// download in progress from a finished one, loads only a marked folder.
+    static let completeMarkerName = ".afterword-complete"
+
+    /// Whether `variant`'s folder carries the completion marker (nonisolated: the keyboard asks
+    /// while nothing else runs on this store).
+    nonisolated func isMarkedComplete(variant: String) -> Bool {
+        guard let directory = try? Self.directory(for: variant, in: modelsRootURL) else { return false }
+        return FileManager.default.fileExists(atPath: directory.appendingPathComponent(Self.completeMarkerName).path)
+    }
+
+    /// Marks every complete installed variant (models downloaded before the marker existed).
+    func markInstalledVariantsComplete() {
+        for preset in ParakeetModelCatalog.presets where isVariantInstalled(preset.id) {
+            markComplete(variant: preset.id)
+        }
+    }
+
+    private func markComplete(variant: String) {
+        guard let directory = try? modelDirectory(for: variant),
+              FileManager.default.fileExists(atPath: directory.path) else { return }
+        let marker = directory.appendingPathComponent(Self.completeMarkerName)
+        guard !FileManager.default.fileExists(atPath: marker.path) else { return }
+        FileManager.default.createFile(atPath: marker.path, contents: Data())
+    }
+
+    private func clearComplete(variant: String) {
+        guard let directory = try? modelDirectory(for: variant) else { return }
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent(Self.completeMarkerName))
+    }
+
     static func isFluidSpeechPro(_ variant: String) -> Bool {
         variant == ParakeetModelCatalog.fluidSpeechProID
     }
@@ -107,10 +143,14 @@ actor ParakeetModelStore {
 
     /// Resolves the canonical on-disk directory inside `modelsRootURL` for a given Parakeet variant.
     func modelDirectory(for variant: String) throws -> URL {
-        if Self.isFluidSpeechPro(variant) {
-            return modelsRootURL.appendingPathComponent(Self.fluidSpeechProFolderName, isDirectory: true)
+        try Self.directory(for: variant, in: modelsRootURL)
+    }
+
+    static func directory(for variant: String, in modelsRootURL: URL) throws -> URL {
+        if isFluidSpeechPro(variant) {
+            return modelsRootURL.appendingPathComponent(fluidSpeechProFolderName, isDirectory: true)
         }
-        let version = try Self.modelVersion(for: variant)
+        let version = try modelVersion(for: variant)
         let folderName = AsrModels.defaultCacheDirectory(for: version).lastPathComponent
         return modelsRootURL.appendingPathComponent(folderName, isDirectory: true)
     }
@@ -158,17 +198,21 @@ actor ParakeetModelStore {
 
         if Self.isFluidSpeechPro(variant) {
             if Self.fluidSpeechProBundleIsComplete(at: targetDir) {
+                markComplete(variant: variant)
                 progressHandler(1.0)
                 return targetDir
             }
+            clearComplete(variant: variant)
             log.info("Downloading Fluid Speech Pro CoreML model into \(targetDir.lastPathComponent)")
             try await Self.downloadFluidSpeechPro(to: targetDir, progressHandler: progressHandler)
+            markComplete(variant: variant)
             progressHandler(1.0)
             log.info("Downloaded Fluid Speech Pro CoreML model at \(targetDir.lastPathComponent)")
             return targetDir
         }
 
         let aggregator = ParakeetProgressAggregator(totalComponents: version.hasFusedEncoder ? 3 : 4)
+        if !isVariantInstalled(variant) { clearComplete(variant: variant) }
         log.info("Downloading Parakeet model '\(variant)' into \(targetDir.lastPathComponent)")
         let downloaded = try await AsrModels.download(
             to: targetDir,
@@ -179,6 +223,7 @@ actor ParakeetModelStore {
                 progressHandler(overall)
             }
         )
+        if isVariantInstalled(variant) { markComplete(variant: variant) }
         progressHandler(1.0)
         log.info("Downloaded Parakeet model '\(variant)' at \(downloaded.lastPathComponent)")
         return downloaded
@@ -203,6 +248,8 @@ actor ParakeetModelStore {
             await manager?.cleanup()
         }
         let dir = try modelDirectory(for: variant)
+        // The keyboard stops treating the folder as loadable before any file goes.
+        clearComplete(variant: variant)
         if FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.removeItem(at: dir)
             log.info("Removed downloaded Parakeet model '\(variant)'")
@@ -371,7 +418,7 @@ actor ParakeetModelStore {
             }
             try Task.checkCancellation()
 
-            let manager = AsrManager(config: .default, models: models)
+            let manager = AsrManager(config: asrConfig, models: models)
             loadedManager = manager
             loadedVariant = variant
             loadedDecoderLayers = version.decoderLayers
@@ -887,7 +934,7 @@ extension ParakeetModelStore {
             }
             try Task.checkCancellation()
 
-            let manager = AsrManager(config: .default, models: models)
+            let manager = AsrManager(config: asrConfig, models: models)
             loadedManager = manager
             loadedVariant = key
             loadedDecoderLayers = version.decoderLayers

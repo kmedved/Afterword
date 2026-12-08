@@ -7,7 +7,8 @@ import os
 
 /// In-keyboard dictation (iOS 26+): the hidden web view opens the microphone on the Dictate
 /// key's touch-down so the first words aren't lost, the tap commits it, and Stop transcribes
-/// the temporary WAV with `KeyboardSpeechEngine`, formats it with the chosen style, and hands
+/// the temporary WAV (with Parakeet in the keyboard when that's the engine and it's loaded,
+/// `KeyboardParakeet`, else `KeyboardSpeechEngine`), formats it with the chosen style, and hands
 /// the text to the controller, which types it, or holds it for the next keyboard if this one hid.
 /// Each step checks `os_proc_available_memory()` first (`KeyboardMemoryGuard`); short headroom
 /// reports `.blocked(.memory)` so the controller can offer Afterword's warm session instead.
@@ -299,6 +300,7 @@ final class KeyboardLocalDictation {
         }
         let preferences = preferences()
         let style = style
+        let audioSeconds = pcm.duration
         // Taken now (falling back to the bridge captured at Stop if the controller already went away).
         let bridge = heldDictationBridge() ?? retainedBridge
         retainedBridge = nil
@@ -307,7 +309,7 @@ final class KeyboardLocalDictation {
             defer { KeyboardCaptureFiles.discard(url) }
             let outcome: Outcome
             do {
-                let raw = try await KeyboardSpeechEngine.transcribe(url, hints: preferences.vocabulary.recognitionHints)
+                let raw = try await Self.recognize(url, audioSeconds: audioSeconds, preferences: preferences)
                 // Formatting is pure string work: off the main actor, so typing never stalls.
                 let formatted = await Task.detached(priority: .userInitiated) {
                     DictationFormatter.format(raw, style: style, vocabulary: preferences.vocabulary, options: preferences.formatting)
@@ -339,6 +341,31 @@ final class KeyboardLocalDictation {
             }
         }
     }
+
+    /// The dictation's raw text: Parakeet in the keyboard when it's the engine and can take this
+    /// recording, else Apple Speech, with the reason in the diagnostics log (never the text).
+    @available(iOS 26.0, *)
+    static func recognize(_ url: URL, audioSeconds: Double, preferences: KeyboardPreferences) async throws -> String {
+        let started = ContinuousClock.now
+        var fallback = ""
+        if preferences.warmEngine == .parakeet {
+            let variant = preferences.parakeetVariant
+            switch await KeyboardParakeet.shared.transcribe(url, audioSeconds: audioSeconds, variant: variant) {
+            case .success(let transcript) where !transcript.text.isEmpty:
+                KeyboardDiagnostics.log.info("dictation: engine=\(variant) audio=\(Self.seconds(audioSeconds)) total=\(started.duration(to: .now))")
+                return transcript.text
+            case .success:
+                fallback = " (\(variant) heard nothing)"
+            case .failure(let unavailable):
+                fallback = " (\(variant) \(unavailable.reason))"
+            }
+        }
+        let text = try await KeyboardSpeechEngine.transcribe(url, hints: preferences.vocabulary.recognitionHints)
+        KeyboardDiagnostics.log.info("dictation: engine=apple-speech\(fallback) audio=\(Self.seconds(audioSeconds)) total=\(started.duration(to: .now))")
+        return text
+    }
+
+    private static func seconds(_ value: Double) -> String { String(format: "%.1f s", value) }
 
     private func finishIdle() {
         retainedBridge = nil

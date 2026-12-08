@@ -84,6 +84,9 @@ final class KeyboardViewController: UIInputViewController {
         // Only unprotected files: one an earlier controller in this process is still capturing
         // or transcribing is never touched.
         KeyboardCaptureFiles.sweepStale()
+        if #available(iOS 26.0, *) {
+            KeyboardSpeechEngine.log = { KeyboardDiagnostics.log.info($0) }
+        }
         view.backgroundColor = .clear
         reloadPreferences()
         let host = AfterwordKeyboardHost(inputViewController: self, model: model)
@@ -134,7 +137,11 @@ final class KeyboardViewController: UIInputViewController {
         Task { [weak self] in
             let readiness = await KeyboardSpeechEngine.readiness()
             guard let self else { return }
-            self.speechAssets = readiness == .installed ? .ready : .unavailable
+            // Parakeet in the keyboard takes the dictation without Apple Speech's model.
+            let parakeetCanTake = self.preferences.warmEngine == .parakeet
+                && KeyboardParakeet.shared.isInstalled(self.preferences.parakeetVariant)
+            self.speechAssets = readiness == .installed || parakeetCanTake ? .ready : .unavailable
+            KeyboardDiagnostics.log.info("route: apple speech \(readiness), parakeet can take \(parakeetCanTake)")
             if readiness != .installed {
                 self.inKeyboardUnavailable = true
                 self.syncDictation()
@@ -161,6 +168,14 @@ final class KeyboardViewController: UIInputViewController {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isShown else { return }
             self.syncGlobeKey()
+        }
+        #if AFTERWORD_BENCH
+        KeyboardBench.runIfRequested { [weak self] marker in self?.textDocumentProxy.insertText(marker) }
+        #endif
+        // After the first frame and the keyboard's own launch work: Parakeet loads off the main
+        // thread when it's the engine and fits (`KeyboardParakeet`).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.warmUpParakeet()
         }
         // UIKit invokes this completion on com.apple.TextInput.lexicon-request (not main);
         // building the closure in a nonisolated helper prevents Swift 6's @MainActor thunk
@@ -215,6 +230,17 @@ final class KeyboardViewController: UIInputViewController {
         memoryWarned = true
         host?.handleMemoryWarning()
         localDictation?.handleMemoryWarning()
+        KeyboardParakeet.shared.handleMemoryWarning()
+        KeyboardDiagnostics.log.warning("memory warning \(KeyboardParakeet.memory())")
+    }
+
+    private func warmUpParakeet() {
+        #if AFTERWORD_BENCH
+        guard !KeyboardBench.isActive else { return }
+        #endif
+        guard isShown, #available(iOS 26.0, *), hasFullAccess, preferences.captureMode == .automatic,
+              preferences.warmEngine == .parakeet else { return }
+        KeyboardParakeet.shared.warmUp(variant: preferences.parakeetVariant, memoryWarned: memoryWarned)
     }
 
     override func viewWillLayoutSubviews() {
@@ -511,6 +537,11 @@ final class KeyboardViewController: UIInputViewController {
             memory: memory
         )
         if route != .inKeyboard { localDictation?.discard() }
+        KeyboardDiagnostics.log.info(
+            "route: \(route) access=\(hasFullAccess) mode=\(preferences.captureMode.rawValue) "
+                + "engine=\(preferences.warmEngine.rawValue) unavailable=\(inKeyboardUnavailable) "
+                + "assets=\(speechAssets) warm=\(model.isWarmAvailable) \(KeyboardParakeet.memory())"
+        )
         switch route {
         case .needsFullAccess:
             host?.showFullAccessHint()

@@ -225,10 +225,43 @@ struct iPhoneKeyboardSettingsView: View {
                     Text(engine.displayName).tag(engine)
                 }
             }
+            if model.preferences.warmEngine == .parakeet {
+                Picker("Parakeet Model", selection: model.binding(\.parakeetVariant)) {
+                    ForEach(ParakeetModelCatalog.presets) { preset in
+                        Text(preset.shortName).tag(preset.id)
+                    }
+                }
+                parakeetModelStatus
+            }
         } header: {
             Text("Dictation")
         } footer: {
-            Text("Automatic dictates inside the keyboard on iOS 26 and later, and uses the warm session otherwise. The warm session keeps Afterword's microphone open in the background so the Dictate key starts instantly; dictation audio is transcribed on this iPhone and deleted, never saved as a recording or synced.")
+            Text("Automatic dictates inside the keyboard on iOS 26 and later, and uses the warm session otherwise. With Parakeet, the keyboard runs the model itself once it's downloaded and has loaded (the first load after an update takes a few seconds); until then, or when the keyboard is short of memory, it dictates with Apple Speech. The warm session keeps Afterword's microphone open in the background so the Dictate key starts instantly. Dictation audio is transcribed on this iPhone and deleted, never saved as a recording or synced.")
+        }
+    }
+
+    /// The keyboard's Parakeet model: downloaded (the keyboard can load it), downloading, or a
+    /// Download button. The model lives in the App Group, shared with library transcription.
+    @ViewBuilder
+    private var parakeetModelStatus: some View {
+        let variant = model.preferences.parakeetVariant
+        let coordinator = store.transcription
+        if coordinator?.installedParakeetVariants.contains(variant) == true {
+            Label("Downloaded", systemImage: "checkmark.circle")
+                .foregroundStyle(keyboardTint)
+                .font(.subheadline)
+        } else if coordinator?.downloadingParakeetVariant == variant {
+            ProgressView(value: coordinator?.parakeetDownloadProgress ?? 0) {
+                Text("Downloading \(ParakeetModelCatalog.shortName(for: variant))…").font(.subheadline)
+            }
+        } else {
+            Button("Download \(ParakeetModelCatalog.shortName(for: variant)) (\(ParakeetModelCatalog.preset(for: variant)?.approximateSize ?? "model"))", systemImage: "arrow.down.circle") {
+                Task { await coordinator?.downloadParakeetModel(variant: variant) }
+            }
+            .disabled(coordinator == nil || coordinator?.downloadingParakeetVariant != nil)
+        }
+        if let error = coordinator?.parakeetDownloadError {
+            Text(error).font(.footnote).foregroundStyle(.orange)
         }
     }
 

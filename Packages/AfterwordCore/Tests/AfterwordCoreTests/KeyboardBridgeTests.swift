@@ -116,6 +116,18 @@ struct KeyboardBridgeTests {
         #expect(decoded.warmEngine == .appleSpeech)
         #expect(decoded.captureMode == .automatic)
         #expect(decoded.autocorrect)
+        #expect(decoded.parakeetVariant == ParakeetModelCatalog.keyboardDefault)
+    }
+
+    @Test("The keyboard's Parakeet model round-trips, and an unknown one falls back to the default")
+    func parakeetVariantPreference() throws {
+        var preferences = KeyboardPreferences.default
+        preferences.parakeetVariant = ParakeetModelCatalog.fluidSpeechProID
+        let decoded = try JSONDecoder().decode(KeyboardPreferences.self, from: JSONEncoder().encode(preferences))
+        #expect(decoded.parakeetVariant == ParakeetModelCatalog.fluidSpeechProID)
+        let unknown = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"parakeetVariant":"whisper-tiny"}"#.utf8))
+        #expect(unknown.parakeetVariant == ParakeetModelCatalog.keyboardDefault)
+        #expect(ParakeetModelCatalog.preset(for: ParakeetModelCatalog.keyboardDefault) != nil)
     }
 
     @Test("The App Group identifier is read from Info.plist and unexpanded build settings are rejected")
@@ -263,6 +275,25 @@ struct KeyboardDictationPolicyTests {
         #expect(resolve(supports: false) == .openAppForWarmSession)
         #expect(resolve(unavailable: true) == .openAppForWarmSession)
         #expect(resolve(mode: .warmSessionOnly, warm: true) == .warmSession)
+    }
+
+    @Test("In-keyboard Parakeet loads and transcribes only within the keyboard's memory budget")
+    func parakeetBudget() {
+        let mb = KeyboardParakeetBudget.megabyte
+        #expect(KeyboardParakeetBudget.requiredLimit == 131 * mb)
+        // A 6 GB iPhone's 131 MB limit with room to load; a 120 MB limit never loads.
+        #expect(KeyboardParakeetBudget.allowsLoad(footprint: 60 * mb, available: 71 * mb))
+        #expect(!KeyboardParakeetBudget.allowsLoad(footprint: 60 * mb, available: 60 * mb))
+        #expect(!KeyboardParakeetBudget.allowsLoad(footprint: 30 * mb, available: 57 * mb))
+        // The Simulator reports no limit.
+        #expect(KeyboardParakeetBudget.allowsLoad(footprint: 60 * mb, available: 0))
+        // Each second of audio needs half a megabyte more room.
+        #expect(KeyboardParakeetBudget.transcribeHeadroom(audioSeconds: 10) == 29 * mb)
+        #expect(KeyboardParakeetBudget.allowsTranscription(footprint: 100 * mb, available: 77 * mb, audioSeconds: 10))
+        #expect(!KeyboardParakeetBudget.allowsTranscription(footprint: 100 * mb, available: 28 * mb, audioSeconds: 10))
+        // Past the longest recording it never transcribes, even without a limit.
+        #expect(!KeyboardParakeetBudget.allowsTranscription(footprint: 0, available: 0, audioSeconds: 91))
+        #expect(KeyboardParakeetBudget.allowsTranscription(footprint: 0, available: 0, audioSeconds: 90))
     }
 
     @Test("Warm session durations map to seconds and labels")

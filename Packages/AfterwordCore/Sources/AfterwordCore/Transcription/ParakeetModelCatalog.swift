@@ -33,6 +33,9 @@ public enum ParakeetModelCatalog {
     public static let fluidSpeechProID = "fluid-speech-pro"
     public static let recommendedMacDefault = "parakeet-tdt-v3"
     public static let recommendedCompactDefault = "parakeet-redux"
+    /// The iPhone keyboard's model: English-only V2, which upstream measured inside a keyboard
+    /// extension on a physical iPhone 17 Pro (anomalyco/hex).
+    public static let keyboardDefault = "parakeet-tdt-v2"
 
     /// ISO 639-1 language codes supported by Parakeet TDT v3 (25 European languages).
     public static let v3SupportedLanguageCodes: Set<String> = [

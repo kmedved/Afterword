@@ -51,7 +51,8 @@ public enum WarmSessionDuration: String, Codable, CaseIterable, Sendable, Identi
     }
 }
 
-/// Which speech engine the containing app's warm session transcribes with.
+/// Which speech engine keyboard dictation transcribes with, in the keyboard itself or in the
+/// containing app's warm session. Parakeet uses `KeyboardPreferences.parakeetVariant`.
 public enum WarmSessionEngine: String, Codable, CaseIterable, Sendable, Identifiable {
     case appleSpeech
     case parakeet
@@ -380,6 +381,9 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public var captureMode: KeyboardCaptureMode
     public var warmDuration: WarmSessionDuration
     public var warmEngine: WarmSessionEngine
+    /// The Parakeet model keyboard dictation uses (in the keyboard, or in the warm session) when
+    /// `warmEngine` is `.parakeet`. The keyboard loads it only once Afterword has downloaded it.
+    public var parakeetVariant: String
     public var autocorrect: Bool
     public var swipeTyping: Bool
     public var haptics: Bool
@@ -392,6 +396,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         captureMode: KeyboardCaptureMode = .automatic,
         warmDuration: WarmSessionDuration = .fifteenMinutes,
         warmEngine: WarmSessionEngine = .appleSpeech,
+        parakeetVariant: String = ParakeetModelCatalog.keyboardDefault,
         autocorrect: Bool = true,
         swipeTyping: Bool = true,
         haptics: Bool = true,
@@ -403,6 +408,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         self.captureMode = captureMode
         self.warmDuration = warmDuration
         self.warmEngine = warmEngine
+        self.parakeetVariant = parakeetVariant
         self.autocorrect = autocorrect
         self.swipeTyping = swipeTyping
         self.haptics = haptics
@@ -414,7 +420,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public static let `default` = KeyboardPreferences()
 
     private enum CodingKeys: String, CodingKey {
-        case style, captureMode, warmDuration, warmEngine, autocorrect, swipeTyping, haptics
+        case style, captureMode, warmDuration, warmEngine, parakeetVariant, autocorrect, swipeTyping, haptics
         case autoCapitalization, formatting, vocabulary
     }
 
@@ -428,6 +434,8 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         captureMode = value(.captureMode, defaults.captureMode)
         warmDuration = value(.warmDuration, defaults.warmDuration)
         warmEngine = value(.warmEngine, defaults.warmEngine)
+        let variant = value(.parakeetVariant, defaults.parakeetVariant)
+        parakeetVariant = ParakeetModelCatalog.preset(for: variant) == nil ? defaults.parakeetVariant : variant
         autocorrect = value(.autocorrect, defaults.autocorrect)
         swipeTyping = value(.swipeTyping, defaults.swipeTyping)
         haptics = value(.haptics, defaults.haptics)

@@ -1,0 +1,270 @@
+import AfterwordCore
+@preconcurrency import CoreML
+import Darwin
+import FluidAudio
+import Foundation
+
+/// Parakeet on the Neural Engine inside the keyboard's own process, so dictation needs neither an
+/// app switch nor a warm session (adapted from anomalyco/hex's `KeyboardParakeet`, MIT). It loads
+/// the model Afterword downloaded into the App Group (`SharedSpeechModels`), after the keyboard's
+/// first frame (`warmUp`), and keeps it while the keyboard's process lives, until a memory
+/// warning. The first load in a process compiles the model for the Neural Engine (12 to 17 s on
+/// an iPhone 17 Pro, upstream); dictation never waits for it: until the model is ready, or when
+/// the keyboard's memory can't hold it (`KeyboardParakeetBudget`), `transcribe` says why and the
+/// dictation goes to Apple Speech, which the diagnostics log and the dictation's engine name show.
+@MainActor
+final class KeyboardParakeet {
+    static let shared = KeyboardParakeet()
+
+    enum State: Equatable {
+        case idle
+        case loading(variant: String)
+        case ready(variant: String)
+        case unavailable(variant: String, reason: String)
+    }
+
+    struct Transcript {
+        let text: String
+        let engine: String
+    }
+
+    private(set) var state: State = .idle
+    private var loadTask: Task<Void, Never>?
+    /// Variants that failed to load in this process; not tried again until it ends.
+    private var setAside: Set<String> = []
+    private var memoryWarnedAt: Date?
+    private var isTranscribing = false
+    private var releasesAfterTranscription = false
+    private var lastNote = ""
+    private lazy var store: ParakeetModelStore? = SharedSpeechModels.parakeetRoot.map {
+        ParakeetModelStore(
+            modelsRootURL: $0,
+            log: KeyboardDiagnostics.log,
+            asrConfig: ASRConfig(parallelChunkConcurrency: 1)
+        )
+    }
+
+    /// After a memory warning, no new load in this process for this long.
+    static let reloadAfterWarning: TimeInterval = 300
+    /// A load this long compiled the model (a load Core ML compiled before takes well under 1 s).
+    static let compilingLoad: TimeInterval = 5
+
+    var loadedVariant: String? {
+        if case .ready(let variant) = state { return variant }
+        return nil
+    }
+
+    /// Whether `variant` is downloaded and marked complete in the App Group (no load).
+    func isInstalled(_ variant: String) -> Bool {
+        store?.isMarkedComplete(variant: variant) ?? false
+    }
+
+    /// Loads `variant` off the main thread when it's installed and fits the keyboard's memory.
+    /// `memoryWarned`: iOS warned this keyboard about memory since it opened.
+    func warmUp(variant: String, memoryWarned: Bool = false) {
+        guard let store else { return note("parakeet: no App Group") }
+        if loadedVariant == variant || state == .loading(variant: variant) { return }
+        guard !setAside.contains(variant) else { return }
+        guard store.isMarkedComplete(variant: variant) else {
+            state = .unavailable(variant: variant, reason: "not downloaded")
+            return note("parakeet: \(variant) not downloaded")
+        }
+        if memoryWarned || memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
+            state = .unavailable(variant: variant, reason: "memory warning")
+            return note("parakeet: \(variant) not loaded after a memory warning")
+        }
+        let memory = Self.memory()
+        guard KeyboardParakeetBudget.allowsLoad(footprint: memory.footprint, available: memory.available) else {
+            state = .unavailable(variant: variant, reason: "short of memory")
+            return note("parakeet: \(variant) not loaded, short of memory \(memory)")
+        }
+        loadTask?.cancel()
+        if loadedVariant != nil { release(reason: "model changed") }
+        state = .loading(variant: variant)
+        KeyboardDiagnostics.log.info("parakeet: loading \(variant) \(memory)")
+        let started = Date()
+        loadTask = Task { [weak self] in
+            do {
+                try await store.loadInstalledForDictation(variant: variant, compute: .neuralEngine)
+                let after = Self.memory()
+                guard let self, !Task.isCancelled, self.memoryWarnedAt.map({ $0 < started }) ?? true else {
+                    _ = await store.unloadDictationModel()
+                    return
+                }
+                self.loadTask = nil
+                let seconds = Date().timeIntervalSince(started)
+                self.state = .ready(variant: variant)
+                KeyboardDiagnostics.log.info(String(
+                    format: "parakeet: %@ loaded in %.1f s (%@) %@ neural rise %.0f MB",
+                    variant, seconds, seconds >= Self.compilingLoad ? "compiled" : "cached", after.description,
+                    Self.mb(after.neural - memory.neural)
+                ))
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.loadTask = nil
+                self.setAside.insert(variant)
+                self.state = .unavailable(variant: variant, reason: "didn't load")
+                KeyboardDiagnostics.log.error("parakeet: \(variant) didn't load: \(error.localizedDescription) \(Self.memory())")
+            }
+        }
+    }
+
+    /// Transcribes `url` with the loaded `variant`, or returns the reason it can't, for Apple
+    /// Speech to take the dictation: not loaded yet, another transcription running, too long, or
+    /// without the room it needs.
+    func transcribe(_ url: URL, audioSeconds: Double, variant: String) async -> Result<Transcript, Unavailable> {
+        let before = Self.memory()
+        guard let store, loadedVariant == variant else {
+            let reason: String
+            switch state {
+            case .loading(let loading) where loading == variant: reason = "still loading"
+            case .unavailable(let unavailable, let why) where unavailable == variant: reason = why
+            default: reason = "not loaded"
+            }
+            return .failure(Unavailable(reason: reason))
+        }
+        guard !isTranscribing else { return .failure(Unavailable(reason: "another transcription running")) }
+        guard audioSeconds <= KeyboardParakeetBudget.longestAudio else {
+            return .failure(Unavailable(reason: "longer than \(Int(KeyboardParakeetBudget.longestAudio)) s"))
+        }
+        guard KeyboardParakeetBudget.allowsTranscription(
+            footprint: before.footprint, available: before.available, audioSeconds: audioSeconds
+        ) else {
+            return .failure(Unavailable(reason: "short of memory for \(Int(audioSeconds.rounded())) s"))
+        }
+        isTranscribing = true
+        defer {
+            isTranscribing = false
+            if releasesAfterTranscription {
+                releasesAfterTranscription = false
+                release(reason: "memory warning")
+            }
+        }
+        let started = Date()
+        do {
+            let text = try await Task.detached(priority: .userInitiated) {
+                var samples = try AudioConverter().resampleAudioFile(url)
+                if samples.count < ParakeetModelStore.dictationMinimumSamples {
+                    samples += [Float](repeating: 0, count: ParakeetModelStore.dictationMinimumSamples - samples.count)
+                }
+                return try await store.transcribeDictationSamples(
+                    samples, locale: Locale(identifier: "en-US"), variant: variant, compute: .neuralEngine
+                )
+            }.value
+            let after = Self.memory()
+            KeyboardDiagnostics.log.info(String(
+                format: "parakeet: dictation engine=%@ transcribe=%.2f s audio=%.1f s before %@ after %@",
+                variant, Date().timeIntervalSince(started), audioSeconds, before.description, after.description
+            ))
+            return .success(Transcript(text: text, engine: ParakeetModelCatalog.shortName(for: variant)))
+        } catch {
+            KeyboardDiagnostics.log.error("parakeet: \(variant) failed: \(error.localizedDescription) \(Self.memory())")
+            return .failure(Unavailable(reason: "failed"))
+        }
+    }
+
+    struct Unavailable: Error {
+        let reason: String
+    }
+
+    /// iOS warned the keyboard about memory: the model goes, now or once its transcription ends,
+    /// and no new load starts in this process for `reloadAfterWarning`.
+    func handleMemoryWarning() {
+        memoryWarnedAt = Date()
+        if let inFlight = loadTask {
+            loadTask = nil
+            inFlight.cancel()
+            if case .loading(let variant) = state {
+                state = .unavailable(variant: variant, reason: "memory warning")
+            }
+            KeyboardDiagnostics.log.warning("parakeet: load cancelled for a memory warning \(Self.memory())")
+        }
+        guard loadedVariant != nil else { return }
+        if isTranscribing {
+            releasesAfterTranscription = true
+        } else {
+            release(reason: "memory warning")
+        }
+    }
+
+    /// Unloads the model and waits for it to go (the bench, between engines).
+    func unload() async {
+        loadTask?.cancel()
+        loadTask = nil
+        state = .idle
+        guard let store else { return }
+        _ = await store.unloadDictationModel()
+        KeyboardDiagnostics.log.info("parakeet: unloaded \(Self.memory())")
+    }
+
+    private func release(reason: String) {
+        guard let variant = loadedVariant, let store else { return }
+        state = reason == "memory warning" ? .unavailable(variant: variant, reason: "memory warning") : .idle
+        Task { await store.unloadDictationModel() }
+        KeyboardDiagnostics.log.info("parakeet: released \(variant) (\(reason)) \(Self.memory())")
+    }
+
+    private func note(_ message: String) {
+        guard message != lastNote else { return }
+        lastNote = message
+        KeyboardDiagnostics.log.info(message)
+    }
+
+    // MARK: - Memory
+
+    struct Memory: CustomStringConvertible, Sendable {
+        let footprint: Int
+        let available: Int
+        /// The Neural Engine's memory for this process, outside the footprint iOS limits.
+        let neural: Int
+
+        var limit: Int { footprint + available }
+
+        var description: String {
+            String(
+                format: "[limit %.0f MB, footprint %.1f MB, available %.1f MB, neural %.0f MB]",
+                KeyboardParakeet.mb(limit), KeyboardParakeet.mb(footprint),
+                KeyboardParakeet.mb(available), KeyboardParakeet.mb(neural)
+            )
+        }
+    }
+
+    nonisolated static func memory() -> Memory {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return Memory(footprint: 0, available: os_proc_available_memory(), neural: 0) }
+        return Memory(
+            footprint: Int(info.phys_footprint),
+            available: os_proc_available_memory(),
+            neural: Int(info.ledger_tag_neural_nofootprint + info.ledger_tag_neural_nofootprint_compressed)
+        )
+    }
+
+    nonisolated static func mb(_ bytes: Int) -> Double {
+        Double(bytes) / Double(KeyboardParakeetBudget.megabyte)
+    }
+}
+
+/// The keyboard's diagnostics log in the App Group (`Library/Application Support/diagnostics`),
+/// which the containing app and a connected Mac can read. It records routes, engines, timings,
+/// and memory; never dictated text.
+enum KeyboardDiagnostics {
+    static let log: AppLog = {
+        let root = KeyboardBridge.appGroupIdentifier()
+            .flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
+            .map { $0.appendingPathComponent("Library/Application Support/diagnostics", isDirectory: true) }
+            ?? FileManager.default.temporaryDirectory
+        return AppLog(
+            rootURL: root,
+            filename: "keyboard.log",
+            subsystem: "Afterword.Keyboard",
+            category: "diagnostics",
+            maxBytes: 512 * 1024
+        )
+    }()
+}

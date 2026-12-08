@@ -302,12 +302,13 @@ final class AfterwordStore: ObservableObject {
         // device backups and Time Machine.
         let modelsRoot = rootURL.appendingPathComponent("Models", isDirectory: true)
         Self.excludeFromBackup(modelsRoot)
+        let parakeetModelsRoot = Self.parakeetModelsRoot(appModelsRoot: modelsRoot, log: log)
         do {
             let coordinator = try TranscriptionCoordinator(
                 repository: repository,
                 stateFileURL: rootURL.appendingPathComponent("TranscriptionQueue.json"),
                 modelsRootURL: modelsRoot.appendingPathComponent("WhisperKit", isDirectory: true),
-                parakeetModelsRootURL: modelsRoot.appendingPathComponent("Parakeet", isDirectory: true),
+                parakeetModelsRootURL: parakeetModelsRoot,
                 cohereModelsRootURL: modelsRoot.appendingPathComponent("Cohere", isDirectory: true),
                 denoiseModelsRootURL: modelsRoot.appendingPathComponent("Denoiser", isDirectory: true),
                 diarizerModelsRootURL: modelsRoot.appendingPathComponent("Diarizer", isDirectory: true),
@@ -344,9 +345,6 @@ final class AfterwordStore: ObservableObject {
                     return self.capture.isRecording || self.capture.isTransitioning
                 },
                 isPlayingLibraryAudio: { [weak self] in self?.playback.isPlaying ?? false },
-                parakeetVariant: { [weak self] in
-                    self?.settings.effectiveParakeetModelVariant ?? ParakeetModelCatalog.recommendedCompactDefault
-                },
                 installedParakeetVariants: { [weak self] in self?.transcription?.installedParakeetVariants ?? [] },
                 transcribeWithParakeet: { [weak self] url, locale, variant in
                     guard let coordinator = self?.transcription else {
@@ -461,6 +459,27 @@ final class AfterwordStore: ObservableObject {
         }
         #endif
     }
+
+    #if !os(watchOS)
+    /// Where Parakeet's models live. On iPhone, in the App Group, so the keyboard can load them too
+    /// (models downloaded into the app's own folder before move there once); elsewhere, under the
+    /// app's `Models/`.
+    private static func parakeetModelsRoot(appModelsRoot: URL, log: AppLog) -> URL {
+        let appRoot = appModelsRoot.appendingPathComponent("Parakeet", isDirectory: true)
+        #if os(iOS)
+        guard !isDemoMode, let shared = SharedSpeechModels.parakeetRoot else { return appRoot }
+        excludeFromBackup(shared)
+        SharedSpeechModels.moveLegacyParakeetModels(from: appRoot, to: shared, log: log)
+        // Folders downloaded before the keyboard could load them get its completion marker.
+        Task.detached(priority: .utility) {
+            await ParakeetModelStore(modelsRootURL: shared, log: log).markInstalledVariantsComplete()
+        }
+        return shared
+        #else
+        return appRoot
+        #endif
+    }
+    #endif
 
     private static func excludeFromBackup(_ url: URL) {
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

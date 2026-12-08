@@ -33,7 +33,6 @@ final class PhoneDictationSessionService: ObservableObject {
     private let log: AppLog
     private let isRecordingLibraryAudio: () -> Bool
     private let isPlayingLibraryAudio: () -> Bool
-    private let parakeetVariant: () -> String
     private let installedParakeetVariants: () -> Set<String>
     private let transcribeWithParakeet: (URL, Locale, String) async throws -> Transcript
     /// Called before the microphone opens: stops library playback, which the warm session
@@ -78,7 +77,6 @@ final class PhoneDictationSessionService: ObservableObject {
         log: AppLog,
         isRecordingLibraryAudio: @escaping () -> Bool,
         isPlayingLibraryAudio: @escaping () -> Bool,
-        parakeetVariant: @escaping () -> String,
         installedParakeetVariants: @escaping () -> Set<String>,
         transcribeWithParakeet: @escaping (URL, Locale, String) async throws -> Transcript,
         onWillStartWarmSession: @escaping () -> Void
@@ -87,7 +85,6 @@ final class PhoneDictationSessionService: ObservableObject {
         self.log = log
         self.isRecordingLibraryAudio = isRecordingLibraryAudio
         self.isPlayingLibraryAudio = isPlayingLibraryAudio
-        self.parakeetVariant = parakeetVariant
         self.installedParakeetVariants = installedParakeetVariants
         self.transcribeWithParakeet = transcribeWithParakeet
         self.onWillStartWarmSession = onWillStartWarmSession
@@ -282,7 +279,7 @@ final class PhoneDictationSessionService: ObservableObject {
         return WarmDictationPolicy.engineProblem(
             preferences.warmEngine,
             supportsAppleSpeech: supportsAppleSpeech,
-            parakeetVariant: parakeetVariant(),
+            parakeetVariant: preferences.parakeetVariant,
             installedParakeetVariants: installedParakeetVariants()
         )
     }
@@ -751,7 +748,8 @@ final class PhoneDictationSessionService: ObservableObject {
                     .transcribe(recordingId: UUID(), audioURL: url, locale: locale)
                 return .success(transcript.plainText)
             case .parakeet:
-                let transcript = try await transcribeWithParakeet(url, locale, parakeetVariant())
+                // The keyboard's Parakeet model, the same one the keyboard loads in-process.
+                let transcript = try await transcribeWithParakeet(url, locale, preferences.parakeetVariant)
                 return .success(transcript.plainText)
             }
         } catch let error as TranscriptionCoordinator.WarmDictationError {
