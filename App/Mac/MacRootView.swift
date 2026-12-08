@@ -142,15 +142,21 @@ struct MacRootView: View {
 
     @ViewBuilder
     private var detailContent: some View {
-        if let recording = selectedRecording {
-            MacRecordingDetailView(
-                store: store,
-                recording: recording,
-                isTrash: scope == .recentlyDeleted,
-                actions: actions
-            )
-            .id(recording.id)
-        } else if scopeRecordings.isEmpty {
+        VStack(spacing: 0) {
+            if store.capture.isRecording, let live = store.liveRecordingTranscriber,
+               live.isActive || live.statusNote != nil {
+                MacLiveRecordingPanel(live: live)
+                Divider()
+            }
+            if let recording = selectedRecording {
+                MacRecordingDetailView(
+                    store: store,
+                    recording: recording,
+                    isTrash: scope == .recentlyDeleted,
+                    actions: actions
+                )
+                .id(recording.id)
+            } else if scopeRecordings.isEmpty {
             switch scope {
             case .library:
                 ContentUnavailableView {
@@ -187,6 +193,7 @@ struct MacRootView: View {
                 systemImage: "text.below.photo",
                 description: Text("Choose a recording from the sidebar to play it and read its transcript.")
             )
+        }
         }
     }
 
@@ -781,6 +788,8 @@ private struct MacRecordingDetailView: View {
     let actions: MacRecordingActions
 
     @State private var selectedEngineID: String?
+    @State private var isComparingEngines = false
+    @State private var compareEngineID: String?
     @State private var copied: MacTranscriptFormat?
     @State private var exportError: String?
     @State private var copyResetTask: Task<Void, Never>?
@@ -816,7 +825,8 @@ private struct MacRecordingDetailView: View {
                     selectedEngineID: Binding(
                         get: { selectedTranscript?.engine },
                         set: { selectedEngineID = $0 }
-                    )
+                    ),
+                    isComparing: $isComparingEngines
                 )
             }
             .padding(.horizontal, 24)
@@ -825,12 +835,34 @@ private struct MacRecordingDetailView: View {
 
             Divider()
 
-            MacTranscriptReader(
-                store: store,
-                recording: recording,
-                transcript: selectedTranscript,
-                isTrash: isTrash
-            )
+            if isComparingEngines, transcripts.count >= 2, let base = selectedTranscript {
+                let resolvedOther = transcripts.first { $0.engine == compareEngineID && $0.engine != base.engine }
+                    ?? transcripts.first { $0.engine != base.engine }
+                    ?? base
+                MacTranscriptDiffView(
+                    transcripts: transcripts,
+                    baseEngineID: Binding(
+                        get: { base.engine },
+                        set: { selectedEngineID = $0 }
+                    ),
+                    compareEngineID: Binding(
+                        get: { resolvedOther.engine },
+                        set: { compareEngineID = $0 }
+                    ),
+                    baseTranscript: base,
+                    compareTranscript: resolvedOther
+                )
+            } else {
+                MacTranscriptReader(
+                    store: store,
+                    recording: recording,
+                    transcript: selectedTranscript,
+                    isTrash: isTrash
+                )
+            }
+        }
+        .onChange(of: transcripts.count) { _, newCount in
+            if newCount < 2 { isComparingEngines = false }
         }
         .navigationTitle(AfterwordFormatters.displayTitle(for: manifest))
         .navigationSubtitle(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
@@ -1266,6 +1298,7 @@ private struct MacTranscriptionBar: View {
     let transcripts: [Transcript]
     let selectedTranscript: Transcript?
     @Binding var selectedEngineID: String?
+    @Binding var isComparing: Bool
 
     private var appleSpeechID: String { AfterwordFormatters.appleSpeechEngineID }
     private var parakeetID: String { ParakeetModelCatalog.engineID }
@@ -1399,6 +1432,14 @@ private struct MacTranscriptionBar: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .fixedSize()
+
+                Toggle(isOn: $isComparing) {
+                    Label("Compare", systemImage: "arrow.left.arrow.right")
+                }
+                .toggleStyle(.button)
+                .controlSize(.small)
+                .fixedSize()
+                .help("Compare word-level differences between two engines")
             } else if let selectedTranscript {
                 Label(
                     AfterwordFormatters.engineDisplayName(for: selectedTranscript.engine),
@@ -2118,6 +2159,198 @@ private struct MacFlowLayout: Layout {
         }
         if !current.indices.isEmpty { rows.append(current) }
         return rows
+    }
+}
+
+// MARK: - Live Recording Panel & Multi-Engine Transcript Diff
+
+private struct MacLiveRecordingPanel: View {
+    @ObservedObject var live: MacLiveRecordingTranscriber
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(live.isActive ? Color.red : Color.secondary)
+                    .frame(width: 8, height: 8)
+                Text(live.engineLabel ?? "Live Transcription")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                Text("Streaming locally · .aac archive untouched")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let note = live.statusNote {
+                Text(note)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if live.committedText.isEmpty && live.partialText.isEmpty {
+                Text("Listening for speech…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .italic()
+            } else {
+                ScrollView {
+                    HStack(alignment: .top, spacing: 0) {
+                        Text(attributedLiveText)
+                            .font(.body)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .frame(maxHeight: 110)
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 12)
+        .background(Color.red.opacity(0.05))
+    }
+
+    private var attributedLiveText: AttributedString {
+        var result = AttributedString()
+        if !live.committedText.isEmpty {
+            result.append(AttributedString(live.committedText))
+        }
+        if !live.partialText.isEmpty {
+            if !result.characters.isEmpty {
+                result.append(AttributedString(" "))
+            }
+            var partial = AttributedString(live.partialText)
+            partial.foregroundColor = .secondary
+            partial.inlinePresentationIntent = .emphasized
+            result.append(partial)
+        }
+        return result
+    }
+}
+
+private struct MacTranscriptDiffView: View {
+    let transcripts: [Transcript]
+    @Binding var baseEngineID: String
+    @Binding var compareEngineID: String
+    let baseTranscript: Transcript
+    let compareTranscript: Transcript
+
+    @State private var copiedDiff = false
+
+    private var diff: TranscriptDiffResult {
+        TranscriptDiff.compare(base: baseTranscript, other: compareTranscript)
+    }
+
+    var body: some View {
+        let currentDiff = diff
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Picker("Base", selection: $baseEngineID) {
+                    ForEach(transcripts, id: \.engine) { tx in
+                        Text(label(for: tx)).tag(tx.engine)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+
+                Image(systemName: "arrow.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Picker("Compare", selection: $compareEngineID) {
+                    ForEach(transcripts, id: \.engine) { tx in
+                        Text(label(for: tx)).tag(tx.engine)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+
+                Spacer(minLength: 8)
+
+                if currentDiff.isIdentical {
+                    MacPill(text: "Identical", symbol: "checkmark", tint: .green)
+                } else {
+                    Text("-\(currentDiff.removedWords) / +\(currentDiff.addedWords) words · \(String(format: "%.1f%%", currentDiff.changePercentage)) diff")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                Button {
+                    let md = currentDiff.markdownSummary(
+                        baseLabel: label(for: baseTranscript),
+                        compareLabel: label(for: compareTranscript)
+                    )
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(md, forType: .string)
+                    copiedDiff = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copiedDiff = false
+                    }
+                } label: {
+                    Label(copiedDiff ? "Copied" : "Copy Diff", systemImage: copiedDiff ? "checkmark" : "doc.on.doc")
+                }
+                .controlSize(.small)
+                .fixedSize()
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 10)
+            .background(.quaternary.opacity(0.35))
+
+            Divider()
+
+            ScrollView {
+                if currentDiff.spans.isEmpty {
+                    ContentUnavailableView(
+                        "Empty Transcripts",
+                        systemImage: "doc.text",
+                        description: Text("Neither engine produced text for this recording.")
+                    )
+                    .padding(.vertical, 48)
+                } else {
+                    Text(attributedDiff(from: currentDiff))
+                        .font(.system(size: 14))
+                        .lineSpacing(5)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(24)
+                }
+            }
+        }
+    }
+
+    private func label(for transcript: Transcript) -> String {
+        let base = AfterwordFormatters.engineDisplayName(for: transcript.engine)
+        guard let model = transcript.model, !model.isEmpty else { return base }
+        switch transcript.engine {
+        case ParakeetModelCatalog.engineID:
+            return "\(base) (\(ParakeetModelCatalog.shortName(for: model)))"
+        case CohereModelCatalog.engineID:
+            return "\(base) (\(CohereModelCatalog.shortName(for: model)))"
+        case WhisperModelCatalog.engineID:
+            return "\(base) (\(WhisperModelCatalog.shortName(for: model)))"
+        default:
+            return base
+        }
+    }
+
+    private func attributedDiff(from result: TranscriptDiffResult) -> AttributedString {
+        var out = AttributedString()
+        for (idx, span) in result.spans.enumerated() {
+            if idx > 0 {
+                out.append(AttributedString(" "))
+            }
+            var piece = AttributedString(span.text)
+            switch span.kind {
+            case .equal:
+                break
+            case .removed:
+                piece.foregroundColor = .red
+                piece.backgroundColor = Color.red.opacity(0.12)
+                piece.strikethroughStyle = .single
+            case .added:
+                piece.foregroundColor = .green
+                piece.backgroundColor = Color.green.opacity(0.14)
+            }
+            out.append(piece)
+        }
+        return out
     }
 }
 #endif

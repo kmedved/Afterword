@@ -245,20 +245,19 @@ actor MacDictationTranscriber {
             }
             let store = cohereStore
             let gate = decodeGate
-            return MacParakeetDictationSession(
-                engineID: CohereModelCatalog.engineID,
+            return MacLiveCohereDictationSession(
                 variant: variant,
                 onEnd: { ledger.release(variant) }
-            ) { samples in
+            ) { samples, includeTiming in
                 do {
                     return try await gate.run {
                         let out = try await store.transcribeDictationWindow(
                             samples: samples,
                             locale: locale,
                             variant: variant,
-                            includeTiming: false
+                            includeTiming: includeTiming
                         )
-                        return out.text
+                        return LiveTranscriptionDecodeResult(text: out.text, words: out.words)
                     }
                 } catch {
                     throw Self.mapError(error)
@@ -1174,6 +1173,181 @@ private final class MacDictationStreamConverter {
         }
         guard error == nil, status != .error, output.frameLength > 0 else { return nil }
         return output
+    }
+}
+
+// MARK: - Live Cohere 2.0 Nano dictation session (`LiveTranscriptionSession`, 15 s cap)
+
+/// Live-streaming dictation session powered by `LiveTranscriptionSession(configuration: .cohereNano)`:
+/// emits non-timestamped rolling partials every 0.3 s (inside Nano's fast 5 s / 15 s ANE shapes),
+/// commits utterances at 1.0 s silence (retaining trailing silence) or at 15.0 s nonstop speech
+/// using 2.0 s word-boundary holdback via `CohereTimingHeads`, and returns the stitched transcript
+/// on `finish()`.
+final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unchecked Sendable {
+    typealias Decode = @Sendable (_ samples: [Float], _ includeTiming: Bool) async throws -> LiveTranscriptionDecodeResult
+
+    private final class Shared: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock(uncheckedState: (
+            cancelled: false,
+            closed: false,
+            ended: false,
+            totalSamples: 0,
+            committed: [String](),
+            partial: ""
+        ))
+        private let onEnd: (@Sendable () -> Void)?
+        init(onEnd: (@Sendable () -> Void)?) { self.onEnd = onEnd }
+
+        var isCancelled: Bool { lock.withLockUnchecked { $0.cancelled } }
+
+        func markAppended(_ count: Int) -> Bool {
+            lock.withLockUnchecked { state in
+                guard !state.closed, !state.cancelled else { return false }
+                state.totalSamples += count
+                return true
+            }
+        }
+
+        func markClosed() -> (wasClosed: Bool, totalSamples: Int) {
+            lock.withLockUnchecked { state in
+                let prev = state.closed
+                state.closed = true
+                return (prev, state.totalSamples)
+            }
+        }
+
+        func cancel() {
+            lock.withLockUnchecked { state in
+                state.cancelled = true
+                state.closed = true
+            }
+        }
+
+        func applyEvent(_ event: LiveTranscriptionEvent) -> String? {
+            lock.withLockUnchecked { state in
+                guard !state.cancelled else { return nil }
+                switch event {
+                case .partial(let text, _):
+                    state.partial = text
+                case .final(let text, _, _, _):
+                    if !text.isEmpty { state.committed.append(text) }
+                    state.partial = ""
+                }
+                let parts = state.committed + (state.partial.isEmpty ? [] : [state.partial])
+                return LiveTranscriptionSession.joinSegments(parts)
+            }
+        }
+
+        func end() {
+            let first = lock.withLockUnchecked { state -> Bool in
+                defer { state.ended = true }
+                return !state.ended
+            }
+            if first { onEnd?() }
+        }
+    }
+
+    let partials: AsyncStream<String>?
+    let variant: String
+    private let partialsContinuation: AsyncStream<String>.Continuation
+    private let pcmContinuation: AsyncStream<[Float]>.Continuation
+    private let worker: Task<Error?, Never>
+    private let session: LiveTranscriptionSession
+    private let shared: Shared
+
+    init(
+        variant: String,
+        onEnd: (@Sendable () -> Void)? = nil,
+        decode: @escaping Decode
+    ) {
+        self.variant = variant
+        let (partials, partialsContinuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.partials = partials
+        self.partialsContinuation = partialsContinuation
+
+        let shared = Shared(onEnd: onEnd)
+        self.shared = shared
+
+        let liveSession = LiveTranscriptionSession(configuration: .cohereNanoDictation, decoder: decode) { event in
+            if let preview = shared.applyEvent(event), !preview.isEmpty {
+                partialsContinuation.yield(preview)
+            }
+        }
+        self.session = liveSession
+
+        let (pcmStream, pcmContinuation) = AsyncStream<[Float]>.makeStream()
+        self.pcmContinuation = pcmContinuation
+
+        self.worker = Task.detached(priority: .userInitiated) {
+            var failure: Error?
+            for await chunk in pcmStream {
+                guard !shared.isCancelled, !Task.isCancelled, failure == nil else { continue }
+                do {
+                    try await liveSession.append(samples: chunk)
+                } catch {
+                    failure = error
+                }
+            }
+            return failure
+        }
+    }
+
+    deinit {
+        shared.cancel()
+        pcmContinuation.finish()
+        worker.cancel()
+        partialsContinuation.finish()
+        shared.end()
+    }
+
+    func append(_ samples: [Float]) {
+        guard !samples.isEmpty, shared.markAppended(samples.count) else { return }
+        pcmContinuation.yield(samples)
+    }
+
+    func finish() async throws -> MacDictationTranscription {
+        let start = ContinuousClock.now
+        let (wasClosed, totalSamples) = shared.markClosed()
+        guard !wasClosed else {
+            throw shared.isCancelled ? CancellationError() : MacDictationTranscriber.TranscriberError.failed("Dictation already finished")
+        }
+        pcmContinuation.finish()
+        let streamError = await worker.value
+        if shared.isCancelled {
+            partialsContinuation.finish()
+            shared.end()
+            throw CancellationError()
+        }
+        if let streamError {
+            partialsContinuation.finish()
+            shared.end()
+            throw streamError
+        }
+        do {
+            let summary = try await session.finish()
+            partialsContinuation.finish()
+            shared.end()
+            if shared.isCancelled { throw CancellationError() }
+            return MacDictationTranscription(
+                rawText: summary.fullText.trimmingCharacters(in: .whitespacesAndNewlines),
+                engineID: CohereModelCatalog.engineID,
+                model: variant,
+                audioDurationMs: Int((Double(totalSamples) / 16.0).rounded()),
+                finishMs: MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
+            )
+        } catch {
+            partialsContinuation.finish()
+            shared.end()
+            throw error
+        }
+    }
+
+    func cancel() {
+        shared.cancel()
+        pcmContinuation.finish()
+        worker.cancel()
+        partialsContinuation.finish()
+        shared.end()
     }
 }
 #endif

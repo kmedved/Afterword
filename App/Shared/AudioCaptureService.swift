@@ -106,12 +106,21 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
     #endif
 
     var onClipFinalized: ((CapturedClip) async throws -> Void)?
+    #if os(macOS)
+    /// Optional read-only 16 kHz mono Float32 PCM observer for opt-in live transcription while
+    /// recording on Mac. When set, capture uses `.avAudioEngineADTS` first (still writing the exact
+    /// same crash-safe ADTS `.aac` archive untouched).
+    var livePCMObserver: (@Sendable ([Float]) -> Void)?
+    #endif
 
-    private static var preferredBackends: [CaptureBackend] {
+    private var effectivePreferredBackends: [CaptureBackend] {
         #if os(macOS)
-        [.avAudioRecorderADTS, .avAudioEngineADTS, .avAudioRecorderCBRCAF]
+        if livePCMObserver != nil {
+            return [.avAudioEngineADTS, .avAudioRecorderADTS, .avAudioRecorderCBRCAF]
+        }
+        return [.avAudioRecorderADTS, .avAudioEngineADTS, .avAudioRecorderCBRCAF]
         #else
-        [.avAudioEngineADTS, .avAudioRecorderCBRCAF]
+        return [.avAudioEngineADTS, .avAudioRecorderCBRCAF]
         #endif
     }
 
@@ -210,7 +219,7 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
             // Write draft metadata before audio starts so a crash in the first moments still recovers
             // `continuationOf` and the true start time.
-            let firstBackend = Self.preferredBackends[0]
+            let firstBackend = effectivePreferredBackends[0]
             var metadata = DraftMetadata(
                 id: id,
                 createdAt: Date(),
@@ -386,7 +395,7 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
     }
 
     private func startNextAvailableBackend(in directory: URL) throws -> (backend: CaptureBackend, filename: String) {
-        let candidates = Self.preferredBackends.filter { !triedBackends.contains($0) }
+        let candidates = effectivePreferredBackends.filter { !triedBackends.contains($0) }
         var lastBackendError: Error = CaptureServiceError.noAudioInputAvailable
 
         for backend in candidates {
@@ -462,7 +471,12 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
             commonFormat: .pcmFormatFloat32,
             interleaved: false
         )
-        let writer = EngineAudioWriter(file: file, log: log)
+        #if os(macOS)
+        let observer = livePCMObserver
+        #else
+        let observer: (@Sendable ([Float]) -> Void)? = nil
+        #endif
+        let writer = EngineAudioWriter(file: file, livePCMObserver: observer, log: log)
         writer.installTap(on: inputNode)
 
         do {
@@ -1067,17 +1081,24 @@ private final class EngineAudioWriter: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.kmedved.afterword.capture.writer", qos: .userInitiated)
     private let targetFormat: AVAudioFormat
+    private let livePCMObserver: (@Sendable ([Float]) -> Void)?
+    private let liveTargetFormat: AVAudioFormat?
     private let log: AppLog
     private let metricsLock = OSAllocatedUnfairLock(initialState: Metrics())
 
     // Guarded strictly by `queue`.
     private var file: AVAudioFile?
     private var converter: AVAudioConverter?
+    private var liveConverter: AVAudioConverter?
     private var isClosed = false
 
-    init(file: AVAudioFile, log: AppLog) {
+    init(file: AVAudioFile, livePCMObserver: (@Sendable ([Float]) -> Void)? = nil, log: AppLog) {
         self.file = file
         self.targetFormat = file.processingFormat
+        self.livePCMObserver = livePCMObserver
+        self.liveTargetFormat = livePCMObserver == nil
+            ? nil
+            : AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
         self.log = log
     }
 
@@ -1146,6 +1167,7 @@ private final class EngineAudioWriter: @unchecked Sendable {
             recordWriteError("Could not mix a \(rawBuffer.format.channelCount)-channel input buffer down to mono")
             return
         }
+        forwardLivePCMIfNeeded(buffer)
 
         do {
             let inputFormat = buffer.format
@@ -1258,6 +1280,46 @@ private final class EngineAudioWriter: @unchecked Sendable {
         file?.close()
         self.file = nil
         self.converter = nil
+        self.liveConverter = nil
+    }
+
+    private func forwardLivePCMIfNeeded(_ buffer: AVAudioPCMBuffer) {
+        guard let livePCMObserver, let liveTargetFormat else { return }
+        let inputFormat = buffer.format
+        if inputFormat.sampleRate == liveTargetFormat.sampleRate,
+           inputFormat.channelCount == liveTargetFormat.channelCount,
+           inputFormat.commonFormat == liveTargetFormat.commonFormat,
+           !inputFormat.isInterleaved,
+           let ptr = buffer.floatChannelData?[0], buffer.frameLength > 0 {
+            livePCMObserver(Array(UnsafeBufferPointer(start: ptr, count: Int(buffer.frameLength))))
+            return
+        }
+        let activeLiveConverter: AVAudioConverter
+        if let existing = liveConverter, existing.inputFormat == inputFormat {
+            activeLiveConverter = existing
+        } else {
+            guard let created = AVAudioConverter(from: inputFormat, to: liveTargetFormat) else { return }
+            created.downmix = true
+            liveConverter = created
+            activeLiveConverter = created
+        }
+        let ratio = liveTargetFormat.sampleRate / max(1.0, inputFormat.sampleRate)
+        let capacity = max(128, AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 128)
+        guard let converted = AVAudioPCMBuffer(pcmFormat: liveTargetFormat, frameCapacity: capacity) else { return }
+        var didProvide = false
+        var convertError: NSError?
+        let status = activeLiveConverter.convert(to: converted, error: &convertError) { _, outStatus in
+            if didProvide {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            didProvide = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard convertError == nil, status != .error, converted.frameLength > 0,
+              let ptr = converted.floatChannelData?[0] else { return }
+        livePCMObserver(Array(UnsafeBufferPointer(start: ptr, count: Int(converted.frameLength))))
     }
 
     private func recordWriteError(_ message: String) {

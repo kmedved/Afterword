@@ -421,8 +421,9 @@ private enum MacEngineVerifier {
         let engine: MacDictationEngineChoice
         switch try argumentValue(for: "--dictation-engine", in: args) ?? "parakeet" {
         case "parakeet": engine = .parakeet
+        case "cohere", "cohere-nano", "cohereNano": engine = .cohereNano
         case "apple-speech", "appleSpeech": engine = .appleSpeech
-        case let other: throw VerificationError("Unknown --dictation-engine '\(other)' (parakeet or apple-speech).")
+        case let other: throw VerificationError("Unknown --dictation-engine '\(other)' (parakeet, cohere-nano, or apple-speech).")
         }
         let trailingSilenceMs = try argumentValue(for: "--trailing-silence-ms", in: args).flatMap { Int($0) } ?? 0
         // Release this long before the file ends (still speaking), so the adaptive tail runs.
@@ -437,7 +438,12 @@ private enum MacEngineVerifier {
         let installed = await transcriber.installedParakeetVariants()
         print("[Dictation] Installed Parakeet models: \(installed.sorted().joined(separator: ", "))")
         let computeLabel = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_COMPUTE"] ?? MacDictationTranscriber.defaultCompute.rawValue
-        let label = engine == .parakeet ? "parakeet \(parakeetVariant) [\(computeLabel)]" : "apple-speech"
+        let label: String
+        switch engine {
+        case .parakeet: label = "parakeet \(parakeetVariant) [\(computeLabel)]"
+        case .cohereNano: label = "cohere-2.0-nano (live)"
+        case .appleSpeech: label = "apple-speech"
+        }
 
         var contention: Task<Void, Never>?
         defer { contention?.cancel() }

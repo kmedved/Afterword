@@ -16,6 +16,7 @@ final class AfterwordSettings: ObservableObject {
         static let denoiseBeforeTranscription = "afterword.denoiseBeforeTranscription"
         static let denoiseQuality = "afterword.denoiseQuality"
         static let diarizeDuringTranscription = "afterword.diarizeDuringTranscription"
+        static let liveTranscriptionWhileRecording = "afterword.mac.liveTranscriptionWhileRecording"
     }
 
     private let defaults: UserDefaults
@@ -70,6 +71,11 @@ final class AfterwordSettings: ObservableObject {
         didSet { defaults.set(diarizeDuringTranscription, forKey: Keys.diarizeDuringTranscription) }
     }
 
+    /// Opt-in live transcription while recording on Mac (parallel 16 kHz tap; `.aac` archive untouched).
+    @Published var liveTranscriptionWhileRecording: Bool {
+        didSet { defaults.set(liveTranscriptionWhileRecording, forKey: Keys.liveTranscriptionWhileRecording) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         // Default OFF on fresh Macs so the user explicitly designates one always-on hub (docs/DECISIONS.md).
@@ -112,6 +118,7 @@ final class AfterwordSettings: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.denoiseQuality = (savedDenoiseQuality?.isEmpty == false) ? savedDenoiseQuality! : defaultDenoiseQuality
         self.diarizeDuringTranscription = defaults.bool(forKey: Keys.diarizeDuringTranscription)
+        self.liveTranscriptionWhileRecording = defaults.bool(forKey: Keys.liveTranscriptionWhileRecording)
     }
 
     var effectiveWhisperModelVariant: String {

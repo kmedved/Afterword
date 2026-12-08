@@ -68,6 +68,8 @@ final class AfterwordStore: ObservableObject {
     let loginItem = LoginItemService()
     /// System-wide push-to-talk dictation (never part of the recordings library).
     private(set) var dictation: MacDictationController?
+    /// Opt-in live transcription while recording on Mac (leaves v1's `.aac` archive untouched).
+    private(set) var liveRecordingTranscriber: MacLiveRecordingTranscriber?
     #endif
 
     private var didStart = false
@@ -380,6 +382,16 @@ final class AfterwordStore: ObservableObject {
         #endif
 
         #if os(macOS)
+        let liveTranscriber = MacLiveRecordingTranscriber(
+            cohereModelsRootURL: modelsRoot.appendingPathComponent("Cohere", isDirectory: true),
+            parakeetModelsRootURL: modelsRoot.appendingPathComponent("Parakeet", isDirectory: true),
+            log: log
+        )
+        liveTranscriber.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        liveRecordingTranscriber = liveTranscriber
+
         // Push-to-talk runs from launch (Login Item, library window closed), never from a window's task.
         // Demo runs never install a global hotkey or touch the real dictation history.
         if !Self.isDemoMode {
@@ -567,7 +579,24 @@ final class AfterwordStore: ObservableObject {
         // A real recording always wins the microphone over keyboard dictation.
         dictationSession?.yieldToRecording()
         #endif
-        _ = await capture.startRecording(continuationOf: continuationOf)
+        #if os(macOS)
+        if settings.liveTranscriptionWhileRecording, let liveTranscriber = liveRecordingTranscriber {
+            capture.livePCMObserver = liveTranscriber.startIfAvailable(
+                preferredEngineID: settings.defaultEngineID,
+                parakeetVariant: settings.effectiveParakeetModelVariant,
+                locale: settings.effectiveLocale
+            )
+        } else {
+            capture.livePCMObserver = nil
+        }
+        #endif
+        let started = await capture.startRecording(continuationOf: continuationOf)
+        #if os(macOS)
+        if !started {
+            capture.livePCMObserver = nil
+            liveRecordingTranscriber?.cancel()
+        }
+        #endif
     }
 
     func stopRecording() async {
@@ -596,6 +625,20 @@ final class AfterwordStore: ObservableObject {
             await cloudSync?.recordLocalUploadIntent(id: clip.manifest.id)
         }
         capture.cleanupDraftDirectory(clip.draftDirectoryURL)
+        #if os(macOS)
+        capture.livePCMObserver = nil
+        if let liveTranscriber = liveRecordingTranscriber, liveTranscriber.isActive,
+           let liveTranscript = await liveTranscriber.finishAndBuildTranscript(recordingID: clip.manifest.id) {
+            do {
+                try await repository.saveTranscript(liveTranscript, rejectLowerQualityModel: false)
+                if !DemoSeedService.shouldSeedOnLaunch {
+                    await cloudSync?.markTranscriptCreated(recordingID: clip.manifest.id, engineID: liveTranscript.engine)
+                }
+            } catch {
+                log.warning("Could not save live recording transcript: \(error.localizedDescription)")
+            }
+        }
+        #endif
         await refreshLibrary()
         #if os(macOS)
         transcription?.scheduleDrain()

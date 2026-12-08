@@ -174,6 +174,11 @@ private struct MacTranscriptionSettings: View {
                 Text("Keep on for an always-on Mac that acts as the transcription hub; turn off on laptops. Manual transcription always works on both Mac and iPhone.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                Toggle("Live transcription while recording", isOn: $settings.liveTranscriptionWhileRecording)
+                Text("Streams live text on this Mac using Cohere 2.0 Nano or Parakeet while recording, leaving your archived .aac audio untouched.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section {
