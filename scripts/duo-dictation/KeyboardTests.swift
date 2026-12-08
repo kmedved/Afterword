@@ -1,0 +1,252 @@
+import XCTest
+
+final class KeyboardTests: XCTestCase {
+    private struct Fixture: Decodable {
+        let id: String
+        let reference: String
+        let seconds: Double
+    }
+
+    @MainActor
+    func testDictateIntoAnotherApp() {
+        runDictation(requireInKeyboard: false, sequence: ["quick-message"])
+    }
+
+    @MainActor
+    func testAutomaticFromIdle() {
+        guard prepareAutomatic() else { return }
+        runDictation(requireInKeyboard: true, sequence: ["quick-message", "keyboard-long", "quick-message"])
+    }
+
+    @MainActor
+    func testSilenceInKeyboard() {
+        guard prepareAutomatic() else { return }
+        runDictation(requireInKeyboard: true, sequence: ["silence"])
+    }
+
+    @MainActor
+    private func prepareAutomatic() -> Bool {
+        let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
+        settings.activate()
+        guard settings.navigationBars["Keyboard"].waitForExistence(timeout: 5) else {
+            XCTFail("The Afterword keyboard settings did not open.")
+            return false
+        }
+        let start = settings.buttons["Start"].firstMatch
+        let stop = settings.buttons["Stop"].firstMatch
+        for _ in 0..<2 where !start.isHittable && !stop.isHittable { settings.swipeUp() }
+        guard settings.staticTexts["Automatic (In-Keyboard)"].firstMatch.exists else {
+            XCTFail("Capture Mode was not set to Automatic (In-Keyboard).")
+            return false
+        }
+        if stop.isHittable {
+            let ready = settings.descendants(matching: .any).matching(NSPredicate(
+                format: "label BEGINSWITH 'Warm session: Warm'"
+            )).firstMatch
+            guard ready.exists else {
+                XCTFail("The warm session is busy.")
+                return false
+            }
+            stop.tap()
+        }
+        guard start.waitForExistence(timeout: 5), !stop.exists else {
+            XCTFail("The warm session was still active.")
+            return false
+        }
+        return true
+    }
+
+    @MainActor
+    private func runDictation(requireInKeyboard: Bool, sequence: [String]) {
+        let app = XCUIApplication()
+        app.launch()
+        let field = app.textFields["fixture-input"]
+        guard field.waitForExistence(timeout: 5) else { return fail("The fixture input did not appear.", in: app) }
+        field.tap()
+
+        let dictate = app.buttons.matching(NSPredicate(
+            format: "label == 'Dictate' OR label == 'Open Afterword to dictate'"
+        )).firstMatch
+        let cancel = app.buttons["Cancel dictation"].firstMatch
+        if !dictate.waitForExistence(timeout: 3), !cancel.exists {
+            let globe = app.buttons.matching(NSPredicate(
+                format: "label == 'Next keyboard' OR label == 'Switch Keyboard'"
+            )).firstMatch
+            guard globe.exists else { return fail("The keyboard chooser is unavailable.", in: app) }
+            if let location = keyboardCoordinate(globe, in: app) {
+                location.press(forDuration: 1)
+            } else {
+                globe.press(forDuration: 1)
+            }
+            let afterword = app.descendants(matching: .any).matching(NSPredicate(
+                format: "label == 'Afterword'"
+            )).firstMatch
+            guard afterword.waitForExistence(timeout: 4) else {
+                return fail("Afterword did not appear in the keyboard chooser.", in: app)
+            }
+            afterword.tap()
+        }
+        guard !cancel.exists else { return fail("A dictation was already active before the fixture.", in: app) }
+
+        let fixtures: [Fixture]
+        do {
+            let index = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "index", withExtension: "json"))
+            fixtures = try JSONDecoder().decode([Fixture].self, from: Data(contentsOf: index))
+        } catch {
+            return fail("Could not read the test fixtures. \(error.localizedDescription)", in: app)
+        }
+        for (index, id) in sequence.enumerated() {
+            guard let fixture = fixtures.first(where: { $0.id == id }) else {
+                return fail("Missing fixture \(id).", in: app)
+            }
+            if index > 0 {
+                app.buttons["fixture-clear"].tap()
+                guard text(in: field).isEmpty else { return fail("The fixture field did not clear.", in: app) }
+            }
+            if index == 2 {
+                field.typeText("Draft ")
+                guard words(text(in: field)) == ["draft"] else {
+                    return fail("Typing did not reach the fixture field.", in: app)
+                }
+            }
+            guard record(fixture, index: index + 1, requireInKeyboard: requireInKeyboard,
+                         app: app, field: field, dictate: dictate, cancel: cancel) else { return }
+        }
+    }
+
+    @MainActor
+    private func record(
+        _ fixture: Fixture, index: Int, requireInKeyboard: Bool, app: XCUIApplication,
+        field: XCUIElement, dictate: XCUIElement, cancel: XCUIElement
+    ) -> Bool {
+        let prefix = text(in: field)
+        guard dictate.waitForExistence(timeout: 5) else {
+            fail("The Afterword Dictate key did not appear.", in: app)
+            return false
+        }
+
+        let initialRoute = dictate.label
+        if requireInKeyboard && initialRoute != "Dictate" {
+            fail("Automatic offered to open Afterword with the warm session off.", in: app)
+            return false
+        }
+        defer { if app.state == .runningForeground, cancel.exists { tapKeyboardKey(cancel, in: app) } }
+        tapKeyboardKey(dictate, in: app)
+        if initialRoute == "Open Afterword to dictate" {
+            let afterword = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
+            guard afterword.wait(for: .runningForeground, timeout: 8) else {
+                fail("The warm-session handoff did not open Afterword.", in: app)
+                return false
+            }
+            let microphonePrompt = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+                .alerts.matching(identifier: "kTCCServiceMicrophone-alert").firstMatch
+            if microphonePrompt.waitForExistence(timeout: 3), microphonePrompt.label.contains("Afterword") {
+                microphonePrompt.buttons.matching(identifier: "kTCCServiceMicrophone-allow-button").firstMatch.tap()
+            }
+            app.activate()
+            if !app.buttons["Cancel dictation"].exists { field.tap() }
+        }
+        let done = app.buttons["Done"].firstMatch
+        guard cancel.waitForExistence(timeout: 8), done.waitForExistence(timeout: 8), done.isEnabled else {
+            fail("The Afterword dictation panel did not reach recording.", in: app)
+            return false
+        }
+
+        app.buttons["play-\(fixture.id)"].tap()
+        let playback = app.staticTexts["fixture-playback"]
+        let completedLabel = "Finished \(fixture.id) #\(index) via Speaker,"
+        let playbackFinished = NSPredicate(format: "label BEGINSWITH %@", completedLabel)
+        let result = XCTWaiter.wait(
+            for: [XCTNSPredicateExpectation(predicate: playbackFinished, object: playback)], timeout: fixture.seconds + 10
+        )
+        guard result == .completed else {
+            fail("Speaker playback did not complete. \(playback.label)", in: app)
+            return false
+        }
+
+        let finished = ProcessInfo.processInfo.systemUptime
+        tapKeyboardKey(done, in: app)
+        if fixture.id == "silence" {
+            let notice = app.staticTexts["No speech heard"].firstMatch
+            guard notice.waitForExistence(timeout: 5) else {
+                fail("The keyboard did not report silence.", in: app)
+                return false
+            }
+            XCTAssertEqual(text(in: field), prefix)
+            XCTAssertEqual(app.state, .runningForeground)
+            XCTAssertEqual(app.staticTexts["fixture-backgrounds"].label, "Background transitions 0")
+            return true
+        }
+        let inserted = NSPredicate { _, _ in
+            guard let value = field.value as? String else { return false }
+            return !value.isEmpty && value != "Fixture input" && value != prefix
+        }
+        let insertion = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: inserted, object: field)], timeout: 15)
+        guard insertion == .completed else {
+            fail("No text appeared after \(fixture.id). \(playback.label)", in: app)
+            return false
+        }
+
+        let elapsedMs = (ProcessInfo.processInfo.systemUptime - finished) * 1_000
+        guard cancel.waitForNonExistence(timeout: 5) else {
+            fail("The dictation panel did not close after \(fixture.id).", in: app)
+            return false
+        }
+        let output = text(in: field)
+        let reference = prefix.isEmpty ? fixture.reference : "\(prefix) \(fixture.reference)"
+        let attachment = XCTAttachment(string: "Initial route: \(initialRoute)\n\(playback.label)\nReference: \(reference)\nField: \(output)\nStop to observed insertion: \(Int(elapsedMs)) ms")
+        attachment.name = "Keyboard fixture \(index) \(fixture.id)"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTAssertEqual(words(output), words(reference))
+        XCTAssertEqual(app.state, .runningForeground)
+        if requireInKeyboard {
+            XCTAssertEqual(app.staticTexts["fixture-backgrounds"].label, "Background transitions 0")
+        }
+        // A recognition mismatch still leaves the field ready for the next fixture.
+        return true
+    }
+
+    @MainActor
+    private func text(in field: XCUIElement) -> String {
+        guard let text = field.value as? String, text != "Fixture input" else { return "" }
+        return text
+    }
+
+    private func words(_ text: String) -> [String] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+
+    @MainActor
+    private func tapKeyboardKey(_ key: XCUIElement, in app: XCUIApplication) {
+        if let location = keyboardCoordinate(key, in: app) {
+            location.tap()
+        } else {
+            key.tap()
+        }
+    }
+
+    @MainActor
+    private func keyboardCoordinate(_ key: XCUIElement, in app: XCUIApplication) -> XCUICoordinate? {
+        let inputView = app.otherElements["inputView"].firstMatch
+        guard inputView.exists else { return nil }
+        // On the unfolded Duo, XCTest reports extension controls in the remote view's coordinates.
+        let frame = inputView.frame
+        let keyFrame = key.frame
+        let center = CGPoint(x: keyFrame.midX, y: keyFrame.midY)
+        guard CGRect(origin: .zero, size: frame.size).contains(center), !frame.contains(center) else { return nil }
+        return app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(
+            dx: frame.minX + center.x - app.frame.minX,
+            dy: frame.minY + center.y - app.frame.minY
+        ))
+    }
+
+    @MainActor
+    private func fail(_ message: String, in app: XCUIApplication) {
+        let attachment = XCTAttachment(string: app.debugDescription)
+        attachment.name = "Fixture accessibility tree"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTFail(message)
+    }
+}
