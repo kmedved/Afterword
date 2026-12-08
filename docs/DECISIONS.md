@@ -256,12 +256,12 @@ Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both;
   - `engine`: whose text it is (`cohere-nano`, a Parakeet variant, `apple-speech`, or `none`).
   - `result`: `text`, `empty` (nothing heard), or `kept` (no engine transcribed it; it's waiting for the next keyboard).
   - `selected`, `fallback` and `reason`: the chosen engine, why it didn't take the dictation, and why nothing did.
-  - `waited`, `audio`, `peakDBFS`, `total`.
+  - `waited`, `audio`, `peakDBFS`, `flush` (Stop until the microphone page hands over its last buffer), `total`.
   - `typing` and `typingReady`: the typing model's state.
   - `pending=retry` and `attempt`: on a retried recording.
   - `footprintMB`, `availableMB`, `limitMB`, `neuralMB`: memory.
 
-  Each Dictate tap logs a `route:` line with the same typing and memory fields. The log also has `assets:` lines (the readiness check), `pending:` lines (a recording kept, retried, replaced or discarded), `engine:` lines (load ordering), and the typing model's own `typing model:` lines.
+  Each Dictate tap logs a `route:` line with the same typing and memory fields. Each dictation that ends with text logs `inserted: how=typed|held stopToField=…s`, timed inside the keyboard from Stop. The log also has `assets:` lines (the readiness check), `pending:` lines (a recording kept, retried, replaced or discarded), `engine:` lines (load ordering), and the typing model's own `typing model:` lines.
 
 ## Spike 0 Decision Gates & Fallbacks
 

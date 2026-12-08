@@ -766,13 +766,21 @@ final class KeyboardViewController: UIInputViewController {
     private func finishLocal(_ outcome: KeyboardLocalDictation.Outcome) {
         switch outcome {
         case .text(let text, let style):
-            if KeyboardDocument.autoInserts(isShown: isShown, started: localJobDocument, current: currentDocument) {
+            let typed = KeyboardDocument.autoInserts(isShown: isShown, started: localJobDocument, current: currentDocument)
+            if typed {
                 host?.insertDictation(text, style: style)
             } else {
                 // Hidden, or now in another (or an unnamed) field: held, and offered as Paste
                 // dictation rather than typed into a field it wasn't meant for.
                 bridge?.setHeldDictation(KeyboardHeldDictation(text: text, document: localJobDocument, style: style))
             }
+            // Stop to the text in the field, timed in the keyboard (never the text itself).
+            KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("inserted:", [
+                "how": typed ? "typed" : "held",
+                "stopToField": localDictation?.lastStoppedAt.map {
+                    KeyboardDiagnosticsLine.seconds(KeyboardLocalDictation.seconds($0.duration(to: .now)))
+                },
+            ]))
             setPhase(.idle)
         case .nothingHeard:
             showFailure("No speech heard")

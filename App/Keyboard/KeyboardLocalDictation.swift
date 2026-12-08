@@ -81,6 +81,8 @@ final class KeyboardLocalDictation {
     private var isFinishing = false
     /// The loudest sample this dictation captured (0...1), for the diagnostics log.
     private var capturePeak: Float = 0
+    /// When Stop was tapped for the latest dictation (its Stop-to-field time in the log).
+    private(set) var lastStoppedAt: ContinuousClock.Instant?
 
     init(hostView: UIView) {
         self.hostView = hostView
@@ -169,6 +171,7 @@ final class KeyboardLocalDictation {
         durationLimit?.cancel()
         durationLimit = nil
         phase = .transcribing
+        lastStoppedAt = .now
         capture?.stop()
         // A page that never answers (its process ended) still finishes.
         retainedThroughFlush = self
@@ -308,7 +311,9 @@ final class KeyboardLocalDictation {
         let bridge = heldDictationBridge() ?? retainedBridge
         retainedBridge = nil
         let document = jobDocument
-        let context = KeyboardTranscriptionContext(peak: capturePeak, typingState: typingModelState())
+        // Stop to the page's last buffer (the 1.5 s fallback when the page never answers).
+        let flush = lastStoppedAt.map { Self.seconds($0.duration(to: .now)) }
+        let context = KeyboardTranscriptionContext(peak: capturePeak, typingState: typingModelState(), flush: flush)
         // Saved before anything else: if no engine can transcribe it now, or iOS ends the
         // keyboard mid-way, the next keyboard transcribes it.
         let record = KeyboardPendingRecording(fileName: url.lastPathComponent, document: document, style: style, seconds: pcm.duration)
@@ -422,6 +427,7 @@ final class KeyboardLocalDictation {
             ("waited", trace.waited.map { KeyboardDiagnosticsLine.seconds(Self.seconds($0)) }),
             ("audio", KeyboardDiagnosticsLine.seconds(record.seconds, places: 1)),
             ("peakDBFS", retry ? nil : context.peakDBFS),
+            ("flush", context.flush.map { KeyboardDiagnosticsLine.seconds($0) }),
             ("total", KeyboardDiagnosticsLine.seconds(Self.seconds(started.duration(to: .now)))),
             ("typing", context.typingState),
             ("typingReady", context.typingState == "loaded" ? "true" : "false"),
@@ -531,10 +537,13 @@ struct KeyboardTranscriptionContext: Sendable {
     /// The loudest sample in dBFS ("-23"), nil when unknown (a retried recording).
     let peakDBFS: String?
     let typingState: String
+    /// Seconds from Stop until the page handed over its last buffer, nil when unknown.
+    let flush: Double?
 
-    init(peak: Float?, typingState: String) {
+    init(peak: Float?, typingState: String, flush: Double? = nil) {
         peakDBFS = peak.map { String(format: "%.0f", 20 * log10(max($0, 0.000_01))) }
         self.typingState = typingState
+        self.flush = flush
     }
 }
 
