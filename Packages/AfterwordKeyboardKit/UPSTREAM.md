@@ -48,6 +48,15 @@ Keep these when merging Hex again (they are small edits inside upstream files):
 - `KeyboardNeuralLM.yieldForDictation` returns whether it stepped aside, and
   `waitForQueuedWork(timeout:)` lets the host wait (at most 50 ms) for the release before
   in-keyboard dictation's memory check.
+- `UITextDocumentProxy.safeDocumentIdentifier` (in `Engine/FullKeyboardEngine+HostText.swift`):
+  reads `documentIdentifier` through Objective-C `perform(_:)` so a `nil` return from UIKit
+  during `viewDidLoad()` (observed on physical iOS 27.3 / iPhone Duo) returns `nil` instead of
+  trapping in `UUID._unconditionallyBridgeFromObjectiveC(_:)`.
+- `FullKeyboardView.applyRecordingPanelLayout(_:)` and reveal-mask cleanup on open completion
+  (in `View/FullKeyboardView.swift` and `View/FullKeyboardView+Recording.swift`): syncs the
+  recording panel's `metrics`, `horizontalInset`, `sideKeyWidth`, and split `column` before the
+  initial `layoutIfNeeded()` and `beginReveal`, and clears the reveal mask once open so a
+  mid-recording Duo fold/unfold never clips the waveform.
 
 ## Syncing again
 

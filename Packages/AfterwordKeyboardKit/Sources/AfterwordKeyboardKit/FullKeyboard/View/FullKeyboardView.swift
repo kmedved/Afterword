@@ -717,12 +717,7 @@ final class FullKeyboardView: UIView {
         layoutClipboard()
 
         if let panel = recordingPanel {
-            panel.frame = recordingPanelFrame
-            panel.horizontalInset = layout.horizontalInset
-            panel.metrics = layout.metrics
-            panel.sideKeyWidth = layout.modifierWidth
-            panel.dictateOnLeading = layout.dictateOnLeading
-            panel.column = layout.isSplit ? layout.liveColumn : nil
+            applyRecordingPanelLayout(panel)
         }
         if let menu = styleMenu, let dictate = layout.key(.dictate) {
             menu.frame = bounds
@@ -943,11 +938,21 @@ final class FullKeyboardView: UIView {
             guard let self else { return }
             self.model.onStyleSelected?(self.model.style.next)
         }
-        panel.dictateOnLeading = engine.layout.dictateOnLeading
+        applyRecordingPanelLayout(panel)
         insertSubview(panel, belowSubview: callout)
         recordingPanel = panel
         setNeedsLayout()
         return panel
+    }
+
+    func applyRecordingPanelLayout(_ panel: DictateRecordingPanel) {
+        let layout = engine.layout
+        panel.frame = recordingPanelFrame
+        panel.horizontalInset = layout.horizontalInset
+        panel.metrics = layout.metrics
+        panel.sideKeyWidth = layout.modifierWidth
+        panel.dictateOnLeading = layout.dictateOnLeading
+        panel.column = layout.isSplit ? layout.liveColumn : nil
     }
 
     private func engineChanged() {

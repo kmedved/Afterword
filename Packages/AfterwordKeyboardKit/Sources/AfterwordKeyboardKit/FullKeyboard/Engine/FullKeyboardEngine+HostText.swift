@@ -36,6 +36,18 @@ extension KeyboardTextTarget {
     func adjustTextPosition(byCharacterOffset offset: Int) {}
 }
 
+public extension UITextDocumentProxy {
+    /// Reads `documentIdentifier` without trapping when UIKit's Objective-C proxy returns `nil`
+    /// despite its nonnull header annotation (observed on iOS 27.3 during `viewDidLoad()`, where
+    /// direct `.documentIdentifier` access calls `UUID._unconditionallyBridgeFromObjectiveC(nil)`).
+    @MainActor
+    var safeDocumentIdentifier: UUID? {
+        let selector = #selector(getter: UITextDocumentProxy.documentIdentifier)
+        guard responds(to: selector) else { return nil }
+        return perform(selector)?.takeUnretainedValue() as? UUID
+    }
+}
+
 @MainActor
 final class DocumentProxyTextTarget: KeyboardTextTarget {
     let proxy: () -> UITextDocumentProxy?
@@ -55,10 +67,7 @@ final class DocumentProxyTextTarget: KeyboardTextTarget {
     var textContentType: UITextContentType? { proxy()?.textContentType ?? nil }
     var isSecureTextEntry: Bool? { proxy()?.isSecureTextEntry }
     var selectedText: String? { proxy()?.selectedText }
-    var documentIdentifier: UUID? {
-        guard let proxy = proxy() else { return nil }
-        return proxy.documentIdentifier
-    }
+    var documentIdentifier: UUID? { proxy()?.safeDocumentIdentifier }
     func insertText(_ text: String) { proxy()?.insertText(text) }
     func deleteBackward() { proxy()?.deleteBackward() }
     func adjustTextPosition(byCharacterOffset offset: Int) { proxy()?.adjustTextPosition(byCharacterOffset: offset) }

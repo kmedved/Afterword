@@ -1,4 +1,5 @@
 import Foundation
+import ObjectiveC.runtime
 import AfterwordCore
 @testable import AfterwordKeyboardKit
 import Testing
@@ -258,6 +259,7 @@ struct KeyboardSimulatorFlowTests {
         model.hasFullAccess = true
         model.canDictateInKeyboard = true
         let host = AfterwordKeyboardHost(buffer: buffer, model: model)
+        host.keyboard.orientationOverride = .portrait
         host.prepareForField()
 
         let height = max(host.preferredHeight, 260)
@@ -386,4 +388,113 @@ struct KeyboardSimulatorFlowTests {
         layout(darkHost, in: darkWindow)
         saveSnapshot("08-qwerty-dark", view: darkHost.view)
     }
+
+    @Test("Nil Objective-C UITextDocumentProxy.documentIdentifier does not trap in viewDidLoad / configureForField")
+    func nilObjCDocumentIdentifierDoesNotTrap() {
+        let proxy = NilReturningDocumentProxy()
+        proxy.rawDocumentIdentifier = nil
+
+        // Exact path from physical iOS 27.3 crash logs: FullKeyboardView.init -> configureForField()
+        // -> DocumentProxyTextTarget.documentIdentifier.
+        #expect(proxy.safeDocumentIdentifier == nil)
+        let target = DocumentProxyTextTarget { proxy }
+        #expect(target.documentIdentifier == nil)
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: target)
+        #expect(keyboard.engine.activeDocumentIdentifier == nil)
+
+        // Once UIKit attaches a real document UUID, safeDocumentIdentifier returns it cleanly.
+        let attached = UUID()
+        proxy.rawDocumentIdentifier = attached as NSUUID
+        #expect(proxy.safeDocumentIdentifier == attached)
+        #expect(target.documentIdentifier == attached)
+        keyboard.textDidChange()
+        #expect(keyboard.engine.activeDocumentIdentifier == attached)
+    }
+
+    @Test("iPhone Duo postures lay out DictateRecordingPanel with split column and metrics on first reveal")
+    func duoRecordingPanelFirstFrameLayout() throws {
+        let cases: [(posture: KeyboardPosture, width: CGFloat, windowInset: CGFloat, joins: Bool, expectsSplit: Bool)] = [
+            (.cover, 450, 8, false, false),
+            (.unfoldedWide, 801, 75, false, true),
+            (.unfoldedWide, 801, 75, true, false),
+            (.unfoldedTall, 653, 8, false, false),
+        ]
+
+        for entry in cases {
+            let buffer = KeyboardTextBuffer()
+            let model = KeyboardDictationModel()
+            model.hasFullAccess = true
+            model.canDictateInKeyboard = true
+            let keyboard = FullKeyboardView(model: model, target: buffer)
+            keyboard.orientationOverride = .portrait
+            keyboard.engine.performBatchUpdates {
+                keyboard.engine.posture = entry.posture
+                keyboard.engine.windowInset = entry.windowInset
+                keyboard.engine.joinsUnfoldedKeyboard = entry.joins
+                keyboard.engine.width = entry.width
+            }
+            let height = keyboard.preferredHeight
+            keyboard.frame = CGRect(x: 0, y: 0, width: entry.width, height: height)
+            keyboard.setNeedsLayout()
+            keyboard.layoutIfNeeded()
+
+            let dictate = try #require(keyboard.engine.layout.key(.dictate), "Dictate key missing for \(entry.posture)")
+            #expect(dictate.row < 0)
+            #expect(dictate.frame.width > 0 && dictate.frame.height > 0)
+            #expect(keyboard.engine.layout.isSplit == entry.expectsSplit)
+
+            // Trigger recording WITHOUT an extra layoutSubviews pass on FullKeyboardView:
+            // panel must already have the posture's metrics and split column on frame 1.
+            keyboard.setRecording(true)
+            let panel = try #require(keyboard.recordingPanel, "recordingPanel missing for \(entry.posture)")
+            #expect(!panel.isHidden)
+            #expect(panel.metrics == keyboard.engine.layout.metrics)
+            #expect(panel.column == (entry.expectsSplit ? keyboard.engine.layout.liveColumn : nil))
+            #expect(panel.wellFrame.width > 100 && panel.wellFrame.height >= 24)
+            #expect(panel.wellFrame.minY >= 0 && panel.wellFrame.maxY <= panel.bounds.height + 0.5)
+            if entry.expectsSplit {
+                let col = keyboard.engine.layout.liveColumn
+                #expect(panel.wellFrame.minX >= col.lowerBound - 0.5)
+                #expect(panel.wellFrame.maxX <= col.upperBound + 0.5)
+            }
+        }
+    }
+}
+
+/// Test double whose Objective-C `-[UITextDocumentProxy documentIdentifier]` getter returns `nil`
+/// when `rawDocumentIdentifier` is `nil`, reproducing iOS 27.3's pre-attachment proxy behavior.
+@MainActor
+private final class NilReturningDocumentProxy: NSObject, UITextDocumentProxy {
+    private static let installedObjCGetter: Void = {
+        let block: @convention(block) (AnyObject) -> NSUUID? = { obj in
+            (obj as? NilReturningDocumentProxy)?.rawDocumentIdentifier
+        }
+        let imp = imp_implementationWithBlock(block)
+        class_replaceMethod(
+            NilReturningDocumentProxy.self,
+            #selector(getter: UITextDocumentProxy.documentIdentifier),
+            imp,
+            "@@:"
+        )
+    }()
+
+    nonisolated(unsafe) var rawDocumentIdentifier: NSUUID?
+
+    override init() {
+        _ = Self.installedObjCGetter
+        super.init()
+    }
+
+    var documentContextBeforeInput: String? { nil }
+    var documentContextAfterInput: String? { nil }
+    var selectedText: String? { nil }
+    var documentInputMode: UITextInputMode? { nil }
+    var documentIdentifier: UUID { UUID() }
+    var hasText: Bool { false }
+
+    func adjustTextPosition(byCharacterOffset offset: Int) {}
+    func setMarkedText(_ markedText: String, selectedRange: NSRange) {}
+    func unmarkText() {}
+    func insertText(_ text: String) {}
+    func deleteBackward() {}
 }

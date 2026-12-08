@@ -63,7 +63,7 @@ final class KeyboardViewController: UIInputViewController {
         return cachedBridge
     }
 
-    private var currentDocument: UUID? { textDocumentProxy.documentIdentifier }
+    private var currentDocument: UUID? { textDocumentProxy.safeDocumentIdentifier }
 
     // MARK: - Lifecycle
 

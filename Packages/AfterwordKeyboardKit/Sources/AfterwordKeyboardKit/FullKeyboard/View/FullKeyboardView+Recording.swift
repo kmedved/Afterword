@@ -22,7 +22,7 @@ extension FullKeyboardView {
             hideUndo()
             let panel = recordingPanel ?? makeRecordingPanel()
             panel.palette = palette
-            panel.frame = recordingPanelFrame
+            applyRecordingPanelLayout(panel)
             refreshRecordingPanel()
             panel.isHidden = false
             panel.layoutIfNeeded()
@@ -39,10 +39,13 @@ extension FullKeyboardView {
             }
             StripMotion.animate(StripMotion.grow, fresh: fresh, {
                 self.placeReveal(open: true, panel: panel)
-            }, completion: { [weak self] _ in
+            }, completion: { [weak self, weak panel] finished in
                 // Masked away, the words would still take touches.
                 guard let self, self.showsRecording else { return }
                 self.stripView.isHidden = true
+                if finished, let panel, panel === self.recordingPanel {
+                    self.endReveal(panel)
+                }
             })
             StripMotion.animate(StripMotion.settle, fresh: fresh) { panel.setControls(shown: true) }
             StripMotion.animate(StripMotion.settleExit, {
