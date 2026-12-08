@@ -124,6 +124,64 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 
 ---
 
+## 8. Candidate Engine: Cohere Transcribe 2 and 2.0 Nano (Evaluated 2026-12-07, Recommended via Direct 8-Bit Core ML)
+
+**Status:** Recommended as a fourth in-process Mac engine (`cohere`) backed by **`FluidVoice-Labs`'s Apache 2.0 8-bit Core ML exports** (precomputed `CohereCrossKV` + native 10 ms `CohereTimingHeads`, zero FluidAudio dependency bump); not wired in yet (sequence after Mac dictation v2.1 Gate G1 and Phase 2 coding accuracy). Parakeet / Fluid Speech Pro stays the Mac Studio dictation default.
+
+**What it is:** Cohere Transcribe 2 (2B) and 2.0 Nano (450M), Apache 2.0, released 2026-12-07. FastConformer encoder + GQA autoregressive decoder, 35 s window, 14 languages (en fr de it es pt el nl pl zh ja ko vi ar), automatic language detection, `verbatim` / `clean` transcript modes, native 10 ms alignment heads, no prompting or custom vocabulary, no diarization. Two Core ML distributions were evaluated head-to-head on M5 Max alongside `Fluid Speech Pro`, `Parakeet TDT v3`, and `Whisper Large v3 Turbo`:
+- **FluidAudio (`main`, PR #1234, unreleased — Afterword pins `0.18.5`):** `FluidInference/cohere-transcribe-2.0-nano-coreml` (`q8/`, ~530 MB) and `FluidInference/cohere-transcribe-2.0-coreml` (`f16/` only, ~4.3 GB). Fixed 35 s window, 256-slot KV cache, recomputes cross-K/V every decode step, **no alignment heads / no timestamps**, no `Task.checkCancellation()` inside `CoherePipeline`.
+- **FluidVoice-Labs (Apache 2.0, same publisher as `Fluid Speech Pro`, with `SHA256SUMS`):** `FluidVoice-Labs/cohere-transcribe-2.0-nano-coreml-8bit` (**508 MB**, ANE, 3 enumerated windows `5 s` / `15 s` / `35 s`) and `FluidVoice-Labs/cohere-transcribe-2.0-coreml-8bit` (**2.1 GB**, GPU, `35 s`). Both use 8-bit LUT quantization per 16 rows, precomputed `CohereCrossKV`, 352-slot KV cache, and FP32 CPU `CohereTimingHeads` (`ctc_logits` + 10 ms `boundary_logits`).
+
+**1. LibriSpeech head-to-head on M5 Max (same harness and WER normalizer; "long" = 6 whole chapters per subset, 85–516 s each):**
+
+| Benchmark (WER %) | FV 2B 8-bit (GPU) | FA 2B FP16 (ANE) | FV Nano 8-bit (ANE) | FA Nano q8 (ANE) | Fluid Speech Pro | Parakeet TDT v3 | Whisper Large v3 Turbo |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| test-clean short (400) | **1.72** | — | 1.91 | **1.90** | 2.06 | 2.35 | 2.51 |
+| test-other short (400) | **2.71** | **2.71** | 3.45 | 3.41 | 3.61 | 3.76 | 4.31 |
+| test-clean long (989 s) | **1.60** (VAD 20 s) / 1.90 | **1.60** (VAD) / 1.87 | **2.17** (VAD 20 s) / 2.70 | 2.17 (VAD 20 s) / 2.36 (30 s) | 2.48 | 2.97 | 2.97 |
+| test-other long (1,472 s) | **2.12** (VAD 20 s) / 2.35 | 2.33 / 2.43 (VAD) | 2.53 (VAD 20 s) / 2.66 | 2.40 (30 s) / 2.58 (20 s) | 3.36 | 3.77 | 2.76 |
+
+**2. Throughput, short-clip latency, and memory (M5 Max idle, `test-clean-short` buckets p50 / p95 ms):**
+
+| Engine | Long RTFx (min/hr) | `<5 s` | `5–10 s` | `10–20 s` | `>=20 s` | Peak RAM | Download |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Fluid Speech Pro** | 308–395× (~0.2) | **35 / 39** | **43 / 49** | **57 / 94** | **88 / 107** | 85–149 MB | ~650 MB |
+| **FV Nano 8-bit (ANE)** | **110–117× (~0.5)** *(87–88× VAD+tim)* | **60 / 83** | **95 / 132** | **139 / 213** | **225 / 283** | 231–403 MB | **508 MB** |
+| **FA Nano q8 (ANE)** | 45–71× (~1.0) | 95 / 118 | 140 / 171 | 215 / 281 | 285 / 366 | 66–160 MB | ~530 MB |
+| **FV 2B 8-bit (GPU)** | **29–33× (~2.0)** *(incl. timing)* | 229 / 313 | 338 / 475 | 531 / 735 | 653 / 957 | 4.3–5.3 GB | **2.1 GB** |
+| **FA 2B FP16 (ANE)** | 8.6–11.5× (~5–7) | — | — | — | 789 / 2935 *(other)* | 209–262 MB | ~4.3 GB |
+| **Whisper Large v3 Turbo** | 20–24× (~2.5–3) | 609 / 755 | 733 / 933 | 943 / 1183 | 1156 / 1356 | 245–619 MB | ~1.5 GB |
+
+*(Adding `CohereTimingHeads` to `FV Nano` adds ~15–50 ms on short clips and ~31 ms on a 30 s clip, so dictation skips the timing head while batch recordings enable it.)*
+
+**3. Real-world Afterword mini-suite (noisy 24 kHz ADTS `.aac` + `LocalVQE` 85/15, multi-speaker diarization, technical/ITN, fillers, fast speech):**
+- **Noisy Watch/cafe speech (6–10 dB SNR, 24 kHz ADTS `.aac`):** `Cohere 2B` (both FA FP16 and FV 8-bit identical) achieved **1.75% WER** overall (**0.00%** on both 6 dB clips, raw and `LocalVQE`-denoised), vs. `Fluid Speech Pro` (`5.26%` raw → `4.39%` denoised), `Parakeet TDT v3` (`6.14%`), `Cohere Nano` (`7.02%` raw → `8.77%` denoised), and `Whisper Large v3 Turbo` (`8.77%` raw → `11.40%` denoised).
+- **Silence / noise hallucination:** All Cohere and Parakeet builds emitted empty text on 30 s digital silence, `-45 dBFS` room tone, and `-30 dBFS` fan noise; `Whisper Large v3 Turbo` hallucinated `"Thank you."` on both silence and room tone plus a stray `"."` on trailing noise.
+- **Multi-speaker diarization alignment (`OfflineDiarizerManager` + `SpeakerAlignment`):**
+  - **Pause-chunked FluidAudio Cohere collapsed:** greedy Silero VAD chunking (20 s or 30 s cap) merged consecutive speakers across gaps and dropped speaker attribution to **51.8%–52.7% (`1/6–2/6` turns)** on normal 0.70 s-gap dialogue and **53.8% (`1/8` turns)** on rapid 0.15 s-gap dialogue.
+  - **Native `CohereTimingHeads` (FV 8-bit + CTC Viterbi + 10 ms boundary refinement) fully solved it:** **100.0% (`6/6` turns)** on normal dialogue (`0.00%` WER for 2B) and **98.8% (`8/8` turns)** on rapid 0.15 s dialogue — matching `Fluid Speech Pro` (`100.0%` / `98.7%`) and `Whisper Large v3 Turbo` (`100.0%` / `98.7%`).
+- **Modern technical / AI-coding & ITN (unassisted, no custom dictionary):** `Cohere 2B` led at **17.81% WER (14/22 exact-case terms)** — nailing `PostgreSQL`, `FastAPI`, `HTTP 200`, `v0.18.5`, `WhisperKit`, `Parakeet`, `CloudKit`, `$1,250.50`, `December 7, 2026` — ahead of `Cohere Nano` (`20.55%`, 13/22), `Whisper Turbo` (`27.40%`, 10/22), `Fluid Speech Pro` (`30.14%`, 9/22), and `Parakeet TDT v3` (`49.32%`, 6/22).
+- **Fast continuous speech KV-cache truncation (`315 wpm` nonstop 42.7 s clip):** FluidAudio's 256-slot decoder hit **`cappedWindows = 1`** on 35 s sliding windows (eliminated by `20 s`/`30 s` VAD caps), while `FluidVoice-Labs`'s 352-slot decoder had **`cappedWindows = 0`** across every run (and `9.38%`–`9.82%` WER vs. Parakeet's `18.30%`–`19.20%`). Note: the initial eval harness hardcoded `"cappedWindows": 0` in VAD mode; fixed and re-verified on LibriSpeech long (`0` capped windows across both 20 s and 30 s caps).
+- **Language detection & `clean` mode:** Explicit vs. `auto` matched on English (1.90% on LibriSpeech; 0.00% on 1.2–2.5 s English command clips), though Cohere's model card warns `auto` degrades under 3–4 s on multilingual sets, so pass explicit locale when configured and merge VAD chunks `< 4 s`. `clean` mode strips conversational fillers *and* discourse markers (`"Um, so wait, you know, Captain Lake?"` → `"So wait, Captain Lake?"`; `"Ah, very well"` → `"Very well"`), so recordings should default to `verbatim`.
+- **Critical Core ML runtime lesson:** Long autoregressive `MLModel.prediction` loops inside Swift `async` contexts **must wrap each decode step in `autoreleasepool {}`**, otherwise Core ML E5RT accumulates autoreleased `IOSurface` buffers and throws `Failed to allocate E5 buffer object (3)` after ~8,000 steps.
+
+**Remaining caveats & non-goals:**
+1. **Language coverage differs from Parakeet & Whisper:** 14 languages (adds `zh/ja/ko/ar/vi`, drops `ru/uk/sv/da/fi/cs/hu/ro/bg/hr/sk/sl/et/lv/lt/mt`). Validate locales per model like `ParakeetModelCatalog.supportsLocale`; keep Whisper for the 99-language long tail.
+2. **Memory profile of `FV 2B 8-bit` (GPU):** Peaks at `~4.3–5.3 GB` unified RAM — negligible on the always-on **M5 Max (128 GB)** transcription hub, strictly **Mac-only** (never iPhone).
+3. **iPhone Jetsam untested:** `FV Nano 8-bit` peaked at `231–403 MB` on Mac; defer iPhone support until physically Jetsam-tested on hardware (and never run Cohere inside `Afterword-Keyboard`).
+4. **No custom vocabulary biasing:** Parakeet (`Fluid Speech Pro`) stays the **Mac Studio** dictation default (2× faster on `<5 s` clips + FluidAudio CTC vocabulary boosting in Phase 2).
+
+**Intended shape (when adopted, after Mac dictation Gate G1 & Phase 2):**
+- Separate engine ID `cohere` (`tx-<uuid>-cohere`), `CohereModelCatalog` with `cohere-2.0` (2.1 GB `FluidVoice-Labs` 8-bit GPU) ranked above `cohere-2.0-nano` (508 MB `FluidVoice-Labs` 8-bit ANE) in `TranscriptModelQuality`.
+- **Direct Core ML runner in Afterword** (no FluidAudio bump required; credits *"Built by Cohere, quantized by FluidVoice"* under Apache 2.0 with `LICENSE`/`NOTICE` + `SHA256SUMS` verification in `Application Support/Afterword/Models/Cohere`, `isExcludedFromBackup = true`).
+- **Chunking, cancellation, and word alignment:** Afterword-owned Silero VAD pause-chunker capped at `<= 20 s` (merging `< 4 s` fragments) with cooperative `Task.checkCancellation()`, per-chunk progress, `autoreleasepool` per decode step, and native `CohereTimingHeads` CTC Viterbi + 10 ms boundary alignment feeding `SpeakerAlignment.assignSpeakers(to: [TimedTextPiece], turns:)` directly.
+- **`Cohere Transcribe 2 (2B)`:** Top-accuracy opt-in batch engine on the always-on **M5 Max** compute hub (runs on GPU, 29–33× RT, ~2 min/hr, zero ANE contention).
+- **`Cohere 2.0 Nano`:** Opt-in Mac recording engine (~110× RT) and explicit opt-in dictation choice (never silent fallback; Parakeet remains Mac Studio dictation default). Defer iPhone until physically tested.
+
+*(Harness, real-world audio suite, and raw JSONL results were generated in `/tmp/afterword-cohere-eval`, outside the repo.)*
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |
