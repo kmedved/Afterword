@@ -23,10 +23,12 @@ struct MacDictationTarget: @unchecked Sendable {
     /// Up to `contextLength` characters around the cursor (never from secure fields).
     var textBefore: String?
     var textAfter: String?
+    /// Currently selected text when non-empty (for Select-to-Rewrite Edit Mode; never from secure fields).
+    var selectedText: String?
 
     static let unknown = MacDictationTarget(
         appBundleID: nil, appName: nil, processID: nil, windowTitle: nil,
-        element: nil, isSecure: false, textBefore: nil, textAfter: nil
+        element: nil, isSecure: false, textBefore: nil, textAfter: nil, selectedText: nil
     )
 }
 
@@ -144,6 +146,7 @@ final class MacTextInserter {
         if !target.isSecure {
             target.textBefore = focus.textBefore
             target.textAfter = focus.textAfter
+            target.selectedText = focus.selectedText
         }
         return target
     }
@@ -623,6 +626,7 @@ private struct FocusSnapshot: @unchecked Sendable {
     var isSecureField = false
     var textBefore: String?
     var textAfter: String?
+    var selectedText: String?
 }
 
 private enum AXInsertResult: Sendable {
@@ -698,14 +702,17 @@ private enum AXWorker {
         }
 
         if contextLength > 0, !snapshot.isSecureField {
-            (snapshot.textBefore, snapshot.textAfter) = readContext(element, length: contextLength, session: session)
+            let ctx = readContext(element, length: contextLength, session: session)
+            snapshot.textBefore = ctx.before
+            snapshot.textAfter = ctx.after
+            snapshot.selectedText = ctx.selected
         }
         return snapshot
     }
 
-    private static func readContext(_ element: AXUIElement, length: Int, session: AXSession) -> (String?, String?) {
+    private static func readContext(_ element: AXUIElement, length: Int, session: AXSession) -> (before: String?, after: String?, selected: String?) {
         guard let selection = session.range(element, kAXSelectedTextRangeAttribute), selection.location >= 0 else {
-            return (nil, nil)
+            return (nil, nil, nil)
         }
         let total = session.int(element, kAXNumberOfCharactersAttribute)
         let beforeStart = max(0, selection.location - length)
@@ -716,6 +723,9 @@ private enum AXWorker {
 
         var before = session.string(element, forRange: beforeRange)
         var after = session.string(element, forRange: afterRange)
+        var selected: String? = (selection.length > 0 && selection.length <= 4_000)
+            ? session.string(element, kAXSelectedTextAttribute)
+            : nil
         if before == nil, after == nil, let total, total <= maxContextFallbackLength,
            let value = session.string(element, kAXValueAttribute) {
             let ns = value as NSString
@@ -725,8 +735,15 @@ private enum AXWorker {
             }
             before = ns.substring(with: clamp(beforeRange))
             after = ns.substring(with: clamp(afterRange))
+            if selected == nil, selection.length > 0 && selection.length <= 4_000 {
+                selected = ns.substring(with: clamp(selection))
+            }
         }
-        return (before.map { trimSurrogates($0 as NSString) }, after.map { trimSurrogates($0 as NSString) })
+        return (
+            before.map { trimSurrogates($0 as NSString) },
+            after.map { trimSurrogates($0 as NSString) },
+            selected.map { trimSurrogates($0 as NSString) }
+        )
     }
 
     /// A cut through a surrogate pair leaves half a character at the edge; drop it.

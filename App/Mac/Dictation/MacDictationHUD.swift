@@ -346,8 +346,24 @@ struct MacDictationHUDView: View {
                         MacDictationHUDKeyHint(prefix: "Tap", key: hotkeySymbol, suffix: "to stop")
                     }
                 }
-            case .transcribing:
-                title("Transcribing…")
+                case .transcribing:
+                title(controller.isEditModeActive ? "Rewriting…" : "Transcribing…")
+                if controller.isCloudCleanupActive {
+                    Label("Cloud", systemImage: "icloud.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.blue.opacity(0.18)))
+                }
+                if controller.isEditModeActive {
+                    Label("Edit", systemImage: "wand.and.stars")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.purple)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.purple.opacity(0.18)))
+                }
             case .inserted:
                 title(controller.targetAppName.map { "Inserted into \($0)" } ?? "Inserted")
             case .notInserted(let reason):

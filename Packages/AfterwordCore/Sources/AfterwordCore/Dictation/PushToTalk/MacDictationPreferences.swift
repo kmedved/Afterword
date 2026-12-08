@@ -95,6 +95,18 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     public var pinnedProjectPaths: [String] = []
     /// Run FluidAudio CTC vocabulary boosting on Parakeet dictation when the CTC model is installed.
     public var vocabularyBoostingEnabled: Bool = false
+    /// Cleanup tier between the deterministic formatter and insertion (default: rules-only on-device).
+    public var cleanupTier: DictationCleanupTier = .rulesOnly
+    /// Cloud / local-LLM cleanup settings (API key stays in macOS Keychain, never here).
+    public var cloudCleanup: DictationCloudCleanupConfig = DictationCloudCleanupConfig()
+    /// User-defined reusable dictation modes.
+    public var customModes: [DictationCustomMode] = []
+    /// Currently active custom mode ID (nil = default per-app behavior).
+    public var activeCustomModeID: UUID? = nil
+    /// Additional user-configured bundle IDs blocked from cloud cleanup (layered over password managers).
+    public var deniedCloudBundleIDs: [String] = []
+    /// When true and text is selected in a non-secure app, spoken instructions rewrite the selection.
+    public var editModeEnabled: Bool = true
 
     public init() {}
 
@@ -121,6 +133,12 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         case vocabulary
         case pinnedProjectPaths
         case vocabularyBoostingEnabled
+        case cleanupTier
+        case cloudCleanup
+        case customModes
+        case activeCustomModeID
+        case deniedCloudBundleIDs
+        case editModeEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -156,6 +174,12 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         if let v: DictationVocabulary = value(.vocabulary) { vocabulary = v }
         if let v: [String] = value(.pinnedProjectPaths) { pinnedProjectPaths = v }
         if let v: Bool = value(.vocabularyBoostingEnabled) { vocabularyBoostingEnabled = v }
+        if let v: DictationCleanupTier = choice(.cleanupTier) { cleanupTier = v }
+        if let v: DictationCloudCleanupConfig = value(.cloudCleanup) { cloudCleanup = v }
+        if let v: [DictationCustomMode] = value(.customModes) { customModes = v }
+        if let v: UUID = value(.activeCustomModeID) { activeCustomModeID = v }
+        if let v: [String] = value(.deniedCloudBundleIDs) { deniedCloudBundleIDs = v }
+        if let v: Bool = value(.editModeEnabled) { editModeEnabled = v }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -182,6 +206,22 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         try container.encode(vocabulary, forKey: .vocabulary)
         try container.encode(pinnedProjectPaths, forKey: .pinnedProjectPaths)
         try container.encode(vocabularyBoostingEnabled, forKey: .vocabularyBoostingEnabled)
+        try container.encode(cleanupTier, forKey: .cleanupTier)
+        try container.encode(cloudCleanup, forKey: .cloudCleanup)
+        try container.encode(customModes, forKey: .customModes)
+        try container.encode(activeCustomModeID, forKey: .activeCustomModeID)
+        try container.encode(deniedCloudBundleIDs, forKey: .deniedCloudBundleIDs)
+        try container.encode(editModeEnabled, forKey: .editModeEnabled)
+    }
+
+    public var activeCustomMode: DictationCustomMode? {
+        guard let activeCustomModeID else { return nil }
+        return customModes.first { $0.id == activeCustomModeID }
+    }
+
+    /// Effective cleanup tier for this utterance (active custom mode override wins over global tier).
+    public var effectiveCleanupTier: DictationCleanupTier {
+        activeCustomMode?.cleanupTier ?? cleanupTier
     }
 
     /// `tailPaddingMs` clamped to 0...500.
@@ -225,22 +265,37 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
 
     public func resolvedProfile(forBundleID bundleID: String?) -> ResolvedProfile {
         var options = formatterOptions
-        guard perAppProfiles, let profile = appProfiles.profile(forBundleID: bundleID) else {
-            return ResolvedProfile(style: style, options: options, flattensNewlines: flattensNewlines(forBundleID: bundleID))
+        var resolvedStyle = style
+        var flattens = flattensNewlines(forBundleID: bundleID)
+        if perAppProfiles, let profile = appProfiles.profile(forBundleID: bundleID) {
+            if let endsWithPeriod = profile.endsWithPeriod {
+                options.endsWithPeriod = endsWithPeriod
+            }
+            if let codeSymbols = profile.codeSymbols {
+                options.codeSymbols = codeSymbols
+            }
+            if let preserveLowercaseTerms = profile.preserveLowercaseTerms {
+                options.preserveLowercaseTerms = preserveLowercaseTerms
+            }
+            resolvedStyle = profile.style ?? resolvedStyle
+            flattens = profile.flattensNewlines
         }
-        if let endsWithPeriod = profile.endsWithPeriod {
-            options.endsWithPeriod = endsWithPeriod
-        }
-        if let codeSymbols = profile.codeSymbols {
-            options.codeSymbols = codeSymbols
-        }
-        if let preserveLowercaseTerms = profile.preserveLowercaseTerms {
-            options.preserveLowercaseTerms = preserveLowercaseTerms
+        if let mode = activeCustomMode {
+            resolvedStyle = mode.baseStyle
+            if let endsWithPeriod = mode.endsWithPeriod {
+                options.endsWithPeriod = endsWithPeriod
+            }
+            if let codeSymbols = mode.codeSymbols {
+                options.codeSymbols = codeSymbols
+            }
+            if let preserveLowercaseTerms = mode.preserveLowercaseTerms {
+                options.preserveLowercaseTerms = preserveLowercaseTerms
+            }
         }
         return ResolvedProfile(
-            style: profile.style ?? style,
+            style: resolvedStyle,
             options: options,
-            flattensNewlines: profile.flattensNewlines
+            flattensNewlines: flattens
         )
     }
 

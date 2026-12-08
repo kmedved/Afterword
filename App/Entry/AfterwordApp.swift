@@ -289,6 +289,7 @@ private enum MacEngineVerifier {
         case dictation = "--verify-dictation"
         case dictationG2 = "--verify-dictation-g2"
         case cohere = "--verify-cohere"
+        case cleanup = "--verify-cleanup"
     }
 
     private struct VerificationError: LocalizedError {
@@ -336,6 +337,13 @@ private enum MacEngineVerifier {
         var status: Int32 = 0
         for check in checks {
             do {
+                if check == .cleanup {
+                    print("=== Afterword --verify-cleanup ===")
+                    fflush(nil)
+                    try await verifyCleanup()
+                    fflush(nil)
+                    continue
+                }
                 guard let path = try argumentValue(for: check.rawValue, in: args) else { continue }
                 let sourceURL = URL(fileURLWithPath: path)
                 print("=== Afterword \(check.rawValue) \(sourceURL.path) ===")
@@ -387,7 +395,7 @@ private enum MacEngineVerifier {
                     try await verifyVideo(prepared, sourceURL: sourceURL, parakeet: parakeet)
                 case .cohere:
                     try await verifyCohere(prepared, args: args, modelsRoot: modelsRoot, log: log)
-                case .dictation, .dictationG2:
+                case .dictation, .dictationG2, .cleanup:
                     break
                 }
             } catch {
@@ -849,6 +857,96 @@ private enum MacEngineVerifier {
             fflush(nil)
         }
         await store.unloadCachedRunner()
+    }
+
+    private static func verifyCleanup() async throws {
+        let availability = FoundationModelsCleanupStage.availabilityDescription()
+        print("[Cleanup] Apple Foundation Models availability: available=\(availability.available) (\(availability.label))")
+
+        // 1. Offline / refusal cloud fallback invariant: must always fall back cleanly to on-device formatter.
+        let offlineClient = AnthropicCleanupClient { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        let offlineStage = AnthropicCloudCleanupStage(
+            config: DictationCloudCleanupConfig(),
+            extraDeniedBundleIDs: [],
+            apiKeyProvider: { "sk-ant-offline-test" },
+            client: offlineClient
+        )
+        let fallbackOut = await DictationPipeline.process(
+            DictationPipeline.Input(
+                rawText: "ship the release tomorrow",
+                appBundleID: "com.apple.TextEdit",
+                textBefore: nil,
+                textAfter: nil,
+                preferences: MacDictationPreferences()
+            ),
+            cleanup: offlineStage,
+            cleanupDeadline: .milliseconds(1_000)
+        )
+        guard fallbackOut.cleanup == .failed, fallbackOut.insertionText == "Ship the release tomorrow." else {
+            throw VerificationError("Offline cloud fallback failed: outcome=\(fallbackOut.cleanup), text=\(fallbackOut.insertionText)")
+        }
+        print("[OK] Offline cloud cleanup fell back cleanly to on-device rules: \"\(fallbackOut.insertionText)\"")
+
+        // 2. Password manager deny-list check: must never allow cloud stage.
+        var cloudPrefs = MacDictationPreferences()
+        cloudPrefs.cleanupTier = .anthropicCloud
+        let deniedRes = MacDictationCleanupFactory.resolve(
+            preferences: cloudPrefs,
+            targetBundleID: "com.1password.1password",
+            isSecure: false,
+            hasSelectionForEdit: false
+        )
+        guard deniedRes.stage == nil, !deniedRes.usesCloud else {
+            throw VerificationError("Password manager deny-list did not block cloud cleanup!")
+        }
+        print("[OK] Password manager deny-list blocked cloud cleanup for com.1password.1password")
+
+        // 3. On-device Apple Foundation Models real inference (when Apple Intelligence is available on this Mac).
+        if availability.available {
+            let fmStage = FoundationModelsCleanupStage()
+            var fmPrefs = MacDictationPreferences()
+            fmPrefs.cleanupTier = .foundationModels
+            fmPrefs.vocabulary = DictationVocabulary(terms: ["Afterword", "CloudKit"])
+
+            let t0 = ContinuousClock.now
+            let selfCorrectionOut = await DictationPipeline.process(
+                DictationPipeline.Input(
+                    rawText: "let's ship Afterword on Tuesday, actually make that Wednesday at three",
+                    appBundleID: "com.apple.mail",
+                    textBefore: nil,
+                    textAfter: nil,
+                    preferences: fmPrefs
+                ),
+                cleanup: fmStage,
+                cleanupDeadline: .seconds(8)
+            )
+            let scMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - t0)
+            print("[OK] Foundation Models self-correction (\(scMs) ms, outcome=\(selfCorrectionOut.cleanup.rawValue)): \"\(selfCorrectionOut.insertionText)\"")
+
+            let t1 = ContinuousClock.now
+            let editOut = await DictationPipeline.process(
+                DictationPipeline.Input(
+                    rawText: "make this shorter and more direct",
+                    appBundleID: "com.apple.TextEdit",
+                    textBefore: nil,
+                    textAfter: nil,
+                    selectedText: "I was just writing to let you know that I think we might possibly want to consider moving the meeting to Thursday afternoon if everyone is okay with that.",
+                    isSecureTarget: false,
+                    preferences: fmPrefs
+                ),
+                cleanup: fmStage,
+                cleanupDeadline: .seconds(8)
+            )
+            let editMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - t1)
+            print("[OK] Foundation Models Select-to-Rewrite (\(editMs) ms, outcome=\(editOut.cleanup.rawValue)): \"\(editOut.insertionText)\"")
+            guard selfCorrectionOut.cleanup == .applied, editOut.cleanup == .applied else {
+                throw VerificationError("Foundation Models cleanup did not apply (sc=\(selfCorrectionOut.cleanup), edit=\(editOut.cleanup))")
+            }
+        } else {
+            print("[INFO] Skipping live Foundation Models inference on this Mac (\(availability.label))")
+        }
     }
 
     @MainActor

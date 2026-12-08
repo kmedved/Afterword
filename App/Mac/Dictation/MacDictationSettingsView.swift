@@ -13,6 +13,9 @@ struct MacDictationSettingsView: View {
     @State private var newTerm = ""
     @State private var newReplacementFrom = ""
     @State private var newReplacementTo = ""
+    @State private var apiKeyInput = ""
+    @State private var newModeName = ""
+    @State private var newModePrompt = ""
     @State private var showsAppStyles = false
     @State private var confirmsClearHistory = false
     @State private var appInfo: [String: MacDictationAppInfo] = [:]
@@ -41,6 +44,7 @@ struct MacDictationSettingsView: View {
             shortcutSection
             engineSection
             styleSection
+            cleanupAndModesSection
             insertionSection
             microphoneSection
             dictionarySection
@@ -425,6 +429,137 @@ struct MacDictationSettingsView: View {
     }
 
     // MARK: - Insertion
+
+    private var cleanupAndModesSection: some View {
+        Section {
+            Picker("Cleanup Engine", selection: $controller.preferences.cleanupTier) {
+                ForEach(DictationCleanupTier.allCases) { tier in
+                    Text(tier.displayName).tag(tier)
+                }
+            }
+
+            if preferences.cleanupTier == .foundationModels {
+                LabeledContent("Apple Intelligence") {
+                    Text(controller.foundationModelsStatus)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if preferences.cleanupTier == .localLLM {
+                TextField("Endpoint URL", text: $controller.preferences.cloudCleanup.localLLMEndpoint)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Model ID", text: $controller.preferences.cloudCleanup.localLLMModel)
+                    .textFieldStyle(.roundedBorder)
+                caption("Loopback-only by default (127.0.0.1 / localhost) so text stays on your Mac.")
+            }
+
+            if preferences.cleanupTier == .anthropicCloud {
+                Picker("Claude Model", selection: $controller.preferences.cloudCleanup.model) {
+                    ForEach(DictationCloudModel.allCases) { model in
+                        Text(model.displayName).tag(model)
+                    }
+                }
+                HStack(spacing: 8) {
+                    SecureField(
+                        controller.hasAnthropicAPIKey ? "Key saved in Keychain (enter to replace)" : "Anthropic API Key (sk-ant-…)",
+                        text: $apiKeyInput
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    Button("Save") {
+                        controller.saveAnthropicAPIKey(apiKeyInput)
+                        apiKeyInput = ""
+                    }
+                    .controlSize(.small)
+                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if controller.hasAnthropicAPIKey {
+                        Button("Clear", role: .destructive) {
+                            controller.clearAnthropicAPIKey()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                Toggle(
+                    "Sync API key via iCloud Keychain",
+                    isOn: Binding(
+                        get: { preferences.cloudCleanup.syncKeyInICloudKeychain },
+                        set: { controller.updateAnthropicKeychainSync($0) }
+                    )
+                )
+                Toggle(
+                    "Send surrounding text around cursor",
+                    isOn: $controller.preferences.cloudCleanup.sendSurroundingContext
+                )
+                caption("Text-only opt-in (audio never leaves your Mac). Password managers and secure fields are always blocked; offline or refusal falls back to on-device rules.")
+            }
+
+            Toggle("Select-to-Rewrite Edit Mode", isOn: $controller.preferences.editModeEnabled)
+            caption("Highlight text in any non-secure app, hold your hotkey, and speak an instruction (e.g., “make this more concise”) to rewrite the selection in place.")
+
+            Picker(
+                "Active Custom Mode",
+                selection: Binding(
+                    get: { preferences.activeCustomModeID },
+                    set: { controller.preferences.activeCustomModeID = $0 }
+                )
+            ) {
+                Text("None (Use Per-App Profile)").tag(Optional<UUID>.none)
+                ForEach(preferences.customModes) { mode in
+                    Text(mode.name).tag(Optional(mode.id))
+                }
+            }
+
+            if preferences.customModes.isEmpty {
+                Button("Add Starter Modes (Tight Prose, Concise Email, Code & Prompt)") {
+                    controller.addStarterCustomModes()
+                }
+                .controlSize(.small)
+            } else {
+                ForEach(preferences.customModes) { mode in
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(mode.name).font(.callout.weight(.medium))
+                            Text(mode.systemPrompt)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            controller.removeCustomMode(id: mode.id)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Remove custom mode")
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("New mode name", text: $newModeName)
+                    .textFieldStyle(.roundedBorder)
+                HStack(spacing: 8) {
+                    TextField("Prompt instruction…", text: $newModePrompt)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Add Mode") {
+                        controller.addCustomMode(name: newModeName, prompt: newModePrompt)
+                        newModeName = ""
+                        newModePrompt = ""
+                    }
+                    .controlSize(.small)
+                    .disabled(
+                        newModeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || newModePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+            }
+        } header: {
+            Text("Cleanup & Custom Modes")
+        } footer: {
+            footnote("Rules Only keeps latency fastest (<300 ms). Apple Foundation Models runs completely on-device; Claude Cloud is strictly opt-in text-only.")
+        }
+    }
 
     private var insertionSection: some View {
         Section("Insertion") {

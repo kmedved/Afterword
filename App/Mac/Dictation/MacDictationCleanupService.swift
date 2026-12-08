@@ -1,0 +1,263 @@
+#if os(macOS)
+import AfterwordCore
+import Foundation
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
+
+// MARK: - On-Device Apple Foundation Models Cleanup Stage
+
+/// Runs dictation cleanup & Select-to-Rewrite completely on-device via Apple Intelligence's
+/// `FoundationModels.framework` (`SystemLanguageModel.default`). Never touches the network.
+struct FoundationModelsCleanupStage: DictationCleanupStage, Sendable {
+    var displayName: String { "On-Device AI" }
+
+    let includeSurroundingContext: Bool
+
+    init(includeSurroundingContext: Bool = false) {
+        self.includeSurroundingContext = includeSurroundingContext
+    }
+
+    static func availabilityDescription() -> (available: Bool, label: String) {
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *) {
+            switch SystemLanguageModel.default.availability {
+            case .available:
+                return (true, "Ready (On-Device)")
+            case .unavailable(let reason):
+                switch reason {
+                case .appleIntelligenceNotEnabled:
+                    return (false, "Enable Apple Intelligence in System Settings")
+                case .deviceNotEligible:
+                    return (false, "Mac not eligible for Apple Intelligence")
+                case .modelNotReady:
+                    return (false, "Downloading on-device model…")
+                @unknown default:
+                    return (false, "Unavailable on this Mac")
+                }
+            }
+        }
+        #endif
+        return (false, "Requires macOS 26+")
+    }
+
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        #if canImport(FoundationModels)
+        guard #available(macOS 26.0, *) else {
+            throw CleanupServiceError.unavailable("Apple Foundation Models requires macOS 26+.")
+        }
+        guard case .available = SystemLanguageModel.default.availability else {
+            throw CleanupServiceError.unavailable(Self.availabilityDescription().label)
+        }
+        let built = DictationCleanupPromptBuilder.build(
+            request: request,
+            includeSurroundingContext: includeSurroundingContext
+        )
+        let session = LanguageModelSession(instructions: built.systemPrompt)
+        let options = GenerationOptions(temperature: 0.1)
+        let response = try await session.respond(to: built.userPrompt, options: options)
+        let cleaned = Self.stripWrappers(response.content)
+        guard !cleaned.isEmpty else {
+            throw CleanupServiceError.emptyResponse
+        }
+        return cleaned
+        #else
+        throw CleanupServiceError.unavailable("FoundationModels framework unavailable.")
+        #endif
+    }
+
+    static func stripWrappers(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```"), text.hasSuffix("```") {
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            if lines.count >= 3 {
+                text = lines.dropFirst().dropLast().joined(separator: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        for tag in ["<transcript>", "</transcript>", "<rewritten>", "</rewritten>"] {
+            text = text.replacingOccurrences(of: tag, with: "")
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+// MARK: - Local Loopback LLM Cleanup Stage (MLX / Ollama / LM Studio)
+
+/// Calls a local OpenAI-compatible `/v1/chat/completions` endpoint (loopback-only by default so
+/// dictated text never leaves the Mac unexpectedly).
+struct LocalLLMCleanupStage: DictationCleanupStage, Sendable {
+    var displayName: String { "Local LLM" }
+
+    let config: DictationCloudCleanupConfig
+
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        guard !request.isSecureTarget else {
+            throw AnthropicCleanupError.secureTarget
+        }
+        guard let url = URL(string: config.localLLMEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw CleanupServiceError.invalidEndpoint("Invalid local LLM URL.")
+        }
+        if !config.allowNonLoopbackLocalLLM, !DictationCloudCleanupConfig.isLoopbackURL(url) {
+            throw CleanupServiceError.invalidEndpoint("Local LLM endpoint must be localhost/127.0.0.1.")
+        }
+
+        let built = DictationCleanupPromptBuilder.build(
+            request: request,
+            includeSurroundingContext: config.sendSurroundingContext
+        )
+        let payload: [String: Any] = [
+            "model": config.localLLMModel,
+            "temperature": 0.1,
+            "messages": [
+                ["role": "system", "content": built.systemPrompt],
+                ["role": "user", "content": built.userPrompt],
+            ],
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = TimeInterval(config.effectiveTimeoutMs) / 1_000.0
+        req.setValue("application/json", forHTTPHeaderField: "content-type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw CleanupServiceError.httpFailed(http.statusCode)
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]],
+              let message = choices.first?["message"] as? [String: Any],
+              let content = message["content"] as? String else {
+            throw CleanupServiceError.emptyResponse
+        }
+        let cleaned = FoundationModelsCleanupStage.stripWrappers(content)
+        guard !cleaned.isEmpty else { throw CleanupServiceError.emptyResponse }
+        return cleaned
+    }
+}
+
+// MARK: - Opt-In Text-Only Anthropic Cloud Cleanup Stage
+
+/// Sends **text only** (never audio) to Anthropic Messages API when explicitly enabled, honoring
+/// password-manager deny-list, secure-target guard, Keychain-only BYOK key, and refusal/offline fallback.
+struct AnthropicCloudCleanupStage: DictationCleanupStage, Sendable {
+    var displayName: String { "Claude" }
+
+    let config: DictationCloudCleanupConfig
+    let extraDeniedBundleIDs: [String]
+    let apiKeyProvider: @Sendable () -> String?
+    let client: AnthropicCleanupClient
+
+    init(
+        config: DictationCloudCleanupConfig,
+        extraDeniedBundleIDs: [String],
+        apiKeyProvider: @escaping @Sendable () -> String? = { MacKeychainStore.loadAnthropicAPIKey() },
+        client: AnthropicCleanupClient = AnthropicCleanupClient()
+    ) {
+        self.config = config
+        self.extraDeniedBundleIDs = extraDeniedBundleIDs
+        self.apiKeyProvider = apiKeyProvider
+        self.client = client
+    }
+
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        guard !request.isSecureTarget else {
+            throw AnthropicCleanupError.secureTarget
+        }
+        guard !DictationPrivacyDenyList.isDenied(
+            bundleID: request.appBundleID,
+            extraDenied: extraDeniedBundleIDs
+        ) else {
+            throw AnthropicCleanupError.deniedApp
+        }
+        guard let apiKey = apiKeyProvider(), !apiKey.isEmpty else {
+            throw AnthropicCleanupError.missingAPIKey
+        }
+        let built = DictationCleanupPromptBuilder.build(
+            request: request,
+            includeSurroundingContext: config.sendSurroundingContext
+        )
+        let text = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
+        return FoundationModelsCleanupStage.stripWrappers(text)
+    }
+}
+
+// MARK: - Factory
+
+enum CleanupServiceError: Error, LocalizedError, Sendable {
+    case unavailable(String)
+    case invalidEndpoint(String)
+    case httpFailed(Int)
+    case emptyResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable(let reason): reason
+        case .invalidEndpoint(let reason): reason
+        case .httpFailed(let code): "Local LLM returned HTTP \(code)."
+        case .emptyResponse: "Cleanup model returned empty text."
+        }
+    }
+}
+
+enum MacDictationCleanupFactory {
+    struct Resolution: Sendable {
+        let stage: (any DictationCleanupStage)?
+        let deadline: Duration
+        let usesCloud: Bool
+    }
+
+    static func resolve(
+        preferences: MacDictationPreferences,
+        targetBundleID: String?,
+        isSecure: Bool,
+        hasSelectionForEdit: Bool
+    ) -> Resolution {
+        guard !isSecure else {
+            return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
+        }
+        var tier = preferences.effectiveCleanupTier
+        // Select-to-Rewrite Edit Mode requires an LLM stage; if the user is on `.rulesOnly` and
+        // selects text with Edit Mode on, automatically use on-device Apple Foundation Models if available.
+        if tier == .rulesOnly, hasSelectionForEdit, preferences.editModeEnabled,
+           FoundationModelsCleanupStage.availabilityDescription().available {
+            tier = .foundationModels
+        }
+
+        let timeout = Duration.milliseconds(preferences.cloudCleanup.effectiveTimeoutMs)
+        switch tier {
+        case .rulesOnly:
+            return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
+        case .foundationModels:
+            return Resolution(
+                stage: FoundationModelsCleanupStage(
+                    includeSurroundingContext: preferences.cloudCleanup.sendSurroundingContext
+                ),
+                deadline: max(timeout, .milliseconds(3_500)),
+                usesCloud: false
+            )
+        case .localLLM:
+            return Resolution(
+                stage: LocalLLMCleanupStage(config: preferences.cloudCleanup),
+                deadline: timeout,
+                usesCloud: false
+            )
+        case .anthropicCloud:
+            if DictationPrivacyDenyList.isDenied(
+                bundleID: targetBundleID,
+                extraDenied: preferences.deniedCloudBundleIDs
+            ) {
+                return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
+            }
+            return Resolution(
+                stage: AnthropicCloudCleanupStage(
+                    config: preferences.cloudCleanup,
+                    extraDeniedBundleIDs: preferences.deniedCloudBundleIDs
+                ),
+                deadline: timeout,
+                usesCloud: true
+            )
+        }
+    }
+}
+#endif

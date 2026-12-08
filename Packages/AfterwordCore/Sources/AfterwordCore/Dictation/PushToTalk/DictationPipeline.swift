@@ -130,18 +130,39 @@ public struct DictationAppProfiles: Codable, Equatable, Sendable {
     }
 }
 
-/// What an optional cleanup stage (Foundation Models, MLX, opt-in cloud — v2.2) sees.
+/// What an optional cleanup stage (Foundation Models, MLX, opt-in cloud) sees.
 public struct DictationCleanupRequest: Sendable, Equatable {
     public var text: String
     public var style: DictationStyle
     public var appBundleID: String?
     public var vocabulary: DictationVocabulary
+    /// Non-empty when Select-to-Rewrite Edit Mode is active (never populated from secure fields).
+    public var selectedText: String?
+    public var textBefore: String?
+    public var textAfter: String?
+    public var customMode: DictationCustomMode?
+    public var isSecureTarget: Bool
 
-    public init(text: String, style: DictationStyle, appBundleID: String?, vocabulary: DictationVocabulary) {
+    public init(
+        text: String,
+        style: DictationStyle,
+        appBundleID: String?,
+        vocabulary: DictationVocabulary,
+        selectedText: String? = nil,
+        textBefore: String? = nil,
+        textAfter: String? = nil,
+        customMode: DictationCustomMode? = nil,
+        isSecureTarget: Bool = false
+    ) {
         self.text = text
         self.style = style
         self.appBundleID = appBundleID
         self.vocabulary = vocabulary
+        self.selectedText = selectedText
+        self.textBefore = textBefore
+        self.textAfter = textAfter
+        self.customMode = customMode
+        self.isSecureTarget = isSecureTarget
     }
 }
 
@@ -174,6 +195,9 @@ public enum DictationPipeline {
         /// Text just before / after the cursor in the target, when readable (never from secure fields).
         public var textBefore: String?
         public var textAfter: String?
+        /// Currently selected text in the target (for Select-to-Rewrite Edit Mode; never from secure fields).
+        public var selectedText: String?
+        public var isSecureTarget: Bool
         public var preferences: MacDictationPreferences
         /// Multi-part identifiers scanned from pinned project folders (separate budget from `vocabulary.maxHints`).
         public var projectSymbols: [String]
@@ -185,6 +209,8 @@ public enum DictationPipeline {
             appBundleID: String?,
             textBefore: String?,
             textAfter: String?,
+            selectedText: String? = nil,
+            isSecureTarget: Bool = false,
             preferences: MacDictationPreferences,
             projectSymbols: [String] = [],
             isWord: (@Sendable (String) -> Bool)? = nil
@@ -193,6 +219,8 @@ public enum DictationPipeline {
             self.appBundleID = appBundleID
             self.textBefore = textBefore
             self.textAfter = textAfter
+            self.selectedText = selectedText
+            self.isSecureTarget = isSecureTarget
             self.preferences = preferences
             self.projectSymbols = projectSymbols
             self.isWord = isWord
@@ -266,12 +294,24 @@ public enum DictationPipeline {
         var cleaned = formatted
         var outcome = DictationCleanupOutcome.skipped
         var cleanupMs = 0
+        let activeCustomMode = preferences.activeCustomMode
+        let effectiveSelectedText: String? = {
+            guard preferences.editModeEnabled, !input.isSecureTarget,
+                  let trimmed = input.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else { return nil }
+            return trimmed
+        }()
         if let cleanup, !isBlank(formatted) {
             let request = DictationCleanupRequest(
                 text: formatted,
                 style: style,
                 appBundleID: input.appBundleID,
-                vocabulary: preferences.vocabulary
+                vocabulary: preferences.vocabulary,
+                selectedText: effectiveSelectedText,
+                textBefore: input.isSecureTarget ? nil : input.textBefore,
+                textAfter: input.isSecureTarget ? nil : input.textAfter,
+                customMode: activeCustomMode,
+                isSecureTarget: input.isSecureTarget
             )
             let cleanupStart = clock.now
             let race = await runCleanup(cleanup, request: request, deadline: cleanupDeadline)
@@ -297,15 +337,21 @@ public enum DictationPipeline {
             text.removeLast()
         }
         let protectedTerms = preferences.vocabulary.cleanedTerms + input.projectSymbols
-        let insertion = text.isEmpty
-            ? ""
-            : DictationFormatter.insertionText(
+        let insertion: String
+        if text.isEmpty {
+            insertion = ""
+        } else if effectiveSelectedText != nil && outcome == .applied {
+            // Select-to-Rewrite replaces the exact selected range directly without extra join spaces.
+            insertion = text
+        } else {
+            insertion = DictationFormatter.insertionText(
                 for: text,
                 before: input.textBefore,
                 after: input.textAfter,
                 isWord: input.isWord,
                 protectedTerms: protectedTerms
             )
+        }
 
         return Output(
             style: style,

@@ -90,6 +90,12 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var isDownloadingVocabularyBoost = false
     @Published private(set) var vocabularyBoostDownloadProgress: Double = 0
     @Published private(set) var vocabularyBoostError: String?
+    /// True when the active cleanup tier will send text to Anthropic Cloud (always surfaced in HUD).
+    @Published private(set) var isCloudCleanupActive = false
+    /// True when Select-to-Rewrite Edit Mode is rewriting a non-empty selection.
+    @Published private(set) var isEditModeActive = false
+    @Published private(set) var hasAnthropicAPIKey = false
+    @Published private(set) var foundationModelsStatus: String = "Checking…"
 
     /// Fired when the user modifies `vocabulary` or `appProfiles` locally so CloudKit syncs them.
     var onSyncedPreferencesChanged: ((DictationVocabulary, DictationAppProfiles) -> Void)?
@@ -188,6 +194,9 @@ final class MacDictationController: ObservableObject {
         self.history = history
         self.lastDictation = history.last
         self.latency = Self.loadLatency(from: latencyURL)
+        self.hasAnthropicAPIKey = MacKeychainStore.hasAnthropicAPIKey()
+        self.foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
+        self.isCloudCleanupActive = preferences.effectiveCleanupTier.usesCloud
     }
 
     /// Short engine name for the HUD ("Fluid Speech Pro", "Apple Speech").
@@ -429,7 +438,61 @@ final class MacDictationController: ObservableObject {
             endCaptureForLostHotkey(reason: "Accessibility revoked")
             stopHotkey()
         }
+        hasAnthropicAPIKey = MacKeychainStore.hasAnthropicAPIKey()
+        foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
+        isCloudCleanupActive = preferences.effectiveCleanupTier.usesCloud
         updateIdlePhase()
+    }
+
+    // MARK: - Phase 4 Cleanup, Keychain, & Custom Modes
+
+    func saveAnthropicAPIKey(_ key: String) {
+        let sync = preferences.cloudCleanup.syncKeyInICloudKeychain
+        _ = MacKeychainStore.saveAnthropicAPIKey(key, synchronizable: sync)
+        hasAnthropicAPIKey = MacKeychainStore.hasAnthropicAPIKey()
+    }
+
+    func clearAnthropicAPIKey() {
+        MacKeychainStore.deleteAnthropicAPIKey()
+        hasAnthropicAPIKey = false
+    }
+
+    func updateAnthropicKeychainSync(_ synchronizable: Bool) {
+        preferences.cloudCleanup.syncKeyInICloudKeychain = synchronizable
+        if let existing = MacKeychainStore.loadAnthropicAPIKey() {
+            _ = MacKeychainStore.saveAnthropicAPIKey(existing, synchronizable: synchronizable)
+            hasAnthropicAPIKey = MacKeychainStore.hasAnthropicAPIKey()
+        }
+    }
+
+    func addStarterCustomModes() {
+        var existingIDs = Set(preferences.customModes.map(\.id))
+        var updated = preferences.customModes
+        for starter in DictationCustomMode.starterModes where existingIDs.insert(starter.id).inserted {
+            updated.append(starter)
+        }
+        preferences.customModes = updated
+    }
+
+    func addCustomMode(name: String, prompt: String, baseStyle: DictationStyle = .clean, cleanupTier: DictationCleanupTier? = nil) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !trimmedPrompt.isEmpty else { return }
+        let mode = DictationCustomMode(
+            name: trimmedName,
+            systemPrompt: trimmedPrompt,
+            cleanupTier: cleanupTier,
+            baseStyle: baseStyle
+        )
+        preferences.customModes.append(mode)
+        preferences.activeCustomModeID = mode.id
+    }
+
+    func removeCustomMode(id: UUID) {
+        preferences.customModes.removeAll { $0.id == id }
+        if preferences.activeCustomModeID == id {
+            preferences.activeCustomModeID = nil
+        }
     }
 
     /// Settings' "Grant…": the deep link to the Accessibility list (the system prompt was already
@@ -1054,20 +1117,40 @@ final class MacDictationController: ObservableObject {
             return
         }
 
-        // Context (text around the cursor) comes from the key-down read, done while the user
-        // spoke; it only applies when the insertion target is the same element.
+        // Context (text around the cursor + optional selected text for Select-to-Rewrite) comes
+        // from the key-down read, done while the user spoke; it only applies when the insertion
+        // target is the same element.
         let keyDownTarget = await dictation.keyDownTarget?.value ?? .unknown
         let sameTarget = inserter.isSameTarget(keyDownTarget, releaseTarget)
+        let targetBundleID = releaseTarget.appBundleID ?? keyDownTarget.appBundleID
+        let selectedForEdit: String? = (sameTarget && !releaseTarget.isSecure && prefs.editModeEnabled)
+            ? keyDownTarget.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        let hasSelection = (selectedForEdit?.isEmpty == false)
+        let cleanupResolution = MacDictationCleanupFactory.resolve(
+            preferences: prefs,
+            targetBundleID: targetBundleID,
+            isSecure: releaseTarget.isSecure,
+            hasSelectionForEdit: hasSelection
+        )
+        isCloudCleanupActive = cleanupResolution.usesCloud
+        isEditModeActive = hasSelection && cleanupResolution.stage != nil
         let output = await DictationPipeline.process(
             DictationPipeline.Input(
                 rawText: raw,
-                appBundleID: releaseTarget.appBundleID ?? keyDownTarget.appBundleID,
+                appBundleID: targetBundleID,
                 textBefore: sameTarget && !releaseTarget.isSecure ? keyDownTarget.textBefore : nil,
                 textAfter: sameTarget && !releaseTarget.isSecure ? keyDownTarget.textAfter : nil,
+                selectedText: hasSelection ? selectedForEdit : nil,
+                isSecureTarget: releaseTarget.isSecure,
                 preferences: prefs,
                 projectSymbols: projectSymbols
-            )
+            ),
+            cleanup: cleanupResolution.stage,
+            cleanupDeadline: cleanupResolution.deadline
         )
+        isEditModeActive = false
+        isCloudCleanupActive = prefs.effectiveCleanupTier.usesCloud
         dictation.timings.formatEnd = ProcessInfo.processInfo.systemUptime
         activeStyle = output.style
 

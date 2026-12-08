@@ -84,6 +84,8 @@
 		AF0000000000000000000289 /* MacVocabularyBooster.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000049 /* MacVocabularyBooster.swift */; };
 		AF000000000000000000028A /* CohereTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004A /* CohereTranscriptionEngine.swift */; };
 		AF000000000000000000028B /* MacLiveRecordingTranscriber.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004B /* MacLiveRecordingTranscriber.swift */; };
+		AF000000000000000000028C /* MacKeychainStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004C /* MacKeychainStore.swift */; };
+		AF000000000000000000028D /* MacDictationCleanupService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004D /* MacDictationCleanupService.swift */; };
 		AF000000000000000000024F /* MacSettingsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000013 /* MacSettingsView.swift */; };
 		AF0000000000000000000250 /* WhisperKitTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */; };
 		AF0000000000000000000251 /* AudioImportService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000015 /* AudioImportService.swift */; };
@@ -181,6 +183,8 @@
 		AF0000000000000000000047 /* MacDictationPermissions.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationPermissions.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000048 /* MacGlobalShortcut.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacGlobalShortcut.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000049 /* MacVocabularyBooster.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacVocabularyBooster.swift"; sourceTree = "<group>"; };
+		AF000000000000000000004C /* MacKeychainStore.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacKeychainStore.swift"; sourceTree = "<group>"; };
+		AF000000000000000000004D /* MacDictationCleanupService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationCleanupService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000013 /* MacSettingsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacSettingsView.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WhisperKitTranscriptionEngine.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000015 /* AudioImportService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioImportService.swift"; sourceTree = "<group>"; };
@@ -341,6 +345,8 @@
 				AF0000000000000000000047 /* MacDictationPermissions.swift */,
 				AF0000000000000000000048 /* MacGlobalShortcut.swift */,
 				AF0000000000000000000049 /* MacVocabularyBooster.swift */,
+				AF000000000000000000004C /* MacKeychainStore.swift */,
+				AF000000000000000000004D /* MacDictationCleanupService.swift */,
 			);
 			path = Dictation;
 			sourceTree = "<group>";
@@ -685,6 +691,8 @@
 				AF0000000000000000000289 /* MacVocabularyBooster.swift in Sources */,
 				AF000000000000000000028A /* CohereTranscriptionEngine.swift in Sources */,
 				AF000000000000000000028B /* MacLiveRecordingTranscriber.swift in Sources */,
+				AF000000000000000000028C /* MacKeychainStore.swift in Sources */,
+				AF000000000000000000028D /* MacDictationCleanupService.swift in Sources */,
 				AF0000000000000000000250 /* WhisperKitTranscriptionEngine.swift in Sources */,
 				AF0000000000000000000251 /* AudioImportService.swift in Sources */,
 				AF0000000000000000000252 /* ParakeetTranscriptionEngine.swift in Sources */,
