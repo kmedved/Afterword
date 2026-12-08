@@ -263,6 +263,17 @@ Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both;
 
   Each Dictate tap logs a `route:` line with the same typing and memory fields. Each dictation that ends with text logs `inserted: how=typed|held stopToField=…s`, timed inside the keyboard from Stop. The log also has `assets:` lines (the readiness check), `pending:` lines (a recording kept, retried, replaced or discarded), `engine:` lines (load ordering), and the typing model's own `typing model:` lines.
 
+---
+
+## 11. Shared Phonetic Dictionary Matching (`SoundAlikeSpelling`), Reference Scorer & iPhone Cleanup Budget (2026-12-08)
+
+- **Shared `SoundAlikeSpelling` in `AfterwordCore`:** Ported Hex's MIT-licensed `SoundAlikeSpelling` (folded English orthography + voicing-preserving Metaphone `SoundKey` within `<= 2` Damerau-Levenshtein edits) directly into `DictationFormatter.format(...)` right after `DictationVocabulary.restoringTermSpellings(...)` for all non-`.verbatim` styles. Both Mac push-to-talk and the iPhone keyboard share it automatically at **0 MB model RAM and sub-millisecond latency**:
+  - Proper names & products (`Stacy` → `Stacey`, `Jeff` → `Geoff`, `Versal` → `Vercel`, `Qbit` → `Qubit`) require capitalization and respect sentence-start, title (`A Study in Scarlet`), all-caps, tie, and non-English guards, plus a high-frequency sentence-opener guard so grammatical capitals (`Mark the calendar` with `Marc` listed) are never rewritten while mid-sentence proper names (`Ask Mark`) still match.
+  - In coding/prompt profiles (`preserveLowercaseTerms == true`), distinctive `>= 6`-letter all-lowercase technical terms (`kubectl`, `bigballpy`, `darkoboost`) also match ASR guesses (`Qbectl`, `Cubectl`, `BigBulpy`) while short lowercase terms (`git`, `ruff`, `tmux`) stay excluded.
+  - Verified by a checked-in 15-case fixed reference quality suite (`SoundAlikeAndReferenceScorerTests.swift`) covering names, amounts/times/dates, code tokens/CLI flags, and 18+ prose controls with **0 false rewrites** across both standard and prompt modes.
+- **iPhone in-keyboard cleanup budget (no ML cleanup weights in `Afterword-Keyboard.appex`):** Audited upstream Hex's `CleanupTaggerV3.1` (~28.5 MB Core ML `.cpuOnly` model): Hex explicitly forbids bundling or loading `CleanupTagger` weights inside `HEXKeyboard.appex` (`CleanupTaggerTests.swift` / `ios/docs/dictation.md`), confining model-based cleanup to the host app while keeping the keyboard extension strictly deterministic. On our physical iPhone Duo (`iPhone19,4`, iOS 27.3), real-microphone XCTest (`scripts/duo-dictation`, signed `8fc2ad8`) measured `Cohere Nano` + `HexTypingLM-38M` (`typingReady=true`) at **66.7 MB peak** against the **177 MB** keyboard limit (`280 ms` Done→insert, `0` foreground switches, silence handled cleanly, forced-exit pending WAV recovered and pasted once). Afterword keeps `Afterword-Keyboard.appex` deterministic (`SpokenCleanupRules`, `SpokenNumbers`, `SpokenCodeSymbols`, `DictationVocabulary`, and `SoundAlikeSpelling`); any future model-based iPhone cleanup belongs in the host app (`PhoneDictationSessionService`).
+- **Mac Studio Apple Foundation Models `--verify-cleanup`:** Confirmed healthy on both Mac Studio (`Mac17,14`, 4/4 consecutive warm runs: `420–1422 ms` self-correction, `454–487 ms` Select-to-Rewrite) and M5 Hub (`Mac17,7`, `1035 ms` / `436 ms`), with `#if DEBUG` error logging added in `FoundationModelsCleanupStage`.
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

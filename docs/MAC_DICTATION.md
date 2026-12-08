@@ -127,7 +127,9 @@ logged as a one-line summary (never the text).
 1. Mac dictionary editor on `DictationVocabulary`, plus additive Codable options on
    `DictationFormatter.Options` for prompt targets: code symbols ("dash dash verbose", "main dot
    swift", "docs slash decisions dot md", underscore, casing commands like "camel case foo bar"),
-   keep-lowercase terms, single line, no forced final period. Watch pass ordering against
+   keep-lowercase terms, single line, no forced final period, and shared `SoundAlikeSpelling`
+   phonetic dictionary matching (names, products, and distinctive `>= 6`-letter lowercase technical
+   terms in prompt mode with zero prose false positives). Watch pass ordering against
    replacements (`wordRegex` refuses matches inside tokens containing `@ . / + - _`), that
    `restoringTermSpellings` skips all-lowercase terms (so `kubectl` gets capitalized at a sentence
    start unless a profile opts out), that `insertionText`'s `isWord` path can lowercase a

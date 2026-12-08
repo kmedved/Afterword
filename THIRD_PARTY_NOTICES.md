@@ -6,7 +6,8 @@ here as their licenses require.
 ## Hex (anomalyco/hex)
 
 Afterword's iPhone keyboard (`Packages/AfterwordKeyboardKit`, `App/Keyboard`), the dictation
-text cleanup in `Packages/AfterwordCore/Sources/AfterwordCore/Dictation`, and the keyboard
+text cleanup and phonetic dictionary matching (`SoundAlikeSpelling`) in
+`Packages/AfterwordCore/Sources/AfterwordCore/Dictation`, and the keyboard
 bridge in `Packages/AfterwordCore/Sources/AfterwordCore/Keyboard` are adapted from Hex
 (<https://github.com/anomalyco/hex>), including its English typing resources (`en.hextm`,
 `en.hxkg`, `en.spellings`, `en.valid`, `en.names`, `never-suggest.tsv`), its neural typing

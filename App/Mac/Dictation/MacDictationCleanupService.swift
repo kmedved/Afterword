@@ -55,7 +55,17 @@ struct FoundationModelsCleanupStage: DictationCleanupStage, Sendable {
         )
         let session = LanguageModelSession(instructions: built.systemPrompt)
         let options = GenerationOptions(temperature: 0.1)
-        let response = try await session.respond(to: built.userPrompt, options: options)
+        let response: LanguageModelSession.Response<String>
+        do {
+            response = try await session.respond(to: built.userPrompt, options: options)
+        } catch {
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--verify-cleanup") {
+                print("[Cleanup][FM][ERROR] isEditMode=\(built.isEditMode) type=\(type(of: error)) error=\(error)")
+            }
+            #endif
+            throw error
+        }
         let cleaned = Self.stripWrappers(response.content)
         guard !cleaned.isEmpty else {
             throw CleanupServiceError.emptyResponse

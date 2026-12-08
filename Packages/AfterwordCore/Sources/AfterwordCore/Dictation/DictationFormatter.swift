@@ -114,11 +114,17 @@ public enum DictationFormatter {
             punctuation: options.spokenPunctuation,
             endsWithPeriod: options.endsWithPeriod
         )
-        return vocabulary.restoringTermSpellings(
+        let spelled = vocabulary.restoringTermSpellings(
             in: styled,
             preserveLowercase: options.preserveLowercaseTerms,
             extraTerms: projectSymbols,
             joinSpokenIdentifiers: options.codeSymbols
+        )
+        return SoundAlikeSpelling.apply(
+            vocabulary.cleanedTerms + projectSymbols,
+            to: spelled,
+            language: options.language,
+            allowDistinctiveLowercaseTerms: options.preserveLowercaseTerms
         )
     }
 
