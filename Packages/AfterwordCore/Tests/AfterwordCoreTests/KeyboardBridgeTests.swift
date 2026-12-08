@@ -689,3 +689,64 @@ struct KeyboardPreferencesEditTests {
         #expect(bridge.consumeHandoff(id: "blocked-handoff", kind: .startRecording, requestedAt: 100, at: 100) == .missing)
     }
 }
+
+@Suite("Keyboard Pending Recording and Diagnostics Lines")
+struct KeyboardPendingRecordingTests {
+    @Test("A pending recording round-trips, and only its own id clears it")
+    func bridgeRoundTrip() throws {
+        let (writer, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let reader = KeyboardBridge(directory: directory)
+        #expect(reader.pendingRecording == nil)
+
+        let older = KeyboardPendingRecording(id: "a", fileName: "afterword-keyboard-a.wav", document: UUID(), style: .clean, seconds: 4.2, recordedAt: 100)
+        writer.setPendingRecording(older)
+        #expect(reader.pendingRecording == older)
+
+        // A newer recording takes its place; clearing the older id leaves the newer one.
+        let newer = KeyboardPendingRecording(id: "b", fileName: "afterword-keyboard-b.wav", document: nil, style: .verbatim, seconds: 2, recordedAt: 200, attempts: 2, reported: true)
+        writer.setPendingRecording(newer)
+        #expect(!reader.clearPendingRecording(id: "a"))
+        #expect(reader.pendingRecording == newer)
+        #expect(reader.clearPendingRecording(id: "b"))
+        #expect(writer.pendingRecording == nil)
+    }
+
+    @Test("Retried until expired or tried too often; only a fresh, interrupted first attempt types itself in")
+    func dispositionAndInsertion() {
+        let field = UUID()
+        var recording = KeyboardPendingRecording(fileName: "x.wav", document: field, style: .polished, seconds: 3, recordedAt: 1_000)
+        #expect(recording.disposition(at: 1_000) == .retry)
+        #expect(recording.disposition(at: 1_000 + KeyboardPendingRecording.keptFor + 1) == .discard)
+
+        // iOS ended the keyboard mid-transcription moments ago: the next keyboard may type it in.
+        #expect(recording.insertDocument(at: 1_030) == field)
+        // Too old to type in unasked: offered instead.
+        #expect(recording.insertDocument(at: 1_000 + KeyboardPendingRecording.insertsWithin + 1) == nil)
+
+        // An attempt finished without text (the keyboard said so): offered, never typed in, since
+        // the person may have said it again.
+        recording.reported = true
+        #expect(recording.insertDocument(at: 1_010) == nil)
+        #expect(recording.disposition(at: 1_010) == .retry)
+        // Each attempt counts as it starts (the first as the dictation stops): one that ends the
+        // keyboard every time is tried three times, then deleted unheard.
+        #expect(KeyboardPendingRecording(fileName: "y.wav", document: nil, style: .clean, seconds: 1).attempts == 1)
+        recording.attempts = KeyboardPendingRecording.maxAttempts
+        #expect(recording.disposition(at: 1_010) == .discard)
+    }
+
+    @Test("Diagnostics lines keep field order, skip nil values, and quote values with spaces")
+    func diagnosticsLine() {
+        let line = KeyboardDiagnosticsLine.render("dictation:", [
+            "engine": "cohere-nano",
+            "result": "text",
+            "fallback": nil,
+            "reason": "still loading",
+            "audio": KeyboardDiagnosticsLine.seconds(2.345, places: 1),
+            "footprintMB": KeyboardDiagnosticsLine.megabytes(83_361_792),
+        ])
+        #expect(line == "dictation: engine=cohere-nano result=text reason=\"still loading\" audio=2.3s footprintMB=79.5")
+        #expect(KeyboardDiagnosticsLine.render("x", ["empty": "", "quote": "a\"b"]) == "x empty=\"\" quote=a'b")
+    }
+}

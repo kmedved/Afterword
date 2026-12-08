@@ -48,6 +48,8 @@ final class KeyboardViewController: UIInputViewController {
     private var dictateAwaitsAssetCheck = false
     private var lastFullAccessReport: TimeInterval = 0
     private var failureClear: DispatchWorkItem?
+    /// The speech model's warm-up waiting for the typing model's load to finish (`warmUpEngine`).
+    private var engineWarmUpRetry: DispatchWorkItem?
     /// A dictation handed to Afterword by opening it, and its field; its result goes in on
     /// return, in that field only.
     private static var handoffJob: (id: String, document: UUID?)?
@@ -80,9 +82,12 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // A keyboard iOS terminated mid-dictation left its WAV (speech) behind: gone right away.
-        // Only unprotected files: one an earlier controller in this process is still capturing
-        // or transcribing is never touched.
+        // A recording an earlier keyboard couldn't transcribe (or was ended during) is kept for
+        // `retryPendingRecording`; an expired one goes now.
+        KeyboardPendingRecordings.protectFromSweep(bridge: bridge)
+        // Any other WAV a keyboard iOS terminated mid-dictation left behind (speech) goes right
+        // away. Only unprotected files: one an earlier controller in this process is still
+        // capturing or transcribing is never touched.
         KeyboardCaptureFiles.sweepStale()
         if #available(iOS 26.0, *) {
             KeyboardSpeechEngine.log = { KeyboardDiagnostics.log.info($0) }
@@ -98,6 +103,9 @@ final class KeyboardViewController: UIInputViewController {
             guard let self, let host = self.host else { return }
             self.applyHeight(host.preferredHeight)
         }
+        // The typing model's loads and releases (memory and times, never typed text) go to the
+        // diagnostics log beside the speech model's.
+        host.setTypingModelLog { KeyboardDiagnostics.log.info($0) }
         self.host = host
         let keys = host.view
         keys.translatesAutoresizingMaskIntoConstraints = false
@@ -138,13 +146,14 @@ final class KeyboardViewController: UIInputViewController {
             let readiness = await KeyboardSpeechEngine.readiness()
             guard let self else { return }
             // Parakeet or Cohere Nano in the keyboard takes the dictation without Apple Speech's model.
-            let parakeetCanTake = self.preferences.warmEngine == .parakeet
-                && KeyboardParakeet.shared.isInstalled(self.preferences.parakeetVariant)
-            let cohereNanoCanTake = self.preferences.warmEngine == .cohereNano && KeyboardCohereNano.shared.canTake()
-            self.speechAssets = readiness == .installed || parakeetCanTake || cohereNanoCanTake ? .ready : .unavailable
-            KeyboardDiagnostics.log.info(
-                "route: apple speech \(readiness), parakeet can take \(parakeetCanTake), cohere-nano can take \(cohereNanoCanTake)"
-            )
+            let localCanTake = self.localEngineCanTake
+            self.speechAssets = readiness == .installed || localCanTake ? .ready : .unavailable
+            KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("assets:", [
+                "appleSpeech": "\(readiness)",
+                "engine": self.preferences.warmEngine.rawValue,
+                "localCanTake": "\(localCanTake)",
+                "result": "\(self.speechAssets)",
+            ]))
             // Only when nothing in the keyboard can transcribe does a dictation go to Afterword.
             if self.speechAssets == .unavailable {
                 self.inKeyboardUnavailable = true
@@ -181,6 +190,10 @@ final class KeyboardViewController: UIInputViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.warmUpEngine()
         }
+        // Then a recording an earlier keyboard couldn't transcribe (it waits for a model still loading).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            self?.retryPendingRecording()
+        }
         // UIKit invokes this completion on com.apple.TextInput.lexicon-request (not main);
         // building the closure in a nonisolated helper prevents Swift 6's @MainActor thunk
         // from trapping on the background XPC reply queue, and hopping before reading
@@ -216,6 +229,8 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillDisappear(animated)
         isShown = false
         dictateAwaitsAssetCheck = false
+        engineWarmUpRetry?.cancel()
+        engineWarmUpRetry = nil
         host?.keyboardWillDisappear()
         // A dictation under way finishes without the keyboard; its text is held for the next one.
         localDictation?.keyboardWillHide()
@@ -239,20 +254,90 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardDiagnostics.log.warning("memory warning \(KeyboardParakeet.memory())")
     }
 
-    /// Loads the chosen in-keyboard engine (loading one unloads the other). Cohere Nano, the
-    /// heavier model, also goes when another engine is chosen.
-    private func warmUpEngine() {
+    /// Loads the chosen in-keyboard engine, and lets go of the one not chosen (loading one also
+    /// unloads the other). Never while the typing model loads: two Core ML loads at once could
+    /// pass the keyboard's memory limit, so the speech model waits for it (up to
+    /// `typingModelPatience`).
+    private func warmUpEngine(waitingSince: Date? = nil) {
+        engineWarmUpRetry?.cancel()
+        engineWarmUpRetry = nil
         #if AFTERWORD_BENCH
         guard !KeyboardBench.isActive else { return }
         #endif
         guard isShown, #available(iOS 26.0, *), hasFullAccess, preferences.captureMode == .automatic else { return }
+        switch preferences.warmEngine {
+        case .parakeet: KeyboardCohereNano.shared.releaseIfUnused()
+        case .cohereNano: KeyboardParakeet.shared.releaseIfUnused()
+        case .appleSpeech:
+            KeyboardCohereNano.shared.releaseIfUnused()
+            KeyboardParakeet.shared.releaseIfUnused()
+            return
+        }
+        let since = waitingSince ?? Date()
+        if host?.typingModelIsLoading == true, Date().timeIntervalSince(since) < Self.typingModelPatience {
+            if waitingSince == nil { KeyboardDiagnostics.log.info("engine: waits for the typing model's load") }
+            let retry = DispatchWorkItem { [weak self] in self?.warmUpEngine(waitingSince: since) }
+            engineWarmUpRetry = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: retry)
+            return
+        }
         switch preferences.warmEngine {
         case .parakeet:
             KeyboardParakeet.shared.warmUp(variant: preferences.parakeetVariant, memoryWarned: memoryWarned)
         case .cohereNano:
             KeyboardCohereNano.shared.warmUp(memoryWarned: memoryWarned)
         case .appleSpeech:
-            KeyboardCohereNano.shared.releaseIfUnused()
+            break
+        }
+    }
+
+    /// Longest the speech model waits for the typing model's load before loading anyway.
+    private static let typingModelPatience: TimeInterval = 20
+
+    /// A speech model is loading in this keyboard now (the typing model waits for it).
+    private var speechModelIsLoading: Bool {
+        KeyboardParakeet.shared.isLoading || KeyboardCohereNano.shared.isLoading
+    }
+
+    /// The typing model's state as the diagnostics log names it.
+    private var typingModelState: String {
+        host?.typingModelState(hasFullAccess: hasFullAccess) ?? "off"
+    }
+
+    /// Whether Parakeet or Cohere Nano in the keyboard can take dictations once loaded (installed,
+    /// and the chosen engine): Apple Speech's model is then not needed to dictate here.
+    private var localEngineCanTake: Bool {
+        switch preferences.warmEngine {
+        case .parakeet: KeyboardParakeet.shared.isInstalled(preferences.parakeetVariant)
+        case .cohereNano: KeyboardCohereNano.shared.canTake()
+        case .appleSpeech: false
+        }
+    }
+
+    /// Transcribes a recording an earlier keyboard left (`KeyboardPendingRecordings`): its text
+    /// is held, so it types itself into its own field when that's safe, or is offered as Paste
+    /// dictation.
+    private func retryPendingRecording(checks: Int = 0) {
+        guard #available(iOS 26.0, *), isShown, hasFullAccess, localDictation?.isActive != true,
+              preferences.captureMode == .automatic, bridge?.pendingRecording != nil else { return }
+        // The chosen model may still be waiting for the typing model's load: the retry waits until
+        // it is loading or loaded (then `recognize` waits for it), rather than spend an attempt on
+        // Apple Speech. A model that never starts loading (set aside, short of memory) gets 20 s.
+        let localLoaded: Bool = switch preferences.warmEngine {
+        case .parakeet: KeyboardParakeet.shared.loadedVariant == preferences.parakeetVariant
+        case .cohereNano: KeyboardCohereNano.shared.isLoaded
+        case .appleSpeech: true
+        }
+        if localEngineCanTake, !localLoaded, !speechModelIsLoading, checks < 20 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.retryPendingRecording(checks: checks + 1)
+            }
+            return
+        }
+        KeyboardPendingRecordings.retry(bridge: bridge, preferences: preferences, typingState: typingModelState) { [weak self] text, style, document in
+            guard let self, let bridge = self.bridge else { return }
+            bridge.setHeldDictation(KeyboardHeldDictation(text: text, document: document, style: style))
+            self.syncDictation()
         }
     }
 
@@ -328,9 +413,19 @@ final class KeyboardViewController: UIInputViewController {
             KeyboardBridgeSignalObserver(.preferences) { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    let before = self.preferences
                     self.reloadPreferences()
                     self.host?.syncSettings()
                     self.syncDictation()
+                    // A new engine, model, or capture mode takes effect in a keyboard that's
+                    // already showing, not only the next one.
+                    let after = self.preferences
+                    if self.isShown, before.warmEngine != after.warmEngine
+                        || before.parakeetVariant != after.parakeetVariant || before.captureMode != after.captureMode {
+                        KeyboardDiagnostics.log.info("engine: settings changed to \(after.warmEngine.rawValue)")
+                        self.checkSpeechAssets()
+                        self.warmUpEngine()
+                    }
                 }
             },
         ]
@@ -344,6 +439,7 @@ final class KeyboardViewController: UIInputViewController {
         if let localDictation { return localDictation }
         let dictation = KeyboardLocalDictation(hostView: view)
         dictation.preferences = { [weak self] in self?.preferences ?? .default }
+        dictation.typingModelState = { [weak self] in self?.typingModelState ?? "off" }
         dictation.onPhaseChange = { [weak self] _ in
             self?.syncDictation()
             self?.schedulePoll()
@@ -423,6 +519,8 @@ final class KeyboardViewController: UIInputViewController {
         lastTypingModelSync = now
         // `isActive`, not `isVisible`: a touch-down's arming capture has already set the model aside.
         guard localDictation?.isActive != true else { return }
+        // Never beside a speech model's load: the two would load at once (see `warmUpEngine`).
+        guard !speechModelIsLoading else { return }
         host.typingModelResumesAfterDictation(memoryWarned: memoryWarned)
         host.syncTypingModel(hasFullAccess: hasFullAccess, memoryWarned: memoryWarned)
     }
@@ -550,11 +648,18 @@ final class KeyboardViewController: UIInputViewController {
             memory: memory
         )
         if route != .inKeyboard { localDictation?.discard() }
-        KeyboardDiagnostics.log.info(
-            "route: \(route) access=\(hasFullAccess) mode=\(preferences.captureMode.rawValue) "
-                + "engine=\(preferences.warmEngine.rawValue) unavailable=\(inKeyboardUnavailable) "
-                + "assets=\(speechAssets) warm=\(model.isWarmAvailable) \(KeyboardParakeet.memory())"
-        )
+        let typing = typingModelState
+        KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("route:", [
+            ("route", "\(route)"),
+            ("access", "\(hasFullAccess)"),
+            ("mode", preferences.captureMode.rawValue),
+            ("engine", preferences.warmEngine.rawValue),
+            ("unavailable", "\(inKeyboardUnavailable)"),
+            ("assets", "\(speechAssets)"),
+            ("warm", "\(model.isWarmAvailable)"),
+            ("typing", typing),
+            ("typingReady", typing == "loaded" ? "true" : "false"),
+        ] + KeyboardParakeet.memory().fields))
         switch route {
         case .needsFullAccess:
             host?.showFullAccessHint()
@@ -673,7 +778,10 @@ final class KeyboardViewController: UIInputViewController {
             showFailure("No speech heard")
         case .blocked(let block):
             switch block {
-            case .speechModel, .captureUnavailable: inKeyboardUnavailable = true
+            // Apple Speech's model is missing, but Parakeet or Cohere Nano still takes the next
+            // dictation here once loaded: only without one does the next go to Afterword.
+            case .speechModel: inKeyboardUnavailable = !localEngineCanTake
+            case .captureUnavailable: inKeyboardUnavailable = true
             case .memory: break
             }
             setPhase(.idle)

@@ -35,6 +35,9 @@ final class KeyboardCohereNano {
 
     struct Unavailable: Error {
         let reason: String
+
+        /// The model is loading (`KeyboardLocalDictation.recognize` may wait for it).
+        static let stillLoading = "still loading"
     }
 
     private struct Loaded {
@@ -54,7 +57,8 @@ final class KeyboardCohereNano {
     private var notedLaunch = false
     private var memoryWarnedAt: Date?
     private var isTranscribing = false
-    private var releasesAfterTranscription = false
+    /// Why the model goes once the transcription under way ends (nil: it stays).
+    private var releaseAfterTranscription: String?
     private var lastNote = ""
 
     /// After a memory warning, no new load in this process for this long.
@@ -63,6 +67,20 @@ final class KeyboardCohereNano {
     static let compilingLoad: TimeInterval = 5
 
     var isLoaded: Bool { loaded != nil }
+
+    /// A load is under way (compiling for the Neural Engine, the first time).
+    var isLoading: Bool { loadTask != nil }
+
+    /// Waits up to `timeout` for a load under way to finish. Returns whether the model is loaded
+    /// then. Used when a dictation has nothing else to take it (Apple Speech's model isn't
+    /// installed) and the alternative is losing what was said.
+    func waitForLoad(timeout: Duration) async throws -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while loadTask != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        return loaded != nil
+    }
 
     /// Loaded, or loading: what `KeyboardParakeet` unloads before it loads its own model.
     var isHoldingModel: Bool { loaded != nil || loadTask != nil }
@@ -213,7 +231,7 @@ final class KeyboardCohereNano {
         guard let loaded else {
             let reason: String
             switch state {
-            case .loading: reason = "still loading"
+            case .loading: reason = Unavailable.stillLoading
             case .unavailable(let why): reason = why
             case .idle, .ready: reason = "not loaded"
             }
@@ -235,9 +253,9 @@ final class KeyboardCohereNano {
         isTranscribing = true
         defer {
             isTranscribing = false
-            if releasesAfterTranscription {
-                releasesAfterTranscription = false
-                release(reason: "memory warning")
+            if let reason = releaseAfterTranscription {
+                releaseAfterTranscription = nil
+                release(reason: reason)
             }
         }
         let runtime = loaded.runtime
@@ -270,7 +288,7 @@ final class KeyboardCohereNano {
         }
         guard loaded != nil else { return }
         if isTranscribing {
-            releasesAfterTranscription = true
+            releaseAfterTranscription = "memory warning"
         } else {
             release(reason: "memory warning")
         }
@@ -285,7 +303,7 @@ final class KeyboardCohereNano {
         }
         guard loaded != nil else { return }
         if isTranscribing {
-            releasesAfterTranscription = true
+            releaseAfterTranscription = releaseAfterTranscription ?? "another engine chosen"
         } else {
             release(reason: "another engine chosen")
         }

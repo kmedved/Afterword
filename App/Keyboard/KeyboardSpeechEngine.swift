@@ -49,6 +49,14 @@ enum KeyboardSpeechEngine {
         }
     }
 
+    /// Whether Apple Speech can transcribe in the keyboard now without any wait: its model is
+    /// already installed for this process. Never reserves or downloads anything.
+    static func isInstalledNow() async -> Bool {
+        guard SpeechTranscriber.isAvailable, let locale = await supportedLocale() else { return false }
+        let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [])
+        return await AssetInventory.status(forModules: [transcriber]) == .installed
+    }
+
     /// Reserves `locale` for the keyboard (releasing the oldest reservation at the limit) and asks
     /// for its model, waiting up to `installPatience`. Returns whether it's installed for the
     /// keyboard now.

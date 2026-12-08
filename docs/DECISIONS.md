@@ -250,6 +250,18 @@ Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both;
 - Cohere Nano's reload in the same process read a *fall* in Neural Engine memory (the earlier load's memory hides the rise), which the ported check took as "not on the Neural Engine"; it now asks Core ML's compute plan when there's no rise (`CohereNanoKeyboardPolicy.loadVerdict`).
 - Linking FluidAudio grows the keyboard binary from 8 MB to 27 MB; the keyboard's resting footprint stayed 25–36 MB.
 - Not yet measured: the same engines on a 6 GB iPhone (131 MB limit), a real microphone path (speaker → mic), and a cleanup pass after recognition.
+- **A recording is never lost to an engine that isn't ready.** Each dictation is saved as a `KeyboardPendingRecording` as it starts transcribing (the record in the App Group bridge, the WAV in the keyboard's own temporary folder). When the chosen model is still loading and Apple Speech's model isn't installed, the dictation waits for the load (up to 60 s) instead of failing. A recording no engine could transcribe (short of memory, Apple Speech's model missing, a failure), or one iOS ended the keyboard during, is transcribed by the next keyboard. Its text types itself into its own field only if fresh (60 s) and never reported as failed; otherwise it's offered as Paste dictation, so a dictation said again is never typed twice. A recording is tried at most 3 times and kept at most 24 h. Empty text from Nano or Parakeet means nothing was heard (none of the 542 speech clips came back empty from any engine), so it no longer triggers a second Apple Speech pass, which used to wait 12 s and switch dictation to the app when Apple's model was missing.
+- **Load order and guards.** The speech model never loads while the typing model loads (it waits up to 20 s), and the typing model never starts while a speech model loads. Parakeet now has Cohere Nano's crash-loop guard (two loads in a row that ended the keyboard set the variant aside for a day; downloading it again clears that). Choosing another engine releases the one not chosen, and a settings change applies to a keyboard already on screen.
+- **Diagnostics for automated checks** (`keyboard.log`, App Group `Library/Application Support/diagnostics`, never text). Each dictation logs one `dictation:` line of `key=value` fields, quoted where a value has a space:
+  - `engine`: whose text it is (`cohere-nano`, a Parakeet variant, `apple-speech`, or `none`).
+  - `result`: `text`, `empty` (nothing heard), or `kept` (no engine transcribed it; it's waiting for the next keyboard).
+  - `selected`, `fallback` and `reason`: the chosen engine, why it didn't take the dictation, and why nothing did.
+  - `waited`, `audio`, `peakDBFS`, `total`.
+  - `typing` and `typingReady`: the typing model's state.
+  - `pending=retry` and `attempt`: on a retried recording.
+  - `footprintMB`, `availableMB`, `limitMB`, `neuralMB`: memory.
+
+  Each Dictate tap logs a `route:` line with the same typing and memory fields. The log also has `assets:` lines (the readiness check), `pending:` lines (a recording kept, retried, replaced or discarded), `engine:` lines (load ordering), and the typing model's own `typing model:` lines.
 
 ## Spike 0 Decision Gates & Fallbacks
 

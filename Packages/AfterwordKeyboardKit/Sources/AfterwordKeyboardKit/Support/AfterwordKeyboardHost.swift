@@ -138,6 +138,26 @@ public final class AfterwordKeyboardHost {
         KeyboardNeuralLM.shared.resumeAfterDictation(memoryWarned: memoryWarned)
     }
 
+    /// The typing model's state for the keyboard's diagnostics log: "off" where Smart context
+    /// autocorrect can't run (no Full Access, the switch off, or an ineligible iPhone), else
+    /// "loaded", "loading", "yielded", "unloaded", or why it isn't loaded.
+    public func typingModelState(hasFullAccess: Bool) -> String {
+        guard hasFullAccess, TypingLMHardwareGate.isEligible(), FullKeyboardSettings().smartContextAutocorrect else { return "off" }
+        return KeyboardNeuralLM.shared.status.logName
+    }
+
+    /// The typing model is loading (or compiling for the Neural Engine) now: the keyboard's
+    /// speech model waits, so two Core ML loads never run in the keyboard at once.
+    public var typingModelIsLoading: Bool {
+        KeyboardNeuralLM.shared.status == .loading
+    }
+
+    /// Where the typing model notes its loads and releases (states, memory, and times, never
+    /// typed text): the keyboard's diagnostics log.
+    public func setTypingModelLog(_ log: (@Sendable (String) -> Void)?) {
+        KeyboardNeuralLM.shared.setLog(log)
+    }
+
     /// Supplies the user's lexicon (contacts' names, text replacements) to autocorrect.
     public func loadLexicon(_ lexicon: UILexicon) {
         keyboard.loadLexicon(lexicon)
