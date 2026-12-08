@@ -101,10 +101,10 @@ logged as a one-line summary (never the text).
   paste-posted and capture-end → paste-posted. **Pass:** p95 key-up → paste-posted < 300 ms for all
   four clips when idle. Under contention, report; if it misses, first try loading the dictation
   instance on CPU+GPU compute units so it doesn't share the Neural Engine with the library job.
-- **Insertion matrix.** T3 Code, Claude desktop, ChatGPT/Codex, Chrome (a textarea and Google Docs),
-  Safari, Terminal with a TUI agent, Xcode, Notes, Mail, Messages: text lands exactly once, no stray
-  space or newline, every pasteboard type restored, nothing inserted into (or recorded for) a secure
-  field.
+- **Insertion matrix.** T3 Code, Claude desktop, ChatGPT/Codex, Chrome (a textarea, Google Docs, and
+  Chrome Remote Desktop until `Darko Viewer` replaces it), Safari, Terminal (local + SSH) with a TUI
+  agent, Xcode, Notes, Mail, Messages: text lands exactly once, no stray space or newline, every
+  pasteboard type restored, nothing inserted into (or recorded for) a secure field.
 - **Robustness.** Works with the library window closed; after sleep/wake; after a tap timeout;
   after an input device appears or disappears mid-session; Secure Input is reported, not silent;
   two running copies yield one hotkey owner; Right Option still types its normal chords; 100 rapid
@@ -147,10 +147,14 @@ opt-in, blocked for secure fields and deny-listed apps.
 Fill the cleanup slot (Foundation Models, then MLX, then opt-in text-only cloud) and Select-to-Rewrite
 Edit Mode. Cleanup stays off by default for prompt targets.
 
-### Phase 5 — polish
+### Phase 5 — polish & live transcription
 
-Live preview polish, `afterword dictation last` in the CLI, optional press-Return-after-insert per
-profile.
+Live preview polish (growing-window `~0.3 s` partials with `20 s` max segment + `2 s` word-boundary
+holdback on forced commits, skipping word timing heads on partials and running them only on commits;
+reusable for opt-in live transcription while recording on Mac with Parakeet / Fluid Speech Pro or
+8-bit Core ML `Cohere 2.0 Nano`), `afterword dictation last` in the CLI, optional
+press-Return-after-insert per profile, and an inline multi-engine transcript diff view in the Mac
+library (`tx-<uuid>-<engine>`).
 
 **Out until decided otherwise:** any new `DictationStyle` case; iPhone or Watch changes beyond
 dictionary sync; noise cleaning in the dictation path; auto-submit by default; any cloud call before
