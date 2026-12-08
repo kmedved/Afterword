@@ -12,7 +12,9 @@ struct Phase4CleanupTests {
         #expect(DictationPrivacyDenyList.isDenied(bundleID: "COM.APPLE.KEYCHAINACCESS"))
         #expect(!DictationPrivacyDenyList.isDenied(bundleID: "com.apple.TextEdit"))
         #expect(DictationPrivacyDenyList.isDenied(bundleID: "com.company.secret", extraDenied: ["com.company.secret"]))
-        #expect(!DictationPrivacyDenyList.isDenied(bundleID: nil))
+        // Fail closed when the frontmost app cannot be identified.
+        #expect(DictationPrivacyDenyList.isDenied(bundleID: nil))
+        #expect(DictationPrivacyDenyList.isDenied(bundleID: "   "))
     }
 
     @Test("Loopback check enforces local-only endpoints by default")
@@ -167,5 +169,61 @@ struct Phase4CleanupTests {
         let decoded = try JSONDecoder().decode(MacDictationPreferences.self, from: badJSON)
         #expect(decoded.cleanupTier == .rulesOnly)
         #expect(decoded.editModeEnabled == false)
+    }
+
+    @Test("Verbatim style bypasses cleanup completely unless Select-to-Rewrite Edit Mode is active")
+    func verbatimBypassesCleanup() async {
+        final class Counter: @unchecked Sendable {
+            var calls = 0
+        }
+        let counter = Counter()
+        struct CountingStage: DictationCleanupStage {
+            let counter: Counter
+            var displayName: String { "Counting" }
+            func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+                counter.calls += 1
+                if let selected = request.selectedText {
+                    return selected.uppercased()
+                }
+                return "REWRITTEN"
+            }
+        }
+
+        var prefs = MacDictationPreferences()
+        prefs.style = .verbatim
+        prefs.perAppProfiles = false
+        prefs.editModeEnabled = true
+
+        let verbatimOut = await DictationPipeline.process(
+            DictationPipeline.Input(
+                rawText: "um keep this exact phrasing",
+                appBundleID: "com.apple.TextEdit",
+                textBefore: nil,
+                textAfter: nil,
+                preferences: prefs
+            ),
+            cleanup: CountingStage(counter: counter)
+        )
+        #expect(verbatimOut.style == .verbatim)
+        #expect(verbatimOut.cleanup == .skipped)
+        #expect(verbatimOut.insertionText == "um keep this exact phrasing")
+        #expect(counter.calls == 0)
+
+        // Explicit Select-to-Rewrite Edit Mode still runs when text is selected.
+        let editOut = await DictationPipeline.process(
+            DictationPipeline.Input(
+                rawText: "make uppercase",
+                appBundleID: "com.apple.TextEdit",
+                textBefore: nil,
+                textAfter: nil,
+                selectedText: "keep me",
+                isSecureTarget: false,
+                preferences: prefs
+            ),
+            cleanup: CountingStage(counter: counter)
+        )
+        #expect(editOut.cleanup == .applied)
+        #expect(editOut.insertionText == "KEEP ME")
+        #expect(counter.calls == 1)
     }
 }

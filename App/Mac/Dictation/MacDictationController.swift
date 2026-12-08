@@ -1,6 +1,9 @@
 #if os(macOS)
 import AfterwordCore
 import AppKit
+#if DEBUG
+import ApplicationServices
+#endif
 import AVFoundation
 import Combine
 import Foundation
@@ -1670,21 +1673,149 @@ final class MacDictationController: ObservableObject {
                 preferences.isEnabled = enabled == "1"
             }
         case "status":
-            debugLogStatus()
+            debugLogStatus(jsonOut: info["out"])
+        case "ax-read":
+            let outPath = info["out"] ?? "/tmp/afterword-debug-ax.json"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let target = await self.inserter.currentTarget(contextLength: 4000)
+                var axValue: String?
+                if let el = target.element {
+                    var raw: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &raw) == .success {
+                        axValue = raw as? String
+                    }
+                }
+                let payload: [String: Any] = [
+                    "bundleID": target.appBundleID ?? "",
+                    "appName": target.appName ?? "",
+                    "windowTitle": target.windowTitle ?? "",
+                    "isSecure": target.isSecure,
+                    "value": axValue ?? "",
+                    "textBefore": target.textBefore ?? "",
+                    "textAfter": target.textAfter ?? "",
+                    "selectedText": target.selectedText ?? "",
+                ]
+                if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
+                    try? data.write(to: URL(fileURLWithPath: outPath), options: .atomic)
+                }
+            }
+        case "copy-all":
+            debugPostKey(keyCode: 0, flags: .maskCommand) // ⌘A
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(120))
+                self.debugPostKey(keyCode: 8, flags: .maskCommand) // ⌘C
+            }
+        case "clear-all":
+            debugPostKey(keyCode: 0, flags: .maskCommand) // ⌘A
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(120))
+                self.debugPostKey(keyCode: 51, flags: []) // Delete (never Return)
+            }
+        case "key":
+            // Safe allow-list only (explicitly refuses Return/Enter 36/76).
+            if let code = info["code"].flatMap(UInt16.init),
+               [0, 8, 13, 45, 48, 51, 53, 125].contains(Int(code)) {
+                var flags: CGEventFlags = []
+                if info["cmd"] == "1" { flags.insert(.maskCommand) }
+                if info["shift"] == "1" { flags.insert(.maskShift) }
+                debugPostKey(keyCode: CGKeyCode(code), flags: flags)
+            }
+        case "click-window-center":
+            if let bundleID = info["bundleID"],
+               let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
+                app.activate(options: [.activateAllWindows])
+                let pid = app.processIdentifier
+                let yRatio = info["yRatio"].flatMap(Double.init) ?? 0.5
+                let xRatio = info["xRatio"].flatMap(Double.init) ?? 0.5
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(450))
+                    if let rect = self.debugFrontWindowBounds(forPID: pid) {
+                        let pt = CGPoint(x: rect.minX + rect.width * xRatio, y: rect.minY + rect.height * yRatio)
+                        self.debugPostClick(at: pt)
+                    }
+                }
+            }
         default:
             log.warning("Dictation DEBUG: unknown command '\(command)'")
         }
     }
 
     /// One state line for scripted checks (never any dictated text).
-    private func debugLogStatus() {
+    private func debugLogStatus(jsonOut: String? = nil) {
+        let micStatus: String = switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: "authorized"
+        case .denied: "denied"
+        case .restricted: "restricted"
+        case .notDetermined: "notDetermined"
+        @unknown default: "unknown"
+        }
         log.info(
             "Dictation DEBUG status: phase=\(phase) capturing=\(capturing != nil) micStreaming=\(audio.isCapturing) "
                 + "finishing=\(finishingCount) hotkey=\(isHotkeyActive) owner=\(lockDescriptor >= 0) "
                 + "ownership=\(ownershipProblem ?? "-") accessibility=\(permissions.accessibility) "
-                + "secureInput=\(permissions.secureInputActive) engine=\(preferences.engine.rawValue)/\(preferences.parakeetVariant) "
+                + "mic=\(micStatus) secureInput=\(permissions.secureInputActive) "
+                + "engine=\(preferences.engine.rawValue)/\(preferences.parakeetVariant) "
                 + "engineStatus=\(engineStatus) history=\(history.entries.count) latencySamples=\(latency.count)"
         )
+        if let jsonOut {
+            let payload: [String: Any] = [
+                "phase": "\(phase)",
+                "capturing": capturing != nil,
+                "micStreaming": audio.isCapturing,
+                "finishing": finishingCount,
+                "hotkey": isHotkeyActive,
+                "owner": lockDescriptor >= 0,
+                "ownership": ownershipProblem ?? "",
+                "accessibility": permissions.accessibility,
+                "mic": micStatus,
+                "secureInput": permissions.secureInputActive,
+                "engine": preferences.engine.rawValue,
+                "parakeetVariant": preferences.parakeetVariant,
+                "engineStatus": engineStatus,
+                "historyCount": history.entries.count,
+                "latencySamples": latency.count,
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: URL(fileURLWithPath: jsonOut), options: .atomic)
+            }
+        }
+    }
+
+    private func debugPostKey(keyCode: CGKeyCode, flags: CGEventFlags) {
+        guard keyCode != 36, keyCode != 76 else { return } // Never Return/Enter
+        let source = CGEventSource(stateID: .privateState) ?? CGEventSource(stateID: .hidSystemState)
+        for down in [true, false] {
+            guard let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else { continue }
+            ev.flags = flags
+            ev.setIntegerValueField(.eventSourceUserData, value: MacHotkeyMonitor.syntheticEventUserData)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func debugPostClick(at point: CGPoint) {
+        let source = CGEventSource(stateID: .privateState) ?? CGEventSource(stateID: .hidSystemState)
+        for type in [CGEventType.leftMouseDown, CGEventType.leftMouseUp] {
+            guard let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: .left) else { continue }
+            ev.setIntegerValueField(.eventSourceUserData, value: MacHotkeyMonitor.syntheticEventUserData)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func debugFrontWindowBounds(forPID pid: pid_t) -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in list {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary else { continue }
+            var rect = CGRect.zero
+            if CGRectMakeWithDictionaryRepresentation(boundsDict, &rect), rect.width >= 200, rect.height >= 150 {
+                return rect
+            }
+        }
+        return nil
     }
 
     private func debugPostHotkeyPress(holdMs: Int) {

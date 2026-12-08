@@ -105,7 +105,7 @@ final class AfterwordSettings: ObservableObject {
         let savedCacheMB = defaults.integer(forKey: Keys.iPhoneAudioCacheLimitMB)
         self.iPhoneAudioCacheLimitMB = savedCacheMB > 0 ? savedCacheMB : 500
         if defaults.object(forKey: Keys.denoiseBeforeTranscription) == nil {
-            self.denoiseBeforeTranscription = true
+            self.denoiseBeforeTranscription = false
         } else {
             self.denoiseBeforeTranscription = defaults.bool(forKey: Keys.denoiseBeforeTranscription)
         }

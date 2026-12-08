@@ -96,15 +96,23 @@ logged as a one-line summary (never the text).
 - **Latency.** Fixture bench (`--verify-dictation`, DEBUG; *component* latency: release → adaptive
   tail → recognition → pipeline → paste payload written and ⌘V built, transcripts never logged,
   an empty result fails) over 2 s, 8 s, 15 s and 30 s clips
-  generated with `say` in a few voices, ≥ 30 runs each, idle and with a library transcription
-  running on the same Mac (this M5 Max is the daily machine; contention is normal). Report key-up →
-  paste-posted and capture-end → paste-posted. **Pass:** p95 key-up → paste-posted < 300 ms for all
-  four clips when idle. Under contention, report; if it misses, first try loading the dictation
-  instance on CPU+GPU compute units so it doesn't share the Neural Engine with the library job.
-- **Insertion matrix.** T3 Code, Claude desktop, ChatGPT/Codex, Chrome (a textarea, Google Docs, and
-  Chrome Remote Desktop until `Darko Viewer` replaces it), Safari, Terminal (local + SSH) with a TUI
-  agent, Xcode, Notes, Mail, Messages: text lands exactly once, no stray space or newline, every
-  pasteboard type restored, nothing inserted into (or recorded for) a secure field.
+  generated with `say` in a few voices, idle (daily desktop: Mac Studio `Mac17,14` with
+  `autoTranscribeOnThisMac = false`; the M5 Max MacBook Pro `Mac17,7` runs as the always-on
+  background transcription hub with `autoTranscribeOnThisMac = true`) and optionally `--contend`.
+  Report key-up → paste-posted and capture-end → paste-posted. **Pass:** p95 key-up → paste-posted
+  < 300 ms for all four clips when idle. Under contention, report; if it misses, first try loading
+  the dictation instance on CPU+GPU compute units so it doesn't share the Neural Engine with the
+  library job.
+- **Insertion matrix.** T3 Code, Claude desktop, ChatGPT/Codex, Chrome (textarea and Chrome Remote
+  Desktop), `Darko Viewer` (`com.kmedved.darko-display.viewer`), Safari, Terminal (local + SSH) with
+  a TUI agent, Xcode, Notes, Mail, Messages: text lands exactly once, no stray space or newline,
+  every pasteboard type restored, nothing inserted into (or recorded for) a secure field.
+  - **Remote desktop viewers** (`Darko Viewer`, Apple Screen Sharing, Windows App / VNC, and browser
+    tabs titled `"Remote Desktop"`): `MacTextInserter` omits `org.nspasteboard.*` privacy markers
+    (which remote clipboard sync engines such as `Darko Viewer`'s `ClipboardSync.mayShare` drop),
+    waits `460 ms` so one remote clipboard poll transmits the dictated string before posting ⌘V,
+    tolerates bidirectional/Universal Clipboard plain-text echo on `changeCount`, and restores after
+    `600 ms`. Local apps keep all `org.nspasteboard.*` markers and pay zero pre-paste delay.
 - **Robustness.** Works with the library window closed; after sleep/wake; after a tap timeout;
   after an input device appears or disappears mid-session; Secure Input is reported, not silent;
   two running copies yield one hotkey owner; Right Option still types its normal chords; 100 rapid
@@ -195,3 +203,46 @@ swift scripts/dictation-matrix.swift lock-hold 20                         # Afte
 ```
 Production end-to-end latency (focus check and real ⌘V post included) is recorded per dictation in
 the app's stage timings and summarized in Settings → Dictation → Performance.
+
+## Mac Studio Hardware Verification (2026-12-08)
+
+Verified on the daily desktop **Mac Studio (`Mac17,14`, M5 Max, 36 GB, macOS 27.3 `26C60`, `autoTranscribeOnThisMac = false`)** paired with the **M5 Max MacBook Pro (`Mac17,7`, `autoTranscribeOnThisMac = true`, Cohere 2.0 2B hub)**:
+
+### M4 — 160-Clip 4-Voice Engine Selection (`--verify-dictation-g2 --dictation-engine all`)
+Corpus: 48 technical/coding/DARKO/Afterword clips + 80 sanitized real user prompts + 32 everyday prose controls across 4 voices (`Samantha`, `Daniel`, `Karen`, `Moira`), scored dictionary-off → dictionary-on (`54` terms, `29` replacements, `200` scanned `AfterwordCore` symbols; Parakeet also with CTC 110M boosting):
+
+| Engine | Backend | Exact Tech Tokens (Off → On) | Corpus WER (Off → On) | Real Prompts WER | Forbidden Prose Leaks | Decode+Fmt p50 / p95 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Parakeet (`fluid-speech-pro` + CTC 110M) | ANE + CPU | 21/104 (20.2%) → 70/104 (67.3%) | 11.82% → 7.39% | 6.76% | 0 | 75 ms / 179 ms |
+| Cohere 2.0 Nano (`cohere-2.0-nano`) | Metal 4 GPU | 26/104 (25.0%) → 74/104 (71.2%) | 11.21% → 6.68% | 6.58% | 0 | 16 ms / 21 ms |
+| **Cohere 2.0 (2B) (`cohere-2.0`)** | **Metal 4 GPU** | **29/104 (27.9%) → 77/104 (74.0%)** | **10.91% → 6.27%** | **6.12%** | **0** | **36 ms / 46 ms** |
+
+**Decision:** **Cohere 2.0 (2B) Metal 4 GPU (`cohere2B`)** is the Mac Studio default dictation engine — highest exact technical token rate (+6.7 pts over Parakeet+CTC), lowest WER on both coding (`10.47%`) and real prompts (`6.12%`), zero forbidden prose leaks, and 46 ms p95 decode+format latency.
+
+### M2 — Gate G1 Idle Component Latency (`cohere-2.0` live via-capture, 3 voices pooled)
+- `02s` (`n=9`): key-up→paste **p50 66 ms, p95 85 ms** (max 85 ms) — **PASS**
+- `08s` (`n=9`): key-up→paste **p50 75 ms, p95 86 ms** (max 86 ms) — **PASS**
+- `15s` (`n=9`): key-up→paste **p50 84 ms, p95 111 ms** (max 111 ms) — **PASS**
+- `30s` (`n=9`): key-up→paste **p50 100 ms, p95 110 ms** (max 110 ms) — **PASS**
+- Empty runs: `0/36`.
+
+### M3 — Automated Cross-App Insertion Matrix (`scripts/dictation-matrix-run.py`, signed `Afterword.app`)
+
+| Target App | Method | Release → Insert | Exact 1× | Clipboard Restored | Notes |
+| --- | --- | --- | --- | --- | --- |
+| T3 Code (Nightly) (`com.t3tools.t3code`) | paste | 73 ms | PASS | PASS | Empty composer verified; never presses Return |
+| Claude Desktop (`com.anthropic.claudefordesktop`) | paste | 71 ms | PASS | PASS | Exact 1× insertion; clipboard restored |
+| Terminal (`com.apple.Terminal`) | paste | 106 ms | PASS | PASS | Raw TTY byte-for-byte capture |
+| Terminal over SSH → M5 (`com.apple.Terminal`) | paste | 81 ms | PASS | PASS | Live `ssh -tt m5-max` TTY capture |
+| Chrome textarea (`com.google.Chrome`) | paste | 88 ms | PASS | PASS | Scratch local HTML textarea |
+| Notes (`com.apple.Notes`) | paste | 91 ms | PASS | PASS | Scratch note |
+| Mail (`com.apple.mail`) | paste | 79 ms | PASS | PASS | Native Apple Mail draft |
+| Messages (`com.apple.MobileSMS`) | paste | 86 ms | PASS | PASS | Empty no-recipient draft; never presses Return |
+| Darko Viewer → M5 (`com.kmedved.darko-display.viewer`) | paste `[remote-viewer]` | 600 ms | PASS | plain text restored* | Live two-Mac session to `m5promax.local:4433` → M5 `NSTextView` sink; \*Darko Viewer + Universal Clipboard syncs plain text only across Macs |
+
+### Robustness Gates (Mac Studio)
+- Single-owner `flock`: secondary launch reported `owner=false` (`Dictation is owned by another running Afterword`) — **PASS**.
+- Secure Event Input (`EnableSecureEventInput`): `secureInput=true` detected live — **PASS**.
+- Missing model variant: reported missing-model error with zero silent fallback — **PASS**.
+- 100× rapid start/cancel cycles on real Studio USB microphone + `dictation-mic-probe.swift`: `input: stopped; default input device running somewhere: false` — **PASS**.
+- Cleanup safety guards: `DictationPrivacyDenyList.isDenied(bundleID: nil)` fails closed; `.verbatim` bypasses LLM cleanup unless Select-to-Rewrite Edit Mode is active; fresh-install `denoiseBeforeTranscription` defaults to `false`.

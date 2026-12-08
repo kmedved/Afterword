@@ -265,8 +265,8 @@ public enum DictationPipeline {
     /// - Blank formatter output skips the cleanup slot (`skipped`) and inserts nothing.
     /// - Cleanup output is trimmed; blank output counts as `failed`. A stage that misses the
     ///   deadline is cancelled and never awaited, so a stage that ignores cancellation can't
-    ///   block insertion. Cancelling the caller's task counts as `failed`. The stage sees the
-    ///   resolved style (including Verbatim) and decides itself whether to change anything.
+    ///   block insertion. Cancelling the caller's task counts as `failed`. Verbatim style skips
+    ///   cleanup completely unless Select-to-Rewrite Edit Mode is active on selected text.
     /// - Flattening turns every whitespace run that holds a line break into one space and
     ///   keeps list markers ("1. a 2. b", "- a - b"), which still read as a list on one line.
     /// - Trailing whitespace and line breaks are dropped before the join, so the inserted text
@@ -301,7 +301,10 @@ public enum DictationPipeline {
                   !trimmed.isEmpty else { return nil }
             return trimmed
         }()
-        if let cleanup, !isBlank(formatted) {
+        // Verbatim style must never be altered by an LLM cleanup stage (Select-to-Rewrite Edit Mode
+        // still runs when the user explicitly selected text to transform).
+        let shouldRunCleanup = !isBlank(formatted) && (style != .verbatim || effectiveSelectedText != nil)
+        if let cleanup, shouldRunCleanup {
             let request = DictationCleanupRequest(
                 text: formatted,
                 style: style,

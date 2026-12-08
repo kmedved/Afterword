@@ -201,9 +201,11 @@ public enum DictationPrivacyDenyList {
         "in.sinew.Enpass-Desktop",
     ]
 
+    /// Returns `true` for known password managers, user-denied apps, or missing/unknown bundle IDs
+    /// (fail-closed: cloud cleanup must never send text when the frontmost app cannot be identified).
     public static func isDenied(bundleID: String?, extraDenied: [String] = []) -> Bool {
         guard let raw = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return false
+            return true
         }
         let lower = raw.lowercased()
         if defaultDeniedBundleIDs.contains(where: { $0.lowercased() == lower }) {
