@@ -80,6 +80,18 @@ final class MacDictationController: ObservableObject {
     /// Whether the event tap is live.
     @Published private(set) var isHotkeyActive = false
     @Published private(set) var isPasteLastShortcutRegistered = false
+    /// Multi-part identifiers extracted from pinned project folders (separate from `vocabulary.maxHints`).
+    @Published private(set) var projectSymbols: [String] = []
+    @Published private(set) var projectScannedFilesCount: Int = 0
+    @Published private(set) var isScanningProjects = false
+    /// Optional Parakeet CTC 110M vocabulary boosting model state.
+    @Published private(set) var isVocabularyBoostInstalled = false
+    @Published private(set) var isDownloadingVocabularyBoost = false
+    @Published private(set) var vocabularyBoostDownloadProgress: Double = 0
+    @Published private(set) var vocabularyBoostError: String?
+
+    /// Fired when the user modifies `vocabulary` or `appProfiles` locally so CloudKit syncs them.
+    var onSyncedPreferencesChanged: ((DictationVocabulary, DictationAppProfiles) -> Void)?
 
     /// Changing any preference applies it live and saves it.
     @Published var preferences = MacDictationPreferences() {
@@ -94,6 +106,7 @@ final class MacDictationController: ObservableObject {
     private let latencyURL: URL
     private let lockURL: URL
     private let audio: MacDictationAudioCapture
+    private let vocabularyBooster: MacVocabularyBooster
     private let transcriber: MacDictationTranscriber
     private let inserter: MacTextInserter
     private let monitor: MacHotkeyMonitor
@@ -130,6 +143,8 @@ final class MacDictationController: ObservableObject {
     private var spacePressSwallowed: Bool?
     private var historySaveTask: Task<Void, Never>?
     private var latencySaveTask: Task<Void, Never>?
+    private var projectScanTask: Task<Void, Never>?
+    private var isApplyingSyncedLedger = false
     private var lastHistoryPrune = Date()
 
     init(rootURL: URL, parakeetModelsRootURL: URL, defaults: UserDefaults, log: AppLog) {
@@ -144,7 +159,17 @@ final class MacDictationController: ObservableObject {
         self.preferences = preferences
         self.machine = PushToTalkMachine(configuration: preferences.machineConfiguration)
         self.audio = MacDictationAudioCapture(log: log)
-        self.transcriber = MacDictationTranscriber(parakeetModelsRootURL: parakeetModelsRootURL, log: log)
+        let boosterRoot = rootURL
+            .appendingPathComponent("Models", isDirectory: true)
+            .appendingPathComponent("VocabularyBoost", isDirectory: true)
+        let booster = MacVocabularyBooster(modelsRootURL: boosterRoot, log: log)
+        self.vocabularyBooster = booster
+        self.isVocabularyBoostInstalled = booster.isInstalled()
+        self.transcriber = MacDictationTranscriber(
+            parakeetModelsRootURL: parakeetModelsRootURL,
+            vocabularyBooster: booster,
+            log: log
+        )
         self.inserter = MacTextInserter(log: log)
         self.monitor = MacHotkeyMonitor(hotkey: preferences.hotkey, log: log)
         self.activeStyle = preferences.style
@@ -267,6 +292,7 @@ final class MacDictationController: ObservableObject {
         updatePasteLastShortcut()
         startHotkeyIfPossible()
         warmEngine()
+        rescanPinnedProjects()
         startPolling()
     }
 
@@ -766,7 +792,9 @@ final class MacDictationController: ObservableObject {
         let variant = dictation.preferences.parakeetVariant
         let context = MacDictationRecognitionContext(
             locale: dictation.preferences.locale,
-            contextualStrings: dictation.preferences.vocabulary.recognitionHints
+            contextualStrings: dictation.preferences.vocabulary.recognitionHints,
+            boostingTerms: dictation.preferences.vocabulary.boostingTerms(projectSymbols: projectSymbols),
+            vocabularyBoostingEnabled: dictation.preferences.vocabularyBoostingEnabled
         )
         dictation.session = Task { @MainActor [weak self] in
             do {
@@ -1000,7 +1028,8 @@ final class MacDictationController: ObservableObject {
                 appBundleID: releaseTarget.appBundleID ?? keyDownTarget.appBundleID,
                 textBefore: sameTarget && !releaseTarget.isSecure ? keyDownTarget.textBefore : nil,
                 textAfter: sameTarget && !releaseTarget.isSecure ? keyDownTarget.textAfter : nil,
-                preferences: prefs
+                preferences: prefs,
+                projectSymbols: projectSymbols
             )
         )
         dictation.timings.formatEnd = ProcessInfo.processInfo.systemUptime
@@ -1290,11 +1319,115 @@ final class MacDictationController: ObservableObject {
         return stats
     }
 
+    // MARK: - Pinned projects, CTC vocabulary boosting, & CloudKit sync
+
+    func rescanPinnedProjects() {
+        let paths = preferences.pinnedProjectPaths
+        projectScanTask?.cancel()
+        guard !paths.isEmpty else {
+            projectSymbols = []
+            projectScannedFilesCount = 0
+            isScanningProjects = false
+            return
+        }
+        isScanningProjects = true
+        let booster = vocabularyBooster
+        let boostEnabled = preferences.vocabularyBoostingEnabled
+        let vocab = preferences.vocabulary
+        projectScanTask = Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .utility) {
+                ProjectVocabularyScanner.scan(folderPaths: paths)
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.projectSymbols = result.symbols
+            self.projectScannedFilesCount = result.scannedFiles
+            self.isScanningProjects = false
+            self.log.info("Scanned \(result.foldersScanned) pinned project folder(s): \(result.symbols.count) multi-part symbols from \(result.scannedFiles) files")
+            if boostEnabled {
+                let terms = vocab.boostingTerms(projectSymbols: result.symbols)
+                Task.detached(priority: .utility) { await booster.warmUp(terms: terms) }
+            }
+        }
+    }
+
+    func downloadVocabularyBoostModel() async {
+        guard !isDownloadingVocabularyBoost else { return }
+        vocabularyBoostError = nil
+        isDownloadingVocabularyBoost = true
+        vocabularyBoostDownloadProgress = 0
+        defer {
+            isDownloadingVocabularyBoost = false
+            vocabularyBoostDownloadProgress = 0
+            isVocabularyBoostInstalled = vocabularyBooster.isInstalled()
+        }
+        do {
+            try await vocabularyBooster.downloadModel { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    self?.vocabularyBoostDownloadProgress = fraction
+                }
+            }
+            if preferences.vocabularyBoostingEnabled {
+                let terms = preferences.vocabulary.boostingTerms(projectSymbols: projectSymbols)
+                await vocabularyBooster.warmUp(terms: terms)
+            }
+        } catch {
+            vocabularyBoostError = "Download failed: \(error.localizedDescription)"
+            log.error("Vocabulary boosting CTC model download failed: \(error)")
+        }
+    }
+
+    func removeVocabularyBoostModel() async {
+        vocabularyBoostError = nil
+        do {
+            try await vocabularyBooster.removeModel()
+            isVocabularyBoostInstalled = vocabularyBooster.isInstalled()
+            if !isVocabularyBoostInstalled, preferences.vocabularyBoostingEnabled {
+                preferences.vocabularyBoostingEnabled = false
+            }
+        } catch {
+            vocabularyBoostError = "Could not remove model: \(error.localizedDescription)"
+            log.error("Vocabulary boosting CTC model removal failed: \(error)")
+        }
+    }
+
+    /// Applies remote personal-dictionary & per-app profile changes received from CloudKit without
+    /// re-triggering a local upload loop.
+    func applySyncedLedger(_ ledger: DictationSyncLedger) {
+        let projectedVocab = ledger.projectedVocabulary()
+        let projectedProfiles = ledger.projectedAppProfiles()
+        guard projectedVocab != preferences.vocabulary || projectedProfiles != preferences.appProfiles else { return }
+        isApplyingSyncedLedger = true
+        defer { isApplyingSyncedLedger = false }
+        if projectedVocab != preferences.vocabulary {
+            preferences.vocabulary = projectedVocab
+        }
+        if projectedProfiles != preferences.appProfiles {
+            preferences.appProfiles = projectedProfiles
+        }
+        log.info("Applied CloudKit dictation dictionary (\(projectedVocab.cleanedTerms.count) terms, \(projectedVocab.replacements.count) replacements)")
+    }
+
     // MARK: - Preferences
 
     private func preferencesDidChange(from oldValue: MacDictationPreferences) {
         guard preferences != oldValue else { return }
         preferences.save(to: defaults)
+        if !isApplyingSyncedLedger,
+           preferences.vocabulary != oldValue.vocabulary || preferences.appProfiles != oldValue.appProfiles {
+            onSyncedPreferencesChanged?(preferences.vocabulary, preferences.appProfiles)
+        }
+        if preferences.pinnedProjectPaths != oldValue.pinnedProjectPaths {
+            rescanPinnedProjects()
+        }
+        if preferences.vocabularyBoostingEnabled != oldValue.vocabularyBoostingEnabled
+            || preferences.vocabulary != oldValue.vocabulary {
+            isVocabularyBoostInstalled = vocabularyBooster.isInstalled()
+            if preferences.vocabularyBoostingEnabled && isVocabularyBoostInstalled {
+                let terms = preferences.vocabulary.boostingTerms(projectSymbols: projectSymbols)
+                let booster = vocabularyBooster
+                Task.detached(priority: .utility) { await booster.warmUp(terms: terms) }
+            }
+        }
         guard isStarted else { return }
 
         if preferences.isEnabled != oldValue.isEnabled {

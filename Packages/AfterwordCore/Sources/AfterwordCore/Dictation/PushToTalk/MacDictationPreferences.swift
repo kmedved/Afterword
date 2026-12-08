@@ -88,6 +88,10 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     public var pasteLastShortcutEnabled: Bool = true
     public var showsHUD: Bool = true
     public var vocabulary: DictationVocabulary = DictationVocabulary()
+    /// Local folders whose multi-part file and type names bias dictation (gitignore-aware, bounded).
+    public var pinnedProjectPaths: [String] = []
+    /// Run FluidAudio CTC vocabulary boosting on Parakeet dictation when the CTC model is installed.
+    public var vocabularyBoostingEnabled: Bool = false
 
     public init() {}
 
@@ -112,6 +116,8 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         case pasteLastShortcutEnabled
         case showsHUD
         case vocabulary
+        case pinnedProjectPaths
+        case vocabularyBoostingEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -145,6 +151,8 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         if let v: Bool = value(.pasteLastShortcutEnabled) { pasteLastShortcutEnabled = v }
         if let v: Bool = value(.showsHUD) { showsHUD = v }
         if let v: DictationVocabulary = value(.vocabulary) { vocabulary = v }
+        if let v: [String] = value(.pinnedProjectPaths) { pinnedProjectPaths = v }
+        if let v: Bool = value(.vocabularyBoostingEnabled) { vocabularyBoostingEnabled = v }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -169,6 +177,8 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         try container.encode(pasteLastShortcutEnabled, forKey: .pasteLastShortcutEnabled)
         try container.encode(showsHUD, forKey: .showsHUD)
         try container.encode(vocabulary, forKey: .vocabulary)
+        try container.encode(pinnedProjectPaths, forKey: .pinnedProjectPaths)
+        try container.encode(vocabularyBoostingEnabled, forKey: .vocabularyBoostingEnabled)
     }
 
     /// `tailPaddingMs` clamped to 0...500.
@@ -217,6 +227,12 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         }
         if let endsWithPeriod = profile.endsWithPeriod {
             options.endsWithPeriod = endsWithPeriod
+        }
+        if let codeSymbols = profile.codeSymbols {
+            options.codeSymbols = codeSymbols
+        }
+        if let preserveLowercaseTerms = profile.preserveLowercaseTerms {
+            options.preserveLowercaseTerms = preserveLowercaseTerms
         }
         return ResolvedProfile(
             style: profile.style ?? style,

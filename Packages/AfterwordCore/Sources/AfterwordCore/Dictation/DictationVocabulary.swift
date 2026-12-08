@@ -109,7 +109,10 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
         let rules = usableReplacements.sorted { Self.wordCount($0.from) > Self.wordCount($1.from) }
         guard !rules.isEmpty, !text.isEmpty else { return text }
         var segments: [(text: String, locked: Bool)] = [(text, false)]
+        let initialLower = text.lowercased()
         for rule in rules {
+            let ruleWords = rule.from.lowercased().split(whereSeparator: \.isWhitespace)
+            guard !ruleWords.isEmpty, ruleWords.allSatisfy({ initialLower.contains($0) }) else { continue }
             guard let regex = Self.wordRegex(for: rule.from) else { continue }
             let replacement = rule.to.trimmingCharacters(in: .whitespacesAndNewlines)
             var next: [(text: String, locked: Bool)] = []
@@ -149,12 +152,87 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
         return output
     }
 
+    /// Combined terms for CTC vocabulary boosting (`VocabularyBoostingSession`): user's personal
+    /// dictionary hints (up to `maxHints`) plus pinned project multi-part symbols (under their own
+    /// separate `ProjectVocabularyScanner.maxSymbols` budget), deduplicated case-insensitively.
+    public func boostingTerms(projectSymbols: [String] = []) -> [String] {
+        var seen = Set<String>()
+        var combined: [String] = []
+        for candidate in recognitionHints {
+            if seen.insert(candidate.lowercased()).inserted {
+                combined.append(candidate)
+            }
+        }
+        var addedProject = 0
+        for symbol in projectSymbols {
+            let trimmed = symbol.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+            combined.append(trimmed)
+            addedProject += 1
+            if addedProject >= ProjectVocabularyScanner.maxSymbols { break }
+        }
+        return combined
+    }
+
     /// `text` with each custom term's exact spelling restored where it appears as whole words in
-    /// another case ("iphone" -> "iPhone"). All-lowercase terms are left alone so a sentence start
-    /// keeps its capital.
-    public func restoringTermSpellings(in text: String) -> String {
+    /// another case ("iphone" -> "iPhone").
+    ///
+    /// By default (`preserveLowercase == false`), all-lowercase terms are left alone so a sentence
+    /// start keeps its capital (`"Kubectl apply."`). When `preserveLowercase == true` (prompt and
+    /// terminal profiles), all-lowercase custom terms are restored too (`"kubectl apply"`).
+    /// `extraTerms` (e.g. pinned project multi-part identifiers) restore their mixed-case spelling
+    /// as well without consuming `DictationVocabulary.maxHints`. When `joinSpokenIdentifiers == true`
+    /// (prompt/terminal code mode), spaced spoken forms of multi-part identifiers (`"dictation
+    /// pipeline"` -> `"DictationPipeline"`, `"cloud sync engine"` -> `"CloudSyncEngine"`) are also
+    /// joined and cased, longest phrases first.
+    public func restoringTermSpellings(
+        in text: String,
+        preserveLowercase: Bool = false,
+        extraTerms: [String] = [],
+        joinSpokenIdentifiers: Bool = false
+    ) -> String {
         var output = text
-        for term in cleanedTerms where term != term.lowercased() {
+        var candidates: [String] = []
+        var seen = Set<String>()
+        for term in cleanedTerms {
+            guard preserveLowercase || term != term.lowercased() else { continue }
+            if seen.insert(term.lowercased()).inserted {
+                candidates.append(term)
+            }
+        }
+        for symbol in extraTerms {
+            let trimmed = symbol.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != trimmed.lowercased(),
+                  seen.insert(trimmed.lowercased()).inserted else { continue }
+            candidates.append(trimmed)
+        }
+        if joinSpokenIdentifiers {
+            let outputWords = Set(
+                output.lowercased()
+                    .split { !($0.isLetter || $0.isNumber || $0 == "_") }
+                    .map(String.init)
+            )
+            let multiPart: [(words: [String], phrase: String, canonical: String)] = candidates.compactMap { term in
+                guard let words = ProjectVocabularyScanner.spokenWords(of: term),
+                      words.allSatisfy({ outputWords.contains($0) }) else { return nil }
+                return (words, words.joined(separator: " "), term)
+            }.sorted { lhs, rhs in
+                if lhs.words.count != rhs.words.count { return lhs.words.count > rhs.words.count }
+                return lhs.phrase.count > rhs.phrase.count
+            }
+            for item in multiPart {
+                guard let regex = Self.wordRegex(for: item.phrase) else { continue }
+                let range = NSRange(location: 0, length: (output as NSString).length)
+                output = regex.stringByReplacingMatches(
+                    in: output,
+                    range: range,
+                    withTemplate: NSRegularExpression.escapedTemplate(for: item.canonical)
+                )
+            }
+        }
+        let lowerOutput = output.lowercased()
+        for term in candidates {
+            guard lowerOutput.contains(term.lowercased()) else { continue }
             guard let regex = Self.wordRegex(for: term) else { continue }
             let range = NSRange(location: 0, length: (output as NSString).length)
             output = regex.stringByReplacingMatches(

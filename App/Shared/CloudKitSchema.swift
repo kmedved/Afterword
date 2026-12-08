@@ -5,7 +5,9 @@ import Foundation
 import zlib
 
 /// Two-zone Private CloudKit record schema:
-/// - `Library` zone: `Recording` (`rec-<uuid>`) and per-engine `Transcript` (`tx-<uuid>-<engineKey>`)
+/// - `Library` zone: `Recording` (`rec-<uuid>`), per-engine `Transcript` (`tx-<uuid>-<engineKey>`),
+///   and small per-entry dictation dictionary/profile records (`DictationTerm`, `DictationReplacement`,
+///   `DictationProfile` — never carrying audio assets, preserving Invariant #3).
 /// - `Audio` zone: immutable `AudioFile` (`audio-<uuid>`) carrying the audio `CKAsset`
 enum CloudKitSchema {
     static let libraryZoneID = CKRecordZone.ID(zoneName: "Library")
@@ -15,32 +17,45 @@ enum CloudKitSchema {
         case recording(UUID)
         case audio(UUID)
         case transcript(recordingID: UUID, engineKey: String)
+        case dictationTerm(String)
+        case dictationReplacement(UUID)
+        case dictationProfile(String)
 
         var recordType: String {
             switch self {
             case .recording: return "Recording"
             case .audio: return "AudioFile"
             case .transcript: return "Transcript"
+            case .dictationTerm: return "DictationTerm"
+            case .dictationReplacement: return "DictationReplacement"
+            case .dictationProfile: return "DictationProfile"
             }
         }
 
-        var recordingID: UUID {
+        var recordingID: UUID? {
             switch self {
             case .recording(let id), .audio(let id), .transcript(let id, _):
                 return id
+            case .dictationTerm, .dictationReplacement, .dictationProfile:
+                return nil
             }
         }
 
         var recordID: CKRecord.ID {
-            let uuidString = recordingID.uuidString.lowercased()
             switch self {
-            case .recording:
-                return CKRecord.ID(recordName: "rec-\(uuidString)", zoneID: libraryZoneID)
-            case .audio:
-                return CKRecord.ID(recordName: "audio-\(uuidString)", zoneID: audioZoneID)
-            case .transcript(_, let engineKey):
+            case .recording(let id):
+                return CKRecord.ID(recordName: "rec-\(id.uuidString.lowercased())", zoneID: libraryZoneID)
+            case .audio(let id):
+                return CKRecord.ID(recordName: "audio-\(id.uuidString.lowercased())", zoneID: audioZoneID)
+            case .transcript(let id, let engineKey):
                 let safeEngine = RecordingStoreLayout.sanitizeEngineKey(engineKey)
-                return CKRecord.ID(recordName: "tx-\(uuidString)-\(safeEngine)", zoneID: libraryZoneID)
+                return CKRecord.ID(recordName: "tx-\(id.uuidString.lowercased())-\(safeEngine)", zoneID: libraryZoneID)
+            case .dictationTerm(let key):
+                return CKRecord.ID(recordName: key, zoneID: libraryZoneID)
+            case .dictationReplacement(let id):
+                return CKRecord.ID(recordName: "drep-\(id.uuidString.lowercased())", zoneID: libraryZoneID)
+            case .dictationProfile(let key):
+                return CKRecord.ID(recordName: key, zoneID: libraryZoneID)
             }
         }
 
@@ -65,6 +80,15 @@ enum CloudKitSchema {
                 let enginePart = String(remainder[remainder.index(after: separatorIndex)...])
                 guard !enginePart.isEmpty, let uuid = UUID(uuidString: uuidPart) else { return nil }
                 self = .transcript(recordingID: uuid, engineKey: enginePart)
+            } else if recordID.zoneID == libraryZoneID, name.hasPrefix("dterm-"), name.count > 6 {
+                self = .dictationTerm(name)
+            } else if recordID.zoneID == libraryZoneID, name.hasPrefix("drep-") {
+                let raw = String(name.dropFirst(5))
+                guard let uuid = UUID(uuidString: raw),
+                      name == "drep-\(uuid.uuidString.lowercased())" else { return nil }
+                self = .dictationReplacement(uuid)
+            } else if recordID.zoneID == libraryZoneID, name.hasPrefix("dprof-"), name.count > 6 {
+                self = .dictationProfile(name)
             } else {
                 return nil
             }
@@ -188,6 +212,99 @@ enum CloudKitSchema {
             throw SchemaError.invalidRecord(assetFileURL.lastPathComponent)
         }
         return transcript
+    }
+
+    // MARK: - Dictation Dictionary & App Profiles (Library Zone Only)
+
+    static func apply(dictationTerm entry: SyncedDictationTerm, to existing: CKRecord? = nil) -> CKRecord {
+        let record = existing ?? CKRecord(
+            recordType: "DictationTerm",
+            recordID: RecordKind.dictationTerm(entry.id).recordID
+        )
+        record["term"] = entry.term
+        record["modifiedAt"] = entry.modifiedAt
+        record["deletedAt"] = entry.deletedAt
+        return record
+    }
+
+    static func decodeDictationTerm(from record: CKRecord) throws -> SyncedDictationTerm {
+        guard record.recordType == "DictationTerm",
+              case .dictationTerm(let key) = RecordKind(recordID: record.recordID),
+              let modifiedAt = record["modifiedAt"] as? Date else {
+            throw SchemaError.invalidRecord(record.recordID.recordName)
+        }
+        return SyncedDictationTerm(
+            id: key,
+            term: record["term"] as? String ?? "",
+            modifiedAt: modifiedAt,
+            deletedAt: record["deletedAt"] as? Date
+        )
+    }
+
+    static func apply(dictationReplacement entry: SyncedDictationReplacement, to existing: CKRecord? = nil) -> CKRecord {
+        let record = existing ?? CKRecord(
+            recordType: "DictationReplacement",
+            recordID: RecordKind.dictationReplacement(entry.id).recordID
+        )
+        record["from"] = entry.from
+        record["to"] = entry.to
+        record["modifiedAt"] = entry.modifiedAt
+        record["deletedAt"] = entry.deletedAt
+        return record
+    }
+
+    static func decodeDictationReplacement(from record: CKRecord) throws -> SyncedDictationReplacement {
+        guard record.recordType == "DictationReplacement",
+              case .dictationReplacement(let id) = RecordKind(recordID: record.recordID),
+              let modifiedAt = record["modifiedAt"] as? Date else {
+            throw SchemaError.invalidRecord(record.recordID.recordName)
+        }
+        return SyncedDictationReplacement(
+            id: id,
+            from: record["from"] as? String ?? "",
+            to: record["to"] as? String ?? "",
+            modifiedAt: modifiedAt,
+            deletedAt: record["deletedAt"] as? Date
+        )
+    }
+
+    static func apply(dictationProfile entry: SyncedDictationAppProfile, to existing: CKRecord? = nil) -> CKRecord {
+        let record = existing ?? CKRecord(
+            recordType: "DictationProfile",
+            recordID: RecordKind.dictationProfile(entry.id).recordID
+        )
+        record["bundleID"] = entry.bundleID
+        if let profile = entry.profile,
+           let data = try? AfterwordJSONCoding.makeEncoder().encode(profile),
+           let json = String(data: data, encoding: .utf8) {
+            record["profileJSON"] = json
+        } else {
+            record["profileJSON"] = nil
+        }
+        record["modifiedAt"] = entry.modifiedAt
+        record["deletedAt"] = entry.deletedAt
+        return record
+    }
+
+    static func decodeDictationProfile(from record: CKRecord) throws -> SyncedDictationAppProfile {
+        guard record.recordType == "DictationProfile",
+              case .dictationProfile = RecordKind(recordID: record.recordID),
+              let bundleID = record["bundleID"] as? String, !bundleID.isEmpty,
+              let modifiedAt = record["modifiedAt"] as? Date else {
+            throw SchemaError.invalidRecord(record.recordID.recordName)
+        }
+        let profile: DictationAppProfile?
+        if let json = record["profileJSON"] as? String, !json.isEmpty {
+            profile = try? AfterwordJSONCoding.makeDecoder().decode(DictationAppProfile.self, from: Data(json.utf8))
+        } else {
+            profile = nil
+        }
+        return SyncedDictationAppProfile(
+            bundleID: bundleID,
+            profile: profile,
+            modifiedAt: modifiedAt,
+            deletedAt: record["deletedAt"] as? Date
+        )
     }
 
     // MARK: - Gzip Helpers

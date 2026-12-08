@@ -48,6 +48,9 @@ actor ParakeetModelStore {
     init(modelsRootURL: URL, log: AppLog) {
         self.modelsRootURL = modelsRootURL
         self.log = log
+        // Keep FluidAudio internal debug logs (which may contain transcript tokens) quiet.
+        AppLogger.minimumLevel = .warning
+        AppLogger.mirrorsToConsole = false
         try? FileManager.default.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
@@ -740,6 +743,23 @@ extension ParakeetModelStore {
         variant: String,
         compute: ParakeetDictationCompute
     ) async throws -> String {
+        let output = try await transcribeDictationSamplesWithTimings(
+            samples,
+            locale: locale,
+            variant: variant,
+            compute: compute
+        )
+        return output.text
+    }
+
+    /// Decodes one in-memory 16 kHz mono clip and returns both the trimmed text and raw token
+    /// timings (used by optional CTC `VocabularyBoostingSession` rescoring).
+    func transcribeDictationSamplesWithTimings(
+        _ samples: [Float],
+        locale: Locale?,
+        variant: String,
+        compute: ParakeetDictationCompute
+    ) async throws -> (text: String, tokenTimings: [TokenTiming]) {
         guard ParakeetModelCatalog.supportsLocale(locale, for: variant) else {
             throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
         }
@@ -749,7 +769,10 @@ extension ParakeetModelStore {
         let languageHint: Language? = Self.isFluidSpeechPro(variant) ? nil : Self.parakeetLanguage(for: locale)
         var decoderState = try TdtDecoderState(decoderLayers: decoderLayers)
         let result = try await manager.transcribe(samples, decoderState: &decoderState, language: languageHint)
-        return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (
+            result.text.trimmingCharacters(in: .whitespacesAndNewlines),
+            result.tokenTimings ?? []
+        )
     }
 
     /// Frees the loaded model once in-flight dictation decodes and loads finish (waits up to

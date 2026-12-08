@@ -88,13 +88,14 @@ enum DictationTextRules {
         for formatted: String,
         beforeContext: String?,
         afterContext: String?,
-        isWord: ((String) -> Bool)? = nil
+        isWord: ((String) -> Bool)? = nil,
+        protectedTerms: [String] = []
     ) -> String {
         guard !formatted.isEmpty else { return "" }
         var output = formatted
 
         if let isWord, !startsSentence(after: beforeContext) {
-            output = continuingSentence(output, isWord: isWord)
+            output = continuingSentence(output, isWord: isWord, protectedTerms: protectedTerms)
         }
 
         // A Chinese or Japanese dictation inserted into a sentence that goes on after the cursor
@@ -218,16 +219,56 @@ enum DictationTextRules {
 
     /// Lowercases the first letter of words that continue a sentence, as typing would. Keeps
     /// "I" and its contractions, acronyms ("NASA"), words with capitals inside ("McDonald's"),
-    /// and words whose lowercase form `isWord` doesn't know, which are likely names.
-    static func continuingSentence(_ text: String, isWord: (String) -> Bool) -> String {
+    /// code-shaped tokens (flags, paths, `snake_case`, `camelCase`, `file.ext`), personal
+    /// dictionary terms (`protectedTerms`), and words whose lowercase form `isWord` doesn't know.
+    static func continuingSentence(
+        _ text: String,
+        isWord: (String) -> Bool,
+        protectedTerms: [String] = []
+    ) -> String {
         guard let first = text.first, first.isUppercase else { return text }
+        let fullToken = String(text.prefix { !$0.isWhitespace })
+        // Protect code-shaped first tokens: paths, dotted filenames, snake_case, flags.
+        if isCodeShapedToken(fullToken) { return text }
         let word = String(text.prefix { $0.isLetter || $0 == "'" || $0 == "’" })
         if word == "I" || word.hasPrefix("I'") || word.hasPrefix("I’") { return text }
         let letters = word.filter(\.isLetter)
         if letters.count >= 2, letters == letters.uppercased() { return text }
         if letters.dropFirst().contains(where: \.isUppercase) { return text }
+        if !protectedTerms.isEmpty {
+            let wordLower = word.lowercased()
+            let tokenLower = fullToken.trimmingCharacters(in: CharacterSet(charactersIn: ".,!?;:()[]{}\"'")).lowercased()
+            if protectedTerms.contains(where: {
+                let lowered = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return !lowered.isEmpty && (lowered == wordLower || lowered == tokenLower)
+            }) {
+                return text
+            }
+        }
         guard isWord(word.lowercased()) else { return text }
         return first.lowercased() + text.dropFirst()
+    }
+
+    /// True for tokens shaped like code identifiers, file paths, dotted filenames, or CLI flags.
+    static func isCodeShapedToken(_ token: String) -> Bool {
+        guard !token.isEmpty else { return false }
+        if token.hasPrefix("-") || token.hasPrefix("/") || token.hasPrefix(".") || token.hasPrefix("~") {
+            return true
+        }
+        if token.contains("@") || token.contains("_") || token.contains("/") {
+            return true
+        }
+        // Dotted filename or domain ("Package.swift", "main.py", "example.com"), excluding trailing sentence period.
+        let chars = Array(token)
+        if chars.count >= 3 {
+            for i in 1..<(chars.count - 1) where chars[i] == "." {
+                if (chars[i - 1].isLetter || chars[i - 1].isNumber)
+                    && (chars[i + 1].isLetter || chars[i + 1].isNumber) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /// Full-width marks that close or continue a clause, before which a dictation's "。" goes.
@@ -518,15 +559,23 @@ enum DictationTextRules {
         return letters.dropFirst().contains(where: \.isUppercase)
     }
 
-    /// Whether the word at `index` is an address ("john@gmail.com"), whose case stays.
-    /// Whether the word at `index` is an address ("@") or a code identifier joined by
-    /// underscores ("gonna_helper"), which keep their case.
+    /// Whether the word at `index` is an address ("@"), a code identifier joined by
+    /// underscores ("gonna_helper"), a file path ("docs/decisions.md"), a dotted filename
+    /// ("main.swift"), a CLI flag ("--verbose"), or camelCase ("fooBar"), which keep their case.
     private static func isAddress(_ chars: [Character], at index: Int) -> Bool {
+        var start = index
+        while start > 0, !chars[start - 1].isWhitespace {
+            start -= 1
+        }
         var end = index
         while end < chars.count, !chars[end].isWhitespace {
-            if chars[end] == "@" || chars[end] == "_" { return true }
             end += 1
         }
+        let token = String(chars[start..<end])
+        if isCodeShapedToken(token) { return true }
+        // Inner uppercase ("camelCase", "iPhone") keeps its lowercase opening letter.
+        let letters = token.filter(\.isLetter)
+        if letters.dropFirst().contains(where: \.isUppercase) { return true }
         return false
     }
 
@@ -700,10 +749,11 @@ enum DictationTextRules {
     }
 
     private static func fixSpacingBeforePunctuation(in text: String) -> String {
-        // Never before an emoticon (":-)", ";)"), which follows a space.
+        // Never before an emoticon (":-)", ";)"), which follows a space, and never before a
+        // leading-dot filename (".gitignore", ".env").
         var result = text.replacingOccurrences(
-            of: #"\s+([,.;:!?])(?!-?[()])"#,
-            with: "$1",
+            of: #"\s+(?:([,;!?])(?!-?[()])|(:)(?!-?[()])|(\.)(?![A-Za-z]))"#,
+            with: "$1$2$3",
             options: .regularExpression
         )
         result = result.replacingOccurrences(

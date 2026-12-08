@@ -27,30 +27,66 @@ public enum DictationFormatter {
         public var numbersAsDigits: Bool
         /// Off, no line ends with a full stop (questions and exclamations keep theirs).
         public var endsWithPeriod: Bool
+        /// Spoken code symbols and casing commands ("dash dash verbose" -> "--verbose",
+        /// "main dot swift" -> "main.swift", "docs slash decisions dot md" -> "docs/decisions.md",
+        /// "camel case foo bar" -> "fooBar"). On for prompt and terminal profiles.
+        public var codeSymbols: Bool
+        /// When true, all-lowercase personal dictionary terms ("kubectl", "swift") keep their
+        /// lowercase spelling even at sentence starts.
+        public var preserveLowercaseTerms: Bool
 
         public init(
             language: String? = nil,
             formatsLists: Bool = true,
             spokenPunctuation: Bool = true,
             numbersAsDigits: Bool = true,
-            endsWithPeriod: Bool = true
+            endsWithPeriod: Bool = true,
+            codeSymbols: Bool = false,
+            preserveLowercaseTerms: Bool = false
         ) {
             self.language = language
             self.formatsLists = formatsLists
             self.spokenPunctuation = spokenPunctuation
             self.numbersAsDigits = numbersAsDigits
             self.endsWithPeriod = endsWithPeriod
+            self.codeSymbols = codeSymbols
+            self.preserveLowercaseTerms = preserveLowercaseTerms
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case language
+            case formatsLists
+            case spokenPunctuation
+            case numbersAsDigits
+            case endsWithPeriod
+            case codeSymbols
+            case preserveLowercaseTerms
+        }
+
+        /// Tolerant: older JSON without `codeSymbols` / `preserveLowercaseTerms` decodes cleanly.
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            language = (try? container.decodeIfPresent(String.self, forKey: .language)) ?? nil
+            formatsLists = ((try? container.decodeIfPresent(Bool.self, forKey: .formatsLists)) ?? nil) ?? true
+            spokenPunctuation = ((try? container.decodeIfPresent(Bool.self, forKey: .spokenPunctuation)) ?? nil) ?? true
+            numbersAsDigits = ((try? container.decodeIfPresent(Bool.self, forKey: .numbersAsDigits)) ?? nil) ?? true
+            endsWithPeriod = ((try? container.decodeIfPresent(Bool.self, forKey: .endsWithPeriod)) ?? nil) ?? true
+            codeSymbols = ((try? container.decodeIfPresent(Bool.self, forKey: .codeSymbols)) ?? nil) ?? false
+            preserveLowercaseTerms = ((try? container.decodeIfPresent(Bool.self, forKey: .preserveLowercaseTerms)) ?? nil) ?? false
         }
 
         public static let standard = Options()
     }
 
     /// `raw` cleaned up in `style`, with `vocabulary`'s replacements and spellings applied.
+    /// `projectSymbols` are multi-part identifiers from pinned project folders (separate budget
+    /// from `DictationVocabulary.maxHints`).
     public static func format(
         _ raw: String,
         style: DictationStyle,
         vocabulary: DictationVocabulary = DictationVocabulary(),
-        options: Options = .standard
+        options: Options = .standard,
+        projectSymbols: [String] = []
     ) -> String {
         guard style != .verbatim else {
             // Verbatim keeps the model's tabs and indentation (`DictationTextRules.verbatim`).
@@ -66,7 +102,10 @@ public enum DictationFormatter {
         let numbered = options.numbersAsDigits
             ? SpokenNumbers.digits(in: counted, language: options.language, protectedTerms: vocabulary.recognitionHints)
             : counted
-        let cleaned = SpokenCleanupRules.clean(numbered, language: options.language)
+        let codeFormatted = options.codeSymbols
+            ? SpokenCodeSymbols.format(numbered, language: options.language)
+            : numbered
+        let cleaned = SpokenCleanupRules.clean(codeFormatted, language: options.language)
         let styled = DictationTextRules.format(
             cleaned,
             style: style,
@@ -75,23 +114,31 @@ public enum DictationFormatter {
             punctuation: options.spokenPunctuation,
             endsWithPeriod: options.endsWithPeriod
         )
-        return vocabulary.restoringTermSpellings(in: styled)
+        return vocabulary.restoringTermSpellings(
+            in: styled,
+            preserveLowercase: options.preserveLowercaseTerms,
+            extraTerms: projectSymbols,
+            joinSpokenIdentifiers: options.codeSymbols
+        )
     }
 
     /// `formatted` joined cleanly to the text around the cursor: one space between it and a
     /// word before it, a space before a following word, and (mid-sentence) a lowercase first
-    /// word when `isWord` says the lowercase form is a dictionary word.
+    /// word when `isWord` says the lowercase form is a dictionary word (while protecting code
+    /// tokens and `protectedTerms`).
     public static func insertionText(
         for formatted: String,
         before: String?,
         after: String?,
-        isWord: ((String) -> Bool)? = nil
+        isWord: ((String) -> Bool)? = nil,
+        protectedTerms: [String] = []
     ) -> String {
         DictationTextRules.insertionText(
             for: formatted,
             beforeContext: before,
             afterContext: after,
-            isWord: isWord
+            isWord: isWord,
+            protectedTerms: protectedTerms
         )
     }
 

@@ -8,10 +8,13 @@ import Speech
 // CONTRACT (v2.1 Mac push-to-talk). Owner: Audio agent. API is frozen.
 
 /// What one recognition session is primed with. `contextualStrings` are the personal dictionary's
-/// terms (Apple Speech contextual strings today; FluidAudio vocabulary boosting later).
+/// terms (Apple Speech contextual strings); `boostingTerms` includes pinned project symbols
+/// under their own separate budget for FluidAudio CTC `VocabularyBoostingSession`.
 struct MacDictationRecognitionContext: Sendable, Equatable {
     var locale: Locale?
     var contextualStrings: [String]
+    var boostingTerms: [String] = []
+    var vocabularyBoostingEnabled: Bool = false
 }
 
 struct MacDictationTranscription: Sendable, Equatable {
@@ -73,6 +76,7 @@ actor MacDictationTranscriber {
 
     private let log: AppLog
     private let parakeetStore: ParakeetModelStore
+    private let vocabularyBooster: MacVocabularyBooster?
     /// Where the dedicated Parakeet model runs (see `ParakeetDictationCompute`).
     private let compute: ParakeetDictationCompute
     private let decodeGate = MacDictationDecodeGate()
@@ -88,9 +92,14 @@ actor MacDictationTranscriber {
     private var parakeetLoaded: String?
     private var parakeetLoad: (variant: String, task: Task<Void, Error>)?
 
-    init(parakeetModelsRootURL: URL, log: AppLog) {
+    init(
+        parakeetModelsRootURL: URL,
+        vocabularyBooster: MacVocabularyBooster? = nil,
+        log: AppLog
+    ) {
         self.log = log
         self.parakeetStore = ParakeetModelStore(modelsRootURL: parakeetModelsRootURL, log: log)
+        self.vocabularyBooster = vocabularyBooster
         var compute = Self.defaultCompute
         #if DEBUG
         if let override = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_COMPUTE"]
@@ -172,10 +181,26 @@ actor MacDictationTranscriber {
             let store = parakeetStore
             let gate = decodeGate
             let compute = compute
+            let booster = context.vocabularyBoostingEnabled && !context.boostingTerms.isEmpty ? vocabularyBooster : nil
+            let boostingTerms = context.boostingTerms
             return MacParakeetDictationSession(variant: variant, onEnd: { ledger.release(variant) }) { samples in
                 do {
                     return try await gate.run {
-                        try await store.transcribeDictationSamples(samples, locale: locale, variant: variant, compute: compute)
+                        if let booster, booster.isInstalled() {
+                            let decoded = try await store.transcribeDictationSamplesWithTimings(
+                                samples,
+                                locale: locale,
+                                variant: variant,
+                                compute: compute
+                            )
+                            return await booster.rescoreIfApplicable(
+                                text: decoded.text,
+                                tokenTimings: decoded.tokenTimings,
+                                audioSamples: samples,
+                                terms: boostingTerms
+                            )
+                        }
+                        return try await store.transcribeDictationSamples(samples, locale: locale, variant: variant, compute: compute)
                     }
                 } catch {
                     throw Self.mapError(error)
@@ -231,6 +256,7 @@ actor MacDictationTranscriber {
         appleSpeechReady = nil
         engineState = .notLoaded
         await unloadParakeet()
+        await vocabularyBooster?.unload()
     }
 
     // MARK: - Warm-up

@@ -87,6 +87,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         /// Trash revision of the `rec-` record whose system fields are cached (`.distantPast` = not trashed), so
         /// an auto-expiry tombstone is only written on top of the same Trash state it was requested for.
         var serverTrashRevisions: [UUID: Date] = [:]
+        /// Dirty per-entry dictation dictionary / profile records in the `Library` zone.
+        var dirtyDictationTerms: Set<String> = []
+        var dirtyDictationReplacements: Set<UUID> = []
+        var dirtyDictationProfiles: Set<String> = []
 
         init() {}
 
@@ -114,6 +118,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             confirmedServerTombstones = try c.decodeIfPresent(Set<UUID>.self, forKey: .confirmedServerTombstones) ?? []
             pendingAudioVerifications = try c.decodeIfPresent(Set<UUID>.self, forKey: .pendingAudioVerifications) ?? []
             serverTrashRevisions = try c.decodeIfPresent([UUID: Date].self, forKey: .serverTrashRevisions) ?? [:]
+            dirtyDictationTerms = try c.decodeIfPresent(Set<String>.self, forKey: .dirtyDictationTerms) ?? []
+            dirtyDictationReplacements = try c.decodeIfPresent(Set<UUID>.self, forKey: .dirtyDictationReplacements) ?? []
+            dirtyDictationProfiles = try c.decodeIfPresent(Set<String>.self, forKey: .dirtyDictationProfiles) ?? []
         }
     }
 
@@ -129,9 +136,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// Recordings that a remote change moved to Trash, tombstoned, or deleted, so the app can stop
     /// playback and cancel/prune transcription work for them.
     private let onRecordingsRemoved: (@Sendable (Set<UUID>) -> Void)?
+    /// Fired when remote personal-dictionary or per-app profile records update the synced ledger.
+    private let onDictationLedgerChanged: (@Sendable (DictationSyncLedger) -> Void)?
 
     private var engine: CKSyncEngine?
     private var state: DurableSyncState
+    private var dictationLedger: DictationSyncLedger
+    private let dictationLedgerURL: URL
     /// True while any pause applies: iCloud data purged, a different Apple Account, or signed out.
     private var paused = false
     private var isSignedOut = false
@@ -167,7 +178,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         log: AppLog,
         onLibraryChanged: @escaping @Sendable () -> Void,
         onStatusChanged: @escaping @Sendable (CloudSyncStatus) -> Void,
-        onRecordingsRemoved: (@Sendable (Set<UUID>) -> Void)? = nil
+        onRecordingsRemoved: (@Sendable (Set<UUID>) -> Void)? = nil,
+        onDictationLedgerChanged: (@Sendable (DictationSyncLedger) -> Void)? = nil
     ) throws {
         self.role = role
         guard let identifier = Bundle.main.object(forInfoDictionaryKey: "AfterwordCloudKitContainer") as? String,
@@ -183,6 +195,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         self.onLibraryChanged = onLibraryChanged
         self.onStatusChanged = onStatusChanged
         self.onRecordingsRemoved = onRecordingsRemoved
+        self.onDictationLedgerChanged = onDictationLedgerChanged
+        self.dictationLedgerURL = rootURL.appendingPathComponent("DictationSyncLedger.json")
+        self.dictationLedger = DictationSyncLedger.load(from: rootURL.appendingPathComponent("DictationSyncLedger.json"))
 
         let fm = FileManager.default
         try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
@@ -398,6 +413,26 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             enqueuePendingChanges(on: engine)
         }
         _ = await syncNow(sendOnly: false)
+    }
+
+    /// Reconciles local personal dictionary & optional per-app profile overrides into the `Library`-zone
+    /// sync ledger and queues any changed/tombstoned per-entry records for CloudKit upload.
+    func syncLocalDictation(vocabulary: DictationVocabulary, appProfiles: DictationAppProfiles?) async {
+        let dirty = dictationLedger.reconcileLocal(vocabulary: vocabulary, appProfiles: appProfiles)
+        guard !dirty.isEmpty else { return }
+        state.dirtyDictationTerms.formUnion(dirty.termKeys)
+        state.dirtyDictationReplacements.formUnion(dirty.replacementIDs)
+        state.dirtyDictationProfiles.formUnion(dirty.profileKeys)
+        persistDictationLedger()
+        persistState()
+        if let engine {
+            enqueuePendingChanges(on: engine)
+        }
+        _ = await syncNow(sendOnly: false)
+    }
+
+    func currentDictationLedger() -> DictationSyncLedger {
+        dictationLedger
     }
 
     /// Initiates the ordered Mac permanent purge:
@@ -958,6 +993,17 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     desired.append(.saveRecord(CloudKitSchema.RecordKind.transcript(recordingID: uuid, engineKey: engineKey).recordID))
                 }
             }
+
+            // 3b. Small per-entry dictation dictionary & profile records (Library zone only, never audio).
+            for termKey in state.dirtyDictationTerms {
+                desired.append(.saveRecord(CloudKitSchema.RecordKind.dictationTerm(termKey).recordID))
+            }
+            for repID in state.dirtyDictationReplacements {
+                desired.append(.saveRecord(CloudKitSchema.RecordKind.dictationReplacement(repID).recordID))
+            }
+            for profKey in state.dirtyDictationProfiles {
+                desired.append(.saveRecord(CloudKitSchema.RecordKind.dictationProfile(profKey).recordID))
+            }
         }
 
         // 4. Stray deletes (self-cleaning tombstoned audio/transcripts + purge step 2 deletes)
@@ -967,7 +1013,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             let zoneID = CKRecordZone.ID(zoneName: String(parts[0]))
             let recordID = CKRecord.ID(recordName: String(parts[1]), zoneID: zoneID)
             if let kind = CloudKitSchema.RecordKind(recordID: recordID),
-               !state.confirmedServerTombstones.contains(kind.recordingID) {
+               let recordingID = kind.recordingID,
+               !state.confirmedServerTombstones.contains(recordingID) {
                 // Waits (kept in `pendingStrayDeletes`) until the parent's tombstone is confirmed on the server.
                 continue
             }
@@ -1019,7 +1066,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                             syncEngine.state.remove(pendingRecordZoneChanges: [change])
                             continue
                         }
-                    case .recording:
+                    case .recording, .dictationTerm, .dictationReplacement, .dictationProfile:
                         break
                     }
                 }
@@ -1038,10 +1085,45 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     continue
                 }
                 do {
-                    guard let local = try await repository.loadRecording(id: kind.recordingID) else {
+                    switch kind {
+                    case .dictationTerm(let key):
+                        guard let entry = dictationLedger.terms[key] else {
+                            state.dirtyDictationTerms.remove(key)
+                            syncEngine.state.remove(pendingRecordZoneChanges: [change])
+                            continue
+                        }
+                        recordsToSave.append(CloudKitSchema.apply(dictationTerm: entry, to: loadCachedServerRecord(recordID)))
+                        continue
+
+                    case .dictationReplacement(let id):
+                        guard let entry = dictationLedger.replacements[id] else {
+                            state.dirtyDictationReplacements.remove(id)
+                            syncEngine.state.remove(pendingRecordZoneChanges: [change])
+                            continue
+                        }
+                        recordsToSave.append(CloudKitSchema.apply(dictationReplacement: entry, to: loadCachedServerRecord(recordID)))
+                        continue
+
+                    case .dictationProfile(let key):
+                        guard let entry = dictationLedger.appProfiles[key] else {
+                            state.dirtyDictationProfiles.remove(key)
+                            syncEngine.state.remove(pendingRecordZoneChanges: [change])
+                            continue
+                        }
+                        recordsToSave.append(CloudKitSchema.apply(dictationProfile: entry, to: loadCachedServerRecord(recordID)))
+                        continue
+
+                    case .recording, .audio, .transcript:
+                        break
+                    }
+
+                    guard let recordingID = kind.recordingID,
+                          let local = try await repository.loadRecording(id: recordingID) else {
                         // Gone locally (never committed or removed): drop all sync intent so it isn't re-queued forever.
                         syncEngine.state.remove(pendingRecordZoneChanges: [change])
-                        pruneSyncState(forMissingRecording: kind.recordingID)
+                        if let recordingID = kind.recordingID {
+                            pruneSyncState(forMissingRecording: recordingID)
+                        }
                         continue
                     }
 
@@ -1111,6 +1193,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                             existing: base
                         )
                         recordsToSave.append(record)
+
+                    case .dictationTerm, .dictationReplacement, .dictationProfile:
+                        break
                     }
                 } catch {
                     log.warning("Deferred CloudKit batch item \(recordID.recordName): \(error)")
@@ -1234,7 +1319,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     }
                 case .transcript:
                     state.serverTranscriptModels.removeValue(forKey: deletion.recordID.recordName)
-                case nil:
+                case .dictationTerm, .dictationReplacement, .dictationProfile, nil:
                     break
                 }
             }
@@ -1373,6 +1458,15 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 }
                 state.knownTranscriptNames[id, default: []].insert(saved.recordID.recordName)
                 log.info("CloudKit saved Transcript \(id) (\(engineKey))")
+
+            case .dictationTerm(let key):
+                state.dirtyDictationTerms.remove(key)
+
+            case .dictationReplacement(let id):
+                state.dirtyDictationReplacements.remove(id)
+
+            case .dictationProfile(let key):
+                state.dirtyDictationProfiles.remove(key)
             }
         }
 
@@ -1507,6 +1601,42 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     state.dirtyTranscriptKeys.remove(compound)
                     cleanupTranscriptStagingFile(recordingID: id, engineKey: engineKey)
                 }
+
+            case .dictationTerm(let key):
+                if let remote = try? CloudKitSchema.decodeDictationTerm(from: serverRecord) {
+                    let changed = dictationLedger.merge(remoteTerm: remote)
+                    persistDictationLedger()
+                    if dictationLedger.terms[key] == remote {
+                        state.dirtyDictationTerms.remove(key)
+                    } else {
+                        state.dirtyDictationTerms.insert(key)
+                    }
+                    if changed { onDictationLedgerChanged?(dictationLedger) }
+                }
+
+            case .dictationReplacement(let id):
+                if let remote = try? CloudKitSchema.decodeDictationReplacement(from: serverRecord) {
+                    let changed = dictationLedger.merge(remoteReplacement: remote)
+                    persistDictationLedger()
+                    if dictationLedger.replacements[id] == remote {
+                        state.dirtyDictationReplacements.remove(id)
+                    } else {
+                        state.dirtyDictationReplacements.insert(id)
+                    }
+                    if changed { onDictationLedgerChanged?(dictationLedger) }
+                }
+
+            case .dictationProfile(let key):
+                if let remote = try? CloudKitSchema.decodeDictationProfile(from: serverRecord) {
+                    let changed = dictationLedger.merge(remoteProfile: remote)
+                    persistDictationLedger()
+                    if dictationLedger.appProfiles[key] == remote {
+                        state.dirtyDictationProfiles.remove(key)
+                    } else {
+                        state.dirtyDictationProfiles.insert(key)
+                    }
+                    if changed { onDictationLedgerChanged?(dictationLedger) }
+                }
             }
 
         case .unknownItem:
@@ -1524,6 +1654,12 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         // Ensure parent Recording exists before retrying child.
                         markRecordingDirty(id)
                     }
+                case .dictationTerm(let key):
+                    state.dirtyDictationTerms.insert(key)
+                case .dictationReplacement(let id):
+                    state.dirtyDictationReplacements.insert(id)
+                case .dictationProfile(let key):
+                    state.dirtyDictationProfiles.insert(key)
                 }
             }
 
@@ -1652,6 +1788,39 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             try FileManager.default.copyItem(at: assetURL, to: stagedURL)
 
             await applyStagedChildrenIfReady(recordingID: id)
+            return nil
+
+        case .dictationTerm(let key):
+            let remote = try CloudKitSchema.decodeDictationTerm(from: record)
+            if dictationLedger.merge(remoteTerm: remote) {
+                persistDictationLedger()
+                onDictationLedgerChanged?(dictationLedger)
+            }
+            if let merged = dictationLedger.terms[key], merged != remote {
+                state.dirtyDictationTerms.insert(key)
+            }
+            return nil
+
+        case .dictationReplacement(let id):
+            let remote = try CloudKitSchema.decodeDictationReplacement(from: record)
+            if dictationLedger.merge(remoteReplacement: remote) {
+                persistDictationLedger()
+                onDictationLedgerChanged?(dictationLedger)
+            }
+            if let merged = dictationLedger.replacements[id], merged != remote {
+                state.dirtyDictationReplacements.insert(id)
+            }
+            return nil
+
+        case .dictationProfile(let key):
+            let remote = try CloudKitSchema.decodeDictationProfile(from: record)
+            if dictationLedger.merge(remoteProfile: remote) {
+                persistDictationLedger()
+                onDictationLedgerChanged?(dictationLedger)
+            }
+            if let merged = dictationLedger.appProfiles[key], merged != remote {
+                state.dirtyDictationProfiles.insert(key)
+            }
             return nil
         }
     }
@@ -2087,6 +2256,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 continuation.resume(returning: (records, gone))
             }
             container.privateCloudDatabase.add(operation)
+        }
+    }
+
+    private func persistDictationLedger() {
+        do {
+            try dictationLedger.save(to: dictationLedgerURL)
+        } catch {
+            log.error("Failed persisting DictationSyncLedger: \(error)")
         }
     }
 

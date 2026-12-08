@@ -392,6 +392,8 @@ struct MacDictationSettingsView: View {
     private static func optionsDescription(_ profile: DictationAppProfile) -> String {
         var parts: [String] = []
         if profile.endsWithPeriod == false { parts.append("No final period") }
+        if profile.codeSymbols == true { parts.append("Code symbols") }
+        if profile.preserveLowercaseTerms == true { parts.append("Lowercase terms") }
         if profile.flattensNewlines { parts.append("One line") }
         return parts.joined(separator: " · ")
     }
@@ -527,10 +529,123 @@ struct MacDictationSettingsView: View {
                 }
             }
             .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Pinned Project Folders")
+                    Spacer()
+                    if controller.isScanningProjects {
+                        ProgressView().controlSize(.mini)
+                    } else if !controller.projectSymbols.isEmpty {
+                        MacPill(
+                            text: "\(controller.projectSymbols.count) symbols",
+                            symbol: "chevron.left.forwardslash.chevron.right",
+                            tint: .blue
+                        )
+                    }
+                    if !preferences.pinnedProjectPaths.isEmpty {
+                        Button {
+                            controller.rescanPinnedProjects()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .help("Rescan pinned project folders")
+                    }
+                    Button("Add Folder…", action: pickPinnedProjectFolder)
+                        .controlSize(.small)
+                }
+                if preferences.pinnedProjectPaths.isEmpty {
+                    caption("Pin code repositories to bias multi-part file and type names (respects .gitignore; single common words are ignored).")
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(preferences.pinnedProjectPaths, id: \.self) { path in
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder")
+                                    .foregroundStyle(.secondary)
+                                Text((path as NSString).abbreviatingWithTildeInPath)
+                                    .font(.callout.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 8)
+                                Button {
+                                    controller.preferences.pinnedProjectPaths.removeAll { $0 == path }
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Remove folder")
+                            }
+                            .padding(.vertical, 5)
+                            if path != preferences.pinnedProjectPaths.last { Divider() }
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+            }
+            .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Acoustic Vocabulary Boosting (Parakeet)", isOn: $controller.preferences.vocabularyBoostingEnabled)
+                    .disabled(!controller.isVocabularyBoostInstalled)
+                HStack(spacing: 8) {
+                    Text("CTC Booster Model")
+                        .font(.callout)
+                    Text(MacVocabularyBooster.approximateModelSizeLabel)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if controller.isDownloadingVocabularyBoost {
+                        ProgressView(value: controller.vocabularyBoostDownloadProgress)
+                            .progressViewStyle(.linear)
+                            .frame(width: 110)
+                            .controlSize(.small)
+                        Text("\(Int((controller.vocabularyBoostDownloadProgress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else if controller.isVocabularyBoostInstalled {
+                        MacPill(text: "Ready", symbol: "checkmark", tint: .green)
+                        Button(role: .destructive) {
+                            Task { await controller.removeVocabularyBoostModel() }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Remove CTC vocabulary boosting model")
+                    } else {
+                        Button("Download") {
+                            Task { await controller.downloadVocabularyBoostModel() }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                if let error = controller.vocabularyBoostError {
+                    warning(error)
+                }
+                caption("Runs FluidAudio's CTC rescorer (cbw 0, minSimilarity 0.7) when your dictionary or pinned projects have a close match. Skipped automatically on ordinary prose.")
+            }
+            .padding(.vertical, 2)
         } header: {
             Text("Personal Dictionary")
         } footer: {
-            footnote("Words are hints for the speech engine and keep their exact spelling. Replacements match whole words in any case, after transcription.")
+            footnote("Words and replacements sync through your private iCloud Library zone (never audio) to Mac and iPhone. Prompt and terminal profiles also apply spoken code symbols and keep lowercase dictionary terms lowercase.")
+        }
+    }
+
+    private func pickPinnedProjectFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Pin Folder"
+        if panel.runModal() == .OK, let url = panel.url {
+            let path = url.standardizedFileURL.path
+            if !controller.preferences.pinnedProjectPaths.contains(path) {
+                controller.preferences.pinnedProjectPaths.append(path)
+            }
         }
     }
 

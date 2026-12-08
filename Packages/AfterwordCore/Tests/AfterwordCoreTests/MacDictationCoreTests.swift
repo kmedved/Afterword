@@ -39,6 +39,8 @@ struct MacDictationPreferencesTests {
             terms: ["Afterword", "iPhone"],
             replacements: [DictationReplacement(from: "after word", to: "Afterword")]
         )
+        preferences.pinnedProjectPaths = ["/tmp/example-project"]
+        preferences.vocabularyBoostingEnabled = true
         return preferences
     }
 
@@ -60,6 +62,7 @@ struct MacDictationPreferencesTests {
             "localeIdentifier", "style", "perAppProfiles", "appProfiles", "insertion", "restoreClipboard",
             "keepMicrophoneWarm", "preferBuiltInMicWithBluetooth", "tailPaddingMs", "historyEnabled",
             "historyRetentionDays", "pasteLastShortcutEnabled", "showsHUD", "vocabulary",
+            "pinnedProjectPaths", "vocabularyBoostingEnabled",
         ]
         #expect(Set(object.keys) == expected)
         #expect(object["hotkey"] as? String == "rightOption")

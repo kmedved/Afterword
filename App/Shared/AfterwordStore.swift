@@ -92,6 +92,8 @@ final class AfterwordStore: ObservableObject {
     private var needsAnotherSharedInboxPass = false
     private var isEnforcingCacheLimit = false
     private var needsAnotherCacheEnforcement = false
+    private var keyboardPrefsObserver: KeyboardBridgeSignalObserver?
+    private var isApplyingCloudDictationToKeyboard = false
     #endif
     #if os(macOS)
     private static let lastTrashPurgeKey = "afterword.mac.lastExpiredTrashPurgeAt"
@@ -274,6 +276,11 @@ final class AfterwordStore: ObservableObject {
                         Task { @MainActor [weak self] in
                             await self?.handleRemoteRemoval(of: recordingIDs)
                         }
+                    },
+                    onDictationLedgerChanged: { [weak self] ledger in
+                        Task { @MainActor [weak self] in
+                            self?.applyRemoteDictationLedger(ledger)
+                        }
                     }
                 )
                 cloudSync = sync
@@ -360,6 +367,14 @@ final class AfterwordStore: ObservableObject {
                 .filter { $0 }
                 .sink { [weak self] _ in self?.dictationSession?.yieldToRecording() }
                 .store(in: &cancellables)
+            // Sync iPhone keyboard dictionary changes up to CloudKit's `Library` zone.
+            keyboardPrefsObserver = KeyboardBridgeSignalObserver(.preferences) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isApplyingCloudDictationToKeyboard,
+                          let bridge = self.dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
+                    await self.cloudSync?.syncLocalDictation(vocabulary: bridge.preferences.vocabulary, appProfiles: nil)
+                }
+            }
         }
         #endif
 
@@ -375,8 +390,25 @@ final class AfterwordStore: ObservableObject {
                 defaults: defaults,
                 log: log
             )
+            controller.onSyncedPreferencesChanged = { [weak self] vocabulary, appProfiles in
+                Task { @MainActor [weak self] in
+                    await self?.cloudSync?.syncLocalDictation(vocabulary: vocabulary, appProfiles: appProfiles)
+                }
+            }
             dictation = controller
             controller.start()
+            Task { @MainActor [weak self, weak controller] in
+                guard let self, let controller, let cloudSync = self.cloudSync else { return }
+                let ledger = await cloudSync.currentDictationLedger()
+                if !ledger.terms.isEmpty || !ledger.replacements.isEmpty || !ledger.appProfiles.isEmpty {
+                    controller.applySyncedLedger(ledger)
+                } else if !controller.preferences.vocabulary.isEmpty || !controller.preferences.appProfiles.overrides.isEmpty {
+                    await cloudSync.syncLocalDictation(
+                        vocabulary: controller.preferences.vocabulary,
+                        appProfiles: controller.preferences.appProfiles
+                    )
+                }
+            }
             if let coordinator = transcription {
                 // Settings' Remove unloads the model from dictation first; a download (or removal)
                 // refreshes dictation's installed list and warms the selected model when it arrives.
@@ -590,6 +622,25 @@ final class AfterwordStore: ObservableObject {
             await transcription?.handleRecordingRemoved(recordingID: id)
         }
         await refreshLibrary()
+    }
+
+    /// Applies remote personal-dictionary & per-app profile changes from CloudKit `Library` zone.
+    private func applyRemoteDictationLedger(_ ledger: DictationSyncLedger) {
+        #if os(macOS)
+        dictation?.applySyncedLedger(ledger)
+        #elseif os(iOS)
+        guard let bridge = dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
+        isApplyingCloudDictationToKeyboard = true
+        defer { isApplyingCloudDictationToKeyboard = false }
+        let before = bridge.preferences.vocabulary
+        let updated = bridge.updatePreferences { prefs in
+            ledger.applyVocabulary(to: &prefs)
+        }
+        if updated.vocabulary != before {
+            KeyboardBridgeSignal.preferences.post()
+            log.info("Synced CloudKit dictation dictionary into iPhone keyboard (\(updated.vocabulary.cleanedTerms.count) terms)")
+        }
+        #endif
     }
     #endif
 

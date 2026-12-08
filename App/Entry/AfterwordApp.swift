@@ -287,6 +287,7 @@ private enum MacEngineVerifier {
         case diarize = "--verify-diarize"
         case video = "--verify-video"
         case dictation = "--verify-dictation"
+        case dictationG2 = "--verify-dictation-g2"
     }
 
     private struct VerificationError: LocalizedError {
@@ -347,6 +348,13 @@ private enum MacEngineVerifier {
                     fflush(nil)
                     continue
                 }
+                if check == .dictationG2 {
+                    try await verifyDictationG2(
+                        sourceURL, args: args, modelsRoot: modelsRoot, parakeetVariant: parakeetVariant, log: log
+                    )
+                    fflush(nil)
+                    continue
+                }
 
                 let prepared = try await AudioImportService.prepareImport(from: sourceURL, device: .mac)
                 defer { try? FileManager.default.removeItem(at: prepared.tempDirectoryURL) }
@@ -376,7 +384,7 @@ private enum MacEngineVerifier {
                     )
                 case .video:
                     try await verifyVideo(prepared, sourceURL: sourceURL, parakeet: parakeet)
-                case .dictation:
+                case .dictation, .dictationG2:
                     break
                 }
             } catch {
@@ -624,6 +632,154 @@ private enum MacEngineVerifier {
         let gatePass = emptyRuns == 0 && !keyUpToPasteTimes.isEmpty && percentile(keyUpToPasteTimes, 0.95) < 300
         print("[G1 \(label)] \(sourceURL.lastPathComponent) \(audioMs) ms × \(runs) (\(mode), component): key-up→paste \(summary(keyUpToPasteTimes)); capture-end→paste \(summary(captureEndToPasteTimes)); empty runs \(emptyRuns); gate p95 < 300 ms: \(gatePass ? "PASS" : "FAIL")")
         await transcriber.unload()
+    }
+
+    private struct G2FixtureManifest: Decodable {
+        struct Clip: Decodable {
+            let id: String
+            let file: String
+            let kind: String // "code" | "prose"
+            let expectedTokens: [String]
+            let forbiddenTokens: [String]?
+        }
+        let terms: [String]
+        let replacements: [[String]]
+        let projectFolders: [String]
+        let clips: [Clip]
+    }
+
+    /// Gate G2 coding-accuracy & prose-control benchmark on real speech fixtures (headless).
+    private static func verifyDictationG2(
+        _ manifestURL: URL,
+        args: [String],
+        modelsRoot: URL,
+        parakeetVariant: String,
+        log: AppLog
+    ) async throws {
+        let data = try Data(contentsOf: manifestURL)
+        let manifest = try JSONDecoder().decode(G2FixtureManifest.self, from: data)
+        let baseDir = manifestURL.deletingLastPathComponent()
+
+        let scan = ProjectVocabularyScanner.scan(folderPaths: manifest.projectFolders)
+        print("[G2] Scanned \(scan.foldersScanned) project folder(s): \(scan.symbols.count) multi-part symbols from \(scan.scannedFiles) files")
+
+        let vocab = DictationVocabulary(
+            terms: manifest.terms,
+            replacements: manifest.replacements.compactMap { pair in
+                pair.count == 2 ? DictationReplacement(from: pair[0], to: pair[1]) : nil
+            }
+        )
+        let boosterRoot = modelsRoot.appendingPathComponent("VocabularyBoost", isDirectory: true)
+        let booster = MacVocabularyBooster(modelsRootURL: boosterRoot, log: log)
+        if args.contains("--download-ctc") && !booster.isInstalled() {
+            print("[G2] Downloading Parakeet CTC 110M vocabulary boosting model…")
+            fflush(nil)
+            try await booster.downloadModel { _ in }
+        }
+        let ctcInstalled = booster.isInstalled()
+        let boostingTerms = vocab.boostingTerms(projectSymbols: scan.symbols)
+        if ctcInstalled {
+            await booster.warmUp(terms: boostingTerms)
+        }
+        print("[G2] CTC boosting installed=\(ctcInstalled), personal terms=\(vocab.cleanedTerms.count), boosting terms=\(boostingTerms.count)")
+
+        let parakeetRoot = modelsRoot.appendingPathComponent("Parakeet", isDirectory: true)
+        let store = ParakeetModelStore(modelsRootURL: parakeetRoot, log: log)
+        let compute = MacDictationTranscriber.defaultCompute
+        try await store.loadInstalledForDictation(variant: parakeetVariant, compute: compute)
+        defer { Task { await store.unloadDictationModel() } }
+
+        var baselinePrefs = MacDictationPreferences()
+        baselinePrefs.perAppProfiles = false
+        baselinePrefs.style = .clean
+
+        var phase2Prefs = MacDictationPreferences()
+        phase2Prefs.perAppProfiles = true
+        phase2Prefs.vocabulary = vocab
+        phase2Prefs.vocabularyBoostingEnabled = ctcInstalled
+
+        var baselineCodeHits = 0
+        var phase2CodeHits = 0
+        var totalCodeTokens = 0
+        var proseRegressions = 0
+        var phase2LatenciesMs: [Int] = []
+
+        for clip in manifest.clips {
+            let wavURL = baseDir.appendingPathComponent(clip.file)
+            let samples = try MacDictationAudioFile.read16kMono(wavURL)
+            let t0 = ContinuousClock.now
+            let decoded = try await store.transcribeDictationSamplesWithTimings(
+                samples,
+                locale: nil,
+                variant: parakeetVariant,
+                compute: compute
+            )
+            let baselineOut = await DictationPipeline.process(DictationPipeline.Input(
+                rawText: decoded.text,
+                appBundleID: "com.example.plain",
+                textBefore: nil,
+                textAfter: nil,
+                preferences: baselinePrefs
+            ))
+
+            let boostStart = ContinuousClock.now
+            let rescored = ctcInstalled
+                ? await booster.rescoreIfApplicable(
+                    text: decoded.text,
+                    tokenTimings: decoded.tokenTimings,
+                    audioSamples: samples,
+                    terms: boostingTerms
+                )
+                : decoded.text
+            let boostMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - boostStart)
+            let fmtStart = ContinuousClock.now
+            let phase2Out = await DictationPipeline.process(DictationPipeline.Input(
+                rawText: rescored,
+                appBundleID: "com.t3tools.t3code",
+                textBefore: nil,
+                textAfter: nil,
+                preferences: phase2Prefs,
+                projectSymbols: scan.symbols
+            ))
+            let fmtMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - fmtStart)
+            let totalMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - t0)
+            phase2LatenciesMs.append(totalMs)
+
+            if clip.kind == "code" {
+                totalCodeTokens += clip.expectedTokens.count
+                let bHits = clip.expectedTokens.filter { baselineOut.insertionText.contains($0) }.count
+                let pHits = clip.expectedTokens.filter { phase2Out.insertionText.contains($0) }.count
+                baselineCodeHits += bHits
+                phase2CodeHits += pHits
+                print("[G2 code \(clip.id)] baseline \(bHits)/\(clip.expectedTokens.count) → phase2 \(pHits)/\(clip.expectedTokens.count) (\(totalMs) ms, boost \(boostMs) ms, fmt \(fmtMs) ms)")
+                print("    base: \(baselineOut.insertionText)")
+                print("    p2:   \(phase2Out.insertionText)")
+            } else {
+                let forbidden = clip.forbiddenTokens ?? []
+                let bad = forbidden.filter { phase2Out.insertionText.contains($0) }
+                let missing = clip.expectedTokens.filter { !phase2Out.insertionText.localizedCaseInsensitiveContains($0) }
+                if !bad.isEmpty || !missing.isEmpty {
+                    proseRegressions += 1
+                }
+                print("[G2 prose \(clip.id)] bad=\(bad) missing=\(missing) (\(totalMs) ms, boost \(boostMs) ms, fmt \(fmtMs) ms)")
+                print("    p2:   \(phase2Out.insertionText)")
+            }
+            fflush(nil)
+        }
+
+        let sortedLat = phase2LatenciesMs.sorted()
+        let p95 = sortedLat.isEmpty ? 0 : sortedLat[max(0, min(sortedLat.count - 1, Int((0.95 * Double(sortedLat.count)).rounded(.up)) - 1))]
+        let basePct = totalCodeTokens > 0 ? Double(baselineCodeHits) * 100.0 / Double(totalCodeTokens) : 0
+        let p2Pct = totalCodeTokens > 0 ? Double(phase2CodeHits) * 100.0 / Double(totalCodeTokens) : 0
+        let pass = phase2CodeHits > baselineCodeHits && proseRegressions == 0 && p95 < 300
+        print(String(
+            format: "[G2 SUMMARY] code exact tokens: baseline %d/%d (%.1f%%) → phase2 %d/%d (%.1f%%); prose regressions: %d; decode+boost+fmt p95: %d ms; gate: %@",
+            baselineCodeHits, totalCodeTokens, basePct, phase2CodeHits, totalCodeTokens, p2Pct,
+            proseRegressions, p95, pass ? "PASS" : "FAIL"
+        ))
+        if !pass {
+            throw VerificationError("Gate G2 did not pass (phase2 \(phase2CodeHits)/\(totalCodeTokens) vs baseline \(baselineCodeHits)/\(totalCodeTokens), proseRegressions=\(proseRegressions), p95=\(p95) ms).")
+        }
     }
 
     @MainActor

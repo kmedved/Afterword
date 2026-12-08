@@ -12,17 +12,31 @@ public struct DictationAppProfile: Codable, Equatable, Sendable {
     public var endsWithPeriod: Bool?
     /// Newlines become spaces (terminals: a pasted newline could run a command).
     public var flattensNewlines: Bool
+    /// nil: inherit default (false). True turns on spoken code symbols and casing commands.
+    public var codeSymbols: Bool?
+    /// nil: inherit default (false). True keeps all-lowercase dictionary terms lowercase even at sentence start.
+    public var preserveLowercaseTerms: Bool?
 
-    public init(style: DictationStyle? = nil, endsWithPeriod: Bool? = nil, flattensNewlines: Bool = false) {
+    public init(
+        style: DictationStyle? = nil,
+        endsWithPeriod: Bool? = nil,
+        flattensNewlines: Bool = false,
+        codeSymbols: Bool? = nil,
+        preserveLowercaseTerms: Bool? = nil
+    ) {
         self.style = style
         self.endsWithPeriod = endsWithPeriod
         self.flattensNewlines = flattensNewlines
+        self.codeSymbols = codeSymbols
+        self.preserveLowercaseTerms = preserveLowercaseTerms
     }
 
     private enum CodingKeys: String, CodingKey {
         case style
         case endsWithPeriod
         case flattensNewlines
+        case codeSymbols
+        case preserveLowercaseTerms
     }
 
     /// Tolerant: a missing or mistyped key keeps its default and an unknown style is nil.
@@ -32,14 +46,27 @@ public struct DictationAppProfile: Codable, Equatable, Sendable {
         style = rawStyle.flatMap(DictationStyle.init(rawValue:))
         endsWithPeriod = (try? container.decodeIfPresent(Bool.self, forKey: .endsWithPeriod)) ?? nil
         flattensNewlines = ((try? container.decodeIfPresent(Bool.self, forKey: .flattensNewlines)) ?? nil) ?? false
+        codeSymbols = (try? container.decodeIfPresent(Bool.self, forKey: .codeSymbols)) ?? nil
+        preserveLowercaseTerms = (try? container.decodeIfPresent(Bool.self, forKey: .preserveLowercaseTerms)) ?? nil
     }
 
     public static let chat = DictationAppProfile(style: .casual)
     public static let mail = DictationAppProfile(style: .polished)
-    /// AI prompt boxes: clean text, no forced trailing period.
-    public static let prompt = DictationAppProfile(style: .clean, endsWithPeriod: false)
+    /// AI prompt boxes and IDEs: clean text, no forced trailing period, spoken code symbols, keep-lowercase terms.
+    public static let prompt = DictationAppProfile(
+        style: .clean,
+        endsWithPeriod: false,
+        codeSymbols: true,
+        preserveLowercaseTerms: true
+    )
     /// Terminals running TUI agents or shells: a prompt, on one line.
-    public static let terminal = DictationAppProfile(style: .clean, endsWithPeriod: false, flattensNewlines: true)
+    public static let terminal = DictationAppProfile(
+        style: .clean,
+        endsWithPeriod: false,
+        flattensNewlines: true,
+        codeSymbols: true,
+        preserveLowercaseTerms: true
+    )
 }
 
 /// Per-app profiles keyed by bundle ID.
@@ -72,10 +99,14 @@ public struct DictationAppProfiles: Codable, Equatable, Sendable {
 
     /// Hard-coded defaults. Apps not listed use the preferences' default style and options.
     public static let builtInDefaults: [String: DictationAppProfile] = [
-        // AI prompt boxes
+        // AI prompt boxes & IDEs
         "com.t3tools.t3code": .prompt,
         "com.anthropic.claudefordesktop": .prompt,
         "com.openai.codex": .prompt,
+        "com.apple.dt.Xcode": .prompt,
+        "com.microsoft.VSCode": .prompt,
+        "com.todesktop.230313mzl4w4u92": .prompt,
+        "dev.zed.Zed": .prompt,
         // Terminals
         "com.apple.Terminal": .terminal,
         "com.googlecode.iterm2": .terminal,
@@ -144,19 +175,27 @@ public enum DictationPipeline {
         public var textBefore: String?
         public var textAfter: String?
         public var preferences: MacDictationPreferences
+        /// Multi-part identifiers scanned from pinned project folders (separate budget from `vocabulary.maxHints`).
+        public var projectSymbols: [String]
+        /// Optional dictionary word checker for mid-sentence continuation lowercasing.
+        public var isWord: (@Sendable (String) -> Bool)?
 
         public init(
             rawText: String,
             appBundleID: String?,
             textBefore: String?,
             textAfter: String?,
-            preferences: MacDictationPreferences
+            preferences: MacDictationPreferences,
+            projectSymbols: [String] = [],
+            isWord: (@Sendable (String) -> Bool)? = nil
         ) {
             self.rawText = rawText
             self.appBundleID = appBundleID
             self.textBefore = textBefore
             self.textAfter = textAfter
             self.preferences = preferences
+            self.projectSymbols = projectSymbols
+            self.isWord = isWord
         }
     }
 
@@ -219,7 +258,8 @@ public enum DictationPipeline {
             input.rawText,
             style: style,
             vocabulary: preferences.vocabulary,
-            options: resolved.options
+            options: resolved.options,
+            projectSymbols: input.projectSymbols
         )
         let formatMs = milliseconds(formatStart.duration(to: clock.now))
 
@@ -256,9 +296,16 @@ public enum DictationPipeline {
         while let last = text.last, last.isWhitespace || last.isNewline {
             text.removeLast()
         }
+        let protectedTerms = preferences.vocabulary.cleanedTerms + input.projectSymbols
         let insertion = text.isEmpty
             ? ""
-            : DictationFormatter.insertionText(for: text, before: input.textBefore, after: input.textAfter)
+            : DictationFormatter.insertionText(
+                for: text,
+                before: input.textBefore,
+                after: input.textAfter,
+                isWord: input.isWord,
+                protectedTerms: protectedTerms
+            )
 
         return Output(
             style: style,
