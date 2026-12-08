@@ -173,6 +173,11 @@ xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'plat
 say -v Samantha -o /tmp/dictation-8s.aiff "…" && afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/dictation-8s.aiff /tmp/dictation-8s.wav
 <Debug app>/Contents/MacOS/Afterword --verify-dictation /tmp/dictation-8s.wav --runs 30
 
+# Phase 2 coding-accuracy gate (G2), Cohere 2 / Nano, and Phase 4 cleanup verifiers
+scripts/dictation-g2-bench.sh <Debug app>/Contents/MacOS/Afterword-Mac
+<Debug app>/Contents/MacOS/Afterword-Mac --seed-demo -ApplePersistenceIgnoreState YES --verify-cohere <audio> --cohere-variant both --with-diarize
+<Debug app>/Contents/MacOS/Afterword-Mac --seed-demo -ApplePersistenceIgnoreState YES --verify-cleanup
+
 # Cross-app matrix (signed Debug build with Accessibility): the microphone reads a fixture, and
 # the helper makes Afterword press its own hotkey (real HID events through the event tap)
 open -n --env AFTERWORD_DICTATION_FIXTURE=/tmp/afterword-dictation-fixtures/dictation-02s-samantha.wav <signed Debug>/Afterword-Mac.app

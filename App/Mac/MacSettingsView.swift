@@ -210,7 +210,7 @@ private struct MacTranscriptionSettings: View {
             } header: {
                 Text("Engine & Language")
             } footer: {
-                Text("Automatic lets Parakeet and Whisper auto-detect language and uses your system locale for Apple Speech.")
+                Text("Automatic lets Parakeet, Cohere, and Whisper auto-detect language and uses your system locale for Apple Speech.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

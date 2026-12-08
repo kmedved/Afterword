@@ -47,7 +47,7 @@
 
 **Not in v2.1:** noise cleaning in the dictation path (it runs after capture and would blow the latency budget), live preview, modes beyond Verbatim and basic Clean.
 
-**Proof gate:** p95 release-to-insert under 300 ms for utterances up to 30 s on Apple Silicon, and correct insertion with clipboard preserved across Mail, Notes, Messages, Slack, VS Code, Google Docs in a browser, and Terminal.
+**Proof gate:** p95 key-up → paste-posted under 300 ms for utterances up to 30 s on Apple Silicon, and correct insertion with clipboard preserved across Mail, Notes, Messages, Slack, VS Code, Google Docs in a browser, and Terminal.
 
 ---
 
@@ -127,6 +127,6 @@
 
 | Phase | Deliverable | Proof gate |
 | --- | --- | --- |
-| **v2.1** | Mac push-to-talk, HUD, dedicated warm Parakeet, safe insertion, local history + "paste last" | p95 < 300 ms release-to-insert; insertion matrix passes with clipboard preserved |
-| **v2.2** | Modes, per-app modes, dictionary, context awareness, cleanup engines (rules → Foundation Models → MLX → opt-in cloud) | Self-corrections handled offline; dictionary terms spelled correctly; cloud failures fall back without losing text |
+| **v2.1** | Mac push-to-talk, HUD, dedicated warm Parakeet, safe insertion, local history + "paste last" | p95 < 300 ms key-up → paste-posted; insertion matrix passes with clipboard preserved |
+| **v2.2** | Coding dictation (spoken code symbols, pinned project scanner, CTC vocabulary boosting, CloudKit `Library`-zone dictionary & profile sync), Cohere Transcribe 2 (2B GPU) & 2.0 Nano (ANE), `LiveTranscriptionSession` live preview & live Mac recording, multi-engine transcript diff view, cleanup engines (Rules → Apple Foundation Models → Local LLM → opt-in BYOK Claude Opus 5.5), custom modes, Select-to-Rewrite Edit Mode, `afterword dictation last` CLI | Gate G2 coding accuracy passes with zero prose regressions & p95 < 300 ms; on-device Foundation Models self-correction & Select-to-Rewrite verified; cloud refusal/offline falls back cleanly |
 | **v2.3** | iPhone full everyday QWERTY + dictation `Afterword-Keyboard` (adapted from MIT `anomalyco/hex`) with iOS 26+ in-keyboard capture and permanent warm-session fallback | Daily typing + dictation without switching keyboards; zero app switches; zero keyboard memory terminations; fallback verified |
