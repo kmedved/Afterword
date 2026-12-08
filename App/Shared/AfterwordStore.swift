@@ -2,6 +2,7 @@ import AfterwordCore
 import Combine
 import Foundation
 #if os(iOS)
+import Network
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -76,6 +77,10 @@ final class AfterwordStore: ObservableObject {
     private var didPerformLaunchRecovery = false
     private var launchRecoveryTask: Task<Void, Never>?
     private var lastLaunchSyncAt: Date?
+    #if os(iOS)
+    /// Keyboard models this launch already tried to download on its own (`ensureKeyboardModel`).
+    private var keyboardModelAutoDownloads: Set<String> = []
+    #endif
     #if !os(watchOS)
     /// One download per recording; later callers await the same task instead of being dropped.
     private var downloadTasks: [UUID: Task<StoredRecording?, Never>] = [:]
@@ -584,7 +589,42 @@ final class AfterwordStore: ObservableObject {
             #endif
         }
         #endif
+        #if os(iOS)
+        await ensureKeyboardModel()
+        #endif
     }
+
+    #if os(iOS)
+    /// Downloads the model keyboard dictation's engine needs (the keyboard's Parakeet model, or
+    /// Cohere Nano on an iPhone that offers it) when it's missing and the network is Wi-Fi or
+    /// another unmetered connection, once per launch per model, so the keyboard dictates with it
+    /// without anyone tapping Download. Never on cellular or Low Data Mode; Settings › Keyboard
+    /// still has the button.
+    func ensureKeyboardModel() async {
+        guard !Self.isDemoMode, let coordinator = transcription,
+              let preferences = (dictationSession?.bridge ?? KeyboardBridge.shared())?.preferences else { return }
+        let model: String
+        switch preferences.warmEngine {
+        case .appleSpeech:
+            return
+        case .parakeet:
+            model = preferences.parakeetVariant
+            guard !coordinator.installedParakeetVariants.contains(model) else { return }
+        case .cohereNano:
+            model = WarmSessionEngine.cohereNano.rawValue
+            guard CohereNanoKeyboardPolicy.isEligible(),
+                  !CohereNanoModelStore.isInstalled() else { return }
+        }
+        guard !keyboardModelAutoDownloads.contains(model), await NetworkConditions.isUnmetered() else { return }
+        keyboardModelAutoDownloads.insert(model)
+        log.info("Downloading the keyboard's \(model) model on an unmetered network")
+        if preferences.warmEngine == .cohereNano {
+            await coordinator.downloadCohereNanoModel()
+        } else {
+            await coordinator.downloadParakeetModel(variant: model)
+        }
+    }
+    #endif
 
     #if os(watchOS)
     func handleWatchBackgroundDelivery() async {
@@ -1359,3 +1399,41 @@ final class AfterwordStore: ObservableObject {
         }
     }
 }
+
+#if os(iOS)
+/// Whether the current network is one to download large models on.
+private enum NetworkConditions {
+    /// Satisfied, not expensive (cellular or a personal hotspot), and not constrained (Low Data
+    /// Mode). Answers within two seconds; an unknown path counts as metered.
+    static func isUnmetered() async -> Bool {
+        await withCheckedContinuation { continuation in
+            let monitor = NWPathMonitor()
+            let queue = DispatchQueue(label: "afterword.network-conditions")
+            let once = OnceFlag()
+            monitor.pathUpdateHandler = { path in
+                guard once.claim() else { return }
+                monitor.cancel()
+                continuation.resume(returning: path.status == .satisfied && !path.isExpensive && !path.isConstrained)
+            }
+            monitor.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 2) {
+                guard once.claim() else { return }
+                monitor.cancel()
+                continuation.resume(returning: false)
+            }
+        }
+    }
+
+    private final class OnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var claimed = false
+
+        func claim() -> Bool {
+            lock.withLock {
+                defer { claimed = true }
+                return !claimed
+            }
+        }
+    }
+}
+#endif
