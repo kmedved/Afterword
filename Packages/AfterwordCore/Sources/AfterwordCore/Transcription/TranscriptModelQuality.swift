@@ -25,6 +25,12 @@ public enum TranscriptModelQuality {
             case "parakeet-redux": return 1
             default: return nil
             }
+        case CohereModelCatalog.engineID:
+            switch model {
+            case CohereModelCatalog.cohere2BID: return 2
+            case CohereModelCatalog.cohereNanoID: return 1
+            default: return nil
+            }
         default:
             return nil
         }

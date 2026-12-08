@@ -288,6 +288,7 @@ private enum MacEngineVerifier {
         case video = "--verify-video"
         case dictation = "--verify-dictation"
         case dictationG2 = "--verify-dictation-g2"
+        case cohere = "--verify-cohere"
     }
 
     private struct VerificationError: LocalizedError {
@@ -384,6 +385,8 @@ private enum MacEngineVerifier {
                     )
                 case .video:
                     try await verifyVideo(prepared, sourceURL: sourceURL, parakeet: parakeet)
+                case .cohere:
+                    try await verifyCohere(prepared, args: args, modelsRoot: modelsRoot, log: log)
                 case .dictation, .dictationG2:
                     break
                 }
@@ -780,6 +783,66 @@ private enum MacEngineVerifier {
         if !pass {
             throw VerificationError("Gate G2 did not pass (phase2 \(phase2CodeHits)/\(totalCodeTokens) vs baseline \(baselineCodeHits)/\(totalCodeTokens), proseRegressions=\(proseRegressions), p95=\(p95) ms).")
         }
+    }
+
+    private static func verifyCohere(
+        _ prepared: AudioImportService.PreparedImport,
+        args: [String],
+        modelsRoot: URL,
+        log: AppLog
+    ) async throws {
+        let cohereRoot = modelsRoot.appendingPathComponent("Cohere", isDirectory: true)
+        let store = CohereModelStore(modelsRootURL: cohereRoot, log: log)
+        let requested = try argumentValue(for: "--cohere-variant", in: args) ?? "both"
+        let variants: [String] = requested == "both"
+            ? [CohereModelCatalog.cohereNanoID, CohereModelCatalog.cohere2BID]
+            : [requested]
+
+        var turns: [DiarizedTurn]?
+        if args.contains("--with-diarize") {
+            let diarizer = SpeakerDiarizationService(
+                modelsRootURL: modelsRoot.appendingPathComponent("Diarizer", isDirectory: true),
+                log: log
+            )
+            let d0 = ContinuousClock.now
+            turns = try await diarizer.diarize(audioURL: prepared.audioURL)
+            let dMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - d0)
+            print("[OK] Diarized \(turns?.count ?? 0) turn(s) in \(dMs) ms")
+        }
+
+        for variant in variants {
+            guard store.isInstalled(variant: variant) else {
+                throw VerificationError("Cohere model '\(variant)' is not installed at \(store.modelDirectory(for: variant).path)")
+            }
+            let sha0 = ContinuousClock.now
+            let verifiedCount = try store.verifyInstalledSHA256(variant: variant)
+            let shaMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - sha0)
+            print("[OK] Cohere '\(variant)' SHA256SUMS verified (\(verifiedCount) files in \(shaMs) ms)")
+
+            let engine = CohereTranscriptionEngine(modelVariant: variant, modelStore: store)
+            let t0 = ContinuousClock.now
+            let transcript = try await engine.transcribe(
+                recordingId: prepared.manifest.id,
+                audioURL: prepared.audioURL,
+                locale: nil,
+                diarizedTurns: turns
+            )
+            let elapsedMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - t0)
+            guard !transcript.plainText.isEmpty else {
+                throw VerificationError("Cohere '\(variant)' produced an empty transcript.")
+            }
+            let speakers = Set(transcript.segments.compactMap(\.speaker)).sorted()
+            let rtf = prepared.manifest.durationMs > 0
+                ? Double(elapsedMs) / Double(prepared.manifest.durationMs)
+                : 0
+            print(String(
+                format: "[OK] Cohere '%@': %d segment(s), speakers=%@, %d ms (RTF %.3f / %.1fx RT)",
+                variant, transcript.segments.count, speakers.joined(separator: ","), elapsedMs, rtf, rtf > 0 ? 1.0 / rtf : 0
+            ))
+            print("    text: \(transcript.plainText.prefix(240))")
+            fflush(nil)
+        }
+        await store.unloadCachedRunner()
     }
 
     @MainActor

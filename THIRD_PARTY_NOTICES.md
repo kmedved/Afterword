@@ -230,3 +230,21 @@ This model is built on:
 
 Attribution for use: "Fluid Speech Pro by FluidVoice. Built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra."
 ```
+
+## Cohere Transcribe 2 & 2.0 Nano (Cohere Labs / FluidVoice Labs)
+
+Afterword offers optional on-device downloads of 8-bit Core ML quantized **Cohere Transcribe 2**
+(<https://huggingface.co/FluidVoice-Labs/cohere-transcribe-2.0-coreml-8bit>) and
+**Cohere Transcribe 2.0 Nano**
+(<https://huggingface.co/FluidVoice-Labs/cohere-transcribe-2.0-nano-coreml-8bit>), licensed under
+the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0):
+
+```
+Built by Cohere and Cohere Labs. Quantized for Core ML by FluidVoice.
+
+Original models:
+- https://huggingface.co/CohereLabs/cohere-transcribe-2.0 (Apache License 2.0)
+- https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano (Apache License 2.0)
+
+Attribution: "Built by Cohere, quantized by FluidVoice."
+```

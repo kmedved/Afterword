@@ -41,14 +41,15 @@ public enum AfterwordCLI {
     USAGE:
       afterword status [--root PATH] [--json]
       afterword list [--since 7d|24h|30m|YYYY-MM-DD] [--device watch|iphone|mac] [--limit N] [--include-trash] [--root PATH] [--json]
-      afterword show <id-or-prefix|latest> [--engine parakeet|whisperkit|apple-speech] [--format markdown|text|timestamped|srt|vtt|json] [--include-trash] [--root PATH]
+      afterword show <id-or-prefix|latest> [--engine parakeet|cohere|whisperkit|apple-speech] [--format markdown|text|timestamped|srt|vtt|json] [--include-trash] [--root PATH]
       afterword search <query> [--since 7d|24h|30m|YYYY-MM-DD] [--device watch|iphone|mac] [--limit N] [--include-trash] [--root PATH] [--json]
+      afterword dictation last [--limit N] [--root PATH] [--json]
 
     OPTIONS:
       --root PATH        Override Afterword data directory (default: ~/Library/Application Support/Afterword or $AFTERWORD_DATA_DIR)
       --since WINDOW     Filter recordings on or after a relative window (30m, 24h, 7d, 2w) or ISO date (YYYY-MM-DD)
       --device DEVICE    Filter by source device: watch, iphone, or mac
-      --engine ENGINE    Select a specific transcript engine: parakeet, whisperkit, or apple-speech
+      --engine ENGINE    Select a specific transcript engine: parakeet, cohere, whisperkit, or apple-speech
       --format FORMAT    Output format for `show`: markdown (default), text, timestamped, srt, vtt, or json
       --limit N          Maximum number of results to print
       --include-trash    Include recordings currently in Trash
@@ -84,6 +85,9 @@ public enum AfterwordCLI {
         }
 
         let rootURL = parsed.rootURL ?? defaultRootURL
+        if subcommand == "dictation" {
+            return runDictation(rootURL: rootURL, flags: parsed)
+        }
         let allRecordings = await loadRecordingsReadOnly(rootURL: rootURL)
 
         switch subcommand {
@@ -402,6 +406,82 @@ public enum AfterwordCLI {
         return Output(exitCode: 0, stdout: blocks.joined(separator: "\n\n") + "\n")
     }
 
+    private struct DictationCLIItem: Codable {
+        let id: UUID
+        let createdAt: Date
+        let text: String
+        let rawText: String
+        let engine: String
+        let model: String?
+        let style: String
+        let appName: String?
+        let appBundleID: String?
+        let audioDurationMs: Int
+        let insertion: String
+    }
+
+    private static func runDictation(rootURL: URL, flags: ParsedFlags) -> Output {
+        let action = flags.positionals.first?.lowercased() ?? "last"
+        guard action == "last" || action == "list" else {
+            return Output(exitCode: 2, stderr: "error: unknown dictation subcommand '\(action)'. Expected `last` or `list`.\n")
+        }
+        let historyURL = rootURL
+            .appendingPathComponent("Dictation", isDirectory: true)
+            .appendingPathComponent("History.json")
+        guard FileManager.default.fileExists(atPath: historyURL.path),
+              let data = try? Data(contentsOf: historyURL),
+              let history = try? AfterwordJSONCoding.makeDecoder().decode(DictationHistory.self, from: data) else {
+            if flags.asJSON {
+                return Output(exitCode: 0, stdout: action == "last" && flags.limit == nil ? "null\n" : "[]\n")
+            }
+            return Output(exitCode: 1, stderr: "error: no local dictation history found.\n")
+        }
+
+        let nonEmpty = history.entries.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !nonEmpty.isEmpty else {
+            if flags.asJSON {
+                return Output(exitCode: 0, stdout: action == "last" && flags.limit == nil ? "null\n" : "[]\n")
+            }
+            return Output(exitCode: 1, stderr: "error: no local dictation history found.\n")
+        }
+
+        let mapItem: (DictationHistoryEntry) -> DictationCLIItem = { entry in
+            DictationCLIItem(
+                id: entry.id,
+                createdAt: entry.createdAt,
+                text: entry.text,
+                rawText: entry.rawText,
+                engine: entry.engineID,
+                model: entry.model,
+                style: entry.style.rawValue,
+                appName: entry.appName,
+                appBundleID: entry.appBundleID,
+                audioDurationMs: entry.audioDurationMs,
+                insertion: entry.insertion.rawValue
+            )
+        }
+
+        if action == "last" && flags.limit == nil {
+            let latest = nonEmpty[0]
+            if flags.asJSON {
+                return encodeJSON(mapItem(latest))
+            }
+            return Output(exitCode: 0, stdout: latest.text + "\n")
+        }
+
+        let limit = flags.limit ?? 10
+        let slice = Array(nonEmpty.prefix(limit))
+        if flags.asJSON {
+            return encodeJSON(slice.map(mapItem))
+        }
+        let lines = slice.map { entry -> String in
+            let app = entry.appName ?? "—"
+            let oneLine = entry.text.replacingOccurrences(of: "\n", with: " ")
+            return "\(formatDate(entry.createdAt))  \(pad(app, to: 14))  \(oneLine)"
+        }
+        return Output(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
+    }
+
     // MARK: - Helpers
 
     private struct CLIError: Error {
@@ -456,6 +536,7 @@ public enum AfterwordCLI {
                 let raw = try requireValue(for: "--engine").lowercased()
                 switch raw {
                 case "parakeet", "fluid": result.engine = ParakeetModelCatalog.engineID
+                case "cohere", "cohere-2", "cohere2": result.engine = CohereModelCatalog.engineID
                 case "whisper", "whisperkit": result.engine = WhisperModelCatalog.engineID
                 case "apple", "apple-speech", "applespeech": result.engine = "apple-speech"
                 default:
@@ -558,6 +639,11 @@ public enum AfterwordCLI {
                 return "Parakeet (\(preset.shortName))"
             }
             return "Parakeet"
+        case CohereModelCatalog.engineID:
+            if let model, let preset = CohereModelCatalog.preset(for: model) {
+                return "Cohere (\(preset.shortName))"
+            }
+            return "Cohere"
         case WhisperModelCatalog.engineID:
             if let model {
                 return "Whisper (\(WhisperModelCatalog.shortName(for: model)))"

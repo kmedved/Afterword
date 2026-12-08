@@ -230,6 +230,12 @@ struct MacDictationSettingsView: View {
                 } else if let preset = ParakeetModelCatalog.preset(for: preferences.parakeetVariant) {
                     caption(preset.summary)
                 }
+            } else if preferences.engine == .cohereNano {
+                if !controller.installedCohereVariants.contains(CohereModelCatalog.cohereNanoID) {
+                    warning("Cohere Transcribe 2.0 Nano isn't on this Mac. Download it in Transcription settings.")
+                } else {
+                    caption("Fast 508 MB 8-bit Core ML model on the Neural Engine across 14 languages. Built by Cohere, quantized by FluidVoice.")
+                }
             }
 
             Picker("Language", selection: $controller.preferences.localeIdentifier) {
@@ -267,6 +273,10 @@ struct MacDictationSettingsView: View {
             options = options.filter {
                 ParakeetModelCatalog.supportsLocale(Locale(identifier: $0), for: preferences.parakeetVariant)
             }
+        } else if preferences.engine == .cohereNano {
+            options = options.filter {
+                CohereModelCatalog.supportsLocale(Locale(identifier: $0))
+            }
         }
         let current = preferences.localeIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         if !current.isEmpty, !options.contains(current) {
@@ -276,10 +286,15 @@ struct MacDictationSettingsView: View {
     }
 
     private var unsupportedLocaleMessage: String? {
-        guard preferences.engine == .parakeet,
-              let locale = preferences.locale,
-              !ParakeetModelCatalog.supportsLocale(locale, for: preferences.parakeetVariant) else { return nil }
-        return "\(ParakeetModelCatalog.shortName(for: preferences.parakeetVariant)) doesn't support \(Self.localeName(locale.identifier)). Choose Automatic or another language."
+        guard let locale = preferences.locale else { return nil }
+        if preferences.engine == .parakeet,
+           !ParakeetModelCatalog.supportsLocale(locale, for: preferences.parakeetVariant) {
+            return "\(ParakeetModelCatalog.shortName(for: preferences.parakeetVariant)) doesn't support \(Self.localeName(locale.identifier)). Choose Automatic or another language."
+        }
+        if preferences.engine == .cohereNano, !CohereModelCatalog.supportsLocale(locale) {
+            return "Cohere 2.0 Nano doesn't support \(Self.localeName(locale.identifier)). Choose Automatic or another language."
+        }
+        return nil
     }
 
     private static func localeName(_ identifier: String) -> String {

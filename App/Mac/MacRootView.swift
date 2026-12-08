@@ -1269,9 +1269,13 @@ private struct MacTranscriptionBar: View {
 
     private var appleSpeechID: String { AfterwordFormatters.appleSpeechEngineID }
     private var parakeetID: String { ParakeetModelCatalog.engineID }
+    private var cohereID: String { CohereModelCatalog.engineID }
     private var whisperID: String { WhisperModelCatalog.engineID }
     private var selectedParakeetModelName: String {
         ParakeetModelCatalog.shortName(for: store.settings.effectiveParakeetModelVariant)
+    }
+    private var selectedCohereModelName: String {
+        CohereModelCatalog.shortName(for: store.settings.effectiveCohereModelVariant)
     }
     private var selectedWhisperModelName: String {
         WhisperModelCatalog.shortName(for: store.settings.effectiveWhisperModelVariant)
@@ -1448,6 +1452,12 @@ private struct MacTranscriptionBar: View {
             }
 
             Menu {
+                localeButtons(engineID: cohereID)
+            } label: {
+                Label("Cohere · \(selectedCohereModelName)", systemImage: "sparkles")
+            }
+
+            Menu {
                 localeButtons(engineID: whisperID)
             } label: {
                 Label("Whisper · \(selectedWhisperModelName)", systemImage: "waveform.badge.mic")
@@ -1490,6 +1500,8 @@ private struct MacTranscriptionBar: View {
             switch engineID {
             case ParakeetModelCatalog.engineID:
                 return ParakeetModelCatalog.supportsLocale(locale, for: store.settings.effectiveParakeetModelVariant)
+            case CohereModelCatalog.engineID:
+                return CohereModelCatalog.supportsLocale(locale)
             case WhisperModelCatalog.engineID:
                 return WhisperModelCatalog.supportsLocale(locale, for: store.settings.effectiveWhisperModelVariant)
             default:

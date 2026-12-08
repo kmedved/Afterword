@@ -306,6 +306,7 @@ final class AfterwordStore: ObservableObject {
                 stateFileURL: rootURL.appendingPathComponent("TranscriptionQueue.json"),
                 modelsRootURL: modelsRoot.appendingPathComponent("WhisperKit", isDirectory: true),
                 parakeetModelsRootURL: modelsRoot.appendingPathComponent("Parakeet", isDirectory: true),
+                cohereModelsRootURL: modelsRoot.appendingPathComponent("Cohere", isDirectory: true),
                 denoiseModelsRootURL: modelsRoot.appendingPathComponent("Denoiser", isDirectory: true),
                 diarizerModelsRootURL: modelsRoot.appendingPathComponent("Diarizer", isDirectory: true),
                 settings: settings,
@@ -387,6 +388,9 @@ final class AfterwordStore: ObservableObject {
                 parakeetModelsRootURL: rootURL
                     .appendingPathComponent("Models", isDirectory: true)
                     .appendingPathComponent("Parakeet", isDirectory: true),
+                cohereModelsRootURL: rootURL
+                    .appendingPathComponent("Models", isDirectory: true)
+                    .appendingPathComponent("Cohere", isDirectory: true),
                 defaults: defaults,
                 log: log
             )
@@ -415,7 +419,15 @@ final class AfterwordStore: ObservableObject {
                 coordinator.willRemoveParakeetModel = { [weak controller] variant in
                     await controller?.modelWillBeRemoved(variant: variant) ?? true
                 }
+                coordinator.willRemoveCohereModel = { [weak controller] variant in
+                    await controller?.cohereModelWillBeRemoved(variant: variant) ?? true
+                }
                 coordinator.$installedParakeetVariants
+                    .removeDuplicates()
+                    .dropFirst()
+                    .sink { [weak controller] _ in controller?.refreshInstalledModels() }
+                    .store(in: &cancellables)
+                coordinator.$installedCohereVariants
                     .removeDuplicates()
                     .dropFirst()
                     .sink { [weak controller] _ in controller?.refreshInstalledModels() }

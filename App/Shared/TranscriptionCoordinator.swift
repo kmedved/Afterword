@@ -67,6 +67,12 @@ final class TranscriptionCoordinator: ObservableObject {
     @Published private(set) var downloadingParakeetVariant: String?
     @Published private(set) var parakeetDownloadProgress: Double = 0
     @Published private(set) var parakeetDownloadError: String?
+    #if os(macOS)
+    @Published private(set) var installedCohereVariants: Set<String> = []
+    @Published private(set) var downloadingCohereVariant: String?
+    @Published private(set) var cohereDownloadProgress: Double = 0
+    @Published private(set) var cohereDownloadError: String?
+    #endif
     @Published private(set) var isWorkerRunning = false
 
     // Pipeline stage reporting (noise cleaning → transcription → speaker identification).
@@ -115,6 +121,7 @@ final class TranscriptionCoordinator: ObservableObject {
         case denoiser
         case whisper
         case parakeet
+        case cohere
         case appleSpeech
         case diarizer
     }
@@ -124,6 +131,9 @@ final class TranscriptionCoordinator: ObservableObject {
     private let settings: AfterwordSettings
     private let modelStore: WhisperKitModelStore
     private let parakeetStore: ParakeetModelStore
+    #if os(macOS)
+    private let cohereStore: CohereModelStore
+    #endif
     private let denoiseService: AudioDenoiseService
     private let diarizerService: SpeakerDiarizationService
     private let log: AppLog
@@ -162,6 +172,7 @@ final class TranscriptionCoordinator: ObservableObject {
         stateFileURL: URL,
         modelsRootURL: URL,
         parakeetModelsRootURL: URL,
+        cohereModelsRootURL: URL? = nil,
         denoiseModelsRootURL: URL,
         diarizerModelsRootURL: URL,
         settings: AfterwordSettings,
@@ -174,6 +185,11 @@ final class TranscriptionCoordinator: ObservableObject {
         self.queue = try TranscriptionQueuePlanner(stateFileURL: stateFileURL)
         self.modelStore = WhisperKitModelStore(modelsRootURL: modelsRootURL, log: log)
         self.parakeetStore = ParakeetModelStore(modelsRootURL: parakeetModelsRootURL, log: log)
+        #if os(macOS)
+        let resolvedCohereRoot = cohereModelsRootURL
+            ?? modelsRootURL.deletingLastPathComponent().appendingPathComponent("Cohere", isDirectory: true)
+        self.cohereStore = CohereModelStore(modelsRootURL: resolvedCohereRoot, log: log)
+        #endif
         self.denoiseService = AudioDenoiseService(modelsRootURL: denoiseModelsRootURL, log: log)
         self.diarizerService = SpeakerDiarizationService(modelsRootURL: diarizerModelsRootURL, log: log)
         self.settings = settings
@@ -286,6 +302,9 @@ final class TranscriptionCoordinator: ObservableObject {
     func refreshEngines() async {
         installedWhisperVariants = await modelStore.installedVariants()
         installedParakeetVariants = await parakeetStore.installedVariants()
+        #if os(macOS)
+        installedCohereVariants = await cohereStore.installedVariants()
+        #endif
         await refreshEnhancementModelState()
 
         let selectedVariant = settings.effectiveWhisperModelVariant
@@ -317,6 +336,19 @@ final class TranscriptionCoordinator: ObservableObject {
             engines.append(AppleSpeechTranscriptionEngine())
         }
         engines.append(parakeetEngine)
+        #if os(macOS)
+        let selectedCohereVariant = settings.effectiveCohereModelVariant
+        let cohereEngine = CohereTranscriptionEngine(
+            modelVariant: selectedCohereVariant,
+            modelStore: cohereStore,
+            downloadProgressHandler: { [weak self] _, fraction in
+                Task { @MainActor [weak self] in
+                    self?.reportTranscribeStageDownload(label: "Cohere model", fraction: fraction)
+                }
+            }
+        )
+        engines.append(cohereEngine)
+        #endif
         engines.append(whisperEngine)
 
         registry = TranscriptionEngineRegistry(engines: engines, defaultEngineID: settings.defaultEngineID)
@@ -329,7 +361,10 @@ final class TranscriptionCoordinator: ObservableObject {
     }
 
     var isDownloadingAnyModel: Bool {
-        downloadingWhisperVariant != nil
+        #if os(macOS)
+        if downloadingCohereVariant != nil { return true }
+        #endif
+        return downloadingWhisperVariant != nil
             || downloadingParakeetVariant != nil
             || downloadingDenoiseQuality != nil
             || isDownloadingDiarizer
@@ -434,6 +469,50 @@ final class TranscriptionCoordinator: ObservableObject {
         }
     }
 
+    #if os(macOS)
+    /// Called before a Cohere model is removed, so Mac dictation releases its dedicated copy first.
+    var willRemoveCohereModel: (@MainActor (String) async -> Bool)?
+
+    func downloadCohereModel(variant: String) async {
+        guard !isDownloadingAnyModel else { return }
+        cohereDownloadError = nil
+        downloadingCohereVariant = variant
+        cohereDownloadProgress = 0
+        defer {
+            downloadingCohereVariant = nil
+            cohereDownloadProgress = 0
+            scheduleDrain()
+        }
+        do {
+            _ = try await cohereStore.downloadModel(variant: variant) { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    guard let self, self.downloadingCohereVariant == variant else { return }
+                    self.cohereDownloadProgress = fraction
+                }
+            }
+            installedCohereVariants = await cohereStore.installedVariants()
+        } catch {
+            cohereDownloadError = "Download failed: \(error.localizedDescription)"
+            log.error("Cohere model download failed for '\(variant)': \(error)")
+        }
+    }
+
+    func removeCohereModel(variant: String) async {
+        cohereDownloadError = nil
+        if let willRemove = willRemoveCohereModel, await willRemove(variant) == false {
+            cohereDownloadError = "Dictation is using this model right now. Try again when it finishes."
+            return
+        }
+        do {
+            try await cohereStore.removeModel(variant: variant)
+            installedCohereVariants = await cohereStore.installedVariants()
+        } catch {
+            cohereDownloadError = "Could not remove model: \(error.localizedDescription)"
+            log.error("Failed removing Cohere model '\(variant)': \(error)")
+        }
+    }
+    #endif
+
     // MARK: - Noise cleaner / diarizer model management
 
     func downloadDenoiseModel(quality: DenoiseQuality) async {
@@ -536,6 +615,9 @@ final class TranscriptionCoordinator: ObservableObject {
     func unloadAllCachedModels() async {
         await modelStore.unloadCachedPipeline()
         await parakeetStore.unloadCachedManager()
+        #if os(macOS)
+        await cohereStore.unloadCachedRunner()
+        #endif
         await denoiseService.unloadCachedManager()
         await diarizerService.unloadCachedModels()
     }
@@ -556,6 +638,7 @@ final class TranscriptionCoordinator: ObservableObject {
         switch engineID {
         case WhisperModelCatalog.engineID: return settings.effectiveWhisperModelVariant
         case ParakeetModelCatalog.engineID: return settings.effectiveParakeetModelVariant
+        case CohereModelCatalog.engineID: return settings.effectiveCohereModelVariant
         default: return nil
         }
     }
@@ -564,6 +647,7 @@ final class TranscriptionCoordinator: ObservableObject {
         switch engineID {
         case WhisperModelCatalog.engineID: return .whisper
         case ParakeetModelCatalog.engineID: return .parakeet
+        case CohereModelCatalog.engineID: return .cohere
         default: return .appleSpeech
         }
     }
@@ -993,6 +1077,9 @@ final class TranscriptionCoordinator: ObservableObject {
 
                     installedWhisperVariants = await modelStore.installedVariants()
                     installedParakeetVariants = await parakeetStore.installedVariants()
+                    #if os(macOS)
+                    installedCohereVariants = await cohereStore.installedVariants()
+                    #endif
                     await refreshEnhancementModelState()
                     clearDownloadErrorsForNewlyInstalledModels(since: modelsBefore)
 
@@ -1111,6 +1198,12 @@ final class TranscriptionCoordinator: ObservableObject {
            !ParakeetModelCatalog.supportsLocale(resolvedLocale, for: parakeet.modelVariant) {
             throw TranscriptionError.unsupportedLocale(resolvedLocale?.identifier ?? "unknown")
         }
+        #if os(macOS)
+        if engine is CohereTranscriptionEngine,
+           !CohereModelCatalog.supportsLocale(resolvedLocale) {
+            throw TranscriptionError.unsupportedLocale(resolvedLocale?.identifier ?? "unknown")
+        }
+        #endif
 
         var workingAudioURL = attempt.audioURL
         var denoiseTempDirectory: URL?
@@ -1174,9 +1267,14 @@ final class TranscriptionCoordinator: ObservableObject {
         }
         try Task.checkCancellation()
 
-        // Stage 2 & 3: For Parakeet + diarization, run diarization first so we can align speakers at
-        // word-level BEFORE grouping segments (splitting cleanly on every speaker turn boundary).
-        if shouldDiarize, let parakeetEngine = engine as? ParakeetTranscriptionEngine {
+        // Stage 2 & 3: For Parakeet or Cohere + diarization, run diarization first so we can align
+        // speakers at word-level BEFORE grouping segments (splitting cleanly on every speaker turn).
+        #if os(macOS)
+        let supportsWordDiarization = (engine is ParakeetTranscriptionEngine) || (engine is CohereTranscriptionEngine)
+        #else
+        let supportsWordDiarization = (engine is ParakeetTranscriptionEngine)
+        #endif
+        if shouldDiarize, supportsWordDiarization {
             var turns: [DiarizedTurn] = []
             if !Task.isCancelled {
                 let token = beginStage("Identifying speakers…", progress: 0)
@@ -1199,13 +1297,26 @@ final class TranscriptionCoordinator: ObservableObject {
             try Task.checkCancellation()
 
             transcribeStageToken = beginStage("Transcribing…", progress: nil)
-            await prepareMemory(for: .parakeet)
-            return try await parakeetEngine.transcribe(
-                recordingId: attempt.key.recordingId,
-                audioURL: workingAudioURL,
-                locale: resolvedLocale,
-                diarizedTurns: turns.isEmpty ? nil : turns
-            )
+            if let parakeetEngine = engine as? ParakeetTranscriptionEngine {
+                await prepareMemory(for: .parakeet)
+                return try await parakeetEngine.transcribe(
+                    recordingId: attempt.key.recordingId,
+                    audioURL: workingAudioURL,
+                    locale: resolvedLocale,
+                    diarizedTurns: turns.isEmpty ? nil : turns
+                )
+            }
+            #if os(macOS)
+            if let cohereEngine = engine as? CohereTranscriptionEngine {
+                await prepareMemory(for: .cohere)
+                return try await cohereEngine.transcribe(
+                    recordingId: attempt.key.recordingId,
+                    audioURL: workingAudioURL,
+                    locale: resolvedLocale,
+                    diarizedTurns: turns.isEmpty ? nil : turns
+                )
+            }
+            #endif
         }
 
         // Stage 2: speech recognition (the denoiser is unloaded first on iPhone).

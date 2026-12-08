@@ -109,6 +109,7 @@ private struct MacTranscriptionSettings: View {
     @State private var isRefreshing = false
     @State private var needsAnotherRefresh = false
     @State private var showParakeetModels = false
+    @State private var showCohereModels = false
     @State private var showWhisperModels = false
 
     private static let localeOptions: [(id: String, label: String)] = [
@@ -144,6 +145,18 @@ private struct MacTranscriptionSettings: View {
         store.transcription?.parakeetDownloadProgress ?? 0
     }
 
+    private var installedCohereVariants: Set<String> {
+        store.transcription?.installedCohereVariants ?? []
+    }
+
+    private var downloadingCohereVariant: String? {
+        store.transcription?.downloadingCohereVariant
+    }
+
+    private var cohereDownloadProgress: Double {
+        store.transcription?.cohereDownloadProgress ?? 0
+    }
+
     private var isAnyDownloadActive: Bool {
         store.transcription?.isDownloadingAnyModel == true
     }
@@ -177,6 +190,7 @@ private struct MacTranscriptionSettings: View {
                 )) {
                     Text("Apple Speech").tag(AfterwordFormatters.appleSpeechEngineID)
                     Text("Parakeet (Built-in)").tag(ParakeetModelCatalog.engineID)
+                    Text("Cohere (Built-in)").tag(CohereModelCatalog.engineID)
                     Text("Whisper (Built-in)").tag(WhisperModelCatalog.engineID)
                 }
 
@@ -198,6 +212,12 @@ private struct MacTranscriptionSettings: View {
 
             Section {
                 if let error = store.transcription?.parakeetDownloadError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+                if let error = store.transcription?.cohereDownloadError {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
                         .foregroundStyle(.red)
@@ -229,6 +249,34 @@ private struct MacTranscriptionSettings: View {
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         } else if installedParakeetVariants.contains(settings.effectiveParakeetModelVariant) {
+                            MacPill(text: "Ready", symbol: "checkmark", tint: .green)
+                        }
+                    }
+                }
+
+                DisclosureGroup(isExpanded: $showCohereModels) {
+                    ForEach(CohereModelCatalog.presets) { preset in
+                        coherePresetRow(preset)
+                    }
+                    Text(CohereModelCatalog.attributionNotice)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Cohere Models")
+                                .font(.body.weight(.medium))
+                            Text("Active: \(CohereModelCatalog.shortName(for: settings.effectiveCohereModelVariant)) · \(installedCohereVariants.count) installed")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if downloadingCohereVariant != nil {
+                            Text("Downloading \(Int((cohereDownloadProgress * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else if installedCohereVariants.contains(settings.effectiveCohereModelVariant) {
                             MacPill(text: "Ready", symbol: "checkmark", tint: .green)
                         }
                     }
@@ -275,7 +323,7 @@ private struct MacTranscriptionSettings: View {
                     .help("Rescan installed local models")
                 }
             } footer: {
-                Text("Both NVIDIA Parakeet (Neural Engine) and Whisper (CoreML) run completely offline with zero external apps. Selecting a model downloads it automatically on first use, or expand above to pre-download or remove models.")
+                Text("Parakeet (Neural Engine), Cohere Transcribe 2 (8-bit Core ML), and Whisper (Core ML) all run completely offline with zero external apps. Selecting a model downloads it automatically on first use, or expand above to pre-download or remove models.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -440,6 +488,77 @@ private struct MacTranscriptionSettings: View {
             } else {
                 Button("Download") {
                     Task { await store.transcription?.downloadParakeetModel(variant: preset.id) }
+                }
+                .controlSize(.small)
+                .disabled(isAnyDownloadActive)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func coherePresetRow(_ preset: CohereModelPreset) -> some View {
+        let isSelected = settings.effectiveCohereModelVariant == preset.id
+        let isInstalled = installedCohereVariants.contains(preset.id)
+        let isDownloading = downloadingCohereVariant == preset.id
+
+        return HStack(alignment: .center, spacing: 10) {
+            Button {
+                settings.cohereModelVariant = preset.id
+                refreshEngines()
+            } label: {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 16))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(isSelected ? "Active Cohere model" : "Select \(preset.displayName)")
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(preset.displayName)
+                        .font(.body.weight(isSelected ? .semibold : .medium))
+                    Text(preset.approximateSize)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    if isInstalled {
+                        MacPill(text: "Installed", symbol: "checkmark", tint: .green)
+                    }
+                }
+                Text(preset.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if isDownloading {
+                    HStack(spacing: 8) {
+                        ProgressView(value: cohereDownloadProgress, total: 1.0)
+                            .progressViewStyle(.linear)
+                        Text("\(Int((cohereDownloadProgress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if isDownloading {
+                ProgressView()
+                    .controlSize(.small)
+            } else if isInstalled {
+                Button(role: .destructive) {
+                    Task { await store.transcription?.removeCohereModel(variant: preset.id) }
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .disabled(isAnyDownloadActive)
+                .help("Remove downloaded Cohere model from this Mac")
+            } else {
+                Button("Download") {
+                    Task { await store.transcription?.downloadCohereModel(variant: preset.id) }
                 }
                 .controlSize(.small)
                 .disabled(isAnyDownloadActive)

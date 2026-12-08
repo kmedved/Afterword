@@ -74,6 +74,7 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var history = DictationHistory()
     @Published private(set) var latency = DictationLatencyStats()
     @Published private(set) var installedParakeetVariants: Set<String> = []
+    @Published private(set) var installedCohereVariants: Set<String> = []
     @Published private(set) var lastResult: LastResult?
     /// The newest dictation (saved or not): what Paste Last pastes. Kept even with history off.
     @Published private(set) var lastDictation: DictationHistoryEntry?
@@ -147,7 +148,13 @@ final class MacDictationController: ObservableObject {
     private var isApplyingSyncedLedger = false
     private var lastHistoryPrune = Date()
 
-    init(rootURL: URL, parakeetModelsRootURL: URL, defaults: UserDefaults, log: AppLog) {
+    init(
+        rootURL: URL,
+        parakeetModelsRootURL: URL,
+        cohereModelsRootURL: URL? = nil,
+        defaults: UserDefaults,
+        log: AppLog
+    ) {
         self.log = log
         self.defaults = defaults
         let directory = rootURL.appendingPathComponent("Dictation", isDirectory: true)
@@ -167,6 +174,7 @@ final class MacDictationController: ObservableObject {
         self.isVocabularyBoostInstalled = booster.isInstalled()
         self.transcriber = MacDictationTranscriber(
             parakeetModelsRootURL: parakeetModelsRootURL,
+            cohereModelsRootURL: cohereModelsRootURL,
             vocabularyBooster: booster,
             log: log
         )
@@ -187,6 +195,8 @@ final class MacDictationController: ObservableObject {
         switch preferences.engine {
         case .appleSpeech:
             return "Apple Speech"
+        case .cohereNano:
+            return "Cohere 2.0 Nano"
         case .parakeet:
             let name = ParakeetModelCatalog.preset(for: preferences.parakeetVariant)?.displayName ?? preferences.parakeetVariant
             // "Fluid Speech Pro (Multilingual)" → "Fluid Speech Pro"
@@ -592,11 +602,13 @@ final class MacDictationController: ObservableObject {
         engineStatus = "Loading…"
         warmTask = Task { @MainActor [weak self] in
             let installed = await transcriber.installedParakeetVariants()
+            let installedCohere = await transcriber.installedCohereVariants()
             do {
                 try await transcriber.warmUp(engine: engine, parakeetVariant: variant, locale: locale)
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 self.installedParakeetVariants = installed
+                self.installedCohereVariants = installedCohere
                 self.engineStatus = error.localizedDescription
                 self.log.warning("Dictation engine warm-up failed: \(error.localizedDescription)")
                 self.warmTask = nil
@@ -604,6 +616,7 @@ final class MacDictationController: ObservableObject {
             }
             guard let self, !Task.isCancelled else { return }
             self.installedParakeetVariants = installed
+            self.installedCohereVariants = installedCohere
             self.engineStatus = await transcriber.status()
             self.warmTask = nil
         }
@@ -615,15 +628,38 @@ final class MacDictationController: ObservableObject {
         let transcriber = transcriber
         Task { @MainActor [weak self] in
             let installed = await transcriber.installedParakeetVariants()
+            let installedCohere = await transcriber.installedCohereVariants()
             guard let self else { return }
-            let previously = self.installedParakeetVariants
+            let previouslyParakeet = self.installedParakeetVariants
+            let previouslyCohere = self.installedCohereVariants
             self.installedParakeetVariants = installed
+            self.installedCohereVariants = installedCohere
             let selected = self.preferences.parakeetVariant
             if self.preferences.isEnabled, self.preferences.engine == .parakeet,
-               installed.contains(selected), !previously.contains(selected) {
+               installed.contains(selected), !previouslyParakeet.contains(selected) {
+                self.warmEngine(force: true)
+            } else if self.preferences.isEnabled, self.preferences.engine == .cohereNano,
+                      installedCohere.contains(CohereModelCatalog.cohereNanoID),
+                      !previouslyCohere.contains(CohereModelCatalog.cohereNanoID) {
                 self.warmEngine(force: true)
             }
         }
+    }
+
+    /// Settings wants to delete a Cohere model: release it from dictation first.
+    func cohereModelWillBeRemoved(variant: String) async -> Bool {
+        if preferences.engine == .cohereNano, variant == CohereModelCatalog.cohereNanoID {
+            warmTask?.cancel()
+            warmTask = nil
+        }
+        let released = await transcriber.releaseCohereForRemoval(variant: variant)
+        if released, preferences.engine == .cohereNano, variant == CohereModelCatalog.cohereNanoID {
+            engineStatus = "Not loaded"
+        }
+        if !released {
+            log.info("Dictation is using Cohere '\(variant)'; removal refused for now")
+        }
+        return released
     }
 
     /// Settings wants to delete a Parakeet model: release it from dictation first. Returns false

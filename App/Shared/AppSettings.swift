@@ -10,6 +10,7 @@ final class AfterwordSettings: ObservableObject {
         static let defaultEngineID = "afterword.defaultEngineID"
         static let whisperModelVariant = "afterword.whisperModelVariant"
         static let parakeetModelVariant = "afterword.parakeetModelVariant"
+        static let cohereModelVariant = "afterword.cohereModelVariant"
         static let defaultLocaleIdentifier = "afterword.defaultLocaleIdentifier"
         static let iPhoneAudioCacheLimitMB = "afterword.iphone.audioCacheLimitMB"
         static let denoiseBeforeTranscription = "afterword.denoiseBeforeTranscription"
@@ -37,6 +38,11 @@ final class AfterwordSettings: ObservableObject {
     /// Selected built-in Parakeet TDT CoreML model variant.
     @Published var parakeetModelVariant: String {
         didSet { defaults.set(parakeetModelVariant, forKey: Keys.parakeetModelVariant) }
+    }
+
+    /// Selected built-in Cohere Transcribe 2 / 2.0 Nano 8-bit Core ML model variant (Mac).
+    @Published var cohereModelVariant: String {
+        didSet { defaults.set(cohereModelVariant, forKey: Keys.cohereModelVariant) }
     }
 
     /// Optional preferred locale override (empty = use recording locale / system locale / auto-detect).
@@ -88,6 +94,7 @@ final class AfterwordSettings: ObservableObject {
         #endif
         self.whisperModelVariant = defaults.string(forKey: Keys.whisperModelVariant) ?? defaultWhisperVariant
         self.parakeetModelVariant = defaults.string(forKey: Keys.parakeetModelVariant) ?? defaultParakeetVariant
+        self.cohereModelVariant = defaults.string(forKey: Keys.cohereModelVariant) ?? CohereModelCatalog.recommendedMacDefault
         self.defaultLocaleIdentifier = defaults.string(forKey: Keys.defaultLocaleIdentifier) ?? ""
         let savedCacheMB = defaults.integer(forKey: Keys.iPhoneAudioCacheLimitMB)
         self.iPhoneAudioCacheLimitMB = savedCacheMB > 0 ? savedCacheMB : 500
@@ -125,6 +132,11 @@ final class AfterwordSettings: ObservableObject {
         #else
         return ParakeetModelCatalog.recommendedMacDefault
         #endif
+    }
+
+    var effectiveCohereModelVariant: String {
+        let trimmed = cohereModelVariant.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? CohereModelCatalog.recommendedMacDefault : trimmed
     }
 
     var effectiveLocale: Locale? {
