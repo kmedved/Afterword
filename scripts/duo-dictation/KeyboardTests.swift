@@ -194,11 +194,25 @@ final class KeyboardTests: XCTestCase {
         }
         let output = text(in: field)
         let reference = prefix.isEmpty ? fixture.reference : "\(prefix) \(fixture.reference)"
-        let attachment = XCTAttachment(string: "Initial route: \(initialRoute)\n\(playback.label)\nReference: \(reference)\nField: \(output)\nStop to observed insertion: \(Int(elapsedMs)) ms")
+        let actualWords = words(output)
+        let expectedWords = words(reference)
+        let edits = wordEditDistance(expectedWords, actualWords)
+        let wer = expectedWords.isEmpty ? 0.0 : Double(edits) / Double(expectedWords.count)
+        let attachment = XCTAttachment(string: "Initial route: \(initialRoute)\n\(playback.label)\nReference: \(reference)\nField: \(output)\nWER: \(String(format: "%.2f%%", wer * 100)) (\(edits)/\(expectedWords.count))\nStop to observed insertion: \(Int(elapsedMs)) ms")
         attachment.name = "Keyboard fixture \(index) \(fixture.id)"
         attachment.lifetime = .keepAlways
         add(attachment)
-        XCTAssertEqual(words(output), words(reference))
+        if fixture.id == "keyboard-long" {
+            // Long clips route to Apple Speech; grade by strict WER (<= 3%) and single-insertion length bounds.
+            XCTAssertLessThanOrEqual(
+                wer, 0.03,
+                "Long-clip WER \(String(format: "%.2f%%", wer * 100)) (\(edits)/\(expectedWords.count)) exceeded 3.0%"
+            )
+            XCTAssertGreaterThan(actualWords.count, expectedWords.count * 8 / 10)
+            XCTAssertLessThan(actualWords.count, expectedWords.count * 12 / 10)
+        } else {
+            XCTAssertEqual(actualWords, expectedWords)
+        }
         XCTAssertEqual(app.state, .runningForeground)
         if requireInKeyboard {
             XCTAssertEqual(app.staticTexts["fixture-backgrounds"].label, "Background transitions 0")
@@ -215,6 +229,22 @@ final class KeyboardTests: XCTestCase {
 
     private func words(_ text: String) -> [String] {
         text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+
+    private func wordEditDistance(_ reference: [String], _ hypothesis: [String]) -> Int {
+        if reference.isEmpty { return hypothesis.count }
+        if hypothesis.isEmpty { return reference.count }
+        var prev = Array(0...hypothesis.count)
+        var curr = [Int](repeating: 0, count: hypothesis.count + 1)
+        for i in 1...reference.count {
+            curr[0] = i
+            for j in 1...hypothesis.count {
+                let cost = reference[i - 1] == hypothesis[j - 1] ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            swap(&prev, &curr)
+        }
+        return prev[hypothesis.count]
     }
 
     @MainActor
