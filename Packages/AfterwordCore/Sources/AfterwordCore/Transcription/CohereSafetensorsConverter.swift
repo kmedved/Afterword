@@ -88,8 +88,11 @@ public enum CohereMelFilterbank {
 
 /// Zero-copy memory-mapped reader for HuggingFace `.safetensors` files (`BF16`, `F16`, `F32`).
 public final class SafetensorsFile: @unchecked Sendable {
+    public static let maxHeaderBytes: UInt64 = 64 * 1024 * 1024
+
     public enum SafetensorsError: Error, LocalizedError, Equatable, Sendable {
         case truncatedHeader
+        case headerTooLarge(UInt64)
         case invalidHeaderJSON(String)
         case missingTensor(String)
         case unsupportedDType(String, String)
@@ -98,6 +101,7 @@ public final class SafetensorsFile: @unchecked Sendable {
         public var errorDescription: String? {
             switch self {
             case .truncatedHeader: "Safetensors file header is truncated."
+            case .headerTooLarge(let bytes): "Safetensors header length (\(bytes) bytes) exceeds limit."
             case .invalidHeaderJSON(let detail): "Invalid safetensors header JSON: \(detail)"
             case .missingTensor(let name): "Missing tensor '\(name)' in safetensors file."
             case .unsupportedDType(let name, let dtype): "Unsupported dtype '\(dtype)' for tensor '\(name)'."
@@ -111,10 +115,7 @@ public final class SafetensorsFile: @unchecked Sendable {
         public let shape: [Int]
         public let startOffset: Int
         public let endOffset: Int
-
-        public var elementCount: Int {
-            shape.isEmpty ? 1 : shape.reduce(1, *)
-        }
+        public let elementCount: Int
     }
 
     private let data: Data
@@ -131,6 +132,7 @@ public final class SafetensorsFile: @unchecked Sendable {
             }
             return UInt64(littleEndian: v)
         }
+        guard headerLen <= Self.maxHeaderBytes else { throw SafetensorsError.headerTooLarge(headerLen) }
         guard headerLen <= UInt64(mapped.count - 8) else { throw SafetensorsError.truncatedHeader }
         let headerEnd = 8 + Int(headerLen)
         let headerData = mapped.subdata(in: 8..<headerEnd)
@@ -150,12 +152,29 @@ public final class SafetensorsFile: @unchecked Sendable {
                   offsets.count == 2 else {
                 throw SafetensorsError.invalidHeaderJSON("malformed entry '\(key)'")
             }
+            var count = 1
+            for dim in shape {
+                guard dim >= 0 else {
+                    throw SafetensorsError.invalidHeaderJSON("negative dimension in '\(key)'")
+                }
+                let (next, overflow) = count.multipliedReportingOverflow(by: dim)
+                guard !overflow else {
+                    throw SafetensorsError.invalidHeaderJSON("shape element count overflow in '\(key)'")
+                }
+                count = next
+            }
             let start = offsets[0]
             let end = offsets[1]
             guard start >= 0, end >= start, end <= payloadLength else {
                 throw SafetensorsError.outOfBounds(key)
             }
-            parsed[key] = TensorMeta(dtype: dtype, shape: shape, startOffset: start, endOffset: end)
+            parsed[key] = TensorMeta(
+                dtype: dtype,
+                shape: shape,
+                startOffset: start,
+                endOffset: end,
+                elementCount: count
+            )
         }
 
         self.data = mapped
@@ -176,12 +195,21 @@ public final class SafetensorsFile: @unchecked Sendable {
         let m = try meta(name)
         let count = m.elementCount
         let byteCount = m.endOffset - m.startOffset
+        let elemBytes: Int
+        switch m.dtype {
+        case "BF16", "F16": elemBytes = 2
+        case "F32": elemBytes = 4
+        default: throw SafetensorsError.unsupportedDType(name, m.dtype)
+        }
+        let (expectedBytes, byteOverflow) = count.multipliedReportingOverflow(by: elemBytes)
+        guard !byteOverflow, byteCount == expectedBytes else {
+            throw SafetensorsError.outOfBounds(name)
+        }
         var out = [Float](repeating: 0, count: count)
         let absStart = dataBaseOffset + m.startOffset
 
         switch m.dtype {
         case "BF16":
-            guard byteCount == count * 2 else { throw SafetensorsError.outOfBounds(name) }
             data.withUnsafeBytes { raw in
                 let srcBase = raw.baseAddress!.advanced(by: absStart)
                 out.withUnsafeMutableBytes { dstRaw in
@@ -205,7 +233,6 @@ public final class SafetensorsFile: @unchecked Sendable {
                 }
             }
         case "F32":
-            guard byteCount == count * 4 else { throw SafetensorsError.outOfBounds(name) }
             data.withUnsafeBytes { raw in
                 let src = raw.baseAddress!.advanced(by: absStart)
                 out.withUnsafeMutableBytes { dst in
@@ -213,7 +240,6 @@ public final class SafetensorsFile: @unchecked Sendable {
                 }
             }
         case "F16":
-            guard byteCount == count * 2 else { throw SafetensorsError.outOfBounds(name) }
             data.withUnsafeBytes { raw in
                 let src = raw.baseAddress!.advanced(by: absStart).assumingMemoryBound(to: UInt8.self)
                 out.withUnsafeMutableBufferPointer { dst in

@@ -100,8 +100,9 @@ actor MacDictationTranscriber {
     /// busy loading CoreML models.
     private var parakeetLoaded: String?
     private var parakeetLoad: (variant: String, task: Task<Void, Error>)?
-    private var cohereLoaded: String?
-    private var cohereLoad: (variant: String, task: Task<Void, Error>)?
+    private var cohereLoaded: (variant: String, backend: CohereRuntimeBackend)?
+    private var cohereLoad: (variant: String, backend: CohereRuntimeBackend, task: Task<CohereRuntimeBackend, Error>)?
+    private var lastCohereWakeAt: ContinuousClock.Instant?
 
     init(
         parakeetModelsRootURL: URL,
@@ -244,22 +245,28 @@ actor MacDictationTranscriber {
                 throw TranscriberError.modelBeingRemoved(variant)
             }
             let ledger = ledger
-            if cohereLoaded != variant, cohereLoad?.variant != variant {
-                guard cohereStore.isInstalled(variant: variant) else {
+            if cohereLoaded?.variant != variant, cohereLoad?.variant != variant {
+                guard let targetBackend = await cohereStore.preferredBackend(for: variant) else {
                     ledger.release(variant)
                     engineState = .failed(Self.displayName(engine, variant), "not downloaded")
                     throw TranscriberError.modelNotInstalled(variant)
                 }
-                _ = cohereLoadTask(for: variant)
+                _ = cohereLoadTask(for: variant, backend: targetBackend)
                 Task { try? await self.warmUp(engine: engine, parakeetVariant: parakeetVariant, locale: locale) }
             }
             let store = cohereStore
             let gate = decodeGate
-            // Wake Metal 4 GPU clocks asynchronously on key-down (~1–2 ms silent pass, zero idle power).
-            if cohereLoaded == variant, store.installedBackend(for: variant) == .metal4 {
-                Task.detached(priority: .userInitiated) {
-                    try? await gate.run {
-                        await store.wakeDictationGPU(variant: variant)
+            // Lightweight coalesced GPU clock wake (~0.3 ms mel pass) when Metal 4 is loaded;
+            // skips if already woken within 1 s or if the decode gate is busy.
+            if cohereLoaded?.variant == variant, cohereLoaded?.backend == .metal4 {
+                let now = ContinuousClock.now
+                let shouldWake = lastCohereWakeAt.map { (now - $0) >= .seconds(1) } ?? true
+                if shouldWake {
+                    lastCohereWakeAt = now
+                    Task.detached(priority: .userInitiated) {
+                        await gate.tryRunIfIdle {
+                            await store.wakeDictationGPU(variant: variant)
+                        }
                     }
                 }
             }
@@ -334,12 +341,12 @@ actor MacDictationTranscriber {
             log.info("Dictation holds Cohere '\(variant)' in a live session; not releasing it")
             return false
         }
-        let wasCurrent = cohereLoaded == variant || cohereLoad?.variant == variant
+        let wasCurrent = cohereLoaded?.variant == variant || cohereLoad?.variant == variant
         if cohereLoad?.variant == variant {
             cohereLoad?.task.cancel()
             cohereLoad = nil
         }
-        if cohereLoaded == variant {
+        if cohereLoaded?.variant == variant {
             cohereLoaded = nil
         }
         guard await cohereStore.releaseDictationModel(variant: variant) else {
@@ -435,50 +442,61 @@ actor MacDictationTranscriber {
     ) async throws {
         appleSpeechReady = nil
         await unloadParakeet()
-        let backendSuffix = cohereStore.installedBackend(for: variant).map { " (\($0.displayName))" } ?? ""
-        let name = Self.displayName(choice, variant) + backendSuffix
+        let baseName = Self.displayName(choice, variant)
+        let desiredBackend = await cohereStore.preferredBackend(for: variant)
+        let pendingName = baseName + (desiredBackend.map { " (\($0.displayName))" } ?? "")
         guard CohereModelCatalog.supportsLocale(locale) else {
-            setState(.failed(name, "language not supported"), generation)
+            setState(.failed(pendingName, "language not supported"), generation)
             throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
         }
-        if cohereLoaded == variant {
-            setState(.ready(name), generation)
+        if let loaded = cohereLoaded, loaded.variant == variant, loaded.backend == desiredBackend {
+            setState(.ready("\(baseName) (\(loaded.backend.displayName))"), generation)
             return
         }
         ledger.liftFenceIfSettled(variant, isInstalled: { cohereStore.isInstalled(variant: variant) })
         guard !ledger.isFenced(variant) else {
-            setState(.failed(name, "being removed"), generation)
+            setState(.failed(pendingName, "being removed"), generation)
             throw TranscriberError.modelBeingRemoved(variant)
         }
-        guard cohereStore.isInstalled(variant: variant) else {
-            setState(.failed(name, "not downloaded"), generation)
+        guard let targetBackend = desiredBackend else {
+            setState(.failed(baseName, "not downloaded"), generation)
             throw TranscriberError.modelNotInstalled(variant)
         }
-        setState(.loading(name), generation)
+        // If upgrading/switching backend for an already-loaded variant (e.g. Core ML → Metal 4),
+        // release the stale runner in the dictation store first so the new backend actually loads.
+        if let loaded = cohereLoaded, loaded.variant == variant, loaded.backend != targetBackend {
+            await unloadCohere()
+        } else if let inflight = cohereLoad, inflight.variant == variant, inflight.backend != targetBackend {
+            inflight.task.cancel()
+            cohereLoad = nil
+            await cohereStore.unloadDictationModel()
+        }
+        setState(.loading(pendingName), generation)
         let start = ContinuousClock.now
-        let task = cohereLoadTask(for: variant)
+        let task = cohereLoadTask(for: variant, backend: targetBackend)
+        let actualBackend: CohereRuntimeBackend
         do {
-            try await task.value
+            actualBackend = try await task.value
         } catch {
             if cohereLoad?.task == task { cohereLoad = nil }
             let mapped = Self.mapError(error)
-            setState(.failed(name, "couldn't load"), generation)
+            setState(.failed(pendingName, "couldn't load"), generation)
             log.error("Dictation could not load Cohere '\(variant)': \(mapped.localizedDescription)")
             throw mapped
         }
         if cohereLoad?.task == task {
             cohereLoad = nil
-            cohereLoaded = variant
-            log.info("Dictation loaded Cohere '\(variant)'\(backendSuffix) in \(Self.milliseconds(ContinuousClock.now - start)) ms")
+            cohereLoaded = (variant, actualBackend)
+            log.info("Dictation loaded Cohere '\(variant)' (\(actualBackend.displayName)) in \(Self.milliseconds(ContinuousClock.now - start)) ms")
         }
-        setState(.ready(name), generation)
+        setState(.ready("\(baseName) (\(actualBackend.displayName))"), generation)
     }
 
-    private func cohereLoadTask(for variant: String) -> Task<Void, Error> {
-        if let load = cohereLoad, load.variant == variant { return load.task }
+    private func cohereLoadTask(for variant: String, backend: CohereRuntimeBackend) -> Task<CohereRuntimeBackend, Error> {
+        if let load = cohereLoad, load.variant == variant, load.backend == backend { return load.task }
         let store = cohereStore
         let task = Task { try await store.loadInstalledForDictation(variant: variant) }
-        cohereLoad = (variant, task)
+        cohereLoad = (variant, backend, task)
         cohereLoaded = nil
         return task
     }
@@ -487,6 +505,7 @@ actor MacDictationTranscriber {
         cohereLoad?.task.cancel()
         cohereLoad = nil
         cohereLoaded = nil
+        lastCohereWakeAt = nil
         await cohereStore.unloadDictationModel()
     }
 
@@ -613,6 +632,21 @@ private actor MacDictationDecodeGate {
         }
         try Task.checkCancellation()
         return try await operation()
+    }
+
+    /// Runs `operation` only if the gate is currently idle (used for coalesced GPU clock wakes
+    /// so they never queue ahead of or behind active decodes).
+    func tryRunIfIdle(_ operation: @Sendable () async -> Void) async {
+        guard !busy else { return }
+        busy = true
+        defer {
+            if waiters.isEmpty {
+                busy = false
+            } else {
+                waiters.removeFirst().resume()
+            }
+        }
+        await operation()
     }
 }
 

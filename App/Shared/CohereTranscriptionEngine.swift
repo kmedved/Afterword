@@ -848,11 +848,12 @@ private final class CohereCoreMLRunner: CohereWindowRunner, @unchecked Sendable 
 
         let decodedText = detokenize(outputTokens)
         var words: [TimedTextPiece] = []
-        if includeTiming,
-           let tm = timingModel,
-           let th = timestampHidden,
-           let bh = boundaryHidden,
-           !decodedText.isEmpty {
+        if includeTiming, !decodedText.isEmpty {
+            guard let tm = timingModel,
+                  let th = timestampHidden,
+                  let bh = boundaryHidden else {
+                throw TranscriptionError.failed(reason: "Cohere Core ML timing heads are unavailable for word timestamps.")
+            }
             words = try autoreleasepool {
                 let tOut = try tm.prediction(from: MLDictionaryFeatureProvider(dictionary: [
                     "timestamp_hidden": MLFeatureValue(multiArray: th),
@@ -862,7 +863,7 @@ private final class CohereCoreMLRunner: CohereWindowRunner, @unchecked Sendable 
                 ]))
                 guard let ctcLogits = tOut.featureValue(for: "ctc_logits")?.multiArrayValue,
                       let boundaryLogits = tOut.featureValue(for: "boundary_logits")?.multiArrayValue else {
-                    return [TimedTextPiece(startMs: offsetMs, endMs: offsetMs + validMel * 10, text: decodedText)]
+                    throw TranscriptionError.failed(reason: "CohereTimingHeads missing ctc_logits/boundary_logits outputs.")
                 }
                 return decodeWordsFromTiming(
                     decoderText: decodedText,
@@ -902,6 +903,9 @@ actor CohereModelStore {
     private var activeBatchCount = 0
     private var activeDictationCount = 0
     private var downloadingVariants: Set<String> = []
+    private var activeStagingNames: Set<String> = []
+    /// Tracks variants whose Metal 4 load fell back to Core ML for a specific `index.json` mtime.
+    private var metalFallbackModDates: [String: Date] = [:]
 
     init(modelsRootURL: URL, metalModelsRootURL: URL? = nil, log: AppLog) {
         self.modelsRootURL = modelsRootURL
@@ -915,6 +919,7 @@ actor CohereModelStore {
             var excludedURL = dir
             try? excludedURL.setResourceValues(values)
         }
+        Self.sweepAbandonedStagingDirectories(in: [self.modelsRootURL, self.metalModelsRootURL], excluding: [])
     }
 
     nonisolated func modelDirectory(for variant: String) -> URL {
@@ -994,11 +999,77 @@ actor CohereModelStore {
     func installedBackends() -> [String: CohereRuntimeBackend] {
         var result: [String: CohereRuntimeBackend] = [:]
         for preset in CohereModelCatalog.presets {
-            if let backend = installedBackend(for: preset.id) {
-                result[preset.id] = backend
+            let id = preset.id
+            if let active = activeBackend(for: id) {
+                result[id] = active
             }
         }
         return result
+    }
+
+    /// Returns the preferred backend to load (accounting for any Metal 4 fallback recorded for the
+    /// currently installed `index.json` modification date).
+    func preferredBackend(for variant: String) -> CohereRuntimeBackend? {
+        if let installed = installedBackend(for: variant) {
+            if installed == .metal4,
+               let failedDate = metalFallbackModDates[variant],
+               failedDate == metalIndexModDate(for: variant),
+               isCoreMLInstalled(variant: variant) {
+                return .coreML
+            }
+            return installed
+        }
+        return nil
+    }
+
+    /// Returns the actual loaded runner backend when active (truthfully reflecting Core ML fallback),
+    /// otherwise the installed on-disk backend.
+    func activeBackend(for variant: String) -> CohereRuntimeBackend? {
+        if let batch = batchRunner, batch.variant == variant {
+            return batch.runner.backend
+        }
+        if let dict = dictationRunner, dict.variant == variant {
+            return dict.runner.backend
+        }
+        return preferredBackend(for: variant)
+    }
+
+    func batchRunnerBackend(for variant: String) -> CohereRuntimeBackend? {
+        guard let batch = batchRunner, batch.variant == variant else { return nil }
+        return batch.runner.backend
+    }
+
+    func dictationRunnerBackend(for variant: String) -> CohereRuntimeBackend? {
+        guard let dict = dictationRunner, dict.variant == variant else { return nil }
+        return dict.runner.backend
+    }
+
+    private func metalIndexModDate(for variant: String) -> Date? {
+        let indexURL = metalModelDirectory(for: variant).appendingPathComponent("index.json")
+        return (try? FileManager.default.attributesOfItem(atPath: indexURL.path)[.modificationDate]) as? Date
+    }
+
+    private func sweepAbandonedStagingDirectories() {
+        Self.sweepAbandonedStagingDirectories(
+            in: [modelsRootURL, metalModelsRootURL],
+            excluding: activeStagingNames
+        )
+    }
+
+    private static func sweepAbandonedStagingDirectories(in roots: [URL], excluding active: Set<String>) {
+        let fm = FileManager.default
+        for root in roots {
+            guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else {
+                continue
+            }
+            for item in items {
+                let name = item.lastPathComponent
+                guard (name.hasPrefix(".staging-") || name.hasPrefix(".raw-")), !active.contains(name) else {
+                    continue
+                }
+                try? fm.removeItem(at: item)
+            }
+        }
     }
 
     /// Verifies every file listed in `<modelDir>/SHA256SUMS` using streaming SHA-256 (Core ML installs).
@@ -1060,10 +1131,16 @@ actor CohereModelStore {
             throw TranscriptionError.engineUnavailable(reason: "Unknown Cohere model variant '\(variant)'.")
         }
         try FileManager.default.createDirectory(at: metalModelsRootURL, withIntermediateDirectories: true)
+        sweepAbandonedStagingDirectories()
         let targetDir = metalModelDirectory(for: variant)
-        let stagingDir = metalModelsRootURL.appendingPathComponent(".staging-\(preset.folderName)-\(UUID().uuidString)", isDirectory: true)
+        let stagingName = ".staging-\(preset.folderName)-\(UUID().uuidString)"
+        let stagingDir = metalModelsRootURL.appendingPathComponent(stagingName, isDirectory: true)
+        activeStagingNames.insert(stagingName)
+        defer {
+            activeStagingNames.remove(stagingName)
+            try? FileManager.default.removeItem(at: stagingDir)
+        }
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: stagingDir) }
 
         let index = try CohereMetalModelConverter.convert(
             sourceDirectory: snapshotDir,
@@ -1079,11 +1156,9 @@ actor CohereModelStore {
         // Evict cached runners for this variant before swapping files on disk.
         if batchRunner?.variant == variant, activeBatchCount == 0 { batchRunner = nil }
         if dictationRunner?.variant == variant, activeDictationCount == 0 { dictationRunner = nil }
+        metalFallbackModDates.removeValue(forKey: variant)
 
-        if FileManager.default.fileExists(atPath: targetDir.path) {
-            try FileManager.default.removeItem(at: targetDir)
-        }
-        try FileManager.default.moveItem(at: stagingDir, to: targetDir)
+        try Self.installDirectoryAtomically(from: stagingDir, to: targetDir)
         log.info("Installed Cohere Metal 4 '\(variant)' (\(index.tensors.count) tensors, align=\(index.config.alignment != nil))")
         return targetDir
     }
@@ -1113,6 +1188,21 @@ actor CohereModelStore {
         return try await downloadCoreMLModel(preset: preset, progressHandler: progressHandler)
     }
 
+    private struct HFRepoMeta: Decodable {
+        let sha: String
+    }
+
+    private struct HFTreeEntry: Decodable {
+        struct LFS: Decodable {
+            let oid: String
+            let size: Int64?
+        }
+        let path: String
+        let oid: String?
+        let size: Int64?
+        let lfs: LFS?
+    }
+
     private func downloadAndConvertMetalModel(
         preset: CohereModelPreset,
         progressHandler: @escaping @Sendable (Double) -> Void
@@ -1125,49 +1215,95 @@ actor CohereModelStore {
         defer { downloadingVariants.remove(variant) }
 
         try FileManager.default.createDirectory(at: metalModelsRootURL, withIntermediateDirectories: true)
-        let rawStaging = metalModelsRootURL.appendingPathComponent(".raw-\(preset.folderName)-\(UUID().uuidString)", isDirectory: true)
+        sweepAbandonedStagingDirectories()
+        let rawName = ".raw-\(preset.folderName)-\(UUID().uuidString)"
+        let rawStaging = metalModelsRootURL.appendingPathComponent(rawName, isDirectory: true)
+        activeStagingNames.insert(rawName)
+        defer {
+            activeStagingNames.remove(rawName)
+            try? FileManager.default.removeItem(at: rawStaging)
+        }
         try FileManager.default.createDirectory(at: rawStaging, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: rawStaging) }
 
-        let baseURL = URL(string: "https://huggingface.co/\(preset.hfRepoID)/resolve/main/")!
-        let files: [(path: String, optional: Bool, weight: Double)] = [
-            ("config.json", false, 0.02),
-            ("processor_config.json", false, 0.02),
-            ("generation_config.json", true, 0.01),
-            ("tokenizer.json", false, 0.03),
-            ("alignment_tokenizer/tokenizer.json", true, 0.03),
-            ("model.safetensors", false, 0.69),
+        // Pin a single immutable commit SHA and fetch expected LFS SHA-256 / git blob SHA-1 digests
+        // from HuggingFace's API (never rely on post-redirect CDN ETag headers, which are Xet hashes).
+        let metaURL = URL(string: "https://huggingface.co/api/models/\(preset.hfRepoID)")!
+        let (metaData, metaResponse) = try await URLSession.shared.data(from: metaURL)
+        if let http = metaResponse as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw TranscriptionError.failed(reason: "Failed querying HuggingFace model metadata for \(preset.hfRepoID) (HTTP \(http.statusCode)).")
+        }
+        let commitSHA = try JSONDecoder().decode(HFRepoMeta.self, from: metaData).sha
+        guard Self.isHexDigest(commitSHA, length: 40) else {
+            throw TranscriptionError.failed(reason: "Invalid HuggingFace commit SHA '\(commitSHA)' for \(preset.hfRepoID).")
+        }
+
+        let treeURL = URL(string: "https://huggingface.co/api/models/\(preset.hfRepoID)/tree/\(commitSHA)?recursive=true")!
+        let (treeData, treeResponse) = try await URLSession.shared.data(from: treeURL)
+        if let http = treeResponse as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw TranscriptionError.failed(reason: "Failed querying HuggingFace file manifest for \(preset.hfRepoID)@\(commitSHA.prefix(8)) (HTTP \(http.statusCode)).")
+        }
+        let treeEntries = try JSONDecoder().decode([HFTreeEntry].self, from: treeData)
+        let manifestByPath = Dictionary(uniqueKeysWithValues: treeEntries.map { ($0.path, $0) })
+
+        let baseURL = URL(string: "https://huggingface.co/\(preset.hfRepoID)/resolve/\(commitSHA)/")!
+        let files: [(path: String, optional: Bool, requiresLFS256: Bool, weight: Double)] = [
+            ("config.json", false, false, 0.02),
+            ("processor_config.json", false, false, 0.02),
+            ("generation_config.json", true, false, 0.01),
+            ("tokenizer.json", false, false, 0.03),
+            ("alignment_tokenizer/tokenizer.json", true, false, 0.03),
+            ("model.safetensors", false, true, 0.69),
         ]
 
-        log.info("Downloading official Cohere '\(preset.hfRepoID)' for Metal 4 conversion")
+        log.info("Downloading official Cohere '\(preset.hfRepoID)@\(commitSHA.prefix(8))' for Metal 4 conversion")
         var progressBase = 0.0
         for item in files {
             try Task.checkCancellation()
+            let treeEntry = manifestByPath[item.path]
+            if treeEntry == nil {
+                if item.optional {
+                    progressBase += item.weight
+                    progressHandler(min(0.80, progressBase))
+                    continue
+                }
+                throw TranscriptionError.failed(reason: "Required file '\(item.path)' is missing from \(preset.hfRepoID)@\(commitSHA.prefix(8)).")
+            }
+            if item.requiresLFS256 {
+                guard let oid = treeEntry?.lfs?.oid, Self.isHexDigest(oid, length: 64) else {
+                    throw TranscriptionError.failed(reason: "Missing required LFS SHA-256 digest for \(item.path) in \(preset.hfRepoID)@\(commitSHA.prefix(8)).")
+                }
+            }
             guard let remoteURL = Self.resolveRemoteFileURL(baseURL: baseURL, relativePath: item.path) else {
                 throw TranscriptionError.failed(reason: "Invalid HuggingFace path '\(item.path)'.")
             }
             let (tmpURL, response) = try await URLSession.shared.download(from: remoteURL)
             defer { try? FileManager.default.removeItem(at: tmpURL) }
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                if item.optional && http.statusCode == 404 {
-                    progressBase += item.weight
-                    progressHandler(min(0.80, progressBase))
-                    continue
-                }
                 throw TranscriptionError.failed(reason: "Failed downloading \(item.path) (HTTP \(http.statusCode)).")
             }
-            // Verify SHA-256 against HuggingFace's Xet/LFS x-linked-etag header when it is a 64-hex digest.
-            if let http = response as? HTTPURLResponse,
-               let rawEtag = http.value(forHTTPHeaderField: "x-linked-etag") ?? http.value(forHTTPHeaderField: "etag") {
-                let cleaned = rawEtag.trimmingCharacters(in: CharacterSet(charactersIn: "\"W/ "))
-                    .lowercased()
-                if cleaned.count == 64, cleaned.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) {
-                    let actual = try Self.streamingSHA256Hex(fileURL: tmpURL)
-                    guard actual == cleaned else {
-                        throw TranscriptionError.failed(reason: "SHA-256 verification failed for \(item.path).")
-                    }
+
+            let fileAttrs = try FileManager.default.attributesOfItem(atPath: tmpURL.path)
+            let downloadedSize = (fileAttrs[.size] as? NSNumber)?.int64Value ?? -1
+            if let expectedSize = treeEntry?.lfs?.size ?? treeEntry?.size, expectedSize >= 0 {
+                guard downloadedSize == expectedSize else {
+                    throw TranscriptionError.failed(reason: "Size verification failed for \(item.path) (got \(downloadedSize), expected \(expectedSize)).")
                 }
             }
+
+            if let lfsOID = treeEntry?.lfs?.oid.lowercased(), Self.isHexDigest(lfsOID, length: 64) {
+                let actual = try Self.streamingSHA256Hex(fileURL: tmpURL)
+                guard actual == lfsOID else {
+                    throw TranscriptionError.failed(reason: "SHA-256 verification failed for \(item.path).")
+                }
+            } else if let gitOID = treeEntry?.oid?.lowercased(), Self.isHexDigest(gitOID, length: 40) {
+                let actual = try Self.streamingGitBlobSHA1Hex(fileURL: tmpURL, byteCount: downloadedSize)
+                guard actual == gitOID else {
+                    throw TranscriptionError.failed(reason: "Git blob integrity check failed for \(item.path).")
+                }
+            } else if item.requiresLFS256 {
+                throw TranscriptionError.failed(reason: "No verifiable digest available for \(item.path).")
+            }
+
             let destURL = rawStaging.appendingPathComponent(item.path)
             try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: destURL.path) {
@@ -1200,6 +1336,7 @@ actor CohereModelStore {
         defer { downloadingVariants.remove(variant) }
 
         try FileManager.default.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
+        sweepAbandonedStagingDirectories()
         let baseURL = URL(string: "https://huggingface.co/\(preset.repoID)/resolve/main/")!
         let sumsURL = baseURL.appendingPathComponent("SHA256SUMS")
         log.info("Downloading Cohere '\(preset.id)' Core ML SHA256SUMS from \(preset.repoID)")
@@ -1212,9 +1349,14 @@ actor CohereModelStore {
         }
         let entries = try CohereModelCatalog.parseSHA256Sums(sumsText)
 
-        let stagingDir = modelsRootURL.appendingPathComponent(".staging-\(preset.folderName)-\(UUID().uuidString)", isDirectory: true)
+        let stagingName = ".staging-\(preset.folderName)-\(UUID().uuidString)"
+        let stagingDir = modelsRootURL.appendingPathComponent(stagingName, isDirectory: true)
+        activeStagingNames.insert(stagingName)
+        defer {
+            activeStagingNames.remove(stagingName)
+            try? FileManager.default.removeItem(at: stagingDir)
+        }
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: stagingDir) }
 
         let totalCount = Double(entries.count)
         for (index, entry) in entries.enumerated() {
@@ -1246,10 +1388,7 @@ actor CohereModelStore {
         var mutableStaging = stagingDir
         try? mutableStaging.setResourceValues(excluded)
 
-        if FileManager.default.fileExists(atPath: targetDir.path) {
-            try FileManager.default.removeItem(at: targetDir)
-        }
-        try FileManager.default.moveItem(at: stagingDir, to: targetDir)
+        try Self.installDirectoryAtomically(from: stagingDir, to: targetDir)
         progressHandler(1.0)
         log.info("Downloaded & SHA-256 verified Cohere Core ML '\(preset.id)' (\(entries.count) files)")
         return targetDir
@@ -1276,6 +1415,7 @@ actor CohereModelStore {
                 try FileManager.default.removeItem(at: dir)
             }
         }
+        metalFallbackModDates.removeValue(forKey: variant)
         log.info("Removed Cohere model '\(variant)'")
     }
 
@@ -1299,13 +1439,15 @@ actor CohereModelStore {
         return true
     }
 
-    func loadInstalledForDictation(variant: String) throws {
+    @discardableResult
+    func loadInstalledForDictation(variant: String) throws -> CohereRuntimeBackend {
         guard isInstalled(variant: variant) else {
             throw TranscriptionError.engineUnavailable(
                 reason: "Cohere '\(CohereModelCatalog.displayName(for: variant))' is not downloaded."
             )
         }
-        _ = try ensureDictationRunner(variant: variant)
+        let runner = try ensureDictationRunner(variant: variant)
+        return runner.backend
     }
 
     /// Wakes GPU clocks with a ~1–2 ms silent pass on push-to-talk key-down (no-op on Core ML).
@@ -1393,12 +1535,16 @@ actor CohereModelStore {
         if preferredBackend == .metal4, #available(macOS 26.0, *) {
             do {
                 let runner = try CohereMetalRunner(modelDir: metalModelDirectory(for: variant))
+                metalFallbackModDates.removeValue(forKey: variant)
                 let elapsedMs = Int(Double((ContinuousClock.now - start).components.seconds) * 1000
                     + Double((ContinuousClock.now - start).components.attoseconds) / 1e15)
                 log.info("Loaded Cohere '\(variant)' \(role) runner (Metal 4 GPU) in \(elapsedMs) ms")
                 return runner
             } catch {
                 if isCoreMLInstalled(variant: variant) {
+                    if let modDate = metalIndexModDate(for: variant) {
+                        metalFallbackModDates[variant] = modDate
+                    }
                     log.warning("Cohere Metal 4 load failed for '\(variant)', falling back to Core ML: \(error.localizedDescription)")
                 } else {
                     throw error
@@ -1414,9 +1560,27 @@ actor CohereModelStore {
         return runner
     }
 
+    private func shouldUpgradeLoadedRunner(_ existing: (variant: String, runner: any CohereWindowRunner), activeCount: Int) -> Bool {
+        guard activeCount == 0,
+              existing.runner.backend == .coreML,
+              installedBackend(for: existing.variant) == .metal4 else {
+            return false
+        }
+        // Retry Metal 4 if it hasn't failed on this exact installed `index.json` mtime.
+        if let failedDate = metalFallbackModDates[existing.variant],
+           failedDate == metalIndexModDate(for: existing.variant) {
+            return false
+        }
+        return true
+    }
+
     private func ensureBatchRunner(variant: String) throws -> any CohereWindowRunner {
         if let existing = batchRunner, existing.variant == variant {
-            return existing.runner
+            if shouldUpgradeLoadedRunner(existing, activeCount: activeBatchCount) {
+                batchRunner = nil
+            } else {
+                return existing.runner
+            }
         }
         let runner = try makeRunner(variant: variant, role: "batch")
         batchRunner = (variant, runner)
@@ -1425,7 +1589,11 @@ actor CohereModelStore {
 
     private func ensureDictationRunner(variant: String) throws -> any CohereWindowRunner {
         if let existing = dictationRunner, existing.variant == variant {
-            return existing.runner
+            if shouldUpgradeLoadedRunner(existing, activeCount: activeDictationCount) {
+                dictationRunner = nil
+            } else {
+                return existing.runner
+            }
         }
         let runner = try makeRunner(variant: variant, role: "dictation")
         dictationRunner = (variant, runner)
@@ -1514,6 +1682,11 @@ actor CohereModelStore {
                 allWords.append(contentsOf: kept)
                 let nextCursor = max(cursor + sampleRate, (lastKept.endMs * sampleRate) / 1_000)
                 cursor = min(samples.count, nextCursor)
+            } else if !result.words.isEmpty {
+                // Defensive safeguard: if every piece ran past the cutoff (e.g. a single unaligned
+                // span), preserve the decoded text instead of silently dropping the 20 s window.
+                allWords.append(contentsOf: result.words)
+                cursor = windowEnd
             } else {
                 // No speech recognized before cutoff: advance past all but the 2 s tail.
                 cursor += maxChunkSamples - (holdbackMs * sampleRate / 1_000)
@@ -1568,10 +1741,39 @@ actor CohereModelStore {
         return url
     }
 
+    private static func installDirectoryAtomically(from stagingDir: URL, to targetDir: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: targetDir.path) {
+            _ = try fm.replaceItemAt(targetDir, withItemAt: stagingDir)
+        } else {
+            try fm.moveItem(at: stagingDir, to: targetDir)
+        }
+    }
+
+    private static func isHexDigest(_ value: String, length: Int) -> Bool {
+        guard value.count == length else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "0" && scalar <= "9") || (scalar >= "a" && scalar <= "f") || (scalar >= "A" && scalar <= "F")
+        }
+    }
+
     private static func streamingSHA256Hex(fileURL: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
         var hasher = SHA256()
+        while true {
+            let chunk = try autoreleasepool { try handle.read(upToCount: 1_048_576) }
+            guard let chunk, !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func streamingGitBlobSHA1Hex(fileURL: URL, byteCount: Int64) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = Insecure.SHA1()
+        hasher.update(data: Data("blob \(byteCount)\0".utf8))
         while true {
             let chunk = try autoreleasepool { try handle.read(upToCount: 1_048_576) }
             guard let chunk, !chunk.isEmpty else { break }

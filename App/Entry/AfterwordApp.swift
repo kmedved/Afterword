@@ -811,12 +811,32 @@ private enum MacEngineVerifier {
         modelsRoot: URL,
         log: AppLog
     ) async throws {
-        let cohereRoot = modelsRoot.appendingPathComponent("Cohere", isDirectory: true)
-        let store = CohereModelStore(modelsRootURL: cohereRoot, log: log)
+        let effectiveModelsRoot = (try argumentValue(for: "--cohere-models-root", in: args))
+            .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? modelsRoot
+        let cohereRoot = effectiveModelsRoot.appendingPathComponent("Cohere", isDirectory: true)
+        let cohereMetalRoot = effectiveModelsRoot.appendingPathComponent("CohereMetal", isDirectory: true)
+        let store = CohereModelStore(modelsRootURL: cohereRoot, metalModelsRootURL: cohereMetalRoot, log: log)
         let requested = try argumentValue(for: "--cohere-variant", in: args) ?? "both"
         let variants: [String] = requested == "both"
             ? [CohereModelCatalog.cohereNanoID, CohereModelCatalog.cohere2BID]
             : [requested]
+
+        if args.contains("--download-cohere-metal") {
+            guard variants.count == 1, let variant = variants.first else {
+                throw VerificationError("--download-cohere-metal requires a single --cohere-variant.")
+            }
+            let d0 = ContinuousClock.now
+            let dest = try await store.downloadModel(variant: variant, forceMetal4: true) { fraction in
+                let pct = Int((fraction * 100).rounded())
+                if pct % 20 == 0 || pct == 100 {
+                    print("[Download] Cohere '\(variant)' Metal 4: \(pct)%")
+                    fflush(nil)
+                }
+            }
+            let dMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - d0)
+            print("[OK] Downloaded & converted Cohere Metal 4 '\(variant)' at \(dest.path) in \(dMs) ms")
+            fflush(nil)
+        }
 
         if let snapshotPath = try argumentValue(for: "--convert-cohere-snapshot", in: args) {
             guard variants.count == 1, let variant = variants.first else {
@@ -872,13 +892,17 @@ private enum MacEngineVerifier {
             guard !transcript.plainText.isEmpty else {
                 throw VerificationError("Cohere '\(variant)' produced an empty transcript.")
             }
+            let actualBackend = await store.batchRunnerBackend(for: variant) ?? backend
+            if actualBackend != backend {
+                print("[WARN] Cohere '\(variant)' expected [\(backend.displayName)] on disk but ran on [\(actualBackend.displayName)] (fallback)")
+            }
             let speakers = Set(transcript.segments.compactMap(\.speaker)).sorted()
             let rtf = prepared.manifest.durationMs > 0
                 ? Double(elapsedMs) / Double(prepared.manifest.durationMs)
                 : 0
             print(String(
                 format: "[OK] Cohere '%@' [%@]: %d segment(s), speakers=%@, %d ms (RTF %.3f / %.1fx RT)",
-                variant, backend.displayName, transcript.segments.count, speakers.joined(separator: ","), elapsedMs, rtf, rtf > 0 ? 1.0 / rtf : 0
+                variant, actualBackend.displayName, transcript.segments.count, speakers.joined(separator: ","), elapsedMs, rtf, rtf > 0 ? 1.0 / rtf : 0
             ))
             print("    text: \(transcript.plainText.prefix(240))")
             fflush(nil)

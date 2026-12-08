@@ -15,47 +15,57 @@ private final class CohereMetalLibraryCache: @unchecked Sendable {
     private let lock = NSLock()
     private var cachedDevice: MTLDevice?
     private var cachedLibrary: MTLLibrary?
-    private var cachedError: String?
 
-    var lastError: String? {
+    /// Fast, non-blocking capability check suitable for SwiftUI view bodies (no shader compilation).
+    func isDeviceAndShaderAvailable() -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        return cachedError
+        let existingDevice = cachedDevice
+        lock.unlock()
+        if existingDevice != nil {
+            return Bundle.main.url(forResource: "CohereMetalKernels", withExtension: "metal") != nil
+        }
+        guard let device = MTLCreateSystemDefaultDevice(),
+              Bundle.main.url(forResource: "CohereMetalKernels", withExtension: "metal") != nil else {
+            return false
+        }
+        lock.lock()
+        if cachedDevice == nil { cachedDevice = device }
+        lock.unlock()
+        return true
     }
 
     func deviceAndLibrary() throws -> (MTLDevice, MTLLibrary) {
         lock.lock()
-        defer { lock.unlock() }
         if let dev = cachedDevice, let lib = cachedLibrary {
+            lock.unlock()
             return (dev, lib)
         }
-        if let cachedError {
-            throw CohereMetalError.unavailable(cachedError)
-        }
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            let msg = "No Metal GPU device available."
-            cachedError = msg
-            throw CohereMetalError.unavailable(msg)
+        let existingDevice = cachedDevice
+        lock.unlock()
+
+        guard let device = existingDevice ?? MTLCreateSystemDefaultDevice() else {
+            throw CohereMetalError.unavailable("No Metal GPU device available.")
         }
         guard let kernelURL = Bundle.main.url(forResource: "CohereMetalKernels", withExtension: "metal") else {
-            let msg = "CohereMetalKernels.metal is missing from the app bundle."
-            cachedError = msg
-            throw CohereMetalError.unavailable(msg)
+            throw CohereMetalError.unavailable("CohereMetalKernels.metal is missing from the app bundle.")
         }
+        let source = try String(contentsOf: kernelURL, encoding: .utf8)
+        let options = MTLCompileOptions()
+        options.languageVersion = .version4_0
+        options.mathMode = .fast
+        let library: MTLLibrary
         do {
-            let source = try String(contentsOf: kernelURL, encoding: .utf8)
-            let options = MTLCompileOptions()
-            options.languageVersion = .version4_0
-            options.mathMode = .fast
-            let library = try device.makeLibrary(source: source, options: options)
-            cachedDevice = device
-            cachedLibrary = library
-            return (device, library)
+            library = try device.makeLibrary(source: source, options: options)
         } catch {
-            let msg = "Metal 4 shader compile failed: \(error.localizedDescription)"
-            cachedError = msg
-            throw CohereMetalError.unavailable(msg)
+            // Do not permanently poison the cache on a transient compiler failure.
+            throw CohereMetalError.unavailable("Metal 4 shader compile failed: \(error.localizedDescription)")
         }
+
+        lock.lock()
+        cachedDevice = device
+        cachedLibrary = library
+        lock.unlock()
+        return (device, library)
     }
 }
 
@@ -73,11 +83,11 @@ enum CohereMetalError: LocalizedError, Sendable {
     }
 }
 
-/// Checks whether the current Mac can run the Metal 4 Cohere GPU backend.
+/// Checks whether the current Mac can run the Metal 4 Cohere GPU backend without stalling on shader compilation.
 enum CohereMetalAvailability {
     static var isSupported: Bool {
         if #available(macOS 26.0, *) {
-            return (try? CohereMetalLibraryCache.shared.deviceAndLibrary()) != nil
+            return CohereMetalLibraryCache.shared.isDeviceAndShaderAvailable()
         }
         return false
     }
@@ -303,11 +313,17 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         let vocabFile = try JSONDecoder().decode(VocabFile.self, from: vocabData)
         let ctcVocabURL = modelDir.appendingPathComponent("ctc_vocab.json")
         var pieceToID: [String: Int] = [:]
-        if FileManager.default.fileExists(atPath: ctcVocabURL.path),
-           let ctcVocab = try? JSONDecoder().decode([String].self, from: Data(contentsOf: ctcVocabURL)) {
+        if cfg.alignment != nil {
+            guard FileManager.default.fileExists(atPath: ctcVocabURL.path) else {
+                throw CohereMetalError.badModel("Missing ctc_vocab.json required for alignment heads.")
+            }
+            let ctcVocab = try JSONDecoder().decode([String].self, from: Data(contentsOf: ctcVocabURL))
             pieceToID.reserveCapacity(ctcVocab.count)
             for (idx, piece) in ctcVocab.enumerated() where !piece.isEmpty {
                 pieceToID[piece] = idx
+            }
+            guard !pieceToID.isEmpty else {
+                throw CohereMetalError.badModel("ctc_vocab.json is empty.")
             }
         }
 
@@ -422,9 +438,46 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
 
     // MARK: - Public CohereWindowRunner API
 
+    /// Lightweight GPU clock wake (~0.3 ms, mel front-end only — does not stream encoder/decoder weights).
     func wakeGPUClocks() {
-        let silence = [Float](repeating: 0, count: 4_000) // 0.25 s silence (~1-2 ms GPU clock wake)
-        _ = try? transcribeWindow(audio: silence, langKey: "en", modeKey: "clean", offsetMs: 0, includeTiming: false)
+        let wakeSamples = 2_560 // 160 ms -> 16 frames
+        let wakeT = wakeSamples / cfg.mel.hop
+        memset(audioBuf.contents(), 0, wakeSamples * MemoryLayout<Float>.size)
+        guard let cb = gpu.queue.makeCommandBuffer(),
+              let e = cb.makeComputeCommandEncoder(),
+              let melFramesPipe = try? gpu.pipeline("mel_frames"),
+              let melStatsPipe = try? gpu.pipeline("mel_stats"),
+              let melFiltersOffset = try? weights.offset("mel.filters") else {
+            return
+        }
+        e.setComputePipelineState(melFramesPipe)
+        e.setBuffer(audioBuf, offset: 0, index: 0)
+        e.setBuffer(melCos, offset: 0, index: 1)
+        e.setBuffer(melSin, offset: 0, index: 2)
+        e.setBuffer(weights.buffer, offset: melFiltersOffset, index: 3)
+        e.setBuffer(melBuf, offset: 0, index: 4)
+        var nt = SIMD2<Int32>(Int32(wakeSamples), Int32(wakeT))
+        var pg = SIMD2<Float>(Float(cfg.mel.preemphasis), Float(cfg.mel.log_guard))
+        e.setBytes(&nt, length: 8, index: 5)
+        e.setBytes(&pg, length: 8, index: 6)
+        e.dispatchThreadgroups(
+            MTLSize(width: (wakeT + 7) / 8, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+
+        e.setComputePipelineState(melStatsPipe)
+        e.setBuffer(melBuf, offset: 0, index: 0)
+        e.setBuffer(melStats, offset: 0, index: 1)
+        var tFrames = Int32(wakeT), normEps = Float(cfg.mel.norm_eps)
+        e.setBytes(&tFrames, length: 4, index: 2)
+        e.setBytes(&normEps, length: 4, index: 3)
+        e.dispatchThreadgroups(
+            MTLSize(width: 128, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+        e.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
     }
 
     func transcribeWindow(
@@ -447,8 +500,12 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         let T2 = (T1 - 1) / 2 + 1
         let T3 = (T2 - 1) / 2 + 1
 
-        let wantTiming = includeTiming && cfg.alignment != nil && !ctcPieceToID.isEmpty
-        let timingBufs = wantTiming ? try ensureAlignmentBuffers() : nil
+        if includeTiming {
+            guard cfg.alignment != nil, !ctcPieceToID.isEmpty else {
+                throw CohereMetalError.badModel("Cohere Metal 4 model is missing alignment heads required for word timestamps.")
+            }
+        }
+        let timingBufs = includeTiming ? try ensureAlignmentBuffers() : nil
 
         audio.withUnsafeBytes { raw in
             _ = memcpy(audioBuf.contents(), raw.baseAddress!, clippedCount * MemoryLayout<Float>.size)
@@ -485,12 +542,17 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         let estimate = min(1 + Int(Double(clippedCount) / 16_000.0 * 5.0) + 4, maxSteps)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [encCB]
+        var firstGPUError: Error?
         while encodedSteps < maxSteps && st[1] == 0 {
             if encodedSteps >= estimate {
                 while inflight.count >= 2 {
-                    inflight.removeFirst().waitUntilCompleted()
+                    let completed = inflight.removeFirst()
+                    completed.waitUntilCompleted()
+                    if firstGPUError == nil, let err = completed.error {
+                        firstGPUError = err
+                    }
                 }
-                if st[1] != 0 { break }
+                if firstGPUError != nil || st[1] != 0 { break }
             }
             let n = min(encodedSteps < estimate ? min(8, estimate - encodedSteps) : 4, maxSteps - encodedSteps)
             guard let cbStep = gpu.queue.makeCommandBuffer(),
@@ -503,8 +565,13 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
             inflight.append(cbStep)
             encodedSteps += n
         }
-        for cb in inflight { cb.waitUntilCompleted() }
-        if let error = encCB.error ?? inflight.compactMap(\.error).first {
+        for cb in inflight {
+            cb.waitUntilCompleted()
+            if firstGPUError == nil, let err = cb.error {
+                firstGPUError = err
+            }
+        }
+        if let error = firstGPUError ?? encCB.error {
             throw error
         }
 

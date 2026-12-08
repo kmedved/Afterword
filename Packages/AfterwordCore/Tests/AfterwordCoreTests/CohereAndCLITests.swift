@@ -265,8 +265,9 @@ struct CohereAndCLITests {
         }
         """
         try Data(tokJSON.utf8).write(to: srcDir.appendingPathComponent("tokenizer.json"))
+        // Use a non-fallback blank ID (3 != ctc - 1) so alignment_tokenizer lookup is genuinely exercised.
         let alignTokJSON = """
-        { "model": { "vocab": { "▁hi": 1, "▁": 7 } }, "added_tokens": [] }
+        { "model": { "vocab": { "▁hi": 1, "▁": 3 } }, "added_tokens": [] }
         """
         try Data(alignTokJSON.utf8).write(
             to: srcDir.appendingPathComponent("alignment_tokenizer/tokenizer.json")
@@ -317,13 +318,29 @@ struct CohereAndCLITests {
         addBF16("encoder.layers.0.self_attn.k_norm.weight", shape: [D / 2], values: ones(D / 2))
         addBF16("encoder.layers.0.conv.pointwise_conv1.weight", shape: [2 * D, D, 1], values: zeros(2 * D * D))
         addBF16("encoder.layers.0.conv.pointwise_conv1.bias", shape: [2 * D], values: zeros(2 * D))
-        // BatchNorm fold check: dwW = 2, bnW = 6, bnVar = 9 -> scale ≈ 2.0 -> foldedW ≈ 4.0, foldedB ≈ (1 - 0.5)*2 + 0.25 = 1.25
-        addBF16("encoder.layers.0.conv.depthwise_conv.weight", shape: [D, 1, ks], values: [Float](repeating: 2.0, count: D * ks))
-        addBF16("encoder.layers.0.conv.depthwise_conv.bias", shape: [D], values: ones(D))
-        addBF16("encoder.layers.0.conv.batch_norm.weight", shape: [D], values: [Float](repeating: 6.0, count: D))
-        addBF16("encoder.layers.0.conv.batch_norm.bias", shape: [D], values: [Float](repeating: 0.25, count: D))
-        addBF16("encoder.layers.0.conv.batch_norm.running_mean", shape: [D], values: [Float](repeating: 0.5, count: D))
-        addBF16("encoder.layers.0.conv.batch_norm.running_var", shape: [D], values: [Float](repeating: 9.0, count: D))
+        // Distinct per-channel BatchNorm fold values: verify every channel & kernel tap.
+        var dwW = [Float](repeating: 0, count: D * ks)
+        var dwB = [Float](repeating: 0, count: D)
+        var bnW = [Float](repeating: 0, count: D)
+        var bnB = [Float](repeating: 0, count: D)
+        var bnMean = [Float](repeating: 0, count: D)
+        var bnVar = [Float](repeating: 0, count: D)
+        for ch in 0..<D {
+            for k in 0..<ks {
+                dwW[ch * ks + k] = Float(ch + 1) * 0.5 + Float(k) * 0.25
+            }
+            dwB[ch] = Float(ch) * 0.25 + 0.5
+            bnW[ch] = Float(ch + 2)
+            bnB[ch] = Float(ch) * 0.125 - 0.5
+            bnMean[ch] = Float(ch) * 0.5
+            bnVar[ch] = Float((ch + 1) * (ch + 1)) // exact integer sqrt
+        }
+        addBF16("encoder.layers.0.conv.depthwise_conv.weight", shape: [D, 1, ks], values: dwW)
+        addBF16("encoder.layers.0.conv.depthwise_conv.bias", shape: [D], values: dwB)
+        addBF16("encoder.layers.0.conv.batch_norm.weight", shape: [D], values: bnW)
+        addBF16("encoder.layers.0.conv.batch_norm.bias", shape: [D], values: bnB)
+        addBF16("encoder.layers.0.conv.batch_norm.running_mean", shape: [D], values: bnMean)
+        addBF16("encoder.layers.0.conv.batch_norm.running_var", shape: [D], values: bnVar)
         addBF16("encoder.layers.0.conv.pointwise_conv2.weight", shape: [D, D, 1], values: zeros(D * D))
         addBF16("encoder.layers.0.conv.pointwise_conv2.bias", shape: [D], values: zeros(D))
         for n in ["norm_feed_forward1", "norm_self_att", "norm_conv", "norm_feed_forward2"] {
@@ -332,10 +349,17 @@ struct CohereAndCLITests {
         addBF16("encoder.final_norm.weight", shape: [D], values: ones(D))
 
         addBF16("transf_decoder._decoder.embedding.token_embedding.weight", shape: [vocab, DD], values: zeros(vocab * DD))
-        // Bridge = 2*I, cross K = 3*I -> folded cross K = 6*I
+        // Non-symmetric, non-commuting matrices so transpose or swapped order (`bridge @ crossK`) fails.
         var bridge = zeros(DD * D)
         var crossK = zeros(DD * DD)
-        for i in 0..<D { bridge[i * D + i] = 2.0; crossK[i * DD + i] = 3.0 }
+        for r in 0..<DD {
+            for c in 0..<D {
+                bridge[r * D + c] = Float(((r + 1) * 3 + c) % 7) * 0.25 - 0.5
+            }
+            for c in 0..<DD {
+                crossK[r * DD + c] = Float(((r * 2 + c * 5 + 1) % 9)) * 0.25 - 1.0
+            }
+        }
         addBF16("transf_decoder._decoder.encoder_bridge.weight", shape: [DD, D], values: bridge)
         addBF16("transf_decoder._decoder.final_norm.weight", shape: [DD], values: ones(DD))
         addBF16("transf_decoder._decoder.layers.0.self_attention.q_proj.weight", shape: [DD, DD], values: zeros(DD * DD))
@@ -389,7 +413,7 @@ struct CohereAndCLITests {
         )
         #expect(index.format_version == CohereMetalModelConverter.currentFormatVersion)
         #expect(index.config.alignment?.ctc_classes == ctc)
-        #expect(index.config.alignment?.blank == 7)
+        #expect(index.config.alignment?.blank == 3)
         #expect(index.config.tokens.languages["en"] == 6)
         #expect(index.config.tokens.languages["fr"] == 7)
         #expect(index.config.tokens.languages["auto"] == 5)
@@ -402,23 +426,114 @@ struct CohereAndCLITests {
             #expect(entry.offset % CohereMetalModelConverter.pageAlignment == 0)
         }
 
-        // Verify BatchNorm fold value (enc.0.conv.dw.w[0] ≈ 4.0, enc.0.conv.dw.b[0] ≈ 1.25)
+        // Verify per-channel BatchNorm fold across every channel and kernel tap.
         let dwWEntry = try #require(index.tensors["enc.0.conv.dw.w"])
         let dwBEntry = try #require(index.tensors["enc.0.conv.dw.b"])
-        let dwW0 = weightsData.withUnsafeBytes { raw in
-            raw.baseAddress!.advanced(by: dwWEntry.offset).assumingMemoryBound(to: Float.self)[0]
+        let bnEps: Float = 1e-5
+        for ch in 0..<D {
+            let scale = bnW[ch] / sqrt(bnVar[ch] + bnEps)
+            let expectedB = (dwB[ch] - bnMean[ch]) * scale + bnB[ch]
+            let actualB = weightsData.withUnsafeBytes { raw in
+                raw.baseAddress!.advanced(by: dwBEntry.offset).assumingMemoryBound(to: Float.self)[ch]
+            }
+            #expect(abs(actualB - expectedB) < 2e-2)
+            for k in 0..<ks {
+                let expectedW = dwW[ch * ks + k] * scale
+                let actualW = weightsData.withUnsafeBytes { raw in
+                    raw.baseAddress!.advanced(by: dwWEntry.offset).assumingMemoryBound(to: Float.self)[ch * ks + k]
+                }
+                #expect(abs(actualW - expectedW) < 2e-2)
+            }
         }
-        let dwB0 = weightsData.withUnsafeBytes { raw in
-            raw.baseAddress!.advanced(by: dwBEntry.offset).assumingMemoryBound(to: Float.self)[0]
-        }
-        #expect(abs(dwW0 - 4.0) < 1e-3)
-        #expect(abs(dwB0 - 1.25) < 1e-3)
 
-        // Verify cross.k @ bridge value (dec.0.cross.kv.w[0, 0] == 6.0 in f16)
+        // Verify every element of non-commuting `crossK @ bridge` in `dec.0.cross.kv.w`.
         let crossEntry = try #require(index.tensors["dec.0.cross.kv.w"])
-        let ck00Bits = weightsData.withUnsafeBytes { raw in
-            raw.baseAddress!.advanced(by: crossEntry.offset).assumingMemoryBound(to: UInt16.self)[0]
+        for r in 0..<DD {
+            for c in 0..<D {
+                var expected: Float = 0
+                for p in 0..<DD {
+                    expected += crossK[r * DD + p] * bridge[p * D + c]
+                }
+                let bits = weightsData.withUnsafeBytes { raw in
+                    raw.baseAddress!.advanced(by: crossEntry.offset).assumingMemoryBound(to: UInt16.self)[r * D + c]
+                }
+                let actual = CohereMetalModelConverter.float16BitsToFloat(bits)
+                #expect(abs(actual - expected) < 5e-2)
+            }
         }
-        #expect(abs(CohereMetalModelConverter.float16BitsToFloat(ck00Bits) - 6.0) < 1e-2)
+    }
+
+    @Test("SafetensorsFile throws cleanly on malformed headers, negative/overflowing shapes, bounds, and dtypes")
+    func safetensorsErrorPaths() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("afterword-sf-err-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        func writeRaw(_ name: String, headerLen: UInt64, body: Data = Data()) throws -> URL {
+            let url = tmp.appendingPathComponent(name)
+            var data = Data()
+            var le = headerLen.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+            data.append(body)
+            try data.write(to: url)
+            return url
+        }
+
+        func writeJSON(_ name: String, json: String, payload: Data = Data()) throws -> URL {
+            let hdr = Data(json.utf8)
+            var body = hdr
+            body.append(payload)
+            return try writeRaw(name, headerLen: UInt64(hdr.count), body: body)
+        }
+
+        // 1. Truncated (< 8 bytes)
+        let truncURL = tmp.appendingPathComponent("trunc.safetensors")
+        try Data([1, 2, 3]).write(to: truncURL)
+        #expect(throws: SafetensorsFile.SafetensorsError.truncatedHeader) {
+            _ = try SafetensorsFile(url: truncURL)
+        }
+
+        // 2. Oversized header length (> 64 MiB)
+        let hugeLen: UInt64 = SafetensorsFile.maxHeaderBytes + 1
+        let hugeURL = try writeRaw("huge.safetensors", headerLen: hugeLen)
+        #expect(throws: SafetensorsFile.SafetensorsError.headerTooLarge(hugeLen)) {
+            _ = try SafetensorsFile(url: hugeURL)
+        }
+
+        // 3. Negative dimension in shape
+        let negURL = try writeJSON("neg.safetensors", json: #"{"t":{"dtype":"F32","shape":[-2,4],"data_offsets":[0,0]}}"#)
+        #expect(throws: SafetensorsFile.SafetensorsError.invalidHeaderJSON("negative dimension in 't'")) {
+            _ = try SafetensorsFile(url: negURL)
+        }
+
+        // 4. Shape element count overflow
+        let ovfURL = try writeJSON(
+            "ovf.safetensors",
+            json: #"{"t":{"dtype":"F32","shape":[1073741824,1073741824,16],"data_offsets":[0,0]}}"#
+        )
+        #expect(throws: SafetensorsFile.SafetensorsError.invalidHeaderJSON("shape element count overflow in 't'")) {
+            _ = try SafetensorsFile(url: ovfURL)
+        }
+
+        // 5. Out-of-bounds data_offsets
+        let oobURL = try writeJSON("oob.safetensors", json: #"{"t":{"dtype":"F32","shape":[2],"data_offsets":[0,16]}}"#, payload: Data(count: 8))
+        #expect(throws: SafetensorsFile.SafetensorsError.outOfBounds("t")) {
+            _ = try SafetensorsFile(url: oobURL)
+        }
+
+        // 6. Unsupported dtype
+        let badDtypeURL = try writeJSON("dtype.safetensors", json: #"{"t":{"dtype":"I64","shape":[1],"data_offsets":[0,8]}}"#, payload: Data(count: 8))
+        let badDtypeSF = try SafetensorsFile(url: badDtypeURL)
+        #expect(throws: SafetensorsFile.SafetensorsError.unsupportedDType("t", "I64")) {
+            _ = try badDtypeSF.readFloats("t")
+        }
+
+        // 7. Byte count mismatch vs declared shape
+        let mismatchURL = try writeJSON("mismatch.safetensors", json: #"{"t":{"dtype":"F32","shape":[4],"data_offsets":[0,8]}}"#, payload: Data(count: 8))
+        let mismatchSF = try SafetensorsFile(url: mismatchURL)
+        #expect(throws: SafetensorsFile.SafetensorsError.outOfBounds("t")) {
+            _ = try mismatchSF.readFloats("t")
+        }
     }
 }
