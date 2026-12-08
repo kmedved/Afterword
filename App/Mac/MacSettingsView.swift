@@ -149,6 +149,10 @@ private struct MacTranscriptionSettings: View {
         store.transcription?.installedCohereVariants ?? []
     }
 
+    private var cohereInstalledBackends: [String: CohereRuntimeBackend] {
+        store.transcription?.cohereInstalledBackends ?? [:]
+    }
+
     private var downloadingCohereVariant: String? {
         store.transcription?.downloadingCohereVariant
     }
@@ -328,7 +332,7 @@ private struct MacTranscriptionSettings: View {
                     .help("Rescan installed local models")
                 }
             } footer: {
-                Text("Parakeet (Neural Engine), Cohere Transcribe 2 (8-bit Core ML), and Whisper (Core ML) all run completely offline with zero external apps. Selecting a model downloads it automatically on first use, or expand above to pre-download or remove models.")
+                Text("Parakeet (Neural Engine), Cohere Transcribe 2 (Metal 4 GPU on macOS 26+ with 8-bit Core ML fallback), and Whisper (Core ML) all run completely offline with zero external apps. Selecting a model downloads it automatically on first use, or expand above to pre-download or remove models.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -504,7 +508,12 @@ private struct MacTranscriptionSettings: View {
     private func coherePresetRow(_ preset: CohereModelPreset) -> some View {
         let isSelected = settings.effectiveCohereModelVariant == preset.id
         let isInstalled = installedCohereVariants.contains(preset.id)
+        let backend = cohereInstalledBackends[preset.id]
         let isDownloading = downloadingCohereVariant == preset.id
+        let supportsMetal = CohereMetalAvailability.isSupported
+        let sizeText = (backend == .metal4 || (backend == nil && supportsMetal))
+            ? preset.metalApproximateSize
+            : preset.approximateSize
 
         return HStack(alignment: .center, spacing: 10) {
             Button {
@@ -522,11 +531,15 @@ private struct MacTranscriptionSettings: View {
                 HStack(spacing: 6) {
                     Text(preset.displayName)
                         .font(.body.weight(isSelected ? .semibold : .medium))
-                    Text(preset.approximateSize)
+                    Text(sizeText)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                    if isInstalled {
-                        MacPill(text: "Installed", symbol: "checkmark", tint: .green)
+                    if let backend {
+                        MacPill(
+                            text: backend.displayName,
+                            symbol: backend == .metal4 ? "bolt.fill" : "checkmark",
+                            tint: backend == .metal4 ? .blue : .green
+                        )
                     }
                 }
                 Text(preset.summary)
@@ -553,6 +566,14 @@ private struct MacTranscriptionSettings: View {
                 ProgressView()
                     .controlSize(.small)
             } else if isInstalled {
+                if supportsMetal, backend == .coreML {
+                    Button("Metal 4") {
+                        Task { await store.transcription?.downloadCohereModel(variant: preset.id, forceMetal4: true) }
+                    }
+                    .controlSize(.small)
+                    .disabled(isAnyDownloadActive)
+                    .help("Download & convert Metal 4 GPU weights for 5–9× faster Cohere inference")
+                }
                 Button(role: .destructive) {
                     Task { await store.transcription?.removeCohereModel(variant: preset.id) }
                 } label: {

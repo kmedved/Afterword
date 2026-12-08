@@ -233,18 +233,52 @@ Attribution for use: "Fluid Speech Pro by FluidVoice. Built on NVIDIA Parakeet T
 
 ## Cohere Transcribe 2 & 2.0 Nano (Cohere Labs / FluidVoice Labs)
 
-Afterword offers optional on-device downloads of 8-bit Core ML quantized **Cohere Transcribe 2**
-(<https://huggingface.co/FluidVoice-Labs/cohere-transcribe-2.0-coreml-8bit>) and
-**Cohere Transcribe 2.0 Nano**
-(<https://huggingface.co/FluidVoice-Labs/cohere-transcribe-2.0-nano-coreml-8bit>), licensed under
-the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0):
+Afterword offers optional on-device downloads of **Cohere Transcribe 2**
+(<https://huggingface.co/CohereLabs/cohere-transcribe-2.0>) and **Cohere Transcribe 2.0 Nano**
+(<https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano>) for Metal 4 GPU inference on
+macOS 26+, as well as 8-bit Core ML quantized exports
+(<https://huggingface.co/FluidVoice-Labs/cohere-transcribe-2.0-coreml-8bit> and
+<https://huggingface.co/FluidVoice-Labs/cohere-transcribe-2.0-nano-coreml-8bit>) as a Core ML
+fallback, all licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0):
 
 ```
-Built by Cohere and Cohere Labs. Quantized for Core ML by FluidVoice.
+Built by Cohere and Cohere Labs. Core ML fallback quantized by FluidVoice.
 
 Original models:
 - https://huggingface.co/CohereLabs/cohere-transcribe-2.0 (Apache License 2.0)
 - https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano (Apache License 2.0)
 
 Attribution: "Built by Cohere, quantized by FluidVoice."
+```
+
+## cohere-metal (BradleyFarquharson/cohere-metal)
+
+Afterword's native macOS 26+ Metal 4 GPU shaders (`App/Shared/CohereMetal/CohereMetalKernels.metal`)
+and GPU execution runner (`App/Shared/CohereMetal/CohereMetalEngine.swift`) are adapted from
+`cohere-metal` (<https://github.com/BradleyFarquharson/cohere-metal>), extended by Afterword for
+Cohere Transcribe 2.0 (2B), all 14 languages, pure-Swift safetensors conversion, and GPU word
+alignment heads:
+
+```
+MIT License
+
+Copyright (c) 2026 Bradley Farquharson
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```

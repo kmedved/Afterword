@@ -56,13 +56,216 @@ struct CohereWindowResult: Sendable {
     let capped: Bool
 }
 
+protocol CohereWindowRunner: Sendable {
+    var backend: CohereRuntimeBackend { get }
+    func wakeGPUClocks()
+    func transcribeWindow(
+        audio: [Float],
+        langKey: String,
+        modeKey: String,
+        offsetMs: Int,
+        includeTiming: Bool
+    ) throws -> CohereWindowResult
+}
+
+/// Shared CTC Viterbi + 10 ms word-boundary aligner used by both `CohereMetalRunner` and `CohereCoreMLRunner`.
+enum CohereWordAligner {
+    static func decodeWords(
+        decoderText: String,
+        ctcPieceToID: [String: Int],
+        ctcLogits cPtr: UnsafePointer<Float>,
+        ctcRowStride cS1: Int,
+        ctcColStride cS2: Int,
+        ctcClasses classes: Int,
+        blankID blank: Int,
+        boundaryLogits bPtr: UnsafePointer<Float>,
+        boundaryRowStride bS1: Int,
+        boundaryColStride bS2: Int,
+        boundaryWindowFrames: Int,
+        boundaryMinDurationFrames minDur: Int,
+        validEnc: Int,
+        validMel: Int,
+        offsetMs: Int
+    ) -> [TimedTextPiece] {
+        let rawWords = decoderText.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !rawWords.isEmpty, validEnc > 0, validMel > 0 else { return [] }
+
+        var allToks: [Int] = []
+        var wordTokRanges: [(word: String, startIdx: Int, endIdx: Int)] = []
+        for w in rawWords {
+            let cleaned = w.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "'" }
+            let startIdx = allToks.count
+            if !cleaned.isEmpty {
+                let target = "\u{2581}" + cleaned
+                let chars = Array(target)
+                var pos = 0
+                while pos < chars.count {
+                    var matched = false
+                    let maxLen = min(20, chars.count - pos)
+                    for len in stride(from: maxLen, through: 1, by: -1) {
+                        let sub = String(chars[pos..<(pos + len)])
+                        if let tid = ctcPieceToID[sub], tid != blank {
+                            allToks.append(tid)
+                            pos += len
+                            matched = true
+                            break
+                        }
+                    }
+                    if !matched {
+                        for b in String(chars[pos]).utf8 {
+                            let key = String(format: "<0x%02X>", b)
+                            if let tid = ctcPieceToID[key], tid != blank { allToks.append(tid) }
+                        }
+                        pos += 1
+                    }
+                }
+            }
+            wordTokRanges.append((w, startIdx, allToks.count))
+        }
+        guard !allToks.isEmpty else {
+            return [TimedTextPiece(startMs: offsetMs, endMs: offsetMs + validMel * 10, text: decoderText)]
+        }
+
+        let neededIds = Array(Set(allToks + [blank]))
+        var idToCol: [Int: Int] = [:]
+        for (col, tid) in neededIds.enumerated() { idToCol[tid] = col }
+        let nCols = neededIds.count
+        var logProbs = [Float](repeating: -1e9, count: validEnc * nCols)
+
+        for t in 0..<validEnc {
+            let base = t * cS1
+            var maxV: Float = -Float.infinity
+            if cS2 == 1 {
+                vDSP_maxv(cPtr + base, 1, &maxV, vDSP_Length(classes))
+                var sumExp: Float = 0
+                for c in 0..<classes { sumExp += expf(cPtr[base + c] - maxV) }
+                let logZ = maxV + logf(max(sumExp, 1e-30))
+                for (col, tid) in neededIds.enumerated() {
+                    logProbs[t * nCols + col] = cPtr[base + tid] - logZ
+                }
+            } else {
+                for c in 0..<classes {
+                    let v = cPtr[base + c * cS2]
+                    if v > maxV { maxV = v }
+                }
+                var sumExp: Float = 0
+                for c in 0..<classes { sumExp += expf(cPtr[base + c * cS2] - maxV) }
+                let logZ = maxV + logf(max(sumExp, 1e-30))
+                for (col, tid) in neededIds.enumerated() {
+                    logProbs[t * nCols + col] = cPtr[base + tid * cS2] - logZ
+                }
+            }
+        }
+
+        let S = 2 * allToks.count + 1
+        var stateCol = [Int](repeating: idToCol[blank]!, count: S)
+        var stateTok = [Int](repeating: blank, count: S)
+        for i in 0..<allToks.count {
+            stateTok[2 * i + 1] = allToks[i]
+            stateCol[2 * i + 1] = idToCol[allToks[i]]!
+        }
+
+        let negInf: Float = -1e20
+        var dp = [Float](repeating: negInf, count: S)
+        var nextDp = [Float](repeating: negInf, count: S)
+        var back = [Int32](repeating: 0, count: validEnc * S)
+        dp[0] = logProbs[stateCol[0]]
+        if S > 1 { dp[1] = logProbs[stateCol[1]] }
+
+        for t in 1..<validEnc {
+            let row = t * nCols
+            let bRow = t * S
+            for s in 0..<S {
+                var best = dp[s]
+                var prevS = s
+                if s > 0 && dp[s - 1] > best {
+                    best = dp[s - 1]; prevS = s - 1
+                }
+                if s > 1 && stateTok[s] != blank && stateTok[s] != stateTok[s - 2] && dp[s - 2] > best {
+                    best = dp[s - 2]; prevS = s - 2
+                }
+                nextDp[s] = best + logProbs[row + stateCol[s]]
+                back[bRow + s] = Int32(prevS)
+            }
+            swap(&dp, &nextDp)
+        }
+
+        var curS = (S >= 2 && dp[S - 2] > dp[S - 1]) ? (S - 2) : (S - 1)
+        var tokStartF = [Int](repeating: validEnc - 1, count: allToks.count)
+        var tokEndF = [Int](repeating: 0, count: allToks.count)
+        for t in stride(from: validEnc - 1, through: 0, by: -1) {
+            if curS % 2 == 1 {
+                let ti = curS / 2
+                if t < tokStartF[ti] { tokStartF[ti] = t }
+                if t + 1 > tokEndF[ti] { tokEndF[ti] = t + 1 }
+            }
+            if t > 0 { curS = Int(back[t * S + curS]) }
+        }
+
+        let halfWin = max(4, boundaryWindowFrames / 2)
+        var coarseWords: [(word: String, startMel: Int, endMel: Int)] = []
+        var lastEndMel = 0
+        for item in wordTokRanges {
+            if item.endIdx > item.startIdx {
+                let sF = tokStartF[item.startIdx..<item.endIdx].min() ?? 0
+                let eF = max(sF + 1, tokEndF[item.startIdx..<item.endIdx].max() ?? (sF + 1))
+                let sMel = min(validMel - 1, sF * 8)
+                let eMel = min(validMel, max(sMel + minDur, eF * 8))
+                coarseWords.append((item.word, sMel, eMel))
+                lastEndMel = eMel
+            } else {
+                coarseWords.append((item.word, lastEndMel, min(validMel, lastEndMel + minDur)))
+            }
+        }
+
+        var out: [TimedTextPiece] = []
+        out.reserveCapacity(coarseWords.count)
+        var prevEnd = 0
+        for (idx, cw) in coarseWords.enumerated() {
+            let nextStart = (idx + 1 < coarseWords.count) ? coarseWords[idx + 1].startMel : validMel
+            let sLo = max(prevEnd, cw.startMel - halfWin)
+            let sHi = min(validMel - 1, cw.startMel + halfWin)
+            var bestS = cw.startMel
+            if sLo <= sHi {
+                var bestV: Float = -Float.infinity
+                for f in sLo...sHi {
+                    let v = bPtr[f * bS1 + 0 * bS2]
+                    if v > bestV { bestV = v; bestS = f }
+                }
+            }
+            let eLo = max(bestS + minDur, cw.endMel - halfWin)
+            let eHi = min(validMel - 1, min(nextStart + halfWin / 2, cw.endMel + halfWin))
+            var bestE = max(bestS + minDur, cw.endMel)
+            if eLo <= eHi {
+                var bestV: Float = -Float.infinity
+                for f in eLo...eHi {
+                    let v = bPtr[f * bS1 + 1 * bS2]
+                    if v > bestV { bestV = v; bestE = f }
+                }
+            }
+            bestE = min(validMel, max(bestS + 1, bestE))
+            prevEnd = bestE
+            out.append(
+                TimedTextPiece(
+                    startMs: offsetMs + bestS * 10,
+                    endMs: offsetMs + bestE * 10,
+                    text: cw.word
+                )
+            )
+        }
+        return out
+    }
+}
+
 /// Direct Core ML runner for FluidVoice-Labs' 8-bit quantized Cohere Transcribe 2 (2B GPU) and
 /// Cohere Transcribe 2.0 Nano (508 MB ANE) models (`Apache License 2.0`).
 ///
 /// Built by Cohere, quantized by FluidVoice.
 ///
 /// Not thread-safe by itself; exclusively owned and serialized inside `CohereModelStore`.
-private final class CohereCoreMLRunner: @unchecked Sendable {
+private final class CohereCoreMLRunner: CohereWindowRunner, @unchecked Sendable {
+    let backend: CohereRuntimeBackend = .coreML
+    func wakeGPUClocks() {}
     private let config: CohereV2Config
     private let isNano: Bool
     private let encoderModels: [MLModel]
@@ -435,184 +638,25 @@ private final class CohereCoreMLRunner: @unchecked Sendable {
         validMel: Int,
         offsetMs: Int
     ) -> [TimedTextPiece] {
-        let classes = config.timing.ctc_classes
-        let blank = config.timing.blank
         let cPtr = ctcLogits.dataPointer.bindMemory(to: Float.self, capacity: ctcLogits.strides[0].intValue)
-        let cS1 = ctcLogits.strides[1].intValue
-        let cS2 = ctcLogits.strides[2].intValue
-
-        let rawWords = decoderText.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !rawWords.isEmpty, validEnc > 0 else { return [] }
-
-        var allToks: [Int] = []
-        var wordTokRanges: [(word: String, startIdx: Int, endIdx: Int)] = []
-        for w in rawWords {
-            let cleaned = w.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "'" }
-            let startIdx = allToks.count
-            if !cleaned.isEmpty {
-                let target = "\u{2581}" + cleaned
-                let chars = Array(target)
-                var pos = 0
-                while pos < chars.count {
-                    var matched = false
-                    let maxLen = min(20, chars.count - pos)
-                    for len in stride(from: maxLen, through: 1, by: -1) {
-                        let sub = String(chars[pos..<(pos + len)])
-                        if let tid = ctcPieceToID[sub] {
-                            allToks.append(tid)
-                            pos += len
-                            matched = true
-                            break
-                        }
-                    }
-                    if !matched {
-                        for b in String(chars[pos]).utf8 {
-                            let key = String(format: "<0x%02X>", b)
-                            if let tid = ctcPieceToID[key] { allToks.append(tid) }
-                        }
-                        pos += 1
-                    }
-                }
-            }
-            wordTokRanges.append((w, startIdx, allToks.count))
-        }
-        guard !allToks.isEmpty else {
-            return [TimedTextPiece(startMs: offsetMs, endMs: offsetMs + validMel * 10, text: decoderText)]
-        }
-
-        let neededIds = Array(Set(allToks + [blank]))
-        var idToCol: [Int: Int] = [:]
-        for (col, tid) in neededIds.enumerated() { idToCol[tid] = col }
-        let nCols = neededIds.count
-        var logProbs = [Float](repeating: -1e9, count: validEnc * nCols)
-
-        for t in 0..<validEnc {
-            let base = t * cS1
-            var maxV: Float = -Float.infinity
-            if cS2 == 1 {
-                vDSP_maxv(cPtr + base, 1, &maxV, vDSP_Length(classes))
-                var sumExp: Float = 0
-                for c in 0..<classes { sumExp += expf(cPtr[base + c] - maxV) }
-                let logZ = maxV + logf(max(sumExp, 1e-30))
-                for (col, tid) in neededIds.enumerated() {
-                    logProbs[t * nCols + col] = cPtr[base + tid] - logZ
-                }
-            } else {
-                for c in 0..<classes {
-                    let v = cPtr[base + c * cS2]
-                    if v > maxV { maxV = v }
-                }
-                var sumExp: Float = 0
-                for c in 0..<classes { sumExp += expf(cPtr[base + c * cS2] - maxV) }
-                let logZ = maxV + logf(max(sumExp, 1e-30))
-                for (col, tid) in neededIds.enumerated() {
-                    logProbs[t * nCols + col] = cPtr[base + tid * cS2] - logZ
-                }
-            }
-        }
-
-        let S = 2 * allToks.count + 1
-        var stateCol = [Int](repeating: idToCol[blank]!, count: S)
-        var stateTok = [Int](repeating: blank, count: S)
-        for i in 0..<allToks.count {
-            stateTok[2 * i + 1] = allToks[i]
-            stateCol[2 * i + 1] = idToCol[allToks[i]]!
-        }
-
-        let negInf: Float = -1e20
-        var dp = [Float](repeating: negInf, count: S)
-        var nextDp = [Float](repeating: negInf, count: S)
-        var back = [Int32](repeating: 0, count: validEnc * S)
-        dp[0] = logProbs[stateCol[0]]
-        if S > 1 { dp[1] = logProbs[stateCol[1]] }
-
-        for t in 1..<validEnc {
-            let row = t * nCols
-            let bRow = t * S
-            for s in 0..<S {
-                var best = dp[s]
-                var prevS = s
-                if s > 0 && dp[s - 1] > best {
-                    best = dp[s - 1]; prevS = s - 1
-                }
-                if s > 1 && stateTok[s] != blank && stateTok[s] != stateTok[s - 2] && dp[s - 2] > best {
-                    best = dp[s - 2]; prevS = s - 2
-                }
-                nextDp[s] = best + logProbs[row + stateCol[s]]
-                back[bRow + s] = Int32(prevS)
-            }
-            swap(&dp, &nextDp)
-        }
-
-        var curS = (S >= 2 && dp[S - 2] > dp[S - 1]) ? (S - 2) : (S - 1)
-        var tokStartF = [Int](repeating: validEnc - 1, count: allToks.count)
-        var tokEndF = [Int](repeating: 0, count: allToks.count)
-        for t in stride(from: validEnc - 1, through: 0, by: -1) {
-            if curS % 2 == 1 {
-                let ti = curS / 2
-                if t < tokStartF[ti] { tokStartF[ti] = t }
-                if t + 1 > tokEndF[ti] { tokEndF[ti] = t + 1 }
-            }
-            if t > 0 { curS = Int(back[t * S + curS]) }
-        }
-
         let bPtr = boundaryLogits.dataPointer.bindMemory(to: Float.self, capacity: boundaryLogits.strides[0].intValue)
-        let bS1 = boundaryLogits.strides[1].intValue
-        let bS2 = boundaryLogits.strides[2].intValue
-        let halfWin = max(4, config.timing.boundary_window_frames / 2)
-        let minDur = config.timing.boundary_min_duration_frames
-
-        var coarseWords: [(word: String, startMel: Int, endMel: Int)] = []
-        var lastEndMel = 0
-        for item in wordTokRanges {
-            if item.endIdx > item.startIdx {
-                let sF = tokStartF[item.startIdx..<item.endIdx].min() ?? 0
-                let eF = max(sF + 1, tokEndF[item.startIdx..<item.endIdx].max() ?? (sF + 1))
-                let sMel = min(validMel - 1, sF * 8)
-                let eMel = min(validMel, max(sMel + minDur, eF * 8))
-                coarseWords.append((item.word, sMel, eMel))
-                lastEndMel = eMel
-            } else {
-                coarseWords.append((item.word, lastEndMel, min(validMel, lastEndMel + minDur)))
-            }
-        }
-
-        var out: [TimedTextPiece] = []
-        out.reserveCapacity(coarseWords.count)
-        var prevEnd = 0
-        for (idx, cw) in coarseWords.enumerated() {
-            let nextStart = (idx + 1 < coarseWords.count) ? coarseWords[idx + 1].startMel : validMel
-            let sLo = max(prevEnd, cw.startMel - halfWin)
-            let sHi = min(validMel - 1, cw.startMel + halfWin)
-            var bestS = cw.startMel
-            if sLo <= sHi {
-                var bestV: Float = -Float.infinity
-                for f in sLo...sHi {
-                    let v = bPtr[f * bS1 + 0 * bS2]
-                    if v > bestV { bestV = v; bestS = f }
-                }
-            }
-            let eLo = max(bestS + minDur, cw.endMel - halfWin)
-            let eHi = min(validMel - 1, min(nextStart + halfWin / 2, cw.endMel + halfWin))
-            var bestE = max(bestS + minDur, cw.endMel)
-            if eLo <= eHi {
-                var bestV: Float = -Float.infinity
-                for f in eLo...eHi {
-                    let v = bPtr[f * bS1 + 1 * bS2]
-                    if v > bestV { bestV = v; bestE = f }
-                }
-            }
-            bestE = min(validMel, max(bestS + 1, bestE))
-            prevEnd = bestE
-            out.append(
-                TimedTextPiece(
-                    startMs: offsetMs + bestS * 10,
-                    endMs: offsetMs + bestE * 10,
-                    text: cw.word
-                )
-            )
-        }
-        return out
+        return CohereWordAligner.decodeWords(
+            decoderText: decoderText,
+            ctcPieceToID: ctcPieceToID,
+            ctcLogits: cPtr,
+            ctcRowStride: ctcLogits.strides[1].intValue,
+            ctcColStride: ctcLogits.strides[2].intValue,
+            ctcClasses: config.timing.ctc_classes,
+            blankID: config.timing.blank,
+            boundaryLogits: bPtr,
+            boundaryRowStride: boundaryLogits.strides[1].intValue,
+            boundaryColStride: boundaryLogits.strides[2].intValue,
+            boundaryWindowFrames: config.timing.boundary_window_frames,
+            boundaryMinDurationFrames: config.timing.boundary_min_duration_frames,
+            validEnc: validEnc,
+            validMel: validMel,
+            offsetMs: offsetMs
+        )
     }
 
     private func detokenize(_ tokenIds: [Int]) -> String {
@@ -844,27 +888,33 @@ private final class CohereCoreMLRunner: @unchecked Sendable {
 
 // MARK: - Cohere Model Store
 
-/// Manages downloaded 8-bit Core ML Cohere Transcribe 2 & 2.0 Nano models under
-/// `Application Support/Afterword/Models/Cohere/` (`isExcludedFromBackup = true`) with full
-/// `SHA256SUMS` verification and separate batch vs dictation runner slots.
+/// Manages downloaded Cohere Transcribe 2 & 2.0 Nano models across both the native Metal 4 GPU
+/// backend (`Application Support/Afterword/Models/CohereMetal/`, macOS 26+) and the 8-bit Core ML
+/// fallback (`Application Support/Afterword/Models/Cohere/`), both `isExcludedFromBackup = true`,
+/// with separate batch vs dictation runner slots.
 actor CohereModelStore {
     let modelsRootURL: URL
+    let metalModelsRootURL: URL
     private let log: AppLog
 
-    private var batchRunner: (variant: String, runner: CohereCoreMLRunner)?
-    private var dictationRunner: (variant: String, runner: CohereCoreMLRunner)?
+    private var batchRunner: (variant: String, runner: any CohereWindowRunner)?
+    private var dictationRunner: (variant: String, runner: any CohereWindowRunner)?
     private var activeBatchCount = 0
     private var activeDictationCount = 0
     private var downloadingVariants: Set<String> = []
 
-    init(modelsRootURL: URL, log: AppLog) {
+    init(modelsRootURL: URL, metalModelsRootURL: URL? = nil, log: AppLog) {
         self.modelsRootURL = modelsRootURL
+        self.metalModelsRootURL = metalModelsRootURL
+            ?? modelsRootURL.deletingLastPathComponent().appendingPathComponent("CohereMetal", isDirectory: true)
         self.log = log
-        try? FileManager.default.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var excludedURL = modelsRootURL
-        try? excludedURL.setResourceValues(values)
+        for dir in [self.modelsRootURL, self.metalModelsRootURL] {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var excludedURL = dir
+            try? excludedURL.setResourceValues(values)
+        }
     }
 
     nonisolated func modelDirectory(for variant: String) -> URL {
@@ -872,7 +922,28 @@ actor CohereModelStore {
         return modelsRootURL.appendingPathComponent(folderName, isDirectory: true)
     }
 
-    nonisolated func isInstalled(variant: String) -> Bool {
+    nonisolated func metalModelDirectory(for variant: String) -> URL {
+        let folderName = CohereModelCatalog.preset(for: variant)?.folderName ?? variant
+        return metalModelsRootURL.appendingPathComponent(folderName, isDirectory: true)
+    }
+
+    nonisolated func isMetalInstalled(variant: String) -> Bool {
+        guard CohereModelCatalog.preset(for: variant) != nil else { return false }
+        let dir = metalModelDirectory(for: variant)
+        let fm = FileManager.default
+        guard CohereMetalModelConverter.requiredOutputFiles.allSatisfy({
+            fm.fileExists(atPath: dir.appendingPathComponent($0).path)
+        }) else { return false }
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("index.json")),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let version = obj["format_version"] as? Int,
+              version >= CohereMetalModelConverter.currentFormatVersion else {
+            return false
+        }
+        return true
+    }
+
+    nonisolated func isCoreMLInstalled(variant: String) -> Bool {
         guard let preset = CohereModelCatalog.preset(for: variant) else { return false }
         let dir = modelDirectory(for: variant)
         let fm = FileManager.default
@@ -898,6 +969,20 @@ actor CohereModelStore {
         return required.allSatisfy { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
     }
 
+    nonisolated func installedBackend(for variant: String) -> CohereRuntimeBackend? {
+        if CohereMetalAvailability.isSupported, isMetalInstalled(variant: variant) {
+            return .metal4
+        }
+        if isCoreMLInstalled(variant: variant) {
+            return .coreML
+        }
+        return nil
+    }
+
+    nonisolated func isInstalled(variant: String) -> Bool {
+        installedBackend(for: variant) != nil
+    }
+
     func installedVariants() -> Set<String> {
         var result = Set<String>()
         for preset in CohereModelCatalog.presets where isInstalled(variant: preset.id) {
@@ -906,7 +991,17 @@ actor CohereModelStore {
         return result
     }
 
-    /// Verifies every file listed in `<modelDir>/SHA256SUMS` using streaming SHA-256.
+    func installedBackends() -> [String: CohereRuntimeBackend] {
+        var result: [String: CohereRuntimeBackend] = [:]
+        for preset in CohereModelCatalog.presets {
+            if let backend = installedBackend(for: preset.id) {
+                result[preset.id] = backend
+            }
+        }
+        return result
+    }
+
+    /// Verifies every file listed in `<modelDir>/SHA256SUMS` using streaming SHA-256 (Core ML installs).
     nonisolated func verifyInstalledSHA256(variant: String) throws -> Int {
         let dir = modelDirectory(for: variant)
         let sumsURL = dir.appendingPathComponent("SHA256SUMS")
@@ -928,18 +1023,176 @@ actor CohereModelStore {
         return entries.count
     }
 
+    /// Verifies a Metal 4 model directory (`index.json` schema, page-aligned `weights.bin`, and vocab files).
+    nonisolated func verifyInstalledMetal(variant: String) throws -> Int {
+        let dir = metalModelDirectory(for: variant)
+        let indexURL = dir.appendingPathComponent("index.json")
+        let weightsURL = dir.appendingPathComponent("weights.bin")
+        guard FileManager.default.fileExists(atPath: indexURL.path),
+              FileManager.default.fileExists(atPath: weightsURL.path) else {
+            throw TranscriptionError.failed(reason: "Cohere Metal 4 files missing for '\(variant)'.")
+        }
+        let index = try JSONDecoder().decode(CohereMetalIndex.self, from: Data(contentsOf: indexURL))
+        guard index.format_version >= CohereMetalModelConverter.currentFormatVersion else {
+            throw TranscriptionError.failed(reason: "Outdated Cohere Metal 4 format v\(index.format_version).")
+        }
+        let attrs = try FileManager.default.attributesOfItem(atPath: weightsURL.path)
+        let fileSize = (attrs[.size] as? Int) ?? 0
+        guard fileSize > 0, fileSize % CohereMetalModelConverter.pageAlignment == 0 else {
+            throw TranscriptionError.failed(reason: "Cohere Metal 4 weights.bin is not page-aligned (\(fileSize) bytes).")
+        }
+        for (_, entry) in index.tensors {
+            guard entry.offset >= 0, entry.offset < fileSize else {
+                throw TranscriptionError.failed(reason: "Cohere Metal 4 tensor offset out of bounds.")
+            }
+        }
+        return index.tensors.count
+    }
+
+    /// Converts a local HuggingFace snapshot directory (`model.safetensors`, `config.json`, etc.)
+    /// directly into the Metal 4 store in pure Swift (zero Python).
+    func installMetalModel(
+        fromLocalSnapshot snapshotDir: URL,
+        variant: String,
+        progressHandler: (@Sendable (Double) -> Void)? = nil
+    ) throws -> URL {
+        guard let preset = CohereModelCatalog.preset(for: variant) else {
+            throw TranscriptionError.engineUnavailable(reason: "Unknown Cohere model variant '\(variant)'.")
+        }
+        try FileManager.default.createDirectory(at: metalModelsRootURL, withIntermediateDirectories: true)
+        let targetDir = metalModelDirectory(for: variant)
+        let stagingDir = metalModelsRootURL.appendingPathComponent(".staging-\(preset.folderName)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: stagingDir) }
+
+        let index = try CohereMetalModelConverter.convert(
+            sourceDirectory: snapshotDir,
+            outputDirectory: stagingDir,
+            modelID: preset.hfRepoID,
+            progressHandler: progressHandler
+        )
+        var excluded = URLResourceValues()
+        excluded.isExcludedFromBackup = true
+        var mutableStaging = stagingDir
+        try? mutableStaging.setResourceValues(excluded)
+
+        // Evict cached runners for this variant before swapping files on disk.
+        if batchRunner?.variant == variant, activeBatchCount == 0 { batchRunner = nil }
+        if dictationRunner?.variant == variant, activeDictationCount == 0 { dictationRunner = nil }
+
+        if FileManager.default.fileExists(atPath: targetDir.path) {
+            try FileManager.default.removeItem(at: targetDir)
+        }
+        try FileManager.default.moveItem(at: stagingDir, to: targetDir)
+        log.info("Installed Cohere Metal 4 '\(variant)' (\(index.tensors.count) tensors, align=\(index.config.alignment != nil))")
+        return targetDir
+    }
+
     func downloadModel(
         variant: String,
+        forceMetal4: Bool = false,
         progressHandler: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
         guard let preset = CohereModelCatalog.preset(for: variant) else {
             throw TranscriptionError.engineUnavailable(reason: "Unknown Cohere model variant '\(variant)'.")
+        }
+        let useMetal = CohereMetalAvailability.isSupported && (forceMetal4 || !isInstalled(variant: variant))
+        if useMetal {
+            let metalDir = metalModelDirectory(for: variant)
+            if isMetalInstalled(variant: variant) {
+                progressHandler(1.0)
+                return metalDir
+            }
+            return try await downloadAndConvertMetalModel(preset: preset, progressHandler: progressHandler)
         }
         let targetDir = modelDirectory(for: variant)
         if isInstalled(variant: variant) {
             progressHandler(1.0)
             return targetDir
         }
+        return try await downloadCoreMLModel(preset: preset, progressHandler: progressHandler)
+    }
+
+    private func downloadAndConvertMetalModel(
+        preset: CohereModelPreset,
+        progressHandler: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        let variant = preset.id
+        guard !downloadingVariants.contains(variant) else {
+            throw TranscriptionError.failed(reason: "Cohere '\(variant)' download is already in progress.")
+        }
+        downloadingVariants.insert(variant)
+        defer { downloadingVariants.remove(variant) }
+
+        try FileManager.default.createDirectory(at: metalModelsRootURL, withIntermediateDirectories: true)
+        let rawStaging = metalModelsRootURL.appendingPathComponent(".raw-\(preset.folderName)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rawStaging, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rawStaging) }
+
+        let baseURL = URL(string: "https://huggingface.co/\(preset.hfRepoID)/resolve/main/")!
+        let files: [(path: String, optional: Bool, weight: Double)] = [
+            ("config.json", false, 0.02),
+            ("processor_config.json", false, 0.02),
+            ("generation_config.json", true, 0.01),
+            ("tokenizer.json", false, 0.03),
+            ("alignment_tokenizer/tokenizer.json", true, 0.03),
+            ("model.safetensors", false, 0.69),
+        ]
+
+        log.info("Downloading official Cohere '\(preset.hfRepoID)' for Metal 4 conversion")
+        var progressBase = 0.0
+        for item in files {
+            try Task.checkCancellation()
+            guard let remoteURL = Self.resolveRemoteFileURL(baseURL: baseURL, relativePath: item.path) else {
+                throw TranscriptionError.failed(reason: "Invalid HuggingFace path '\(item.path)'.")
+            }
+            let (tmpURL, response) = try await URLSession.shared.download(from: remoteURL)
+            defer { try? FileManager.default.removeItem(at: tmpURL) }
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                if item.optional && http.statusCode == 404 {
+                    progressBase += item.weight
+                    progressHandler(min(0.80, progressBase))
+                    continue
+                }
+                throw TranscriptionError.failed(reason: "Failed downloading \(item.path) (HTTP \(http.statusCode)).")
+            }
+            // Verify SHA-256 against HuggingFace's Xet/LFS x-linked-etag header when it is a 64-hex digest.
+            if let http = response as? HTTPURLResponse,
+               let rawEtag = http.value(forHTTPHeaderField: "x-linked-etag") ?? http.value(forHTTPHeaderField: "etag") {
+                let cleaned = rawEtag.trimmingCharacters(in: CharacterSet(charactersIn: "\"W/ "))
+                    .lowercased()
+                if cleaned.count == 64, cleaned.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) {
+                    let actual = try Self.streamingSHA256Hex(fileURL: tmpURL)
+                    guard actual == cleaned else {
+                        throw TranscriptionError.failed(reason: "SHA-256 verification failed for \(item.path).")
+                    }
+                }
+            }
+            let destURL = rawStaging.appendingPathComponent(item.path)
+            try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: destURL.path) {
+                try FileManager.default.removeItem(at: destURL)
+            }
+            try FileManager.default.moveItem(at: tmpURL, to: destURL)
+            progressBase += item.weight
+            progressHandler(min(0.80, progressBase))
+        }
+
+        try Task.checkCancellation()
+        log.info("Converting Cohere '\(preset.id)' safetensors to Metal 4 weights.bin")
+        let targetDir = try installMetalModel(fromLocalSnapshot: rawStaging, variant: variant) { convFraction in
+            progressHandler(0.80 + 0.19 * convFraction)
+        }
+        progressHandler(1.0)
+        return targetDir
+    }
+
+    private func downloadCoreMLModel(
+        preset: CohereModelPreset,
+        progressHandler: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        let variant = preset.id
+        let targetDir = modelDirectory(for: variant)
         guard !downloadingVariants.contains(variant) else {
             throw TranscriptionError.failed(reason: "Cohere '\(variant)' download is already in progress.")
         }
@@ -949,7 +1202,7 @@ actor CohereModelStore {
         try FileManager.default.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
         let baseURL = URL(string: "https://huggingface.co/\(preset.repoID)/resolve/main/")!
         let sumsURL = baseURL.appendingPathComponent("SHA256SUMS")
-        log.info("Downloading Cohere '\(preset.id)' SHA256SUMS from \(preset.repoID)")
+        log.info("Downloading Cohere '\(preset.id)' Core ML SHA256SUMS from \(preset.repoID)")
         let (sumsData, sumsResponse) = try await URLSession.shared.data(from: sumsURL)
         if let http = sumsResponse as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw TranscriptionError.failed(reason: "Failed fetching Cohere SHA256SUMS (HTTP \(http.statusCode)).")
@@ -998,7 +1251,7 @@ actor CohereModelStore {
         }
         try FileManager.default.moveItem(at: stagingDir, to: targetDir)
         progressHandler(1.0)
-        log.info("Downloaded & SHA-256 verified Cohere '\(preset.id)' (\(entries.count) files)")
+        log.info("Downloaded & SHA-256 verified Cohere Core ML '\(preset.id)' (\(entries.count) files)")
         return targetDir
     }
 
@@ -1018,11 +1271,12 @@ actor CohereModelStore {
             }
             dictationRunner = nil
         }
-        let dir = modelDirectory(for: variant)
-        if FileManager.default.fileExists(atPath: dir.path) {
-            try FileManager.default.removeItem(at: dir)
-            log.info("Removed Cohere model '\(variant)'")
+        for dir in [metalModelDirectory(for: variant), modelDirectory(for: variant)] {
+            if FileManager.default.fileExists(atPath: dir.path) {
+                try FileManager.default.removeItem(at: dir)
+            }
         }
+        log.info("Removed Cohere model '\(variant)'")
     }
 
     func unloadCachedRunner() {
@@ -1052,6 +1306,12 @@ actor CohereModelStore {
             )
         }
         _ = try ensureDictationRunner(variant: variant)
+    }
+
+    /// Wakes GPU clocks with a ~1–2 ms silent pass on push-to-talk key-down (no-op on Core ML).
+    func wakeDictationGPU(variant: String) {
+        guard dictationRunner?.variant == variant else { return }
+        dictationRunner?.runner.wakeGPUClocks()
     }
 
     func transcribeDictationWindow(
@@ -1122,41 +1382,53 @@ actor CohereModelStore {
 
     // MARK: - Private
 
-    private func ensureBatchRunner(variant: String) throws -> CohereCoreMLRunner {
-        if let existing = batchRunner, existing.variant == variant {
-            return existing.runner
-        }
+    private func makeRunner(variant: String, role: String) throws -> any CohereWindowRunner {
         guard let preset = CohereModelCatalog.preset(for: variant) else {
             throw TranscriptionError.engineUnavailable(reason: "Unknown Cohere variant '\(variant)'.")
         }
-        guard isInstalled(variant: variant) else {
+        guard let preferredBackend = installedBackend(for: variant) else {
             throw TranscriptionError.engineUnavailable(reason: "Cohere '\(preset.displayName)' is not installed.")
         }
-        // 2B runs on GPU (.cpuAndGPU: faster & zero ANE contention); Nano runs on ANE (.all).
-        let units: MLComputeUnits = preset.isNano ? .all : .cpuAndGPU
         let start = ContinuousClock.now
+        if preferredBackend == .metal4, #available(macOS 26.0, *) {
+            do {
+                let runner = try CohereMetalRunner(modelDir: metalModelDirectory(for: variant))
+                let elapsedMs = Int(Double((ContinuousClock.now - start).components.seconds) * 1000
+                    + Double((ContinuousClock.now - start).components.attoseconds) / 1e15)
+                log.info("Loaded Cohere '\(variant)' \(role) runner (Metal 4 GPU) in \(elapsedMs) ms")
+                return runner
+            } catch {
+                if isCoreMLInstalled(variant: variant) {
+                    log.warning("Cohere Metal 4 load failed for '\(variant)', falling back to Core ML: \(error.localizedDescription)")
+                } else {
+                    throw error
+                }
+            }
+        }
+        // Fallback: 8-bit Core ML (2B on GPU, Nano on ANE).
+        let units: MLComputeUnits = preset.isNano ? .all : .cpuAndGPU
         let runner = try CohereCoreMLRunner(modelDir: modelDirectory(for: variant), computeUnits: units, loadTiming: true)
-        batchRunner = (variant, runner)
         let elapsedMs = Int(Double((ContinuousClock.now - start).components.seconds) * 1000
             + Double((ContinuousClock.now - start).components.attoseconds) / 1e15)
-        log.info("Loaded Cohere '\(variant)' batch runner (\(preset.isNano ? "ANE" : "GPU")) in \(elapsedMs) ms")
+        log.info("Loaded Cohere '\(variant)' \(role) runner (Core ML \(preset.isNano ? "ANE" : "GPU")) in \(elapsedMs) ms")
         return runner
     }
 
-    private func ensureDictationRunner(variant: String) throws -> CohereCoreMLRunner {
+    private func ensureBatchRunner(variant: String) throws -> any CohereWindowRunner {
+        if let existing = batchRunner, existing.variant == variant {
+            return existing.runner
+        }
+        let runner = try makeRunner(variant: variant, role: "batch")
+        batchRunner = (variant, runner)
+        return runner
+    }
+
+    private func ensureDictationRunner(variant: String) throws -> any CohereWindowRunner {
         if let existing = dictationRunner, existing.variant == variant {
             return existing.runner
         }
-        guard let preset = CohereModelCatalog.preset(for: variant) else {
-            throw TranscriptionError.engineUnavailable(reason: "Unknown Cohere variant '\(variant)'.")
-        }
-        guard isInstalled(variant: variant) else {
-            throw TranscriptionError.engineUnavailable(reason: "Cohere '\(preset.displayName)' is not installed.")
-        }
-        let units: MLComputeUnits = preset.isNano ? .all : .cpuAndGPU
-        let runner = try CohereCoreMLRunner(modelDir: modelDirectory(for: variant), computeUnits: units, loadTiming: true)
+        let runner = try makeRunner(variant: variant, role: "dictation")
         dictationRunner = (variant, runner)
-        log.info("Loaded Cohere '\(variant)' dictation runner")
         return runner
     }
 
@@ -1165,7 +1437,7 @@ actor CohereModelStore {
     /// samples so words are never split mid-syllable).
     private func decodeBatchWithHoldback(
         samples: [Float],
-        runner: CohereCoreMLRunner,
+        runner: any CohereWindowRunner,
         langKey: String
     ) throws -> [TimedTextPiece] {
         let sampleRate = 16_000

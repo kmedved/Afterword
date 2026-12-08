@@ -429,9 +429,10 @@ private enum MacEngineVerifier {
         let engine: MacDictationEngineChoice
         switch try argumentValue(for: "--dictation-engine", in: args) ?? "parakeet" {
         case "parakeet": engine = .parakeet
+        case "cohere-2b", "cohere2B", "cohere-2.0": engine = .cohere2B
         case "cohere", "cohere-nano", "cohereNano": engine = .cohereNano
         case "apple-speech", "appleSpeech": engine = .appleSpeech
-        case let other: throw VerificationError("Unknown --dictation-engine '\(other)' (parakeet, cohere-nano, or apple-speech).")
+        case let other: throw VerificationError("Unknown --dictation-engine '\(other)' (parakeet, cohere-2b, cohere-nano, or apple-speech).")
         }
         let trailingSilenceMs = try argumentValue(for: "--trailing-silence-ms", in: args).flatMap { Int($0) } ?? 0
         // Release this long before the file ends (still speaking), so the adaptive tail runs.
@@ -449,7 +450,12 @@ private enum MacEngineVerifier {
         let label: String
         switch engine {
         case .parakeet: label = "parakeet \(parakeetVariant) [\(computeLabel)]"
-        case .cohereNano: label = "cohere-2.0-nano (live)"
+        case .cohere2B:
+            let backend = await transcriber.installedCohereBackends()[CohereModelCatalog.cohere2BID]?.displayName ?? "unknown"
+            label = "cohere-2.0 [\(backend)] (live)"
+        case .cohereNano:
+            let backend = await transcriber.installedCohereBackends()[CohereModelCatalog.cohereNanoID]?.displayName ?? "unknown"
+            label = "cohere-2.0-nano [\(backend)] (live)"
         case .appleSpeech: label = "apple-speech"
         }
 
@@ -812,6 +818,20 @@ private enum MacEngineVerifier {
             ? [CohereModelCatalog.cohereNanoID, CohereModelCatalog.cohere2BID]
             : [requested]
 
+        if let snapshotPath = try argumentValue(for: "--convert-cohere-snapshot", in: args) {
+            guard variants.count == 1, let variant = variants.first else {
+                throw VerificationError("--convert-cohere-snapshot requires a single --cohere-variant.")
+            }
+            let c0 = ContinuousClock.now
+            let dest = try await store.installMetalModel(
+                fromLocalSnapshot: URL(fileURLWithPath: snapshotPath, isDirectory: true),
+                variant: variant
+            )
+            let cMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - c0)
+            print("[OK] Converted HuggingFace snapshot → Metal 4 '\(variant)' at \(dest.path) in \(cMs) ms")
+            fflush(nil)
+        }
+
         var turns: [DiarizedTurn]?
         if args.contains("--with-diarize") {
             let diarizer = SpeakerDiarizationService(
@@ -825,13 +845,20 @@ private enum MacEngineVerifier {
         }
 
         for variant in variants {
-            guard store.isInstalled(variant: variant) else {
-                throw VerificationError("Cohere model '\(variant)' is not installed at \(store.modelDirectory(for: variant).path)")
+            guard let backend = store.installedBackend(for: variant) else {
+                throw VerificationError("Cohere model '\(variant)' is not installed at \(store.metalModelDirectory(for: variant).path) or \(store.modelDirectory(for: variant).path)")
             }
-            let sha0 = ContinuousClock.now
-            let verifiedCount = try store.verifyInstalledSHA256(variant: variant)
-            let shaMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - sha0)
-            print("[OK] Cohere '\(variant)' SHA256SUMS verified (\(verifiedCount) files in \(shaMs) ms)")
+            let v0 = ContinuousClock.now
+            switch backend {
+            case .metal4:
+                let tensorCount = try store.verifyInstalledMetal(variant: variant)
+                let vMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - v0)
+                print("[OK] Cohere '\(variant)' Metal 4 verified (\(tensorCount) tensors in \(vMs) ms)")
+            case .coreML:
+                let verifiedCount = try store.verifyInstalledSHA256(variant: variant)
+                let vMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - v0)
+                print("[OK] Cohere '\(variant)' Core ML SHA256SUMS verified (\(verifiedCount) files in \(vMs) ms)")
+            }
 
             let engine = CohereTranscriptionEngine(modelVariant: variant, modelStore: store)
             let t0 = ContinuousClock.now
@@ -850,8 +877,8 @@ private enum MacEngineVerifier {
                 ? Double(elapsedMs) / Double(prepared.manifest.durationMs)
                 : 0
             print(String(
-                format: "[OK] Cohere '%@': %d segment(s), speakers=%@, %d ms (RTF %.3f / %.1fx RT)",
-                variant, transcript.segments.count, speakers.joined(separator: ","), elapsedMs, rtf, rtf > 0 ? 1.0 / rtf : 0
+                format: "[OK] Cohere '%@' [%@]: %d segment(s), speakers=%@, %d ms (RTF %.3f / %.1fx RT)",
+                variant, backend.displayName, transcript.segments.count, speakers.joined(separator: ","), elapsedMs, rtf, rtf > 0 ? 1.0 / rtf : 0
             ))
             print("    text: \(transcript.plainText.prefix(240))")
             fflush(nil)

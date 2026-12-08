@@ -60,7 +60,11 @@ actor MacDictationTranscriber {
                     ?? variant
                 return "Download the \(name) model in Settings → Transcription"
             case .modelBeingRemoved(let variant):
-                let engineChoice: MacDictationEngineChoice = CohereModelCatalog.preset(for: variant) != nil ? .cohereNano : .parakeet
+                let engineChoice: MacDictationEngineChoice = switch variant {
+                case CohereModelCatalog.cohere2BID: .cohere2B
+                case CohereModelCatalog.cohereNanoID: .cohereNano
+                default: .parakeet
+                }
                 return "\(MacDictationTranscriber.displayName(engineChoice, variant)) is being removed in Settings → Transcription"
             case .appleSpeechUnavailable: return "Apple Speech isn't available on this Mac"
             case .appleSpeechModelInstalling(let locale): return "Apple Speech is still installing \(locale)"
@@ -137,7 +141,11 @@ actor MacDictationTranscriber {
         await cohereStore.installedVariants()
     }
 
-    /// Loads the engine now so the first dictation is fast (Parakeet / Cohere Nano: dedicated
+    func installedCohereBackends() async -> [String: CohereRuntimeBackend] {
+        await cohereStore.installedBackends()
+    }
+
+    /// Loads the engine now so the first dictation is fast (Parakeet / Cohere: dedicated
     /// model store; Apple Speech: checks the locale model and starts its install if missing).
     func warmUp(engine: MacDictationEngineChoice, parakeetVariant: String, locale: Locale?) async throws {
         stateGeneration += 1
@@ -145,8 +153,10 @@ actor MacDictationTranscriber {
         switch engine {
         case .parakeet:
             try await warmUpParakeet(variant: parakeetVariant, locale: locale, generation: generation)
+        case .cohere2B:
+            try await warmUpCohere(choice: .cohere2B, variant: CohereModelCatalog.cohere2BID, locale: locale, generation: generation)
         case .cohereNano:
-            try await warmUpCohere(variant: CohereModelCatalog.cohereNanoID, locale: locale, generation: generation)
+            try await warmUpCohere(choice: .cohereNano, variant: CohereModelCatalog.cohereNanoID, locale: locale, generation: generation)
         case .appleSpeech:
             try await warmUpAppleSpeech(locale: locale, generation: generation)
         }
@@ -223,8 +233,8 @@ actor MacDictationTranscriber {
                     throw Self.mapError(error)
                 }
             }
-        case .cohereNano:
-            let variant = CohereModelCatalog.cohereNanoID
+        case .cohere2B, .cohereNano:
+            let variant = engine.cohereVariantID ?? CohereModelCatalog.cohereNanoID
             let locale = context.locale
             guard CohereModelCatalog.supportsLocale(locale) else {
                 throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
@@ -237,16 +247,28 @@ actor MacDictationTranscriber {
             if cohereLoaded != variant, cohereLoad?.variant != variant {
                 guard cohereStore.isInstalled(variant: variant) else {
                     ledger.release(variant)
-                    engineState = .failed(Self.displayName(.cohereNano, variant), "not downloaded")
+                    engineState = .failed(Self.displayName(engine, variant), "not downloaded")
                     throw TranscriberError.modelNotInstalled(variant)
                 }
                 _ = cohereLoadTask(for: variant)
-                Task { try? await self.warmUp(engine: .cohereNano, parakeetVariant: parakeetVariant, locale: locale) }
+                Task { try? await self.warmUp(engine: engine, parakeetVariant: parakeetVariant, locale: locale) }
             }
             let store = cohereStore
             let gate = decodeGate
+            // Wake Metal 4 GPU clocks asynchronously on key-down (~1–2 ms silent pass, zero idle power).
+            if cohereLoaded == variant, store.installedBackend(for: variant) == .metal4 {
+                Task.detached(priority: .userInitiated) {
+                    try? await gate.run {
+                        await store.wakeDictationGPU(variant: variant)
+                    }
+                }
+            }
+            let liveConfig: LiveTranscriptionSession.Configuration = (engine == .cohere2B)
+                ? .cohere2BDictation
+                : .cohereNanoDictation
             return MacLiveCohereDictationSession(
                 variant: variant,
+                configuration: liveConfig,
                 onEnd: { ledger.release(variant) }
             ) { samples, includeTiming in
                 do {
@@ -405,10 +427,16 @@ actor MacDictationTranscriber {
         }
     }
 
-    private func warmUpCohere(variant: String, locale: Locale?, generation: Int) async throws {
+    private func warmUpCohere(
+        choice: MacDictationEngineChoice,
+        variant: String,
+        locale: Locale?,
+        generation: Int
+    ) async throws {
         appleSpeechReady = nil
         await unloadParakeet()
-        let name = Self.displayName(.cohereNano, variant)
+        let backendSuffix = cohereStore.installedBackend(for: variant).map { " (\($0.displayName))" } ?? ""
+        let name = Self.displayName(choice, variant) + backendSuffix
         guard CohereModelCatalog.supportsLocale(locale) else {
             setState(.failed(name, "language not supported"), generation)
             throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
@@ -441,7 +469,7 @@ actor MacDictationTranscriber {
         if cohereLoad?.task == task {
             cohereLoad = nil
             cohereLoaded = variant
-            log.info("Dictation loaded Cohere '\(variant)' in \(Self.milliseconds(ContinuousClock.now - start)) ms")
+            log.info("Dictation loaded Cohere '\(variant)'\(backendSuffix) in \(Self.milliseconds(ContinuousClock.now - start)) ms")
         }
         setState(.ready(name), generation)
     }
@@ -516,11 +544,13 @@ actor MacDictationTranscriber {
         locale?.identifier ?? ""
     }
 
-    /// "Fluid Speech Pro", "Parakeet TDT v3", "Apple Speech".
+    /// "Fluid Speech Pro", "Parakeet TDT v3", "Cohere 2.0 (2B)", "Cohere 2.0 Nano", "Apple Speech".
     static func displayName(_ engine: MacDictationEngineChoice, _ variant: String?) -> String {
         switch engine {
         case .appleSpeech:
             return "Apple Speech"
+        case .cohere2B:
+            return "Cohere 2.0 (2B)"
         case .cohereNano:
             return "Cohere 2.0 Nano"
         case .parakeet:
@@ -1257,6 +1287,7 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
 
     init(
         variant: String,
+        configuration: LiveTranscriptionSession.Configuration = .cohereNanoDictation,
         onEnd: (@Sendable () -> Void)? = nil,
         decode: @escaping Decode
     ) {
@@ -1268,7 +1299,7 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
         let shared = Shared(onEnd: onEnd)
         self.shared = shared
 
-        let liveSession = LiveTranscriptionSession(configuration: .cohereNanoDictation, decoder: decode) { event in
+        let liveSession = LiveTranscriptionSession(configuration: configuration, decoder: decode) { event in
             if let preview = shared.applyEvent(event), !preview.isEmpty {
                 partialsContinuation.yield(preview)
             }

@@ -59,7 +59,7 @@ logged as a one-line summary (never the text).
 | Sample buffer | `.../PushToTalk/DictationSampleBuffer.swift` | In-memory accumulator, level metering, short-clip padding. |
 | Controller | `App/Mac/Dictation/MacDictationController.swift` | Orchestration, ownership lock, permissions polling, Paste Last, history/latency persistence. |
 | Microphone | `App/Mac/Dictation/MacDictationAudioCapture.swift` | Start-on-press (prepared engine); Keep Warm option; built-in mic when output is Bluetooth; DEBUG fixture source (`AFTERWORD_DICTATION_FIXTURE`). |
-| Engine | `App/Mac/Dictation/MacDictationTranscriber.swift` | Own `ParakeetModelStore`/`AsrManager` (never queued behind library jobs); Parakeet phrase decoding; Apple Speech streaming `SpeechAnalyzer`. |
+| Engine | `App/Mac/Dictation/MacDictationTranscriber.swift` | Own `ParakeetModelStore`/`AsrManager` and `CohereModelStore` (never queued behind library jobs); Parakeet phrase decoding; live Metal 4 GPU (or Core ML fallback) Cohere 2B / Nano with key-down GPU clock wake; Apple Speech streaming `SpeechAnalyzer`. |
 | Hotkey | `App/Mac/Dictation/MacHotkeyMonitor.swift` | Active session `CGEventTap`; swallows only Space/Escape while dictating; re-enables on tap timeout. |
 | Insertion | `App/Mac/Dictation/MacTextInserter.swift` | Off-main AX with messaging timeouts; verified AX insert outside a deny list; transient/concealed pasteboard with full restore. |
 | Permissions | `App/Mac/Dictation/MacDictationPermissions.swift` | Accessibility (one prompt), Secure Event Input detection, Settings deep links. |
@@ -152,9 +152,10 @@ Edit Mode. Cleanup stays off by default for prompt targets.
 Live preview & live recording transcription via a shared `AfterwordCore` adaptive-VAD state machine
 (30 ms RMS VAD with cold-start floor guard, 500 ms pre-roll, serial `0.3 s` non-timestamped rolling
 partials, `1.0 s` pause commits keeping trailing silence, forced word-boundary commits with `2.0 s`
-holdback — `15 s` cap for `Cohere 2.0 Nano` to stay inside its fast `5/15 s` ANE shapes, `20 s`
-otherwise — and `continuing`-sentence decapitalization, driving Parakeet / Fluid Speech Pro or
-8-bit Core ML `Cohere 2.0 Nano`; full parameters in [DECISIONS.md](DECISIONS.md#8-candidate-engine-cohere-transcribe-2-and-20-nano-evaluated-2026-12-07-recommended-via-direct-8-bit-core-ml)),
+holdback — `15 s` cap for `Cohere 2.0 Nano` and `20 s` for `Cohere 2.0 (2B)` / general engines — and
+`continuing`-sentence decapitalization, driving Parakeet / Fluid Speech Pro or Metal 4 GPU
+`Cohere 2.0 (2B)` / `Cohere 2.0 Nano` with automatic 8-bit Core ML fallback; full parameters in
+[DECISIONS.md](DECISIONS.md#9-native-metal-4-gpu-backend-for-cohere-transcribe-2-2b--20-nano-evaluated--shipped-2026-12-08)),
 `afterword dictation last` in the CLI, optional press-Return-after-insert per profile, and an inline
 multi-engine transcript diff view in the Mac library (`tx-<uuid>-<engine>`).
 

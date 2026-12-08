@@ -191,6 +191,34 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 
 ---
 
+## 9. Native Metal 4 GPU Backend for Cohere Transcribe 2 (2B) & 2.0 Nano (Evaluated & Shipped 2026-12-08)
+
+**Status:** Shipped on macOS 26+ Apple Silicon (`App/Shared/CohereMetal/CohereMetalKernels.metal` + `CohereMetalEngine.swift` + pure-Swift `CohereMetalModelConverter` in `AfterwordCore`), with automatic fallback to `CohereCoreMLRunner` (FluidVoice-Labs 8-bit Core ML) on older macOS or existing Core ML installs.
+
+**Why:** Adapting Bradley Farquharson's MIT-licensed `cohere-metal` Metal 4 (`mpp::tensor_ops`) Nano kernels for **both Nano (`D=768, HD=96`) and 2B (`D=1280, HD=160`, identical 1024-wide decoder)**, adding dynamic 14-language prompts, pure-Swift `model.safetensors` → `weights.bin` conversion (zero Python), and GPU CTC + 10 ms dilated-conv alignment heads eliminates Core ML overhead and ANE contention completely:
+
+| Metric (M5 Max, same audio & WER normalizer) | `cohere-metal` 2B (Metal 4 GPU) | Core ML 2B 8-bit (GPU) | `cohere-metal` Nano (Metal 4 GPU) | Core ML Nano 8-bit (ANE) | Fluid Speech Pro (ANE) |
+|---|---:|---:|---:|---:|---:|
+| `test-clean-short` WER (400) | **1.66%** | 1.72% | 1.93% | 1.91% | 2.06% |
+| `test-other-short` WER (400) | **2.64%** | 2.71% | 3.40% | 3.45% | 3.61% |
+| Noisy Watch `.aac` 6–10 dB WER | **1.75%** | **1.75%** | 7.02% | 7.02% | 5.26% |
+| Technical / AI-coding WER (exact terms) | **17.81%** (14/22) | **17.81%** (14/22) | 20.55% (13/22) | 20.55% (13/22) | 30.14% (9/22) |
+| Long-form throughput (`clean` / `other` avg) | **269×** (13 s/hr) | 29× (2.1 min/hr) | **870×** (4 s/hr) | 88× (VAD+tim) | 352× (10 s/hr) |
+| Short-clip latency `<5 s` / `5–10 s` / `>=20 s` (p50 ms) | **29 / 36 / 68** | 229 / 338 / 653 | **10 / 13 / 26** | 60 / 95 / 225 | 35 / 43 / 88 |
+| 8 s dictation under heavy ANE load (p50 ms) | **39.3 ms** | — | **13.3 ms** | 350.7 ms | 70.7 ms |
+| Dirty peak RAM (+ read-only evictable `mmap`) | **400–460 MB** (+4.0 GB) | 4.3–5.3 GB | **330–385 MB** (+0.85 GB) | 231–403 MB | 85–149 MB |
+
+**Key design choices:**
+- **Zero-Python conversion on download:** Downloads official `CohereLabs/cohere-transcribe-2.0[-nano]` (`Apache 2.0`), verifies SHA-256 via HuggingFace `x-linked-etag` when present, folds BatchNorm + bridge projections in pure Swift (`CohereMetalModelConverter`), writes 16 KiB page-aligned `weights.bin` (`isExcludedFromBackup = true`), and deletes the raw `model.safetensors`.
+- **Native GPU alignment heads:** Lazy-allocated alignment buffers run only when `includeTiming == true` (batch recordings, diarization, 20 s holdback), keeping dictation footprint minimal while feeding Afterword's shared `CohereWordAligner` (Viterbi + 10 ms boundary refinement).
+- **Zero-idle-power GPU clock wake:** Push-to-talk fires a single ~1–2 ms silent Metal dispatch asynchronously on hotkey **key-down** instead of a background heartbeat, avoiding idle battery draw while keeping release latency at full warm GPU clocks (`~13 ms` Nano / `~38 ms` 2B).
+- **Both `Cohere 2.0 (2B)` and `Cohere 2.0 Nano` exposed in Mac Dictation:** Because Metal 4 2B beats Fluid Speech Pro on short-clip latency and stays ~39 ms under ANE load, `.cohere2B` joins `.cohereNano`, `.parakeet`, and `.appleSpeech` as an explicit user-selectable dictation engine (still no silent engine fallback; Parakeet + CTC `MacVocabularyBooster` remains selectable for custom project-symbol boosting).
+- **In-app M5 Max hardware verification (`Afterword-Mac`):**
+  - `--verify-cohere --with-diarize`: both Nano (`658` tensors) and 2B (`1266` tensors) ran `[Metal 4 GPU]` with exact **6/6 turns** on `conv_normal.wav` (`41.8 s`, cold 1.11 s 2B / 1.57 s Nano) and **8/8 rapid turns** on `conv_rapid.wav` (`30.2 s`, cold 0.79 s 2B / 0.48 s Nano).
+  - `--verify-dictation --dictation-via-capture` (Gate G1 `< 300 ms` p95, `0` empty runs): **Nano** `20–42 ms` p50 (`28–66 ms` p95 idle; `33–40 ms` p95 ANE-contended across `08s`/`30s`, `97 ms` warm-up); **2B** `45–65 ms` p50 (`46–67 ms` p95 idle; `55–71 ms` p95 ANE-contended across `08s`/`30s`, `302 ms` warm-up).
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

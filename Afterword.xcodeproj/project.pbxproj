@@ -86,6 +86,8 @@
 		AF000000000000000000028B /* MacLiveRecordingTranscriber.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004B /* MacLiveRecordingTranscriber.swift */; };
 		AF000000000000000000028C /* MacKeychainStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004C /* MacKeychainStore.swift */; };
 		AF000000000000000000028D /* MacDictationCleanupService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004D /* MacDictationCleanupService.swift */; };
+		AF000000000000000000028E /* CohereMetalEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004E /* CohereMetalEngine.swift */; };
+		AF000000000000000000028F /* CohereMetalKernels.metal in Resources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004F /* CohereMetalKernels.metal */; };
 		AF000000000000000000024F /* MacSettingsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000013 /* MacSettingsView.swift */; };
 		AF0000000000000000000250 /* WhisperKitTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */; };
 		AF0000000000000000000251 /* AudioImportService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000015 /* AudioImportService.swift */; };
@@ -190,6 +192,8 @@
 		AF0000000000000000000015 /* AudioImportService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioImportService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ParakeetTranscriptionEngine.swift"; sourceTree = "<group>"; };
 		AF000000000000000000004A /* CohereTranscriptionEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CohereTranscriptionEngine.swift"; sourceTree = "<group>"; };
+		AF000000000000000000004E /* CohereMetalEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CohereMetalEngine.swift"; sourceTree = "<group>"; };
+		AF000000000000000000004F /* CohereMetalKernels.metal */ = { isa = PBXFileReference; explicitFileType = text; path = "CohereMetalKernels.metal"; sourceTree = "<group>"; };
 		AF0000000000000000000017 /* AudioDenoiseService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioDenoiseService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000018 /* SpeakerDiarizationService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SpeakerDiarizationService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000019 /* SharedInboxService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SharedInboxService.swift"; sourceTree = "<group>"; };
@@ -312,11 +316,21 @@
 				AF0000000000000000000015 /* AudioImportService.swift */,
 				AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */,
 				AF000000000000000000004A /* CohereTranscriptionEngine.swift */,
+				AF000000000000000000080E /* CohereMetal */,
 				AF0000000000000000000017 /* AudioDenoiseService.swift */,
 				AF0000000000000000000018 /* SpeakerDiarizationService.swift */,
 				AF0000000000000000000019 /* SharedInboxService.swift */,
 			);
 			path = Shared;
+			sourceTree = "<group>";
+		};
+		AF000000000000000000080E /* CohereMetal */ = {
+			isa = PBXGroup;
+			children = (
+				AF000000000000000000004E /* CohereMetalEngine.swift */,
+				AF000000000000000000004F /* CohereMetalKernels.metal */,
+			);
+			path = CohereMetal;
 			sourceTree = "<group>";
 		};
 		AF0000000000000000000804 /* Mac */ = {
@@ -598,6 +612,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AF000000000000000000010C /* Assets.xcassets in Resources */,
+				AF000000000000000000028F /* CohereMetalKernels.metal in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -690,6 +705,7 @@
 				AF0000000000000000000288 /* MacGlobalShortcut.swift in Sources */,
 				AF0000000000000000000289 /* MacVocabularyBooster.swift in Sources */,
 				AF000000000000000000028A /* CohereTranscriptionEngine.swift in Sources */,
+				AF000000000000000000028E /* CohereMetalEngine.swift in Sources */,
 				AF000000000000000000028B /* MacLiveRecordingTranscriber.swift in Sources */,
 				AF000000000000000000028C /* MacKeychainStore.swift in Sources */,
 				AF000000000000000000028D /* MacDictationCleanupService.swift in Sources */,

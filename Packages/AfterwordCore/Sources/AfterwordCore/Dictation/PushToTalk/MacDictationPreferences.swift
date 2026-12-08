@@ -5,6 +5,7 @@ import Foundation
 /// The speech engine Mac dictation uses (never a silent fallback between them).
 public enum MacDictationEngineChoice: String, Codable, CaseIterable, Sendable, Identifiable {
     case parakeet
+    case cohere2B
     case cohereNano
     case appleSpeech
 
@@ -13,7 +14,8 @@ public enum MacDictationEngineChoice: String, Codable, CaseIterable, Sendable, I
     public var displayName: String {
         switch self {
         case .parakeet: "Parakeet (Neural Engine)"
-        case .cohereNano: "Cohere 2.0 Nano (Neural Engine)"
+        case .cohere2B: "Cohere 2.0 (2B · GPU)"
+        case .cohereNano: "Cohere 2.0 Nano"
         case .appleSpeech: "Apple Speech"
         }
     }
@@ -22,8 +24,17 @@ public enum MacDictationEngineChoice: String, Codable, CaseIterable, Sendable, I
     public var engineID: String {
         switch self {
         case .parakeet: ParakeetModelCatalog.engineID
-        case .cohereNano: CohereModelCatalog.engineID
+        case .cohere2B, .cohereNano: CohereModelCatalog.engineID
         case .appleSpeech: "apple-speech"
+        }
+    }
+
+    /// The Cohere model variant ID when this choice uses Cohere (`nil` otherwise).
+    public var cohereVariantID: String? {
+        switch self {
+        case .cohere2B: CohereModelCatalog.cohere2BID
+        case .cohereNano: CohereModelCatalog.cohereNanoID
+        case .parakeet, .appleSpeech: nil
         }
     }
 }

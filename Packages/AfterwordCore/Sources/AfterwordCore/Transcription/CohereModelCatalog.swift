@@ -1,13 +1,29 @@
 import Foundation
 
-/// Curated Cohere Transcribe 2 / 2.0 Nano 8-bit Core ML model preset (Apache License 2.0,
-/// built by Cohere and quantized for Core ML by FluidVoice).
+/// Runtime backend executing a Cohere Transcribe model on Mac.
+public enum CohereRuntimeBackend: String, Codable, Sendable, Equatable, Hashable {
+    /// Native Swift + Metal 4 GPU kernels (macOS 26+ Apple Silicon; fp16 encoder, 4-bit GPU decoder).
+    case metal4
+    /// FluidVoice-Labs 8-bit Core ML export (fallback for older macOS or existing Core ML installs).
+    case coreML
+
+    public var displayName: String {
+        switch self {
+        case .metal4: "Metal 4 GPU"
+        case .coreML: "Core ML"
+        }
+    }
+}
+
+/// Curated Cohere Transcribe 2 / 2.0 Nano model preset (`Apache License 2.0`).
 public struct CohereModelPreset: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let id: String
     public let displayName: String
     public let shortName: String
     public let approximateSize: String
+    public let metalApproximateSize: String
     public let repoID: String
+    public let hfRepoID: String
     public let folderName: String
     public let isNano: Bool
     public let summary: String
@@ -17,7 +33,9 @@ public struct CohereModelPreset: Codable, Sendable, Equatable, Hashable, Identif
         displayName: String,
         shortName: String,
         approximateSize: String,
+        metalApproximateSize: String? = nil,
         repoID: String,
+        hfRepoID: String? = nil,
         folderName: String,
         isNano: Bool,
         summary: String
@@ -26,21 +44,23 @@ public struct CohereModelPreset: Codable, Sendable, Equatable, Hashable, Identif
         self.displayName = displayName
         self.shortName = shortName
         self.approximateSize = approximateSize
+        self.metalApproximateSize = metalApproximateSize ?? approximateSize
         self.repoID = repoID
+        self.hfRepoID = hfRepoID ?? repoID
         self.folderName = folderName
         self.isNano = isNano
         self.summary = summary
     }
 }
 
-/// Built-in Cohere Transcribe 2 & 2.0 Nano Core ML model catalog, language checks, and
+/// Built-in Cohere Transcribe 2 & 2.0 Nano model catalog, language checks, and
 /// `SHA256SUMS` manifest parsing.
 public enum CohereModelCatalog {
     public static let engineID = "cohere"
     public static let cohere2BID = "cohere-2.0"
     public static let cohereNanoID = "cohere-2.0-nano"
     public static let recommendedMacDefault = cohere2BID
-    public static let attributionNotice = "Built by Cohere, quantized by FluidVoice. (Apache License 2.0)"
+    public static let attributionNotice = "Cohere Transcribe 2 (Apache 2.0); Metal 4 kernels adapted from cohere-metal (MIT); Core ML fallback quantized by FluidVoice (Apache 2.0)."
 
     /// 14 ISO 639-1 language codes supported by Cohere Transcribe 2 & 2.0 Nano (`cohere_v2.json`).
     public static let supportedLanguageCodes: Set<String> = [
@@ -53,20 +73,24 @@ public enum CohereModelCatalog {
             displayName: "Cohere Transcribe 2 (2B · GPU)",
             shortName: "Transcribe 2 (2B)",
             approximateSize: "~2.1 GB",
+            metalApproximateSize: "~4.1 GB",
             repoID: "FluidVoice-Labs/cohere-transcribe-2.0-coreml-8bit",
+            hfRepoID: "CohereLabs/cohere-transcribe-2.0",
             folderName: "cohere-2.0",
             isNano: false,
-            summary: "Highest accuracy across 14 languages (runs on Mac GPU with zero Neural Engine contention)."
+            summary: "Highest accuracy across 14 languages with 10 ms word alignment (runs on Metal 4 GPU on macOS 26+ with zero Neural Engine contention)."
         ),
         CohereModelPreset(
             id: cohereNanoID,
-            displayName: "Cohere Transcribe 2.0 Nano (ANE)",
+            displayName: "Cohere Transcribe 2.0 Nano",
             shortName: "Transcribe 2.0 Nano",
             approximateSize: "~508 MB",
+            metalApproximateSize: "~860 MB",
             repoID: "FluidVoice-Labs/cohere-transcribe-2.0-nano-coreml-8bit",
+            hfRepoID: "CohereLabs/cohere-transcribe-2.0-nano",
             folderName: "cohere-2.0-nano",
             isNano: true,
-            summary: "Fast 508 MB 8-bit Core ML model on the Neural Engine with 10 ms word timing heads (14 languages)."
+            summary: "Ultra-fast 450M model across 14 languages with 10 ms word alignment (~13 ms dictation on Metal 4 GPU, or 8-bit Core ML ANE fallback)."
         )
     ]
 

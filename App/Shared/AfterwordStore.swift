@@ -444,6 +444,11 @@ final class AfterwordStore: ObservableObject {
                     .dropFirst()
                     .sink { [weak controller] _ in controller?.refreshInstalledModels() }
                     .store(in: &cancellables)
+                coordinator.$cohereInstalledBackends
+                    .removeDuplicates()
+                    .dropFirst()
+                    .sink { [weak controller] _ in controller?.refreshInstalledModels() }
+                    .store(in: &cancellables)
             }
         }
 

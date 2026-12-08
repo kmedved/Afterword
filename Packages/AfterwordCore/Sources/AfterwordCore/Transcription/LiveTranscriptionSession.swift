@@ -97,6 +97,8 @@ public actor LiveTranscriptionSession {
         public static let cohereNano = Configuration(maxSegmentSeconds: 15.0, emitTimingsOnFinalCommit: true)
         /// Tuned for Cohere Transcribe 2.0 Nano push-to-talk dictation (skips timing heads except on 15 s holdback splits).
         public static let cohereNanoDictation = Configuration(maxSegmentSeconds: 15.0, emitTimingsOnFinalCommit: false)
+        /// Tuned for Cohere Transcribe 2 (2B) push-to-talk dictation on Metal 4 GPU.
+        public static let cohere2BDictation = Configuration(maxSegmentSeconds: 20.0, emitTimingsOnFinalCommit: false)
         /// Tuned for Fluid Speech Pro / Parakeet and general engines.
         public static let general = Configuration(maxSegmentSeconds: 20.0, emitTimingsOnFinalCommit: true)
     }
