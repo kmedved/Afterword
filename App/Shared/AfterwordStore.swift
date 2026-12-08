@@ -352,6 +352,13 @@ final class AfterwordStore: ObservableObject {
                     }
                     return try await coordinator.transcribeWarmDictationWithParakeet(audioURL: url, locale: locale, variant: variant)
                 },
+                isCohereNanoInstalled: { CohereNanoModelStore.isInstalled() },
+                transcribeWithCohereNano: { [weak self] url in
+                    guard let coordinator = self?.transcription else {
+                        throw TranscriptionCoordinator.WarmDictationError.cohereNanoNotInstalled
+                    }
+                    return try await coordinator.transcribeWarmDictationWithCohereNano(audioURL: url)
+                },
                 // The warm session never opens the microphone under library playback.
                 onWillStartWarmSession: { [weak self] in
                     guard let playback = self?.playback, playback.isPlaying else { return }

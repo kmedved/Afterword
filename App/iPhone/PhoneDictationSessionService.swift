@@ -14,10 +14,11 @@ import UIKit
 ///
 /// Dictation audio is never a recording: it goes to a temporary WAV, never `Recordings/`, the
 /// `FileRecordingRepository`, or CloudKit, and is deleted as soon as it's transcribed. It is
-/// transcribed right away with Apple Speech (default) or the installed Parakeet model, never
-/// queued behind library jobs (Parakeet goes through `TranscriptionCoordinator`'s admission, so
-/// it fails fast instead of loading beside a library model). A real recording always wins:
-/// starting one ends the warm session, and keyboard commands during one are refused.
+/// transcribed right away with Apple Speech (default), the installed Parakeet model, or Cohere
+/// Nano, never queued behind library jobs (Parakeet and Cohere Nano go through
+/// `TranscriptionCoordinator`'s admission, so they fail fast instead of loading beside a library
+/// model). A real recording always wins: starting one ends the warm session, and keyboard
+/// commands during one are refused.
 ///
 /// `afterword://keyboard/start` and `/record` links only open the microphone with the
 /// keyboard's single-use `KeyboardHandoffIntent`, so no other app or web page can start one.
@@ -35,6 +36,9 @@ final class PhoneDictationSessionService: ObservableObject {
     private let isPlayingLibraryAudio: () -> Bool
     private let installedParakeetVariants: () -> Set<String>
     private let transcribeWithParakeet: (URL, Locale, String) async throws -> Transcript
+    private let isCohereNanoInstalled: () -> Bool
+    /// Returns the raw text.
+    private let transcribeWithCohereNano: (URL) async throws -> String
     /// Called before the microphone opens: stops library playback, which the warm session
     /// never runs beside.
     private let onWillStartWarmSession: () -> Void
@@ -79,6 +83,8 @@ final class PhoneDictationSessionService: ObservableObject {
         isPlayingLibraryAudio: @escaping () -> Bool,
         installedParakeetVariants: @escaping () -> Set<String>,
         transcribeWithParakeet: @escaping (URL, Locale, String) async throws -> Transcript,
+        isCohereNanoInstalled: @escaping () -> Bool,
+        transcribeWithCohereNano: @escaping (URL) async throws -> String,
         onWillStartWarmSession: @escaping () -> Void
     ) {
         self.bridge = KeyboardBridge.shared()
@@ -87,6 +93,8 @@ final class PhoneDictationSessionService: ObservableObject {
         self.isPlayingLibraryAudio = isPlayingLibraryAudio
         self.installedParakeetVariants = installedParakeetVariants
         self.transcribeWithParakeet = transcribeWithParakeet
+        self.isCohereNanoInstalled = isCohereNanoInstalled
+        self.transcribeWithCohereNano = transcribeWithCohereNano
         self.onWillStartWarmSession = onWillStartWarmSession
         Self.sweepStaleFiles()
     }
@@ -280,7 +288,8 @@ final class PhoneDictationSessionService: ObservableObject {
             preferences.warmEngine,
             supportsAppleSpeech: supportsAppleSpeech,
             parakeetVariant: preferences.parakeetVariant,
-            installedParakeetVariants: installedParakeetVariants()
+            installedParakeetVariants: installedParakeetVariants(),
+            cohereNanoInstalled: isCohereNanoInstalled()
         )
     }
 
@@ -751,6 +760,9 @@ final class PhoneDictationSessionService: ObservableObject {
                 // The keyboard's Parakeet model, the same one the keyboard loads in-process.
                 let transcript = try await transcribeWithParakeet(url, locale, preferences.parakeetVariant)
                 return .success(transcript.plainText)
+            case .cohereNano:
+                // The same model the keyboard loads in-process; English, whatever `locale` says.
+                return .success(try await transcribeWithCohereNano(url))
             }
         } catch let error as TranscriptionCoordinator.WarmDictationError {
             return .failure(error.localizedDescription)

@@ -524,6 +524,10 @@ struct WarmDictationPolicyTests {
         #expect(WarmDictationPolicy.engineProblem(.parakeet, supportsAppleSpeech: true, parakeetVariant: "v3", installedParakeetVariants: ["v2"])
             == "Download a Parakeet model in Settings first")
         #expect(WarmDictationPolicy.engineProblem(.parakeet, supportsAppleSpeech: false, parakeetVariant: "v3", installedParakeetVariants: ["v3"]) == nil)
+        // Cohere Nano is its own model: an installed Parakeet never stands in for it.
+        #expect(WarmDictationPolicy.engineProblem(.cohereNano, supportsAppleSpeech: true, parakeetVariant: "v3", installedParakeetVariants: ["v3"], cohereNanoInstalled: false)
+            == "Download Cohere Nano in Keyboard Settings first")
+        #expect(WarmDictationPolicy.engineProblem(.cohereNano, supportsAppleSpeech: false, parakeetVariant: "v3", installedParakeetVariants: [], cohereNanoInstalled: true) == nil)
     }
 
     @Test("A second job never fails or replaces the one under way")

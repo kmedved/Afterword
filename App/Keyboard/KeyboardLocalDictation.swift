@@ -7,9 +7,10 @@ import os
 
 /// In-keyboard dictation (iOS 26+): the hidden web view opens the microphone on the Dictate
 /// key's touch-down so the first words aren't lost, the tap commits it, and Stop transcribes
-/// the temporary WAV (with Parakeet in the keyboard when that's the engine and it's loaded,
-/// `KeyboardParakeet`, else `KeyboardSpeechEngine`), formats it with the chosen style, and hands
-/// the text to the controller, which types it, or holds it for the next keyboard if this one hid.
+/// the temporary WAV (with Parakeet or Cohere Nano in the keyboard when that's the engine and
+/// it's loaded, `KeyboardParakeet` / `KeyboardCohereNano`, else `KeyboardSpeechEngine`), formats
+/// it with the chosen style, and hands the text to the controller, which types it, or holds it
+/// for the next keyboard if this one hid.
 /// Each step checks `os_proc_available_memory()` first (`KeyboardMemoryGuard`); short headroom
 /// reports `.blocked(.memory)` so the controller can offer Afterword's warm session instead.
 @MainActor
@@ -342,13 +343,15 @@ final class KeyboardLocalDictation {
         }
     }
 
-    /// The dictation's raw text: Parakeet in the keyboard when it's the engine and can take this
-    /// recording, else Apple Speech, with the reason in the diagnostics log (never the text).
+    /// The dictation's raw text: Parakeet or Cohere Nano in the keyboard when it's the engine and
+    /// can take this recording, else Apple Speech, with the reason in the diagnostics log (never
+    /// the text).
     @available(iOS 26.0, *)
     static func recognize(_ url: URL, audioSeconds: Double, preferences: KeyboardPreferences) async throws -> String {
         let started = ContinuousClock.now
         var fallback = ""
-        if preferences.warmEngine == .parakeet {
+        switch preferences.warmEngine {
+        case .parakeet:
             let variant = preferences.parakeetVariant
             switch await KeyboardParakeet.shared.transcribe(url, audioSeconds: audioSeconds, variant: variant) {
             case .success(let transcript) where !transcript.text.isEmpty:
@@ -359,6 +362,19 @@ final class KeyboardLocalDictation {
             case .failure(let unavailable):
                 fallback = " (\(variant) \(unavailable.reason))"
             }
+        case .cohereNano:
+            let engine = KeyboardCohereNano.engineID
+            switch await KeyboardCohereNano.shared.transcribe(url, audioSeconds: audioSeconds) {
+            case .success(let transcript) where !transcript.text.isEmpty:
+                KeyboardDiagnostics.log.info("dictation: engine=\(engine) audio=\(Self.seconds(audioSeconds)) total=\(started.duration(to: .now))")
+                return transcript.text
+            case .success:
+                fallback = " (\(engine) heard nothing)"
+            case .failure(let unavailable):
+                fallback = " (\(engine) \(unavailable.reason))"
+            }
+        case .appleSpeech:
+            break
         }
         let text = try await KeyboardSpeechEngine.transcribe(url, hints: preferences.vocabulary.recognitionHints)
         KeyboardDiagnostics.log.info("dictation: engine=apple-speech\(fallback) audio=\(Self.seconds(audioSeconds)) total=\(started.duration(to: .now))")

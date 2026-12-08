@@ -3,12 +3,13 @@ import AfterwordCore
 import Foundation
 
 /// Bench builds only (`AFTERWORD_BENCH`): runs the engines named in the App Group's
-/// `bench/command.json` over its fixture WAVs inside the keyboard's own process, the way a
-/// dictation would, and appends one JSON line per fixture to `bench/results-<run>.jsonl` with
-/// the raw and formatted text, timings, and memory (`scripts/keyboard-bench` writes the command
-/// and fixtures and scores the results). Before each fixture it notes it in
-/// `bench/progress-<run>.json`, so a keyboard iOS ended mid-fixture is recorded as killed and the
-/// next keyboard resumes after it. Fixtures are test audio with known transcripts, never dictation.
+/// `bench/command.json` (`apple-speech`, Parakeet variant IDs, `cohere-nano`) over its fixture
+/// WAVs inside the keyboard's own process, the way a dictation would, and appends one JSON line
+/// per fixture to `bench/results-<run>.jsonl` with the raw and formatted text, timings, and
+/// memory (`scripts/keyboard-bench` writes the command and fixtures and scores the results).
+/// Before each fixture it notes it in `bench/progress-<run>.json`, so a keyboard iOS ended
+/// mid-fixture is recorded as killed and the next keyboard resumes after it. Fixtures are test
+/// audio with known transcripts, never dictation.
 @MainActor
 enum KeyboardBench {
     struct Command: Decodable {
@@ -100,34 +101,55 @@ enum KeyboardBench {
             }
             if engine != "apple-speech" {
                 // A second load comes from Core ML's compiled copy, as in every later keyboard process.
-                await KeyboardParakeet.shared.unload()
+                await unload(engine)
                 if await load(engine, results: results, event: "reload") {
-                    await KeyboardParakeet.shared.unload()
+                    await unload(engine)
                 }
             }
         }
         try? FileManager.default.removeItem(at: progressURL)
     }
 
-    /// Loads a Parakeet variant, waiting for it (a first load compiles for the Neural Engine).
-    private static func load(_ variant: String, results: URL, event: String = "load") async -> Bool {
+    /// Loads a Parakeet variant or Cohere Nano (`cohere-nano`), waiting for it (a first load
+    /// compiles for the Neural Engine). Loading one unloads the other.
+    private static func load(_ engine: String, results: URL, event: String = "load") async -> Bool {
         let before = KeyboardParakeet.memory()
         let started = ContinuousClock.now
-        KeyboardParakeet.shared.warmUp(variant: variant)
-        while case .loading = KeyboardParakeet.shared.state, started.duration(to: .now) < .seconds(240) {
-            try? await Task.sleep(for: .milliseconds(100))
+        let loaded: Bool
+        let state: String
+        if engine == KeyboardCohereNano.engineID {
+            KeyboardCohereNano.shared.warmUp()
+            while KeyboardCohereNano.shared.state == .loading, started.duration(to: .now) < .seconds(240) {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            loaded = KeyboardCohereNano.shared.isLoaded
+            state = "\(KeyboardCohereNano.shared.state)"
+        } else {
+            KeyboardParakeet.shared.warmUp(variant: engine)
+            while case .loading = KeyboardParakeet.shared.state, started.duration(to: .now) < .seconds(240) {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            loaded = KeyboardParakeet.shared.loadedVariant == engine
+            state = "\(KeyboardParakeet.shared.state)"
         }
         let after = KeyboardParakeet.memory()
         var row: [String: Any] = [
-            "event": event, "engine": variant, "seconds": seconds(started.duration(to: .now)),
+            "event": event, "engine": engine, "seconds": seconds(started.duration(to: .now)),
             "footprintBeforeMB": KeyboardParakeet.mb(before.footprint), "footprintAfterMB": KeyboardParakeet.mb(after.footprint),
             "availableAfterMB": KeyboardParakeet.mb(after.available), "neuralRiseMB": KeyboardParakeet.mb(after.neural - before.neural),
             "limitMB": KeyboardParakeet.mb(after.limit),
         ]
-        let loaded = KeyboardParakeet.shared.loadedVariant == variant
-        if !loaded { row["error"] = "\(KeyboardParakeet.shared.state)" }
+        if !loaded { row["error"] = state }
         append(results, row)
         return loaded
+    }
+
+    private static func unload(_ engine: String) async {
+        if engine == KeyboardCohereNano.engineID {
+            await KeyboardCohereNano.shared.unload()
+        } else {
+            await KeyboardParakeet.shared.unload()
+        }
     }
 
     private static func measure(_ engine: String, fixture: Fixture, pass: Int, url: URL) async -> [String: Any] {
@@ -144,6 +166,11 @@ enum KeyboardBench {
                     raw = try await KeyboardSpeechEngine.transcribe(url, hints: [])
                 } catch KeyboardSpeechEngine.Failure.empty {
                     raw = ""
+                }
+            } else if engine == KeyboardCohereNano.engineID {
+                switch await KeyboardCohereNano.shared.transcribe(url, audioSeconds: fixture.seconds) {
+                case .success(let transcript): raw = transcript.text
+                case .failure(let unavailable): throw BenchError.unavailable(unavailable.reason)
                 }
             } else {
                 switch await KeyboardParakeet.shared.transcribe(url, audioSeconds: fixture.seconds, variant: engine) {

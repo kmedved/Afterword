@@ -221,7 +221,8 @@ struct iPhoneKeyboardSettingsView: View {
                 }
             }
             Picker("Engine", selection: model.binding(\.warmEngine)) {
-                ForEach(WarmSessionEngine.allCases) { engine in
+                // Cohere Nano only on iPhones with 8 GB or more, where the keyboard can hold it.
+                ForEach(CohereNanoKeyboardPolicy.offeredEngines(selected: model.preferences.warmEngine)) { engine in
                     Text(engine.displayName).tag(engine)
                 }
             }
@@ -233,11 +234,51 @@ struct iPhoneKeyboardSettingsView: View {
                 }
                 parakeetModelStatus
             }
+            if model.preferences.warmEngine == .cohereNano {
+                cohereNanoModelStatus
+            }
         } header: {
             Text("Dictation")
         } footer: {
-            Text("Automatic dictates inside the keyboard on iOS 26 and later, and uses the warm session otherwise. With Parakeet, the keyboard runs the model itself once it's downloaded and has loaded (the first load after an update takes a few seconds); until then, or when the keyboard is short of memory, it dictates with Apple Speech. The warm session keeps Afterword's microphone open in the background so the Dictate key starts instantly. Dictation audio is transcribed on this iPhone and deleted, never saved as a recording or synced.")
+            Text("Automatic dictates inside the keyboard on iOS 26 and later, and uses the warm session otherwise. With Parakeet or Cohere Nano, the keyboard runs the model itself once it's downloaded and has loaded (the first load after an update takes a few seconds); until then, when the keyboard is short of memory, or for Cohere Nano a dictation over 35 seconds, it dictates with Apple Speech. The warm session keeps Afterword's microphone open in the background so the Dictate key starts instantly. Dictation audio is transcribed on this iPhone and deleted, never saved as a recording or synced.")
         }
+    }
+
+    /// Cohere Nano's status: downloaded (the keyboard and the warm session can load it),
+    /// downloading, preparing, or a Download button. It lives in the App Group.
+    @ViewBuilder
+    private var cohereNanoModelStatus: some View {
+        let coordinator = store.transcription
+        if coordinator?.isCohereNanoInstalled == true {
+            Label("Downloaded", systemImage: "checkmark.circle")
+                .foregroundStyle(keyboardTint)
+                .font(.subheadline)
+        } else if coordinator?.isPreparingCohereNano == true {
+            ProgressView {
+                Text("Preparing Cohere Nano…").font(.subheadline)
+            }
+        } else if coordinator?.isDownloadingCohereNano == true {
+            ProgressView(value: coordinator?.cohereNanoDownloadProgress ?? 0) {
+                Text("Downloading Cohere Nano…").font(.subheadline)
+            }
+        } else {
+            Button("Download Cohere Nano (\(Self.megabytes(CohereNanoModelStore.release.bytes)))", systemImage: "arrow.down.circle") {
+                Task { await coordinator?.downloadCohereNanoModel() }
+            }
+            .disabled(coordinator == nil || coordinator?.isDownloadingAnyModel == true)
+        }
+        if let error = coordinator?.cohereNanoDownloadError {
+            Text(error).font(.footnote).foregroundStyle(.orange)
+        }
+        if !CohereNanoKeyboardPolicy.isEligible() {
+            Text("The keyboard runs Cohere Nano only on iPhones with 8 GB of memory; here it dictates with Apple Speech in the keyboard, and with Cohere Nano in the warm session.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private static func megabytes(_ bytes: Int64) -> String {
+        "\(Int((Double(bytes) / 1_000_000).rounded())) MB"
     }
 
     /// The keyboard's Parakeet model: downloaded (the keyboard can load it), downloading, or a

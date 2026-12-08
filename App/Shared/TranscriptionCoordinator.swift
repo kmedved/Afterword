@@ -74,6 +74,20 @@ final class TranscriptionCoordinator: ObservableObject {
     @Published private(set) var cohereDownloadProgress: Double = 0
     @Published private(set) var cohereDownloadError: String?
     #endif
+    #if os(iOS)
+    /// Cohere Transcribe 2.0 Nano for keyboard dictation (the keyboard and the warm session),
+    /// downloaded into the App Group from Settings › Keyboard.
+    @Published private(set) var isCohereNanoInstalled = false
+    @Published private(set) var isDownloadingCohereNano = false
+    /// The share downloaded, while `isDownloadingCohereNano`.
+    @Published private(set) var cohereNanoDownloadProgress: Double = 0
+    /// Downloaded and checked: unpacking and compiling.
+    @Published private(set) var isPreparingCohereNano = false
+    @Published private(set) var cohereNanoDownloadError: String?
+    /// Cohere Nano's runtime for warm-session dictations: loaded at the first one and kept until
+    /// another model loads (`prepareMemory`) or a memory warning.
+    private var cohereNanoRuntime: CohereNanoRuntime?
+    #endif
     @Published private(set) var isWorkerRunning = false
 
     // Pipeline stage reporting (noise cleaning → transcription → speaker identification).
@@ -123,6 +137,8 @@ final class TranscriptionCoordinator: ObservableObject {
         case whisper
         case parakeet
         case cohere
+        /// Cohere Nano for keyboard warm-session dictation (iPhone).
+        case cohereNano
         case appleSpeech
         case diarizer
     }
@@ -223,11 +239,16 @@ final class TranscriptionCoordinator: ObservableObject {
         /// keyboard's dictation never waits behind it (or loads a second model beside it).
         case libraryBusy
         case modelNotInstalled
+        case cohereNanoNotInstalled
+        /// Too little memory left to load Cohere Nano now.
+        case cohereNanoShortOfMemory
 
         var errorDescription: String? {
             switch self {
             case .libraryBusy: "Afterword is busy transcribing; try again shortly"
-            case .modelNotInstalled: "Download a Parakeet model in Settings first"
+            case .modelNotInstalled: WarmDictationPolicy.parakeetMissingMessage
+            case .cohereNanoNotInstalled: WarmDictationPolicy.cohereNanoMissingMessage
+            case .cohereNanoShortOfMemory: "Not enough memory for Cohere Nano; close other apps and try again"
             }
         }
     }
@@ -269,6 +290,104 @@ final class TranscriptionCoordinator: ObservableObject {
         await prepareMemory(for: .parakeet)
         return try await parakeetStore.transcribe(recordingId: UUID(), audioURL: audioURL, locale: locale, variant: variant)
     }
+
+    /// Transcribes a keyboard warm-session dictation with Cohere Nano (English), admitted exactly
+    /// like Parakeet's: it fails fast while anything else uses a model, unloads every other model
+    /// first, and never substitutes another engine. The runtime loads from the App Group at the
+    /// first dictation (when there is room) and stays for the next ones. Returns the raw text.
+    func transcribeWarmDictationWithCohereNano(audioURL: URL) async throws -> String {
+        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil,
+              !isDownloadingAnyModel, !isWarmDictationRunning else {
+            throw WarmDictationError.libraryBusy
+        }
+        guard let installed = CohereNanoModelStore.installed() else {
+            isCohereNanoInstalled = false
+            cohereNanoRuntime = nil
+            throw WarmDictationError.cohereNanoNotInstalled
+        }
+        activeWarmDictations += 1
+        defer {
+            activeWarmDictations -= 1
+            if activeWarmDictations == 0, drainDeferredForWarmDictation {
+                drainDeferredForWarmDictation = false
+                scheduleDrain()
+            }
+        }
+        await prepareMemory(for: .cohereNano)
+        let runtime: CohereNanoRuntime
+        if let cached = cohereNanoRuntime {
+            runtime = cached
+        } else {
+            guard CohereNanoKeyboardPolicy.hasRoomToLoadInApp(available: CohereNanoModelStore.availableMemory) else {
+                log.warning("Cohere Nano not loaded for dictation: \(CohereNanoModelStore.availableMemory >> 20) MB available")
+                throw WarmDictationError.cohereNanoShortOfMemory
+            }
+            let started = Date()
+            runtime = try await Task.detached(priority: .userInitiated) {
+                try CohereNanoRuntime(installed: installed)
+            }.value
+            cohereNanoRuntime = runtime
+            log.info(String(format: "Cohere Nano loaded for dictation in %.1f s", Date().timeIntervalSince(started)))
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            try runtime.transcribe(audioURL: audioURL)
+        }.value
+    }
+
+    /// Downloads Cohere Nano into the App Group (verified, unpacked, compiled for the Neural
+    /// Engine, then marked complete), for the keyboard and the warm session. Like the other model
+    /// downloads on iPhone, never beside a transcription, speaker identification, or dictation.
+    func downloadCohereNanoModel() async {
+        guard !isDownloadingAnyModel else { return }
+        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
+            cohereNanoDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
+            return
+        }
+        cohereNanoDownloadError = nil
+        isDownloadingCohereNano = true
+        cohereNanoDownloadProgress = 0
+        isPreparingCohereNano = false
+        defer {
+            isDownloadingCohereNano = false
+            cohereNanoDownloadProgress = 0
+            isPreparingCohereNano = false
+            // Jobs wait while a Settings download runs (iPhone); resume the queue now.
+            scheduleDrain()
+        }
+        // Compiling the encoder takes memory: nothing else stays loaded beside it.
+        await prepareMemory(for: .cohereNano)
+        let onProgress: @Sendable (Double) -> Void = { [weak self] share in
+            Task { @MainActor [weak self] in
+                guard let self, self.isDownloadingCohereNano, !self.isPreparingCohereNano else { return }
+                self.cohereNanoDownloadProgress = max(self.cohereNanoDownloadProgress, share)
+            }
+        }
+        let onPreparing: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isDownloadingCohereNano else { return }
+                self.isPreparingCohereNano = true
+            }
+        }
+        do {
+            _ = try await Task.detached(priority: .utility) {
+                try await CohereNanoInstaller.install(progress: onProgress, preparing: onPreparing)
+            }.value
+            // The keyboard may try a load it set aside, with this copy.
+            CohereNanoModelStore.keyboardLoadGuard()?.forget()
+            log.info("Cohere Nano installed in the App Group")
+        } catch {
+            let isNetwork = error is URLError || {
+                if case CohereNanoInstaller.InstallError.badStatus = error { return true }
+                return false
+            }()
+            cohereNanoDownloadError = isNetwork
+                ? "Cohere Nano didn't download. Check your connection and try again."
+                : error.localizedDescription
+            log.error("Cohere Nano download failed: \(error)")
+        }
+        isCohereNanoInstalled = CohereNanoModelStore.isInstalled()
+        cohereNanoRuntime = nil
+    }
     #endif
 
     var isAppleSpeechSupportedOnDevice: Bool {
@@ -306,6 +425,10 @@ final class TranscriptionCoordinator: ObservableObject {
         #if os(macOS)
         installedCohereVariants = await cohereStore.installedVariants()
         cohereInstalledBackends = await cohereStore.installedBackends()
+        #endif
+        #if os(iOS)
+        isCohereNanoInstalled = CohereNanoModelStore.isInstalled()
+        cohereNanoRuntime = nil
         #endif
         await refreshEnhancementModelState()
 
@@ -365,6 +488,9 @@ final class TranscriptionCoordinator: ObservableObject {
     var isDownloadingAnyModel: Bool {
         #if os(macOS)
         if downloadingCohereVariant != nil { return true }
+        #endif
+        #if os(iOS)
+        if isDownloadingCohereNano { return true }
         #endif
         return downloadingWhisperVariant != nil
             || downloadingParakeetVariant != nil
@@ -622,6 +748,10 @@ final class TranscriptionCoordinator: ObservableObject {
         #if os(macOS)
         await cohereStore.unloadCachedRunner()
         #endif
+        #if os(iOS)
+        // A dictation transcribing now keeps its own reference until it finishes.
+        cohereNanoRuntime = nil
+        #endif
         await denoiseService.unloadCachedManager()
         await diarizerService.unloadCachedModels()
     }
@@ -632,6 +762,7 @@ final class TranscriptionCoordinator: ObservableObject {
         #if os(iOS)
         if slot != .whisper { await modelStore.unloadCachedPipeline() }
         if slot != .parakeet { await parakeetStore.unloadCachedManager() }
+        if slot != .cohereNano { cohereNanoRuntime = nil }
         if slot != .denoiser { await denoiseService.unloadCachedManager() }
         if slot != .diarizer { await diarizerService.unloadCachedModels() }
         #endif

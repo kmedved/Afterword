@@ -137,12 +137,16 @@ final class KeyboardViewController: UIInputViewController {
         Task { [weak self] in
             let readiness = await KeyboardSpeechEngine.readiness()
             guard let self else { return }
-            // Parakeet in the keyboard takes the dictation without Apple Speech's model.
+            // Parakeet or Cohere Nano in the keyboard takes the dictation without Apple Speech's model.
             let parakeetCanTake = self.preferences.warmEngine == .parakeet
                 && KeyboardParakeet.shared.isInstalled(self.preferences.parakeetVariant)
-            self.speechAssets = readiness == .installed || parakeetCanTake ? .ready : .unavailable
-            KeyboardDiagnostics.log.info("route: apple speech \(readiness), parakeet can take \(parakeetCanTake)")
-            if readiness != .installed {
+            let cohereNanoCanTake = self.preferences.warmEngine == .cohereNano && KeyboardCohereNano.shared.canTake()
+            self.speechAssets = readiness == .installed || parakeetCanTake || cohereNanoCanTake ? .ready : .unavailable
+            KeyboardDiagnostics.log.info(
+                "route: apple speech \(readiness), parakeet can take \(parakeetCanTake), cohere-nano can take \(cohereNanoCanTake)"
+            )
+            // Only when nothing in the keyboard can transcribe does a dictation go to Afterword.
+            if self.speechAssets == .unavailable {
                 self.inKeyboardUnavailable = true
                 self.syncDictation()
             }
@@ -172,10 +176,10 @@ final class KeyboardViewController: UIInputViewController {
         #if AFTERWORD_BENCH
         KeyboardBench.runIfRequested { [weak self] marker in self?.textDocumentProxy.insertText(marker) }
         #endif
-        // After the first frame and the keyboard's own launch work: Parakeet loads off the main
-        // thread when it's the engine and fits (`KeyboardParakeet`).
+        // After the first frame and the keyboard's own launch work: Parakeet or Cohere Nano loads
+        // off the main thread when it's the engine and fits (`KeyboardParakeet`, `KeyboardCohereNano`).
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.warmUpParakeet()
+            self?.warmUpEngine()
         }
         // UIKit invokes this completion on com.apple.TextInput.lexicon-request (not main);
         // building the closure in a nonisolated helper prevents Swift 6's @MainActor thunk
@@ -231,16 +235,25 @@ final class KeyboardViewController: UIInputViewController {
         host?.handleMemoryWarning()
         localDictation?.handleMemoryWarning()
         KeyboardParakeet.shared.handleMemoryWarning()
+        KeyboardCohereNano.shared.handleMemoryWarning()
         KeyboardDiagnostics.log.warning("memory warning \(KeyboardParakeet.memory())")
     }
 
-    private func warmUpParakeet() {
+    /// Loads the chosen in-keyboard engine (loading one unloads the other). Cohere Nano, the
+    /// heavier model, also goes when another engine is chosen.
+    private func warmUpEngine() {
         #if AFTERWORD_BENCH
         guard !KeyboardBench.isActive else { return }
         #endif
-        guard isShown, #available(iOS 26.0, *), hasFullAccess, preferences.captureMode == .automatic,
-              preferences.warmEngine == .parakeet else { return }
-        KeyboardParakeet.shared.warmUp(variant: preferences.parakeetVariant, memoryWarned: memoryWarned)
+        guard isShown, #available(iOS 26.0, *), hasFullAccess, preferences.captureMode == .automatic else { return }
+        switch preferences.warmEngine {
+        case .parakeet:
+            KeyboardParakeet.shared.warmUp(variant: preferences.parakeetVariant, memoryWarned: memoryWarned)
+        case .cohereNano:
+            KeyboardCohereNano.shared.warmUp(memoryWarned: memoryWarned)
+        case .appleSpeech:
+            KeyboardCohereNano.shared.releaseIfUnused()
+        }
     }
 
     override func viewWillLayoutSubviews() {

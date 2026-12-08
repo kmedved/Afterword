@@ -52,10 +52,12 @@ public enum WarmSessionDuration: String, Codable, CaseIterable, Sendable, Identi
 }
 
 /// Which speech engine keyboard dictation transcribes with, in the keyboard itself or in the
-/// containing app's warm session. Parakeet uses `KeyboardPreferences.parakeetVariant`.
+/// containing app's warm session. Parakeet uses `KeyboardPreferences.parakeetVariant`; Cohere
+/// Nano is one pinned model (`CohereNanoKeyboardPolicy`), offered on iPhones with 8 GB or more.
 public enum WarmSessionEngine: String, Codable, CaseIterable, Sendable, Identifiable {
     case appleSpeech
     case parakeet
+    case cohereNano
 
     public var id: String { rawValue }
 
@@ -63,6 +65,7 @@ public enum WarmSessionEngine: String, Codable, CaseIterable, Sendable, Identifi
         switch self {
         case .appleSpeech: "Apple Speech"
         case .parakeet: "Parakeet"
+        case .cohereNano: "Cohere Nano"
         }
     }
 }

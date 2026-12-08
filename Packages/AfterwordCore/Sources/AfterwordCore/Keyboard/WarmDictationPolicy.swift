@@ -13,6 +13,7 @@ public enum WarmDictationPolicy {
 
     public static let appleSpeechNeedsIOS26Message = "Apple Speech dictation needs iOS 26; choose Parakeet in Keyboard Settings"
     public static let parakeetMissingMessage = "Download a Parakeet model in Settings first"
+    public static let cohereNanoMissingMessage = "Download Cohere Nano in Keyboard Settings first"
     public static let microphoneDeniedMessage = "Turn on Microphone for Afterword in Settings"
 
     /// Why the chosen engine can't transcribe a dictation now, checked before the microphone opens.
@@ -21,13 +22,16 @@ public enum WarmDictationPolicy {
         _ engine: WarmSessionEngine,
         supportsAppleSpeech: Bool,
         parakeetVariant: String,
-        installedParakeetVariants: Set<String>
+        installedParakeetVariants: Set<String>,
+        cohereNanoInstalled: Bool = false
     ) -> String? {
         switch engine {
         case .appleSpeech:
             supportsAppleSpeech ? nil : appleSpeechNeedsIOS26Message
         case .parakeet:
             installedParakeetVariants.contains(parakeetVariant) ? nil : parakeetMissingMessage
+        case .cohereNano:
+            cohereNanoInstalled ? nil : cohereNanoMissingMessage
         }
     }
 

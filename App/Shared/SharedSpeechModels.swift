@@ -7,16 +7,25 @@ import Foundation
 /// own Application Support, which the keyboard can't read; `moveLegacyParakeetModels` moves them
 /// once, never downloading them again.
 enum SharedSpeechModels {
-    /// `Library/Application Support/models/parakeet` in the App Group, beside the typing model
-    /// (devicectl can list `Library` inside a group container, not its root). Nil without an App
-    /// Group (an unsigned Simulator build).
-    static var parakeetRoot: URL? {
+    /// `Library/Application Support/models` in the App Group, beside the typing model (devicectl
+    /// can list `Library` inside a group container, not its root). Nil without an App Group (an
+    /// unsigned Simulator build).
+    static var modelsRoot: URL? {
         guard let group = KeyboardBridge.appGroupIdentifier(),
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
             return nil
         }
-        return container
-            .appendingPathComponent("Library/Application Support/models/parakeet", isDirectory: true)
+        return container.appendingPathComponent("Library/Application Support/models", isDirectory: true)
+    }
+
+    /// `models/parakeet`: FluidAudio's model folders.
+    static var parakeetRoot: URL? {
+        modelsRoot?.appendingPathComponent("parakeet", isDirectory: true)
+    }
+
+    /// `models/cohere-nano-v1`: Cohere Transcribe 2.0 Nano, compiled (`CohereNanoModelStore`).
+    static var cohereNanoDirectory: URL? {
+        modelsRoot?.appendingPathComponent(CohereNanoModelStore.folderName, isDirectory: true)
     }
 
     /// Moves each model folder from the app's old `legacyRoot` into `sharedRoot`, unless one is

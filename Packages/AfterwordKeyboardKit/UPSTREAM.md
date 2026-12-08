@@ -74,3 +74,24 @@ After it runs:
 2. Build and test the package on an iPhone 17 simulator. To run the model-backed tests, pass
    `TEST_RUNNER_HEX_TYPING_LM_ZIP=<HexTypingLM-38M-v1-fp16.zip>`.
 3. Update the commit above.
+
+## Cohere Nano dictation (outside this package)
+
+Hex's in-keyboard **Cohere Transcribe 2.0 Nano** engine is ported into the app, not this
+package, from Hex `dev` at `7736c0df` (2026-12-08). `scripts/sync-hex-keyboard.py` doesn't cover
+it; merge upstream changes by hand.
+
+| Hex | Afterword |
+| --- | --- |
+| `HEXShared/CohereNanoModelStore.swift` | `App/Shared/CohereNano/CohereNanoModelStore.swift` |
+| `HEXShared/CohereNanoRuntime.swift` | `App/Shared/CohereNano/CohereNanoRuntime.swift` |
+| `HEXShared/CohereNanoFrontend.swift` | `App/Shared/CohereNano/CohereNanoFrontend.swift` |
+| `HEXKeyboard/KeyboardCohereNano.swift` | `App/Keyboard/KeyboardCohereNano.swift` |
+| `HEXMobile/CohereNanoInstaller.swift` | `App/iPhone/CohereNanoInstaller.swift` (unzips with `Support/ModelZipArchive.swift`) |
+| `HEXMobile/CohereNanoDownload.swift`, `CohereNanoTranscriber.swift` | `TranscriptionCoordinator` (download state, warm-session transcription) |
+| `HEXShared/ParakeetLoadGuard.swift` | `KeyboardModelLoadGuard` in AfterwordCore |
+
+Left out on purpose: the Labs switch and keyboard-state notes, the 13 other languages and
+auto-detection (Afterword dictates English, prompt token `<|en|>` 62), CJK chunk joining, the
+Wi-Fi-only automatic download and its mobile-data prompt, Remove, the app's compile record and
+load guard, and the debug URL and folder overrides.

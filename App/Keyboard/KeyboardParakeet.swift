@@ -12,6 +12,7 @@ import Foundation
 /// an iPhone 17 Pro, upstream); dictation never waits for it: until the model is ready, or when
 /// the keyboard's memory can't hold it (`KeyboardParakeetBudget`), `transcribe` says why and the
 /// dictation goes to Apple Speech, which the diagnostics log and the dictation's engine name show.
+/// Loading it unloads Cohere Nano first (`KeyboardCohereNano`): the keyboard never holds both.
 @MainActor
 final class KeyboardParakeet {
     static let shared = KeyboardParakeet()
@@ -54,6 +55,14 @@ final class KeyboardParakeet {
         return nil
     }
 
+    /// Loaded, or loading: what `KeyboardCohereNano` unloads before it loads its own model.
+    var isHoldingModel: Bool {
+        switch state {
+        case .loading, .ready: true
+        case .idle, .unavailable: loadTask != nil
+        }
+    }
+
     /// Whether `variant` is downloaded and marked complete in the App Group (no load).
     func isInstalled(_ variant: String) -> Bool {
         store?.isMarkedComplete(variant: variant) ?? false
@@ -84,7 +93,13 @@ final class KeyboardParakeet {
         KeyboardDiagnostics.log.info("parakeet: loading \(variant) \(memory)")
         let started = Date()
         loadTask = Task { [weak self] in
+            // Never beside Cohere Nano: it goes before this model loads. (A load already
+            // cancelled skips this, so two loads never wait on each other.)
+            if !Task.isCancelled, KeyboardCohereNano.shared.isHoldingModel {
+                await KeyboardCohereNano.shared.unload()
+            }
             do {
+                try Task.checkCancellation()
                 try await store.loadInstalledForDictation(variant: variant, compute: .neuralEngine)
                 let after = Self.memory()
                 guard let self, !Task.isCancelled, self.memoryWarnedAt.map({ $0 < started }) ?? true else {
@@ -187,12 +202,15 @@ final class KeyboardParakeet {
         }
     }
 
-    /// Unloads the model and waits for it to go (the bench, between engines).
+    /// Unloads the model and waits for it to go, a load under way included (the bench between
+    /// engines, and Cohere Nano before it loads).
     func unload() async {
-        loadTask?.cancel()
+        let inFlight = loadTask
+        inFlight?.cancel()
         loadTask = nil
         state = .idle
         guard let store else { return }
+        await inFlight?.value
         _ = await store.unloadDictationModel()
         KeyboardDiagnostics.log.info("parakeet: unloaded \(Self.memory())")
     }

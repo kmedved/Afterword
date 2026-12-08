@@ -1,13 +1,14 @@
 import Foundation
 import zlib
 
-/// Safe zip archive unpacker for downloaded model releases (the neural typing model's zip).
-/// Adapted from Hex's `CleanupV3Archive` (MIT, anomalyco/hex; see THIRD_PARTY_NOTICES.md).
+/// Safe zip archive unpacker for downloaded model releases (the neural typing model's zip, and
+/// the app's Cohere Nano speech model). Adapted from Hex's `CleanupV3Archive` (MIT,
+/// anomalyco/hex; see THIRD_PARTY_NOTICES.md).
 ///
 /// Reads the central directory directly without shelling out or importing external dependencies.
 /// Rejects path traversal, entries outside `root`, symlinks, encrypted entries, multi-disk/zip64
 /// archives, declared-size mismatches, total-byte/entry-count bombs, overwrites, and CRC-32 errors.
-enum ModelZipArchive {
+public enum ModelZipArchive {
     static let localHeader: UInt32 = 0x0403_4b50
     static let centralHeader: UInt32 = 0x0201_4b50
     static let endOfCentral: UInt32 = 0x0605_4b50
@@ -23,9 +24,14 @@ enum ModelZipArchive {
     static let regularFileMode: UInt32 = 0o100_000
     static let directoryMode: UInt32 = 0o040_000
 
-    struct Limits: Equatable, Sendable {
+    public struct Limits: Equatable, Sendable {
         let entries: Int
         let bytes: UInt64
+
+        public init(entries: Int, bytes: UInt64) {
+            self.entries = entries
+            self.bytes = bytes
+        }
     }
 
     enum ArchiveError: Error, Equatable, LocalizedError {
@@ -60,7 +66,7 @@ enum ModelZipArchive {
 
     /// As above for an archive with several things at its top level (the typing model's):
     /// every entry must be one of `roots` or inside one, and anything else fails the whole.
-    static func unpack(
+    public static func unpack(
         archive: URL,
         destination: URL,
         roots: [String],

@@ -4,10 +4,11 @@ import SwiftUI
 import UIKit
 
 /// Bench builds only (`AFTERWORD_BENCH`). Launched with `AFTERWORD_BENCH_HOST=1` by
-/// `scripts/keyboard-bench`, Afterword downloads the Parakeet models the waiting
-/// `bench/command.json` names into the App Group (the keyboard's shared models), makes sure
-/// Apple Speech's English model is installed, writes what it found to `bench/host-<run>.json`,
-/// and focuses a text field, so the Afterword keyboard opens and runs the bench (`KeyboardBench`).
+/// `scripts/keyboard-bench`, Afterword downloads the Parakeet models and Cohere Nano
+/// (`cohere-nano`) the waiting `bench/command.json` names into the App Group (the keyboard's
+/// shared models), makes sure Apple Speech's English model is installed, writes what it found to
+/// `bench/host-<run>.json`, and focuses a text field, so the Afterword keyboard opens and runs the
+/// bench (`KeyboardBench`).
 enum KeyboardBenchHost {
     static var isRequested: Bool {
         ProcessInfo.processInfo.environment["AFTERWORD_BENCH_HOST"] == "1"
@@ -70,6 +71,19 @@ struct KeyboardBenchHostView: View {
             }
         } else {
             models["*"] = "no App Group"
+        }
+        if command.engines.contains("cohere-nano") {
+            status = "Downloading Cohere Nano"
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try await CohereNanoInstaller.install()
+                }.value
+                // A keyboard that set a load aside in an earlier run tries this copy.
+                CohereNanoModelStore.keyboardLoadGuard()?.forget()
+                models["cohere-nano"] = CohereNanoModelStore.isInstalled() ? "installed" : "not marked complete"
+            } catch {
+                models["cohere-nano"] = "download failed: \(error.localizedDescription)"
+            }
         }
         report["models"] = models
         if #available(iOS 26.0, *), command.engines.contains("apple-speech") {
