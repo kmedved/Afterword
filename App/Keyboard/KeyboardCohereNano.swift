@@ -47,6 +47,10 @@ final class KeyboardCohereNano {
     private var loadTask: Task<Void, Never>?
     /// Why the model isn't tried again in this process (it didn't load, or not on the Neural Engine).
     private var setAside: String?
+    /// The model folder this process already saw run on the Neural Engine: a reload of the same
+    /// files (after a memory warning or an engine switch) runs there too, and skips the plan check
+    /// its hidden memory rise would otherwise need (12.5 s on an iPhone Duo).
+    private var verifiedDirectory: URL?
     private var notedLaunch = false
     private var memoryWarnedAt: Date?
     private var isTranscribing = false
@@ -146,7 +150,7 @@ final class KeyboardCohereNano {
                 var runtime: CohereNanoRuntime? = try await Self.load(installed)
                 // A cancel (a memory warning, another engine) already settled the state.
                 guard let self, !Task.isCancelled else { return }
-                let verdict: CohereNanoKeyboardPolicy.LoadVerdict = precheckedPlan == true
+                let verdict: CohereNanoKeyboardPolicy.LoadVerdict = precheckedPlan == true || self.verifiedDirectory == installed.directory
                     ? .onNeuralEngine
                     : CohereNanoKeyboardPolicy.loadVerdict(neuralBefore: neuralBefore, neuralAfter: Self.memory().neural)
                 switch verdict {
@@ -165,6 +169,7 @@ final class KeyboardCohereNano {
                 }
                 guard let runtime else { return }
                 finishedOK = true
+                self.verifiedDirectory = installed.directory
                 self.finishLoad(Loaded(directory: installed.directory, runtime: runtime), started: started, neuralBefore: neuralBefore)
             } catch {
                 guard let self, !Task.isCancelled else { return }

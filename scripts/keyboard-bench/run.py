@@ -59,14 +59,15 @@ def device_udid(requested):
     return matches[0]
 
 
-def build(derived):
-    log = derived.parent / "build.log"
-    print(f"Building the bench app (log: {log})", flush=True)
+def build(derived, bench=True):
+    log = derived.parent / ("build.log" if bench else "build-plain.log")
+    print(f"Building the {'bench' if bench else 'everyday'} app (log: {log})", flush=True)
+    flags = ["SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) AFTERWORD_BENCH"] if bench else []
     with log.open("w") as out:
         result = subprocess.run(
             ["xcodebuild", "-project", str(ROOT / "Afterword.xcodeproj"), "-scheme", "Afterword-iPhone",
              "-configuration", "Release", "-destination", "generic/platform=iOS", "-derivedDataPath", str(derived),
-             "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) AFTERWORD_BENCH", "build"],
+             *flags, "build"],
             stdout=out, stderr=subprocess.STDOUT, timeout=1800)
     if result.returncode != 0:
         tail = log.read_text().splitlines()[-40:]
@@ -176,6 +177,25 @@ def launch_host(udid, wait_for_unlock=1800):
         time.sleep(15)
 
 
+def maintain(args):
+    """Pushes a maintenance command to the installed bench build and waits for its report."""
+    udid = device_udid(args.device)
+    run_id = "maintenance-" + time.strftime("%Y%m%d-%H%M%S")
+    with tempfile.TemporaryDirectory(prefix="afterword-bench-push-") as push_name:
+        command_file = Path(push_name) / "command.json"
+        command_file.write_text(json.dumps({"run": run_id, "engines": [], "fixtures": [],
+                                            "maintenance": json.loads(args.maintenance)}))
+        devicectl_copy_to(udid, command_file, f"{BENCH}/command.json")
+        launch_host(udid)
+        report = Path(push_name) / "report.json"
+        for _ in range(60):
+            time.sleep(3)
+            if devicectl_copy_from(udid, f"Library/Application Support/bench-maintenance-{run_id}.json", report):
+                print(report.read_text())
+                return
+    raise SystemExit("The bench host didn't report back.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--device", default="duo", help="duo, 17, or a UDID")
@@ -188,7 +208,23 @@ def main():
     parser.add_argument("--skip-install", action="store_true")
     parser.add_argument("--timeout", type=int, default=3600, help="seconds for the whole run")
     parser.add_argument("--stall", type=int, default=300, help="seconds without progress before relaunching")
+    parser.add_argument("--install-plain", action="store_true",
+                        help="build and install the everyday app (no bench code) and stop")
+    parser.add_argument("--maintenance", help="instead of a bench, a JSON object for the bench host: "
+                        '{"removeModels": [...], "removeBench": true, "warmEngine": "cohereNano", "parakeetVariant": "..."}')
     args = parser.parse_args()
+    if args.maintenance:
+        return maintain(args)
+    if args.install_plain:
+        udid = device_udid(args.device)
+        staging = Path(tempfile.mkdtemp(prefix="afterword-plain-install-"))
+        app = build(CACHE / "DerivedData-plain", bench=False)
+        signed = sign_for_device(app, udid, staging)
+        print("Installing the everyday build", flush=True)
+        run("xcrun", "devicectl", "device", "install", "app", "--device", udid, str(signed), "--timeout", "300",
+            "--quiet", capture=True, timeout=600)
+        shutil.rmtree(staging, ignore_errors=True)
+        return print("Installed.")
 
     udid = device_udid(args.device)
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]

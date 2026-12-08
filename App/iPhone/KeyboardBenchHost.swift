@@ -46,6 +46,56 @@ struct KeyboardBenchHostView: View {
     private struct Command: Decodable {
         let run: String
         let engines: [String]
+        /// Instead of a bench: tidy up after one (`run.py --maintenance`).
+        let maintenance: Maintenance?
+    }
+
+    /// Removes Parakeet models a bench downloaded and the bench's own files, and sets keyboard
+    /// dictation's engine, through the same code Settings uses. Reports to
+    /// `Library/Application Support/bench-maintenance-<run>.json` (the bench folder goes).
+    private struct Maintenance: Decodable {
+        let removeModels: [String]?
+        let removeBench: Bool?
+        let warmEngine: WarmSessionEngine?
+        let parakeetVariant: String?
+    }
+
+    private func maintain(_ maintenance: Maintenance, run: String, root: URL) async {
+        var report: [String: Any] = ["run": run]
+        if let shared = SharedSpeechModels.parakeetRoot {
+            let models = ParakeetModelStore(modelsRootURL: shared, log: store.log)
+            var removed: [String: String] = [:]
+            for variant in maintenance.removeModels ?? [] {
+                status = "Removing \(variant)"
+                do {
+                    try await models.removeModel(variant: variant)
+                    removed[variant] = "removed"
+                } catch {
+                    removed[variant] = "not removed: \(error.localizedDescription)"
+                }
+            }
+            report["models"] = removed
+            report["remaining"] = Array(await models.installedVariants()).sorted()
+        }
+        if maintenance.warmEngine != nil || maintenance.parakeetVariant != nil,
+           let bridge = store.dictationSession?.bridge ?? KeyboardBridge.shared() {
+            let stored = bridge.updatePreferences { preferences in
+                if let engine = maintenance.warmEngine { preferences.warmEngine = engine }
+                if let variant = maintenance.parakeetVariant { preferences.parakeetVariant = variant }
+            }
+            KeyboardBridgeSignal.preferences.post()
+            report["warmEngine"] = stored.warmEngine.rawValue
+            report["parakeetVariant"] = stored.parakeetVariant
+        }
+        if maintenance.removeBench == true {
+            try? FileManager.default.removeItem(at: root)
+            report["bench"] = FileManager.default.fileExists(atPath: root.path) ? "not removed" : "removed"
+        }
+        if let json = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+            try? json.write(to: root.deletingLastPathComponent().appendingPathComponent("bench-maintenance-\(run).json"), options: .atomic)
+        }
+        await store.transcription?.refreshEngines()
+        status = "Maintenance \(run) done"
     }
 
     private func prepare() async {
@@ -54,6 +104,10 @@ struct KeyboardBenchHostView: View {
               let data = try? Data(contentsOf: root.appendingPathComponent("command.json")),
               let command = try? JSONDecoder().decode(Command.self, from: data) else {
             status = "No bench command in the App Group"
+            return
+        }
+        if let maintenance = command.maintenance {
+            await maintain(maintenance, run: command.run, root: root)
             return
         }
         var report: [String: Any] = ["run": command.run]
