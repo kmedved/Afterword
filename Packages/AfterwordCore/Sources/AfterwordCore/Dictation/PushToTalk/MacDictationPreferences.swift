@@ -204,10 +204,16 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         }
     }
 
+    /// Whether text bound for this app goes on one line. A safety rule, not a style: it holds even
+    /// with `perAppProfiles` off (a newline pasted into a terminal could run a command).
+    public func flattensNewlines(forBundleID bundleID: String?) -> Bool {
+        appProfiles.profile(forBundleID: bundleID)?.flattensNewlines ?? false
+    }
+
     public func resolvedProfile(forBundleID bundleID: String?) -> ResolvedProfile {
         var options = formatterOptions
         guard perAppProfiles, let profile = appProfiles.profile(forBundleID: bundleID) else {
-            return ResolvedProfile(style: style, options: options, flattensNewlines: false)
+            return ResolvedProfile(style: style, options: options, flattensNewlines: flattensNewlines(forBundleID: bundleID))
         }
         if let endsWithPeriod = profile.endsWithPeriod {
             options.endsWithPeriod = endsWithPeriod

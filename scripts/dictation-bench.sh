@@ -1,8 +1,11 @@
 #!/bin/zsh
-# G1 latency bench for Mac push-to-talk. Replays each fixture through the real capture path
-# (DEBUG fixture source → adaptive tail → recognition session → pipeline → paste write), and
-# reports key-up → paste-posted and capture-end → paste-posted per clip length, pooled over
-# voices. No microphone, no insertion into any app, nothing added to the library (--seed-demo).
+# G1 latency bench for Mac push-to-talk (component latency). Replays each fixture through the
+# real capture path (DEBUG fixture source → adaptive tail → recognition session → pipeline →
+# paste payload written to a private pasteboard and ⌘V built), and reports key-up → paste and
+# capture-end → paste per clip length, pooled over voices. The production focus check and the
+# event post (a few ms) are measured live by the app's own stage timings. No microphone, no
+# insertion into any app, nothing added to the library (--seed-demo), and no transcript text in
+# the log (character counts only). A run with empty output fails the gate.
 #
 #   scripts/dictation-bench.sh <Debug Afterword-Mac binary> [runs-per-voice=10] [--contend]
 #
@@ -57,4 +60,4 @@ for len in 02s 08s 15s 30s; do
   done
 done
 echo "Adaptive tail (ms: count): $(grep -oE 'adaptive tail [0-9]+ ms' "$log" | awk '{print $3}' | sort -n | uniq -c | awk '{printf "%s:%s ", $2, $1}')"
-if grep -qE "\[FAIL\]|Fatal error|crashed" "$log"; then echo "Errors in $log"; fi
+if grep -qE "\[FAIL\]|Fatal error|crashed|EMPTY" "$log"; then echo "Errors or empty runs in $log"; fi

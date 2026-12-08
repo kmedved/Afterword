@@ -17,7 +17,14 @@ Hex, and Superwhisper ([V2_DICTATION_ROADMAP.md](V2_DICTATION_ROADMAP.md)).
 - **One hotkey owner per Mac.** `flock` on `~/Library/Application Support/Afterword/Dictation/hotkey.lock`;
   a second running Afterword (e.g. a Debug build beside `/Applications/Afterword.app`) shows
   "Dictation is owned by another running Afterword" instead of double-pasting.
-- **Never presses Return, never appends a newline.** Terminals get newlines flattened to spaces.
+- **Never presses Return, never appends a newline.** Terminals get newlines flattened to spaces —
+  a safety rule that holds even with per-app styles off, and for Paste Last into a terminal too.
+- **Only the owner writes.** History and latency stats are written only by the copy holding the
+  hotkey lock; a copy that takes over re-reads them first, and the old owner hands over only after
+  its pending writes land. Turning dictation off (or losing ownership) voids every dictation still
+  finishing: it can no longer insert or save.
+- **Models are released, not yanked.** Settings → Remove asks dictation to release the model first
+  and is refused while a dictation session is using it.
 
 ## Pipeline
 
@@ -86,7 +93,9 @@ logged as a one-line summary (never the text).
 
 ### Phase 1 — v2.1 push-to-talk (this build). Done when **G1** passes; every line must be rerunnable.
 
-- **Latency.** Fixture bench (`--verify-dictation`, DEBUG) over 2 s, 8 s, 15 s and 30 s clips
+- **Latency.** Fixture bench (`--verify-dictation`, DEBUG; *component* latency: release → adaptive
+  tail → recognition → pipeline → paste payload written and ⌘V built, transcripts never logged,
+  an empty result fails) over 2 s, 8 s, 15 s and 30 s clips
   generated with `say` in a few voices, ≥ 30 runs each, idle and with a library transcription
   running on the same Mac (this M5 Max is the daily machine; contention is normal). Report key-up →
   paste-posted and capture-end → paste-posted. **Pass:** p95 key-up → paste-posted < 300 ms for all
@@ -158,6 +167,19 @@ xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'plat
 say -v Samantha -o /tmp/dictation-8s.aiff "…" && afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/dictation-8s.aiff /tmp/dictation-8s.wav
 <Debug app>/Contents/MacOS/Afterword --verify-dictation /tmp/dictation-8s.wav --runs 30
 
-# Cross-app matrix (signed Debug build): the microphone reads a fixture instead
-AFTERWORD_DICTATION_FIXTURE=/tmp/dictation-8s.wav <signed Debug app>/Contents/MacOS/Afterword
+# Cross-app matrix (signed Debug build with Accessibility): the microphone reads a fixture, and
+# the helper makes Afterword press its own hotkey (real HID events through the event tap)
+open -n --env AFTERWORD_DICTATION_FIXTURE=/tmp/afterword-dictation-fixtures/dictation-02s-samantha.wav <signed Debug>/Afterword-Mac.app
+swift scripts/dictation-matrix.swift clipboard-set
+swift scripts/dictation-matrix.swift trigger 2900
+swift scripts/dictation-matrix.swift clipboard-check
+
+# Robustness checks without Accessibility (signed Debug, AFTERWORD_DICTATION_DEBUG_HOOKS=1):
+swift scripts/dictation-matrix.swift command cycle count=100 holdMs=40   # then:
+swift scripts/dictation-mic-probe.swift <Afterword pid>                    # input must be stopped
+swift scripts/dictation-matrix.swift command set parakeetVariant=parakeet-ultra   # not installed → HUD error
+swift scripts/dictation-matrix.swift secure-input 6                       # logged on/off
+swift scripts/dictation-matrix.swift lock-hold 20                         # Afterword waits, then takes over
 ```
+Production end-to-end latency (focus check and real ⌘V post included) is recorded per dictation in
+the app's stage timings and summarized in Settings → Dictation → Performance.

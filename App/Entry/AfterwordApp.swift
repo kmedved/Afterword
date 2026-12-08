@@ -505,6 +505,7 @@ private enum MacEngineVerifier {
         // G1: key-up → paste posted (tail + finish + pipeline + paste) and capture end → paste posted.
         var keyUpToPasteTimes: [Int] = []
         var captureEndToPasteTimes: [Int] = []
+        var emptyRuns = 0
         var pipelinePreferences = MacDictationPreferences()
         pipelinePreferences.engine = engine
         pipelinePreferences.parakeetVariant = parakeetVariant
@@ -585,8 +586,12 @@ private enum MacEngineVerifier {
             let pastePosted = ContinuousClock.now
             let keyUpToPaste = MacDictationTranscriber.milliseconds(pastePosted - keyUp)
             let captureEndToPaste = MacDictationTranscriber.milliseconds(pastePosted - captureEnd)
-            keyUpToPasteTimes.append(keyUpToPaste)
-            captureEndToPasteTimes.append(captureEndToPaste)
+            if output.insertionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                emptyRuns += 1
+            } else {
+                keyUpToPasteTimes.append(keyUpToPaste)
+                captureEndToPasteTimes.append(captureEndToPaste)
+            }
             let partials = await partialCount.value
 
             var detail = "partials \(partials)"
@@ -598,12 +603,14 @@ private enum MacEngineVerifier {
                     + "phrase decode avg \(phraseAverage) ms max \(stats.phraseDecodeMs.max() ?? 0) ms, \(detail)"
             }
             print("[Run \(run)/\(runs)] key-up→paste \(keyUpToPaste) ms, capture-end→paste \(captureEndToPaste) ms, finish \(finishMs) ms (session \(result.finishMs) ms), pipeline \(output.formatMs) ms, begin \(beginMs) ms, audio \(result.audioDurationMs) ms, \(detail)\(captureDetail)")
-            print("    \"\(result.rawText)\"")
+            // Never the transcript itself: bench logs end up on disk.
+            print("    text \(result.rawText.count) chars\(result.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? " (EMPTY — counts as a failed run)" : "")")
             fflush(nil)
         }
 
         func percentile(_ values: [Int], _ p: Double) -> Int {
             let sorted = values.sorted()
+            guard !sorted.isEmpty else { return Int.max }
             return sorted[max(0, min(sorted.count - 1, Int((p * Double(sorted.count)).rounded(.up)) - 1))]
         }
         func summary(_ values: [Int]) -> String {
@@ -611,7 +618,11 @@ private enum MacEngineVerifier {
         }
         let mode = capture == nil ? "direct" : "via-capture"
         print("[Dictation \(label)] \(audioMs) ms audio × \(runs) runs (\(mode)): finish \(summary(finishTimes))")
-        print("[G1 \(label)] \(sourceURL.lastPathComponent) \(audioMs) ms × \(runs) (\(mode)): key-up→paste \(summary(keyUpToPasteTimes)); capture-end→paste \(summary(captureEndToPasteTimes)); gate p95 < 300 ms: \(percentile(keyUpToPasteTimes, 0.95) < 300 ? "PASS" : "FAIL")")
+        // Component latency: release → adaptive tail → recognition → pipeline → paste payload
+        // written and ⌘V built. The production focus check and event post add a few ms and are
+        // measured live by the app's own stage timings (Settings → Dictation → Performance).
+        let gatePass = emptyRuns == 0 && !keyUpToPasteTimes.isEmpty && percentile(keyUpToPasteTimes, 0.95) < 300
+        print("[G1 \(label)] \(sourceURL.lastPathComponent) \(audioMs) ms × \(runs) (\(mode), component): key-up→paste \(summary(keyUpToPasteTimes)); capture-end→paste \(summary(captureEndToPasteTimes)); empty runs \(emptyRuns); gate p95 < 300 ms: \(gatePass ? "PASS" : "FAIL")")
         await transcriber.unload()
     }
 

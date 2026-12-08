@@ -46,6 +46,34 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
         self.replacements = replacements
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case terms
+        case replacements
+    }
+
+    /// Tolerant: terms and replacements decode independently, and one unreadable replacement is
+    /// dropped instead of losing the whole dictionary.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        terms = ((try? container.decodeIfPresent([String].self, forKey: .terms)) ?? nil) ?? []
+        let lossy = ((try? container.decodeIfPresent([LossyReplacement].self, forKey: .replacements)) ?? nil) ?? []
+        replacements = lossy.compactMap(\.value)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(terms, forKey: .terms)
+        try container.encode(replacements, forKey: .replacements)
+    }
+
+    private struct LossyReplacement: Decodable {
+        let value: DictationReplacement?
+
+        init(from decoder: Decoder) throws {
+            value = try? DictationReplacement(from: decoder)
+        }
+    }
+
     public var isEmpty: Bool { cleanedTerms.isEmpty && usableReplacements.isEmpty }
 
     /// Terms trimmed, blank ones dropped, duplicates (case-insensitive) removed in order.

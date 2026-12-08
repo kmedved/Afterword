@@ -416,12 +416,15 @@ final class TranscriptionCoordinator: ObservableObject {
     }
 
     /// Called before a Parakeet model is removed, so other holders (Mac dictation's dedicated
-    /// engine) release it first.
-    var willRemoveParakeetModel: (@MainActor (String) async -> Void)?
+    /// engine) release it first. Returning false refuses the removal (a dictation is using it).
+    var willRemoveParakeetModel: (@MainActor (String) async -> Bool)?
 
     func removeParakeetModel(variant: String) async {
         parakeetDownloadError = nil
-        await willRemoveParakeetModel?(variant)
+        if let willRemove = willRemoveParakeetModel, await willRemove(variant) == false {
+            parakeetDownloadError = "Dictation is using this model right now. Try again when it finishes."
+            return
+        }
         do {
             try await parakeetStore.removeModel(variant: variant)
             installedParakeetVariants = await parakeetStore.installedVariants()

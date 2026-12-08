@@ -381,7 +381,7 @@ final class AfterwordStore: ObservableObject {
                 // Settings' Remove unloads the model from dictation first; a download (or removal)
                 // refreshes dictation's installed list and warms the selected model when it arrives.
                 coordinator.willRemoveParakeetModel = { [weak controller] variant in
-                    await controller?.modelWillBeRemoved(variant: variant)
+                    await controller?.modelWillBeRemoved(variant: variant) ?? true
                 }
                 coordinator.$installedParakeetVariants
                     .removeDuplicates()

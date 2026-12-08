@@ -45,12 +45,16 @@ actor MacDictationTranscriber {
         case appleSpeechUnavailable
         case appleSpeechModelInstalling(String)
         case unsupportedLocale(String)
+        /// Settings is removing this Parakeet variant's files.
+        case modelBeingRemoved(String)
         case failed(String)
 
         var errorDescription: String? {
             switch self {
             case .modelNotInstalled(let variant):
                 "Download the \(ParakeetModelCatalog.preset(for: variant)?.displayName ?? variant) model in Settings → Transcription"
+            case .modelBeingRemoved(let variant):
+                "\(MacDictationTranscriber.displayName(.parakeet, variant)) is being removed in Settings → Transcription"
             case .appleSpeechUnavailable: "Apple Speech isn't available on this Mac"
             case .appleSpeechModelInstalling(let locale): "Apple Speech is still installing \(locale)"
             case .unsupportedLocale(let locale): "\(locale) isn't supported by this engine"
@@ -72,6 +76,8 @@ actor MacDictationTranscriber {
     /// Where the dedicated Parakeet model runs (see `ParakeetDictationCompute`).
     private let compute: ParakeetDictationCompute
     private let decodeGate = MacDictationDecodeGate()
+    /// Live sessions' holds on Parakeet variants, and variants fenced off for removal.
+    private let ledger = MacDictationModelLedger()
     private var engineState: EngineState = .notLoaded
     /// Bumped by every warm-up/unload so a slow, superseded load can't overwrite newer state.
     private var stateGeneration = 0
@@ -145,8 +151,16 @@ actor MacDictationTranscriber {
             guard ParakeetModelCatalog.supportsLocale(locale, for: variant) else {
                 throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
             }
+            // The session holds `variant` until it finishes or is cancelled, so Settings can't
+            // remove it between phrase decodes (no new hold while a removal is fenced).
+            ledger.liftFenceIfSettled(variant, isInstalled: { parakeetStore.isInstalledForDictation(variant: variant) })
+            guard ledger.hold(variant) else {
+                throw TranscriberError.modelBeingRemoved(variant)
+            }
+            let ledger = ledger
             if parakeetLoaded != variant, parakeetLoad?.variant != variant {
                 guard parakeetStore.isInstalledForDictation(variant: variant) else {
+                    ledger.release(variant)
                     engineState = .failed(Self.displayName(.parakeet, variant), "not downloaded")
                     throw TranscriberError.modelNotInstalled(variant)
                 }
@@ -158,7 +172,7 @@ actor MacDictationTranscriber {
             let store = parakeetStore
             let gate = decodeGate
             let compute = compute
-            return MacParakeetDictationSession(variant: variant) { samples in
+            return MacParakeetDictationSession(variant: variant, onEnd: { ledger.release(variant) }) { samples in
                 do {
                     return try await gate.run {
                         try await store.transcribeDictationSamples(samples, locale: locale, variant: variant, compute: compute)
@@ -178,7 +192,40 @@ actor MacDictationTranscriber {
         }
     }
 
-    /// Frees the model (dictation turned off).
+    /// Settings wants to delete `variant`'s files. Returns false (refuse; nothing unloaded) while a
+    /// live dictation session holds the model (from `beginSession` until its `finish` returns or
+    /// `cancel` is called); otherwise fences the variant (no new session, warm-up, or load can
+    /// claim it until its files are gone, or for `MacDictationModelLedger.fenceLifetime` if the
+    /// removal never happens), unloads it, and returns true only once it is really released. An
+    /// unload that can't finish (an in-flight decode or load outlasting the timeout) returns false
+    /// and lifts the fence.
+    func releaseForRemoval(variant: String) async -> Bool {
+        guard ledger.fence(variant) else {
+            log.info("Dictation holds Parakeet '\(variant)' in a live session; not releasing it")
+            return false
+        }
+        let wasCurrent = parakeetLoaded == variant || parakeetLoad?.variant == variant
+        if parakeetLoad?.variant == variant {
+            // A cancelled load never installs its model (the store checks after loading).
+            parakeetLoad?.task.cancel()
+            parakeetLoad = nil
+        }
+        if parakeetLoaded == variant {
+            parakeetLoaded = nil
+        }
+        guard await parakeetStore.releaseDictationModel(variant: variant) else {
+            ledger.unfence(variant)
+            log.warning("Dictation could not release Parakeet '\(variant)' for removal")
+            return false
+        }
+        if wasCurrent {
+            stateGeneration += 1
+            engineState = .notLoaded
+        }
+        return true
+    }
+
+    /// Frees the model (dictation turned off, or the engine is reloading).
     func unload() async {
         stateGeneration += 1
         appleSpeechReady = nil
@@ -198,6 +245,11 @@ actor MacDictationTranscriber {
         if parakeetLoaded == variant {
             setState(.ready(name), generation)
             return
+        }
+        ledger.liftFenceIfSettled(variant, isInstalled: { parakeetStore.isInstalledForDictation(variant: variant) })
+        guard !ledger.isFenced(variant) else {
+            setState(.failed(name, "being removed"), generation)
+            throw TranscriberError.modelBeingRemoved(variant)
         }
         guard parakeetStore.isInstalledForDictation(variant: variant) else {
             setState(.failed(name, "not downloaded"), generation)
@@ -238,7 +290,9 @@ actor MacDictationTranscriber {
         parakeetLoad?.task.cancel()
         parakeetLoad = nil
         parakeetLoaded = nil
-        await parakeetStore.unloadDictationModel()
+        if !(await parakeetStore.unloadDictationModel()) {
+            log.warning("Dictation could not free its Parakeet model yet (in-flight work outlasted the timeout)")
+        }
     }
 
     private func warmUpAppleSpeech(locale: Locale?, generation: Int) async throws {
@@ -336,12 +390,15 @@ actor MacDictationTranscriber {
 // MARK: - Decode serialization
 
 /// Runs dictation decodes one at a time, in arrival order, on the one dedicated `AsrManager` (a
-/// cancelled session's in-flight decode finishes before the next session's starts).
+/// cancelled session's in-flight decode finishes before the next session's starts). A decode
+/// whose task was cancelled while it waited never runs: cancellation is checked again right after
+/// the gate is acquired.
 private actor MacDictationDecodeGate {
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     func run<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
         if busy {
             await withCheckedContinuation { waiters.append($0) }
         } else {
@@ -354,7 +411,69 @@ private actor MacDictationDecodeGate {
                 waiters.removeFirst().resume()
             }
         }
+        try Task.checkCancellation()
         return try await operation()
+    }
+}
+
+// MARK: - Model holds
+
+/// Which Parakeet variants live dictation sessions hold, and which Settings has fenced off for
+/// removal. Synchronous (a lock, not an actor hop) so a session's hold ends the instant it
+/// finishes or is cancelled, and holding and fencing exclude each other atomically.
+final class MacDictationModelLedger: Sendable {
+    /// A fence outlives a removal that never happened (Settings failed to delete) by this much.
+    static let fenceLifetime: Duration = .seconds(30)
+
+    private struct State {
+        var holds: [String: Int] = [:]
+        var fences: [String: ContinuousClock.Instant] = [:]
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    /// Holds `variant` for one session; false while it is fenced for removal.
+    func hold(_ variant: String) -> Bool {
+        lock.withLock { state in
+            guard state.fences[variant] == nil else { return false }
+            state.holds[variant, default: 0] += 1
+            return true
+        }
+    }
+
+    func release(_ variant: String) {
+        lock.withLock { state in
+            let remaining = (state.holds[variant] ?? 0) - 1
+            state.holds[variant] = remaining > 0 ? remaining : nil
+        }
+    }
+
+    /// Fences `variant` for removal; false (nothing fenced) while a session holds it.
+    func fence(_ variant: String) -> Bool {
+        lock.withLock { state in
+            guard (state.holds[variant] ?? 0) == 0 else { return false }
+            state.fences[variant] = .now
+            return true
+        }
+    }
+
+    func unfence(_ variant: String) {
+        lock.withLock { _ = $0.fences.removeValue(forKey: variant) }
+    }
+
+    func isFenced(_ variant: String) -> Bool {
+        lock.withLock { $0.fences[variant] != nil }
+    }
+
+    /// Lifts `variant`'s fence once its files are gone (a later download is then usable) or the
+    /// fence has outlived `fenceLifetime` (the removal failed or never ran).
+    func liftFenceIfSettled(_ variant: String, isInstalled: () -> Bool) {
+        guard let fencedAt = lock.withLock({ $0.fences[variant] }) else { return }
+        let expired = ContinuousClock.now - fencedAt >= Self.fenceLifetime
+        guard expired || !isInstalled() else { return }
+        lock.withLock { state in
+            if state.fences[variant] == fencedAt { state.fences[variant] = nil }
+        }
     }
 }
 
@@ -394,13 +513,23 @@ final class MacParakeetDictationSession: MacDictationRecognitionSession, @unchec
 
     /// Shared with the worker task (which must not retain the session).
     private final class Shared: @unchecked Sendable {
-        private let lock = OSAllocatedUnfairLock(uncheckedState: (cancelled: false, stats: Stats(), finishStarted: ContinuousClock.Instant?.none))
+        private let lock = OSAllocatedUnfairLock(uncheckedState: (cancelled: false, ended: false, stats: Stats(), finishStarted: ContinuousClock.Instant?.none))
+        private let onEnd: (@Sendable () -> Void)?
+        init(onEnd: (@Sendable () -> Void)?) { self.onEnd = onEnd }
         var isCancelled: Bool { lock.withLockUnchecked { $0.cancelled } }
         func cancel() { lock.withLockUnchecked { $0.cancelled = true } }
         var stats: Stats { lock.withLockUnchecked { $0.stats } }
         func update(_ body: (inout Stats) -> Void) { lock.withLockUnchecked { body(&$0.stats) } }
         func markFinishStarted() { lock.withLockUnchecked { $0.finishStarted = .now } }
         var finishStarted: ContinuousClock.Instant? { lock.withLockUnchecked { $0.finishStarted } }
+        /// Ends the session's model hold (once).
+        func end() {
+            let first = lock.withLockUnchecked { state -> Bool in
+                defer { state.ended = true }
+                return !state.ended
+            }
+            if first { onEnd?() }
+        }
     }
 
     private struct Outcome: Sendable {
@@ -416,20 +545,22 @@ final class MacParakeetDictationSession: MacDictationRecognitionSession, @unchec
     private let shared: Shared
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
 
-    init(variant: String, decode: @escaping Decode) {
+    /// `onEnd` runs once when the session ends: `finish()` returned (or threw), `cancel()` was
+    /// called, or the session was dropped. The transcriber's model hold uses it.
+    init(variant: String, onEnd: (@Sendable () -> Void)? = nil, decode: @escaping Decode) {
         self.variant = variant
         let (partials, partialsContinuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
         self.partials = partials
         self.partialsContinuation = partialsContinuation
         let (jobStream, jobs) = AsyncStream<Job>.makeStream()
         self.jobs = jobs
-        let shared = Shared()
+        let shared = Shared(onEnd: onEnd)
         self.shared = shared
         worker = Task.detached(priority: .userInitiated) {
             var texts: [String] = []
             var failure: Error?
             for await job in jobStream {
-                guard !shared.isCancelled, failure == nil else { continue }
+                guard !shared.isCancelled, !Task.isCancelled, failure == nil else { continue }
                 if job.isTail, let finishStarted = shared.finishStarted {
                     let waited = MacDictationTranscriber.milliseconds(ContinuousClock.now - finishStarted)
                     shared.update { $0.backlogWaitMs = waited }
@@ -458,8 +589,12 @@ final class MacParakeetDictationSession: MacDictationRecognitionSession, @unchec
     }
 
     deinit {
+        // Dropped without finish/cancel: nothing will read its text.
+        shared.cancel()
+        worker.cancel()
         jobs.finish()
         partialsContinuation.finish()
+        shared.end()
     }
 
     var stats: Stats { shared.stats }
@@ -492,6 +627,8 @@ final class MacParakeetDictationSession: MacDictationRecognitionSession, @unchec
         }
         jobs.finish()
         let outcome = await worker.value
+        // Every decode of this session is over: release the model hold.
+        shared.end()
         partialsContinuation.finish()
         if tail == nil {
             shared.update { $0.backlogWaitMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - start) }
@@ -508,11 +645,16 @@ final class MacParakeetDictationSession: MacDictationRecognitionSession, @unchec
         )
     }
 
+    /// Queued phrases never decode (the worker is cancelled, and a decode waiting for the shared
+    /// decoder re-checks after acquiring it). The model hold ends now: an in-flight decode is
+    /// still covered by the store's own in-flight count, and a cancelled decode never loads.
     func cancel() {
         shared.cancel()
+        worker.cancel()
         state.withLockUnchecked { $0.closed = true }
         jobs.finish()
         partialsContinuation.finish()
+        shared.end()
     }
 }
 

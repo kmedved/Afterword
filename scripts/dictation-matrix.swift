@@ -6,10 +6,23 @@
 //   swift scripts/dictation-matrix.swift clipboard-set      Put a known clipboard with several types
 //                                                           (plain text, RTF, a custom type) in place.
 //   swift scripts/dictation-matrix.swift clipboard-check    Verify every type and byte came back.
+//   swift scripts/dictation-matrix.swift command <name> [key=value …]
+//                                                           Drive a DEBUG Afterword launched with
+//                                                           AFTERWORD_DICTATION_DEBUG_HOOKS=1 (or a
+//                                                           fixture): start, stop, cancel, status,
+//                                                           cycle count=100 holdMs=40,
+//                                                           set parakeetVariant=… engine=….
+//   swift scripts/dictation-matrix.swift secure-input <seconds>
+//                                                           Turn Secure Event Input on (like a password
+//                                                           field) for a while, then off.
+//   swift scripts/dictation-matrix.swift lock-hold <seconds> [lock path]
+//                                                           Try to take the hotkey lock (fails while an
+//                                                           Afterword owns it); if taken, hold it.
 //
 // Typical row: focus the target field, clipboard-set, trigger <fixture ms + 400>, wait ~2 s,
 // read the field back (it must contain the fixture's text exactly once), clipboard-check.
 import AppKit
+import Carbon
 import Foundation
 
 let arguments = Array(CommandLine.arguments.dropFirst())
@@ -60,7 +73,47 @@ case "clipboard-check":
         exit(1)
     }
 
+case "command":
+    var info: [String: String] = ["command": arguments.dropFirst().first ?? "status"]
+    for pair in arguments.dropFirst(2) {
+        let parts = pair.split(separator: "=", maxSplits: 1).map(String.init)
+        if parts.count == 2 { info[parts[0]] = parts[1] }
+    }
+    DistributedNotificationCenter.default().postNotificationName(
+        Notification.Name("com.kmedved.afterword.debug.command"),
+        object: nil,
+        userInfo: info,
+        deliverImmediately: true
+    )
+    print("Sent \(info)")
+
+case "secure-input":
+    let seconds = arguments.dropFirst().first.flatMap(Double.init) ?? 6
+    _ = NSApplication.shared
+    let on = EnableSecureEventInput()
+    print("EnableSecureEventInput → \(on), system-wide now \(IsSecureEventInputEnabled())")
+    Thread.sleep(forTimeInterval: seconds)
+    let off = DisableSecureEventInput()
+    print("DisableSecureEventInput → \(off), system-wide now \(IsSecureEventInputEnabled())")
+
+case "lock-hold":
+    let seconds = arguments.dropFirst().first.flatMap(Double.init) ?? 10
+    let path = arguments.dropFirst(2).first
+        ?? (NSHomeDirectory() + "/Library/Application Support/Afterword/Dictation/hotkey.lock")
+    let descriptor = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard descriptor >= 0 else {
+        print("open failed: \(String(cString: strerror(errno)))")
+        exit(1)
+    }
+    guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+        print("LOCKED BY ANOTHER PROCESS (\(String(cString: strerror(errno))))")
+        exit(3)
+    }
+    print("Lock taken; holding \(seconds) s")
+    Thread.sleep(forTimeInterval: seconds)
+    print("Lock released")
+
 default:
-    print("usage: swift scripts/dictation-matrix.swift trigger [hold-ms] | clipboard-set | clipboard-check")
+    print("usage: swift scripts/dictation-matrix.swift trigger [hold-ms] | clipboard-set | clipboard-check | command <name> [k=v…] | secure-input <s> | lock-hold <s> [path]")
     exit(2)
 }

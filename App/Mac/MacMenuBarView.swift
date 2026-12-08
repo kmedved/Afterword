@@ -379,7 +379,7 @@ private struct MacMenuBarDictationSection: View {
                     }
                     .frame(maxWidth: .infinity)
                 }
-                .disabled(controller.history.last == nil)
+                .disabled(controller.lastDictation == nil)
                 .help("Paste your most recent dictation into the focused app")
             }
             .buttonStyle(.bordered)

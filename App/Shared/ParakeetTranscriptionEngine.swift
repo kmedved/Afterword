@@ -688,8 +688,8 @@ enum ParakeetDictationCompute: String, Sendable, CaseIterable {
 }
 
 /// The read-only surface Mac dictation uses on its own, dedicated `ParakeetModelStore`: it only
-/// loads a model that is already installed and never downloads, removes, or switches to another
-/// one (Invariant 5). It decodes in-memory 16 kHz samples; nothing touches disk. A dedicated
+/// loads a model that is already installed, straight from its folder, and never downloads,
+/// purges, removes, or switches to another one (Invariant 5). It decodes in-memory 16 kHz samples; nothing touches disk. A dedicated
 /// dictation store keys its loaded model by variant and compute placement.
 extension ParakeetModelStore {
     /// Model input rate.
@@ -752,21 +752,60 @@ extension ParakeetModelStore {
         return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Frees the loaded model once in-flight dictation decodes finish (waits up to `timeout`).
-    func unloadDictationModel(timeout: Duration = .seconds(10)) async {
+    /// Frees the loaded model once in-flight dictation decodes and loads finish (waits up to
+    /// `timeout`). Returns true only when nothing is loaded afterwards; false when in-flight work
+    /// outlasted the timeout (or the caller was cancelled), with the model left as it was.
+    @discardableResult
+    func unloadDictationModel(timeout: Duration = .seconds(10)) async -> Bool {
         let deadline = ContinuousClock.now.advanced(by: timeout)
         while activeTranscriptionCount > 0 || loadingVariant != nil {
-            guard ContinuousClock.now < deadline else {
+            guard ContinuousClock.now < deadline, !Task.isCancelled else {
                 log.warning("Dictation model unload timed out waiting for an in-flight decode")
-                return
+                return false
             }
             try? await Task.sleep(for: .milliseconds(20))
         }
-        await unloadCachedManager()
+        // Detach before awaiting cleanup so a decode starting meanwhile can't pick up a manager
+        // that is being torn down.
+        let manager = loadedManager
+        loadedManager = nil
+        loadedVariant = nil
+        await manager?.cleanup()
+        return true
+    }
+
+    /// Settings is about to delete `variant`'s files: frees it if this store has it loaded (or is
+    /// loading it), waiting up to `timeout` for in-flight work on it. A different loaded variant
+    /// is left alone. Returns false when that work outlasted the timeout (nothing released).
+    /// The caller must already keep new loads of `variant` away (dictation's removal fence).
+    func releaseDictationModel(variant: String, timeout: Duration = .seconds(10)) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while true {
+            let loadingIt = loadingVariant.map { Self.dictationKey($0, belongsTo: variant) } ?? false
+            let loadedIt = loadedVariant.map { Self.dictationKey($0, belongsTo: variant) } ?? false
+            guard loadingIt || loadedIt else { return true }
+            if !loadingIt, activeTranscriptionCount == 0 {
+                let manager = loadedManager
+                loadedManager = nil
+                loadedVariant = nil
+                await manager?.cleanup()
+                log.info("Dictation released Parakeet '\(variant)' for removal")
+                return true
+            }
+            guard ContinuousClock.now < deadline, !Task.isCancelled else {
+                log.warning("Dictation could not release Parakeet '\(variant)': in-flight work outlasted the timeout")
+                return false
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
     }
 
     private static func dictationKey(_ variant: String, _ compute: ParakeetDictationCompute) -> String {
         "\(variant)@\(compute.rawValue)"
+    }
+
+    private static func dictationKey(_ key: String, belongsTo variant: String) -> Bool {
+        key.hasPrefix(variant + "@")
     }
 
     /// `acquireManager` without its download path (a missing model throws instead), loading with
@@ -807,16 +846,20 @@ extension ParakeetModelStore {
 
             log.info("Loading Parakeet CoreML model '\(variant)' for dictation (\(compute.rawValue))")
             let models: AsrModels
-            if Self.isFluidSpeechPro(variant) {
-                models = try Self.loadFluidSpeechProModelsForDictation(from: targetDir, compute: compute)
-            } else if compute == .neuralEngine {
-                models = try await AsrModels.load(from: targetDir, version: version)
-            } else {
-                models = try await AsrModels.load(
-                    from: targetDir,
-                    configuration: MLModelConfigurationUtils.defaultConfiguration(computeUnits: compute.decoderUnits),
-                    version: version,
-                    encoderComputeUnits: compute.encoderUnits
+            do {
+                if Self.isFluidSpeechPro(variant) {
+                    models = try Self.loadFluidSpeechProModelsForDictation(from: targetDir, compute: compute)
+                } else {
+                    models = try Self.loadInstalledModelsForDictation(from: targetDir, version: version, compute: compute)
+                }
+            } catch let error as TranscriptionError {
+                // Already user-facing (e.g. "files are incomplete. Re-download…").
+                log.error("Dictation could not load Parakeet '\(variant)' (\(compute.rawValue)): \(error)")
+                throw error
+            } catch {
+                log.error("Dictation could not load Parakeet '\(variant)' (\(compute.rawValue)): \(error.localizedDescription)")
+                throw TranscriptionError.failed(
+                    reason: "Couldn't load \(ParakeetModelCatalog.displayName(for: variant)): \(error.localizedDescription)"
                 )
             }
             try Task.checkCancellation()
@@ -829,6 +872,27 @@ extension ParakeetModelStore {
             activeTranscriptionCount += 1
             return (manager, version.decoderLayers)
         }
+    }
+
+    /// Loads a standard Parakeet bundle from exactly `directory` with `compute`'s placement, the
+    /// same components and units `AsrModels.load` uses, but strictly local: `AsrModels.load` goes
+    /// through `ModelHub.loadModels`, which re-downloads on a revision mismatch and, when CoreML
+    /// fails to load a bundle, purges it and downloads it again. Dictation never deletes or
+    /// downloads; a failure here is reported, and Settings → Transcription re-downloads.
+    private static func loadInstalledModelsForDictation(
+        from directory: URL,
+        version: AsrModelVersion,
+        compute: ParakeetDictationCompute
+    ) throws -> AsrModels {
+        if compute == .neuralEngine {
+            return try AsrModels.loadLocal(from: directory, version: version)
+        }
+        return try AsrModels.loadLocal(
+            from: directory,
+            version: version,
+            configuration: MLModelConfigurationUtils.defaultConfiguration(computeUnits: compute.decoderUnits),
+            encoderComputeUnits: compute.encoderUnits
+        )
     }
 
     /// `loadFluidSpeechProModels` with `compute`'s placement (the preprocessor stays on the CPU).

@@ -75,6 +75,8 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var latency = DictationLatencyStats()
     @Published private(set) var installedParakeetVariants: Set<String> = []
     @Published private(set) var lastResult: LastResult?
+    /// The newest dictation (saved or not): what Paste Last pastes. Kept even with history off.
+    @Published private(set) var lastDictation: DictationHistoryEntry?
     /// Whether the event tap is live.
     @Published private(set) var isHotkeyActive = false
     @Published private(set) var isPasteLastShortcutRegistered = false
@@ -118,11 +120,17 @@ final class MacDictationController: ObservableObject {
     private var audioChain: Task<Void, Never>?
     /// Dictations still transcribing or inserting.
     private var finishingCount = 0
-    /// Started from the menu bar rather than the hotkey (the machine is idle meanwhile).
-    private var isMenuDictation = false
-    /// Paste Last works even with history off.
-    private var lastEntry: DictationHistoryEntry?
+    /// Insertions commit in release order: each finishing dictation waits for the previous one.
+    private var commitChain: Task<Void, Never>?
+    /// Bumped whenever this copy stops being the active owner (dictation turned off, ownership
+    /// released): a dictation started under an older epoch may never insert or save.
+    private var ownershipEpoch: UInt64 = 0
+    /// How the current physical Space press was dispatched (swallowed or not), so its repeats and
+    /// its release always go the same way as its first key-down.
+    private var spacePressSwallowed: Bool?
     private var historySaveTask: Task<Void, Never>?
+    private var latencySaveTask: Task<Void, Never>?
+    private var lastHistoryPrune = Date()
 
     init(rootURL: URL, parakeetModelsRootURL: URL, defaults: UserDefaults, log: AppLog) {
         self.log = log
@@ -141,11 +149,11 @@ final class MacDictationController: ObservableObject {
         self.monitor = MacHotkeyMonitor(hotkey: preferences.hotkey, log: log)
         self.activeStyle = preferences.style
 
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        Self.createPrivateDirectory(directory)
         var history = DictationHistory.load(from: historyURL)
         history.prune(now: Date(), retention: preferences.historyRetention)
         self.history = history
-        self.lastEntry = history.last
+        self.lastDictation = history.last
         self.latency = Self.loadLatency(from: latencyURL)
     }
 
@@ -188,6 +196,10 @@ final class MacDictationController: ObservableObject {
         observers.append(center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshPermissions() }
         })
+        // A quit inside the clipboard-restore delay must still give the user's clipboard back.
+        observers.append(NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.inserter.settlePendingRestore() }
+        })
         applyEnabledState()
         #if DEBUG
         installDebugTriggerIfRequested()
@@ -199,6 +211,8 @@ final class MacDictationController: ObservableObject {
         disable()
         for observer in observers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            NotificationCenter.default.removeObserver(observer)
+            DistributedNotificationCenter.default().removeObserver(observer)
         }
         observers.removeAll()
     }
@@ -212,6 +226,8 @@ final class MacDictationController: ObservableObject {
             guard let self else { return }
             self.log.warning("Dictation hotkey stopped: \(reason)")
             self.isHotkeyActive = false
+            // The release may never arrive now: keep what was said rather than recording on.
+            self.endCaptureForLostHotkey(reason: "hotkey stopped")
             self.refreshPermissions()
         }
         audio.onLevel = { [weak self] level in
@@ -243,6 +259,7 @@ final class MacDictationController: ObservableObject {
             startPolling()
             return
         }
+        reloadPersistedState()
         refreshPermissions()
         audio.setKeepWarm(preferences.keepMicrophoneWarm)
         audio.setPreferBuiltInMicWithBluetooth(preferences.preferBuiltInMicWithBluetooth)
@@ -255,6 +272,8 @@ final class MacDictationController: ObservableObject {
 
     private func disable() {
         cancelCapture(reason: "dictation turned off")
+        // Dictations still finishing may no longer insert or save.
+        ownershipEpoch &+= 1
         stopHotkey()
         pasteLastShortcut?.unregister()
         pasteLastShortcut = nil
@@ -295,7 +314,11 @@ final class MacDictationController: ObservableObject {
         try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         let descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else {
-            ownershipProblem = "Couldn't open the dictation lock (\(String(cString: strerror(errno))))"
+            let problem = "Couldn't open the dictation lock (\(String(cString: strerror(errno))))"
+            if ownershipProblem != problem {
+                log.warning("Dictation: \(problem)")
+            }
+            ownershipProblem = problem
             return false
         }
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
@@ -313,11 +336,34 @@ final class MacDictationController: ObservableObject {
         return true
     }
 
+    /// Hands the hotkey (and the history file) to another copy only after this copy's pending
+    /// history and latency writes have landed, so it never reads a stale file.
     private func releaseOwnership() {
         guard lockDescriptor >= 0 else { return }
-        _ = flock(lockDescriptor, LOCK_UN)
-        close(lockDescriptor)
+        let descriptor = lockDescriptor
         lockDescriptor = -1
+        ownershipEpoch &+= 1
+        let pendingWrites = [historySaveTask, latencySaveTask]
+        Task.detached(priority: .utility) {
+            for task in pendingWrites { await task?.value }
+            _ = flock(descriptor, LOCK_UN)
+            close(descriptor)
+        }
+    }
+
+    /// Re-reads history and latency from disk (another copy may have owned them meanwhile) and
+    /// persists any pruning.
+    private func reloadPersistedState() {
+        var loaded = DictationHistory.load(from: historyURL)
+        let before = loaded.entries.count
+        loaded.prune(now: Date(), retention: preferences.historyRetention)
+        history = loaded
+        lastDictation = loaded.last
+        latency = Self.loadLatency(from: latencyURL)
+        lastHistoryPrune = Date()
+        if loaded.entries.count != before {
+            saveHistory()
+        }
     }
 
     // MARK: - Permissions and the hotkey
@@ -331,13 +377,20 @@ final class MacDictationController: ObservableObject {
                 && !MacDictationPermissions.isInputMonitoringGranted
         )
         if state != permissions {
+            if state.secureInputActive != permissions.secureInputActive {
+                log.info("Dictation: Secure Event Input \(state.secureInputActive ? "on (hotkey can't receive keys)" : "off")")
+            }
+            if state.accessibility != permissions.accessibility {
+                log.info("Dictation: Accessibility \(state.accessibility ? "granted" : "not granted")")
+            }
             permissions = state
         }
         guard preferences.isEnabled, lockDescriptor >= 0 else { return }
         if state.accessibility {
             startHotkeyIfPossible()
         } else if isHotkeyActive {
-            // Permission revoked while running.
+            // Permission revoked while running: the release can't arrive any more.
+            endCaptureForLostHotkey(reason: "Accessibility revoked")
             stopHotkey()
         }
         updateIdlePhase()
@@ -438,7 +491,23 @@ final class MacDictationController: ObservableObject {
                     continue
                 }
                 self.refreshPermissions()
+                self.pruneHistoryIfDue()
             }
+        }
+    }
+
+    /// Expired history leaves memory and disk even on a Mac that stays up for weeks.
+    private func pruneHistoryIfDue() {
+        guard Date().timeIntervalSince(lastHistoryPrune) > 600 else { return }
+        lastHistoryPrune = Date()
+        let before = history.entries.count
+        history.prune(now: Date(), retention: preferences.historyRetention)
+        if history.entries.count != before {
+            if let last = lastDictation, !history.entries.contains(where: { $0.id == last.id }),
+               last.createdAt < Date().addingTimeInterval(-preferences.historyRetention) {
+                lastDictation = history.last
+            }
+            saveHistory()
         }
     }
 
@@ -531,21 +600,26 @@ final class MacDictationController: ObservableObject {
         }
     }
 
-    /// Settings removed a Parakeet model: unload it from dictation first.
-    func modelWillBeRemoved(variant: String) async {
-        guard preferences.parakeetVariant == variant else { return }
-        warmTask?.cancel()
-        warmTask = nil
-        await transcriber.unload()
-        engineStatus = "Not loaded"
+    /// Settings wants to delete a Parakeet model: release it from dictation first. Returns false
+    /// (removal refused) while a dictation session is using it.
+    func modelWillBeRemoved(variant: String) async -> Bool {
+        if preferences.parakeetVariant == variant {
+            warmTask?.cancel()
+            warmTask = nil
+        }
+        let released = await transcriber.releaseForRemoval(variant: variant)
+        if released, preferences.parakeetVariant == variant {
+            engineStatus = "Not loaded"
+        }
+        if !released {
+            log.info("Dictation is using Parakeet '\(variant)'; removal refused for now")
+        }
+        return released
     }
 
     // MARK: - Key events (called synchronously inside the event tap; keep it quick)
 
     private func handleKeyEvent(_ event: MacHotkeyMonitor.Event, at time: TimeInterval) -> Bool {
-        if isMenuDictation {
-            return handleKeyEventDuringMenuDictation(event, at: time)
-        }
         if machine.phase == .idle, machine.configuration != preferences.machineConfiguration {
             machine.configuration = preferences.machineConfiguration
         }
@@ -569,30 +643,20 @@ final class MacDictationController: ObservableObject {
         }
         scheduleTickIfNeeded()
         switch event {
-        case .spaceDown, .spaceUp:
-            return consumedSpaceBefore || machine.consumesSpace
+        case .spaceDown(let isRepeat):
+            // A physical press goes one way from its first key-down to its release: an app that
+            // saw the down always sees the up, and a swallowed press stays swallowed.
+            if !isRepeat || spacePressSwallowed == nil {
+                spacePressSwallowed = consumedSpaceBefore || machine.consumesSpace
+            }
+            return spacePressSwallowed ?? false
+        case .spaceUp:
+            let swallowed = spacePressSwallowed ?? false
+            spacePressSwallowed = nil
+            return swallowed
         case .escapeDown:
             return consumedEscapeBefore
         case .hotkeyDown, .hotkeyUp, .otherKeyDown:
-            return false
-        }
-    }
-
-    private func handleKeyEventDuringMenuDictation(_ event: MacHotkeyMonitor.Event, at time: TimeInterval) -> Bool {
-        switch event {
-        case .hotkeyDown:
-            // The hotkey ends a dictation started from the menu (its release then does nothing).
-            isMenuDictation = false
-            machine = PushToTalkMachine(configuration: preferences.machineConfiguration)
-            finishCapture(keyUpAt: time)
-            _ = machine.handle(.hotkeyDown(at: time))
-            _ = machine.handle(.reset)
-            return false
-        case .escapeDown:
-            isMenuDictation = false
-            cancelCapture(reason: "Escape")
-            return true
-        case .hotkeyUp, .otherKeyDown, .spaceDown, .spaceUp:
             return false
         }
     }
@@ -662,9 +726,14 @@ final class MacDictationController: ObservableObject {
         }
 
         generation &+= 1
-        let dictation = Dictation(generation: generation, preferences: preferences)
+        let dictation = Dictation(generation: generation, epoch: ownershipEpoch, preferences: preferences)
         dictation.timings.keyDown = keyDownAt
         capturing = dictation
+        if finishingCount > 0 {
+            // The previous dictation may still be recording its tail: end it now, so this
+            // dictation's first words never go to the previous one.
+            audio.endTailNow()
+        }
         phaseResetTask?.cancel()
         phaseResetTask = nil
         level = 0
@@ -681,7 +750,9 @@ final class MacDictationController: ObservableObject {
         dictation.audioStarted = Task { @MainActor in
             await previousAudio?.value
             do {
-                try await audio.begin(sink: sink)
+                // A Space held before the stream existed is honored from its first sample.
+                try await audio.begin(sink: sink, muted: dictation.isMuted)
+                if dictation.isMuted { audio.setMuted(true) }
                 return nil
             } catch {
                 return error.localizedDescription
@@ -721,7 +792,18 @@ final class MacDictationController: ObservableObject {
             return target
         }
 
-        // 3. Fail fast (in the HUD) when the microphone or the engine can't start.
+        // 3. The maximum length counts wall time (muted time included), so a lost release or a
+        //    long mute can never keep the microphone open indefinitely.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(MacDictationPreferences.maxUtteranceSeconds))
+            guard let self, self.capturing === dictation else { return }
+            self.log.info("Dictation reached its maximum length; finishing")
+            _ = self.machine.handle(.reset)
+            self.isLatched = false
+            self.finishCapture(keyUpAt: ProcessInfo.processInfo.systemUptime)
+        }
+
+        // 4. Fail fast (in the HUD) when the microphone or the engine can't start.
         Task { @MainActor [weak self] in
             if let problem = await dictation.audioStarted?.value {
                 self?.abort(dictation, message: problem)
@@ -737,8 +819,11 @@ final class MacDictationController: ObservableObject {
         guard let partials = session.partials else { return }
         Task { @MainActor [weak self] in
             for await text in partials {
-                guard let self, self.capturing === dictation || dictation.isFinishing else { return }
-                guard !dictation.isDiscarded else { return }
+                guard let self, !dictation.isDiscarded else { return }
+                // Only the dictation on screen updates the HUD.
+                let isDisplayed = self.capturing === dictation
+                    || (self.capturing == nil && dictation.generation == self.generation)
+                guard isDisplayed else { continue }
                 self.partialText = text.isEmpty ? nil : text
             }
         }
@@ -755,15 +840,18 @@ final class MacDictationController: ObservableObject {
             isLatched = false
             scheduleTickIfNeeded()
         }
-        fail(message)
+        // An older dictation's late failure never replaces a newer one's status.
+        if wasCapturing || capturing == nil {
+            fail(message)
+        }
     }
 
     private func cancelCapture(reason: String) {
         guard let dictation = capturing else { return }
         log.info("Dictation cancelled (\(reason))")
         discard(dictation)
+        _ = machine.handle(.reset)
         isLatched = false
-        isMenuDictation = false
         setPhase(restingPhase())
     }
 
@@ -779,10 +867,12 @@ final class MacDictationController: ObservableObject {
             partialText = nil
         }
         let audio = audio
+        let sink = dictation.sink
         let previousAudio = audioChain
         audioChain = Task { @MainActor in
             await previousAudio?.value
-            audio.cancel()
+            // Only this dictation's stream: a newer dictation's recording is never touched.
+            audio.cancel(ifSink: sink)
         }
         Task { @MainActor in
             if case .success(let session) = await dictation.session?.value {
@@ -796,7 +886,6 @@ final class MacDictationController: ObservableObject {
         log.warning("Dictation microphone interrupted: \(reason)")
         // Keep what was said: finish with the audio captured so far.
         _ = machine.handle(.reset)
-        isMenuDictation = false
         isLatched = false
         finishCapture(keyUpAt: ProcessInfo.processInfo.systemUptime)
     }
@@ -805,7 +894,16 @@ final class MacDictationController: ObservableObject {
         guard capturing != nil else { return }
         log.info("Dictation reached its maximum length; finishing")
         _ = machine.handle(.reset)
-        isMenuDictation = false
+        isLatched = false
+        finishCapture(keyUpAt: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// The event tap or Accessibility went away mid-dictation: the release can't arrive, so
+    /// finish with what was said instead of recording on.
+    private func endCaptureForLostHotkey(reason: String) {
+        guard capturing != nil else { return }
+        log.warning("Dictation ended early: \(reason)")
+        _ = machine.handle(.reset)
         isLatched = false
         finishCapture(keyUpAt: ProcessInfo.processInfo.systemUptime)
     }
@@ -817,6 +915,9 @@ final class MacDictationController: ObservableObject {
         capturing = nil
         dictation.isFinishing = true
         dictation.timings.keyUp = keyUpAt
+        // The app in front at the release instant (no IPC): the AX read of the release target can
+        // queue behind slower reads, so it must still agree with this.
+        dictation.releaseProcessID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         isLatched = false
         isMuted = false
         level = 0
@@ -837,12 +938,19 @@ final class MacDictationController: ObservableObject {
         }
         audioChain = Task { _ = await captureDone.value }
 
-        Task { @MainActor [weak self] in
-            await self?.complete(dictation, captureDone: captureDone)
+        // Recognition runs concurrently; insertions commit in release order.
+        let previousCommit = commitChain
+        let completion = Task { @MainActor [weak self] in
+            await self?.complete(dictation, captureDone: captureDone, after: previousCommit)
         }
+        commitChain = Task { await completion.value }
     }
 
-    private func complete(_ dictation: Dictation, captureDone: Task<MacDictationCaptureSummary?, Never>) async {
+    private func complete(
+        _ dictation: Dictation,
+        captureDone: Task<MacDictationCaptureSummary?, Never>,
+        after previousCommit: Task<Void, Never>?
+    ) async {
         defer {
             finishingCount -= 1
             dictation.sink.close()
@@ -911,25 +1019,48 @@ final class MacDictationController: ObservableObject {
             return
         }
 
-        // Focus moved since release (or the target is Afterword's own menu/settings): keep it for
-        // Paste Last instead of typing into the wrong place.
-        let insertTarget = await inserter.currentTarget(contextLength: 0)
-        let ownApp = insertTarget.processID == ProcessInfo.processInfo.processIdentifier
+        // Earlier dictations insert first.
+        await previousCommit?.value
+        // Dictation was turned off (or ownership moved) since this one started: drop it.
+        guard dictation.epoch == ownershipEpoch, preferences.isEnabled, lockDescriptor >= 0 else {
+            log.info("Dictation dropped: dictation was turned off or handed to another Afterword")
+            return
+        }
+
+        // Focus moved since release (the AX read disagrees with the app in front at the release
+        // instant), or the target is Afterword's own menu/settings: keep it for Paste Last
+        // instead of typing into the wrong place. The inserter re-checks the target right before
+        // writing.
+        let ownApp = releaseTarget.processID == ProcessInfo.processInfo.processIdentifier
+        // A panel that takes focus without activating (Spotlight, Raycast) has a focused element in
+        // its own process while another app is frontmost; that is still the target when the
+        // dictation also started there.
+        let movedDuringRead = dictation.releaseProcessID != nil
+            && releaseTarget.processID != dictation.releaseProcessID
+            && releaseTarget.processID != keyDownTarget.processID
         var insertion: DictationHistoryEntry.Insertion = .notInserted
         var resultPhase: Phase
-        if insertTarget.isSecure {
-            log.info("Dictation not inserted: secure input")
-            showResult(.notInserted(Self.secureMessage), for: dictation)
-            return
-        } else if !inserter.isSameTarget(releaseTarget, insertTarget) || ownApp {
+        if ownApp || movedDuringRead {
             log.info("Dictation not inserted: focus changed before insertion")
             resultPhase = .notInserted("Focus changed — press \(pasteLastShortcutDisplay) to paste")
         } else {
             do {
-                let outcome = try await inserter.insert(text, method: prefs.insertion, restoreClipboard: prefs.restoreClipboard)
+                let outcome = try await inserter.insert(
+                    text, method: prefs.insertion, restoreClipboard: prefs.restoreClipboard,
+                    expectedTarget: releaseTarget
+                )
                 dictation.timings.insertEnd = ProcessInfo.processInfo.systemUptime
                 insertion = outcome == .accessibility ? .accessibility : .paste
                 resultPhase = .inserted(outcome)
+            } catch MacTextInserter.InsertionError.secureField {
+                // Focus reached a password field (or secure input came on) after the checks above:
+                // nothing inserted, nothing remembered.
+                log.info("Dictation not inserted: secure input at insertion")
+                showResult(.notInserted(Self.secureMessage), for: dictation)
+                return
+            } catch MacTextInserter.InsertionError.focusChanged {
+                log.info("Dictation not inserted: focus changed before insertion")
+                resultPhase = .notInserted("Focus changed — press \(pasteLastShortcutDisplay) to paste")
             } catch {
                 log.warning("Dictation insertion failed: \(error.localizedDescription)")
                 resultPhase = .notInserted("\(error.localizedDescription) — press \(pasteLastShortcutDisplay) to paste")
@@ -950,7 +1081,7 @@ final class MacDictationController: ObservableObject {
             insertion: insertion,
             timings: timings
         )
-        record(entry, transcription: transcription)
+        record(entry, transcription: transcription, historyAllowed: dictation.preferences.historyEnabled)
         log.info("Dictation \(insertion.rawValue) into \(releaseTarget.appBundleID ?? "unknown app"): \(text.count) chars, audio \(transcription.audioDurationMs) ms, \(timings.summary), cleanup \(output.cleanup.rawValue)")
         signposter.emitEvent("Dictation done", "\(timings.summary, privacy: .public)")
         lastResult = LastResult(
@@ -962,8 +1093,8 @@ final class MacDictationController: ObservableObject {
         showResult(resultPhase, for: dictation)
     }
 
-    private func record(_ entry: DictationHistoryEntry, transcription: MacDictationTranscription) {
-        lastEntry = entry
+    private func record(_ entry: DictationHistoryEntry, transcription: MacDictationTranscription, historyAllowed: Bool) {
+        lastDictation = entry
         if let releaseToInsert = entry.timings.releaseToInsertMs {
             latency.record(DictationLatencySample(
                 date: entry.createdAt,
@@ -974,7 +1105,8 @@ final class MacDictationController: ObservableObject {
             ))
             saveLatency()
         }
-        guard preferences.historyEnabled else { return }
+        // History must have been on when the dictation started and still be on now.
+        guard historyAllowed, preferences.historyEnabled else { return }
         history.add(entry, now: Date(), retention: preferences.historyRetention)
         saveHistory()
     }
@@ -1026,24 +1158,28 @@ final class MacDictationController: ObservableObject {
     func toggleDictationFromMenu() {
         let now = ProcessInfo.processInfo.systemUptime
         if capturing != nil {
-            isMenuDictation = false
             _ = machine.handle(.reset)
             finishCapture(keyUpAt: now)
             return
         }
-        guard preferences.isEnabled, lockDescriptor >= 0 else { return }
-        machine = PushToTalkMachine(configuration: preferences.machineConfiguration)
-        isMenuDictation = true
-        startCapture(keyDownAt: now)
-        if capturing == nil {
-            isMenuDictation = false
-        } else {
-            isLatched = true
+        guard preferences.isEnabled, lockDescriptor >= 0, machine.phase == .idle else { return }
+        // A latched dictation through the state machine itself (as a tap would start it), so
+        // Hold Space to Mute, Escape, and the hotkey's stopping press all work as usual. The
+        // machine's configuration returns to the preferences' at its next rest.
+        var configuration = preferences.machineConfiguration
+        configuration.activation = .toggleOnly
+        machine = PushToTalkMachine(configuration: configuration)
+        for input in [PushToTalkMachine.Input.hotkeyDown(at: now), .hotkeyUp(at: now)] {
+            for effect in machine.handle(input) {
+                perform(effect, at: now)
+            }
         }
+        isLatched = machine.phase == .latched
+        scheduleTickIfNeeded()
     }
 
     func pasteLastDictation() {
-        guard let entry = history.last ?? lastEntry else {
+        guard let entry = lastDictation ?? history.last else {
             fail("Nothing to paste yet")
             return
         }
@@ -1066,8 +1202,14 @@ final class MacDictationController: ObservableObject {
                 self.copy(entry)
                 return
             }
+            // A terminal gets one line here too (a pasted newline could run a command).
+            let pasted = prefs.flattensNewlines(forBundleID: target.appBundleID)
+                ? DictationPipeline.flattenedToOneLine(text) : text
             do {
-                let outcome = try await self.inserter.insert(text, method: prefs.insertion, restoreClipboard: prefs.restoreClipboard)
+                let outcome = try await self.inserter.insert(
+                    pasted, method: prefs.insertion, restoreClipboard: prefs.restoreClipboard,
+                    expectedTarget: target
+                )
                 self.log.info("Pasted last dictation (\(text.count) chars, \(outcome.rawValue))")
                 if self.capturing == nil {
                     self.setPhase(.inserted(outcome))
@@ -1087,15 +1229,15 @@ final class MacDictationController: ObservableObject {
 
     func deleteHistoryEntry(id: UUID) {
         history.remove(id: id)
-        if lastEntry?.id == id {
-            lastEntry = history.last
+        if lastDictation?.id == id {
+            lastDictation = history.last
         }
         saveHistory()
     }
 
     func clearHistory() {
         history.removeAll()
-        lastEntry = nil
+        lastDictation = nil
         saveHistory()
     }
 
@@ -1104,7 +1246,9 @@ final class MacDictationController: ObservableObject {
         saveLatency()
     }
 
+    /// Only the owning copy writes; a standby copy's in-memory history is stale by definition.
     private func saveHistory() {
+        guard lockDescriptor >= 0 else { return }
         let snapshot = history
         let url = historyURL
         let log = log
@@ -1120,12 +1264,22 @@ final class MacDictationController: ObservableObject {
     }
 
     private func saveLatency() {
+        guard lockDescriptor >= 0 else { return }
         let snapshot = latency
         let url = latencyURL
-        Task.detached(priority: .utility) {
+        let previous = latencySaveTask
+        latencySaveTask = Task.detached(priority: .utility) {
+            await previous?.value
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
             try? data.write(to: url, options: [.atomic])
         }
+    }
+
+    /// The Dictation folder is owner-only (it holds text history).
+    private static func createPrivateDirectory(_ url: URL) {
+        let fileManager = FileManager.default
+        try? fileManager.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
     }
 
     private static func loadLatency(from url: URL) -> DictationLatencyStats {
@@ -1158,16 +1312,17 @@ final class MacDictationController: ObservableObject {
                 machine = PushToTalkMachine(configuration: preferences.machineConfiguration)
             }
         }
-        if preferences.keepMicrophoneWarm != oldValue.keepMicrophoneWarm {
+        // A standby copy never touches the microphone (the owner applies these on taking over).
+        if lockDescriptor >= 0, preferences.keepMicrophoneWarm != oldValue.keepMicrophoneWarm {
             audio.setKeepWarm(preferences.keepMicrophoneWarm)
         }
-        if preferences.preferBuiltInMicWithBluetooth != oldValue.preferBuiltInMicWithBluetooth {
+        if lockDescriptor >= 0, preferences.preferBuiltInMicWithBluetooth != oldValue.preferBuiltInMicWithBluetooth {
             audio.setPreferBuiltInMicWithBluetooth(preferences.preferBuiltInMicWithBluetooth)
         }
         if preferences.pasteLastShortcutEnabled != oldValue.pasteLastShortcutEnabled {
             updatePasteLastShortcut()
         }
-        if preferences.engine != oldValue.engine
+        if lockDescriptor >= 0, preferences.engine != oldValue.engine
             || preferences.parakeetVariant != oldValue.parakeetVariant
             || preferences.localeIdentifier != oldValue.localeIdentifier {
             reloadEngine()
@@ -1189,8 +1344,20 @@ final class MacDictationController: ObservableObject {
     /// clipboard restore all run exactly as for a person holding the key. Posting needs the
     /// Accessibility grant Afterword already has; the test driver needs none.
     private func installDebugTriggerIfRequested() {
-        guard let fixture = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_FIXTURE"], !fixture.isEmpty else { return }
-        log.info("Dictation DEBUG trigger armed (fixture microphone)")
+        let environment = ProcessInfo.processInfo.environment
+        let hasFixture = !(environment["AFTERWORD_DICTATION_FIXTURE"] ?? "").isEmpty
+        guard hasFixture || environment["AFTERWORD_DICTATION_DEBUG_HOOKS"] == "1" else { return }
+        log.info("Dictation DEBUG hooks armed (\(hasFixture ? "fixture microphone" : "real microphone"))")
+        // `com.kmedved.afterword.debug.command` (userInfo "command" + string arguments): drives the
+        // controller directly, without the hotkey or Accessibility, for the G1 robustness checks.
+        observers.append(DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.kmedved.afterword.debug.command"),
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let info = (note.userInfo as? [String: String]) ?? [:]
+            MainActor.assumeIsolated { self?.debugRun(command: info["command"] ?? "", info: info) }
+        })
         observers.append(DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.kmedved.afterword.debug.dictate"),
             object: nil,
@@ -1201,6 +1368,61 @@ final class MacDictationController: ObservableObject {
                 ?? 3_000
             MainActor.assumeIsolated { self?.debugPostHotkeyPress(holdMs: holdMs) }
         })
+    }
+
+    private func debugRun(command: String, info: [String: String]) {
+        switch command {
+        case "start":
+            if capturing == nil { toggleDictationFromMenu() }
+        case "stop":
+            if capturing != nil { toggleDictationFromMenu() }
+        case "cancel":
+            cancelCapture(reason: "DEBUG cancel")
+        case "cycle":
+            // N rapid start → cancel cycles, `holdMs` apart (the microphone must end up stopped).
+            let count = info["count"].flatMap(Int.init) ?? 100
+            let holdMs = info["holdMs"].flatMap(Int.init) ?? 40
+            Task { @MainActor [weak self] in
+                for index in 0..<count {
+                    guard let self else { return }
+                    self.toggleDictationFromMenu()
+                    try? await Task.sleep(for: .milliseconds(holdMs))
+                    self.cancelCapture(reason: "DEBUG cycle \(index + 1)/\(count)")
+                    try? await Task.sleep(for: .milliseconds(max(5, holdMs / 4)))
+                }
+                try? await Task.sleep(for: .milliseconds(800))
+                self?.log.info("Dictation DEBUG cycle done (\(count)×)")
+                self?.debugLogStatus()
+            }
+        case "set":
+            if let engine = info["engine"].flatMap(MacDictationEngineChoice.init(rawValue:)) {
+                preferences.engine = engine
+            }
+            if let variant = info["parakeetVariant"] {
+                preferences.parakeetVariant = variant
+            }
+            if let keepWarm = info["keepMicrophoneWarm"] {
+                preferences.keepMicrophoneWarm = keepWarm == "1"
+            }
+            if let enabled = info["isEnabled"] {
+                preferences.isEnabled = enabled == "1"
+            }
+        case "status":
+            debugLogStatus()
+        default:
+            log.warning("Dictation DEBUG: unknown command '\(command)'")
+        }
+    }
+
+    /// One state line for scripted checks (never any dictated text).
+    private func debugLogStatus() {
+        log.info(
+            "Dictation DEBUG status: phase=\(phase) capturing=\(capturing != nil) micStreaming=\(audio.isCapturing) "
+                + "finishing=\(finishingCount) hotkey=\(isHotkeyActive) owner=\(lockDescriptor >= 0) "
+                + "ownership=\(ownershipProblem ?? "-") accessibility=\(permissions.accessibility) "
+                + "secureInput=\(permissions.secureInputActive) engine=\(preferences.engine.rawValue)/\(preferences.parakeetVariant) "
+                + "engineStatus=\(engineStatus) history=\(history.entries.count) latencySamples=\(latency.count)"
+        )
     }
 
     private func debugPostHotkeyPress(holdMs: Int) {
@@ -1255,8 +1477,12 @@ private final class Dictation {
     }
 
     let generation: UInt64
+    /// `ownershipEpoch` at the key press.
+    let epoch: UInt64
     /// Preferences as of the key press (a Settings change mid-dictation applies to the next one).
     let preferences: MacDictationPreferences
+    /// The frontmost app's process at the release instant.
+    var releaseProcessID: pid_t?
     let sink = DictationForwardingSink()
     var timings = DictationStageTimings()
     var isMuted = false
@@ -1267,8 +1493,9 @@ private final class Dictation {
     var session: Task<Result<any MacDictationRecognitionSession, SessionFailure>, Never>?
     var keyDownTarget: Task<MacDictationTarget, Never>?
 
-    init(generation: UInt64, preferences: MacDictationPreferences) {
+    init(generation: UInt64, epoch: UInt64, preferences: MacDictationPreferences) {
         self.generation = generation
+        self.epoch = epoch
         self.preferences = preferences
     }
 }
@@ -1280,8 +1507,9 @@ final class DictationForwardingSink: MacDictationSampleSink, @unchecked Sendable
     private var pending: [Float] = []
     private var target: (any MacDictationRecognitionSession)?
     private var isClosed = false
-    /// Bounds the pre-attach buffer (the session normally attaches within milliseconds).
-    private let maxPendingSamples = Int(DictationSampleBuffer.sampleRate * 30)
+    /// The pre-attach buffer holds up to a whole dictation (the session normally attaches within
+    /// milliseconds, but a cold model load must not silently drop audio).
+    private let maxPendingSamples = Int(DictationSampleBuffer.sampleRate * MacDictationPreferences.maxUtteranceSeconds)
 
     func append(_ samples: [Float]) {
         lock.lock()

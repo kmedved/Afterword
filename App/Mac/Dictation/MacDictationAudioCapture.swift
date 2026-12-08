@@ -22,6 +22,9 @@ struct MacDictationCaptureSummary: Sendable, Equatable {
     var hitLimit: Bool
     /// The input device used ("MacBook Pro Microphone").
     var deviceName: String?
+
+    /// A finish whose begin never started a stream.
+    static let none = MacDictationCaptureSummary(durationMs: 0, peakLevel: 0, hitLimit: false, deviceName: nil)
 }
 
 /// The push-to-talk microphone: an `AVAudioEngine` whose input tap converts to 16 kHz mono and
@@ -33,24 +36,34 @@ struct MacDictationCaptureSummary: Sendable, Equatable {
 ///   between dictations; nothing is kept while idle except a ~200 ms in-memory ring that is
 ///   continuously overwritten and prepended to the next dictation so its first syllable isn't
 ///   clipped.
+/// - Streams are identified by their `begin`: `finish` ends only streams begun before it was
+///   called, `cancel(ifSink:)` only its own sink's (started or still queued), and `endTailNow`
+///   cuts a previous dictation's tail when a new press arrives, keeping the engine running for
+///   the new `begin` (its first audio arrives through the pre-roll ring, not a cold start).
+/// - `shutdown()` fences the hardware: until `prepare()` is called again, nothing (a late
+///   cancel or finish, a route change, `setKeepWarm`) builds or starts the engine.
 /// - Device policy: with `preferBuiltInMicWithBluetooth`, when the default output is Bluetooth
 ///   and the default input is that headset, it records from the built-in microphone instead so
 ///   AirPods don't drop to the hands-free profile.
 /// - Rebuilds itself on `AVAudioEngineConfigurationChange` / default-device changes; reports a
 ///   mid-capture loss through `onInterruption`.
 /// - DEBUG only: with `AFTERWORD_DICTATION_FIXTURE=/path/to/audio` set, `begin` streams that file
-///   (16 kHz mono, real-time paced, then silence) instead of the microphone, for automated tests.
+///   (16 kHz mono, real-time paced, then silence) instead of the microphone, for automated tests,
+///   and the microphone hardware is never prepared or started (not even with Keep Warm).
 final class MacDictationAudioCapture: @unchecked Sendable {
     enum CaptureError: LocalizedError, Equatable {
         case microphoneDenied
         case noInputDevice
         case engineFailed(String)
+        /// `begin` after `shutdown()` without a new `prepare()`.
+        case dictationOff
 
         var errorDescription: String? {
             switch self {
             case .microphoneDenied: "Allow Afterword to use the microphone in System Settings"
             case .noInputDevice: "No microphone is available"
             case .engineFailed(let reason): "The microphone could not start: \(reason)"
+            case .dictationOff: "Dictation is turned off"
             }
         }
     }
@@ -65,7 +78,8 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         get { stream.withLockUnchecked { $0.onInterruption } }
         set { stream.withLockUnchecked { $0.onInterruption = newValue } }
     }
-    /// Capture reached `maxUtteranceSeconds` (delivered on the main actor once).
+    /// Capture reached `maxUtteranceSeconds` of delivered audio (delivered on the main actor once
+    /// per stream).
     var onLimitReached: (@MainActor @Sendable () -> Void)? {
         get { stream.withLockUnchecked { $0.onLimitReached } }
         set { stream.withLockUnchecked { $0.onLimitReached = newValue } }
@@ -83,16 +97,28 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     private var needsRebuild = false
     private var keepWarm = false
     private var preferBuiltInMicWithBluetooth = true
+    /// The `StreamState.shutdownGeneration` the last `prepare()` saw. The hardware may be used
+    /// only while they match: `shutdown()` bumps the generation synchronously, so even work already
+    /// queued when Dictation was turned off (a late cancel or finish, a route change) can't build
+    /// or start the engine; only a later `prepare()` re-arms it.
+    private var armedGeneration = 0
+    private var tapBufferLogged = false
     private var listenersInstalled = false
     private var configurationObserver: NSObjectProtocol?
     private var deviceListeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     #if DEBUG
+    /// `AFTERWORD_DICTATION_FIXTURE`, read once: when set, the microphone is never touched.
+    private let fixturePath: String?
     private var fixtureTimer: DispatchSourceTimer?
     private var fixtureSamples: [Float]?
     #endif
 
     init(log: AppLog) {
         self.log = log
+        #if DEBUG
+        let path = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_FIXTURE"]
+        fixturePath = (path?.isEmpty == false) ? path : nil
+        #endif
     }
 
     deinit {
@@ -107,17 +133,33 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         }
     }
 
+    /// `shutdown()` was called after the last `prepare()`.
+    private var isShutDown: Bool {
+        stream.withLockUnchecked { $0.shutdownGeneration } != armedGeneration
+    }
+
+    /// The DEBUG fixture replaces the microphone (selected before any warm-up).
+    private var usesFixture: Bool {
+        #if DEBUG
+        fixturePath != nil
+        #else
+        false
+        #endif
+    }
+
     // MARK: - Configuration
 
-    /// Keep the engine running between dictations.
+    /// Keep the engine running between dictations. After `shutdown()` this only records the
+    /// choice; the next `prepare()` applies it.
     func setKeepWarm(_ keepWarm: Bool) {
         engineQueue.async { [self] in
             guard self.keepWarm != keepWarm else { return }
             self.keepWarm = keepWarm
+            guard !isShutDown else { return }
             if keepWarm {
                 startWarmEngineIfPossible()
-            } else if !isStreaming {
-                stopEngineKeepingPrepared()
+            } else {
+                stopEngineIfIdle()
             }
         }
     }
@@ -131,9 +173,14 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     }
 
     /// Builds and prepares the engine ahead of the first press (no microphone use yet unless
-    /// keepWarm). Safe to call repeatedly.
+    /// keepWarm). Safe to call repeatedly. The owner's explicit re-arm after `shutdown()`.
     func prepare() {
+        let generation = stream.withLockUnchecked { $0.shutdownGeneration }
         engineQueue.async { [self] in
+            armedGeneration = max(armedGeneration, generation)
+            // A `shutdown()` after this call wins. The DEBUG fixture replaces the microphone:
+            // never prepare or start the hardware.
+            guard !isShutDown, !usesFixture else { return }
             installListenersIfNeeded()
             guard Self.authorizationStatus == .authorized else { return }
             if engine == nil || needsRebuild {
@@ -154,39 +201,97 @@ final class MacDictationAudioCapture: @unchecked Sendable {
 
     /// Starts streaming to `sink`. Fast when prepared; never blocks the main thread on CoreAudio.
     func begin(sink: any MacDictationSampleSink) async throws {
+        try await begin(sink: sink, muted: false)
+    }
+
+    /// `begin(sink:)` with the stream's initial mute state set atomically with its start (a Space
+    /// held before the stream existed must not be lost). A `setMuted` while this begin is still
+    /// queued changes that initial state. Throws `CaptureError.dictationOff` after `shutdown()`
+    /// until the next `prepare()`.
+    func begin(sink: any MacDictationSampleSink, muted: Bool) async throws {
         let token = stream.withLockUnchecked { state -> Int in
             state.beginToken += 1
+            state.queuedBegins.append(QueuedBegin(token: state.beginToken, sink: sink, muted: muted))
+            // The press `endTailNow` announced has arrived.
+            state.beginExpectedUntil = nil
             return state.beginToken
         }
-        #if DEBUG
-        if let fixturePath = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_FIXTURE"], !fixturePath.isEmpty {
-            try await beginFixture(path: fixturePath, sink: sink, token: token)
-            return
-        }
-        #endif
-        switch Self.authorizationStatus {
-        case .authorized:
-            break
-        case .notDetermined:
-            guard await Self.requestAccess() else { throw CaptureError.microphoneDenied }
-        default:
-            throw CaptureError.microphoneDenied
-        }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            engineQueue.async { [self] in
-                do {
-                    try startStreaming(sink: sink, token: token)
-                    continuation.resume()
-                } catch {
-                    continuation.resume(throwing: error)
+        do {
+            #if DEBUG
+            if let fixturePath {
+                try await beginFixture(path: fixturePath, token: token)
+                return
+            }
+            #endif
+            switch Self.authorizationStatus {
+            case .authorized:
+                break
+            case .notDetermined:
+                guard await Self.requestAccess() else { throw CaptureError.microphoneDenied }
+            default:
+                throw CaptureError.microphoneDenied
+            }
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                engineQueue.async { [self] in
+                    do {
+                        try startStreaming(token: token)
+                        continuation.resume()
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        } catch {
+            // Never leave a queued claim (or a microphone kept running for it) behind.
+            stream.withLockUnchecked { $0.dropQueuedBegin(token) }
+            engineQueue.async { [self] in stopEngineIfIdle() }
+            throw error
         }
     }
 
-    /// While muted, captured audio is dropped (the utterance continues on unmute).
+    /// A new press arrived while a previous `finish(tailMs:)` is still recording its tail: end
+    /// that tail now (the finish returns its summary at once) so the next dictation's audio never
+    /// goes to the previous sink; a finish that hasn't reached its tail yet gets none. The engine
+    /// stays running for the `begin` that follows (up to `expectedBeginGrace`), so the new
+    /// dictation doesn't pay a cold start: its first audio arrives through the pre-roll ring.
+    func endTailNow() {
+        stream.withLockUnchecked { state in
+            state.tailCutToken = state.beginToken
+            if state.streaming, state.tailing {
+                state.endStream()
+            }
+            state.beginExpectedUntil = ContinuousClock.now.advanced(by: Self.expectedBeginGrace)
+        }
+    }
+
+    /// Cancels only if the current (or queued) stream belongs to `sink` (identity); a newer
+    /// dictation's stream is never touched.
+    func cancel(ifSink sink: any MacDictationSampleSink) {
+        let matched = stream.withLockUnchecked { state -> Bool in
+            let queued = state.queuedBegins.count
+            state.queuedBegins.removeAll { $0.sink === sink }
+            var matched = state.queuedBegins.count != queued
+            if state.streaming, let current = state.sink, current === sink {
+                state.endStream()
+                matched = true
+            }
+            return matched
+        }
+        guard matched else { return }
+        engineQueue.async { [self] in
+            stopFixtureIfIdle()
+            stopEngineIfIdle()
+        }
+    }
+
+    /// While muted, captured audio is dropped (the utterance continues on unmute). Applies to the
+    /// newest dictation: a begin still queued starts in this state.
     func setMuted(_ muted: Bool) {
         stream.withLockUnchecked { state in
+            if let newest = state.queuedBegins.indices.last, state.queuedBegins[newest].token > state.streamToken {
+                state.queuedBegins[newest].muted = muted
+                return
+            }
             state.muted = muted
             // Quiet tracking restarts after a mute so the tail never judges muted time.
             state.samplesSinceSpeech = 0
@@ -194,62 +299,78 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         }
     }
 
-    /// Adaptive tail, capped at `tailMs`: stops at once if the last ~100 ms are already below the
-    /// speech threshold, otherwise keeps capturing until ~120 ms of quiet or the cap. Then stops
-    /// streaming (and stops the engine unless keepWarm).
+    /// Adaptive tail, capped at `tailMs` from the call. First lets the audio captured up to the
+    /// call (the release) arrive from the tap and be analyzed (at most `maxReleaseDrain`), then
+    /// stops at once if its last ~100 ms are below the speech threshold, otherwise keeps capturing
+    /// until ~120 ms of quiet or the cap. Then stops streaming (and the engine, unless keepWarm or
+    /// a new press is on its way). Ends only streams begun before this call.
     func finish(tailMs: Int) async -> MacDictationCaptureSummary {
+        let releaseHostTime = mach_absolute_time()
         // The cap counts from release.
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(min(max(tailMs, 0), 2_000)))
+        let finishToken = stream.withLockUnchecked { $0.beginToken }
         // A `begin` still queued behind CoreAudio work runs first, so its audio gets its tail.
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             engineQueue.async { continuation.resume() }
         }
-        let stopsNow = stream.withLockUnchecked { state -> Bool in
-            state.stoppedToken = state.beginToken
-            guard state.streaming else { return true }
-            return state.muted || state.hitLimit || state.samplesSinceSpeech >= Self.quietToStopNowSamples
-        }
-        if !stopsNow {
-            while ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(5))
-                let done = stream.withLockUnchecked { state in
-                    !state.streaming || state.muted || state.hitLimit
-                        || state.samplesSinceSpeech >= Self.quietToEndTailSamples
-                }
-                if done { break }
+        let tailToken = stream.withLockUnchecked { state -> Int? in
+            state.stoppedToken = max(state.stoppedToken, finishToken)
+            state.queuedBegins.removeAll { $0.token <= finishToken }
+            guard state.streaming, state.streamToken <= finishToken else { return nil }
+            guard state.streamToken == finishToken else {
+                // An older stream nobody finished: never leave it running, but it gets no tail.
+                state.endStream()
+                return nil
             }
+            state.tailing = true
+            return finishToken
+        }
+        if let tailToken {
+            await recordTail(token: tailToken, releaseHostTime: releaseHostTime, deadline: deadline)
         }
         let summary = stream.withLockUnchecked { state -> MacDictationCaptureSummary in
-            state.endStream()
-            return state.summary
+            if state.streaming, state.streamToken <= finishToken {
+                state.endStream()
+            }
+            return state.summary(of: finishToken)
         }
         engineQueue.async { [self] in
-            #if DEBUG
-            stopFixture()
-            #endif
-            stopEngineUnlessWarm()
+            stopFixtureIfIdle()
+            stopEngineIfIdle()
+            logTapBufferOnce()
         }
         return summary
     }
 
-    /// Stops streaming immediately and discards.
+    /// Stops streaming immediately and discards (every stream and queued begin so far).
     func cancel() {
         stream.withLockUnchecked { state in
             state.stoppedToken = state.beginToken
+            state.queuedBegins.removeAll()
+            state.beginExpectedUntil = nil
             state.endStream()
         }
         engineQueue.async { [self] in
-            #if DEBUG
-            stopFixture()
-            #endif
-            stopEngineUnlessWarm()
+            stopFixtureIfIdle()
+            stopEngineIfIdle()
         }
     }
 
-    /// Tears the engine down (dictation disabled, app quitting).
+    /// Tears the engine down (dictation disabled, app quitting) and clears Keep Warm. Until
+    /// `prepare()` is called again nothing builds or starts the microphone, and `begin` throws.
     func shutdown() {
-        cancel()
+        stream.withLockUnchecked { state in
+            state.shutdownGeneration += 1
+            state.stoppedToken = state.beginToken
+            state.queuedBegins.removeAll()
+            state.beginExpectedUntil = nil
+            state.endStream()
+        }
         engineQueue.async { [self] in
+            keepWarm = false
+            #if DEBUG
+            stopFixture()
+            #endif
             removeListeners()
             tearDownEngine()
             needsRebuild = false
@@ -275,19 +396,75 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     private static let quietToStopNowSamples = 1_600
     /// ~120 ms of quiet ends the adaptive tail.
     private static let quietToEndTailSamples = 1_920
-    /// ~200 ms pre-roll kept while warm.
+    /// ~200 ms pre-roll kept while warm (and between a cut tail and the next begin).
     fileprivate static let prerollSamples = 3_200
     /// Level callbacks every 50 ms (~20 Hz).
     fileprivate static let levelWindowSamples = 800
+    /// How long `endTailNow` keeps the engine running for the begin it announces.
+    private static let expectedBeginGrace: Duration = .milliseconds(1_500)
+
+    /// The release drain's bound: one tap buffer plus delivery slack (the release instant falls
+    /// inside the buffer the tap delivers next).
+    private var maxReleaseDrain: Duration {
+        let bufferMs = stream.withLockUnchecked { $0.tapBufferMs } ?? 100
+        return .milliseconds(Int(min(max(bufferMs + 40, 40), 160).rounded()))
+    }
 
     private var isStreaming: Bool {
         stream.withLockUnchecked { $0.streaming }
     }
 
+    // MARK: - Tail
+
+    private func recordTail(token: Int, releaseHostTime: UInt64, deadline: ContinuousClock.Instant) async {
+        // 1. The tap delivers whole buffers after the fact: wait until audio captured up to the
+        //    release has been analyzed, so a final syllable in the last buffer isn't judged by the
+        //    quiet before it.
+        let drainDeadline = ContinuousClock.now.advanced(by: maxReleaseDrain)
+        var keepRecording = false
+        while true {
+            let verdict = stream.withLockUnchecked { state -> Bool? in
+                guard state.streaming, state.streamToken == token, !state.muted, !state.hitLimit,
+                      state.tailCutToken < token else { return false }
+                guard state.capturedThroughHostTime >= releaseHostTime else { return nil }
+                return state.samplesSinceSpeech < Self.quietToStopNowSamples
+            }
+            if let verdict {
+                keepRecording = verdict
+                break
+            }
+            if ContinuousClock.now >= drainDeadline || Task.isCancelled {
+                // Decide on what has arrived.
+                keepRecording = stream.withLockUnchecked { state in
+                    state.streaming && state.streamToken == token && !state.muted && !state.hitLimit
+                        && state.tailCutToken < token && state.samplesSinceSpeech < Self.quietToStopNowSamples
+                }
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        guard keepRecording else { return }
+        // 2. Still speaking at release: record until ~120 ms of quiet or the cap.
+        while ContinuousClock.now < deadline, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(5))
+            let done = stream.withLockUnchecked { state in
+                !state.streaming || state.streamToken != token || state.muted || state.hitLimit
+                    || state.tailCutToken >= token || state.samplesSinceSpeech >= Self.quietToEndTailSamples
+            }
+            if done { break }
+        }
+    }
+
     // MARK: - Engine (engineQueue)
 
-    private func startStreaming(sink: any MacDictationSampleSink, token: Int) throws {
+    private func startStreaming(token: Int) throws {
         dispatchPrecondition(condition: .onQueue(engineQueue))
+        guard !isShutDown else { throw CaptureError.dictationOff }
+        // Cancelled or superseded while queued: don't touch the hardware for it.
+        guard stream.withLockUnchecked({ $0.isQueued(token) }) else {
+            stopEngineIfIdle()
+            return
+        }
         installListenersIfNeeded()
         if engine == nil || (needsRebuild && !isStreaming) {
             try rebuildEngine()
@@ -297,12 +474,12 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         let deviceName = engineDeviceName
         let accepted = stream.withLockUnchecked { state -> Bool in
             // A finish/cancel that arrived while this begin waited means there's nothing to start.
-            guard state.stoppedToken < token else { return false }
-            state.startStream(sink: sink, deviceName: deviceName, withPreroll: wasRunning)
+            guard let entry = state.claimQueuedBegin(token) else { return false }
+            state.startStream(sink: entry.sink, token: token, deviceName: deviceName, withPreroll: wasRunning, muted: entry.muted)
             return true
         }
         guard accepted else {
-            stopEngineUnlessWarm()
+            stopEngineIfIdle()
             return
         }
         guard !wasRunning else { return }
@@ -310,7 +487,9 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         do {
             try engine.start()
         } catch {
-            stream.withLockUnchecked { $0.endStream() }
+            stream.withLockUnchecked { state in
+                if state.streamToken == token { state.endStream() }
+            }
             needsRebuild = true
             throw CaptureError.engineFailed(error.localizedDescription)
         }
@@ -319,6 +498,8 @@ final class MacDictationAudioCapture: @unchecked Sendable {
 
     private func rebuildEngine() throws {
         dispatchPrecondition(condition: .onQueue(engineQueue))
+        guard !isShutDown else { throw CaptureError.dictationOff }
+        guard !usesFixture else { throw CaptureError.engineFailed("the DEBUG fixture replaces the microphone") }
         tearDownEngine()
         guard Self.defaultDevice(kAudioHardwarePropertyDefaultInputDevice) != nil else {
             throw CaptureError.noInputDevice
@@ -340,7 +521,8 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw CaptureError.noInputDevice
         }
-        // ~20 ms buffers. `format: nil` taps whatever format the bus really has (it can lag a
+        // ~20 ms buffers requested (AVAudioEngine may deliver larger ones; the first delivered
+        // size is logged). `format: nil` taps whatever format the bus really has (it can lag a
         // device switch), and the converter follows each buffer's format, so a mismatch never
         // raises.
         let bufferSize = AVAudioFrameCount(max(256, (format.sampleRate * 0.02).rounded()))
@@ -350,7 +532,11 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         self.engine = engine
         engineDeviceName = deviceID.flatMap(Self.deviceName)
         needsRebuild = false
-        stream.withLockUnchecked { $0.clearPreroll() }
+        tapBufferLogged = false
+        stream.withLockUnchecked { state in
+            state.clearPreroll()
+            state.tapBufferMs = nil
+        }
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
@@ -359,7 +545,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             guard let self else { return }
             self.engineQueue.async { self.engineConfigurationChanged() }
         }
-        log.info("Dictation microphone prepared (\(Int(format.sampleRate)) Hz, \(format.channelCount) ch)")
+        log.info("Dictation microphone prepared (\(Int(format.sampleRate)) Hz, \(format.channelCount) ch, \(bufferSize)-frame tap requested)")
     }
 
     /// Installed from a nonisolated static so the tap block never inherits actor isolation.
@@ -369,11 +555,18 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         converter: MacDictationTapConverter,
         capture: MacDictationAudioCapture
     ) {
-        input.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [weak capture] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [weak capture] buffer, when in
             guard let capture else { return }
+            let rate = buffer.format.sampleRate
+            let seconds = rate > 0 ? Double(buffer.frameLength) / rate : 0
+            // Host time just past this buffer's last sample: what the release drain waits for.
+            let capturedThrough = when.isHostTimeValid
+                ? when.hostTime &+ AVAudioTime.hostTime(forSeconds: seconds)
+                : mach_absolute_time()
             converter.convert(buffer) { samples in
                 capture.process(samples)
             }
+            capture.markCaptured(throughHostTime: capturedThrough, bufferMs: seconds * 1_000)
         }
     }
 
@@ -391,7 +584,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     }
 
     private func startWarmEngineIfPossible() {
-        guard keepWarm, Self.authorizationStatus == .authorized else { return }
+        guard keepWarm, !isShutDown, !usesFixture, Self.authorizationStatus == .authorized else { return }
         do {
             if engine == nil || (needsRebuild && !isStreaming) {
                 try rebuildEngine()
@@ -406,8 +599,34 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         }
     }
 
+    /// Stops the microphone unless something still needs it: a stream, a queued begin, or a press
+    /// `endTailNow` announced (re-checked when its grace ends). Never starts anything after
+    /// `shutdown()`.
+    private func stopEngineIfIdle() {
+        dispatchPrecondition(condition: .onQueue(engineQueue))
+        guard !isShutDown else { return }
+        let (busy, expectedUntil) = stream.withLockUnchecked { state in
+            (state.streaming || !state.queuedBegins.isEmpty, state.beginExpectedUntil)
+        }
+        guard !busy else { return }
+        if let expectedUntil {
+            let remaining = ContinuousClock.now.duration(to: expectedUntil)
+            if remaining > .zero {
+                let delayMs = MacDictationTranscriber.milliseconds(remaining) + 5
+                engineQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                    self?.stopEngineIfIdle()
+                }
+                return
+            }
+            stream.withLockUnchecked { state in
+                if state.beginExpectedUntil == expectedUntil { state.beginExpectedUntil = nil }
+            }
+        }
+        stopEngineUnlessWarm()
+    }
+
     private func stopEngineUnlessWarm() {
-        guard !isStreaming else { return }
+        guard !isShutDown, !isStreaming else { return }
         if needsRebuild {
             routeDidChange(reason: "deferred rebuild")
             return
@@ -427,7 +646,14 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         stream.withLockUnchecked { $0.clearPreroll() }
     }
 
+    private func logTapBufferOnce() {
+        guard !tapBufferLogged, let bufferMs = stream.withLockUnchecked({ $0.tapBufferMs }) else { return }
+        tapBufferLogged = true
+        log.info("Dictation microphone delivers \(String(format: "%.1f", bufferMs)) ms buffers (release drain bound \(MacDictationTranscriber.milliseconds(maxReleaseDrain)) ms)")
+    }
+
     private func engineConfigurationChanged() {
+        guard !isShutDown else { return }
         let (wasStreaming, callback) = stream.withLockUnchecked { state -> (Bool, (@MainActor @Sendable (String) -> Void)?) in
             guard state.streaming else { return (false, nil) }
             state.endStream()
@@ -448,6 +674,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     /// Default input/output changed (or the preference did): rebuild now when idle, else after.
     private func routeDidChange(reason: String) {
         dispatchPrecondition(condition: .onQueue(engineQueue))
+        guard !isShutDown, !usesFixture else { return }
         guard engine != nil || needsRebuild else { return }
         guard !isStreaming else {
             needsRebuild = true
@@ -525,23 +752,42 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         }
     }
 
+    /// Everything captured up to `hostTime` has been through `process`.
+    fileprivate func markCaptured(throughHostTime hostTime: UInt64, bufferMs: Double) {
+        stream.withLockUnchecked { state in
+            state.capturedThroughHostTime = max(state.capturedThroughHostTime, hostTime)
+            state.tapBufferMs = bufferMs
+        }
+    }
+
     // MARK: - DEBUG fixture
 
+    private func stopFixtureIfIdle() {
+        #if DEBUG
+        if !isStreaming { stopFixture() }
+        #endif
+    }
+
     #if DEBUG
-    private func beginFixture(path: String, sink: any MacDictationSampleSink, token: Int) async throws {
+    private func beginFixture(path: String, token: Int) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             engineQueue.async { [self] in
                 do {
+                    guard !isShutDown else { throw CaptureError.dictationOff }
                     let samples: [Float]
                     if let cached = fixtureSamples {
                         samples = cached
                     } else {
-                        samples = try MacDictationAudioFile.read16kMono(URL(fileURLWithPath: path))
+                        do {
+                            samples = try MacDictationAudioFile.read16kMono(URL(fileURLWithPath: path))
+                        } catch {
+                            throw CaptureError.engineFailed("Fixture: \(error.localizedDescription)")
+                        }
                         fixtureSamples = samples
                     }
                     let accepted = stream.withLockUnchecked { state -> Bool in
-                        guard state.stoppedToken < token else { return false }
-                        state.startStream(sink: sink, deviceName: "Fixture", withPreroll: false)
+                        guard let entry = state.claimQueuedBegin(token) else { return false }
+                        state.startStream(sink: entry.sink, token: token, deviceName: "Fixture", withPreroll: false, muted: entry.muted)
                         return true
                     }
                     if accepted {
@@ -549,7 +795,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                     }
                     continuation.resume()
                 } catch {
-                    continuation.resume(throwing: CaptureError.engineFailed("Fixture: \(error.localizedDescription)"))
+                    continuation.resume(throwing: error)
                 }
             }
         }
@@ -576,6 +822,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             }
             cursor.delivered = due
             chunk.withUnsafeBufferPointer { self.process($0) }
+            self.markCaptured(throughHostTime: mach_absolute_time(), bufferMs: Double(chunk.count) / Self.sampleRate * 1_000)
         }
         fixtureTimer = timer
         timer.resume()
@@ -701,6 +948,13 @@ final class MacDictationAudioCapture: @unchecked Sendable {
 
 // MARK: - Stream state (guarded by the capture's lock)
 
+/// A `begin` waiting for the engine queue.
+private struct QueuedBegin {
+    var token: Int
+    var sink: any MacDictationSampleSink
+    var muted: Bool
+}
+
 private struct StreamState {
     var onLevel: (@MainActor @Sendable (Float) -> Void)?
     var onInterruption: (@MainActor @Sendable (String) -> Void)?
@@ -709,9 +963,27 @@ private struct StreamState {
     var streaming = false
     var sink: (any MacDictationSampleSink)?
     var muted = false
-    /// Incremented by each `begin`; `stoppedToken` catches finish/cancel racing a queued begin.
+    /// Each `begin` takes the next token. `streamToken` is the begin whose stream is (or last
+    /// was) current; begins at or below `stoppedToken` were covered by a finish/cancel/shutdown.
     var beginToken = 0
+    var streamToken = 0
     var stoppedToken = 0
+    /// Bumped by every `shutdown()` (see `MacDictationAudioCapture.armedGeneration`).
+    var shutdownGeneration = 0
+    /// Begins not started yet (newest last).
+    var queuedBegins: [QueuedBegin] = []
+    /// `endTailNow`: streams begun at or before this token get no (further) tail.
+    var tailCutToken = 0
+    /// A finish is recording this stream's tail.
+    var tailing = false
+    /// `endTailNow` announced a press: keep the engine running for its begin until then.
+    var beginExpectedUntil: ContinuousClock.Instant?
+    /// The previous stream's summary once it ended (the next stream resets the live fields).
+    var endedSummary: (token: Int, summary: MacDictationCaptureSummary)?
+    /// Host time just past the last sample `process` has seen (the release drain waits on it).
+    var capturedThroughHostTime: UInt64 = 0
+    /// Duration of the last delivered tap buffer (or fixture chunk).
+    var tapBufferMs: Double?
     var prerollPending = false
 
     // This dictation.
@@ -730,7 +1002,7 @@ private struct StreamState {
     var levelSumSquares: Float = 0
     var levelCount = 0
 
-    // Pre-roll ring (only filled while warm and idle).
+    // Pre-roll ring (filled whenever the engine runs without a stream).
     var preroll = [Float](repeating: 0, count: MacDictationAudioCapture.prerollSamples)
     var prerollWrite = 0
     var prerollFilled = 0
@@ -746,11 +1018,39 @@ private struct StreamState {
         )
     }
 
-    mutating func startStream(sink: any MacDictationSampleSink, deviceName: String?, withPreroll: Bool) {
+    /// The summary of the stream `token`'s begin started (none if it never started).
+    func summary(of token: Int) -> MacDictationCaptureSummary {
+        if streamToken == token { return summary }
+        if let ended = endedSummary, ended.token == token { return ended.summary }
+        return .none
+    }
+
+    func isQueued(_ token: Int) -> Bool {
+        queuedBegins.contains { $0.token == token }
+    }
+
+    mutating func dropQueuedBegin(_ token: Int) {
+        queuedBegins.removeAll { $0.token == token }
+    }
+
+    /// Removes `token`'s queued begin and returns it if it may still start.
+    mutating func claimQueuedBegin(_ token: Int) -> QueuedBegin? {
+        guard let index = queuedBegins.firstIndex(where: { $0.token == token }) else { return nil }
+        let entry = queuedBegins.remove(at: index)
+        guard token > stoppedToken, token > streamToken else { return nil }
+        return entry
+    }
+
+    mutating func startStream(sink: any MacDictationSampleSink, token: Int, deviceName: String?, withPreroll: Bool, muted: Bool) {
+        if streaming {
+            endedSummary = (streamToken, summary)
+        }
         self.sink = sink
+        streamToken = token
         self.deviceName = deviceName
         streaming = true
-        muted = false
+        tailing = false
+        self.muted = muted
         prerollPending = withPreroll
         deliveredSamples = 0
         peakLevel = 0
@@ -762,7 +1062,11 @@ private struct StreamState {
     }
 
     mutating func endStream() {
+        if streaming {
+            endedSummary = (streamToken, summary)
+        }
         streaming = false
+        tailing = false
         sink = nil
         prerollPending = false
         muted = false
@@ -801,6 +1105,7 @@ private struct StreamState {
         if !chunk.isEmpty {
             deliver(chunk, to: sink, levels: &levels)
         }
+        // Fires once per stream (`hitLimit` stops delivery until the next stream).
         if deliveredSamples >= Self.maxSamples, !hitLimit {
             hitLimit = true
             limitCallback = onLimitReached

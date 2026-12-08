@@ -12,11 +12,17 @@ import Foundation
 ///
 /// - `flagsChanged` for the hotkey's own key code → `hotkeyDown` / `hotkeyUp` (side-specific
 ///   device flag). A press while other modifiers are held is not reported (it's a shortcut).
+///   Another modifier newly pressed while a reported press is held → `otherKeyDown` (a chord).
 /// - `keyDown`/`keyUp` → `spaceDown(isRepeat:)`, `spaceUp`, `escapeDown`, `otherKeyDown`.
+///   Escape reaches `handler` once per press (its initial key-down); the answer is applied to that
+///   press's repeats and its key-up. Space reaches it on every down, repeat, and up.
 /// - The callback does no work beyond calling `handler` (which must be quick) and returns the
 ///   event or nil when `handler` returns true for Space/Escape. Modifier events are never swallowed.
 /// - Events Afterword posts itself (tagged with `syntheticEventUserData`) are ignored.
 /// - Re-enables itself on `tapDisabledByTimeout` / `tapDisabledByUserInput`.
+/// - A held hotkey is reconciled with the window server's modifier state (every 250 ms while held,
+///   and after the tap is re-enabled), so a release the tap never saw (Secure Keyboard Entry, a
+///   dropped event) still reports `hotkeyUp`.
 /// - Requires Accessibility (an active tap). `start()` returns false without it.
 @MainActor
 final class MacHotkeyMonitor {
@@ -57,8 +63,15 @@ final class MacHotkeyMonitor {
     private var runLoopSource: CFRunLoopSource?
     private var healthTask: Task<Void, Never>?
     private var hotkeyState: HotkeyState = .up
-    /// The last Escape key-down was swallowed, so its key-up is swallowed too.
-    private var swallowedEscapeDown = false
+    /// The swallow decision for the Escape press in progress, made on its initial key-down and
+    /// applied to its repeats and key-up (a repeat never re-asks, so an Escape held past the
+    /// cancel it caused stays swallowed through its release).
+    private var swallowingEscape = false
+    /// Modifier flags of the last `flagsChanged` event, to tell which modifier was just pressed.
+    private var lastModifierFlags: UInt64 = 0
+    /// The modifier state tables have shown the current hotkey press down, so they track it and
+    /// can be trusted to report its release (see `reconcileHotkeyWithCurrentFlags`).
+    private var hotkeySeenInStateTables = false
 
     private enum HotkeyState {
         case up
@@ -109,8 +122,7 @@ final class MacHotkeyMonitor {
         CGEvent.tapEnable(tap: tap, enable: true)
         self.tap = tap
         runLoopSource = source
-        hotkeyState = .up
-        swallowedEscapeDown = false
+        resetKeyState()
         isRunning = true
 
         switch Self.sessionTapKeepsKeyEvents() {
@@ -134,11 +146,17 @@ final class MacHotkeyMonitor {
         healthTask = nil
         tearDownTap()
         isRunning = false
-        hotkeyState = .up
-        swallowedEscapeDown = false
+        resetKeyState()
         if wasRunning {
             log.info("Hotkey: event tap stopped")
         }
+    }
+
+    private func resetKeyState() {
+        hotkeyState = .up
+        swallowingEscape = false
+        lastModifierFlags = 0
+        hotkeySeenInStateTables = false
     }
 
     // MARK: - Tap events (main thread, inside the tap callback)
@@ -169,9 +187,11 @@ final class MacHotkeyMonitor {
             case Self.spaceKeyCode:
                 return emit(.spaceDown(isRepeat: input.isRepeat), at: now)
             case Self.escapeKeyCode:
-                let swallow = emit(.escapeDown, at: now)
-                swallowedEscapeDown = swallow
-                return swallow
+                // Asked once per press; repeats reuse the answer (and aren't new presses).
+                if !input.isRepeat {
+                    swallowingEscape = emit(.escapeDown, at: now)
+                }
+                return swallowingEscape
             default:
                 // A held key's repeats aren't new presses.
                 if !input.isRepeat {
@@ -184,8 +204,8 @@ final class MacHotkeyMonitor {
             case Self.spaceKeyCode:
                 return emit(.spaceUp, at: now)
             case Self.escapeKeyCode:
-                let swallow = swallowedEscapeDown
-                swallowedEscapeDown = false
+                let swallow = swallowingEscape
+                swallowingEscape = false
                 return swallow
             default:
                 return false
@@ -198,22 +218,35 @@ final class MacHotkeyMonitor {
     private func handleFlagsChanged(keyCode: UInt16, flags: UInt64, at now: TimeInterval) {
         let spec = HotkeyFlags(hotkey)
         let isDown = spec.isDown(flags)
+        let previousFlags = lastModifierFlags
+        lastModifierFlags = flags
         guard keyCode == hotkey.keyCode else {
             // Another modifier changed. Its flags carry the full modifier state, so a hotkey we
             // think is down but whose bit is clear was released while we missed the event.
             if hotkeyState != .up, !isDown {
                 releaseHotkey(at: now)
+                return
+            }
+            // A modifier pressed while the hotkey is held is a chord (⌥⇧K), the same as a key:
+            // without this, Shift then a quick hotkey release would latch the microphone.
+            if hotkeyState == .down, spec.otherModifierPressed(flags, previous: previousFlags) {
+                _ = emit(.otherKeyDown, at: now)
             }
             return
         }
         switch (hotkeyState, isDown) {
         case (.up, true):
+            // Sampled now in case the tables already show the press; otherwise the first periodic
+            // check that sees it down confirms them.
+            hotkeySeenInStateTables = stateTablesShowHotkeyDown()
             if spec.otherModifiersHeld(flags) {
                 hotkeyState = .suppressed
             } else {
                 hotkeyState = .down
                 _ = emit(.hotkeyDown, at: now)
             }
+            // Reconcile at the held-key pace from now on.
+            startHealthChecks()
         case (.down, false), (.suppressed, false):
             releaseHotkey(at: now)
         case (.down, true), (.suppressed, true), (.up, false):
@@ -245,14 +278,36 @@ final class MacHotkeyMonitor {
         }
     }
 
-    /// After the tap was disabled, events may have been lost: settle the hotkey against the live
-    /// modifier state.
-    private func reconcileHotkeyWithCurrentFlags() {
+    /// Whether the window server's modifier state shows the hotkey down: the combined session
+    /// table (everything posted to this login session) or the HID system table (the physical
+    /// keyboard). Either one is enough, so a release is only inferred when both say up.
+    private func stateTablesShowHotkeyDown() -> Bool {
+        let spec = HotkeyFlags(hotkey)
+        return spec.isDown(CGEventSource.flagsState(.combinedSessionState).rawValue)
+            || spec.isDown(CGEventSource.flagsState(.hidSystemState).rawValue)
+    }
+
+    /// Settles a hotkey we think is held against the live modifier state, for a release the tap
+    /// never delivered (Secure Keyboard Entry can hide it while the tap stays enabled; a disabled
+    /// tap drops it).
+    ///
+    /// - `afterEventLoss` (the tap was just re-enabled; events were lost): release whenever the
+    ///   state tables say up.
+    /// - Periodic (nothing known to be lost): release only once the tables have shown this press
+    ///   down. Remote-control tools can post modifiers the tables never record; trusting an "up"
+    ///   from tables that never saw the press would end every remote dictation at the first poll.
+    private func reconcileHotkeyWithCurrentFlags(afterEventLoss: Bool) {
         guard hotkeyState != .up else { return }
-        let flags = CGEventSource.flagsState(.combinedSessionState).rawValue
-        if !HotkeyFlags(hotkey).isDown(flags) {
-            releaseHotkey(at: ProcessInfo.processInfo.systemUptime)
+        if stateTablesShowHotkeyDown() {
+            hotkeySeenInStateTables = true
+            return
         }
+        guard afterEventLoss || hotkeySeenInStateTables else { return }
+        log.warning(
+            "Hotkey: release not delivered to the tap (\(afterEventLoss ? "tap was disabled" : "secure input or a dropped event")); "
+                + "reported from the modifier state"
+        )
+        releaseHotkey(at: ProcessInfo.processInfo.systemUptime)
     }
 
     // MARK: - Tap lifecycle
@@ -269,21 +324,30 @@ final class MacHotkeyMonitor {
             return
         }
         log.warning("Hotkey: event tap disabled by \(reason); re-enabled")
-        reconcileHotkeyWithCurrentFlags()
+        reconcileHotkeyWithCurrentFlags(afterEventLoss: true)
     }
 
+    /// Health checks every 2 s; every 250 ms while the hotkey is held (bounds how long a missed
+    /// release keeps the microphone open). Restarted on each press so the faster pace applies
+    /// at once.
     private func startHealthChecks() {
         healthTask?.cancel()
         healthTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
+                guard let interval = self?.healthCheckInterval else { return }
+                try? await Task.sleep(for: interval)
                 guard !Task.isCancelled, let self else { return }
                 self.checkHealth()
             }
         }
     }
 
-    /// Catches a revoked permission or a tap that went away without a disable event.
+    private var healthCheckInterval: Duration {
+        hotkeyState == .up ? .seconds(2) : .milliseconds(250)
+    }
+
+    /// Catches a revoked permission, a tap that went away without a disable event, and a held
+    /// hotkey whose release never arrived.
     private func checkHealth() {
         guard isRunning, let tap else { return }
         guard AXIsProcessTrusted() else {
@@ -301,8 +365,10 @@ final class MacHotkeyMonitor {
                 return
             }
             log.warning("Hotkey: event tap found disabled; re-enabled")
-            reconcileHotkeyWithCurrentFlags()
+            reconcileHotkeyWithCurrentFlags(afterEventLoss: true)
+            return
         }
+        reconcileHotkeyWithCurrentFlags(afterEventLoss: false)
     }
 
     /// Not from inside the tap callback that is being torn down.
@@ -365,6 +431,8 @@ private struct HotkeyFlags {
     let generic: CGEventFlags
 
     private static let leftControl: UInt64 = 0x0000_0001 // NX_DEVICELCTLKEYMASK
+    private static let leftShift: UInt64 = 0x0000_0002 // NX_DEVICELSHIFTKEYMASK
+    private static let rightShift: UInt64 = 0x0000_0004 // NX_DEVICERSHIFTKEYMASK
     private static let leftCommand: UInt64 = 0x0000_0008 // NX_DEVICELCMDKEYMASK
     private static let rightCommand: UInt64 = 0x0000_0010 // NX_DEVICERCMDKEYMASK
     private static let leftOption: UInt64 = 0x0000_0020 // NX_DEVICELALTKEYMASK
@@ -392,10 +460,24 @@ private struct HotkeyFlags {
 
     /// Command, Control, Shift, Fn, or the same modifier's other side (Caps Lock doesn't count).
     func otherModifiersHeld(_ flags: UInt64) -> Bool {
-        let others = CGEventFlags([.maskCommand, .maskControl, .maskShift, .maskAlternate, .maskSecondaryFn])
-            .subtracting(generic)
-        return flags & others.rawValue != 0 || flags & oppositeDevice != 0
+        flags & otherGeneric != 0 || flags & oppositeDevice != 0
     }
+
+    /// Whether one of the modifiers `otherModifiersHeld` counts went down between `previous` and
+    /// `flags`. Side-specific bits catch a second key of a kind already held (the other Shift, the
+    /// hotkey's other side) when the keyboard reports them.
+    func otherModifierPressed(_ flags: UInt64, previous: UInt64) -> Bool {
+        let others = otherGeneric | (Self.allDeviceBits & ~device)
+        return flags & ~previous & others != 0
+    }
+
+    private var otherGeneric: UInt64 {
+        CGEventFlags([.maskCommand, .maskControl, .maskShift, .maskAlternate, .maskSecondaryFn])
+            .subtracting(generic).rawValue
+    }
+
+    private static let allDeviceBits = leftControl | leftShift | rightShift | leftCommand | rightCommand
+        | leftOption | rightOption | rightControl
 }
 
 /// The parts of a tap event the monitor needs, read synchronously in the callback.

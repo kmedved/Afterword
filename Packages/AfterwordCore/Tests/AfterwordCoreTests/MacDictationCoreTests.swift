@@ -810,3 +810,54 @@ struct DictationSampleBufferTests {
         #expect(level([.nan, 0.5]) == 0)
     }
 }
+
+// MARK: - Audit regressions
+
+@Suite("Mac Dictation Audit Regressions")
+struct MacDictationAuditRegressionTests {
+    @Test("One malformed replacement drops only itself, never the whole dictionary")
+    func lossyVocabulary() throws {
+        let id = UUID()
+        let json = """
+        {"terms":["Afterword","kubectl"],"replacements":[
+          {"id":"\(id.uuidString)","from":"after word","to":"Afterword"},
+          {"from":"no id","to":"broken"},
+          {"id":"not-a-uuid","from":"x","to":"y"}
+        ]}
+        """
+        let vocabulary = try JSONDecoder().decode(DictationVocabulary.self, from: Data(json.utf8))
+        #expect(vocabulary.terms == ["Afterword", "kubectl"])
+        #expect(vocabulary.replacements == [DictationReplacement(id: id, from: "after word", to: "Afterword")])
+        // Round-trips through the encoder unchanged.
+        let again = try JSONDecoder().decode(DictationVocabulary.self, from: JSONEncoder().encode(vocabulary))
+        #expect(again == vocabulary)
+    }
+
+    @Test("Mac preferences keep the dictionary when one replacement is unreadable")
+    func preferencesKeepDictionary() throws {
+        let json = """
+        {"style":"clean","vocabulary":{"terms":["Parakeet"],"replacements":[{"from":"oops"}]}}
+        """
+        let preferences = try JSONDecoder().decode(MacDictationPreferences.self, from: Data(json.utf8))
+        #expect(preferences.vocabulary.terms == ["Parakeet"])
+        #expect(preferences.vocabulary.replacements.isEmpty)
+    }
+
+    @Test("Terminals get one line even with per-app styles off")
+    func terminalFlatteningIsASafetyRule() {
+        var preferences = MacDictationPreferences()
+        preferences.perAppProfiles = false
+        #expect(preferences.flattensNewlines(forBundleID: "com.apple.Terminal"))
+        #expect(preferences.resolvedProfile(forBundleID: "com.apple.Terminal").flattensNewlines)
+        #expect(preferences.resolvedProfile(forBundleID: "com.apple.Terminal").style == preferences.style)
+        #expect(!preferences.flattensNewlines(forBundleID: "com.apple.Notes"))
+        #expect(!preferences.flattensNewlines(forBundleID: nil))
+    }
+
+    @Test("Paste Last's one-line rule matches the pipeline's")
+    func flattenedToOneLine() {
+        #expect(DictationPipeline.flattenedToOneLine("rm -rf build\nls\n\n  echo done\n") == "rm -rf build ls echo done")
+        #expect(DictationPipeline.flattenedToOneLine("one line") == "one line")
+        #expect(DictationPipeline.flattenedToOneLine("tabs\tstay\nbut lines go") == "tabs\tstay but lines go")
+    }
+}

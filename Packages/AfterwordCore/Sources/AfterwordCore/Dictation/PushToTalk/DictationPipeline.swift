@@ -271,6 +271,12 @@ public enum DictationPipeline {
         )
     }
 
+    /// `text` on one line (terminals): what the pipeline does for a flattening profile, also used
+    /// for Paste Last into a terminal.
+    public static func flattenedToOneLine(_ text: String) -> String {
+        flatteningNewlines(text)
+    }
+
     /// Every whitespace run that holds a line break becomes one space; then trimmed.
     static func flatteningNewlines(_ text: String) -> String {
         var output = ""
