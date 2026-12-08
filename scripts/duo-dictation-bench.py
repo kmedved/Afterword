@@ -185,6 +185,14 @@ def keyboard_logs(device, output, suffix):
     return path.read_text().splitlines()
 
 
+def nano_fallback_reason(detail):
+    structured = re.search(r'\bfallback="([^"]+)"', detail)
+    if structured:
+        return structured[1]
+    legacy = re.match(r" \(cohere-nano ([^)]+)\)", detail)
+    return legacy[1] if legacy else None
+
+
 def verify_keyboard_routes(before, after, output, require_typing_ready):
     if before:
         # AppLog may trim the beginning of the file during the run. Its tail identifies the boundary.
@@ -198,20 +206,24 @@ def verify_keyboard_routes(before, after, output, require_typing_ready):
     (output / "keyboard-routes.txt").write_text("\n".join(rows) + "\n")
     if len(events) != 3:
         raise SystemExit(f"Expected three new engine results, found {len(events)}. See keyboard-routes.txt.")
+    for event in events:
+        result = re.search(r"\bresult=(\w+)\b", event[2])
+        if result and result[1] != "text":
+            raise SystemExit(f"A spoken fixture did not produce text. {event[0]}")
     first, long_clip, after_typing = events
     if first[1] != "cohere-nano" and not (
-        first[1] == "apple-speech" and re.search(r"cohere-nano (?:still loading|not loaded)", first[2])
+        first[1] == "apple-speech" and nano_fallback_reason(first[2]) in ("still loading", "not loaded")
     ):
         raise SystemExit(f"Unexpected route for first short fixture. {first[0]}")
-    if long_clip[1] != "apple-speech" or "longer than 35 s" not in long_clip[2]:
+    if long_clip[1] != "apple-speech" or nano_fallback_reason(long_clip[2]) != "longer than 35 s":
         raise SystemExit(f"The long fixture did not demonstrate the 35-second fallback. {long_clip[0]}")
     if after_typing[1] != "cohere-nano":
         raise SystemExit(f"Nano did not handle the short fixture after typing. {after_typing[0]}")
     typing_report = re.search(r"\btypingReady=(true|false)\b", after_typing[2])
     if require_typing_ready and (typing_report is None or typing_report[1] != "true"):
-        raise SystemExit("The keyboard did not report a loaded typing model during the last dictation.")
+        raise SystemExit(f"The typing model was not loaded during the last dictation. {after_typing[0]}")
     print("The current run's engine routes:\n" + "\n".join(rows), flush=True)
-    footprints = [float(value) for line in after for value in re.findall(r"footprint (\d+(?:\.\d+)?) MB", line)]
+    footprints = [float(value) for line in after for value in re.findall(r"\bfootprint(?: |MB=)(\d+(?:\.\d+)?)", line)]
     if footprints:
         print(f"Largest logged keyboard footprint: {max(footprints):.1f} MB.", flush=True)
     if typing_report is None:
