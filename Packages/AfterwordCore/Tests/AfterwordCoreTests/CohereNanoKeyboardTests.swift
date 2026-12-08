@@ -33,7 +33,9 @@ struct CohereNanoKeyboardPolicyTests {
         #expect(CohereNanoKeyboardPolicy.loadVerdict(neuralBefore: 10 * mb, neuralAfter: 300 * mb) == .onNeuralEngine)
         #expect(CohereNanoKeyboardPolicy.loadVerdict(neuralBefore: 0, neuralAfter: 100 * mb) == .onNeuralEngine)
         #expect(CohereNanoKeyboardPolicy.loadVerdict(neuralBefore: 0, neuralAfter: 0) == .checkPlan)
-        #expect(CohereNanoKeyboardPolicy.loadVerdict(neuralBefore: 50 * mb, neuralAfter: 60 * mb) == .notOnNeuralEngine)
+        // A reload in the same process: the earlier load's Neural Engine memory hides the rise.
+        #expect(CohereNanoKeyboardPolicy.loadVerdict(neuralBefore: 641 * mb, neuralAfter: 426 * mb) == .checkPlan)
+        #expect(CohereNanoKeyboardPolicy.loadVerdict(neuralBefore: 50 * mb, neuralAfter: 60 * mb) == .checkPlan)
 
         #expect(CohereNanoKeyboardPolicy.planRunsOnNeuralEngine(neuralCost: 0.5, totalCost: 1))
         #expect(!CohereNanoKeyboardPolicy.planRunsOnNeuralEngine(neuralCost: 0.49, totalCost: 1))
@@ -48,7 +50,9 @@ struct CohereNanoKeyboardPolicyTests {
         #expect(try JSONDecoder().decode(KeyboardPreferences.self, from: data).warmEngine == .cohereNano)
         #expect(WarmSessionEngine.cohereNano.displayName == "Cohere Nano")
         let unknown = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"warmEngine":"cohereNanoV9"}"#.utf8))
-        #expect(unknown.warmEngine == .appleSpeech)
+        #expect(unknown.warmEngine == CohereNanoKeyboardPolicy.recommendedEngine())
+        #expect(CohereNanoKeyboardPolicy.recommendedEngine(physicalMemory: 12_000_000_000) == .cohereNano)
+        #expect(CohereNanoKeyboardPolicy.recommendedEngine(physicalMemory: 6_000_000_000) == .parakeet)
     }
 }
 

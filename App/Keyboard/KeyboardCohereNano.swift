@@ -152,8 +152,6 @@ final class KeyboardCohereNano {
                 switch verdict {
                 case .onNeuralEngine:
                     break
-                case .notOnNeuralEngine:
-                    return self.finishLoad(nil, setAside: "not on the Neural Engine")
                 case .checkPlan:
                     // Released before the plan is read, so the encoder is never resident twice.
                     runtime = nil

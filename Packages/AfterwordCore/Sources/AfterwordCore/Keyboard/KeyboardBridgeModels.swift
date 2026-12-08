@@ -398,7 +398,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         style: DictationStyle = .polished,
         captureMode: KeyboardCaptureMode = .automatic,
         warmDuration: WarmSessionDuration = .fifteenMinutes,
-        warmEngine: WarmSessionEngine = .appleSpeech,
+        warmEngine: WarmSessionEngine = CohereNanoKeyboardPolicy.recommendedEngine(),
         parakeetVariant: String = ParakeetModelCatalog.keyboardDefault,
         autocorrect: Bool = true,
         swipeTyping: Bool = true,

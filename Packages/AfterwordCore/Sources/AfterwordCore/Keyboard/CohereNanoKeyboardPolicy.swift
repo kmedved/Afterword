@@ -22,6 +22,16 @@ public enum CohereNanoKeyboardPolicy {
         physicalMemory >= minimumPhysicalMemory
     }
 
+    /// Keyboard dictation's default engine, from the keyboard bench on a physical iPhone Duo
+    /// (docs/DECISIONS.md §10): Cohere Nano where it runs (lowest word error rate, best in
+    /// noise and on names and terms), else Parakeet (V2). Until the model is downloaded and
+    /// loaded, the keyboard dictates with Apple Speech; Afterword downloads it on Wi-Fi.
+    public static func recommendedEngine(
+        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> WarmSessionEngine {
+        isEligible(physicalMemory: physicalMemory) ? .cohereNano : .parakeet
+    }
+
     /// The engines Settings offers: Cohere Nano only on eligible iPhones, unless it is already
     /// chosen (so the picker always shows the current choice).
     public static func offeredEngines(
@@ -39,18 +49,18 @@ public enum CohereNanoKeyboardPolicy {
 
     public enum LoadVerdict: Equatable, Sendable {
         case onNeuralEngine
-        /// iOS reported no Neural Engine memory at all: ask Core ML's compute plan instead.
+        /// No rise to go by: ask Core ML's compute plan instead.
         case checkPlan
-        case notOnNeuralEngine
     }
 
     /// Whether a finished load ran on the Neural Engine, from the process's Neural Engine memory
     /// before and after it. A model that fell back to the CPU would hold its weights inside the
-    /// keyboard's limit and transcribe far slower, so it is never used there.
+    /// keyboard's limit and transcribe far slower, so it is never used there. Without a rise —
+    /// iOS reported no Neural Engine memory, or a reload after an unload in the same process,
+    /// where the earlier load's Neural Engine memory hides it (measured on an iPhone Duo: the
+    /// reload's reading fell) — Core ML's plan decides.
     public static func loadVerdict(neuralBefore: Int, neuralAfter: Int) -> LoadVerdict {
-        if neuralAfter - neuralBefore >= neuralEngineEvidence { return .onNeuralEngine }
-        if neuralAfter == 0 { return .checkPlan }
-        return .notOnNeuralEngine
+        neuralAfter - neuralBefore >= neuralEngineEvidence ? .onNeuralEngine : .checkPlan
     }
 
     /// Core ML's plan puts at least half of the encoder's estimated cost on the Neural Engine.

@@ -168,7 +168,7 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 **Remaining caveats & non-goals:**
 1. **Language coverage differs from Parakeet & Whisper:** 14 languages (adds `zh/ja/ko/ar/vi`, drops `ru/uk/sv/da/fi/cs/hu/ro/bg/hr/sk/sl/et/lv/lt/mt`). Validate locales per model like `ParakeetModelCatalog.supportsLocale`; keep Whisper for the 99-language long tail.
 2. **Memory profile of `FV 2B 8-bit` (GPU):** Peaks at `~4.3–5.3 GB` unified RAM — negligible on the always-on **M5 Max (128 GB)** transcription hub, strictly **Mac-only** (never iPhone).
-3. **iPhone Jetsam untested:** `FV Nano 8-bit` peaked at `231–403 MB` on Mac; defer iPhone support until physically Jetsam-tested on hardware (and never run Cohere inside `Afterword-Keyboard`).
+3. **iPhone Jetsam untested:** `FV Nano 8-bit` peaked at `231–403 MB` on Mac; defer iPhone support until physically Jetsam-tested on hardware. *(Superseded by §10: upstream Hex's Neural Engine conversion of Nano runs inside `Afterword-Keyboard` on 8 GB iPhones, measured at a 79 MB peak against a 177 MB limit.)*
 4. **No custom vocabulary biasing:** Parakeet (`Fluid Speech Pro`) stays the **Mac Studio** dictation default (2× faster on `<5 s` clips + FluidAudio CTC vocabulary boosting in Phase 2).
 
 **Intended shape (when adopted, after Mac dictation Gate G1 & Phase 2):**
@@ -218,6 +218,38 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
   - `--verify-dictation --dictation-via-capture` (Gate G1 `< 300 ms` p95, `0` empty runs): **Nano** `20–42 ms` p50 (`28–66 ms` p95 idle; `33–40 ms` p95 ANE-contended across `08s`/`30s`, `97 ms` warm-up); **2B** `45–65 ms` p50 (`46–67 ms` p95 idle; `55–71 ms` p95 ANE-contended across `08s`/`30s`, `302 ms` warm-up).
 
 ---
+
+## 10. In-Keyboard iPhone Dictation Engines (Measured on a Physical iPhone Duo, 2026-12-08)
+
+**Decision:** Keyboard dictation transcribes **inside the keyboard extension** (no app switch, no warm session) with **Cohere Transcribe 2.0 Nano** on iPhones with 8 GB or more and **Parakeet TDT v2 (English)** elsewhere (`CohereNanoKeyboardPolicy.recommendedEngine`). Apple Speech takes a dictation while the model downloads or loads, past Nano's 35 s window, or when the keyboard is short of memory, and the keyboard's diagnostics log records why. Afterword downloads the chosen model on unmetered networks. Models live in the App Group (`Library/Application Support/models`) so the keyboard can load them; the keyboard only loads folders marked complete. Ported from upstream Hex (MIT), which ships both in its keyboard.
+
+**Why it was wrong before:** Afterword's keyboard only ever used Apple Speech, and on iOS 27 it reported Apple's model as missing (`AssetInventory.status` → `supported`) because the keyboard process hadn't reserved the locale itself, so Automatic sent every dictation to the app. The keyboard now reserves the locale (installed in 0.03 s when the app already has the files).
+
+**Method (fully automated, `scripts/keyboard-bench`):** a bench build (`AFTERWORD_BENCH`) runs each engine over fixture WAVs inside the real keyboard process, launched through Afterword's bench host with `devicectl`; the Mac scores the output with one text normalizer for every engine. Fixtures (545 clips, 66 min, references fixed in advance): LibriSpeech test-clean / test-other (100 each), FLEURS en_us (100, levelled to -26 dBFS), LibriSpeech-clean mixed with six-speaker café babble at 10 dB and 5 dB SNR and pink noise at 10 dB (40 each), dictation-style TTS sentences with names, numbers and coding terms in four voices (120; synthetic, so for comparing engines only), two long clips (42 s, 82 s), and three silence/noise clips. iPhone Duo (iPhone19,4), iOS 27.3, keyboard memory limit 177 MB.
+
+| WER % (lower is better) | Apple Speech | **Cohere Nano** | **Parakeet V2** | Fluid Speech Pro | Parakeet Ultra | Parakeet v3 | Parakeet Redux |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| LibriSpeech clean | **2.00** | 2.25 | 2.30 | 2.35 | 2.54 | 2.98 | 2.83 |
+| LibriSpeech other | 5.17 | 3.72 | **3.37** | 4.53 | 4.07 | 5.00 | 5.87 |
+| Babble 10 dB | 5.58 | **2.85** | 3.21 | **2.85** | 3.33 | 3.56 | 4.63 |
+| Babble 5 dB | 19.12 | 6.18 | 9.03 | **6.06** | 6.41 | 8.43 | 8.91 |
+| Pink noise 10 dB | 3.09 | **2.26** | 2.49 | 2.97 | 3.09 | 3.33 | 3.80 |
+| FLEURS | 7.46 | 5.05 | **4.69** | 5.19 | 4.92 | 5.37 | 6.33 |
+| Dictation TTS (exact terms /108) | 8.84 (77) | **4.07 (94)** | 5.52 (90) | 5.32 (85) | 5.46 (87) | 4.63 (86) | 7.80 (63) |
+| Long 42 s + 82 s | **0.59** | over 35 s → Apple | 1.18 | 1.18 | 1.18 | 1.18 | 1.18 |
+| **All (excluding long for Nano)** | 6.40 | **3.77** | 4.05 | 4.10 | 4.10 | 4.52 | 5.46 |
+| Text on silence (3 clips) | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Recognition p50 / p95 ms | 89–112 / 183–232 | 81 / 120 | **53–59 / 101–108** | 81 / 219 | 76 / 210 | 81 / 220 | 199 / 436 |
+| Keyboard peak footprint MB (limit 177) | 30–39 | 79 | 50–52 | 72 | 50 | 56 | 53 |
+| First load (compiles) / cached reload | — | 26.4 s / 0.2 s | 11.8–13.7 s / 0.3 s | 9.2 s / 0.2 s | 11.3 s / 0.3 s | 15.5 s / 0.2 s | 5.4 s / 0.5 s |
+
+Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both; their WER matched exactly, latency within run-to-run noise). No fixture ended the keyboard process.
+
+**Notes:**
+- Apple Speech wins only on clean read speech and long-form; it collapses in babble (19.1% at 5 dB) and misses names and terms (`Maya` → "Mighty and", `PostgreSQL` → "post-Ger SQL").
+- Cohere Nano's reload in the same process read a *fall* in Neural Engine memory (the earlier load's memory hides the rise), which the ported check took as "not on the Neural Engine"; it now asks Core ML's compute plan when there's no rise (`CohereNanoKeyboardPolicy.loadVerdict`).
+- Linking FluidAudio grows the keyboard binary from 8 MB to 27 MB; the keyboard's resting footprint stayed 25–36 MB.
+- Not yet measured: the same engines on a 6 GB iPhone (131 MB limit), a real microphone path (speaker → mic), and a cleanup pass after recognition.
 
 ## Spike 0 Decision Gates & Fallbacks
 

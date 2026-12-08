@@ -113,7 +113,7 @@ struct KeyboardBridgeTests {
         let decoded = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"style":"casual","haptics":false,"warmEngine":"unknown"}"#.utf8))
         #expect(decoded.style == .casual)
         #expect(decoded.haptics == false)
-        #expect(decoded.warmEngine == .appleSpeech)
+        #expect(decoded.warmEngine == CohereNanoKeyboardPolicy.recommendedEngine())
         #expect(decoded.captureMode == .automatic)
         #expect(decoded.autocorrect)
         #expect(decoded.parakeetVariant == ParakeetModelCatalog.keyboardDefault)
