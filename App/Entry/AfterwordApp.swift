@@ -1425,6 +1425,8 @@ private enum MacEngineVerifier {
             print("[OK] Foundation Models self-correction (\(scMs) ms, outcome=\(selfCorrectionOut.cleanup.rawValue)): \"\(selfCorrectionOut.insertionText)\"")
 
             let t1 = ContinuousClock.now
+            var editPrefs = fmPrefs
+            editPrefs.editModeEnabled = true
             let editOut = await DictationPipeline.process(
                 DictationPipeline.Input(
                     rawText: "make this shorter and more direct",
@@ -1433,7 +1435,7 @@ private enum MacEngineVerifier {
                     textAfter: nil,
                     selectedText: "I was just writing to let you know that I think we might possibly want to consider moving the meeting to Thursday afternoon if everyone is okay with that.",
                     isSecureTarget: false,
-                    preferences: fmPrefs
+                    preferences: editPrefs
                 ),
                 cleanup: fmStage,
                 cleanupDeadline: .seconds(8)

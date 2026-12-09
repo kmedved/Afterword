@@ -702,7 +702,10 @@
 			buildActionMask = 2147483647;
 			files = ();
 			inputFileListPaths = ();
-			inputPaths = ();
+			inputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/FluidAudio_LuxTtsG2pResources.bundle",
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+			);
 			name = "Strip Unused FluidAudio LuxTTS Resources";
 			outputFileListPaths = ();
 			outputPaths = ();
@@ -716,7 +719,10 @@
 			buildActionMask = 2147483647;
 			files = ();
 			inputFileListPaths = ();
-			inputPaths = ();
+			inputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/FluidAudio_LuxTtsG2pResources.bundle",
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+			);
 			name = "Strip Unused FluidAudio LuxTTS Resources";
 			outputFileListPaths = ();
 			outputPaths = ();
@@ -730,7 +736,10 @@
 			buildActionMask = 2147483647;
 			files = ();
 			inputFileListPaths = ();
-			inputPaths = ();
+			inputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/FluidAudio_LuxTtsG2pResources.bundle",
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+			);
 			name = "Strip Unused FluidAudio LuxTTS Resources";
 			outputFileListPaths = ();
 			outputPaths = ();

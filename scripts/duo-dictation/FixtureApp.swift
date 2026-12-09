@@ -156,6 +156,8 @@ private struct KeyboardFixtureView: View {
 
     var body: some View {
         VStack(spacing: 16) {
+            // Keep fixture controls clear of transient iOS notification banners at the top edge.
+            Spacer().frame(height: 84)
             TextField("Fixture input", text: $input)
                 .textFieldStyle(.roundedBorder)
                 .accessibilityIdentifier("fixture-input")

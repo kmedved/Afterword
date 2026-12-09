@@ -16,12 +16,21 @@ final class KeyboardTests: XCTestCase {
     func testAutomaticFromIdle() {
         guard prepareAutomatic() else { return }
         runDictation(requireInKeyboard: true, sequence: ["quick-message", "keyboard-long", "quick-message"])
+        verifyLastDictationRow()
     }
 
     @MainActor
     func testSilenceInKeyboard() {
         guard prepareAutomatic() else { return }
         runDictation(requireInKeyboard: true, sequence: ["silence"])
+    }
+
+    @MainActor
+    func testLivePreviewInKeyboard() {
+        guard prepareAutomatic() else { return }
+        guard setLivePreview(enabled: true) else { return }
+        defer { _ = setLivePreview(enabled: false) }
+        runDictation(requireInKeyboard: true, sequence: ["quick-message"])
     }
 
     @MainActor
@@ -57,6 +66,61 @@ final class KeyboardTests: XCTestCase {
     }
 
     @MainActor
+    private func setLivePreview(enabled: Bool) -> Bool {
+        let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
+        settings.activate()
+        guard settings.navigationBars["Keyboard"].waitForExistence(timeout: 5) else {
+            XCTFail("The Afterword keyboard settings did not open for live preview toggle.")
+            return false
+        }
+        let toggle = settings.switches["Live preview while dictating"].firstMatch
+        for _ in 0..<4 where !toggle.isHittable { settings.swipeUp() }
+        guard toggle.waitForExistence(timeout: 4) else {
+            XCTFail("The 'Live preview while dictating' switch did not appear.")
+            return false
+        }
+        let isOn = (toggle.value as? String) == "1"
+        if isOn != enabled {
+            toggle.tap()
+            let target = enabled ? "1" : "0"
+            let switched = NSPredicate(format: "value == %@", target)
+            let wait = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: switched, object: toggle)], timeout: 4)
+            guard wait == .completed else {
+                XCTFail("The 'Live preview while dictating' switch did not change to \(target).")
+                return false
+            }
+        }
+        return true
+    }
+
+    @MainActor
+    private func verifyLastDictationRow() {
+        let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
+        settings.activate()
+        guard settings.navigationBars["Keyboard"].waitForExistence(timeout: 5) else {
+            XCTFail("Could not return to Afterword keyboard settings to check Last dictation.")
+            return
+        }
+        let row = settings.descendants(matching: .any).matching(NSPredicate(
+            format: "label CONTAINS 'Last dictation'"
+        )).firstMatch
+        for _ in 0..<4 where !row.isHittable { settings.swipeUp() }
+        guard row.waitForExistence(timeout: 4) else {
+            XCTFail("The 'Last dictation' row did not appear in Keyboard Settings.")
+            return
+        }
+        let summary = row.label
+        let attachment = XCTAttachment(string: "Last dictation row: \(summary)")
+        attachment.name = "Last dictation UI"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTAssertTrue(
+            summary.contains("Cohere Nano"),
+            "Expected Last dictation row to mention Cohere Nano, got: \(summary)"
+        )
+    }
+
+    @MainActor
     private func runDictation(requireInKeyboard: Bool, sequence: [String]) {
         let app = XCUIApplication()
         app.launch()
@@ -64,8 +128,10 @@ final class KeyboardTests: XCTestCase {
         guard field.waitForExistence(timeout: 5) else { return fail("The fixture input did not appear.", in: app) }
         field.tap()
 
+        // Apple's built-in keyboard also labels its mic button "Dictate" with identifier "dictation";
+        // exclude it so the harness switches to Afterword whenever iOS reverted to the system keyboard.
         let dictate = app.buttons.matching(NSPredicate(
-            format: "label == 'Dictate' OR label == 'Open Afterword to dictate'"
+            format: "(label == 'Dictate' AND identifier != 'dictation') OR label == 'Open Afterword to dictate'"
         )).firstMatch
         let cancel = app.buttons["Cancel dictation"].firstMatch
         if !dictate.waitForExistence(timeout: 3), !cancel.exists {

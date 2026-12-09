@@ -155,7 +155,7 @@ def run_xcode(output, log_path, *args):
     with log_path.open("w") as log:
         run("xcodebuild", "-project", TARGET + ".xcodeproj", "-scheme", TARGET, "-configuration", "Release",
             "-derivedDataPath", str(output / "DerivedData"), "-jobs", "6", *args,
-            cwd=output, stdout=log, stderr=subprocess.STDOUT, timeout=420)
+            cwd=output, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=420)
 
 
 def await_test_device(device, seconds, open_settings):
@@ -248,12 +248,31 @@ def verify_keyboard_silence(before, after, output):
     print(f"Silent recording produced no text and no fallback. {results[0]}", flush=True)
 
 
-def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_ready, silence=False):
+def verify_keyboard_live_preview(before, after, output):
+    fresh = fresh_keyboard_logs(before, after)
+    preview_lines = [line.split("preview: ", 1)[1] for line in fresh if "preview: " in line]
+    results = [line.split("dictation: ", 1)[1] for line in fresh if "dictation: engine=" in line]
+    (output / "keyboard-live-preview.txt").write_text("\n".join(preview_lines + results) + "\n")
+    if not preview_lines:
+        raise SystemExit("Expected live preview diagnostics in keyboard.log, found none.")
+    if len(results) != 1 or not results[0].startswith("engine=cohere-nano result=text "):
+        raise SystemExit(f"Expected one Nano text result during live preview test. Found {results}.")
+    footprints = [float(value) for line in fresh for value in re.findall(r"\bfootprint(?: |MB=)(\d+(?:\.\d+)?)", line)]
+    peak = f"{max(footprints):.1f} MB" if footprints else "unknown"
+    print("Live preview events:\n" + "\n".join(preview_lines), flush=True)
+    print(f"Final dictation result: {results[0]}", flush=True)
+    print(f"Largest logged keyboard footprint during live preview: {peak}.", flush=True)
+
+
+def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_ready, silence=False, live_preview=False):
     result = output / f"Keyboard-{uuid.uuid4().hex[:8]}.xcresult"
-    log = output / ("silence.log" if silence else "automatic.log" if automatic else "keyboard.log")
+    log_name = "live-preview.log" if live_preview else "silence.log" if silence else "automatic.log" if automatic else "keyboard.log"
+    log = output / log_name
     method = "testAutomaticFromIdle" if automatic else "testDictateIntoAnotherApp"
     if silence:
         method = "testSilenceInKeyboard"
+    elif live_preview:
+        method = "testLivePreviewInKeyboard"
     print("Waiting for the Duo to be ready for the UI test.", flush=True)
     await_test_device(device, wait_for_unlock, open_settings=automatic)
     suffix = result.stem
@@ -271,6 +290,8 @@ def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_rea
                 after = keyboard_logs(device, output, "after-" + suffix)
                 if silence:
                     verify_keyboard_silence(before, after, output)
+                elif live_preview:
+                    verify_keyboard_live_preview(before, after, output)
                 else:
                     verify_keyboard_routes(before, after, output, require_typing_ready)
             except (OSError, subprocess.SubprocessError, SystemExit) as error:
@@ -373,8 +394,8 @@ def main():
     parser.add_argument("--profile", default="iPhone Duo Development Wildcard")
     parser.add_argument("--output", type=Path, help="Run directory, defaults to a fresh temporary directory.")
     parser.add_argument("--team", help="Development team, defaults to App/Config/Signing.local.xcconfig.")
-    parser.add_argument("--lane", choices=("all", "models", "keyboard", "automatic", "silence"), default="all",
-                        help="Compare recognizers and test the configured route (all), run the in-keyboard Nano suite (automatic), or test silent capture.")
+    parser.add_argument("--lane", choices=("all", "models", "keyboard", "automatic", "silence", "live-preview"), default="all",
+                        help="Compare recognizers and test the configured route (all), run the in-keyboard Nano suite (automatic), test silent capture (silence), or test opt-in live word preview (live-preview).")
     parser.add_argument("--wait-for-unlock", type=int, default=240, help="Seconds to wait for the Duo's UI to become available.")
     parser.add_argument("--build-only", action="store_true", help="Sign the harness without installing or launching anything.")
     parser.add_argument("--require-typing-ready", action="store_true", help="Require the typing model to be loaded for the final Nano clip.")
@@ -387,6 +408,7 @@ def main():
     print(f"Results: {output}", flush=True)
     include_models = args.lane in ("models", "all")
     silence = args.lane == "silence"
+    live_preview = args.lane == "live-preview"
     fixtures = make_fixtures(output / "Fixtures", automatic=args.lane == "automatic", include_models=include_models, silence=silence)
     generate_project(output, team, args.profile, include_models=include_models)
     build_for_device(output)
@@ -399,10 +421,12 @@ def main():
         except (subprocess.SubprocessError, SystemExit) as error:
             print(f"Recognizer benchmark did not complete. {error}", file=sys.stderr, flush=True)
             passed = False
-    if args.lane in ("keyboard", "automatic", "silence", "all"):
+    if args.lane in ("keyboard", "automatic", "silence", "live-preview", "all"):
         try:
-            keyboard_test(device, output, automatic=args.lane in ("automatic", "silence"), wait_for_unlock=args.wait_for_unlock,
-                          require_typing_ready=args.require_typing_ready, silence=silence)
+            keyboard_test(device, output, automatic=args.lane in ("automatic", "silence", "live-preview"),
+                          wait_for_unlock=args.wait_for_unlock,
+                          require_typing_ready=args.require_typing_ready,
+                          silence=silence, live_preview=live_preview)
         except (subprocess.SubprocessError, SystemExit) as error:
             print(f"Keyboard test did not pass. {error}", file=sys.stderr, flush=True)
             passed = False
