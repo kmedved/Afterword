@@ -2,27 +2,32 @@ import Foundation
 
 // CONTRACT (v2.1 Mac push-to-talk). Owner: Core agent. Public API is frozen; bodies are stubs to implement.
 
-/// The speech engine Mac dictation uses (never a silent fallback between them).
+/// The speech engine Mac dictation uses. Explicit choices never silently fall back;
+/// `.automatic` deterministically picks the best local model already installed on this Mac
+/// (Cohere 2.0 2B → Cohere 2.0 Nano → Parakeet → Apple Speech).
 public enum MacDictationEngineChoice: String, Codable, CaseIterable, Sendable, Identifiable {
-    case parakeet
+    case automatic
     case cohere2B
     case cohereNano
+    case parakeet
     case appleSpeech
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .parakeet: "Parakeet (Neural Engine)"
+        case .automatic: "Automatic (Best Installed)"
         case .cohere2B: "Cohere 2.0 (2B · GPU)"
         case .cohereNano: "Cohere 2.0 Nano"
+        case .parakeet: "Parakeet (Neural Engine)"
         case .appleSpeech: "Apple Speech"
         }
     }
 
-    /// The transcript engine ID (`ParakeetModelCatalog.engineID` / `CohereModelCatalog.engineID` / `"apple-speech"`).
+    /// The transcript engine ID (`"auto"`, `ParakeetModelCatalog.engineID`, `CohereModelCatalog.engineID`, or `"apple-speech"`).
     public var engineID: String {
         switch self {
+        case .automatic: "auto"
         case .parakeet: ParakeetModelCatalog.engineID
         case .cohere2B, .cohereNano: CohereModelCatalog.engineID
         case .appleSpeech: "apple-speech"
@@ -34,8 +39,43 @@ public enum MacDictationEngineChoice: String, Codable, CaseIterable, Sendable, I
         switch self {
         case .cohere2B: CohereModelCatalog.cohere2BID
         case .cohereNano: CohereModelCatalog.cohereNanoID
-        case .parakeet, .appleSpeech: nil
+        case .automatic, .parakeet, .appleSpeech: nil
         }
+    }
+
+    /// Resolves `.automatic` to the highest-quality local engine already installed on this Mac.
+    /// Explicit choices are returned verbatim (Invariant #5: no silent fallback on explicit requests).
+    public func resolved(
+        installedCohereVariants: Set<String>,
+        installedParakeetVariants: Set<String>,
+        preferredParakeetVariant: String,
+        supportsAppleSpeech: Bool
+    ) -> (engine: MacDictationEngineChoice, parakeetVariant: String) {
+        guard self == .automatic else {
+            return (self, preferredParakeetVariant)
+        }
+        if installedCohereVariants.contains(CohereModelCatalog.cohere2BID) {
+            return (.cohere2B, preferredParakeetVariant)
+        }
+        if installedCohereVariants.contains(CohereModelCatalog.cohereNanoID) {
+            return (.cohereNano, preferredParakeetVariant)
+        }
+        if installedParakeetVariants.contains(preferredParakeetVariant) {
+            return (.parakeet, preferredParakeetVariant)
+        }
+        if installedParakeetVariants.contains(ParakeetModelCatalog.fluidSpeechProID) {
+            return (.parakeet, ParakeetModelCatalog.fluidSpeechProID)
+        }
+        if let firstInstalled = ParakeetModelCatalog.presets.first(where: { installedParakeetVariants.contains($0.id) }) {
+            return (.parakeet, firstInstalled.id)
+        }
+        if let anyInstalled = installedParakeetVariants.sorted().first {
+            return (.parakeet, anyInstalled)
+        }
+        if supportsAppleSpeech {
+            return (.appleSpeech, preferredParakeetVariant)
+        }
+        return (.cohere2B, preferredParakeetVariant)
     }
 }
 
@@ -76,7 +116,7 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     public var hotkey: PushToTalkHotkey = .rightOption
     public var activation: PushToTalkActivation = .holdOrToggle
     public var holdSpaceToMute: Bool = true
-    public var engine: MacDictationEngineChoice = .parakeet
+    public var engine: MacDictationEngineChoice = .automatic
     public var parakeetVariant: String = ParakeetModelCatalog.fluidSpeechProID
     /// Empty: automatic language (Parakeet) or the system locale (Apple Speech).
     public var localeIdentifier: String = ""

@@ -13,6 +13,13 @@ struct MacMenuBarView: View {
         store.transcription?.activeDiarizationRecordingID ?? store.transcription?.activeAttempt?.key.recordingId
     }
 
+    private var showsQueueCard: Bool {
+        activeRecordingID != nil
+            || store.transcription?.isDownloadingAnyModel == true
+            || (store.transcription?.pendingManualRetries.isEmpty == false)
+            || failureCount > 0
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
@@ -21,8 +28,9 @@ struct MacMenuBarView: View {
             if let dictation = store.dictation {
                 MacMenuBarDictationSection(controller: dictation, openDictationSettings: openDictationSettings)
             }
-            queueCard
-            autoTranscribeToggle
+            if showsQueueCard {
+                queueCard
+            }
             Divider()
             footer
         }
@@ -259,25 +267,6 @@ struct MacMenuBarView: View {
         return AfterwordFormatters.displayTitle(for: recording.manifest)
     }
 
-    // MARK: Auto-transcribe
-
-    private var autoTranscribeToggle: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Toggle(
-                "Auto-transcribe on this Mac",
-                isOn: Binding(
-                    get: { store.settings.autoTranscribeOnThisMac },
-                    set: { store.setAutoTranscribeOnThisMac($0) }
-                )
-            )
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            Text("Keep on for always-on Macs; off for laptops.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
     // MARK: Dictation
 
     private func openDictationSettings() {
@@ -361,29 +350,61 @@ private struct MacMenuBarDictationSection: View {
                 .accessibilityLabel("Dictation Settings")
             }
 
-            HStack(spacing: 8) {
-                Button { controller.toggleDictationFromMenu() } label: {
-                    Label(primaryTitle, systemImage: primarySymbol)
+            if let lastText = controller.lastDictation?.text.trimmingCharacters(in: .whitespacesAndNewlines),
+               !lastText.isEmpty,
+               controller.phase != .listening,
+               controller.phase != .transcribing {
+                Text("“\(lastText)”")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            if !controller.permissions.accessibility, controller.preferences.isEnabled {
+                Button {
+                    controller.requestAccessibility()
+                } label: {
+                    Label("Grant Accessibility…", systemImage: "lock.open")
                         .frame(maxWidth: .infinity)
                 }
-                .disabled(!canToggle)
-
-                Button { controller.pasteLastDictation() } label: {
-                    HStack(spacing: 5) {
-                        Text("Paste Last")
-                        if controller.preferences.pasteLastShortcutEnabled {
-                            Text(controller.pasteLastShortcutDisplay)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            } else if (controller.permissions.microphone == .denied || controller.permissions.microphone == .restricted),
+                      controller.preferences.isEnabled {
+                Button {
+                    MacDictationPermissions.openMicrophoneSettings()
+                } label: {
+                    Label("Allow Microphone…", systemImage: "mic.badge.plus")
+                        .frame(maxWidth: .infinity)
                 }
-                .disabled(controller.lastDictation == nil)
-                .help("Paste your most recent dictation into the focused app")
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            } else {
+                HStack(spacing: 8) {
+                    Button { controller.toggleDictationFromMenu() } label: {
+                        Label(primaryTitle, systemImage: primarySymbol)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(!canToggle)
+
+                    Button { controller.pasteLastDictation() } label: {
+                        HStack(spacing: 5) {
+                            Text("Paste Last")
+                            if controller.preferences.pasteLastShortcutEnabled {
+                                Text(controller.pasteLastShortcutDisplay)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .disabled(controller.lastDictation == nil)
+                    .help("Paste your most recent dictation into the focused app")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)

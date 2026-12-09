@@ -221,17 +221,32 @@ final class MacDictationController: ObservableObject {
         self.isCloudCleanupActive = preferences.effectiveCleanupTier.usesCloud
     }
 
-    /// Short engine name for the HUD ("Fluid Speech Pro", "Apple Speech").
+    /// Effective engine and Parakeet variant after resolving `.automatic` against installed models.
+    var resolvedEngineChoice: (engine: MacDictationEngineChoice, parakeetVariant: String) {
+        let appleSupported: Bool = {
+            if #available(macOS 26.0, *) { return true }
+            return false
+        }()
+        return preferences.engine.resolved(
+            installedCohereVariants: installedCohereVariants,
+            installedParakeetVariants: installedParakeetVariants,
+            preferredParakeetVariant: preferences.parakeetVariant,
+            supportsAppleSpeech: appleSupported
+        )
+    }
+
+    /// Short engine name for the HUD ("Cohere 2.0 (2B)", "Fluid Speech Pro", "Apple Speech").
     var engineDisplayName: String {
-        switch preferences.engine {
-        case .appleSpeech:
+        let resolved = resolvedEngineChoice
+        switch resolved.engine {
+        case .automatic, .appleSpeech:
             return "Apple Speech"
         case .cohere2B:
             return "Cohere 2.0 (2B)"
         case .cohereNano:
             return "Cohere 2.0 Nano"
         case .parakeet:
-            let name = ParakeetModelCatalog.preset(for: preferences.parakeetVariant)?.displayName ?? preferences.parakeetVariant
+            let name = ParakeetModelCatalog.preset(for: resolved.parakeetVariant)?.displayName ?? resolved.parakeetVariant
             // "Fluid Speech Pro (Multilingual)" → "Fluid Speech Pro"
             if let paren = name.firstIndex(of: "(") {
                 return name[..<paren].trimmingCharacters(in: .whitespaces)
@@ -758,14 +773,21 @@ final class MacDictationController: ObservableObject {
             let installedCohere = await transcriber.installedCohereVariants()
             let cohereBackends = await transcriber.installedCohereBackends()
             guard let self else { return }
+            let previousResolved = self.resolvedEngineChoice
             let previouslyParakeet = self.installedParakeetVariants
             let previouslyCohere = self.installedCohereVariants
             let previousBackends = self.installedCohereBackends
             self.installedParakeetVariants = installed
             self.installedCohereVariants = installedCohere
             self.installedCohereBackends = cohereBackends
-            let selected = self.preferences.parakeetVariant
-            if self.preferences.isEnabled, self.preferences.engine == .parakeet,
+            let nextResolved = self.resolvedEngineChoice
+            let selected = nextResolved.parakeetVariant
+            if self.preferences.isEnabled, self.preferences.engine == .automatic,
+               (previousResolved.engine != nextResolved.engine
+                || previousResolved.parakeetVariant != nextResolved.parakeetVariant
+                || (nextResolved.engine.cohereVariantID.map { previousBackends[$0] != cohereBackends[$0] } ?? false)) {
+                self.warmEngine(force: true)
+            } else if self.preferences.isEnabled, self.preferences.engine == .parakeet,
                installed.contains(selected), !previouslyParakeet.contains(selected) {
                 self.warmEngine(force: true)
             } else if self.preferences.isEnabled,
@@ -779,12 +801,13 @@ final class MacDictationController: ObservableObject {
 
     /// Settings wants to delete a Cohere model: release it from dictation first.
     func cohereModelWillBeRemoved(variant: String) async -> Bool {
-        if preferences.engine.cohereVariantID == variant {
+        let affected = resolvedEngineChoice.engine.cohereVariantID == variant
+        if affected {
             warmTask?.cancel()
             warmTask = nil
         }
         let released = await transcriber.releaseCohereForRemoval(variant: variant)
-        if released, preferences.engine.cohereVariantID == variant {
+        if released, affected {
             engineStatus = "Not loaded"
         }
         if !released {
@@ -796,12 +819,13 @@ final class MacDictationController: ObservableObject {
     /// Settings wants to delete a Parakeet model: release it from dictation first. Returns false
     /// (removal refused) while a dictation session is using it.
     func modelWillBeRemoved(variant: String) async -> Bool {
-        if preferences.parakeetVariant == variant {
+        let affected = resolvedEngineChoice.engine == .parakeet && resolvedEngineChoice.parakeetVariant == variant
+        if affected {
             warmTask?.cancel()
             warmTask = nil
         }
         let released = await transcriber.releaseForRemoval(variant: variant)
-        if released, preferences.parakeetVariant == variant {
+        if released, affected {
             engineStatus = "Not loaded"
         }
         if !released {

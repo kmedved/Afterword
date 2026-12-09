@@ -104,6 +104,8 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var warmCleanupTier = PhoneDictationCleanup.tier
     @State private var anthropicKeyDraft = ""
     @State private var hasAnthropicKey = PhoneKeychainStore.hasAnthropicAPIKey()
+    @State private var showsSetupDetails = false
+    @State private var showsAdvanced = false
     @State private var now = Date()
     private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -118,30 +120,29 @@ struct iPhoneKeyboardSettingsView: View {
         model.bridge?.fullAccessReport
     }
 
+    private var isSetupComplete: Bool {
+        model.bridge != nil && fullAccessReport?.isOn == true && microphoneGranted
+    }
+
     var body: some View {
         Form {
             setupSection
             dictationSection
-            styleSection
-            warmCleanupSection
             dictionarySection
             replacementsSection
             typingSection
             SmartContextAutocorrectSection()
-            Section {
-                NavigationLink {
-                    KeyboardSandboxView(store: store)
-                } label: {
-                    Label("Try Keyboard Sandbox", systemImage: "keyboard")
-                }
-            } footer: {
-                Text("Type, swipe and dictate with the live keyboard without switching keyboards.")
-            }
+            advancedSection
         }
         .navigationTitle("Keyboard")
         .navigationBarTitleDisplayMode(.inline)
         .tint(keyboardTint)
-        .onAppear { model.reload() }
+        .onAppear {
+            model.reload()
+            if model.preferences.captureMode == .warmSessionOnly || store.dictationSession?.isWarm == true {
+                showsAdvanced = true
+            }
+        }
         .onReceive(clock) {
             now = $0
             model.reloadLastDictation()
@@ -154,37 +155,63 @@ struct iPhoneKeyboardSettingsView: View {
 
     // MARK: - Setup
 
+    @ViewBuilder
     private var setupSection: some View {
-        Section {
-            checklistRow(
-                "Add the Afterword keyboard",
-                detail: "Settings › General › Keyboard › Keyboards › Add New Keyboard › Afterword",
-                done: fullAccessReport != nil
-            )
-            checklistRow(
-                "Allow Full Access",
-                detail: fullAccessDetail,
-                done: fullAccessReport?.isOn == true
-            )
-            checklistRow(
-                "Allow the microphone",
-                detail: "Afterword asks the first time you dictate.",
-                done: microphoneGranted
-            )
-            Button("Open Settings", systemImage: "gear") {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
+        if isSetupComplete {
+            Section {
+                DisclosureGroup(isExpanded: $showsSetupDetails) {
+                    checklistRows
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(keyboardTint)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Keyboard Ready")
+                                .font(.body.weight(.medium))
+                            Text("\(model.preferences.captureMode.displayName) · \(model.preferences.warmEngine.displayName)")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
-            if model.bridge == nil {
-                Label("The App Group isn't available, so settings can't reach the keyboard.", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
-                    .font(.footnote)
+        } else {
+            Section {
+                checklistRows
+            } header: {
+                Text("Setup")
+            } footer: {
+                Text("The keyboard reports its status each time it opens in another app. Full Access is needed for on-device dictation and shared settings.")
             }
-        } header: {
-            Text("Setup")
-        } footer: {
-            Text("The keyboard reports its setup each time it's shown in another app. Without Full Access it can't report at all, so if you turn Full Access off later, this list keeps showing the last report until the keyboard is shown with it on again.")
+        }
+    }
+
+    @ViewBuilder
+    private var checklistRows: some View {
+        checklistRow(
+            "Add the Afterword keyboard",
+            detail: "Settings › General › Keyboard › Keyboards › Add New Keyboard › Afterword",
+            done: fullAccessReport != nil
+        )
+        checklistRow(
+            "Allow Full Access",
+            detail: fullAccessDetail,
+            done: fullAccessReport?.isOn == true
+        )
+        checklistRow(
+            "Allow the microphone",
+            detail: "Afterword asks the first time you dictate.",
+            done: microphoneGranted
+        )
+        Button("Open Settings", systemImage: "gear") {
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+                UIApplication.shared.open(url)
+            }
+        }
+        if model.bridge == nil {
+            Label("The App Group isn't available, so settings can't reach the keyboard.", systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.orange)
+                .font(.footnote)
         }
     }
 
@@ -213,32 +240,6 @@ struct iPhoneKeyboardSettingsView: View {
 
     private var dictationSection: some View {
         Section {
-            Picker("Capture Mode", selection: model.binding(\.captureMode)) {
-                ForEach(KeyboardCaptureMode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
-                }
-            }
-            Picker("Keep Warm", selection: model.binding(\.warmDuration)) {
-                ForEach(WarmSessionDuration.allCases) { duration in
-                    Text(duration.title).tag(duration)
-                }
-            }
-            HStack {
-                warmStatusBadge
-                Spacer()
-                if store.dictationSession?.isWarm == true {
-                    Button("Stop", systemImage: "stop.fill") {
-                        store.dictationSession?.stopWarmSession(reason: "stopped in Settings")
-                    }
-                    .buttonStyle(.bordered)
-                } else {
-                    Button("Start", systemImage: "mic.fill") {
-                        Task { await store.dictationSession?.startWarmSession(keepWarm: true) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(store.dictationSession == nil || store.capture.isRecording)
-                }
-            }
             Picker("Engine", selection: model.binding(\.warmEngine)) {
                 // Cohere Nano only on iPhones with 8 GB or more, where the keyboard can hold it.
                 ForEach(CohereNanoKeyboardPolicy.offeredEngines(selected: model.preferences.warmEngine)) { engine in
@@ -256,6 +257,11 @@ struct iPhoneKeyboardSettingsView: View {
             if model.preferences.warmEngine == .cohereNano {
                 cohereNanoModelStatus
             }
+            Picker("Default Style", selection: model.binding(\.style)) {
+                ForEach(DictationStyle.allCases) { style in
+                    Text(style.displayName).tag(style)
+                }
+            }
             lastDictationRow
             Toggle("Live preview while dictating", isOn: $livePreview)
                 .onChange(of: livePreview) { _, on in
@@ -265,7 +271,56 @@ struct iPhoneKeyboardSettingsView: View {
         } header: {
             Text("Dictation")
         } footer: {
-            Text("Automatic dictates inside the keyboard on iOS 26 and later, and uses the warm session otherwise. With Parakeet or Cohere Nano, the keyboard runs the model itself once it's downloaded and has loaded (the first load after an update takes a few seconds); until then, when the keyboard is short of memory, or for Cohere Nano a dictation over 35 seconds, it dictates with Apple Speech. The warm session keeps Afterword's microphone open in the background so the Dictate key starts instantly. Live preview shows your words in the keyboard as you speak, with Apple Speech when its model is already on this iPhone and the keyboard has memory to spare; the chosen engine still writes the final text. Dictation audio is transcribed on this iPhone and deleted, never saved as a recording or synced.")
+            Text("\(model.preferences.style.shortDescription) Dictation runs directly inside the keyboard on iOS 26+ (falling back to Apple Speech while a model loads or over 35 s with Cohere Nano). Audio is transcribed on this iPhone and immediately discarded.")
+        }
+    }
+
+    // MARK: - Advanced & Warm Session
+
+    private var advancedSection: some View {
+        Section {
+            DisclosureGroup(isExpanded: $showsAdvanced) {
+                Picker("Capture Mode", selection: model.binding(\.captureMode)) {
+                    ForEach(KeyboardCaptureMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                Picker("Keep Warm", selection: model.binding(\.warmDuration)) {
+                    ForEach(WarmSessionDuration.allCases) { duration in
+                        Text(duration.title).tag(duration)
+                    }
+                }
+                HStack {
+                    warmStatusBadge
+                    Spacer()
+                    if store.dictationSession?.isWarm == true {
+                        Button("Stop", systemImage: "stop.fill") {
+                            store.dictationSession?.stopWarmSession(reason: "stopped in Settings")
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button("Start", systemImage: "mic.fill") {
+                            Task { await store.dictationSession?.startWarmSession(keepWarm: true) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.dictationSession == nil || store.capture.isRecording)
+                    }
+                }
+                warmCleanupControls
+                NavigationLink {
+                    KeyboardSandboxView(store: store)
+                } label: {
+                    Label("Try Keyboard Sandbox", systemImage: "keyboard")
+                }
+            } label: {
+                LabeledContent("Advanced & Warm Session") {
+                    Text(store.dictationSession?.isWarm == true ? "Warm" : model.preferences.captureMode == .automatic ? "Automatic" : "Warm Only")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } footer: {
+            Text("In-keyboard dictation is automatic on iOS 26+ and needs no warm session. Expand for warm-session controls, opt-in host-app AI cleanup, and the typing sandbox.")
         }
     }
 
@@ -380,65 +435,48 @@ struct iPhoneKeyboardSettingsView: View {
             .accessibilityLabel("Warm session: \(title)")
     }
 
-    private var styleSection: some View {
-        Section {
-            Picker("Default Style", selection: model.binding(\.style)) {
-                ForEach(DictationStyle.allCases) { style in
-                    Text(style.displayName).tag(style)
-                }
-            }
-        } footer: {
-            Text(model.preferences.style.shortDescription)
-        }
-    }
-
-    private var warmCleanupSection: some View {
+    @ViewBuilder
+    private var warmCleanupControls: some View {
         let fmStatus = PhoneDictationCleanup.foundationModelsAvailability()
-        return Section {
-            Picker("Warm-Session Cleanup", selection: $warmCleanupTier) {
-                ForEach(PhoneDictationCleanup.supportedTiers, id: \.self) { tier in
-                    Text(tier.displayName).tag(tier)
-                }
+        Picker("Warm-Session AI Cleanup", selection: $warmCleanupTier) {
+            ForEach(PhoneDictationCleanup.supportedTiers, id: \.self) { tier in
+                Text(tier.displayName).tag(tier)
             }
-            .onChange(of: warmCleanupTier) { _, newValue in
-                PhoneDictationCleanup.tier = newValue
-                model.update { $0.hostCleanupTier = newValue }
-            }
-            if warmCleanupTier == .foundationModels {
-                LabeledContent("Apple Intelligence", value: fmStatus.label)
-                    .font(.footnote)
-            }
-            if warmCleanupTier == .anthropicCloud {
-                if hasAnthropicKey {
-                    HStack {
-                        Label("Anthropic API key saved in Keychain", systemImage: "key.fill")
-                            .font(.footnote)
-                            .foregroundStyle(keyboardTint)
-                        Spacer()
-                        Button("Remove", role: .destructive) {
-                            PhoneKeychainStore.deleteAnthropicAPIKey()
-                            hasAnthropicKey = false
-                        }
+        }
+        .onChange(of: warmCleanupTier) { _, newValue in
+            PhoneDictationCleanup.tier = newValue
+            model.update { $0.hostCleanupTier = newValue }
+        }
+        if warmCleanupTier == .foundationModels {
+            LabeledContent("Apple Intelligence", value: fmStatus.label)
+                .font(.footnote)
+        }
+        if warmCleanupTier == .anthropicCloud {
+            if hasAnthropicKey {
+                HStack {
+                    Label("Anthropic API key saved in Keychain", systemImage: "key.fill")
                         .font(.footnote)
+                        .foregroundStyle(keyboardTint)
+                    Spacer()
+                    Button("Remove", role: .destructive) {
+                        PhoneKeychainStore.deleteAnthropicAPIKey()
+                        hasAnthropicKey = false
                     }
-                } else {
-                    HStack {
-                        SecureField("Anthropic API key (sk-ant-…)", text: $anthropicKeyDraft)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        Button("Save") {
-                            let saved = PhoneKeychainStore.saveAnthropicAPIKey(anthropicKeyDraft, synchronizable: false)
-                            anthropicKeyDraft = ""
-                            hasAnthropicKey = saved && PhoneKeychainStore.hasAnthropicAPIKey()
-                        }
-                        .disabled(anthropicKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .font(.footnote)
+                }
+            } else {
+                HStack {
+                    SecureField("Anthropic API key (sk-ant-…)", text: $anthropicKeyDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("Save") {
+                        let saved = PhoneKeychainStore.saveAnthropicAPIKey(anthropicKeyDraft, synchronizable: false)
+                        anthropicKeyDraft = ""
+                        hasAnthropicKey = saved && PhoneKeychainStore.hasAnthropicAPIKey()
                     }
+                    .disabled(anthropicKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-        } header: {
-            Text("Warm-Session AI Cleanup (Opt-In)")
-        } footer: {
-            Text("Applies only to host-app warm-session dictations — never inside the keyboard extension and never on Verbatim style. Audio always stays on this iPhone; timeouts or offline errors fall back cleanly to on-device rules.")
         }
     }
 

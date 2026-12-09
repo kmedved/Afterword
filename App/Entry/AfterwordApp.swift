@@ -492,6 +492,7 @@ private enum MacEngineVerifier {
         let computeLabel = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_COMPUTE"] ?? MacDictationTranscriber.defaultCompute.rawValue
         let label: String
         switch engine {
+        case .automatic: label = "automatic"
         case .parakeet: label = "parakeet \(parakeetVariant) [\(computeLabel)]"
         case .cohere2B:
             let backend = await transcriber.installedCohereBackends()[CohereModelCatalog.cohere2BID]?.displayName ?? "unknown"
@@ -973,7 +974,7 @@ private enum MacEngineVerifier {
                 cohereStore = store
                 variantLabel = variant
                 backendLabel = backend.displayName
-            case .appleSpeech:
+            case .automatic, .appleSpeech:
                 continue
             }
 

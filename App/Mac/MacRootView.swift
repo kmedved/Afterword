@@ -298,7 +298,7 @@ private struct MacSidebar: View {
 
     @ViewBuilder
     private func contextMenu(for recording: StoredRecording) -> some View {
-        let transcript = recording.preferredTranscript(preferredEngineID: store.settings.defaultEngineID)
+        let transcript = recording.preferredTranscript(preferredEngineID: store.resolvedDefaultEngineID)
         if scope == .library {
             Button("Rename…", systemImage: "pencil") { actions.rename(recording) }
             Button("Copy Transcript", systemImage: "doc.on.doc") {
@@ -476,18 +476,24 @@ private struct MacRecordingRow: View {
                 }
             default:
                 if !recording.hasLocalAudio {
-                    MacPill(text: "Audio in iCloud", symbol: "icloud", tint: .secondary)
+                    Label("In iCloud", systemImage: "icloud")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
                 } else if store.settings.autoTranscribeOnThisMac {
-                    MacPill(text: "Waiting to transcribe", symbol: "hourglass", tint: .secondary)
+                    Label("Queued to transcribe", systemImage: "hourglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 } else {
-                    MacPill(text: "Not transcribed", symbol: "text.badge.xmark", tint: .secondary)
+                    Text("No transcript")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
                 }
             }
         }
     }
 
     private var previewSnippet: String? {
-        guard let transcript = recording.preferredTranscript(preferredEngineID: store.settings.defaultEngineID) else {
+        guard let transcript = recording.preferredTranscript(preferredEngineID: store.resolvedDefaultEngineID) else {
             return nil
         }
         let text = transcript.plainText
@@ -808,7 +814,7 @@ private struct MacRecordingDetailView: View {
         if let selectedEngineID, let exact = recording.transcriptsByEngine[selectedEngineID] {
             return exact
         }
-        return recording.preferredTranscript(preferredEngineID: store.settings.defaultEngineID)
+        return recording.preferredTranscript(preferredEngineID: store.resolvedDefaultEngineID)
     }
 
     var body: some View {
@@ -898,7 +904,7 @@ private struct MacRecordingDetailView: View {
                                 .font(.callout)
                         }
                         .buttonStyle(.borderless)
-                        .opacity(isHoveringTitle ? 1 : 0.0)
+                        .opacity(isHoveringTitle ? 0.95 : 0.35)
                         .help("Rename")
                     }
                 }
@@ -908,46 +914,46 @@ private struct MacRecordingDetailView: View {
                 headerActions
             }
 
-            MacFlowLayout(spacing: 6, lineSpacing: 6) {
-                MacChip(
-                    text: manifest.sourceDevice.displayName,
-                    symbol: AfterwordFormatters.sfSymbol(for: manifest.sourceDevice)
-                )
-                MacChip(
-                    text: manifest.createdAt.formatted(date: .abbreviated, time: .shortened),
-                    symbol: "calendar"
-                )
-                MacChip(
-                    text: AfterwordFormatters.duration(milliseconds: manifest.durationMs),
-                    symbol: "timer",
-                    monospaced: true
-                )
-                MacChip(text: AfterwordFormatters.byteSize(manifest.audioByteCount), symbol: "internaldrive")
-                switch manifest.endReason {
-                case .interrupted:
-                    MacChip(text: "Interrupted", symbol: "exclamationmark.triangle.fill", tint: .orange)
-                case .recovered:
-                    MacChip(text: "Recovered after crash", symbol: "bandage.fill", tint: .orange)
-                case .userStopped:
-                    EmptyView()
-                }
-                if let parentID = manifest.continuationOf {
-                    let parentExists = store.liveRecordings.contains { $0.id == parentID }
-                    Button {
-                        actions.select(parentID)
-                    } label: {
-                        MacChip(
-                            text: parentExists ? "Follow-up · Show original" : "Follow-up recording",
-                            symbol: "arrow.turn.down.right",
-                            tint: .accentColor
-                        )
+            HStack(spacing: 8) {
+                Label(manifest.sourceDevice.displayName, systemImage: AfterwordFormatters.sfSymbol(for: manifest.sourceDevice))
+                Text("·").foregroundStyle(.tertiary)
+                Text(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
+                Text("·").foregroundStyle(.tertiary)
+                Text(AfterwordFormatters.duration(milliseconds: manifest.durationMs)).monospacedDigit()
+                Text("·").foregroundStyle(.tertiary)
+                Text(AfterwordFormatters.byteSize(manifest.audioByteCount))
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+
+            if manifest.endReason != .userStopped || manifest.continuationOf != nil || !recording.hasLocalAudio {
+                MacFlowLayout(spacing: 6, lineSpacing: 6) {
+                    switch manifest.endReason {
+                    case .interrupted:
+                        MacChip(text: "Interrupted", symbol: "exclamationmark.triangle.fill", tint: .orange)
+                    case .recovered:
+                        MacChip(text: "Recovered after crash", symbol: "bandage.fill", tint: .orange)
+                    case .userStopped:
+                        EmptyView()
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!parentExists)
-                    .help(parentExists ? "Show the recording this continues" : "Continues an earlier recording")
-                }
-                if !recording.hasLocalAudio {
-                    MacChip(text: "Audio in iCloud", symbol: "icloud")
+                    if let parentID = manifest.continuationOf {
+                        let parentExists = store.liveRecordings.contains { $0.id == parentID }
+                        Button {
+                            actions.select(parentID)
+                        } label: {
+                            MacChip(
+                                text: parentExists ? "Follow-up · Show original" : "Follow-up recording",
+                                symbol: "arrow.turn.down.right",
+                                tint: .accentColor
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!parentExists)
+                        .help(parentExists ? "Show the recording this continues" : "Continues an earlier recording")
+                    }
+                    if !recording.hasLocalAudio {
+                        MacChip(text: "Audio in iCloud", symbol: "icloud")
+                    }
                 }
             }
 
@@ -967,9 +973,25 @@ private struct MacRecordingDetailView: View {
 
     @ViewBuilder
     private var headerActions: some View {
+        let hasText = !(selectedTranscript?.segments.isEmpty ?? true)
         HStack(spacing: 8) {
+            Button {
+                copy(.plain)
+            } label: {
+                Label(
+                    copied == .plain ? "Copied" : "Copy",
+                    systemImage: copied == .plain ? "checkmark" : "doc.on.doc"
+                )
+            }
+            .buttonStyle(.bordered)
+            .fixedSize()
+            .disabled(!hasText)
+            .keyboardShortcut("c", modifiers: [.command, .shift])
+            .help("Copy plain text transcript (⇧⌘C)")
+            .animation(.snappy(duration: 0.2), value: copied)
+
             Menu {
-                Section("Copy to Clipboard") {
+                Section("Copy As") {
                     ForEach(MacTranscriptFormat.allCases, id: \.self) { format in
                         Button { copy(format) } label: {
                             Label(format.title, systemImage: format.symbol)
@@ -985,14 +1007,14 @@ private struct MacRecordingDetailView: View {
                 }
             } label: {
                 Label(
-                    copied != nil ? "Copied" : "Copy / Export",
-                    systemImage: copied != nil ? "checkmark" : "doc.on.doc"
+                    (copied != nil && copied != .plain) ? "Copied" : "Export",
+                    systemImage: (copied != nil && copied != .plain) ? "checkmark" : "square.and.arrow.up"
                 )
             }
             .menuStyle(.borderedButton)
             .fixedSize()
-            .disabled(selectedTranscript?.segments.isEmpty ?? true)
-            .help("Copy text or export a transcript file")
+            .disabled(!hasText)
+            .help("Copy formatted text or save as SRT, VTT, Markdown, or JSON")
             .animation(.snappy(duration: 0.2), value: copied)
 
             if isTrash {
@@ -1350,10 +1372,10 @@ private struct MacTranscriptionBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
                 engineSwitcher
                 Spacer(minLength: 8)
-                cleanNoiseCheckbox
+                primaryTranscribeButton
                 retranscribeMenu
             }
 
@@ -1463,50 +1485,57 @@ private struct MacTranscriptionBar: View {
         }
     }
 
-    private var cleanNoiseCheckbox: some View {
-        Toggle(
-            "Clean noise",
-            isOn: Binding(
-                get: { store.settings.denoiseBeforeTranscription },
-                set: { store.settings.denoiseBeforeTranscription = $0 }
-            )
-        )
-        .toggleStyle(.checkbox)
-        .controlSize(.small)
-        .fixedSize()
-        .disabled(isTrash || activeAttempt != nil || isIdentifyingSpeakers)
-        .help("Clean background noise on a temporary copy before transcribing (original audio stays untouched)")
+    @ViewBuilder
+    private var primaryTranscribeButton: some View {
+        let defaultID = store.resolvedDefaultEngineID
+        let engineLabel = AfterwordFormatters.engineDisplayName(for: defaultID)
+        let isEmpty = recording.transcriptsByEngine.isEmpty
+        if isEmpty {
+            Button {
+                Task {
+                    await store.requestRetranscription(
+                        recordingID: recording.id,
+                        engineID: defaultID,
+                        localeIdentifier: nil
+                    )
+                }
+            } label: {
+                Label("Transcribe", systemImage: "waveform.badge.magnifyingglass")
+            }
+            .buttonStyle(.borderedProminent)
+            .fixedSize()
+            .disabled(isTrash || activeAttempt != nil || isIdentifyingSpeakers)
+            .help("Transcribe immediately with \(engineLabel)")
+        }
     }
 
     private var retranscribeMenu: some View {
-        Menu {
-            Menu {
-                localeButtons(engineID: appleSpeechID)
+        let defaultID = store.resolvedDefaultEngineID
+        let defaultName = AfterwordFormatters.engineDisplayName(for: defaultID)
+        return Menu {
+            Button {
+                Task {
+                    await store.requestRetranscription(
+                        recordingID: recording.id,
+                        engineID: defaultID,
+                        localeIdentifier: nil
+                    )
+                }
             } label: {
-                Label("Apple Speech", systemImage: "apple.logo")
+                Label("Transcribe with \(defaultName)", systemImage: "sparkles")
             }
 
-            Menu {
-                localeButtons(engineID: parakeetID)
-            } label: {
-                Label("Parakeet · \(selectedParakeetModelName)", systemImage: "bolt.horizontal.circle")
-            }
+            Divider()
 
-            Menu {
-                localeButtons(engineID: cohereID)
-            } label: {
-                Label("Cohere · \(selectedCohereModelName)", systemImage: "sparkles")
-            }
-
-            Menu {
-                localeButtons(engineID: whisperID)
-            } label: {
-                Label("Whisper · \(selectedWhisperModelName)", systemImage: "waveform.badge.mic")
-            }
+            Toggle(
+                "Clean Background Noise First",
+                isOn: Binding(
+                    get: { store.settings.denoiseBeforeTranscription },
+                    set: { store.settings.denoiseBeforeTranscription = $0 }
+                )
+            )
 
             if let selectedTranscript {
-                Divider()
-
                 Button("Identify Speakers", systemImage: "person.2") {
                     Task {
                         await store.identifySpeakers(recordingID: recording.id, engineID: selectedTranscript.engine)
@@ -1518,16 +1547,43 @@ private struct MacTranscriptionBar: View {
                     || store.transcription?.activeAttempt != nil
                 )
             }
+
+            Divider()
+
+            Menu {
+                localeButtons(engineID: cohereID)
+            } label: {
+                Label("Cohere · \(selectedCohereModelName)", systemImage: "sparkles")
+            }
+
+            Menu {
+                localeButtons(engineID: parakeetID)
+            } label: {
+                Label("Parakeet · \(selectedParakeetModelName)", systemImage: "bolt.horizontal.circle")
+            }
+
+            Menu {
+                localeButtons(engineID: whisperID)
+            } label: {
+                Label("Whisper · \(selectedWhisperModelName)", systemImage: "waveform.badge.mic")
+            }
+
+            Menu {
+                localeButtons(engineID: appleSpeechID)
+            } label: {
+                Label("Apple Speech", systemImage: "apple.logo")
+            }
         } label: {
-            Label(
-                recording.transcriptsByEngine.isEmpty ? "Transcribe" : "Re-transcribe",
-                systemImage: "waveform.badge.magnifyingglass"
-            )
+            if recording.transcriptsByEngine.isEmpty {
+                Image(systemName: "ellipsis.circle")
+            } else {
+                Label("Re-transcribe", systemImage: "arrow.clockwise")
+            }
         }
-        .menuStyle(.button)
+        .menuStyle(.borderedButton)
         .fixedSize()
         .disabled(isTrash || activeAttempt != nil || isIdentifyingSpeakers)
-        .help(isTrash ? "Restore this recording to transcribe it" : "Run local transcription on this Mac")
+        .help(isTrash ? "Restore this recording to transcribe it" : "Choose an engine, language, noise cleaning, or speaker identification")
     }
 
     @ViewBuilder

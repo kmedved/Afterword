@@ -658,6 +658,20 @@ final class AfterwordStore: ObservableObject {
 
     // MARK: - Capture Actions
 
+    #if !os(watchOS)
+    /// Resolved concrete default engine ID (`settings.defaultEngineID`, resolving `"auto"` to the
+    /// highest-quality locally installed engine on this device).
+    var resolvedDefaultEngineID: String {
+        if let transcription {
+            return transcription.resolvedDefaultEngineID
+        }
+        if settings.defaultEngineID == AfterwordSettings.automaticEngineID {
+            return AfterwordFormatters.appleSpeechEngineID
+        }
+        return settings.defaultEngineID
+    }
+    #endif
+
     func startRecording(continuationOf: UUID? = nil) async {
         #if !os(watchOS)
         // Stop playback before switching iOS audio session to `.record` so playback never disrupts capture,
@@ -672,7 +686,7 @@ final class AfterwordStore: ObservableObject {
         #if os(macOS)
         if settings.liveTranscriptionWhileRecording, let liveTranscriber = liveRecordingTranscriber {
             capture.livePCMObserver = liveTranscriber.startIfAvailable(
-                preferredEngineID: settings.defaultEngineID,
+                preferredEngineID: resolvedDefaultEngineID,
                 parakeetVariant: settings.effectiveParakeetModelVariant,
                 locale: settings.effectiveLocale
             )

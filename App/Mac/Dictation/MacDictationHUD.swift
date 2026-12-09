@@ -12,7 +12,7 @@ import SwiftUI
 @MainActor
 final class MacDictationHUD {
     /// How long a result stays up before fading out.
-    private static let insertedLinger: Duration = .milliseconds(1_200)
+    private static let insertedLinger: Duration = .milliseconds(950)
     private static let problemLinger: Duration = .seconds(3)
     private static let fadeInDuration: TimeInterval = 0.12
     private static let fadeOutDuration: TimeInterval = 0.22
@@ -245,6 +245,17 @@ struct MacDictationHUDView: View {
 
     private var isListening: Bool { phase == .listening }
 
+    private var trimmedPartial: String? {
+        guard isListening,
+              let partial = controller.partialText?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !partial.isEmpty else { return nil }
+        return partial
+    }
+
+    private var activePillWidth: CGFloat {
+        trimmedPartial == nil ? 380 : Self.pillWidth
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 12) {
@@ -256,7 +267,7 @@ struct MacDictationHUDView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 trailing
             }
-            if isListening, let partial = controller.partialText?.trimmingCharacters(in: .whitespacesAndNewlines), !partial.isEmpty {
+            if let partial = trimmedPartial {
                 Text(partial)
                     .font(.system(size: 13))
                     .foregroundStyle(.primary.opacity(0.88))
@@ -270,15 +281,15 @@ struct MacDictationHUDView: View {
             }
         }
         .padding(.leading, 12)
-        .padding(.trailing, 16)
-        .padding(.vertical, 10)
-        .frame(width: Self.pillWidth)
+        .padding(.trailing, 15)
+        .padding(.vertical, 9)
+        .frame(width: activePillWidth)
         .background(pillBackground)
         .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
         .environment(\.colorScheme, .dark)
         .animation(.snappy(duration: 0.2), value: phase)
         .animation(.snappy(duration: 0.2), value: controller.isMuted)
-        .animation(.easeOut(duration: 0.15), value: controller.partialText == nil)
+        .animation(.easeOut(duration: 0.15), value: trimmedPartial == nil)
         .onChange(of: controller.level) { _, newValue in
             guard isListening, !controller.isMuted else { return }
             var history = levelHistory
@@ -365,7 +376,10 @@ struct MacDictationHUDView: View {
                         .background(Capsule().fill(Color.purple.opacity(0.18)))
                 }
             case .inserted:
-                title(controller.targetAppName.map { "Inserted into \($0)" } ?? "Inserted")
+                title("Inserted")
+                if let app = controller.targetAppName, !app.isEmpty {
+                    secondary("into \(app)")
+                }
             case .notInserted(let reason):
                 title("Not inserted")
                 if !reason.isEmpty { secondary(reason) }
@@ -447,12 +461,14 @@ struct MacDictationHUDView: View {
 
     // MARK: Values
 
-    /// "Notes · Clean · Fluid Speech Pro"
+    /// "T3 Code · Cohere 2.0 (2B)" (includes style only when non-default so default dictations stay quiet).
     private func contextLine(prefix: String?, includesApp: Bool) -> String {
         var parts: [String] = []
         if let prefix { parts.append(prefix) }
         if includesApp, let app = controller.targetAppName, !app.isEmpty { parts.append(app) }
-        parts.append(controller.activeStyle.displayName)
+        if controller.activeStyle != controller.preferences.style || controller.activeStyle != .clean {
+            parts.append(controller.activeStyle.displayName)
+        }
         parts.append(Self.compactEngineName(controller.engineDisplayName))
         return parts.joined(separator: " · ")
     }

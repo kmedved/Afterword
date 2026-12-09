@@ -476,8 +476,33 @@ final class TranscriptionCoordinator: ObservableObject {
         #endif
         engines.append(whisperEngine)
 
-        registry = TranscriptionEngineRegistry(engines: engines, defaultEngineID: settings.defaultEngineID)
+        registry = TranscriptionEngineRegistry(engines: engines, defaultEngineID: resolvedDefaultEngineID)
         availableEngines = await registry.availableDescriptors()
+    }
+
+    /// Concrete engine ID to use when transcribing with the user's configured default.
+    /// Explicit choices stay strict (Invariant #5); `"auto"` picks the highest-quality local engine
+    /// already installed on this device so zero manual switching is needed after a download.
+    var resolvedDefaultEngineID: String {
+        let configured = settings.defaultEngineID
+        guard configured == AfterwordSettings.automaticEngineID else {
+            return configured
+        }
+        #if os(macOS)
+        if installedCohereVariants.contains(settings.effectiveCohereModelVariant) || !installedCohereVariants.isEmpty {
+            return CohereModelCatalog.engineID
+        }
+        #endif
+        if installedParakeetVariants.contains(settings.effectiveParakeetModelVariant) || !installedParakeetVariants.isEmpty {
+            return ParakeetModelCatalog.engineID
+        }
+        if installedWhisperVariants.contains(settings.effectiveWhisperModelVariant) || !installedWhisperVariants.isEmpty {
+            return WhisperModelCatalog.engineID
+        }
+        if isAppleSpeechSupportedOnDevice {
+            return AfterwordFormatters.appleSpeechEngineID
+        }
+        return ParakeetModelCatalog.engineID
     }
 
     private func refreshEnhancementModelState() async {
@@ -1122,7 +1147,7 @@ final class TranscriptionCoordinator: ObservableObject {
                     // Recordings trashed or deleted elsewhere (e.g. via CloudKit) drop their queued retries,
                     // failures, and crash counts here, so they can't linger as "queued" or "failed".
                     try await queue.reconcileRemovedRecordings(liveIDs: Set(recordings.map(\.id)))
-                    let defaultID = settings.defaultEngineID
+                    let defaultID = resolvedDefaultEngineID
                     let allowAuto = supportsAutomaticQueue && settings.autoTranscribeOnThisMac
                     guard let attempt = try await queue.nextAttempt(
                         from: recordings,

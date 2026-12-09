@@ -5,6 +5,10 @@ import Foundation
 /// Per-device preferences persisted in `UserDefaults`.
 @MainActor
 final class AfterwordSettings: ObservableObject {
+    /// Sentinel `defaultEngineID` value that deterministically picks the best locally installed engine
+    /// on this device (Mac: Cohere -> Parakeet -> Whisper -> Apple Speech; iPhone: Parakeet -> Whisper -> Apple Speech).
+    static let automaticEngineID = "auto"
+
     private enum Keys {
         static let autoTranscribeOnThisMac = "afterword.mac.autoTranscribeOnThisMac"
         static let defaultEngineID = "afterword.defaultEngineID"
@@ -84,13 +88,7 @@ final class AfterwordSettings: ObservableObject {
         } else {
             self.autoTranscribeOnThisMac = defaults.bool(forKey: Keys.autoTranscribeOnThisMac)
         }
-        let fallbackEngineID: String
-        if #available(macOS 26.0, iOS 26.0, *) {
-            fallbackEngineID = AfterwordFormatters.appleSpeechEngineID
-        } else {
-            fallbackEngineID = WhisperModelCatalog.engineID
-        }
-        self.defaultEngineID = defaults.string(forKey: Keys.defaultEngineID) ?? fallbackEngineID
+        self.defaultEngineID = defaults.string(forKey: Keys.defaultEngineID) ?? Self.automaticEngineID
         #if os(iOS)
         let defaultWhisperVariant = WhisperModelCatalog.recommendedCompactDefault
         let defaultParakeetVariant = ParakeetModelCatalog.recommendedCompactDefault

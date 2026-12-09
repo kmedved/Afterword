@@ -80,7 +80,7 @@ struct iPhoneRootView: View {
                                 isDownloading: store.downloadingAudioIDs.contains(recording.id),
                                 isQueued: store.transcription?.pendingManualRetries
                                     .contains { $0.key.recordingId == recording.id } ?? false,
-                                preferredEngineID: store.settings.defaultEngineID
+                                preferredEngineID: store.resolvedDefaultEngineID
                             )
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: !showsTrash) {
@@ -470,10 +470,8 @@ private struct PhoneRecordingRow: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
-        } else if recording.hasLocalAudio {
-            PhoneTag("Audio on iPhone", symbol: "checkmark.circle", tint: libraryTint)
-        } else {
-            PhoneTag("Audio in iCloud", symbol: "icloud", tint: .indigo)
+        } else if !recording.hasLocalAudio {
+            PhoneTag("In iCloud", symbol: "icloud", tint: .indigo)
         }
     }
 
@@ -818,7 +816,7 @@ private struct PhoneRecordingDetail: View {
     private func transcriptSection(_ recording: StoredRecording) -> some View {
         let engineIDs = recording.transcriptsByEngine.keys.sorted()
         let engineID = selectedEngine.flatMap { recording.transcriptsByEngine[$0] == nil ? nil : $0 }
-            ?? recording.preferredTranscript(preferredEngineID: store.settings.defaultEngineID)?.engine
+            ?? recording.preferredTranscript(preferredEngineID: store.resolvedDefaultEngineID)?.engine
         let failure = currentFailure(for: recording)
         let queuedRetries = (store.transcription?.pendingManualRetries ?? []).filter {
             $0.key.recordingId == recording.id && $0.key != activeAttempt?.key
@@ -839,18 +837,6 @@ private struct PhoneRecordingDetail: View {
                     transcriptHeading
                     transcriptHeaderActions(transcript, recording: recording)
                 }
-            }
-
-            if !recording.manifest.isTrashed {
-                Toggle(
-                    "Clean noise",
-                    isOn: Binding(
-                        get: { store.settings.denoiseBeforeTranscription },
-                        set: { store.settings.denoiseBeforeTranscription = $0 }
-                    )
-                )
-                .toggleStyle(PhoneCheckboxToggleStyle(tint: libraryTint))
-                .disabled(activeAttempt != nil || isIdentifyingSpeakers || store.capture.isRecording)
             }
 
             if activeAttempt != nil || isIdentifyingSpeakers {
@@ -1070,6 +1056,16 @@ private struct PhoneRecordingDetail: View {
                     Label("Apple Speech", systemImage: "apple.logo")
                 }
             }
+
+            Divider()
+
+            Toggle(
+                "Clean Background Noise First",
+                isOn: Binding(
+                    get: { store.settings.denoiseBeforeTranscription },
+                    set: { store.settings.denoiseBeforeTranscription = $0 }
+                )
+            )
 
             Divider()
 
@@ -1319,6 +1315,17 @@ private struct PhoneRecordingDetail: View {
         if !recording.manifest.isTrashed {
             Button("Rename", systemImage: "pencil") { beginRename(recording) }
         }
+        if recording.hasLocalAudio, let audioURL = recording.audioURL {
+            let title = AfterwordFormatters.displayTitle(for: recording.manifest)
+            let audioFile = ExportedAudioFile(title: title, sourceURL: audioURL)
+            ShareLink(item: audioFile, subject: Text(title), preview: SharePreview(audioFile.filename)) {
+                Label("Share Audio", systemImage: "square.and.arrow.up")
+            }
+        } else if !recording.manifest.isTrashed && !store.downloadingAudioIDs.contains(recording.id) {
+            Button("Download Audio", systemImage: "arrow.down.circle") {
+                Task { await store.ensureLocalAudioDownloaded(for: recording.id) }
+            }
+        }
         if recording.manifest.isTrashed {
             Button("Restore", systemImage: "arrow.uturn.backward") {
                 Task { await store.restoreRecording(id: id) }
@@ -1341,10 +1348,7 @@ private struct PhoneRecordingDetail: View {
 
     private func transcribeNowButton(_ recording: StoredRecording) -> some View {
         Button {
-            let configured = store.settings.defaultEngineID
-            let engine = (!appleSpeechSupported && configured == AfterwordFormatters.appleSpeechEngineID)
-                ? ParakeetModelCatalog.engineID
-                : configured
+            let engine = store.resolvedDefaultEngineID
             Task {
                 await requestTranscription(recordingID: recording.id, engineID: engine)
             }
@@ -1416,10 +1420,23 @@ private struct PhoneAudioPlayer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label(recording.hasLocalAudio ? "Audio" : "Audio in iCloud",
-                  systemImage: recording.hasLocalAudio ? "waveform" : "icloud")
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
+            HStack {
+                Label(recording.hasLocalAudio ? "Audio" : "Audio in iCloud",
+                      systemImage: recording.hasLocalAudio ? "waveform" : "icloud")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if recording.hasLocalAudio, let audioURL = recording.audioURL {
+                    let title = AfterwordFormatters.displayTitle(for: recording.manifest)
+                    let audioFile = ExportedAudioFile(title: title, sourceURL: audioURL)
+                    ShareLink(item: audioFile, subject: Text(title), preview: SharePreview(audioFile.filename)) {
+                        Label("Share audio", systemImage: "square.and.arrow.up")
+                            .labelStyle(.iconOnly)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                }
+            }
 
             if recording.hasLocalAudio {
                 controls
@@ -1649,7 +1666,7 @@ private struct ExportedTranscriptFile: Transferable {
     }
 
     /// Exported copies are only needed while a share is in progress; drop ones older than an hour.
-    private static func sweepStaleExports(in root: URL) {
+    fileprivate static func sweepStaleExports(in root: URL) {
         let fm = FileManager.default
         let cutoff = Date().addingTimeInterval(-3_600)
         let entries = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
@@ -1658,6 +1675,34 @@ private struct ExportedTranscriptFile: Transferable {
             if modified < cutoff {
                 try? fm.removeItem(at: entry)
             }
+        }
+    }
+}
+
+private struct ExportedAudioFile: Transferable {
+    let title: String
+    let sourceURL: URL
+
+    var filename: String {
+        let ext = sourceURL.pathExtension.isEmpty ? "aac" : sourceURL.pathExtension
+        return AfterwordFormatters.sanitizedExportFilename(from: title, ext: ext)
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .audio) { file in
+            let exportsRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("AfterwordExports", isDirectory: true)
+            ExportedTranscriptFile.sweepStaleExports(in: exportsRoot)
+            let exportDir = exportsRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+            let url = exportDir.appendingPathComponent(file.filename)
+            do {
+                try FileManager.default.copyItem(at: file.sourceURL, to: url)
+            } catch {
+                try? FileManager.default.removeItem(at: exportDir)
+                throw error
+            }
+            return SentTransferredFile(url)
         }
     }
 }
@@ -1685,9 +1730,33 @@ private struct PhoneSettingsView: View {
         return store.watchTransfer?.isCompanionReachable == true ? "Reachable" : "Currently unreachable"
     }
 
+    private var keyboardStatusSummary: String {
+        let bridge = store.dictationSession?.bridge ?? KeyboardBridge.shared()
+        let prefs = bridge?.preferences ?? .default
+        if bridge?.fullAccessReport?.isOn == true {
+            return prefs.warmEngine.displayName
+        }
+        return "Setup"
+    }
+
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    NavigationLink {
+                        iPhoneKeyboardSettingsView(store: store)
+                    } label: {
+                        LabeledContent {
+                            Text(keyboardStatusSummary)
+                                .foregroundStyle(.secondary)
+                        } label: {
+                            Label("Keyboard & Dictation", systemImage: "keyboard")
+                        }
+                    }
+                } footer: {
+                    Text("On-device dictation, personal dictionary, and smart autocorrect in any app.")
+                }
+
                 Section {
                     Picker("Default Engine", selection: Binding(
                         get: { store.settings.defaultEngineID },
@@ -1696,11 +1765,17 @@ private struct PhoneSettingsView: View {
                             Task { await store.transcription?.refreshEngines() }
                         }
                     )) {
+                        Text("Automatic (Best Installed)").tag(AfterwordSettings.automaticEngineID)
+                        Divider()
+                        Text("Parakeet (Built-in)").tag(ParakeetModelCatalog.engineID)
+                        Text("Whisper (Built-in)").tag(WhisperModelCatalog.engineID)
                         if store.transcription?.isAppleSpeechSupportedOnDevice == true {
                             Text("Apple Speech").tag(AfterwordFormatters.appleSpeechEngineID)
                         }
-                        Text("Parakeet (Built-in)").tag(ParakeetModelCatalog.engineID)
-                        Text("Whisper (Built-in)").tag(WhisperModelCatalog.engineID)
+                    }
+
+                    if store.settings.defaultEngineID == AfterwordSettings.automaticEngineID {
+                        LabeledContent("Active Engine", value: AfterwordFormatters.engineDisplayName(for: store.resolvedDefaultEngineID))
                     }
 
                     Picker("Default Language", selection: Binding(
@@ -1733,10 +1808,12 @@ private struct PhoneSettingsView: View {
                         }
                     }
                 } header: {
-                    Text("Local Transcription")
+                    Text("Recording Transcription")
                 } footer: {
-                    Text("Automatic lets Parakeet and Whisper auto-detect language and uses your device locale for Apple Speech.")
+                    Text("Automatic picks the highest-accuracy model downloaded on this iPhone (Parakeet → Whisper → Apple Speech).")
                 }
+
+                PhoneAudioEnhancementSettings(store: store, settings: store.settings)
 
                 Section {
                     LabeledContent("Sync Status", value: store.syncStatus.label)
@@ -1747,8 +1824,9 @@ private struct PhoneSettingsView: View {
                     } else {
                         PhoneSyncButton(store: store)
                     }
+                    LabeledContent("Apple Watch", value: watchStatus)
                 } header: {
-                    Text("iCloud")
+                    Text("iCloud & Apple Watch")
                 } footer: {
                     if store.syncStatus == .pausedAfterUserPurge {
                         Text("Afterword's iCloud data was deleted, so sync is paused to protect the recordings on this iPhone. Resuming recreates the iCloud storage and uploads this iPhone's library again.")
@@ -1762,22 +1840,6 @@ private struct PhoneSettingsView: View {
                 } message: {
                     Text("Afterword will recreate its iCloud storage and upload this iPhone's recordings and transcripts again.")
                 }
-
-                Section {
-                    NavigationLink {
-                        iPhoneKeyboardSettingsView(store: store)
-                    } label: {
-                        Label("Keyboard", systemImage: "keyboard")
-                    }
-                } footer: {
-                    Text("Afterword's QWERTY keyboard with on-device dictation.")
-                }
-
-                Section("Apple Watch") {
-                    LabeledContent("Connection", value: watchStatus)
-                }
-
-                PhoneAudioEnhancementSettings(store: store, settings: store.settings)
 
                 Section {
                     LabeledContent("Cached Audio", value: AfterwordFormatters.byteSize(store.cachedAudioBytes))
@@ -1804,7 +1866,12 @@ private struct PhoneSettingsView: View {
                     Text("Recordings that haven’t uploaded to iCloud stay on this iPhone. Changing the cache limit applies immediately.")
                 }
 
-                Section("Diagnostics") {
+                Section("About & Diagnostics") {
+                    NavigationLink {
+                        ThirdPartyNoticesView()
+                    } label: {
+                        Label("Third-Party Notices", systemImage: "doc.text")
+                    }
                     DisclosureGroup("Recent Logs", isExpanded: $showsLogs) {
                         if recentLogs.isEmpty {
                             Text("No recent logs").foregroundStyle(.secondary)
@@ -1826,14 +1893,6 @@ private struct PhoneSettingsView: View {
                             }.value
                             recentLogs = Array(lines.reversed())
                         }
-                    }
-                }
-
-                Section("About") {
-                    NavigationLink {
-                        ThirdPartyNoticesView()
-                    } label: {
-                        Label("Third-Party Notices", systemImage: "doc.text")
                     }
                 }
             }
@@ -1859,45 +1918,55 @@ private struct PhoneAudioEnhancementSettings: View {
     var body: some View {
         let quality = settings.effectiveDenoiseQuality
         let transcription = store.transcription
+        let showDenoiseDetails = settings.denoiseBeforeTranscription
+            || transcription?.installedDenoiseQualities.isEmpty == false
+            || transcription?.downloadingDenoiseQuality != nil
+        let showDiarizerDetails = settings.diarizeDuringTranscription
+            || transcription?.isDiarizerInstalled == true
+            || transcription?.isDownloadingDiarizer == true
 
         Section("Audio Enhancement & Speakers") {
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("Clean Background Noise", isOn: $settings.denoiseBeforeTranscription)
-                Text("Cleans wind, fan, café chatter, and room echo on a temporary copy before transcribing. Your original recording stays untouched.")
+                Text("Reduces wind, fan, and room noise on a temporary copy before transcribing. Your original recording stays untouched.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Picker("Noise Cleaner Quality", selection: $settings.denoiseQuality) {
-                ForEach(DenoiseQuality.allCases) { preset in
-                    Text(preset.shortLabel).tag(preset.rawValue)
+            if showDenoiseDetails {
+                Picker("Noise Cleaner Quality", selection: $settings.denoiseQuality) {
+                    ForEach(DenoiseQuality.allCases) { preset in
+                        Text(preset.shortLabel).tag(preset.rawValue)
+                    }
                 }
-            }
 
-            PhoneEnhancementModelRow(
-                title: "Noise Cleaner Model",
-                size: quality.approximateSizeLabel,
-                isInstalled: transcription?.installedDenoiseQualities.contains(quality) == true,
-                progress: transcription?.downloadingDenoiseQuality == quality ? transcription?.denoiseDownloadProgress : nil,
-                error: transcription?.denoiseDownloadError,
-                isActionDisabled: transcription == nil || transcription?.isDownloadingAnyModel == true,
-                onDownload: { Task { await transcription?.downloadDenoiseModel(quality: quality) } },
-                onRemove: { Task { await transcription?.removeDenoiseModel(quality: quality) } }
-            )
+                PhoneEnhancementModelRow(
+                    title: "Noise Cleaner Model",
+                    size: quality.approximateSizeLabel,
+                    isInstalled: transcription?.installedDenoiseQualities.contains(quality) == true,
+                    progress: transcription?.downloadingDenoiseQuality == quality ? transcription?.denoiseDownloadProgress : nil,
+                    error: transcription?.denoiseDownloadError,
+                    isActionDisabled: transcription == nil || transcription?.isDownloadingAnyModel == true,
+                    onDownload: { Task { await transcription?.downloadDenoiseModel(quality: quality) } },
+                    onRemove: { Task { await transcription?.removeDenoiseModel(quality: quality) } }
+                )
+            }
 
             Toggle("Identify Speakers", isOn: $settings.diarizeDuringTranscription)
 
-            PhoneEnhancementModelRow(
-                title: "Speaker Identification Model",
-                size: SpeakerDiarizationService.approximateModelSizeLabel,
-                isInstalled: transcription?.isDiarizerInstalled == true,
-                progress: transcription?.isDownloadingDiarizer == true ? transcription?.diarizerDownloadProgress : nil,
-                error: transcription?.diarizerDownloadError,
-                isActionDisabled: transcription == nil || transcription?.isDownloadingAnyModel == true,
-                onDownload: { Task { await transcription?.downloadDiarizerModels() } },
-                onRemove: { Task { await transcription?.removeDiarizerModels() } }
-            )
+            if showDiarizerDetails {
+                PhoneEnhancementModelRow(
+                    title: "Speaker Identification Model",
+                    size: SpeakerDiarizationService.approximateModelSizeLabel,
+                    isInstalled: transcription?.isDiarizerInstalled == true,
+                    progress: transcription?.isDownloadingDiarizer == true ? transcription?.diarizerDownloadProgress : nil,
+                    error: transcription?.diarizerDownloadError,
+                    isActionDisabled: transcription == nil || transcription?.isDownloadingAnyModel == true,
+                    onDownload: { Task { await transcription?.downloadDiarizerModels() } },
+                    onRemove: { Task { await transcription?.removeDiarizerModels() } }
+                )
+            }
         }
     }
 }
@@ -2272,43 +2341,6 @@ private struct PhoneTag: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-    }
-}
-
-private struct PhoneCheckboxToggleStyle: ToggleStyle {
-    let tint: Color
-
-    func makeBody(configuration: Configuration) -> some View {
-        PhoneCheckbox(configuration: configuration, tint: tint)
-    }
-}
-
-private struct PhoneCheckbox: View {
-    let configuration: ToggleStyleConfiguration
-    let tint: Color
-    @Environment(\.isEnabled) private var isEnabled
-
-    var body: some View {
-        Button {
-            configuration.isOn.toggle()
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: configuration.isOn ? "checkmark.square.fill" : "square")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(configuration.isOn ? tint : .secondary)
-                    .accessibilityHidden(true)
-                configuration.label
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-            }
-            .frame(minHeight: 44, alignment: .leading)
-            .contentShape(Rectangle())
-            .opacity(isEnabled ? 1 : 0.45)
-        }
-        .buttonStyle(.plain)
-        .accessibilityRemoveTraits(.isButton)
-        .accessibilityAddTraits(.isToggle)
-        .accessibilityValue(configuration.isOn ? "On" : "Off")
     }
 }
 

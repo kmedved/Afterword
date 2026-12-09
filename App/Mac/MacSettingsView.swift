@@ -35,7 +35,7 @@ struct MacSettingsView: View {
             }
             if let dictation = store.dictation {
                 Tab("Dictation", systemImage: "mic", value: MacSettingsTab.dictation) {
-                    MacDictationSettingsView(controller: dictation)
+                    MacDictationSettingsView(controller: dictation, transcription: store.transcription)
                 }
             }
             Tab("Transcription", systemImage: "text.quote", value: MacSettingsTab.transcription) {
@@ -219,12 +219,12 @@ private struct MacTranscriptionSettings: View {
                         set: { store.setAutoTranscribeOnThisMac($0) }
                     )
                 )
-                Text("Keep on for an always-on Mac that acts as the transcription hub; turn off on laptops. Manual transcription always works on both Mac and iPhone.")
+                Text("Automatically transcribe new and synced recordings in the background on this Mac. Best kept on for an always-on desktop Mac.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
                 Toggle("Live transcription while recording", isOn: $settings.liveTranscriptionWhileRecording)
-                Text("Streams live text on this Mac using Cohere 2.0 Nano or Parakeet while recording, leaving your archived .aac audio untouched.")
+                Text("Shows live text on screen while recording on this Mac using Cohere Nano or Parakeet.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -235,16 +235,25 @@ private struct MacTranscriptionSettings: View {
                     set: { newValue in
                         settings.defaultEngineID = newValue
                         refreshEngines()
-                        // On the hub, start transcribing with the new engine right away.
+                        // On an auto-transcribing Mac, start transcribing with the new engine right away.
                         if settings.autoTranscribeOnThisMac {
                             store.transcription?.scheduleDrain()
                         }
                     }
                 )) {
-                    Text("Apple Speech").tag(AfterwordFormatters.appleSpeechEngineID)
-                    Text("Parakeet (Built-in)").tag(ParakeetModelCatalog.engineID)
+                    Text("Automatic (Best Installed)").tag(AfterwordSettings.automaticEngineID)
+                    Divider()
                     Text("Cohere (Built-in)").tag(CohereModelCatalog.engineID)
+                    Text("Parakeet (Built-in)").tag(ParakeetModelCatalog.engineID)
                     Text("Whisper (Built-in)").tag(WhisperModelCatalog.engineID)
+                    Text("Apple Speech").tag(AfterwordFormatters.appleSpeechEngineID)
+                }
+
+                if settings.defaultEngineID == AfterwordSettings.automaticEngineID {
+                    LabeledContent("Active engine") {
+                        Text(AfterwordFormatters.engineDisplayName(for: store.resolvedDefaultEngineID))
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Picker("Default language", selection: $settings.defaultLocaleIdentifier) {
@@ -258,7 +267,7 @@ private struct MacTranscriptionSettings: View {
             } header: {
                 Text("Engine & Language")
             } footer: {
-                Text("Automatic lets Parakeet, Cohere, and Whisper auto-detect language and uses your system locale for Apple Speech.")
+                Text("Automatic picks the highest-accuracy model already downloaded on this Mac (Cohere → Parakeet → Whisper → Apple Speech).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -391,42 +400,52 @@ private struct MacTranscriptionSettings: View {
     private var enhancementSettings: some View {
         let quality = settings.effectiveDenoiseQuality
         let transcription = store.transcription
+        let showDenoiseDetails = settings.denoiseBeforeTranscription
+            || transcription?.installedDenoiseQualities.isEmpty == false
+            || transcription?.downloadingDenoiseQuality != nil
+        let showDiarizerDetails = settings.diarizeDuringTranscription
+            || transcription?.isDiarizerInstalled == true
+            || transcription?.isDownloadingDiarizer == true
 
         Section("Audio Enhancement & Speakers") {
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("Clean Background Noise", isOn: $settings.denoiseBeforeTranscription)
-                Text("Cleans wind, fan, café chatter, and room echo on a temporary copy before transcribing. Your original recording stays untouched.")
+                Text("Reduces wind, fan, and room noise on a temporary copy before transcribing. Your original recording stays untouched.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            Picker("Noise Cleaner Quality", selection: $settings.denoiseQuality) {
-                ForEach(DenoiseQuality.allCases) { preset in
-                    Text(preset.displayName).tag(preset.rawValue)
+            if showDenoiseDetails {
+                Picker("Noise Cleaner Quality", selection: $settings.denoiseQuality) {
+                    ForEach(DenoiseQuality.allCases) { preset in
+                        Text(preset.displayName).tag(preset.rawValue)
+                    }
                 }
-            }
 
-            enhancementModelRow(
-                "Noise Cleaner Model",
-                size: quality.approximateSizeLabel,
-                installed: transcription?.installedDenoiseQualities.contains(quality) == true,
-                progress: transcription?.downloadingDenoiseQuality == quality ? transcription?.denoiseDownloadProgress : nil,
-                error: transcription?.denoiseDownloadError,
-                download: { Task { await transcription?.downloadDenoiseModel(quality: quality) } },
-                remove: { Task { await transcription?.removeDenoiseModel(quality: quality) } }
-            )
+                enhancementModelRow(
+                    "Noise Cleaner Model",
+                    size: quality.approximateSizeLabel,
+                    installed: transcription?.installedDenoiseQualities.contains(quality) == true,
+                    progress: transcription?.downloadingDenoiseQuality == quality ? transcription?.denoiseDownloadProgress : nil,
+                    error: transcription?.denoiseDownloadError,
+                    download: { Task { await transcription?.downloadDenoiseModel(quality: quality) } },
+                    remove: { Task { await transcription?.removeDenoiseModel(quality: quality) } }
+                )
+            }
 
             Toggle("Identify Speakers", isOn: $settings.diarizeDuringTranscription)
 
-            enhancementModelRow(
-                "Speaker Identification Model",
-                size: SpeakerDiarizationService.approximateModelSizeLabel,
-                installed: transcription?.isDiarizerInstalled == true,
-                progress: transcription?.isDownloadingDiarizer == true ? transcription?.diarizerDownloadProgress : nil,
-                error: transcription?.diarizerDownloadError,
-                download: { Task { await transcription?.downloadDiarizerModels() } },
-                remove: { Task { await transcription?.removeDiarizerModels() } }
-            )
+            if showDiarizerDetails {
+                enhancementModelRow(
+                    "Speaker Identification Model",
+                    size: SpeakerDiarizationService.approximateModelSizeLabel,
+                    installed: transcription?.isDiarizerInstalled == true,
+                    progress: transcription?.isDownloadingDiarizer == true ? transcription?.diarizerDownloadProgress : nil,
+                    error: transcription?.diarizerDownloadError,
+                    download: { Task { await transcription?.downloadDiarizerModels() } },
+                    remove: { Task { await transcription?.removeDiarizerModels() } }
+                )
+            }
         }
     }
 

@@ -42,9 +42,15 @@ struct WatchRootView: View {
     private var recordContent: some View {
         VStack(spacing: 7) {
             if isRecording {
-                Label("Recording", systemImage: "circle.fill")
-                    .font(.headline)
-                    .foregroundStyle(recordTint)
+                HStack(spacing: 5) {
+                    Image(systemName: "circle.fill")
+                        .font(.system(size: 8))
+                        .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                        .accessibilityHidden(true)
+                    Text("Recording")
+                }
+                .font(.headline)
+                .foregroundStyle(recordTint)
             } else {
                 Text("Afterword")
                     .font(.headline)
@@ -55,6 +61,7 @@ struct WatchRootView: View {
             if isRecording {
                 Text(AfterwordFormatters.duration(seconds: store.capture.elapsedSeconds))
                     .font(.title2.monospacedDigit().weight(.semibold))
+                    .contentTransition(.numericText())
                     .accessibilityLabel("Recording elapsed")
                     .accessibilityValue(AfterwordFormatters.duration(seconds: store.capture.elapsedSeconds))
             } else {
@@ -144,14 +151,18 @@ struct WatchRootView: View {
     }
 
     private var outboxShortcut: some View {
-        Button {
+        let hasItems = !store.watchOutboxItems.isEmpty
+        let allSent = hasItems && waitingCount == 0
+        let symbol = waitingCount > 0 ? "arrow.up.circle" : (allSent ? "checkmark.circle.fill" : "tray")
+        let tint: Color = waitingCount > 0 ? waitingTint : (allSent ? .green : .secondary)
+        let label = waitingCount > 0 ? "\(waitingCount) waiting" : (allSent ? "All sent" : "Outbox")
+        return Button {
             page = .outbox
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: waitingCount == 0 ? "tray" : "arrow.up.circle")
-                    .foregroundStyle(waitingCount == 0 ? Color.secondary : waitingTint)
-                // Neutral when nothing is waiting: "All sent" would be wrong if the outbox couldn't load.
-                Text(waitingCount == 0 ? "Outbox" : "\(waitingCount) waiting")
+                Image(systemName: symbol)
+                    .foregroundStyle(tint)
+                Text(label)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 Image(systemName: "chevron.right")

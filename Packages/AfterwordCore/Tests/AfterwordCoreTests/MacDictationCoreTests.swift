@@ -100,6 +100,56 @@ struct MacDictationPreferencesTests {
         #expect(preferences == expected)
     }
 
+    @Test("Automatic engine choice routes to the best installed model while explicit choices stay strict")
+    func automaticEngineResolution() {
+        let twoB = CohereModelCatalog.cohere2BID
+        let nano = CohereModelCatalog.cohereNanoID
+        let fsp = ParakeetModelCatalog.fluidSpeechProID
+        let otherParakeet = ParakeetModelCatalog.presets.first { $0.id != fsp }?.id ?? "v3"
+
+        #expect(MacDictationPreferences().engine == .automatic)
+        #expect(MacDictationEngineChoice.automatic.resolved(
+            installedCohereVariants: [twoB, nano],
+            installedParakeetVariants: [fsp],
+            preferredParakeetVariant: fsp,
+            supportsAppleSpeech: true
+        ).engine == .cohere2B)
+        #expect(MacDictationEngineChoice.automatic.resolved(
+            installedCohereVariants: [nano],
+            installedParakeetVariants: [fsp],
+            preferredParakeetVariant: fsp,
+            supportsAppleSpeech: true
+        ).engine == .cohereNano)
+        let parakeetPick = MacDictationEngineChoice.automatic.resolved(
+            installedCohereVariants: [],
+            installedParakeetVariants: [otherParakeet],
+            preferredParakeetVariant: fsp,
+            supportsAppleSpeech: true
+        )
+        #expect(parakeetPick.engine == .parakeet)
+        #expect(parakeetPick.parakeetVariant == otherParakeet)
+        #expect(MacDictationEngineChoice.automatic.resolved(
+            installedCohereVariants: [],
+            installedParakeetVariants: [],
+            preferredParakeetVariant: fsp,
+            supportsAppleSpeech: true
+        ).engine == .appleSpeech)
+
+        // Invariant #5: explicit engine choices never silently fall back.
+        #expect(MacDictationEngineChoice.cohere2B.resolved(
+            installedCohereVariants: [],
+            installedParakeetVariants: [fsp],
+            preferredParakeetVariant: fsp,
+            supportsAppleSpeech: true
+        ).engine == .cohere2B)
+        #expect(MacDictationEngineChoice.parakeet.resolved(
+            installedCohereVariants: [twoB],
+            installedParakeetVariants: [],
+            preferredParakeetVariant: fsp,
+            supportsAppleSpeech: true
+        ).engine == .parakeet)
+    }
+
     @Test("App profiles decode tolerantly: unknown style is nil, a broken override is dropped")
     func tolerantAppProfiles() throws {
         let preferences = try decode("""

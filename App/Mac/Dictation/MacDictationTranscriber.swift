@@ -146,14 +146,37 @@ actor MacDictationTranscriber {
         await cohereStore.installedBackends()
     }
 
+    /// Resolves `.automatic` to the best locally installed engine on this Mac; explicit choices stay strict.
+    func resolveEngine(
+        _ engine: MacDictationEngineChoice,
+        parakeetVariant: String
+    ) async -> (engine: MacDictationEngineChoice, parakeetVariant: String) {
+        guard engine == .automatic else { return (engine, parakeetVariant) }
+        let installedCohere = await cohereStore.installedVariants()
+        let installedParakeet = await parakeetStore.installedVariants()
+        let appleSupported: Bool = {
+            if #available(macOS 26.0, *) { return SpeechTranscriber.isAvailable }
+            return false
+        }()
+        return engine.resolved(
+            installedCohereVariants: installedCohere,
+            installedParakeetVariants: installedParakeet,
+            preferredParakeetVariant: parakeetVariant,
+            supportsAppleSpeech: appleSupported
+        )
+    }
+
     /// Loads the engine now so the first dictation is fast (Parakeet / Cohere: dedicated
     /// model store; Apple Speech: checks the locale model and starts its install if missing).
     func warmUp(engine: MacDictationEngineChoice, parakeetVariant: String, locale: Locale?) async throws {
         stateGeneration += 1
         let generation = stateGeneration
-        switch engine {
+        let resolved = await resolveEngine(engine, parakeetVariant: parakeetVariant)
+        switch resolved.engine {
+        case .automatic:
+            try await warmUpAppleSpeech(locale: locale, generation: generation)
         case .parakeet:
-            try await warmUpParakeet(variant: parakeetVariant, locale: locale, generation: generation)
+            try await warmUpParakeet(variant: resolved.parakeetVariant, locale: locale, generation: generation)
         case .cohere2B:
             try await warmUpCohere(choice: .cohere2B, variant: CohereModelCatalog.cohere2BID, locale: locale, generation: generation)
         case .cohereNano:
@@ -181,9 +204,14 @@ actor MacDictationTranscriber {
         parakeetVariant: String,
         context: MacDictationRecognitionContext
     ) async throws -> any MacDictationRecognitionSession {
-        switch engine {
+        let resolved = await resolveEngine(engine, parakeetVariant: parakeetVariant)
+        let activeEngine = resolved.engine
+        let activeParakeetVariant = resolved.parakeetVariant
+        switch activeEngine {
+        case .automatic:
+            throw TranscriberError.appleSpeechUnavailable
         case .parakeet:
-            let variant = parakeetVariant
+            let variant = activeParakeetVariant
             let locale = context.locale
             guard ParakeetModelCatalog.supportsLocale(locale, for: variant) else {
                 throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
@@ -235,7 +263,7 @@ actor MacDictationTranscriber {
                 }
             }
         case .cohere2B, .cohereNano:
-            let variant = engine.cohereVariantID ?? CohereModelCatalog.cohereNanoID
+            let variant = activeEngine.cohereVariantID ?? CohereModelCatalog.cohereNanoID
             let locale = context.locale
             guard CohereModelCatalog.supportsLocale(locale) else {
                 throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
@@ -248,11 +276,11 @@ actor MacDictationTranscriber {
             if cohereLoaded?.variant != variant, cohereLoad?.variant != variant {
                 guard let targetBackend = await cohereStore.preferredBackend(for: variant) else {
                     ledger.release(variant)
-                    engineState = .failed(Self.displayName(engine, variant), "not downloaded")
+                    engineState = .failed(Self.displayName(activeEngine, variant), "not downloaded")
                     throw TranscriberError.modelNotInstalled(variant)
                 }
                 _ = cohereLoadTask(for: variant, backend: targetBackend)
-                Task { try? await self.warmUp(engine: engine, parakeetVariant: parakeetVariant, locale: locale) }
+                Task { try? await self.warmUp(engine: activeEngine, parakeetVariant: activeParakeetVariant, locale: locale) }
             }
             let store = cohereStore
             let gate = decodeGate
@@ -566,6 +594,8 @@ actor MacDictationTranscriber {
     /// "Fluid Speech Pro", "Parakeet TDT v3", "Cohere 2.0 (2B)", "Cohere 2.0 Nano", "Apple Speech".
     static func displayName(_ engine: MacDictationEngineChoice, _ variant: String?) -> String {
         switch engine {
+        case .automatic:
+            return "Automatic"
         case .appleSpeech:
             return "Apple Speech"
         case .cohere2B:

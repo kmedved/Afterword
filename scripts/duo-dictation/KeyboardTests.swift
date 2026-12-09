@@ -50,10 +50,10 @@ final class KeyboardTests: XCTestCase {
             XCTFail("Capture Mode was not set to Automatic (In-Keyboard).")
             return false
         }
-        let start = settings.buttons["Start"].firstMatch
+        // In the polished UI, warm session controls live under "Advanced & Warm Session" and
+        // auto-expand whenever a warm session is active; stop any active session if visible.
         let stop = settings.buttons["Stop"].firstMatch
-        for _ in 0..<2 where !start.isHittable && !stop.isHittable { settings.swipeUp() }
-        if stop.isHittable {
+        if stop.exists && stop.isHittable {
             let ready = settings.descendants(matching: .any).matching(NSPredicate(
                 format: "label BEGINSWITH 'Warm session: Warm'"
             )).firstMatch
@@ -62,10 +62,10 @@ final class KeyboardTests: XCTestCase {
                 return false
             }
             stop.tap()
-        }
-        guard start.waitForExistence(timeout: 5), !stop.exists else {
-            XCTFail("The warm session was still active.")
-            return false
+            guard stop.waitForNonExistence(timeout: 5) else {
+                XCTFail("The warm session was still active.")
+                return false
+            }
         }
         return true
     }
