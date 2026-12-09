@@ -2,6 +2,9 @@ import AfterwordCore
 import AfterwordKeyboardKit
 import AVFAudio
 import Foundation
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
 import UIKit
 import os
 
@@ -87,6 +90,7 @@ final class KeyboardLocalDictation {
     private var pcm: KeyboardPCMFile?
     private var isCommitted = false
     private var style: DictationStyle = .polished
+    private var isSearchOrURLField = false
     private var stopFallback: DispatchWorkItem?
     /// Holds this dictation alive from Stop until `finishCapture` hands its WAV to the
     /// transcription task, so a keyboard controller going away mid-flush never drops it.
@@ -175,10 +179,11 @@ final class KeyboardLocalDictation {
 
     /// The tap: the armed capture becomes a dictation (arming now if the touch-down didn't).
     @discardableResult
-    func begin(style: DictationStyle) -> Bool {
+    func begin(style: DictationStyle, isSearchOrURLField: Bool = false) -> Bool {
         if phase == .idle, !arm() { return false }
         guard phase == .arming else { return phase == .starting || phase == .recording }
         self.style = style
+        self.isSearchOrURLField = isSearchOrURLField
         isCommitted = true
         phase = pcm == nil ? .starting : .recording
         let limit = DispatchWorkItem { [weak self] in self?.stop() }
@@ -497,7 +502,13 @@ final class KeyboardLocalDictation {
             droppedChunks: ledger.droppedChunks,
             complete: ledger.isComplete
         )
-        let context = KeyboardTranscriptionContext(peak: capturePeak, typingState: typingModelState(), flush: flush, capture: capture)
+        let context = KeyboardTranscriptionContext(
+            peak: capturePeak,
+            typingState: typingModelState(),
+            flush: flush,
+            capture: capture,
+            isSearchOrURLField: isSearchOrURLField
+        )
         // Saved before anything else (the checkpoint's record, when the keyboard hid, with its
         // final length): if no engine can transcribe it now, or iOS ends the keyboard mid-way,
         // the next keyboard transcribes it.
@@ -662,6 +673,9 @@ final class KeyboardLocalDictation {
         /// "text", "empty" (nothing heard), or "kept" (no engine transcribed it).
         var result = "kept"
         var reason: String?
+        var cleanup: String?
+        var cleanupMs: Int?
+        var cleanupReason: String?
     }
 
     /// Transcribes and formats `url` (`record` says its length and style) and logs one
@@ -690,8 +704,21 @@ final class KeyboardLocalDictation {
                     isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
                 )
             }.value
-            trace.result = formatted.isEmpty ? "empty" : "text"
-            finished = Finished(outcome: formatted.isEmpty ? .nothingHeard : .text(formatted, style: record.style), keep: false)
+            var finalText = formatted
+            if !formatted.isEmpty, preferences.hostCleanupTier.usesFoundationModels {
+                let cleaned = await KeyboardFoundationCleanup.clean(
+                    formatted,
+                    style: record.style,
+                    preferences: preferences,
+                    isSearchOrURLField: context.isSearchOrURLField
+                )
+                finalText = cleaned.text
+                trace.cleanup = cleaned.status
+                trace.cleanupMs = cleaned.milliseconds
+                trace.cleanupReason = cleaned.reason
+            }
+            trace.result = finalText.isEmpty ? "empty" : "text"
+            finished = Finished(outcome: finalText.isEmpty ? .nothingHeard : .text(finalText, style: record.style), keep: false)
         } catch is CancellationError {
             return nil
         } catch KeyboardSpeechEngine.Failure.empty {
@@ -726,6 +753,9 @@ final class KeyboardLocalDictation {
             ("typingReady", context.typingState == "loaded" ? "true" : "false"),
             ("pending", retry ? "retry" : nil),
             ("attempt", retry ? String(record.attempts) : nil),
+            ("cleanup", trace.cleanup),
+            ("cleanupMs", trace.cleanupMs.map(String.init)),
+            ("cleanupReason", trace.cleanupReason),
         ]
         if let capture = context.capture {
             // Whether every chunk the page made reached the WAV: an incomplete capture says so.
@@ -860,12 +890,196 @@ struct KeyboardTranscriptionContext: Sendable {
     let flush: Double?
     /// Nil for a retried recording.
     let capture: Capture?
+    /// True when the active text field is a URL, email, search, or numeric field.
+    let isSearchOrURLField: Bool
 
-    init(peak: Float?, typingState: String, flush: Double? = nil, capture: Capture? = nil) {
+    init(
+        peak: Float?,
+        typingState: String,
+        flush: Double? = nil,
+        capture: Capture? = nil,
+        isSearchOrURLField: Bool = false
+    ) {
         peakDBFS = peak.map { String(format: "%.0f", 20 * log10(max($0, 0.000_01))) }
         self.typingState = typingState
         self.flush = flush
         self.capture = capture
+        self.isSearchOrURLField = isSearchOrURLField
+    }
+}
+
+/// On-device Apple Foundation Models text cleanup directly inside the keyboard extension.
+///
+/// `FoundationModels.framework` runs out of process in Apple's system daemon (zero model weights
+/// inside the keyboard's 177 MB Jetsam limit). Every call is guarded by memory headroom, smart
+/// field/length skip rules (`DictationCleanupSkipPolicy`), a strict deadline race, post-LLM
+/// personal-dictionary restoration, and deterministic fallback to the formatter's text.
+enum KeyboardFoundationCleanup {
+    struct Outcome: Sendable {
+        let text: String
+        /// "applied", "skipped", "timedOut", "failed", or "unavailable".
+        let status: String
+        let milliseconds: Int
+        let reason: String?
+    }
+
+    /// Minimum free memory before invoking an out-of-process FoundationModels XPC request.
+    private static let minAvailableBytes: UInt64 = 48 * 1024 * 1024
+    /// Strict wall-clock ceiling so a cold/stalled model never holds up a dictation.
+    private static let deadline: Duration = .milliseconds(3_000)
+
+    static func clean(
+        _ formatted: String,
+        style: DictationStyle,
+        preferences: KeyboardPreferences,
+        isSearchOrURLField: Bool
+    ) async -> Outcome {
+        if DictationCleanupSkipPolicy.shouldSkipLLM(
+            text: formatted,
+            style: style,
+            isSecure: false,
+            isSearchOrURLField: isSearchOrURLField
+        ) {
+            let reason = isSearchOrURLField ? "search_or_url_field" : (style == .verbatim ? "verbatim" : "short_clean")
+            return Outcome(text: formatted, status: "skipped", milliseconds: 0, reason: reason)
+        }
+        let available = await MainActor.run { KeyboardLocalDictation.memoryHeadroom }
+        let allowZero = await MainActor.run { KeyboardLocalDictation.allowsZeroHeadroom }
+        if !(allowZero && available == 0), available < minAvailableBytes {
+            return Outcome(text: formatted, status: "skipped", milliseconds: 0, reason: "low_memory")
+        }
+
+        #if canImport(FoundationModels)
+        guard #available(iOS 26.0, *) else {
+            return Outcome(text: formatted, status: "unavailable", milliseconds: 0, reason: "requires_ios26")
+        }
+        switch SystemLanguageModel.default.availability {
+        case .available:
+            break
+        case .unavailable(let reason):
+            let label: String = switch reason {
+            case .appleIntelligenceNotEnabled: "apple_intelligence_off"
+            case .deviceNotEligible: "device_not_eligible"
+            case .modelNotReady: "model_not_ready"
+            @unknown default: "unavailable"
+            }
+            return Outcome(text: formatted, status: "unavailable", milliseconds: 0, reason: label)
+        }
+
+        let request = DictationCleanupRequest(
+            text: formatted,
+            style: style,
+            appBundleID: nil,
+            vocabulary: preferences.vocabulary
+        )
+        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
+        let started = ContinuousClock.now
+        let raced = await race(instructions: built.systemPrompt, prompt: built.userPrompt, deadline: deadline)
+        let elapsed = started.duration(to: .now).components
+        let ms = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
+
+        switch raced {
+        case .some(.success(let raw)):
+            let stripped = stripWrappers(raw)
+            guard !stripped.isEmpty else {
+                return Outcome(text: formatted, status: "failed", milliseconds: ms, reason: "empty")
+            }
+            let restored = preferences.vocabulary.restoringTermSpellings(in: stripped)
+            let final = SoundAlikeSpelling.apply(
+                preferences.vocabulary.cleanedTerms,
+                to: restored,
+                language: preferences.formatting.language,
+                isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
+            )
+            return Outcome(text: final.isEmpty ? formatted : final, status: "applied", milliseconds: ms, reason: nil)
+        case .some(.failure(let error)):
+            let ns = error as NSError
+            return Outcome(text: formatted, status: "failed", milliseconds: ms, reason: "\(ns.domain):\(ns.code)")
+        case .none:
+            return Outcome(text: formatted, status: "timedOut", milliseconds: ms, reason: "deadline")
+        }
+        #else
+        return Outcome(text: formatted, status: "unavailable", milliseconds: 0, reason: "no_framework")
+        #endif
+    }
+
+    #if canImport(FoundationModels)
+    @available(iOS 26.0, *)
+    private static func race(
+        instructions: String,
+        prompt: String,
+        deadline: Duration
+    ) async -> Result<String, any Error>? {
+        let gate = DeadlineGate()
+        let work = Task {
+            do {
+                let session = LanguageModelSession(instructions: instructions)
+                let response = try await session.respond(to: prompt, options: GenerationOptions(temperature: 0.1))
+                gate.deliver(.success(response.content))
+            } catch {
+                gate.deliver(.failure(error))
+            }
+        }
+        let timer = Task {
+            try? await Task.sleep(for: deadline)
+            gate.deliver(nil)
+        }
+        let result = await withTaskCancellationHandler {
+            await gate.value()
+        } onCancel: {
+            gate.deliver(nil)
+        }
+        work.cancel()
+        timer.cancel()
+        return result
+    }
+    #endif
+
+    private static func stripWrappers(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```"), text.hasSuffix("```") {
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            if lines.count >= 3 {
+                text = lines.dropFirst().dropLast().joined(separator: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        for tag in ["<transcript>", "</transcript>", "<rewritten>", "</rewritten>"] {
+            text = text.replacingOccurrences(of: tag, with: "")
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private final class DeadlineGate: Sendable {
+        private struct State {
+            var continuation: CheckedContinuation<Result<String, any Error>?, Never>?
+            var decided = false
+            var value: Result<String, any Error>?
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        func deliver(_ value: Result<String, any Error>?) {
+            let continuation: CheckedContinuation<Result<String, any Error>?, Never>? = state.withLockUnchecked { state in
+                guard !state.decided else { return nil }
+                state.decided = true
+                state.value = value
+                defer { state.continuation = nil }
+                return state.continuation
+            }
+            continuation?.resume(returning: value)
+        }
+
+        func value() async -> Result<String, any Error>? {
+            await withCheckedContinuation { continuation in
+                let decided: (Bool, Result<String, any Error>?) = state.withLockUnchecked { state in
+                    if state.decided { return (true, state.value) }
+                    state.continuation = continuation
+                    return (false, nil)
+                }
+                if decided.0 { continuation.resume(returning: decided.1) }
+            }
+        }
     }
 }
 

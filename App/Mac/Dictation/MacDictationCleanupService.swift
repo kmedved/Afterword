@@ -42,6 +42,14 @@ struct FoundationModelsCleanupStage: DictationCleanupStage, Sendable {
     }
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        if DictationCleanupSkipPolicy.shouldSkipLLM(
+            text: request.text,
+            style: request.style,
+            isSecure: request.isSecureTarget,
+            hasSelectionForEdit: request.selectedText != nil
+        ) {
+            return request.text
+        }
         #if canImport(FoundationModels)
         guard #available(macOS 26.0, *) else {
             throw CleanupServiceError.unavailable("Apple Foundation Models requires macOS 26+.")
@@ -226,7 +234,7 @@ enum MacDictationCleanupFactory {
         guard !isSecure else {
             return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
         }
-        var tier = preferences.effectiveCleanupTier
+        var tier = preferences.resolvedCleanupTier(forBundleID: targetBundleID)
         // Select-to-Rewrite Edit Mode requires an LLM stage; if the user is on `.rulesOnly` and
         // selects text with Edit Mode on, automatically use on-device Apple Foundation Models if
         // available. Never with Edit Mode off (the default: a selection is replaced literally), and
@@ -242,7 +250,10 @@ enum MacDictationCleanupFactory {
         switch tier {
         case .rulesOnly:
             return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
-        case .foundationModels:
+        case .automatic, .foundationModels:
+            guard FoundationModelsCleanupStage.availabilityDescription().available else {
+                return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
+            }
             return Resolution(
                 stage: FoundationModelsCleanupStage(
                     includeSurroundingContext: preferences.cloudCleanup.sendSurroundingContext

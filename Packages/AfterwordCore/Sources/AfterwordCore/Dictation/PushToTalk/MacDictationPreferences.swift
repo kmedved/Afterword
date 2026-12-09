@@ -277,6 +277,29 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         activeCustomMode?.cleanupTier ?? cleanupTier
     }
 
+    /// Resolves the concrete cleanup tier for `bundleID`:
+    /// 1. Active custom mode's `cleanupTier` override wins if set.
+    /// 2. Per-app profile `cleanupTier` override (when `perAppProfiles` is on) wins next.
+    /// 3. `.automatic` routes code/prompt/terminal apps to `.rulesOnly` (`< 4 ms`, zero risk of
+    ///    altering code identifiers or CLI flags) and chat/mail/prose apps to `.foundationModels`.
+    public func resolvedCleanupTier(forBundleID bundleID: String?) -> DictationCleanupTier {
+        let rawTier: DictationCleanupTier
+        if let modeTier = activeCustomMode?.cleanupTier {
+            rawTier = modeTier
+        } else if perAppProfiles, let profileTier = appProfiles.profile(forBundleID: bundleID)?.cleanupTier {
+            rawTier = profileTier
+        } else {
+            rawTier = cleanupTier
+        }
+        guard rawTier == .automatic else { return rawTier }
+        if perAppProfiles, let profile = appProfiles.profile(forBundleID: bundleID) {
+            if profile.codeSymbols == true || profile.flattensNewlines {
+                return .rulesOnly
+            }
+        }
+        return .foundationModels
+    }
+
     /// `tailPaddingMs` clamped to 0...500.
     public var effectiveTailPaddingMs: Int { min(max(tailPaddingMs, 0), 500) }
 

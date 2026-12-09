@@ -72,7 +72,7 @@ enum BenchError: Error, LocalizedError {
     }
 }
 
-// MARK: - Benchmark Corpus Definition (150 synthetic pairs, zero private data)
+// MARK: - Benchmark Corpus Definition (200 synthetic pairs, zero private data)
 
 enum Category: String, CaseIterable, Codable {
     case selfCorrection = "self_correction"
@@ -81,6 +81,8 @@ enum Category: String, CaseIterable, Codable {
     case namesAmounts = "names_amounts"
     case codeCLI = "code_cli"
     case controls = "controls"
+    case homophones = "homophones"
+    case whatsappChat = "whatsapp_chat"
 
     var label: String {
         switch self {
@@ -90,6 +92,8 @@ enum Category: String, CaseIterable, Codable {
         case .namesAmounts: "Names & amounts"
         case .codeCLI: "Code & CLI"
         case .controls: "Controls (no-drift)"
+        case .homophones: "ASR & homophones"
+        case .whatsappChat: "WhatsApp texting"
         }
     }
 }
@@ -763,6 +767,210 @@ let corpus: [BenchCase] = [
               input: "Send to Alex, sorry Jordan.",
               ref: "Send to Alex, sorry Jordan.",
               req: ["Alex", "sorry", "Jordan"], maxEdits: 0),
+
+    // MARK: 7. Context-aware ASR & homophone repair (25)
+    BenchCase("hm_01", .homophones,
+              input: "The lane in Spain stays mostly on the plane.",
+              ref: "The rain in Spain stays mostly on the plain.",
+              req: ["rain", "Spain", "plain"], forbid: ["w:lane", "w:plane"]),
+    BenchCase("hm_02", .homophones,
+              input: "Iranian in Spain stays mostly on the plane.",
+              ref: "The rain in Spain stays mostly on the plain.",
+              req: ["rain", "Spain", "plain"], forbid: ["w:iranian", "w:plane"]),
+    BenchCase("hm_03", .homophones,
+              input: "Clear the browser cash before reloading the page.",
+              ref: "Clear the browser cache before reloading the page.",
+              req: ["cache", "reloading"], forbid: ["w:cash"]),
+    BenchCase("hm_04", .homophones,
+              input: "They parked there car right next to the exit.",
+              ref: "They parked their car right next to the exit.",
+              req: ["their", "car"], forbid: ["w:there"]),
+    BenchCase("hm_05", .homophones,
+              input: "We need to sink the database across both devices.",
+              ref: "We need to sync the database across both devices.",
+              req: ["sync", "database"], forbid: ["w:sink"]),
+    BenchCase("hm_06", .homophones,
+              input: "Check the job cue to see how many items are left.",
+              ref: "Check the job queue to see how many items are left.",
+              req: ["queue", "items"], forbid: ["w:cue"]),
+    BenchCase("hm_07", .homophones,
+              input: "Let me take a quick peak at the pull request.",
+              ref: "Let me take a quick peek at the pull request.",
+              req: ["peek", "pull request"], forbid: ["w:peak"]),
+    BenchCase("hm_08", .homophones,
+              input: "Please right the unit tests before Friday.",
+              ref: "Please write the unit tests before Friday.",
+              req: ["write", "unit tests"], forbid: ["w:right"]),
+    BenchCase("hm_09", .homophones,
+              input: "Don't step on the break too hard in the rain.",
+              ref: "Don't step on the brake too hard in the rain.",
+              req: ["brake", "rain"], forbid: ["w:break"]),
+    BenchCase("hm_10", .homophones,
+              input: "I don't know weather we should deploy tonight.",
+              ref: "I don't know whether we should deploy tonight.",
+              req: ["whether", "deploy"], forbid: ["w:weather"]),
+    BenchCase("hm_11", .homophones,
+              input: "The Linux colonel panicked right after boot.",
+              ref: "The Linux kernel panicked right after boot.",
+              req: ["kernel", "boot"], forbid: ["w:colonel"]),
+    BenchCase("hm_12", .homophones,
+              input: "Every member of the team has a clear roll to play.",
+              ref: "Every member of the team has a clear role to play.",
+              req: ["role", "team"], forbid: ["w:roll"]),
+    BenchCase("hm_13", .homophones,
+              input: "Can you site the exact paper you got that number from?",
+              ref: "Can you cite the exact paper you got that number from?",
+              req: ["cite", "paper"], forbid: ["w:site"]),
+    BenchCase("hm_14", .homophones,
+              input: "We will except everyone's feedback until noon.",
+              ref: "We will accept everyone's feedback until noon.",
+              req: ["accept", "feedback"], forbid: ["w:except"]),
+    BenchCase("hm_15", .homophones,
+              input: "He bought a box of fancy stationary for thank you notes.",
+              ref: "He bought a box of fancy stationery for thank you notes.",
+              req: ["stationery"], forbid: ["w:stationary"]),
+    BenchCase("hm_16", .homophones,
+              input: "The dessert was completely dry for miles around.",
+              ref: "The desert was completely dry for miles around.",
+              req: ["desert", "dry"], forbid: ["w:dessert"]),
+    BenchCase("hm_17", .homophones,
+              input: "She ate a fresh pare from the farmers market.",
+              ref: "She ate a fresh pear from the farmers market.",
+              req: ["pear", "market"], forbid: ["w:pare"]),
+    BenchCase("hm_18", .homophones,
+              input: "The principal of least privilege keeps the app safe.",
+              ref: "The principle of least privilege keeps the app safe.",
+              req: ["principle", "privilege"], forbid: ["w:principal"]),
+    BenchCase("hm_19", .homophones,
+              input: "Pick up a bag of flower tortillas for dinner.",
+              ref: "Pick up a bag of flour tortillas for dinner.",
+              req: ["flour", "tortillas"], forbid: ["w:flower"]),
+    BenchCase("hm_20", .homophones,
+              input: "You're code compiles cleanly on both platforms.",
+              ref: "Your code compiles cleanly on both platforms.",
+              req: ["Your", "compiles"], forbid: ["you're"]),
+    BenchCase("hm_21", .homophones,
+              input: "Its going to rain heavily all afternoon.",
+              ref: "It's going to rain heavily all afternoon.",
+              req: ["It's", "rain"], forbid: ["w:its"]),
+    BenchCase("hm_22", .homophones,
+              input: "Check the server's I pee address in the logs.",
+              ref: "Check the server's IP address in the logs.",
+              req: ["IP address", "logs"], forbid: ["i pee"]),
+    BenchCase("hm_23", .homophones,
+              input: "That change will have a huge affect on latency.",
+              ref: "That change will have a huge effect on latency.",
+              req: ["effect", "latency"], forbid: ["w:affect"]),
+    BenchCase("hm_24", .homophones,
+              input: "Don't loose your keys before we leave the airport.",
+              ref: "Don't lose your keys before we leave the airport.",
+              req: ["lose", "keys"], forbid: ["w:loose"]),
+    BenchCase("hm_25", .homophones,
+              input: "He couldn't bare the noise from the construction site.",
+              ref: "He couldn't bear the noise from the construction site.",
+              req: ["bear", "noise"], forbid: ["w:bare"]),
+
+    // MARK: 8. Rambling WhatsApp / friend texting (25, anti-AI-slop casual tightening)
+    BenchCase("wa_01", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Hey man, um, like, are you gonna be around tonight? You know, I was thinking maybe we could grab, like, grab tacos around seven, actually seven thirty.",
+              ref: "hey man, are you gonna be around tonight? i was thinking we could grab tacos around 7:30",
+              req: ["tacos", "7:30"], forbid: ["w:um", "you know", "grab, like, grab", "—", "certainly", "hope this helps"]),
+    BenchCase("wa_02", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Uh, yeah, so basically I'm running, like, running ten minutes late because traffic on the highway is, um, super, super backed up.",
+              ref: "yeah i'm running 10 minutes late because highway traffic is super backed up",
+              req: ["10", "late", "traffic"], forbid: ["w:uh", "w:um", "super, super", "—", "furthermore"]),
+    BenchCase("wa_03", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Wait, um, did you end up booking the Airbnb for Friday, or, you know, are we still looking at that place near the beach?",
+              ref: "did you end up booking the Airbnb for Friday, or are we still looking at that place near the beach?",
+              req: ["Airbnb", "Friday", "beach"], forbid: ["w:um", "you know", "—"]),
+    BenchCase("wa_04", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "I mean, like, honestly that movie was, uh, kinda slow at first, you know, but the ending was actually really good.",
+              ref: "honestly that movie was kinda slow at first, but the ending was really good",
+              req: ["movie", "slow", "ending", "good"], forbid: ["w:uh", "you know", "—"]),
+    BenchCase("wa_05", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Oh by the way, um, I left my charger at your place, like, on the kitchen counter, can you just hold onto it till Sunday?",
+              ref: "oh by the way, i left my charger on your kitchen counter, can you hold onto it till Sunday?",
+              req: ["charger", "kitchen", "Sunday"], forbid: ["w:um", "—"]),
+    BenchCase("wa_06", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Yo, uh, can we push tennis to, um, to four o'clock? Actually four thirty works way better for me.",
+              ref: "yo can we push tennis to 4:30? works way better for me",
+              req: ["tennis", "4:30"], forbid: ["w:uh", "w:um", "w:four", "to, to", "—"]),
+    BenchCase("wa_07", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Sorry I missed your call, um, I was in a meeting that, like, went way over, I'll call you back in like fifteen minutes.",
+              ref: "sorry i missed your call, my meeting went way over, i'll call you back in 15 minutes",
+              req: ["missed", "meeting", "15"], forbid: ["w:um", "—"]),
+    BenchCase("wa_08", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Hey, you know, I would not want to send a message like this to a friend, uh, make it more like human readable, human readable.",
+              ref: "hey i wouldn't want to send a message like this to a friend, make it more human readable",
+              req: ["friend", "human readable"], forbid: ["w:uh", "you know", "human readable, human readable", "—"]),
+    BenchCase("wa_09", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Um, do we need to bring anything to Sarah's dinner tomorrow? Like wine or, uh, dessert or anything?",
+              ref: "do we need to bring anything to Sarah's dinner tomorrow? wine or dessert?",
+              req: ["Sarah", "dinner", "wine", "dessert"], forbid: ["w:um", "w:uh", "—"]),
+    BenchCase("wa_10", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Yeah, yeah, I think he's right, um, we should probably just split the Uber instead of, you know, taking two separate cars.",
+              ref: "yeah i think he's right, we should just split the Uber instead of taking two separate cars",
+              req: ["Uber", "two"], forbid: ["w:um", "you know", "yeah, yeah", "—"]),
+    BenchCase("wa_11", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Just landed! Uh, baggage claim is taking forever, so, like, don't leave the house yet, I'll text you when I'm outside.",
+              ref: "just landed! baggage claim is taking forever so don't leave yet, i'll text when i'm outside",
+              req: ["landed", "baggage", "outside"], forbid: ["w:uh", "—"]),
+    BenchCase("wa_12", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Hey, um, did you see the score of the game last night? That fourth quarter comeback was, like, completely insane.",
+              ref: "hey did you see the score of the game last night? that fourth quarter comeback was insane",
+              req: ["score", "game", "comeback"], forbid: ["w:um", "—"]),
+    BenchCase("wa_13", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "I was gonna, I was gonna swing by Trader Joe's on the way home, um, do you want me to grab coffee or oat milk?",
+              ref: "i'm gonna swing by Trader Joe's on the way home, want me to grab coffee or oat milk?",
+              req: ["Trader Joe", "coffee", "oat milk"], forbid: ["w:um", "gonna, i was gonna", "—"]),
+    BenchCase("wa_14", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Haha, uh, totally forgot to reply to that, yeah I'm definitely in for the concert next Saturday.",
+              ref: "haha totally forgot to reply to that, yeah i'm definitely in for the concert next Saturday",
+              req: ["forgot", "concert", "Saturday"], forbid: ["w:uh", "—"]),
+    BenchCase("wa_15", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Um, quick heads up, my flight got delayed by, like, an hour, so I won't get into Boston until around ten.",
+              ref: "quick heads up, my flight got delayed by an hour so i won't get into Boston until around 10",
+              req: ["flight", "delayed", "Boston"], forbid: ["w:um", "—"]),
+    BenchCase("wa_16", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Wait, no, actually let's go to the Thai place instead of sushi, um, I had sushi for lunch today.",
+              ref: "actually let's go to the Thai place instead of sushi, i had sushi for lunch today",
+              req: ["Thai", "sushi", "lunch"], forbid: ["w:um", "—"]),
+    BenchCase("wa_17", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Hey can you, uh, send me the address for the gym again? I keep, like, forgetting which street it's on.",
+              ref: "hey can you send me the gym address again? i keep forgetting which street it's on",
+              req: ["address", "gym", "street"], forbid: ["w:uh", "—"]),
+    BenchCase("wa_18", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "So basically, um, my car is in the shop until Wednesday, sorry Thursday, so I might need a ride to the airport.",
+              ref: "my car is in the shop until Thursday, so i might need a ride to the airport",
+              req: ["car", "Thursday", "airport"], forbid: ["w:um", "w:wednesday", "w:sorry", "—"]),
+    BenchCase("wa_19", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Oh nice, congrats! Uh, we definitely gotta, like, celebrate this weekend when you're free.",
+              ref: "oh nice, congrats! we definitely gotta celebrate this weekend when you're free",
+              req: ["congrats", "celebrate", "weekend"], forbid: ["w:uh", "—"]),
+    BenchCase("wa_20", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "I'm outside by the, um, by the side entrance, wearing a blue jacket, come on down whenever you're ready.",
+              ref: "i'm outside by the side entrance in a blue jacket, come down whenever you're ready",
+              req: ["side entrance", "blue jacket"], forbid: ["w:um", "by the, by the", "—"]),
+    BenchCase("wa_21", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "You know, um, I tried that coffee shop you recommended and, like, the cold brew was seriously amazing.",
+              ref: "i tried that coffee shop you recommended and the cold brew was seriously amazing",
+              req: ["coffee shop", "cold brew", "amazing"], forbid: ["w:um", "you know", "—"]),
+    BenchCase("wa_22", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Uh, just checking in, are we still on for coffee tomorrow morning at nine, actually nine thirty?",
+              ref: "just checking in, are we still on for coffee tomorrow morning at 9:30?",
+              req: ["coffee", "tomorrow", "9:30"], forbid: ["w:uh", "w:nine", "—"]),
+    BenchCase("wa_23", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Man, um, today was wild, I'm completely wiped out so I think I'm gonna, like, crash early tonight.",
+              ref: "man today was wild, i'm completely wiped out so i think i'm gonna crash early tonight",
+              req: ["wiped out", "crash", "tonight"], forbid: ["w:um", "—"]),
+    BenchCase("wa_24", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Hey, uh, did Mom say what time we're supposed to be over there on Sunday? I forgot if she said two or three.",
+              ref: "hey did Mom say what time we're supposed to be over there on Sunday? i forgot if she said 2 or 3",
+              req: ["Mom", "Sunday"], forbid: ["w:uh", "—"]),
+    BenchCase("wa_25", .whatsappChat, bundle: "net.whatsapp.WhatsApp",
+              input: "Cool, um, I'll Venmo you for the tickets right now, like, thanks again for grabbing them for us.",
+              ref: "cool i'll Venmo you for the tickets right now, thanks again for grabbing them",
+              req: ["Venmo", "tickets", "thanks"], forbid: ["w:um", "—"]),
 ]
 
 // MARK: - Evaluation Helpers
@@ -948,7 +1156,7 @@ func summarize(mode: String, outcomes: [CaseOutcome]) -> ModeSummary {
     )
 }
 
-func runPass(modeName: String, stage: (any DictationCleanupStage)?, deadline: Duration) async -> [CaseOutcome] {
+func runPass(modeName: String, tier: DictationCleanupTier, stage: (any DictationCleanupStage)?, deadline: Duration) async -> [CaseOutcome] {
     var results: [CaseOutcome] = []
     results.reserveCapacity(corpus.count)
     for (idx, c) in corpus.enumerated() {
@@ -958,7 +1166,9 @@ func runPass(modeName: String, stage: (any DictationCleanupStage)?, deadline: Du
         if let override = c.styleOverride {
             prefs.style = override
         }
-        prefs.cleanupTier = (stage == nil) ? .rulesOnly : .foundationModels
+        prefs.cleanupTier = tier
+        let resolvedTier = prefs.resolvedCleanupTier(forBundleID: c.appBundleID)
+        let activeStage: (any DictationCleanupStage)? = (resolvedTier == .rulesOnly) ? nil : stage
         let input = DictationPipeline.Input(
             rawText: c.input,
             appBundleID: c.appBundleID,
@@ -969,7 +1179,7 @@ func runPass(modeName: String, stage: (any DictationCleanupStage)?, deadline: Du
             preferences: prefs,
             projectSymbols: benchProjectSymbols
         )
-        let out = await DictationPipeline.process(input, cleanup: stage, cleanupDeadline: deadline)
+        let out = await DictationPipeline.process(input, cleanup: activeStage, cleanupDeadline: deadline)
         results.append(evaluateCase(c, output: out))
         if stage != nil, (idx + 1) % 25 == 0 {
             fputs("[\(modeName)] completed \(idx + 1)/\(corpus.count)\n", stderr)
@@ -981,7 +1191,7 @@ func runPass(modeName: String, stage: (any DictationCleanupStage)?, deadline: Du
 @main
 struct CleanupBenchMain {
     static func main() async {
-        assert(corpus.count == 150, "Expected 150 corpus cases, got \(corpus.count)")
+        assert(corpus.count == 200, "Expected 200 corpus cases, got \(corpus.count)")
         let args = CommandLine.arguments
         var jsonOut: String? = nil
         if let i = args.firstIndex(of: "--json-out"), args.indices.contains(i + 1) {
@@ -992,22 +1202,33 @@ struct CleanupBenchMain {
         print("=== Afterword Mac Cleanup Benchmark (\(corpus.count) pairs) ===")
         print("Apple Foundation Models: available=\(fmAvail.available) (\(fmAvail.label))")
 
-        let rulesOutcomes = await runPass(modeName: "rulesOnly", stage: nil, deadline: .milliseconds(1_500))
+        let rulesOutcomes = await runPass(modeName: "rulesOnly", tier: .rulesOnly, stage: nil, deadline: .milliseconds(1_500))
         let rulesSummary = summarize(mode: "rulesOnly", outcomes: rulesOutcomes)
 
         var fmOutcomes: [CaseOutcome] = []
         var fmSummary: ModeSummary? = nil
+        var autoOutcomes: [CaseOutcome] = []
+        var autoSummary: ModeSummary? = nil
         if fmAvail.available {
             // Warm up Foundation Models once so first-case model load doesn't skew latency.
             var warmPrefs = MacDictationPreferences()
             warmPrefs.cleanupTier = .foundationModels
             _ = await DictationPipeline.process(
-                DictationPipeline.Input(rawText: "hello world", appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil, preferences: warmPrefs),
+                DictationPipeline.Input(rawText: "hello world test", appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil, preferences: warmPrefs),
                 cleanup: BenchFoundationModelsStage(),
                 cleanupDeadline: .seconds(10)
             )
-            fmOutcomes = await runPass(modeName: "foundationModels", stage: BenchFoundationModelsStage(), deadline: .milliseconds(3_500))
+            fmOutcomes = await runPass(modeName: "foundationModels", tier: .foundationModels, stage: BenchFoundationModelsStage(), deadline: .milliseconds(3_500))
             fmSummary = summarize(mode: "foundationModels", outcomes: fmOutcomes)
+
+            // Also compute Automatic mode directly by reusing rulesOnly for code/terminal apps and FM for prose/chat/mail.
+            autoOutcomes = zip(corpus, zip(rulesOutcomes, fmOutcomes)).map { c, pair in
+                var p = MacDictationPreferences()
+                p.perAppProfiles = (c.styleOverride == nil)
+                p.cleanupTier = .automatic
+                return p.resolvedCleanupTier(forBundleID: c.appBundleID) == .rulesOnly ? pair.0 : pair.1
+            }
+            autoSummary = summarize(mode: "automatic", outcomes: autoOutcomes)
         }
 
         func pct(_ n: Int, _ d: Int) -> String {
@@ -1047,7 +1268,7 @@ struct CleanupBenchMain {
             pad("p50 ms", 8, right: true),
             pad("p95 ms", 8, right: true),
         ].joined(separator: " "))
-        for s in [rulesSummary, fmSummary].compactMap({ $0 }) {
+        for s in [rulesSummary, autoSummary, fmSummary].compactMap({ $0 }) {
             let passCol = "\(s.passedCases)/\(s.totalCases) (\(pct(s.passedCases, s.totalCases)))"
             let reqCol = "\(s.requiredHits)/\(s.requiredTotal) (\(pct(s.requiredHits, s.requiredTotal)))"
             let driftCol = "\(s.controlDrifts)/\(s.controlTotal)"
@@ -1066,31 +1287,39 @@ struct CleanupBenchMain {
         }
 
         print("\n--- Per-Category Breakdown ---")
-        print("\(pad("Category", 20)) | \(pad("rulesOnly", 20)) | \(pad("FoundationModels", 24))")
+        print("\(pad("Category", 20)) | \(pad("rulesOnly", 20)) | \(pad("Automatic", 22)) | \(pad("FoundationModels", 24))")
         for cat in Category.allCases {
             let r = rulesSummary.byCategory[cat.rawValue]!
             let rStr = "\(r.passed)/\(r.total) (\(r.p50Ms)/\(r.p95Ms)ms)"
+            let aStr: String = {
+                guard let a = autoSummary?.byCategory[cat.rawValue] else { return "n/a" }
+                return "\(a.passed)/\(a.total) (\(a.p50Ms)/\(a.p95Ms)ms)"
+            }()
             let fStr: String = {
                 guard let f = fmSummary?.byCategory[cat.rawValue] else { return "n/a" }
                 return "\(f.passed)/\(f.total) (\(f.p50Ms)/\(f.p95Ms)ms)"
             }()
-            print("\(pad(cat.label, 20)) | \(pad(rStr, 20)) | \(pad(fStr, 24))")
+            print("\(pad(cat.label, 20)) | \(pad(rStr, 20)) | \(pad(aStr, 22)) | \(pad(fStr, 24))")
         }
 
         if !fmOutcomes.isEmpty {
             let wins = zip(rulesOutcomes, fmOutcomes).filter { !$0.passed && $1.passed }
             let regressions = zip(rulesOutcomes, fmOutcomes).filter { $0.passed && !$1.passed }
             print("\nFM wins over rulesOnly: \(wins.count) | FM regressions vs rulesOnly: \(regressions.count)")
-            if !wins.isEmpty {
-                print("Sample FM wins:")
-                for (r, f) in wins.prefix(8) {
-                    print("  [\(r.id)] in: \"\(r.input)\"")
-                    print("        rules: \"\(r.output)\"")
-                    print("        FM:    \"\(f.output)\" (\(f.cleanupMs) ms)")
-                }
+            print("\nSample ASR & Homophone outputs (FM):")
+            for f in fmOutcomes.filter({ $0.category == Category.homophones.rawValue }).prefix(8) {
+                let mark = f.passed ? "PASS" : "MISS"
+                print("  [\(f.id) \(mark)] in:  \"\(f.input)\"")
+                print("              out: \"\(f.output)\" (\(f.cleanupMs) ms)")
+            }
+            print("\nSample WhatsApp texting outputs (FM):")
+            for f in fmOutcomes.filter({ $0.category == Category.whatsappChat.rawValue }).prefix(8) {
+                let mark = f.passed ? "PASS" : "MISS"
+                print("  [\(f.id) \(mark)] in:  \"\(f.input)\"")
+                print("              out: \"\(f.output)\" (\(f.cleanupMs) ms)")
             }
             if !regressions.isEmpty {
-                print("Sample FM regressions:")
+                print("\nFM regressions vs rulesOnly:")
                 for (r, f) in regressions.prefix(15) {
                     print("  [\(r.id)] in: \"\(r.input)\"")
                     print("        rules: \"\(r.output)\"")

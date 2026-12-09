@@ -529,7 +529,12 @@ struct MacDictationSettingsView: View {
                 Label(style.displayName, systemImage: style.symbolName)
                     .labelStyle(.titleAndIcon)
                     .font(.callout)
-                let options = Self.optionsDescription(profile)
+                let options = Self.optionsDescription(
+                    profile,
+                    resolvedCleanup: preferences.cleanupTier == .automatic || profile.cleanupTier != nil
+                        ? preferences.resolvedCleanupTier(forBundleID: bundleID)
+                        : nil
+                )
                 if !options.isEmpty {
                     Text(options)
                         .font(.caption)
@@ -545,8 +550,14 @@ struct MacDictationSettingsView: View {
         appInfo[bundleID]?.name ?? MacDictationAppInfo.knownNames[bundleID] ?? bundleID
     }
 
-    private static func optionsDescription(_ profile: DictationAppProfile) -> String {
+    private static func optionsDescription(
+        _ profile: DictationAppProfile,
+        resolvedCleanup: DictationCleanupTier? = nil
+    ) -> String {
         var parts: [String] = []
+        if let resolvedCleanup {
+            parts.append(resolvedCleanup.shortBadge)
+        }
         if profile.endsWithPeriod == false { parts.append("No final period") }
         if profile.codeSymbols == true { parts.append("Code symbols") }
         if profile.preserveLowercaseTerms == true { parts.append("Lowercase terms") }
@@ -575,12 +586,17 @@ struct MacDictationSettingsView: View {
                 }
             }
 
-            if preferences.cleanupTier == .foundationModels {
+            if preferences.cleanupTier.usesFoundationModels {
                 LabeledContent("Apple Intelligence") {
                     Text(controller.foundationModelsStatus)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
+                caption(
+                    preferences.cleanupTier == .automatic
+                        ? "Runs on-device Apple Foundation Models in WhatsApp, Messages, Slack, Mail, and prose apps to strip fillers and fix mishearings while keeping coding apps and terminals on instant Rules Only."
+                        : "Runs on-device Apple Foundation Models in every non-secure app to strip fillers, resolve self-corrections, and fix context-obvious mishearings. Audio and text stay on your Mac."
+                )
             }
 
             if preferences.cleanupTier == .localLLM {

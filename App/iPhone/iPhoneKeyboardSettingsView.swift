@@ -262,6 +262,7 @@ struct iPhoneKeyboardSettingsView: View {
                     Text(style.displayName).tag(style)
                 }
             }
+            cleanupControls
             lastDictationRow
             Toggle("Live preview while dictating", isOn: $livePreview)
                 .onChange(of: livePreview) { _, on in
@@ -271,7 +272,7 @@ struct iPhoneKeyboardSettingsView: View {
         } header: {
             Text("Dictation")
         } footer: {
-            Text("\(model.preferences.style.shortDescription) Dictation runs directly inside the keyboard on iOS 26+ (falling back to Apple Speech while a model loads or over 35 s with Cohere Nano). Audio is transcribed on this iPhone and immediately discarded.")
+            Text("\(model.preferences.style.shortDescription) Dictation runs directly inside the keyboard on iOS 26+ (falling back to Apple Speech while a model loads or over 35 s with Cohere Nano). With Apple Foundation Models on, cleanup runs on-device and automatically skips search/URL fields and 1–2 word replies.")
         }
     }
 
@@ -306,7 +307,6 @@ struct iPhoneKeyboardSettingsView: View {
                         .disabled(store.dictationSession == nil || store.capture.isRecording)
                     }
                 }
-                warmCleanupControls
                 NavigationLink {
                     KeyboardSandboxView(store: store)
                 } label: {
@@ -320,7 +320,7 @@ struct iPhoneKeyboardSettingsView: View {
                 }
             }
         } footer: {
-            Text("In-keyboard dictation is automatic on iOS 26+ and needs no warm session. Expand for warm-session controls, opt-in host-app AI cleanup, and the typing sandbox.")
+            Text("In-keyboard dictation is automatic on iOS 26+ and needs no warm session. Expand for warm-session controls and the typing sandbox.")
         }
     }
 
@@ -436,18 +436,24 @@ struct iPhoneKeyboardSettingsView: View {
     }
 
     @ViewBuilder
-    private var warmCleanupControls: some View {
+    private var cleanupControls: some View {
         let fmStatus = PhoneDictationCleanup.foundationModelsAvailability()
-        Picker("Warm-Session AI Cleanup", selection: $warmCleanupTier) {
-            ForEach(PhoneDictationCleanup.supportedTiers, id: \.self) { tier in
-                Text(tier.displayName).tag(tier)
+        Picker("Text Cleanup", selection: $warmCleanupTier) {
+            Text("Rules Only (Fastest)").tag(DictationCleanupTier.rulesOnly)
+            Text("Apple Foundation Models (On-Device)").tag(DictationCleanupTier.foundationModels)
+            Text("Claude Cloud (Warm Session BYOK)").tag(DictationCleanupTier.anthropicCloud)
+        }
+        .onAppear {
+            if model.preferences.hostCleanupTier != warmCleanupTier,
+               PhoneDictationCleanup.supportedTiers.contains(model.preferences.hostCleanupTier) {
+                warmCleanupTier = model.preferences.hostCleanupTier
             }
         }
         .onChange(of: warmCleanupTier) { _, newValue in
             PhoneDictationCleanup.tier = newValue
             model.update { $0.hostCleanupTier = newValue }
         }
-        if warmCleanupTier == .foundationModels {
+        if warmCleanupTier.usesFoundationModels {
             LabeledContent("Apple Intelligence", value: fmStatus.label)
                 .font(.footnote)
         }

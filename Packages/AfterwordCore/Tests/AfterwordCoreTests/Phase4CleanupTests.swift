@@ -226,4 +226,74 @@ struct Phase4CleanupTests {
         #expect(editOut.insertionText == "KEEP ME")
         #expect(counter.calls == 1)
     }
+
+    @Test("Automatic cleanup tier routes chat/mail/prose to Foundation Models and code/terminal to Rules Only")
+    func automaticPerAppCleanupRouting() throws {
+        var prefs = MacDictationPreferences()
+        prefs.cleanupTier = .automatic
+        prefs.perAppProfiles = true
+
+        // Chat, Mail, and general prose get on-device Apple Foundation Models.
+        #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp") == .foundationModels)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.MobileSMS") == .foundationModels)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.tinyspeck.slackmacgap") == .foundationModels)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.mail") == .foundationModels)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.TextEdit") == .foundationModels)
+
+        // Code/prompt boxes and terminals stay on fast Rules Only.
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.t3tools.t3code") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.anthropic.claudefordesktop") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.dt.Xcode") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Terminal") == .rulesOnly)
+
+        // Explicit per-app override wins over Automatic.
+        prefs.appProfiles = DictationAppProfiles(overrides: [
+            "com.t3tools.t3code": DictationAppProfile(style: .clean, cleanupTier: .foundationModels, endsWithPeriod: false, codeSymbols: true),
+            "net.whatsapp.WhatsApp": DictationAppProfile(style: .casual, cleanupTier: .rulesOnly),
+        ])
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.t3tools.t3code") == .foundationModels)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp") == .rulesOnly)
+
+        // Explicit global Foundation Models applies everywhere (unless overridden).
+        var allFM = MacDictationPreferences()
+        allFM.cleanupTier = .foundationModels
+        #expect(allFM.resolvedCleanupTier(forBundleID: "com.t3tools.t3code") == .foundationModels)
+        #expect(allFM.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp") == .foundationModels)
+
+        // Tolerant decode of DictationAppProfile.cleanupTier.
+        let profileData = #"{"style":"casual","cleanupTier":"foundationModels"}"#.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(DictationAppProfile.self, from: profileData)
+        #expect(decoded.cleanupTier == .foundationModels)
+        let badTier = #"{"style":"casual","cleanupTier":"future_tier"}"#.data(using: .utf8)!
+        #expect(try JSONDecoder().decode(DictationAppProfile.self, from: badTier).cleanupTier == nil)
+    }
+
+    @Test("DictationCleanupSkipPolicy skips URL/search/secure/verbatim and clean 1-2 word replies only")
+    func cleanupSkipPolicy() {
+        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Sounds good.", style: .casual))
+        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Yes!", style: .clean))
+        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "open weather app", style: .clean, isSearchOrURLField: true))
+        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "hello world test", style: .verbatim))
+        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "secret token value", style: .clean, isSecure: true))
+
+        // Should NOT skip real prose, homophones, stutters, fillers, or Edit Mode.
+        #expect(!DictationCleanupSkipPolicy.shouldSkipLLM(text: "The plane in Spain", style: .clean))
+        #expect(!DictationCleanupSkipPolicy.shouldSkipLLM(text: "Um yes", style: .casual))
+        #expect(!DictationCleanupSkipPolicy.shouldSkipLLM(text: "the the", style: .casual))
+        #expect(!DictationCleanupSkipPolicy.shouldSkipLLM(text: "shorter", style: .clean, hasSelectionForEdit: true))
+    }
+
+    @Test("Casual prompt enforces human texting tone and ASR homophone repair")
+    func casualAndHomophonePromptRules() {
+        let req = DictationCleanupRequest(
+            text: "um like can we meet at the coffee shop",
+            style: .casual,
+            appBundleID: "net.whatsapp.WhatsApp",
+            vocabulary: DictationVocabulary(terms: ["Afterword"])
+        )
+        let built = DictationCleanupPromptBuilder.build(request: req)
+        #expect(built.systemPrompt.contains("em-dashes"))
+        #expect(built.systemPrompt.contains("homophones"))
+        #expect(built.systemPrompt.contains("never substitute"))
+    }
 }

@@ -8,6 +8,8 @@ import Synchronization
 public struct DictationAppProfile: Codable, Equatable, Sendable {
     /// nil: the preferences' default style.
     public var style: DictationStyle?
+    /// nil: inherit global cleanup tier (or Automatic autorouting).
+    public var cleanupTier: DictationCleanupTier?
     /// nil: the formatter's default (end lines with a period).
     public var endsWithPeriod: Bool?
     /// Newlines become spaces (terminals: a pasted newline could run a command).
@@ -19,12 +21,14 @@ public struct DictationAppProfile: Codable, Equatable, Sendable {
 
     public init(
         style: DictationStyle? = nil,
+        cleanupTier: DictationCleanupTier? = nil,
         endsWithPeriod: Bool? = nil,
         flattensNewlines: Bool = false,
         codeSymbols: Bool? = nil,
         preserveLowercaseTerms: Bool? = nil
     ) {
         self.style = style
+        self.cleanupTier = cleanupTier
         self.endsWithPeriod = endsWithPeriod
         self.flattensNewlines = flattensNewlines
         self.codeSymbols = codeSymbols
@@ -33,17 +37,20 @@ public struct DictationAppProfile: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case style
+        case cleanupTier
         case endsWithPeriod
         case flattensNewlines
         case codeSymbols
         case preserveLowercaseTerms
     }
 
-    /// Tolerant: a missing or mistyped key keeps its default and an unknown style is nil.
+    /// Tolerant: a missing or mistyped key keeps its default and an unknown style/tier is nil.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let rawStyle = (try? container.decodeIfPresent(String.self, forKey: .style)) ?? nil
         style = rawStyle.flatMap(DictationStyle.init(rawValue:))
+        let rawTier = (try? container.decodeIfPresent(String.self, forKey: .cleanupTier)) ?? nil
+        cleanupTier = rawTier.flatMap(DictationCleanupTier.init(rawValue:))
         endsWithPeriod = (try? container.decodeIfPresent(Bool.self, forKey: .endsWithPeriod)) ?? nil
         flattensNewlines = ((try? container.decodeIfPresent(Bool.self, forKey: .flattensNewlines)) ?? nil) ?? false
         codeSymbols = (try? container.decodeIfPresent(Bool.self, forKey: .codeSymbols)) ?? nil

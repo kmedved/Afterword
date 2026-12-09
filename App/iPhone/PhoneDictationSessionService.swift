@@ -1124,7 +1124,8 @@ enum PhoneDictationCleanup {
         apiKeyProvider: @escaping @Sendable () -> String? = { PhoneKeychainStore.loadAnthropicAPIKey() }
     ) async -> Result {
         let trimmed = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, style != .verbatim,
+        guard !trimmed.isEmpty,
+              !DictationCleanupSkipPolicy.shouldSkipLLM(text: trimmed, style: style),
               let resolved = stage(for: tier, config: config, apiKeyProvider: apiKeyProvider) else {
             return Result(text: formatted, outcome: .skipped, milliseconds: 0)
         }
@@ -1142,9 +1143,12 @@ enum PhoneDictationCleanup {
         switch raced {
         case .some(.success(let text)):
             let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return cleaned.isEmpty
-                ? Result(text: formatted, outcome: .failed, milliseconds: milliseconds)
-                : Result(text: cleaned, outcome: .applied, milliseconds: milliseconds)
+            guard !cleaned.isEmpty else {
+                return Result(text: formatted, outcome: .failed, milliseconds: milliseconds)
+            }
+            let restored = vocabulary.restoringTermSpellings(in: cleaned)
+            let final = SoundAlikeSpelling.apply(vocabulary.cleanedTerms, to: restored)
+            return Result(text: final.isEmpty ? formatted : final, outcome: .applied, milliseconds: milliseconds)
         case .some(.failure):
             return Result(text: formatted, outcome: .failed, milliseconds: milliseconds)
         case .none:
@@ -1161,7 +1165,7 @@ enum PhoneDictationCleanup {
         switch tier {
         case .rulesOnly, .localLLM:
             return nil
-        case .foundationModels:
+        case .automatic, .foundationModels:
             guard foundationModelsAvailability().available else { return nil }
             // The on-device model's first token can take a moment after a cold start.
             return (PhoneFoundationModelsCleanupStage(), max(timeout, .milliseconds(3_500)))

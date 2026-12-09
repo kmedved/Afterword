@@ -723,13 +723,31 @@ final class KeyboardViewController: UIInputViewController {
             localJobDocument = currentDocument
             let local = makeLocalDictation()
             local.jobDocument = localJobDocument
-            if !local.begin(style: model.style) {
+            if !local.begin(style: model.style, isSearchOrURLField: isSearchOrURLTarget) {
                 model.dictationBlock = .memory
             }
         case .insufficientMemory:
             model.dictationBlock = .memory
         case .openAppForWarmSession:
             openAppToRecord()
+        }
+    }
+
+    /// True when the active host text field is a URL bar, search box, email address, or number pad
+    /// where LLM text cleanup should never rewrite what the user dictated.
+    private var isSearchOrURLTarget: Bool {
+        let proxy = textDocumentProxy
+        switch proxy.keyboardType {
+        case .URL, .emailAddress, .webSearch, .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad:
+            return true
+        default:
+            break
+        }
+        switch proxy.returnKeyType {
+        case .search, .go:
+            return true
+        default:
+            return false
         }
     }
 
