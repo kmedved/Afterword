@@ -110,9 +110,13 @@ logged as a one-line summary (never the text).
   - **Remote desktop viewers** (`Darko Viewer`, Apple Screen Sharing, Windows App / VNC, and browser
     tabs titled `"Remote Desktop"`): `MacTextInserter` omits `org.nspasteboard.*` privacy markers
     (which remote clipboard sync engines such as `Darko Viewer`'s `ClipboardSync.mayShare` drop),
-    waits `460 ms` so one remote clipboard poll transmits the dictated string before posting ⌘V,
-    tolerates bidirectional/Universal Clipboard plain-text echo on `changeCount`, and restores after
-    `600 ms`. Local apps keep all `org.nspasteboard.*` markers and pay zero pre-paste delay.
+    waits `520 ms` so one remote clipboard poll transmits the dictated string before posting ⌘V,
+    tolerates bidirectional/Universal Clipboard plain-text echo on `changeCount` while verifying no
+    newer rich clipboard types (RTF/HTML/images/files) arrived before restoring after `600 ms`.
+    Paste Last (`⌃⌥⌘V`) reads browser window titles so remote-desktop tabs use the same sync
+    profile. Note: because remote viewers require omitting transient/concealed pasteboard markers,
+    clipboard-history apps and Universal Clipboard will record dictations sent through remote
+    viewers. Local apps keep all `org.nspasteboard.*` markers and pay zero pre-paste delay.
 - **Robustness.** Works with the library window closed; after sleep/wake; after a tap timeout;
   after an input device appears or disappears mid-session; Secure Input is reported, not silent;
   two running copies yield one hotkey owner; Right Option still types its normal chords; 100 rapid
@@ -155,7 +159,11 @@ opt-in, blocked for secure fields and deny-listed apps.
 ### Phase 4 — cleanup and Edit Mode
 
 Fill the cleanup slot (Foundation Models, then MLX, then opt-in text-only cloud) and Select-to-Rewrite
-Edit Mode. Cleanup stays off by default for prompt targets.
+Edit Mode. Cleanup stays off by default for prompt targets, and Select-to-Rewrite Edit Mode is **off
+by default** (`editModeEnabled = false`, opt-in in Settings → Dictation) and blocked in terminals so
+selecting text and speaking replaces it literally unless explicitly opted in. After an applied LLM
+cleanup (outside Edit Mode and `.verbatim`), Personal Dictionary terms, synced project symbols, and
+`SoundAlikeSpelling` are re-applied so the model cannot undo exact spellings.
 
 ### Phase 5 — polish & live transcription
 

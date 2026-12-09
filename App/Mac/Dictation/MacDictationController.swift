@@ -299,6 +299,11 @@ final class MacDictationController: ObservableObject {
             MainActor.assumeIsolated { self?.inserter.settlePendingRestore() }
         })
         applyEnabledState()
+        // Even when push-to-talk is disabled on this Mac (e.g. an always-on transcription hub),
+        // scan pinned project folders on launch so synced multi-part symbols reach other Macs.
+        if !preferences.isEnabled, !preferences.pinnedProjectPaths.isEmpty {
+            rescanPinnedProjects()
+        }
         #if DEBUG
         installDebugTriggerIfRequested()
         #endif
@@ -1574,7 +1579,7 @@ final class MacDictationController: ObservableObject {
         let changed = combined != projectSymbols
         if changed { projectSymbols = combined }
         guard changed || warmBoosterIfUnchanged else { return }
-        if preferences.vocabularyBoostingEnabled {
+        if preferences.isEnabled, preferences.vocabularyBoostingEnabled {
             let terms = preferences.vocabulary.boostingTerms(projectSymbols: combined)
             let booster = vocabularyBooster
             Task.detached(priority: .utility) { await booster.warmUp(terms: terms) }
