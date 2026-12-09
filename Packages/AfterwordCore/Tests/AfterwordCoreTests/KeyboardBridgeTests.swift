@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
@@ -748,5 +749,173 @@ struct KeyboardPendingRecordingTests {
         ])
         #expect(line == "dictation: engine=cohere-nano result=text reason=\"still loading\" audio=2.3s footprintMB=79.5")
         #expect(KeyboardDiagnosticsLine.render("x", ["empty": "", "quote": "a\"b"]) == "x empty=\"\" quote=a'b")
+    }
+}
+
+@Suite("Keyboard Bridge Pending-Recording Lock, Last Dictation Status, and Host Cleanup Tier")
+struct KeyboardBridgeHardeningTests {
+    /// A flag and counters shared by the two "processes" below.
+    private final class RaceLog: Sendable {
+        let state = Mutex((writerDone: false, lost: [String](), cleared: 0))
+    }
+
+    @Test("Saving and conditionally clearing the pending recording never lose a newer recording across processes (file lock)")
+    func pendingRecordingCrossProcessLock() throws {
+        let (writer, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // Two bridges on one folder, each with its own in-process lock: only `flock` serializes them.
+        let clearer = KeyboardBridge(directory: directory)
+        let log = RaceLog()
+        @Sendable func recording(_ id: String) -> KeyboardPendingRecording {
+            KeyboardPendingRecording(id: id, fileName: "afterword-keyboard-\(id).wav", document: nil, style: .clean, seconds: 1, recordedAt: 100)
+        }
+        let group = DispatchGroup()
+        DispatchQueue.global().async(group: group) {
+            // The keyboard that finished "old-i" saves the newer "new-i" right behind it.
+            for index in 0..<300 {
+                writer.setPendingRecording(recording("old-\(index)"))
+                writer.setPendingRecording(recording("new-\(index)"))
+                let current = writer.pendingRecording?.id
+                if current != "new-\(index)" {
+                    log.state.withLock { $0.lost.append("new-\(index) -> \(current ?? "nil")") }
+                }
+            }
+            log.state.withLock { $0.writerDone = true }
+        }
+        DispatchQueue.global().async(group: group) {
+            // Another keyboard keeps clearing the older recording it just transcribed.
+            while !log.state.withLock({ $0.writerDone }) {
+                if let id = clearer.pendingRecording?.id, id.hasPrefix("old-"), clearer.clearPendingRecording(id: id) {
+                    log.state.withLock { $0.cleared += 1 }
+                }
+            }
+        }
+        group.wait()
+        let lost = log.state.withLock { $0.lost }
+        #expect(lost.isEmpty, "A conditional clear deleted a newer recording: \(lost.prefix(5))")
+        #expect(writer.pendingRecording?.id == "new-299")
+        #expect(FileManager.default.fileExists(atPath: directory.appendingPathComponent(KeyboardBridge.lockFileName).path))
+
+        // Clearing with nil still forgets it, under the same lock.
+        writer.setPendingRecording(nil)
+        #expect(clearer.pendingRecording == nil)
+    }
+
+    @Test("When the lock file cannot be opened, pending-recording writes and clears fail closed")
+    func pendingRecordingLockFailure() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let kept = KeyboardPendingRecording(id: "kept", fileName: "k.wav", document: nil, style: .clean, seconds: 1, recordedAt: 100)
+        bridge.setPendingRecording(kept)
+        let lockURL = directory.appendingPathComponent(KeyboardBridge.lockFileName)
+        try? FileManager.default.removeItem(at: lockURL)
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: true)
+
+        bridge.setPendingRecording(KeyboardPendingRecording(id: "unlocked", fileName: "u.wav", document: nil, style: .clean, seconds: 1, recordedAt: 200))
+        #expect(bridge.pendingRecording == kept)
+        #expect(!bridge.clearPendingRecording(id: "kept"))
+        #expect(bridge.pendingRecording == kept)
+    }
+
+    @Test("The last dictation status round-trips through the bridge and never carries transcript text")
+    func lastDictationStatusRoundTrip() throws {
+        let (app, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let keyboard = KeyboardBridge(directory: directory)
+        #expect(app.lastDictationStatus == nil)
+
+        let status = KeyboardLastDictationStatus(
+            engineID: CohereModelCatalog.engineID,
+            engineLabel: "Cohere Nano",
+            fallbackReason: nil,
+            stopToFieldMs: 280,
+            at: 1_000
+        )
+        keyboard.recordLastDictationStatus(status)
+        #expect(app.lastDictationStatus == status)
+        let attributes = try FileManager.default.attributesOfItem(atPath: app.url(for: .lastDictation).path)
+        #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        #expect(KeyboardBridge.File.lastDictation.rawValue == "last-dictation.json")
+
+        let fallback = KeyboardLastDictationStatus(engineID: "apple-speech", engineLabel: "Apple Speech", fallbackReason: "model loading", at: 2_000)
+        keyboard.recordLastDictationStatus(fallback)
+        #expect(app.lastDictationStatus == fallback)
+        #expect(app.lastDictationStatus?.stopToFieldMs == nil)
+
+        // Exactly these keys, so no transcript field can ride along.
+        let object = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(status)) as? [String: Any])
+        #expect(Set(object.keys) == ["engineID", "engineLabel", "stopToFieldMs", "at"])
+        let full = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(fallback)) as? [String: Any])
+        #expect(Set(full.keys) == ["engineID", "engineLabel", "fallbackReason", "at"])
+    }
+
+    @Test("Last dictation status caps labels, clamps timings, and decodes tolerantly")
+    func lastDictationStatusSanitizing() throws {
+        let long = String(repeating: "x", count: 500)
+        let status = KeyboardLastDictationStatus(
+            engineID: "parakeet",
+            engineLabel: "Parakeet\nV2",
+            fallbackReason: "  line one\nline two  ",
+            stopToFieldMs: -40,
+            at: 5
+        )
+        #expect(status.engineLabel == "Parakeet V2")
+        #expect(status.fallbackReason == "line one line two")
+        #expect(status.stopToFieldMs == 0)
+        let capped = KeyboardLastDictationStatus(engineID: long, engineLabel: long, fallbackReason: long)
+        #expect(capped.engineID.count == KeyboardLastDictationStatus.maxLabelLength)
+        #expect(capped.engineLabel.count == KeyboardLastDictationStatus.maxLabelLength)
+        #expect(capped.fallbackReason?.count == KeyboardLastDictationStatus.maxLabelLength)
+        #expect(KeyboardLastDictationStatus(engineID: "a", engineLabel: "A", fallbackReason: "   ").fallbackReason == nil)
+
+        let decoded = try JSONDecoder().decode(
+            KeyboardLastDictationStatus.self,
+            from: Data(#"{"engineID":"apple-speech","stopToFieldMs":"fast","fallbackReason":7,"at":12.5}"#.utf8)
+        )
+        #expect(decoded == KeyboardLastDictationStatus(engineID: "apple-speech", engineLabel: "apple-speech", at: 12.5))
+        let hostile = try JSONDecoder().decode(
+            KeyboardLastDictationStatus.self,
+            from: Data("{\"engineID\":\"x\",\"engineLabel\":\"\(long)\",\"fallbackReason\":\"\(long)\",\"at\":1}".utf8)
+        )
+        #expect(hostile.engineLabel.count == KeyboardLastDictationStatus.maxLabelLength)
+        #expect(hostile.fallbackReason?.count == KeyboardLastDictationStatus.maxLabelLength)
+        #expect(throws: (any Error).self) {
+            _ = try JSONDecoder().decode(KeyboardLastDictationStatus.self, from: Data(#"{"engineLabel":"No ID"}"#.utf8))
+        }
+
+        // A corrupt file reads as no status.
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("{not json".utf8).write(to: bridge.url(for: .lastDictation))
+        #expect(bridge.lastDictationStatus == nil)
+    }
+
+    @Test("Host cleanup tier defaults to rules-only, round-trips, and decodes tolerantly")
+    func hostCleanupTier() throws {
+        #expect(KeyboardPreferences().hostCleanupTier == .rulesOnly)
+        #expect(KeyboardPreferences.default.hostCleanupTier == .rulesOnly)
+        var preferences = KeyboardPreferences(style: .casual, hostCleanupTier: .foundationModels)
+        #expect(preferences.hostCleanupTier == .foundationModels)
+        preferences.hostCleanupTier = .anthropicCloud
+        let decoded = try JSONDecoder().decode(KeyboardPreferences.self, from: JSONEncoder().encode(preferences))
+        #expect(decoded == preferences)
+
+        let missing = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"style":"casual"}"#.utf8))
+        #expect(missing.hostCleanupTier == .rulesOnly)
+        let unknown = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"hostCleanupTier":"future_tier","haptics":false}"#.utf8))
+        #expect(unknown.hostCleanupTier == .rulesOnly)
+        #expect(unknown.haptics == false)
+
+        let object = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(KeyboardPreferences())) as? [String: Any])
+        #expect(object["hostCleanupTier"] as? String == "rulesOnly")
+
+        // Bridge updates keep it.
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        bridge.updatePreferences { $0.hostCleanupTier = .localLLM }
+        bridge.updatePreferences { $0.addTerm("Afterword") }
+        #expect(bridge.preferences.hostCleanupTier == .localLLM)
+        #expect(bridge.preferences.vocabulary.terms == ["Afterword"])
     }
 }

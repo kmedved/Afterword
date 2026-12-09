@@ -393,6 +393,10 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public var autoCapitalization: Bool
     public var formatting: DictationFormatter.Options
     public var vocabulary: DictationVocabulary
+    /// Optional cleanup tier for dictation the containing iPhone app transcribes itself (its warm
+    /// session or host-app flows). Never used inside the keyboard extension, which always stays
+    /// rules-only. Unknown or missing values decode as `.rulesOnly`.
+    public var hostCleanupTier: DictationCleanupTier
 
     public init(
         style: DictationStyle = .polished,
@@ -405,7 +409,8 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         haptics: Bool = true,
         autoCapitalization: Bool = true,
         formatting: DictationFormatter.Options = .standard,
-        vocabulary: DictationVocabulary = DictationVocabulary()
+        vocabulary: DictationVocabulary = DictationVocabulary(),
+        hostCleanupTier: DictationCleanupTier = .rulesOnly
     ) {
         self.style = style
         self.captureMode = captureMode
@@ -418,13 +423,14 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         self.autoCapitalization = autoCapitalization
         self.formatting = formatting
         self.vocabulary = vocabulary
+        self.hostCleanupTier = hostCleanupTier
     }
 
     public static let `default` = KeyboardPreferences()
 
     private enum CodingKeys: String, CodingKey {
         case style, captureMode, warmDuration, warmEngine, parakeetVariant, autocorrect, swipeTyping, haptics
-        case autoCapitalization, formatting, vocabulary
+        case autoCapitalization, formatting, vocabulary, hostCleanupTier
     }
 
     public init(from decoder: Decoder) throws {
@@ -445,6 +451,66 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         autoCapitalization = value(.autoCapitalization, defaults.autoCapitalization)
         formatting = value(.formatting, defaults.formatting)
         vocabulary = value(.vocabulary, defaults.vocabulary)
+        hostCleanupTier = value(.hostCleanupTier, defaults.hostCleanupTier)
+    }
+}
+
+/// What Settings shows about the last keyboard dictation: which engine transcribed it, why it fell
+/// back (if it did), and how long Done took to reach the field. Privacy-safe by construction: it
+/// holds no transcript text, and its free-text fields are short labels capped at
+/// `maxLabelLength` characters on the way in and out.
+public struct KeyboardLastDictationStatus: Codable, Equatable, Sendable {
+    /// Longest `engineID`, `engineLabel`, or `fallbackReason` kept.
+    public static let maxLabelLength = 120
+
+    /// The transcript engine ID (`"apple-speech"`, `ParakeetModelCatalog.engineID`, ...).
+    public var engineID: String
+    /// Display name for the engine (`"Cohere Nano"`, `"Parakeet"`, `"Apple Speech"`).
+    public var engineLabel: String
+    /// Why the preferred engine wasn't used (`"model loading"`, `"memory budget"`), else nil.
+    public var fallbackReason: String?
+    /// Milliseconds from Done to the text reaching the field, when measured (never negative).
+    public var stopToFieldMs: Int?
+    /// Wall-clock time of the dictation.
+    public var at: TimeInterval
+
+    public init(
+        engineID: String,
+        engineLabel: String,
+        fallbackReason: String? = nil,
+        stopToFieldMs: Int? = nil,
+        at: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        self.engineID = Self.label(engineID)
+        self.engineLabel = Self.label(engineLabel)
+        self.fallbackReason = fallbackReason.map(Self.label).flatMap { $0.isEmpty ? nil : $0 }
+        self.stopToFieldMs = stopToFieldMs.map { max(0, $0) }
+        self.at = at
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case engineID, engineLabel, fallbackReason, stopToFieldMs, at
+    }
+
+    /// Tolerant: a missing label falls back to the engine ID, mistyped optional fields are nil,
+    /// and every value is capped again, so a hand-edited file can't smuggle in long text.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let engineID = try container.decode(String.self, forKey: .engineID)
+        let engineLabel = ((try? container.decodeIfPresent(String.self, forKey: .engineLabel)) ?? nil) ?? engineID
+        self.init(
+            engineID: engineID,
+            engineLabel: engineLabel,
+            fallbackReason: (try? container.decodeIfPresent(String.self, forKey: .fallbackReason)) ?? nil,
+            stopToFieldMs: (try? container.decodeIfPresent(Int.self, forKey: .stopToFieldMs)) ?? nil,
+            at: ((try? container.decodeIfPresent(TimeInterval.self, forKey: .at)) ?? nil) ?? 0
+        )
+    }
+
+    /// One line, trimmed, at most `maxLabelLength` characters.
+    private static func label(_ value: String) -> String {
+        let oneLine = value.split(whereSeparator: \.isNewline).joined(separator: " ")
+        return String(oneLine.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxLabelLength))
     }
 }
 

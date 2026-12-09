@@ -116,8 +116,10 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     public var activeCustomModeID: UUID? = nil
     /// Additional user-configured bundle IDs blocked from cloud cleanup (layered over password managers).
     public var deniedCloudBundleIDs: [String] = []
-    /// When true and text is selected in a non-secure app, spoken instructions rewrite the selection.
-    public var editModeEnabled: Bool = true
+    /// When true and text is selected in a non-secure, non-terminal app, spoken instructions rewrite
+    /// the selection. Off by default: a stray selection must never turn a dictation into an LLM
+    /// rewrite unless the user opted in.
+    public var editModeEnabled: Bool = false
 
     public init() {}
 
@@ -272,6 +274,14 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     /// with `perAppProfiles` off (a newline pasted into a terminal could run a command).
     public func flattensNewlines(forBundleID bundleID: String?) -> Bool {
         appProfiles.profile(forBundleID: bundleID)?.flattensNewlines ?? false
+    }
+
+    /// Whether Select-to-Rewrite Edit Mode may use a selection in this target: the user opted in
+    /// (`editModeEnabled`), the field isn't secure, and the app doesn't flatten newlines (never a
+    /// terminal, where a highlighted command or scrollback must not become an LLM rewrite). The
+    /// pipeline applies exactly this rule; callers use it before reading or sending a selection.
+    public func editModeApplies(forBundleID bundleID: String?, isSecureTarget: Bool) -> Bool {
+        editModeEnabled && !isSecureTarget && !flattensNewlines(forBundleID: bundleID)
     }
 
     public func resolvedProfile(forBundleID bundleID: String?) -> ResolvedProfile {

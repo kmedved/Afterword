@@ -267,6 +267,10 @@ public enum DictationPipeline {
     ///   deadline is cancelled and never awaited, so a stage that ignores cancellation can't
     ///   block insertion. Cancelling the caller's task counts as `failed`. Verbatim style skips
     ///   cleanup completely unless Select-to-Rewrite Edit Mode is active on selected text.
+    /// - Select-to-Rewrite Edit Mode runs only when `editModeEnabled`, the target isn't secure, and
+    ///   the target's profile doesn't flatten newlines (never in a terminal).
+    /// - Applied cleanup output (outside Edit Mode) gets the personal dictionary's spellings and
+    ///   sound-alike spellings restored again, so an LLM can't undo them.
     /// - Flattening turns every whitespace run that holds a line break into one space and
     ///   keeps list markers ("1. a 2. b", "- a - b"), which still read as a list on one line.
     /// - Trailing whitespace and line breaks are dropped before the join, so the inserted text
@@ -287,7 +291,8 @@ public enum DictationPipeline {
             style: style,
             vocabulary: preferences.vocabulary,
             options: resolved.options,
-            projectSymbols: input.projectSymbols
+            projectSymbols: input.projectSymbols,
+            isCommonWord: input.isWord
         )
         let formatMs = milliseconds(formatStart.duration(to: clock.now))
 
@@ -295,8 +300,10 @@ public enum DictationPipeline {
         var outcome = DictationCleanupOutcome.skipped
         var cleanupMs = 0
         let activeCustomMode = preferences.activeCustomMode
+        // Select-to-Rewrite needs the user's opt-in, a non-secure field, and a target that isn't a
+        // terminal (`flattensNewlines`): highlighted scrollback must never become an LLM rewrite.
         let effectiveSelectedText: String? = {
-            guard preferences.editModeEnabled, !input.isSecureTarget,
+            guard preferences.editModeApplies(forBundleID: input.appBundleID, isSecureTarget: input.isSecureTarget),
                   let trimmed = input.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !trimmed.isEmpty else { return nil }
             return trimmed
@@ -324,6 +331,11 @@ public enum DictationPipeline {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     outcome = .failed
+                } else if effectiveSelectedText == nil, style != .verbatim {
+                    // An LLM may re-case or "correct" dictionary words; the personal dictionary's
+                    // spellings (and keep-lowercase technical terms) always win over its guess.
+                    cleaned = restoringDictionarySpellings(in: trimmed, input: input, options: resolved.options)
+                    outcome = .applied
                 } else {
                     cleaned = trimmed
                     outcome = .applied
@@ -364,6 +376,30 @@ public enum DictationPipeline {
             cleanup: outcome,
             formatMs: formatMs,
             cleanupMs: cleanupMs
+        )
+    }
+
+    /// `text` with the personal dictionary's exact spellings, project symbols, and sound-alike
+    /// spellings restored, exactly as the formatter's last two stages apply them. Used on cleanup
+    /// output so Foundation Models / Claude can never silently undo a dictionary spelling.
+    static func restoringDictionarySpellings(
+        in text: String,
+        input: Input,
+        options: DictationFormatter.Options
+    ) -> String {
+        let vocabulary = input.preferences.vocabulary
+        let spelled = vocabulary.restoringTermSpellings(
+            in: text,
+            preserveLowercase: options.preserveLowercaseTerms,
+            extraTerms: input.projectSymbols,
+            joinSpokenIdentifiers: options.codeSymbols
+        )
+        return SoundAlikeSpelling.apply(
+            vocabulary.cleanedTerms + input.projectSymbols,
+            to: spelled,
+            language: options.language,
+            allowDistinctiveLowercaseTerms: options.preserveLowercaseTerms,
+            isCommonWord: input.isWord
         )
     }
 

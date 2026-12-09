@@ -4,7 +4,9 @@ import Foundation
 ///
 /// Each value lives in its own small JSON file under `directory`, written atomically
 /// (write-to-temp + rename), so a reader in the other process never sees a torn file. Calls are
-/// serialized by a lock within a process. Tests point `directory` at a temporary folder.
+/// serialized by a lock within a process, and read-modify-writes (preferences, the command queue,
+/// handoffs, the pending recording) by a cross-process `flock` too. Tests point `directory` at a
+/// temporary folder.
 ///
 /// Dictation audio never goes through here: only commands, state, preferences, and finished text.
 public final class KeyboardBridge: @unchecked Sendable {
@@ -23,12 +25,13 @@ public final class KeyboardBridge: @unchecked Sendable {
         case pendingRecording = "pending-recording.json"
         case fullAccess = "full-access.json"
         case consumedHandoffs = "consumed-handoffs.json"
+        case lastDictation = "last-dictation.json"
     }
 
     /// One file per pending handoff (`<id>.json`), so claiming one never touches another.
     static let handoffsFolder = "handoffs"
     /// The cross-process lock file: `flock` on it serializes the app's and the keyboard's
-    /// read-modify-write of preferences, the command queue, and handoffs.
+    /// read-modify-write of preferences, the command queue, handoffs, and the pending recording.
     static let lockFileName = ".bridge.lock"
 
     /// Exclusive per-result claim files (`<resultID>.claim`).
@@ -348,24 +351,41 @@ public final class KeyboardBridge: @unchecked Sendable {
         read(.pendingRecording)
     }
 
-    /// Saves `recording` (a newer one takes an older one's place), or forgets it.
+    /// Saves `recording` (a newer one takes an older one's place), or forgets it. Runs under the
+    /// cross-process file lock, like `clearPendingRecording(id:)`, so a keyboard clearing its
+    /// finished recording can never delete one another keyboard instance saved at the same moment.
     public func setPendingRecording(_ recording: KeyboardPendingRecording?) {
-        if let recording {
-            write(recording, to: .pendingRecording, privateFile: true)
-        } else {
-            remove(.pendingRecording)
+        withExclusiveAccess(onLockFailure: { () }) {
+            if let recording {
+                unlockedWrite(recording, to: .pendingRecording, privateFile: true)
+            } else {
+                try? FileManager.default.removeItem(at: url(for: .pendingRecording))
+            }
         }
     }
 
-    /// Forgets the pending recording if it is still `id` (a newer one is left alone). Returns
-    /// whether it went.
+    /// Forgets the pending recording if it is still `id` (a newer one is left alone), checked and
+    /// removed under the cross-process file lock. Returns whether it went.
     @discardableResult
     public func clearPendingRecording(id: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let current: KeyboardPendingRecording = unlockedRead(.pendingRecording), current.id == id else { return false }
-        try? FileManager.default.removeItem(at: url(for: .pendingRecording))
-        return true
+        withExclusiveAccess(onLockFailure: { false }) {
+            guard let current: KeyboardPendingRecording = unlockedRead(.pendingRecording), current.id == id else { return false }
+            try? FileManager.default.removeItem(at: url(for: .pendingRecording))
+            return true
+        }
+    }
+
+    // MARK: Last dictation status (keyboard -> app diagnostics)
+
+    /// Records which engine the last keyboard dictation used, why it fell back (if it did), and
+    /// how long Done took to reach the field, for Settings diagnostics. Never transcript text.
+    public func recordLastDictationStatus(_ status: KeyboardLastDictationStatus) {
+        write(status, to: .lastDictation, privateFile: true)
+    }
+
+    /// The last keyboard dictation's engine and timing, if one was recorded.
+    public var lastDictationStatus: KeyboardLastDictationStatus? {
+        read(.lastDictation)
     }
 
     // MARK: Full Access (keyboard -> app)

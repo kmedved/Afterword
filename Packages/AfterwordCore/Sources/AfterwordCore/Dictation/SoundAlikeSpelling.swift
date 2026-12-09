@@ -14,58 +14,115 @@ import Foundation
 ///   word of at least three letters starting with an uppercase letter (a name or product, never a
 ///   short/lowercase word like `"kubectl"` or `"git"`), and a transcript word qualifies only if the
 ///   engine capitalized it (not all-caps) and it isn't itself listed.
+/// - Literal tokens are never touched: a word right next to `@`, `/`, `\`, `+`, `_`, `-`, `.`, `=`,
+///   `#`, `$`, `~` or a backtick inside an e-mail, URL, path, `snake_case` name or CLI flag
+///   (`Stacy@example.com`, `/Users/Stacy/config.json`, `Stacy_id`, `--Stacy`) keeps its spelling,
+///   the same token boundary `DictationVocabulary.wordRegex` uses.
+/// - Months and weekdays (`"May"`, `"June"`, `"August"`) are capitalized by grammar, never names to
+///   respell.
 /// - Matching by folded spelling (`"Catherine"` / `"Katherine"` → `"katherine"`) applies anywhere.
 /// - Matching by `SoundKey` (voicing-preserving Metaphone consonants + first vowel sound + vowel
-///   ending + syllable count) within 2 Damerau-Levenshtein edits applies only inside a sentence and
-///   not right after another capitalized word (preserving titles like `"A Study in Scarlet"`).
+///   ending + syllable count) applies only inside a sentence and not right after another
+///   capitalized word (preserving titles like `"A Study in Scarlet"`), within 1
+///   Damerau-Levenshtein edit when both words have at most 4 letters (`"New"` never becomes
+///   `"Neon"`) and within 2 edits otherwise (`"Jeff"` → `"Geoff"`).
+/// - A capitalized sentence opener that is a common English word (`commonSentenceOpeners`, or
+///   `isCommonWord` when the caller has a dictionary) keeps its spelling (`"Fill in the form."`
+///   never becomes `"Phil in the form."`).
 /// - When `allowDistinctiveLowercaseTerms == true` (prompt/terminal code profiles), distinctive
 ///   all-lowercase technical terms of at least 6 letters (`"kubectl"`, `"bigballpy"`, `"darkoglm"`)
 ///   also qualify against capitalized ASR mishearings (`"Qbectl"`, `"Cubectl"`, `"BigBulpy"`) or
-///   >=6-letter lowercase mishearings that match by folded spelling or `SoundKey` within 2 edits.
+///   >=6-letter lowercase mishearings that match by folded spelling or `SoundKey` within 2 edits,
+///   but never against a word `isCommonWord` knows (`"morning commute"` never becomes
+///   `"morning commit"`) or a common sentence opener.
 /// - Ties (two terms fitting equally well) leave the word as heard.
 public enum SoundAlikeSpelling {
-    private static let maxEdits = 2
     private static let minDistinctiveLowercaseLength = 6
+    /// Words (and terms) this short or shorter allow one sound-alike edit; longer ones allow two.
+    private static let shortWordLength = 4
 
     /// High-frequency English sentence-opening words (imperatives, auxiliaries, common nouns)
     /// whose initial capital is grammatical rather than a proper-name signal, preventing folded
-    /// false positives such as `"Mark the calendar"` → `"Marc the calendar"` or `"Will this work"` → `"Wil this work"`.
-    private static let commonSentenceOpeners: Set<String> = [
-        "act", "add", "aim", "air", "art", "ask", "back", "bill", "black", "block", "brick", "buy",
-        "call", "can", "car", "care", "case", "cat", "cell", "cent", "chase", "check", "cite", "city",
-        "clean", "clear", "click", "clock", "close", "code", "come", "cook", "copy", "core", "cost",
-        "crack", "cut", "cycle", "dance", "day", "deck", "dense", "dock", "end", "face", "far",
-        "fence", "few", "fit", "fix", "force", "fun", "get", "grace", "grant", "graph", "hit", "hot",
-        "job", "just", "keep", "key", "kick", "knock", "lace", "law", "lay", "let", "lock", "look",
-        "lot", "low", "make", "man", "map", "mark", "may", "mice", "mock", "new", "nice", "now",
-        "off", "old", "one", "open", "our", "out", "own", "pace", "pack", "pay", "phase", "phone",
-        "photo", "pick", "place", "price", "pull", "push", "put", "quick", "race", "rack", "raw",
-        "read", "red", "rice", "rich", "rock", "rose", "row", "run", "rush", "save", "saw", "say",
-        "scale", "sea", "see", "send", "sense", "set", "she", "ship", "shock", "short", "show",
-        "sick", "since", "sit", "six", "sky", "slack", "slice", "smart", "sock", "space", "stack",
-        "stick", "stock", "stone", "storm", "sun", "swift", "sync", "take", "tap", "tax", "tell",
-        "ten", "tense", "test", "the", "thick", "tie", "tip", "too", "top", "trace", "track", "trick",
-        "try", "twice", "two", "use", "via", "voice", "war", "was", "way", "web", "who", "why",
-        "will", "win", "yes", "yet", "you", "young",
+    /// false positives such as `"Mark the calendar"` → `"Marc the calendar"`, `"Will this work"` →
+    /// `"Wil this work"`, or `"Fill in the form"` → `"Phil in the form"`. Callers with a real
+    /// dictionary also pass `isCommonWord`, which covers every other common word.
+    static let commonSentenceOpeners: Set<String> = [
+        "able", "about", "act", "add", "after", "again", "aim", "air", "all", "also", "and", "any",
+        "are", "art", "ask", "away", "back", "bake", "ball", "band", "bank", "bar", "bay", "bear",
+        "beat", "bell", "belt", "best", "bill", "bird", "black", "bless", "block", "bloom", "blue",
+        "bond", "brand", "brick", "bring", "brook", "brown", "burn", "bush", "but", "buy", "call",
+        "can", "car", "care", "carry", "case", "cat", "cell", "cent", "chance", "chase", "check",
+        "chip", "cite", "city", "clay", "clean", "clear", "click", "cliff", "clock", "close", "code",
+        "come", "cook", "copy", "core", "cost", "crack", "cross", "cut", "cycle", "dance", "dash",
+        "dawn", "day", "deck", "dense", "dock", "does", "down", "drew", "drop", "each", "end", "even",
+        "ever", "face", "faith", "fall", "far", "fell", "fence", "few", "field", "fill", "fine",
+        "fish", "fit", "fix", "for", "force", "frank", "free", "from", "fry", "fun", "get", "gold",
+        "good", "grace", "grant", "graph", "gray", "green", "grey", "guy", "had", "hall", "hang",
+        "hard", "has", "have", "head", "hear", "heat", "help", "her", "here", "hill", "his", "hit",
+        "hold", "home", "hope", "hot", "how", "hunt", "jack", "jam", "job", "joy", "just", "keen",
+        "keep", "key", "kick", "kind", "king", "knock", "lace", "lane", "last", "law", "lay", "lean",
+        "learn", "leave", "less", "let", "lie", "light", "like", "line", "list", "live", "lock",
+        "long", "look", "lot", "love", "low", "luck", "make", "man", "many", "map", "mark", "max",
+        "may", "mean", "meet", "mice", "mile", "mill", "miss", "mock", "more", "most", "move",
+        "much", "must", "near", "neat", "need", "new", "next", "nice", "nick", "not", "note", "now",
+        "off", "old", "once", "one", "only", "open", "other", "our", "out", "over", "own", "pace",
+        "pack", "page", "park", "part", "pass", "pat", "pay", "peace", "per", "phase", "phone",
+        "photo", "pick", "pine", "place", "plan", "play", "please", "poll", "pool", "post", "pray",
+        "press", "price", "pull", "push", "put", "quick", "race", "rack", "rain", "raw", "ray",
+        "reach", "read", "red", "rest", "rice", "rich", "ride", "ring", "rob", "rock", "roll",
+        "room", "rose", "round", "row", "rule", "run", "rush", "sage", "sail", "sale", "salt",
+        "same", "sand", "save", "saw", "say", "scale", "sea", "seal", "see", "seek", "seem", "sell",
+        "send", "sense", "set", "shall", "share", "she", "ship", "shock", "shore", "short",
+        "should", "show", "sick", "sign", "since", "sing", "sit", "six", "skip", "sky", "slack",
+        "slice", "slow", "small", "smart", "snow", "sock", "some", "soon", "sort", "sound", "space",
+        "spring", "stack", "stand", "star", "start", "stay", "step", "stick", "still", "stock",
+        "stone", "stop", "store", "storm", "story", "street", "strong", "such", "sum", "summer",
+        "sun", "sure", "swift", "sync", "tab", "tag", "take", "talk", "tan", "tap", "tax", "tea",
+        "team", "tell", "ten", "tense", "test", "than", "thank", "thanks", "that", "the", "then",
+        "there", "these", "they", "thick", "think", "this", "those", "though", "three", "through",
+        "tie", "time", "tip", "today", "too", "top", "trace", "track", "trick", "try", "turn",
+        "twice", "two", "under", "until", "use", "very", "via", "voice", "wait", "walk", "want",
+        "war", "ward", "warm", "warn", "was", "wash", "watch", "water", "way", "wear", "web", "week",
+        "well", "were", "west", "what", "when", "where", "which", "while", "white", "who", "whole",
+        "why", "wide", "wild", "will", "win", "wind", "wing", "winter", "wire", "wise", "wish",
+        "with", "wood", "word", "work", "would", "wrap", "write", "year", "yes", "yet", "you",
+        "young", "your",
     ]
 
+    /// Months and weekdays: capitalized by grammar anywhere in a sentence, never a name heard
+    /// with another spelling (`"meet in May"` never becomes `"meet in Mae"`).
+    static let calendarWords: Set<String> = [
+        "january", "february", "march", "april", "may", "june", "july", "august", "september",
+        "october", "november", "december", "monday", "tuesday", "wednesday", "thursday", "friday",
+        "saturday", "sunday",
+    ]
+
+    /// `text` with sound-alike spellings of `terms` restored (see the type's notes).
+    ///
+    /// `isCommonWord` (optional) says whether a lowercase word is an ordinary dictionary word (the
+    /// same checker `DictationFormatter.insertionText(isWord:)` takes). When given, a common word
+    /// opening a sentence is never respelled as a name, and a common word is never respelled as a
+    /// lowercase technical term.
     public static func apply(
         _ terms: [String],
         to text: String,
         language: String? = "en",
-        allowDistinctiveLowercaseTerms: Bool = false
+        allowDistinctiveLowercaseTerms: Bool = false,
+        isCommonWord: (@Sendable (String) -> Bool)? = nil
     ) -> String {
         let lang = language?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard lang.isEmpty || lang.lowercased().hasPrefix("en"), !text.isEmpty else { return text }
         let listed = Set(terms.map(letters))
         let candidates = terms.compactMap { Term($0, allowDistinctiveLowercase: allowDistinctiveLowercaseTerms) }
         guard !candidates.isEmpty else { return text }
+        let hasLowercaseTechnical = candidates.contains(where: \.isLowercaseTechnical)
 
         var output = ""
         output.reserveCapacity(text.count)
         var copied = text.startIndex
         let all = words(in: text)
         for (index, word) in all.enumerated() {
+            guard !isInsideLiteral(word.range, in: text) else { continue }
             let opensSentence = startsSentence(word.range.lowerBound, in: text)
             let followsCapital = index > 0 && !opensSentence
                 && all[index - 1].stem.first?.isUppercase == true
@@ -75,7 +132,9 @@ public enum SoundAlikeSpelling {
                 candidates: candidates,
                 listed: listed,
                 opensSentence: opensSentence,
-                soundsAlike: !opensSentence && !followsCapital
+                soundsAlike: !opensSentence && !followsCapital,
+                hasLowercaseTechnical: hasLowercaseTechnical,
+                isCommonWord: isCommonWord
             ) else { continue }
             output.append(contentsOf: text[copied..<word.range.lowerBound])
             output.append(term)
@@ -124,15 +183,26 @@ public enum SoundAlikeSpelling {
         candidates: [Term],
         listed: Set<String>,
         opensSentence: Bool,
-        soundsAlike: Bool
+        soundsAlike: Bool,
+        hasLowercaseTechnical: Bool,
+        isCommonWord: (@Sendable (String) -> Bool)?
     ) -> String? {
         let stem = word.stem
-        guard stem.count >= 3, stem.allSatisfy(\.isLetter),
-              !(stem.count > 1 && stem == stem.uppercased()) else { return nil }
         let stemIsCapitalized = stem.first?.isUppercase == true
+        // A lowercase word can only become a distinctive lowercase technical term (when one is
+        // listed and the word is long enough); names and products need a capital.
+        guard stemIsCapitalized || (hasLowercaseTechnical && stem.count >= minDistinctiveLowercaseLength) else { return nil }
+        guard stem.count >= 3, stem.allSatisfy(\.isLetter) else { return nil }
+        // All caps ("STACY", "API") is an acronym or emphasis, never respelled.
+        if stemIsCapitalized, stem == stem.uppercased() { return nil }
         let heard = letters(stem)
-        guard !listed.contains(heard) else { return nil }
-        let isCommonOpener = opensSentence && commonSentenceOpeners.contains(heard)
+        guard heard.count >= 3, !listed.contains(heard), !calendarWords.contains(heard) else { return nil }
+        // Asked at most once, and only for a word that could still change.
+        let isCommon = isCommonWord?(heard) == true
+        // A capitalized common word opening a sentence is grammar, not a name; a lowercase common
+        // word is never a technical term. Neither can match any term, so skip the scoring.
+        let isCommonOpener = opensSentence && (commonSentenceOpeners.contains(heard) || isCommon)
+        if isCommonOpener || (!stemIsCapitalized && isCommon) { return nil }
         let heardFolded = folded(heard)
         let heardKey = SoundKey(heard)
 
@@ -141,14 +211,13 @@ public enum SoundAlikeSpelling {
         var tied = false
         for term in candidates {
             if !term.isLowercaseTechnical {
-                // Proper-name / product terms require the transcript word to be capitalized,
-                // and must not rewrite ordinary English verbs/nouns that are capitalized only
-                // because they open a sentence (e.g. "Mark the calendar" with "Marc" listed).
-                guard stemIsCapitalized, !isCommonOpener else { continue }
+                // Proper-name / product terms require the transcript word to be capitalized.
+                guard stemIsCapitalized else { continue }
             } else {
                 // Distinctive lowercase technical terms (>=6 letters) require either a capitalized
-                // ASR guess ("Qbectl", "BigBulpy") or a >=6-letter word of comparable length.
-                guard stemIsCapitalized || heard.count >= minDistinctiveLowercaseLength else { continue }
+                // ASR guess ("Qbectl", "BigBulpy") or a >=6-letter word of comparable length, and
+                // never take over an ordinary dictionary word ("commute" is never "commit").
+                guard stemIsCapitalized || heard.count >= minDistinctiveLowercaseLength, !isCommon else { continue }
             }
             let allowPhonetic = term.isLowercaseTechnical
                 ? (heard.count >= minDistinctiveLowercaseLength && (soundsAlike || stemIsCapitalized))
@@ -157,7 +226,7 @@ public enum SoundAlikeSpelling {
             if term.folded == heardFolded {
                 rank = 0
             } else if allowPhonetic, term.key == heardKey,
-                      let edits = editDistance(heard, term.letters, limit: maxEdits) {
+                      let edits = editDistance(heard, term.letters, limit: maxEdits(heard, term.letters)) {
                 rank = 1 + edits
             } else {
                 continue
@@ -172,11 +241,52 @@ public enum SoundAlikeSpelling {
         return tied ? nil : best?.term
     }
 
+    /// Sound-alike edits allowed between `heard` and a term: one when both are short (at most
+    /// `shortWordLength` letters, so `"May"`/`"Mae"`-style pairs need a near-identical spelling and
+    /// `"New"` never reaches `"Neon"`), else two (`"Jeff"` → `"Geoff"`, `"Versal"` → `"Vercel"`).
+    static func maxEdits(_ heard: String, _ term: String) -> Int {
+        max(heard.count, term.count) <= shortWordLength ? 1 : 2
+    }
+
+    /// Whether the word at `range` is part of a literal token (e-mail, URL, path, `snake_case`
+    /// name, CLI flag, `key=value`, `#tag`, `$VAR`, inline code) rather than a spoken word,
+    /// mirroring `DictationVocabulary.wordRegex`'s boundaries: never right after `@ / \ + _ - . = # $ ~`
+    /// or a backtick, never right before `_` or a backtick, never right before `@ / \ + =` that
+    /// continues into anything but a space, and never right before `.` or `-` that continues into a
+    /// letter or digit (a sentence's closing `.` or a spaced dash between words is fine).
+    static func isInsideLiteral(_ range: Range<String.Index>, in text: String) -> Bool {
+        if range.lowerBound > text.startIndex {
+            let before = text[text.index(before: range.lowerBound)]
+            if "@/\\+_-.=#$~`".contains(before) { return true }
+        }
+        guard range.upperBound < text.endIndex else { return false }
+        let after = text[range.upperBound]
+        if after == "_" || after == "`" { return true }
+        guard "@/\\+-.=".contains(after) else { return false }
+        let next = text.index(after: range.upperBound)
+        guard next < text.endIndex else { return false }
+        let following = text[next]
+        return following.isLetter || following.isNumber || (after != "." && after != "-" && !following.isWhitespace)
+    }
+
     // MARK: - Spelling
 
     /// Lowercase ASCII letters, diacritics removed.
     public static func letters(_ word: String) -> String {
-        String(word.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+        // Plain ASCII (nearly every English transcript word) needs no Unicode folding.
+        if word.utf8.allSatisfy({ $0 < 0x80 }) {
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(word.utf8.count)
+            for byte in word.utf8 {
+                switch byte {
+                case UInt8(ascii: "a")...UInt8(ascii: "z"): bytes.append(byte)
+                case UInt8(ascii: "A")...UInt8(ascii: "Z"): bytes.append(byte | 0x20)
+                default: continue
+                }
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        return String(word.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
             .lowercased().filter { ("a"..."z").contains($0) })
     }
 

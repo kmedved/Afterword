@@ -80,13 +80,16 @@ public enum DictationFormatter {
 
     /// `raw` cleaned up in `style`, with `vocabulary`'s replacements and spellings applied.
     /// `projectSymbols` are multi-part identifiers from pinned project folders (separate budget
-    /// from `DictationVocabulary.maxHints`).
+    /// from `DictationVocabulary.maxHints`). `isCommonWord` (optional) says whether a lowercase
+    /// word is an ordinary dictionary word; sound-alike spelling (`SoundAlikeSpelling`) then never
+    /// respells a common sentence opener as a name or a common word as a lowercase technical term.
     public static func format(
         _ raw: String,
         style: DictationStyle,
         vocabulary: DictationVocabulary = DictationVocabulary(),
         options: Options = .standard,
-        projectSymbols: [String] = []
+        projectSymbols: [String] = [],
+        isCommonWord: (@Sendable (String) -> Bool)? = nil
     ) -> String {
         guard style != .verbatim else {
             // Verbatim keeps the model's tabs and indentation (`DictationTextRules.verbatim`).
@@ -124,7 +127,8 @@ public enum DictationFormatter {
             vocabulary.cleanedTerms + projectSymbols,
             to: spelled,
             language: options.language,
-            allowDistinctiveLowercaseTerms: options.preserveLowercaseTerms
+            allowDistinctiveLowercaseTerms: options.preserveLowercaseTerms,
+            isCommonWord: isCommonWord
         )
     }
 
