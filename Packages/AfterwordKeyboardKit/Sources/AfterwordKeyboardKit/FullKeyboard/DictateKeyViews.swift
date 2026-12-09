@@ -275,6 +275,8 @@ final class DictateRecordingPanel: UIView {
     var onCycleStyle: (() -> Void)?
 
     let scope = RecordingWaveformView()
+    /// A live preview's words (`KeyboardLivePreview`), over a dimmed waveform; hidden without them.
+    let previewLabel = UILabel()
     private let styleButton = UIButton(type: .custom)
     private let well = UIView()
     private let cancelButton = PanelKeyButton()
@@ -305,6 +307,13 @@ final class DictateRecordingPanel: UIView {
         well.layer.cornerCurve = .continuous
         well.clipsToBounds = true
         well.addSubview(scope)
+        previewLabel.font = .systemFont(ofSize: 15, weight: .regular)
+        previewLabel.lineBreakMode = .byTruncatingHead
+        previewLabel.numberOfLines = 1
+        previewLabel.isHidden = true
+        previewLabel.isUserInteractionEnabled = false
+        previewLabel.accessibilityLabel = String(localized: "Live preview")
+        well.addSubview(previewLabel)
 
         cancelButton.symbol = "xmark"
         cancelButton.accessibilityLabel = "Cancel dictation"
@@ -373,6 +382,16 @@ final class DictateRecordingPanel: UIView {
         setNeedsLayout()
     }
 
+    /// Shows a live preview's words over the waveform (dimmed), or the waveform alone for nil.
+    func setPreview(_ text: String?) {
+        let shown = !(text ?? "").isEmpty
+        if previewLabel.text != text { previewLabel.text = text }
+        previewLabel.accessibilityValue = text
+        guard previewLabel.isHidden == shown else { return }
+        previewLabel.isHidden = !shown
+        scope.alpha = shown ? 0.25 : 1
+    }
+
     /// ✕ and ✓ at rest (shown), or gone: ✓ a little smaller in the Dictate key's spot, and ✕ tucked
     /// under it, so ✕ slides out from ✓ as it comes. With Reduce Motion they only fade.
     func setControls(shown: Bool) {
@@ -437,6 +456,7 @@ final class DictateRecordingPanel: UIView {
 
     private func applyPalette() {
         styleButton.setTitleColor(palette.textMuted, for: .normal)
+        previewLabel.textColor = palette.textBase
         scope.isDark = palette.isDark
         cancelButton.palette = palette
         doneButton.palette = palette
@@ -476,6 +496,7 @@ final class DictateRecordingPanel: UIView {
         let wellRight = dictateOnLeading ? innerRight : cancelRect.minX - 6
         well.frame = CGRect(x: wellLeft, y: rowY, width: max(24, wellRight - wellLeft), height: rowH)
         scope.frame = well.bounds
+        previewLabel.frame = well.bounds.insetBy(dx: 12, dy: 0)
     }
 
     @objc private func done() { onDone?() }

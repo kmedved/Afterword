@@ -1,5 +1,6 @@
 import AVFAudio
 import AfterwordCore
+import AfterwordKeyboardKit
 import Foundation
 import UIKit
 import WebKit
@@ -64,8 +65,11 @@ final class KeyboardPCMFile {
 final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     enum Event {
         case started(sampleRate: Double)
-        case samples(Data, peak: Float)
-        case stopped
+        /// One PCM chunk, numbered from 1 per capture (`KeyboardCaptureChunkLedger`).
+        case samples(Data, peak: Float, sequence: Int?)
+        /// The page sent everything it held: its last chunk's number, and how many it dropped
+        /// over its cap (`KeyboardCaptureChunkQueue`).
+        case stopped(lastSequence: Int?, dropped: Int?)
         case failed(String)
         case processTerminated
     }
@@ -74,12 +78,10 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     static let pageHost = KeyboardCapturePagePolicy.host
     static let baseURL = URL(string: "https://\(pageHost)/")
     /// The page holds at most this many PCM chunks posted but not yet acknowledged
-    /// (`afterwordAck`), so a busy keyboard never piles audio up in its own memory.
-    static let maxUnackedChunks = 16
-
-    /// At stop the page sends what it still holds, but never more than this (the newest ones), so
-    /// a stalled keyboard can't be handed a burst of audio at once.
-    static let maxStopFlushChunks = 16
+    /// (`afterwordAck`), so a busy keyboard never piles audio up in its own memory; the rest wait
+    /// in the page (`KeyboardCaptureChunkQueue`), and at Stop they all go at the keyboard's pace.
+    static let maxUnackedChunks = KeyboardCaptureChunkQueue.maxUnackedChunks
+    static let maxPendingChunks = KeyboardCaptureChunkQueue.maxPendingChunks
 
     var onEvent: ((Event) -> Void)?
     private let webView: WKWebView
@@ -111,7 +113,8 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         webView.evaluateJavaScript("afterwordStart()")
     }
 
-    /// Stops after the page flushes the buffer its processor still holds (at most 250 ms).
+    /// Stops after the page flushes the buffer its processor still holds (at most 250 ms) and
+    /// sends every chunk still waiting, then "stopped".
     func stop() {
         startWhenLoaded = false
         webView.evaluateJavaScript("afterwordStop()")
@@ -170,14 +173,15 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         case "started":
             onEvent?(.started(sampleRate: (body["rate"] as? Double) ?? 48_000))
         case "pcm":
-            if let sequence = body["seq"] as? Int {
+            let sequence = body["seq"] as? Int
+            if let sequence {
                 // Acknowledge first, so the page can post the next chunk while this one is written.
                 webView.evaluateJavaScript("afterwordAck(\(sequence))")
             }
             guard let encoded = body["data"] as? String, let data = Data(base64Encoded: encoded) else { return }
-            onEvent?(.samples(data, peak: Float((body["peak"] as? Double) ?? 0)))
+            onEvent?(.samples(data, peak: Float((body["peak"] as? Double) ?? 0), sequence: sequence))
         case "stopped":
-            onEvent?(.stopped)
+            onEvent?(.stopped(lastSequence: body["last"] as? Int, dropped: body["dropped"] as? Int))
         case "error":
             onEvent?(.failed((body["message"] as? String) ?? "unknown"))
         default:
@@ -191,27 +195,27 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     // A stop waiting for the buffer the processor still holds, and its end, which a new start waits for.
     let flushed = null, stopping = null;
     let constraints = null, mutedAt = 0, reopening = false, nextReopen = 0, backoff = 1000;
-    // PCM chunks posted but not acknowledged by the keyboard (at most \(maxUnackedChunks)), and
-    // those waiting for room (the oldest go past 64, about five seconds).
-    let sequence = 0, unacked = 0, pending = [];
     const post = (m) => webkit.messageHandlers.afterword.postMessage(m);
-    function postChunk(chunk) {
-      if (unacked >= \(maxUnackedChunks) || pending.length) {
-        pending.push(chunk);
-        if (pending.length > 64) pending.shift();
-        return;
-      }
-      unacked++;
-      post(chunk);
-    }
-    function afterwordAck(seq) {
-      unacked = Math.max(0, unacked - 1);
-      while (pending.length && unacked < \(maxUnackedChunks)) { unacked++; post(pending.shift()); }
-    }
-    function flushPending() {
-      if (pending.length > \(maxStopFlushChunks)) pending.splice(0, pending.length - \(maxStopFlushChunks));
-      while (pending.length) post(pending.shift());
-      unacked = 0;
+    \(KeyboardCaptureChunkQueue.script)
+    // PCM chunks posted but not acknowledged by the keyboard (at most \(maxUnackedChunks)), and
+    // those waiting for room (at most \(maxPendingChunks), about 87 s; past that each one dropped
+    // is counted and reported with "stopped").
+    let sequence = 0;
+    const chunks = makeAfterwordChunkQueue(post, \(maxUnackedChunks), \(maxPendingChunks));
+    function postChunk(chunk) { chunks.push(chunk); }
+    function afterwordAck(seq) { chunks.ack(); }
+    // Everything still waiting goes before "stopped", at the keyboard's pace. A keyboard that
+    // stops acknowledging for 2 s is sent the rest at once rather than lose it.
+    function drainChunks() {
+      return new Promise((resolve) => {
+        let last = -1, idle = 0;
+        const watch = setInterval(() => {
+          const left = chunks.pendingCount();
+          if (left === 0) return;
+          if (left === last) { if (++idle >= 8) chunks.flushAll(); } else { idle = 0; last = left; }
+        }, 250);
+        chunks.drain(() => { clearInterval(watch); resolve(); });
+      });
     }
     const release = (s, c) => {
       if (s) s.getTracks().forEach((t) => t.stop());
@@ -336,8 +340,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         constraints = { audio };
         mutedAt = Date.now();
         sequence = 0;
-        unacked = 0;
-        pending = [];
+        chunks.reset();
         listen(track());
         source = ctx.createMediaStreamSource(stream);
         node = makeNode(ctx);
@@ -375,9 +378,10 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
       reopening = false;
       nextReopen = 0;
       backoff = 1000;
-      // Everything still waiting goes before "stopped", so the recording keeps its end.
-      flushPending();
-      if (wasRunning) post({ type: "stopped" });
+      // Everything still waiting goes before "stopped", so the recording keeps its end; "stopped"
+      // names the last chunk and how many were dropped, so the keyboard knows it has them all.
+      await drainChunks();
+      if (wasRunning) post({ type: "stopped", last: sequence, dropped: chunks.dropped() });
       if (wasRunning) stopping = null;
       done();
     }

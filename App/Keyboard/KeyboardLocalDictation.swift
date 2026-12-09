@@ -14,9 +14,14 @@ import os
 /// Each step checks `os_proc_available_memory()` first (`KeyboardMemoryGuard`); short headroom
 /// reports `.blocked(.memory)` so the controller can offer Afterword's warm session instead.
 /// A recording is never lost to a model that isn't ready: it's saved as a
-/// `KeyboardPendingRecording` as it starts transcribing, a dictation with nothing else to take it
-/// waits for the chosen model to finish loading, and one no engine could transcribe (or that iOS
-/// ended the keyboard during) is transcribed by the next keyboard (`KeyboardPendingRecordings`).
+/// `KeyboardPendingRecording` as it starts transcribing (or the moment the keyboard hides
+/// mid-dictation), a dictation with nothing else to take it waits for the chosen model to finish
+/// loading, and one no engine could transcribe (or that iOS ended the keyboard during) is
+/// transcribed by the next keyboard (`KeyboardPendingRecordingStore`). Its WAV goes only once its
+/// text is typed, or held and read back from the App Group.
+/// With Settings › Keyboard › Live preview on, Apple Speech (only when its model is already
+/// installed, and with room to spare) shows the words in the recording panel as they're said;
+/// the chosen engine still transcribes the whole recording on Done (`KeyboardLivePreview`).
 @MainActor
 final class KeyboardLocalDictation {
     enum Phase: Equatable {
@@ -42,12 +47,26 @@ final class KeyboardLocalDictation {
     static let maxDuration: TimeInterval = 10 * 60
     /// Shorter captures than this hold no words.
     static let minDuration: TimeInterval = 0.3
+    /// How long Stop waits for the page's "stopped" (its last buffer, and every chunk it still
+    /// held) before transcribing what arrived; it waits on while chunks are still arriving.
+    static let flushWait: TimeInterval = 1.5
+    /// The longest Stop waits for chunks still arriving.
+    static let maxFlushWait: TimeInterval = 5
+    /// As the keyboard hides mid-dictation, its record is saved at once and its WAV closed this
+    /// soon after, so a screen lock or an app switch that ends the keyboard can't lose it.
+    static let hideFlushDeadline: TimeInterval = 0.1
 
     var onPhaseChange: ((Phase) -> Void)?
     /// Input loudness in dBFS while recording.
     var onLoudness: ((Float) -> Void)?
-    /// Delivers a finished dictation; returns false when no keyboard is left to take it.
+    /// Delivers a finished dictation. For `.text`, returns true when the text was typed into its
+    /// field; false leaves it to be held (written to the App Group and read back before its audio
+    /// goes) and offered as Paste dictation.
     var onOutcome: ((Outcome) -> Bool)?
+    /// A finished dictation's text was held for Paste dictation (the controller reads the bridge).
+    var onHeld: (() -> Void)?
+    /// The live preview's words (nil: the waveform alone).
+    var onLivePreview: ((String?) -> Void)?
     /// Where a finished dictation's text is held when no keyboard is left to type it, and the
     /// field it was started in. Captured when transcription starts, so the text survives the
     /// controller going away mid-transcription.
@@ -73,7 +92,7 @@ final class KeyboardLocalDictation {
     /// transcription task, so a keyboard controller going away mid-flush never drops it.
     private var retainedThroughFlush: KeyboardLocalDictation?
     /// Bridge captured at Stop so `finishCapture` can still hold the transcript if the controller
-    /// deallocates during the 250 ms stop flush.
+    /// deallocates during the stop flush.
     private var retainedBridge: KeyboardBridge?
     private var durationLimit: DispatchWorkItem?
     private var transcription: Task<Void, Never>?
@@ -83,6 +102,19 @@ final class KeyboardLocalDictation {
     private var capturePeak: Float = 0
     /// When Stop was tapped for the latest dictation (its Stop-to-field time in the log).
     private(set) var lastStoppedAt: ContinuousClock.Instant?
+    /// This capture's numbered chunks: whether every one the page made reached the WAV.
+    private var chunks = KeyboardCaptureChunkLedger()
+    /// When the latest chunk arrived (Stop waits on while they still do).
+    private var lastChunkAt: ContinuousClock.Instant?
+    /// The record saved as the keyboard hid mid-dictation (`checkpoint`), reused as it finishes.
+    private var checkpointRecord: KeyboardPendingRecording?
+    /// The capture's sample rate, once the page has started.
+    private var captureSampleRate: Double?
+    private var livePreview = KeyboardLivePreview()
+    /// The live preview's recognizer (`KeyboardLiveSpeechPreview`, iOS 26+).
+    private var liveSpeech: AnyObject?
+    private var livePreviewCheck: Task<Void, Never>?
+    private var livePreviewChunks = 0
 
     init(hostView: UIView) {
         self.hostView = hostView
@@ -130,6 +162,8 @@ final class KeyboardLocalDictation {
         isCommitted = false
         isFinishing = false
         capturePeak = 0
+        checkpointRecord = nil
+        captureSampleRate = nil
         transcription?.cancel()
         transcription = nil
         let capture = self.capture ?? makeCapture(in: hostView)
@@ -150,6 +184,7 @@ final class KeyboardLocalDictation {
         let limit = DispatchWorkItem { [weak self] in self?.stop() }
         durationLimit = limit
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.maxDuration, execute: limit)
+        startLivePreviewIfWanted()
         return true
     }
 
@@ -165,22 +200,38 @@ final class KeyboardLocalDictation {
         abandonCapture()
     }
 
-    /// Stop: transcribe what was said, once the page hands over its last buffer.
-    func stop() {
+    /// Stop: transcribe what was said, once the page hands over its last buffer and every chunk
+    /// it still holds. `flushDeadline`: transcribe what arrived by then, without waiting on.
+    func stop(flushDeadline: TimeInterval? = nil) {
         guard isCommitted, phase == .starting || phase == .recording else { return }
         durationLimit?.cancel()
         durationLimit = nil
         phase = .transcribing
         lastStoppedAt = .now
+        // Never waited for: its recognizer goes now, so the dictation's engine has the room.
+        freezeLivePreview()
         capture?.stop()
         // A page that never answers (its process ended) still finishes.
         retainedThroughFlush = self
         retainedBridge = heldDictationBridge()
-        // Strong on purpose: the fallback (or the page's "stopped") must run even if the
-        // controller is gone; `finishCapture` and cleanup break the cycle.
-        let fallback = DispatchWorkItem { self.finishCapture() }
+        scheduleStopFallback(after: flushDeadline ?? Self.flushWait, waitsForArrivals: flushDeadline == nil)
+    }
+
+    /// Strong on purpose: the fallback (or the page's "stopped") must run even if the
+    /// controller is gone; `finishCapture` and cleanup break the cycle.
+    private func scheduleStopFallback(after delay: TimeInterval, waitsForArrivals: Bool) {
+        stopFallback?.cancel()
+        let fallback = DispatchWorkItem {
+            // The page is still sending what it held (at the keyboard's pace): wait on for it.
+            if waitsForArrivals, let stopped = self.lastStoppedAt, let last = self.lastChunkAt,
+               Self.seconds(last.duration(to: .now)) < 0.4, Self.seconds(stopped.duration(to: .now)) < Self.maxFlushWait {
+                self.scheduleStopFallback(after: 0.25, waitsForArrivals: true)
+                return
+            }
+            self.finishCapture(stop: waitsForArrivals ? "fallback" : "hide")
+        }
         stopFallback = fallback
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: fallback)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: fallback)
     }
 
     /// Cancel: nothing is transcribed and the audio is deleted.
@@ -191,18 +242,37 @@ final class KeyboardLocalDictation {
     }
 
     /// The keyboard is hiding: an armed press is dropped, a dictation under way finishes
-    /// without it (the controller holds the result for the next keyboard).
+    /// without it (the controller holds the result for the next keyboard). Its record is saved
+    /// at once, and its WAV closed within `hideFlushDeadline`, so iOS ending the keyboard (a
+    /// screen lock, an app switch) can't lose it to the next keyboard's sweep.
     func keyboardWillHide() {
         if !isCommitted {
             discard()
         } else if phase == .starting || phase == .recording {
-            stop()
+            checkpoint()
+            stop(flushDeadline: Self.hideFlushDeadline)
         }
     }
 
+    /// Saves the dictation's `KeyboardPendingRecording` now, before its WAV is finished: if iOS
+    /// ends the keyboard first, the next keyboard keeps the WAV from its sweep, mends the header
+    /// the writer never closed (`KeyboardWAVRepair`), and transcribes it.
+    private func checkpoint() {
+        guard let pcm, checkpointRecord == nil else { return }
+        let record = KeyboardPendingRecording(fileName: pcm.url.lastPathComponent, document: jobDocument, style: style, seconds: pcm.duration)
+        checkpointRecord = record
+        KeyboardPendingRecordingStore.begin(record, bridge: heldDictationBridge() ?? retainedBridge)
+        KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("dictation:", [
+            "checkpoint": "hide",
+            "audio": KeyboardDiagnosticsLine.seconds(record.seconds, places: 1),
+        ]))
+    }
+
     /// iOS warned about memory: the idle web view (and its content process) goes. A dictation
-    /// under way keeps its capture, since dropping it would lose what was said.
+    /// under way keeps its capture, since dropping it would lose what was said; a live preview
+    /// goes back to the waveform.
     func handleMemoryWarning() {
+        if livePreview.acceptsAudio || livePreview.phase == .checking { endLivePreview(failing: "memory warning") }
         guard phase == .idle else { return }
         releaseCapture()
     }
@@ -234,28 +304,39 @@ final class KeyboardLocalDictation {
                 } catch {
                     return fail(.blocked(.captureUnavailable("Couldn't record in the keyboard")))
                 }
+                chunks = KeyboardCaptureChunkLedger()
+            } else {
+                chunks.restart()
             }
+            captureSampleRate = sampleRate
+            startLiveSpeechIfReady()
             if isCommitted, phase == .starting { phase = .recording }
-        case .samples(let data, let peak):
+        case .samples(let data, let peak, let sequence):
             guard let pcm, phase != .idle else { return }
+            lastChunkAt = .now
+            // A chunk already written (a repeat) never goes in twice.
+            guard chunks.accept(sequence: sequence) else { return }
             pcm.append(data)
             capturePeak = max(capturePeak, peak)
             onLoudness?(20 * log10(max(peak, 0.000_8)))
-        case .stopped:
-            if phase == .transcribing { finishCapture() }
+            feedLivePreview(data)
+        case .stopped(let lastSequence, let dropped):
+            chunks.stopped(lastSequence: lastSequence, dropped: dropped)
+            if phase == .transcribing { finishCapture(stop: "page") }
         case .failed(let message):
             Logger.keyboard.error("in-keyboard capture failed: \(message, privacy: .public)")
             fail(.blocked(.captureUnavailable("The microphone isn't available in the keyboard")))
         case .processTerminated:
             releaseCapture()
             if phase == .transcribing {
-                finishCapture()
+                finishCapture(stop: "process ended")
             } else if isCommitted, phase == .recording, let pcm, pcm.duration >= Self.minDuration {
                 // The page's process ended mid-dictation: transcribe what was already captured.
                 durationLimit?.cancel()
                 durationLimit = nil
                 phase = .transcribing
-                finishCapture()
+                freezeLivePreview()
+                finishCapture(stop: "process ended")
             } else if phase != .idle {
                 fail(.blocked(.captureUnavailable("The microphone stopped in the keyboard")))
             }
@@ -275,18 +356,116 @@ final class KeyboardLocalDictation {
         _ = onOutcome?(outcome)
     }
 
+    // MARK: - Live preview
+
+    /// A committed dictation: the live preview starts when it's on, Apple Speech's model is
+    /// already installed here, and memory allows (`KeyboardLivePreviewPolicy`); otherwise the
+    /// waveform alone, as always.
+    private func startLivePreviewIfWanted() {
+        livePreview.begin()
+        livePreviewChunks = 0
+        guard #available(iOS 26.0, *), KeyboardLivePreviewSetting.isEnabled else {
+            livePreview.decided(.waveformOnly(reason: "off"))
+            return
+        }
+        livePreviewCheck = Task { [weak self] in
+            let installed = await KeyboardSpeechEngine.isInstalledNow()
+            guard let self, !Task.isCancelled else { return }
+            let decision = KeyboardLivePreviewPolicy.decide(
+                enabled: true,
+                appleSpeechInstalled: installed,
+                available: Self.memoryHeadroom,
+                allowZeroAsUnlimited: Self.allowsZeroHeadroom
+            )
+            self.livePreview.decided(decision)
+            if case .waveformOnly(let reason) = decision {
+                KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("preview:", ["result": "waveform", "reason": reason]))
+            }
+            self.startLiveSpeechIfReady()
+        }
+    }
+
+    private func startLiveSpeechIfReady() {
+        guard #available(iOS 26.0, *), livePreview.acceptsAudio, liveSpeech == nil, let rate = captureSampleRate else { return }
+        let speech = KeyboardLiveSpeechPreview(sampleRate: rate)
+        speech.onResult = { [weak self] text, isFinal in
+            guard let self else { return }
+            self.livePreview.receive(text, isFinal: isFinal)
+            self.publishLivePreview()
+        }
+        speech.onFailure = { [weak self] reason in self?.endLivePreview(failing: reason) }
+        liveSpeech = speech
+        speech.start()
+        KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("preview:", ["result": "on"] + KeyboardParakeet.memory().fields))
+    }
+
+    private func feedLivePreview(_ data: Data) {
+        guard livePreview.acceptsAudio, #available(iOS 26.0, *), let speech = liveSpeech as? KeyboardLiveSpeechPreview else { return }
+        livePreviewChunks += 1
+        // About once a second: the preview stops the moment the dictation's room runs low.
+        if livePreviewChunks % 12 == 0,
+           !KeyboardLivePreviewPolicy.keepsRunning(available: Self.memoryHeadroom, allowZeroAsUnlimited: Self.allowsZeroHeadroom) {
+            return endLivePreview(failing: "short of memory")
+        }
+        speech.append(data)
+    }
+
+    /// Done: the words stay as they are while the dictation's engine transcribes; the preview's
+    /// recognizer goes now and is never waited for.
+    private func freezeLivePreview() {
+        livePreviewCheck?.cancel()
+        livePreviewCheck = nil
+        livePreview.stop()
+        cancelLiveSpeech()
+        publishLivePreview()
+    }
+
+    /// Back to the waveform alone.
+    private func endLivePreview(failing reason: String) {
+        cancelLiveSpeech()
+        guard livePreview.phase != .idle else { return }
+        livePreview.fail(reason)
+        publishLivePreview()
+        KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("preview:", ["result": "stopped", "reason": reason]))
+    }
+
+    private func resetLivePreview() {
+        livePreviewCheck?.cancel()
+        livePreviewCheck = nil
+        cancelLiveSpeech()
+        livePreview.reset()
+        publishLivePreview()
+    }
+
+    private func cancelLiveSpeech() {
+        if #available(iOS 26.0, *), let speech = liveSpeech as? KeyboardLiveSpeechPreview {
+            speech.cancel()
+        }
+        liveSpeech = nil
+    }
+
+    private func publishLivePreview() {
+        onLivePreview?(livePreview.displayText)
+    }
+
     // MARK: - Transcribing
 
-    private func finishCapture() {
+    private func finishCapture(stop: String) {
         stopFallback?.cancel()
         stopFallback = nil
-        // The page's "stopped", the 1.5 s fallback, and a process exit can each get here: only
+        // The page's "stopped", the fallback, and a process exit can each get here: only
         // the first finishes the dictation.
         guard phase == .transcribing, !isFinishing else { return }
         isFinishing = true
         // The transcription task (or the outcome below) owns the dictation from here.
         defer { retainedThroughFlush = nil }
+        // Taken now (falling back to the bridge captured at Stop if the controller already went away).
+        let bridge = heldDictationBridge() ?? retainedBridge
+        retainedBridge = nil
+        let checkpoint = checkpointRecord
+        checkpointRecord = nil
         guard let pcm else {
+            if let checkpoint { KeyboardPendingRecordingStore.end(checkpoint, bridge: bridge, keep: false) }
             abandonCapture()
             deliver(.nothingHeard)
             return
@@ -294,30 +473,43 @@ final class KeyboardLocalDictation {
         self.pcm = nil
         pcm.close()
         let url = pcm.url
+        let ledger = chunks
         guard pcm.duration >= Self.minDuration else {
-            KeyboardCaptureFiles.discard(url)
+            drop(url, checkpoint: checkpoint, bridge: bridge)
             finishIdle()
             deliver(pcm.writeErrors > 0 ? .failed("Couldn't record in the keyboard") : .nothingHeard)
             return
         }
         guard #available(iOS 26.0, *) else {
-            KeyboardCaptureFiles.discard(url)
+            drop(url, checkpoint: checkpoint, bridge: bridge)
             finishIdle()
             deliver(.blocked(.captureUnavailable("Dictating in the keyboard needs iOS 26")))
             return
         }
         let preferences = preferences()
-        // Taken now (falling back to the bridge captured at Stop if the controller already went away).
-        let bridge = heldDictationBridge() ?? retainedBridge
-        retainedBridge = nil
         let document = jobDocument
-        // Stop to the page's last buffer (the 1.5 s fallback when the page never answers).
-        let flush = lastStoppedAt.map { Self.seconds($0.duration(to: .now)) }
-        let context = KeyboardTranscriptionContext(peak: capturePeak, typingState: typingModelState(), flush: flush)
-        // Saved before anything else: if no engine can transcribe it now, or iOS ends the
-        // keyboard mid-way, the next keyboard transcribes it.
-        let record = KeyboardPendingRecording(fileName: url.lastPathComponent, document: document, style: style, seconds: pcm.duration)
-        KeyboardPendingRecordings.begin(record, bridge: bridge)
+        let stoppedAt = lastStoppedAt
+        // Stop to the page's last buffer (the fallback when the page never answers).
+        let flush = stoppedAt.map { Self.seconds($0.duration(to: .now)) }
+        let capture = KeyboardTranscriptionContext.Capture(
+            stop: stop,
+            chunks: ledger.received,
+            droppedChunks: ledger.droppedChunks,
+            complete: ledger.isComplete
+        )
+        let context = KeyboardTranscriptionContext(peak: capturePeak, typingState: typingModelState(), flush: flush, capture: capture)
+        // Saved before anything else (the checkpoint's record, when the keyboard hid, with its
+        // final length): if no engine can transcribe it now, or iOS ends the keyboard mid-way,
+        // the next keyboard transcribes it.
+        let record = KeyboardPendingRecording(
+            id: checkpoint?.id ?? UUID().uuidString,
+            fileName: url.lastPathComponent,
+            document: document,
+            style: style,
+            seconds: pcm.duration,
+            recordedAt: checkpoint?.recordedAt ?? Date().timeIntervalSince1970
+        )
+        KeyboardPendingRecordingStore.begin(record, bridge: bridge)
         if !Self.memoryDecision(for: .transcription).isAllowed {
             // The idle web view's memory goes first: a dictation is worth more than a warm microphone.
             releaseCapture()
@@ -328,7 +520,15 @@ final class KeyboardLocalDictation {
                 [("engine", "none"), ("result", "kept"), ("reason", "short of memory"),
                  ("audio", KeyboardDiagnosticsLine.seconds(record.seconds, places: 1))] + KeyboardParakeet.memory().fields
             ))
-            KeyboardPendingRecordings.end(record, bridge: bridge, keep: true)
+            KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: true)
+            Self.recordTelemetry(
+                KeyboardLastDictation(
+                    engineID: "none", engineLabel: "No engine",
+                    selectedEngineLabel: Self.selectedEngineLabel(preferences), fallbackReason: "short of memory",
+                    audioSeconds: record.seconds, result: .kept, droppedChunks: ledger.droppedChunks
+                ),
+                bridge: bridge
+            )
             finishIdle()
             deliver(.blocked(.memory))
             return
@@ -337,31 +537,114 @@ final class KeyboardLocalDictation {
             let finished = await Self.transcribe(url, record: record, preferences: preferences, context: context)
             // Cancelled: nothing is transcribed and the audio is deleted.
             guard let finished, !Task.isCancelled else {
-                KeyboardPendingRecordings.end(record, bridge: bridge, keep: false)
+                KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: false)
                 return
             }
             let outcome = finished.outcome
-            guard let self else {
-                if case .text(let text, let style) = outcome {
-                    bridge?.setHeldDictation(KeyboardHeldDictation(text: text, document: document, style: style))
-                }
-                KeyboardPendingRecordings.end(record, bridge: bridge, keep: finished.keep)
-                return
+            var typed = false
+            if let self {
+                self.transcription = nil
+                self.finishIdle()
+                typed = self.onOutcome?(outcome) ?? false
             }
-            self.transcription = nil
-            self.finishIdle()
-            let delivered = self.onOutcome?(outcome) ?? false
-            if !delivered, case .text(let text, let style) = outcome {
-                bridge?.setHeldDictation(KeyboardHeldDictation(text: text, document: document, style: style))
+            // The text is made safe (typed, or held and read back) before the WAV goes; the
+            // bridge is this task's own, so a controller gone meanwhile loses nothing.
+            let delivery: KeyboardPendingRecordingStore.Delivery
+            if case .text(let text, let style) = outcome {
+                delivery = typed ? .typed : .hold(KeyboardHeldDictation(text: text, document: document, style: style))
+            } else {
+                delivery = .none(keep: finished.keep)
             }
-            KeyboardPendingRecordings.end(record, bridge: bridge, keep: finished.keep)
+            let settlement = KeyboardPendingRecordingStore.settle(record, delivery: delivery, bridge: bridge)
+            switch settlement {
+            case .held:
+                self?.onHeld?()
+            case .holdFailed:
+                _ = self?.onOutcome?(.failed("Couldn't keep the dictation. Kept to try again"))
+            case .typed, .kept, .discarded:
+                break
+            }
+            Self.recordTelemetry(
+                finished.telemetry(
+                    settlement: settlement,
+                    stopToField: typed ? stoppedAt.map { $0.duration(to: .now) } : nil,
+                    audioSeconds: record.seconds,
+                    droppedChunks: ledger.droppedChunks,
+                    retried: false
+                ),
+                bridge: bridge
+            )
         }
     }
 
-    /// A transcription's outcome, and whether its recording is kept for another try.
+    /// A capture that isn't transcribed: its WAV goes (with the record a checkpoint saved).
+    private func drop(_ url: URL, checkpoint: KeyboardPendingRecording?, bridge: KeyboardBridge?) {
+        if let checkpoint {
+            KeyboardPendingRecordingStore.end(checkpoint, bridge: bridge, keep: false)
+        }
+        KeyboardCaptureFiles.discard(url)
+    }
+
+    /// A transcription's outcome, whether its recording is kept for another try, and which
+    /// engine took it (for Settings' Last dictation; never text).
     struct Finished {
         let outcome: Outcome
         let keep: Bool
+        var engineID = "none"
+        var engineLabel = "No engine"
+        var selectedLabel: String?
+        var fallback: String?
+
+        /// Settings' "Last dictation" for it.
+        func telemetry(
+            settlement: KeyboardPendingRecordingStore.Settlement,
+            stopToField: Duration?,
+            audioSeconds: Double,
+            droppedChunks: Int?,
+            retried: Bool
+        ) -> KeyboardLastDictation {
+            let result: KeyboardLastDictation.Result = switch (outcome, settlement) {
+            case (.text, .typed): .typed
+            case (.text, .held): .held
+            case (.text, _): .kept
+            case (.nothingHeard, _): .nothingHeard
+            case (.blocked, _), (.failed, _): keep && settlement == .kept ? .kept : .failed
+            }
+            return KeyboardLastDictation(
+                engineID: engineID,
+                engineLabel: engineLabel,
+                selectedEngineLabel: fallback == nil ? nil : selectedLabel,
+                fallbackReason: fallback,
+                stopToFieldMs: stopToField.map { Int((KeyboardLocalDictation.seconds($0) * 1000).rounded()) },
+                audioSeconds: audioSeconds,
+                result: result,
+                retried: retried ? true : nil,
+                droppedChunks: droppedChunks
+            )
+        }
+    }
+
+    /// Writes Settings' "Last dictation" (`last-dictation.json` beside the bridge; never text).
+    static func recordTelemetry(_ entry: KeyboardLastDictation, bridge: KeyboardBridge?) {
+        KeyboardLastDictationTelemetry.record(entry, bridge: bridge)
+    }
+
+    /// The engine as Settings names it ("Cohere Nano", "Parakeet V2", "Apple Speech").
+    static func engineLabel(_ engineID: String?) -> String {
+        switch engineID {
+        case nil, "none"?: "No engine"
+        case "apple-speech"?: WarmSessionEngine.appleSpeech.displayName
+        case KeyboardCohereNano.engineID?: WarmSessionEngine.cohereNano.displayName
+        case let variant?: ParakeetModelCatalog.shortName(for: variant)
+        }
+    }
+
+    /// The engine chosen in Settings, as Settings names it.
+    static func selectedEngineLabel(_ preferences: KeyboardPreferences) -> String {
+        switch preferences.warmEngine {
+        case .parakeet: ParakeetModelCatalog.shortName(for: preferences.parakeetVariant)
+        case .appleSpeech, .cohereNano: preferences.warmEngine.displayName
+        }
     }
 
     /// How long a dictation with nothing else to take it waits for the chosen model to finish
@@ -394,7 +677,7 @@ final class KeyboardLocalDictation {
     ) async -> Finished? {
         let started = ContinuousClock.now
         var trace = Trace(selected: preferences.warmEngine)
-        let finished: Finished
+        var finished: Finished
         do {
             let raw = try await recognize(url, audioSeconds: record.seconds, preferences: preferences, trace: &trace)
             // Formatting is pure string work: off the main actor, so typing never stalls.
@@ -418,7 +701,11 @@ final class KeyboardLocalDictation {
             trace.reason = "failed"
             finished = Finished(outcome: .failed("Couldn't transcribe yet. Kept to try again"), keep: true)
         }
-        let fields: [(String, String?)] = [
+        finished.engineID = trace.engine ?? "none"
+        finished.engineLabel = engineLabel(trace.engine)
+        finished.selectedLabel = selectedEngineLabel(preferences)
+        finished.fallback = trace.fallback ?? (trace.engine == nil ? trace.reason : nil)
+        var fields: [(String, String?)] = [
             ("engine", trace.engine ?? "none"),
             ("result", trace.result),
             ("selected", trace.selected.rawValue),
@@ -434,6 +721,15 @@ final class KeyboardLocalDictation {
             ("pending", retry ? "retry" : nil),
             ("attempt", retry ? String(record.attempts) : nil),
         ]
+        if let capture = context.capture {
+            // Whether every chunk the page made reached the WAV: an incomplete capture says so.
+            fields += [
+                ("stop", capture.stop),
+                ("chunks", String(capture.chunks)),
+                ("chunksDropped", capture.droppedChunks > 0 ? String(capture.droppedChunks) : nil),
+                ("capture", capture.complete ? "complete" : "incomplete"),
+            ]
+        }
         KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("dictation:", fields + KeyboardParakeet.memory().fields))
         return finished
     }
@@ -441,8 +737,9 @@ final class KeyboardLocalDictation {
     /// The dictation's raw text: Parakeet or Cohere Nano in the keyboard when it's the engine and
     /// can take this recording, else Apple Speech. Empty text from the chosen model is silence
     /// (no engine returned empty text for any of the bench's 542 speech clips), never a reason to
-    /// ask Apple Speech again. When the chosen model is still loading and Apple Speech's model
-    /// isn't installed, it waits for the load rather than lose the recording.
+    /// ask Apple Speech again. When the chosen model is still loading (or queued behind the typing
+    /// model's load) and Apple Speech's model isn't installed, it waits for the load rather than
+    /// lose the recording.
     @available(iOS 26.0, *)
     static func recognize(_ url: URL, audioSeconds: Double, preferences: KeyboardPreferences, trace: inout Trace) async throws -> String {
         switch preferences.warmEngine {
@@ -496,6 +793,7 @@ final class KeyboardLocalDictation {
         retainedBridge = nil
         isCommitted = false
         isFinishing = false
+        resetLivePreview()
         phase = .idle
     }
 
@@ -505,12 +803,16 @@ final class KeyboardLocalDictation {
         stopFallback?.cancel()
         stopFallback = nil
         retainedThroughFlush = nil
-        retainedBridge = nil
         durationLimit?.cancel()
         durationLimit = nil
         if phase == .arming || phase == .starting || phase == .recording {
             capture?.stop()
         }
+        if let checkpoint = checkpointRecord {
+            KeyboardPendingRecordingStore.end(checkpoint, bridge: heldDictationBridge() ?? retainedBridge, keep: false)
+            checkpointRecord = nil
+        }
+        retainedBridge = nil
         if let pcm {
             pcm.close()
             KeyboardCaptureFiles.discard(pcm.url)
@@ -518,6 +820,7 @@ final class KeyboardLocalDictation {
         pcm = nil
         isCommitted = false
         isFinishing = false
+        resetLivePreview()
         phase = .idle
     }
 
@@ -531,120 +834,95 @@ extension Logger {
     static let keyboard = Logger(subsystem: "Afterword.Keyboard", category: "dictation")
 }
 
-/// What a dictation's diagnostics line says beside its engine: how loud the capture got, and the
-/// typing model's state as it finished (never text).
+/// What a dictation's diagnostics line says beside its engine: how loud the capture got, the
+/// typing model's state as it finished, and whether the capture was complete (never text).
 struct KeyboardTranscriptionContext: Sendable {
+    /// How the capture ended, from `KeyboardCaptureChunkLedger`.
+    struct Capture: Sendable {
+        /// "page" (its "stopped"), "fallback", "hide", or "process ended".
+        let stop: String
+        let chunks: Int
+        let droppedChunks: Int
+        /// The page confirmed its end and no chunk was lost.
+        let complete: Bool
+    }
+
     /// The loudest sample in dBFS ("-23"), nil when unknown (a retried recording).
     let peakDBFS: String?
     let typingState: String
     /// Seconds from Stop until the page handed over its last buffer, nil when unknown.
     let flush: Double?
+    /// Nil for a retried recording.
+    let capture: Capture?
 
-    init(peak: Float?, typingState: String, flush: Double? = nil) {
+    init(peak: Float?, typingState: String, flush: Double? = nil, capture: Capture? = nil) {
         peakDBFS = peak.map { String(format: "%.0f", 20 * log10(max($0, 0.000_01))) }
         self.typingState = typingState
         self.flush = flush
+        self.capture = capture
     }
 }
 
-/// The keyboard's one `KeyboardPendingRecording`: saved as each dictation starts transcribing,
-/// forgotten (and its WAV deleted) once its text is delivered or nothing was heard, and kept when
-/// no engine could transcribe it, for the next keyboard to transcribe (`retry`). Its record lives
-/// in the App Group bridge; its WAV in this extension's temporary folder.
+/// The App's side of `KeyboardPendingRecordingStore`: its diagnostics log, and retries that
+/// transcribe with the keyboard's engines.
 @MainActor
 enum KeyboardPendingRecordings {
-    /// Recordings being transcribed in this process now (a dictation, or a retry).
-    private static var inFlight: Set<String> = []
-
-    static func fileURL(for record: KeyboardPendingRecording) -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent(record.fileName)
+    /// Points the store's `pending:` lines at the keyboard's diagnostics log.
+    static func installLog() {
+        KeyboardPendingRecordingStore.log = { action, record in
+            KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("pending:", [
+                "action": action,
+                "id": String(record.id.prefix(8)),
+                "attempts": String(record.attempts),
+                "reported": record.reported ? "true" : "false",
+                "audio": KeyboardDiagnosticsLine.seconds(record.seconds, places: 1),
+                "age": KeyboardDiagnosticsLine.seconds(Date().timeIntervalSince1970 - record.recordedAt, places: 0),
+            ]))
+        }
     }
 
-    /// A dictation starts transcribing: its record takes the place of any older one, whose WAV
-    /// goes unless it's being transcribed now.
-    static func begin(_ record: KeyboardPendingRecording, bridge: KeyboardBridge?) {
-        inFlight.insert(record.id)
-        guard let bridge else { return }
-        if let older = bridge.pendingRecording, older.id != record.id, !inFlight.contains(older.id) {
-            KeyboardCaptureFiles.discard(fileURL(for: older))
-            log("replaced", older)
-        }
-        bridge.setPendingRecording(record)
-    }
-
-    /// Its transcription ended. Kept: the record stays (marked as reported) for the next keyboard.
-    /// Otherwise (delivered, nothing heard, cancelled, or replaced by a newer one) the WAV and its
-    /// record go.
-    static func end(_ record: KeyboardPendingRecording, bridge: KeyboardBridge?, keep: Bool) {
-        inFlight.remove(record.id)
-        if keep, let bridge, bridge.pendingRecording?.id == record.id {
-            var kept = record
-            kept.reported = true
-            if kept.disposition() == .retry {
-                bridge.setPendingRecording(kept)
-                log("kept", kept)
-                return
-            }
-        }
-        KeyboardCaptureFiles.discard(fileURL(for: record))
-        if bridge?.clearPendingRecording(id: record.id) == true, keep { log("discarded", record) }
-    }
-
-    /// As a keyboard loads, before the capture-file sweep: the pending recording's WAV is kept from
-    /// the sweep, or deleted with its record when it's expired, tried too often, or gone.
-    static func protectFromSweep(bridge: KeyboardBridge?) {
-        guard let bridge, let record = bridge.pendingRecording, !inFlight.contains(record.id) else { return }
-        let url = fileURL(for: record)
-        if record.disposition() == .discard || !FileManager.default.fileExists(atPath: url.path) {
-            KeyboardCaptureFiles.discard(url)
-            bridge.clearPendingRecording(id: record.id)
-            log("discarded", record)
-        } else {
-            KeyboardCaptureFiles.protect(url)
-        }
+    /// The finished transcription a retry settles with, for its Last dictation line.
+    @MainActor
+    private final class Box {
+        var finished: KeyboardLocalDictation.Finished?
+        var record: KeyboardPendingRecording?
     }
 
     /// Transcribes the recording an earlier keyboard left, when there is one and it isn't under
-    /// way already. `deliver` gets its text, its style, and the field it may type itself into
-    /// (nil: offer it as Paste dictation, `KeyboardPendingRecording.insertDocument`).
+    /// way already. Its text is held durably before its WAV goes, whether or not the controller
+    /// that asked is still there; `settled` (held weakly by the caller) hears how it ended.
+    /// Returns whether a retry started.
     @available(iOS 26.0, *)
+    @discardableResult
     static func retry(
         bridge: KeyboardBridge?,
         preferences: KeyboardPreferences,
         typingState: String,
-        deliver: @escaping @MainActor (String, DictationStyle, UUID?) -> Void
-    ) {
-        guard let bridge, let found = bridge.pendingRecording, !inFlight.contains(found.id) else { return }
-        let url = fileURL(for: found)
-        guard found.disposition() == .retry, FileManager.default.fileExists(atPath: url.path) else {
-            return protectFromSweep(bridge: bridge)
-        }
-        let insertInto = found.insertDocument()
-        var record = found
-        // Counted before it starts, so a recording that ends the keyboard can't do so forever.
-        record.attempts += 1
-        bridge.setPendingRecording(record)
-        inFlight.insert(record.id)
-        KeyboardCaptureFiles.protect(url)
-        log("retrying", record)
+        settled: @escaping @MainActor (KeyboardPendingRecordingStore.Settlement) -> Void
+    ) -> Bool {
         let context = KeyboardTranscriptionContext(peak: nil, typingState: typingState)
-        Task { @MainActor in
-            let finished = await KeyboardLocalDictation.transcribe(url, record: record, preferences: preferences, context: context, retry: true)
-            if case .text(let text, let style)? = finished?.outcome {
-                deliver(text, style, insertInto)
+        let box = Box()
+        let task = KeyboardPendingRecordingStore.retry(
+            bridge: bridge,
+            transcribe: { url, record in
+                guard let finished = await KeyboardLocalDictation.transcribe(
+                    url, record: record, preferences: preferences, context: context, retry: true
+                ) else { return nil }
+                box.finished = finished
+                box.record = record
+                let text: String? = if case .text(let text, _) = finished.outcome { text } else { nil }
+                return KeyboardPendingRecordingStore.RetryTranscription(text: text, style: record.style, keep: finished.keep)
+            },
+            settled: { settlement in
+                if let finished = box.finished, let record = box.record {
+                    KeyboardLocalDictation.recordTelemetry(
+                        finished.telemetry(settlement: settlement, stopToField: nil, audioSeconds: record.seconds, droppedChunks: nil, retried: true),
+                        bridge: bridge
+                    )
+                }
+                settled(settlement)
             }
-            end(record, bridge: bridge, keep: finished?.keep ?? false)
-        }
-    }
-
-    private static func log(_ action: String, _ record: KeyboardPendingRecording) {
-        KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("pending:", [
-            "action": action,
-            "id": String(record.id.prefix(8)),
-            "attempts": String(record.attempts),
-            "reported": record.reported ? "true" : "false",
-            "audio": KeyboardDiagnosticsLine.seconds(record.seconds, places: 1),
-            "age": KeyboardDiagnosticsLine.seconds(Date().timeIntervalSince1970 - record.recordedAt, places: 0),
-        ]))
+        )
+        return task != nil
     }
 }

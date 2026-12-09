@@ -1,0 +1,747 @@
+import AVFAudio
+import AfterwordCore
+@testable import AfterwordKeyboardKit
+import Foundation
+import JavaScriptCore
+import Testing
+import UIKit
+
+/// A bridge in its own temporary folder, removed when the test ends.
+private func makeBridge() throws -> (bridge: KeyboardBridge, directory: URL) {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("reliability-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    return (KeyboardBridge(directory: directory.appendingPathComponent("KeyboardBridge", isDirectory: true)), directory)
+}
+
+// MARK: - P1: warm-session Paste offer
+
+@MainActor
+@Suite("Dictation Delivery")
+struct DictationDeliveryTests {
+    @Test("A result offered after a field switch stays offered across polls, then pastes exactly once and clears")
+    func offerSurvivesPolls() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let started = UUID()
+        let elsewhere = UUID()
+        let result = KeyboardResult(jobID: "job-1", text: "Ship it today.", style: .clean, source: .warmSession, document: started)
+        bridge.publishResult(result)
+
+        let buffer = KeyboardTextBuffer(text: "Done.")
+        let host = AfterwordKeyboardHost(buffer: buffer, model: KeyboardDictationModel())
+        let delivery = KeyboardDictationDelivery()
+        var inserted: [String] = []
+        let insert: (String, DictationStyle?) -> Void = { text, style in
+            inserted.append(text)
+            host.insertDictation(text, style: style)
+        }
+
+        // The warm dictation finishes while the keyboard shows in another field: offered.
+        var context = KeyboardDictationDelivery.Context(
+            isShown: true, currentDocument: elsewhere, warmJobID: "job-1", warmJobDocument: started
+        )
+        let first = delivery.poll(bridge: bridge, context: context, insert: insert)
+        #expect(first.finishedJobID == "job-1")
+        #expect(delivery.offer?.text == "Ship it today.")
+        #expect(inserted.isEmpty)
+
+        // The controller settles its job; two more polls (the 50 ms timer) keep the offer and
+        // never consume the result unseen.
+        context.warmJobID = nil
+        context.warmJobDocument = nil
+        for _ in 0..<2 {
+            let report = delivery.poll(bridge: bridge, context: context, insert: insert)
+            #expect(report.finishedJobID == nil)
+            #expect(delivery.offer?.id == result.id)
+        }
+        #expect(inserted.isEmpty)
+        #expect(!bridge.isResultClaimed(result.id))
+        #expect(bridge.pendingResult() != nil)
+
+        // Paste: in once, then gone everywhere.
+        #expect(delivery.paste(bridge: bridge, insert: insert))
+        #expect(inserted == ["Ship it today."])
+        #expect(buffer.text == "Done. Ship it today.")
+        #expect(delivery.offer == nil)
+        #expect(bridge.isResultClaimed(result.id))
+        #expect(!delivery.paste(bridge: bridge, insert: insert))
+        delivery.poll(bridge: bridge, context: context, insert: insert)
+        #expect(delivery.offer == nil)
+        #expect(inserted.count == 1)
+    }
+
+    @Test("A result for the field the keyboard is in types itself in once; a cancelled job's is consumed unseen")
+    func autoInsertAndCancel() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let field = UUID()
+        let delivery = KeyboardDictationDelivery()
+        var inserted: [String] = []
+        let insert: (String, DictationStyle?) -> Void = { text, _ in inserted.append(text) }
+
+        bridge.publishResult(KeyboardResult(jobID: "job-a", text: "Here.", style: .clean, source: .warmSession, document: field))
+        let context = KeyboardDictationDelivery.Context(isShown: true, currentDocument: field, warmJobID: "job-a", warmJobDocument: field)
+        #expect(delivery.poll(bridge: bridge, context: context, insert: insert).insertedIDs.count == 1)
+        delivery.poll(bridge: bridge, context: context, insert: insert)
+        #expect(inserted == ["Here."])
+        #expect(delivery.offer == nil)
+
+        delivery.cancel(jobID: "job-b")
+        let late = KeyboardResult(jobID: "job-b", text: "Never mind.", style: .clean, source: .warmSession, document: field)
+        bridge.publishResult(late)
+        delivery.poll(bridge: bridge, context: KeyboardDictationDelivery.Context(isShown: true, currentDocument: field), insert: insert)
+        #expect(inserted == ["Here."])
+        #expect(delivery.offer == nil)
+        #expect(bridge.isResultClaimed(late.id))
+    }
+
+    @Test("Dismissing the offer drops it for good; a held dictation pastes once")
+    func dismissAndHeld() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let delivery = KeyboardDictationDelivery()
+        var inserted: [String] = []
+        let insert: (String, DictationStyle?) -> Void = { text, _ in inserted.append(text) }
+        let context = KeyboardDictationDelivery.Context(isShown: true, currentDocument: UUID())
+
+        let result = KeyboardResult(jobID: "other", text: "From elsewhere.", style: .clean, source: .warmSession)
+        bridge.publishResult(result)
+        delivery.poll(bridge: bridge, context: context, insert: insert)
+        #expect(delivery.offer?.held == false)
+        delivery.dismiss(bridge: bridge)
+        #expect(delivery.offer == nil)
+        delivery.poll(bridge: bridge, context: context, insert: insert)
+        #expect(delivery.offer == nil)
+        #expect(bridge.isResultClaimed(result.id))
+
+        let held = KeyboardHeldDictation(text: "Held text.", document: UUID(), style: .clean)
+        bridge.setHeldDictation(held)
+        delivery.poll(bridge: bridge, context: context, insert: insert)
+        delivery.poll(bridge: bridge, context: context, insert: insert)
+        #expect(delivery.offer == KeyboardDictationDelivery.Offer(id: held.id, text: held.text, held: true, style: .clean))
+        #expect(delivery.paste(bridge: bridge, insert: insert))
+        #expect(bridge.heldDictation == nil)
+        #expect(!delivery.paste(bridge: bridge, insert: insert))
+        #expect(inserted == ["Held text."])
+    }
+
+    @Test("The strip keeps Paste (with ✕) and Retry (with ✕) up until acted on")
+    func stripNotices() {
+        let model = KeyboardDictationModel()
+        model.hasFullAccess = true
+        let keyboard = FullKeyboardView(model: model, target: KeyboardTextBuffer())
+        var dismissedOffer = 0
+        var dismissedSaved = 0
+        model.onDismissOfferedDictation = {
+            dismissedOffer += 1
+            model.offeredDictation = nil
+        }
+        model.onDismissSavedRecording = {
+            dismissedSaved += 1
+            model.savedRecording = nil
+        }
+
+        model.offeredDictation = "Ship it."
+        model.savedRecording = KeyboardSavedRecording(id: "r1", seconds: 12.4, isRetrying: false)
+        #expect(keyboard.stoppedNotice?.button == "Paste")
+        #expect(keyboard.stoppedNotice?.dismissible == true)
+        // Paste comes first; its ✕ puts away only the offer.
+        keyboard.dismissStripNotice()
+        #expect(dismissedOffer == 1 && dismissedSaved == 0)
+        #expect(keyboard.stoppedNotice == nil)
+
+        let notice = keyboard.savedRecordingNotice
+        #expect(notice?.button == "Retry")
+        #expect(notice?.dismissible == true)
+        #expect(notice?.detail.contains("12 s") == true)
+        model.savedRecording?.isRetrying = true
+        #expect(keyboard.savedRecordingNotice?.button == "")
+        #expect(keyboard.savedRecordingNotice?.dismissible == false)
+        model.savedRecording?.isRetrying = false
+        keyboard.dismissStripNotice()
+        #expect(dismissedSaved == 1)
+        #expect(keyboard.savedRecordingNotice == nil)
+
+        // Without Full Access neither shows.
+        model.hasFullAccess = false
+        model.offeredDictation = "x"
+        model.savedRecording = KeyboardSavedRecording(id: "r2", seconds: 1, isRetrying: false)
+        #expect(keyboard.stoppedNotice == nil && keyboard.savedRecordingNotice == nil)
+    }
+}
+
+// MARK: - P1: pending-recording retry never deletes unsaved text
+
+/// Opens when the test says so (a recognizer still working).
+@MainActor
+private final class Gate {
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var isOpen = false
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        waiters.forEach { $0.resume() }
+        waiters = []
+    }
+}
+
+/// Stands in for the keyboard's controller, which only hears about a settled retry.
+@MainActor
+private final class FakeController {
+    var settled: [KeyboardPendingRecordingStore.Settlement] = []
+}
+
+@MainActor
+@Suite("Pending Recording Durability")
+struct PendingRecordingDurabilityTests {
+    private func makeRecording(in directory: URL, bridge: KeyboardBridge) throws -> (KeyboardPendingRecording, URL) {
+        let audio = directory.appendingPathComponent("audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+        let url = KeyboardCaptureFiles.makeURL(in: audio)
+        try Data(repeating: 1, count: 4096).write(to: url)
+        let record = KeyboardPendingRecording(fileName: url.lastPathComponent, document: UUID(), style: .clean, seconds: 4, reported: true)
+        bridge.setPendingRecording(record)
+        return (record, url)
+    }
+
+    @Test("A controller released before recognition finishes: the text is held on disk before the WAV goes")
+    func controllerReleasedMidRetry() async throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (record, wav) = try makeRecording(in: directory, bridge: bridge)
+        let audio = wav.deletingLastPathComponent()
+
+        let gate = Gate()
+        var controller: FakeController? = FakeController()
+        weak let released = controller
+        var heldWhenWAVWent: KeyboardHeldDictation?
+        let started = KeyboardPendingRecordingStore.retry(
+            bridge: bridge,
+            directory: audio,
+            transcribe: { _, retried in
+                #expect(retried.attempts == record.attempts + 1)
+                await gate.wait()
+                return .init(text: "Recovered words.", style: .clean, keep: false)
+            },
+            settled: { [weak controller] settlement in controller?.settled.append(settlement) },
+            discard: { url in
+                heldWhenWAVWent = bridge.heldDictation
+                KeyboardCaptureFiles.discard(url)
+            }
+        )
+        let task = try #require(started)
+        #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio)?.isRetrying == true)
+
+        // The keyboard hides and its controller goes while the recognizer still works.
+        controller = nil
+        #expect(released == nil)
+        gate.open()
+        let settlement = await task.value
+
+        #expect(settlement == .held)
+        #expect(heldWhenWAVWent?.text == "Recovered words.")
+        #expect(bridge.heldDictation?.text == "Recovered words.")
+        // Reported earlier: never typed by itself, only offered.
+        #expect(bridge.heldDictation?.document == nil)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
+        #expect(bridge.pendingRecording == nil)
+        #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio) == nil)
+    }
+
+    @Test("A hold that can't be confirmed on disk keeps the WAV and its record")
+    func holdFailureKeepsAudio() async throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (record, wav) = try makeRecording(in: directory, bridge: bridge)
+        let audio = wav.deletingLastPathComponent()
+        var discarded: [URL] = []
+
+        let started = KeyboardPendingRecordingStore.retry(
+            bridge: bridge,
+            directory: audio,
+            transcribe: { _, _ in
+                // The App Group refuses the held dictation's file (a folder sits in its place).
+                let blocker = bridge.directory.appendingPathComponent("held-dictation.json", isDirectory: true)
+                try? FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+                try? Data([1]).write(to: blocker.appendingPathComponent("x"))
+                return .init(text: "Words that must not be lost.", style: .clean, keep: false)
+            },
+            discard: { discarded.append($0) }
+        )
+        let task = try #require(started)
+        let settlement = await task.value
+
+        #expect(settlement == .holdFailed)
+        #expect(discarded.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: wav.path))
+        #expect(bridge.heldDictation == nil)
+        #expect(bridge.pendingRecording?.id == record.id)
+        #expect(bridge.pendingRecording?.attempts == record.attempts + 1)
+        // Offered for another try in the strip.
+        #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio)?.isRetrying == false)
+        KeyboardCaptureFiles.discard(wav)
+    }
+
+    @Test("A dictation settles by its text: typed or held reclaim the WAV, none keeps it for a retry")
+    func settleDeliveries() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let (typedRecord, typedWAV) = try makeRecording(in: directory, bridge: bridge)
+        let audio = typedWAV.deletingLastPathComponent()
+        KeyboardPendingRecordingStore.begin(typedRecord, bridge: bridge, directory: audio)
+        #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio) == nil)
+        #expect(KeyboardPendingRecordingStore.settle(typedRecord, delivery: .typed, bridge: bridge, directory: audio) == .typed)
+        #expect(!FileManager.default.fileExists(atPath: typedWAV.path))
+        #expect(bridge.pendingRecording == nil)
+
+        let (keptRecord, keptWAV) = try makeRecording(in: directory, bridge: bridge)
+        KeyboardPendingRecordingStore.begin(keptRecord, bridge: bridge, directory: audio)
+        #expect(KeyboardPendingRecordingStore.settle(keptRecord, delivery: .none(keep: true), bridge: bridge, directory: audio) == .kept)
+        #expect(FileManager.default.fileExists(atPath: keptWAV.path))
+        #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio)?.id == keptRecord.id)
+
+        // The strip's ✕ deletes it unheard.
+        KeyboardPendingRecordingStore.discardSaved(id: keptRecord.id, bridge: bridge, directory: audio)
+        #expect(!FileManager.default.fileExists(atPath: keptWAV.path))
+        #expect(bridge.pendingRecording == nil)
+    }
+
+    @Test("A recording checkpointed as the keyboard hid survives the next keyboard's sweep")
+    func checkpointSurvivesSweep() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let audio = directory.appendingPathComponent("audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+        let wav = KeyboardCaptureFiles.makeURL(in: audio)
+        let orphan = KeyboardCaptureFiles.makeURL(in: audio)
+        try Data(repeating: 2, count: 512).write(to: wav)
+        try Data(repeating: 3, count: 512).write(to: orphan)
+        // What the checkpoint saved before iOS ended the keyboard (a new process: nothing in flight).
+        bridge.setPendingRecording(KeyboardPendingRecording(fileName: wav.lastPathComponent, document: UUID(), style: .clean, seconds: 6))
+
+        KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge, directory: audio)
+        KeyboardCaptureFiles.sweepStale(in: audio)
+        #expect(FileManager.default.fileExists(atPath: wav.path))
+        #expect(!FileManager.default.fileExists(atPath: orphan.path))
+        KeyboardCaptureFiles.discard(wav)
+    }
+}
+
+// MARK: - P2: a WAV the keyboard never closed
+
+@Suite("Keyboard WAV Repair")
+struct KeyboardWAVRepairTests {
+    private func writeWAV(to url: URL, frames: Int, close: Bool) throws -> AVAudioFile? {
+        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true))
+        let file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true)
+        let chunk = 1600
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(chunk)))
+        buffer.frameLength = AVAudioFrameCount(chunk)
+        let samples = try #require(buffer.int16ChannelData?[0])
+        for i in 0..<chunk { samples[i] = Int16(sin(Double(i) / 8) * 8000) }
+        for _ in 0..<(frames / chunk) { try file.write(from: buffer) }
+        return close ? nil : file
+    }
+
+    private func dataSizeOffset(_ url: URL) throws -> Int {
+        let bytes = try Data(contentsOf: url)
+        let range = try #require(bytes.range(of: Data("data".utf8)))
+        return range.lowerBound + 4
+    }
+
+    @Test("A header with no sizes is mended to every sample on disk; a finished WAV is left alone")
+    func mendsZeroedHeader() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("wav-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("finished.wav")
+        _ = try writeWAV(to: url, frames: 16_000, close: true)
+        #expect(try AVAudioFile(forReading: url).length == 16_000)
+        #expect(!KeyboardWAVRepair.repairIfNeeded(url))
+
+        for unfilled in [UInt32(0), UInt32.max] {
+            let broken = directory.appendingPathComponent("broken-\(unfilled).wav")
+            try FileManager.default.copyItem(at: url, to: broken)
+            var bytes = try Data(contentsOf: broken)
+            let offset = try dataSizeOffset(broken)
+            withUnsafeBytes(of: unfilled.littleEndian) { bytes.replaceSubrange(offset..<offset + 4, with: $0) }
+            withUnsafeBytes(of: unfilled.littleEndian) { bytes.replaceSubrange(4..<8, with: $0) }
+            try bytes.write(to: broken)
+            #expect(KeyboardWAVRepair.repairIfNeeded(broken))
+            #expect(try AVAudioFile(forReading: broken).length == 16_000)
+            #expect(!KeyboardWAVRepair.repairIfNeeded(broken))
+        }
+    }
+
+    @Test("A WAV still being written (as a killed keyboard leaves it) reads back after repair")
+    func readsUnclosedSnapshot() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("wav-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("live.wav")
+        var open = try writeWAV(to: url, frames: 32_000, close: false)
+        #expect(open != nil)
+        // The file as it is on disk while still open: what iOS ending the keyboard leaves.
+        let snapshot = directory.appendingPathComponent("snapshot.wav")
+        try FileManager.default.copyItem(at: url, to: snapshot)
+        open = nil
+        KeyboardWAVRepair.repairIfNeeded(snapshot)
+        let frames = try AVAudioFile(forReading: snapshot).length
+        #expect(frames > 0)
+        #expect(frames <= 32_000)
+    }
+}
+
+// MARK: - P2: capture chunks with delayed acknowledgements
+
+/// The page's real queue script in a JavaScript context: posts record their `seq`.
+@MainActor
+private final class PageQueue {
+    let context: JSContext
+
+    init(maxUnacked: Int = KeyboardCaptureChunkQueue.maxUnackedChunks, maxPending: Int = KeyboardCaptureChunkQueue.maxPendingChunks) throws {
+        context = try #require(JSContext())
+        context.evaluateScript(KeyboardCaptureChunkQueue.script)
+        context.evaluateScript("""
+        var posted = [];
+        var drained = 0;
+        var q = makeAfterwordChunkQueue((m) => posted.push(m.seq), \(maxUnacked), \(maxPending));
+        """)
+        #expect(context.exception == nil)
+    }
+
+    func push(_ sequence: Int) { context.evaluateScript("q.push({ type: 'pcm', seq: \(sequence) })") }
+    func ack() { context.evaluateScript("q.ack()") }
+    func drain() { context.evaluateScript("q.drain(() => { drained++; })") }
+    func flushAll() { context.evaluateScript("q.flushAll()") }
+    func number(_ script: String) -> Int { Int(context.evaluateScript(script).toInt32()) }
+    var posted: [Int] { (context.objectForKeyedSubscript("posted").toArray() ?? []).compactMap { ($0 as? NSNumber)?.intValue } }
+    var drained: Int { number("drained") }
+    var dropped: Int { number("q.dropped()") }
+    var pending: Int { number("q.pendingCount()") }
+}
+
+@MainActor
+@Suite("Capture Chunk Queue")
+struct CaptureChunkQueueTests {
+    @Test("48 chunks with every acknowledgement held until Done: none lost, in order, capture complete")
+    func delayedAcksLoseNothing() throws {
+        let page = try PageQueue()
+        for sequence in 1...48 { page.push(sequence) }
+        // The keyboard is busy: only the window went out; 17–48 wait in the page.
+        #expect(page.posted == Array(1...16))
+        #expect(page.pending == 32)
+
+        // Done: the page drains at the keyboard's pace as acknowledgements finally arrive.
+        page.drain()
+        #expect(page.drained == 0)
+        var acks = 0
+        while page.posted.count < 48, acks < 200 {
+            page.ack()
+            acks += 1
+        }
+        #expect(page.posted == Array(1...48))
+        #expect(page.drained == 1)
+        #expect(page.dropped == 0)
+        #expect(page.context.exception == nil)
+
+        var ledger = KeyboardCaptureChunkLedger()
+        for sequence in page.posted {
+            let accepted = ledger.accept(sequence: sequence)
+            #expect(accepted)
+        }
+        ledger.stopped(lastSequence: 48, dropped: page.dropped)
+        #expect(ledger.received == 48)
+        #expect(ledger.droppedChunks == 0)
+        #expect(ledger.isComplete)
+    }
+
+    @Test("Over the page's cap the drops are counted and the capture is marked incomplete")
+    func overCapMarksIncomplete() throws {
+        let page = try PageQueue(maxUnacked: 16, maxPending: 8)
+        for sequence in 1...48 { page.push(sequence) }
+        #expect(page.dropped == 24)
+        page.drain()
+        while page.pending > 0 { page.ack() }
+        #expect(page.posted == Array(1...16) + Array(41...48))
+
+        var ledger = KeyboardCaptureChunkLedger()
+        for sequence in page.posted { _ = ledger.accept(sequence: sequence) }
+        ledger.stopped(lastSequence: 48, dropped: page.dropped)
+        #expect(ledger.skipped == 24)
+        #expect(ledger.droppedChunks == 24)
+        #expect(!ledger.isComplete)
+    }
+
+    @Test("A keyboard that stops acknowledging still gets every chunk; several stops all finish")
+    func flushAllAndManyWaiters() throws {
+        let page = try PageQueue()
+        for sequence in 1...40 { page.push(sequence) }
+        page.drain()
+        page.drain()
+        #expect(page.drained == 0)
+        page.flushAll()
+        #expect(page.posted == Array(1...40))
+        #expect(page.drained == 2)
+        #expect(page.dropped == 0)
+    }
+
+    @Test("The ledger never writes a chunk twice, and counts a gap and a missing tail once")
+    func ledgerGapsAndTail() {
+        var ledger = KeyboardCaptureChunkLedger()
+        let accepted = [1, 2, 2, 5].map { ledger.accept(sequence: $0) }
+        #expect(accepted == [true, true, false, true])
+        #expect(ledger.duplicates == 1)
+        #expect(ledger.skipped == 2)
+        #expect(!ledger.stopConfirmed)
+        ledger.stopped(lastSequence: 7, dropped: 2)
+        #expect(ledger.missingTail == 2)
+        #expect(ledger.droppedChunks == 4)
+        #expect(!ledger.isComplete)
+
+        // A new "started" numbers from 1 again without losing what was counted.
+        ledger.restart()
+        let first = ledger.accept(sequence: 1)
+        #expect(first)
+        #expect(ledger.droppedChunks == 2)
+        #expect(!ledger.stopConfirmed)
+    }
+}
+
+// MARK: - P1: dictionary terms mid-sentence
+
+@MainActor
+@Suite("Dictation Protected Terms")
+struct DictationProtectedTermsTests {
+    @Test("Personal dictionary terms that are also words keep their capital mid-sentence; ordinary words don't")
+    func dictionaryTermsKeepCapital() {
+        let terms = ["Linear", "Slack", "Stripe", "Cursor", "Swift", "Apple"]
+        for term in terms {
+            let buffer = KeyboardTextBuffer(text: "Let's file it in ")
+            let host = AfterwordKeyboardHost(buffer: buffer, model: KeyboardDictationModel())
+            // Every lowercase form counts as a dictionary word ("linear", "slack"...).
+            host.dictationWordCheck = { _ in true }
+            host.dictationProtectedTerms = { terms }
+            host.insertDictation(term)
+            #expect(buffer.text == "Let's file it in \(term)")
+        }
+
+        let buffer = KeyboardTextBuffer(text: "We stayed in ")
+        let host = AfterwordKeyboardHost(buffer: buffer, model: KeyboardDictationModel())
+        host.dictationWordCheck = { _ in true }
+        host.dictationProtectedTerms = { terms }
+        host.insertDictation("Because it rained.")
+        #expect(buffer.text == "We stayed in because it rained.")
+    }
+
+    @Test("By default the host reads the personal dictionary from the keyboard's preferences")
+    func readsPersonalDictionary() {
+        let saved = KeyboardKitPreferences.override
+        defer { KeyboardKitPreferences.override = saved }
+        var preferences = KeyboardPreferences.default
+        preferences.vocabulary = DictationVocabulary(terms: ["Linear"])
+        KeyboardKitPreferences.override = preferences
+
+        let buffer = KeyboardTextBuffer(text: "Let's file it in ")
+        let host = AfterwordKeyboardHost(buffer: buffer, model: KeyboardDictationModel())
+        host.dictationWordCheck = { _ in true }
+        host.insertDictation("Linear")
+        #expect(buffer.text == "Let's file it in Linear")
+
+        let plain = KeyboardTextBuffer(text: "Let's file it in ")
+        let other = AfterwordKeyboardHost(buffer: plain, model: KeyboardDictationModel())
+        other.dictationWordCheck = { _ in true }
+        other.insertDictation("Because")
+        #expect(plain.text == "Let's file it in because")
+    }
+}
+
+// MARK: - UX: Last dictation
+
+@Suite("Last Dictation Telemetry")
+struct LastDictationTelemetryTests {
+    @Test("Records engine, fallback and latency beside the bridge, owner-only, never text")
+    func roundTrip() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let entry = KeyboardLastDictation(
+            engineID: "cohere-nano", engineLabel: "Cohere Nano", stopToFieldMs: 280, audioSeconds: 4.2, result: .typed, droppedChunks: 0
+        )
+        #expect(KeyboardLastDictationTelemetry.record(entry, bridge: bridge))
+        #expect(KeyboardLastDictationTelemetry.read(bridge: bridge) == entry)
+        let url = KeyboardLastDictationTelemetry.url(in: bridge.directory)
+        let json = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        #expect(Set(json.keys).isSubset(of: [
+            "engineID", "engineLabel", "selectedEngineLabel", "fallbackReason", "stopToFieldMs",
+            "audioSeconds", "result", "retried", "droppedChunks", "at",
+        ]))
+        let permissions = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+        #expect(permissions == 0o600)
+        #expect(KeyboardLastDictationTelemetry.read(bridge: nil) == nil)
+    }
+
+    @Test("One plain line for Settings")
+    func summaries() {
+        #expect(KeyboardLastDictation(engineID: "cohere-nano", engineLabel: "Cohere Nano", stopToFieldMs: 280, result: .typed).summary
+            == "Cohere Nano · 280 ms")
+        #expect(KeyboardLastDictation(
+            engineID: "apple-speech", engineLabel: "Apple Speech", selectedEngineLabel: "Cohere Nano",
+            fallbackReason: "longer than 35 s", stopToFieldMs: 900, result: .typed
+        ).summary == "Apple Speech · recording exceeded 35 s")
+        #expect(KeyboardLastDictation(
+            engineID: "apple-speech", engineLabel: "Apple Speech", selectedEngineLabel: "Parakeet V2",
+            fallbackReason: "still loading", result: .held
+        ).summary == "Apple Speech · Parakeet V2 still loading")
+        #expect(KeyboardLastDictation(engineID: "none", engineLabel: "No engine", fallbackReason: "short of memory", result: .kept).summary
+            == "No engine · short of memory · kept to try again")
+        #expect(KeyboardLastDictation(engineID: "cohere-nano", engineLabel: "Cohere Nano", stopToFieldMs: 1340, result: .typed, droppedChunks: 3).summary
+            == "Cohere Nano · 1.3 s · audio incomplete")
+        #expect(KeyboardLastDictation(engineID: "cohere-nano", engineLabel: "Cohere Nano", result: .held, retried: true).summary
+            == "Cohere Nano · retried")
+    }
+}
+
+// MARK: - Readiness and the speech model's queued load
+
+@Suite("Keyboard Dictation Readiness")
+struct KeyboardDictationReadinessTests {
+    @Test("A local engine makes the keyboard ready before Apple Speech's check; afterwards either suffices")
+    func readiness() {
+        #expect(KeyboardDictationReadiness.isReadyBeforeAppleSpeechCheck(localEngineCanTake: true))
+        #expect(!KeyboardDictationReadiness.isReadyBeforeAppleSpeechCheck(localEngineCanTake: false))
+        #expect(KeyboardDictationReadiness.isReady(appleSpeechInstalled: false, localEngineCanTake: true))
+        #expect(KeyboardDictationReadiness.isReady(appleSpeechInstalled: true, localEngineCanTake: false))
+        #expect(!KeyboardDictationReadiness.isReady(appleSpeechInstalled: false, localEngineCanTake: false))
+    }
+
+    @Test("A model queued behind the typing model's load reads as still loading, and a dictation may wait for it")
+    func queuedReadsAsLoading() {
+        #expect(KeyboardSpeechModelLoad.queued.unavailableReason == KeyboardSpeechModelLoad.stillLoading)
+        #expect(KeyboardSpeechModelLoad.queued.isPending)
+        #expect(KeyboardSpeechModelLoad.loading.unavailableReason == "still loading")
+        #expect(KeyboardSpeechModelLoad.loading.isPending)
+        #expect(KeyboardSpeechModelLoad.notLoaded.unavailableReason == "not loaded")
+        #expect(!KeyboardSpeechModelLoad.notLoaded.isPending)
+        #expect(KeyboardSpeechModelLoad.unavailable("memory warning").unavailableReason == "memory warning")
+        #expect(KeyboardSpeechModelLoad.loaded.unavailableReason == nil)
+        #expect(!KeyboardSpeechModelLoad.loaded.isPending)
+    }
+}
+
+// MARK: - Wave 4: live preview
+
+@MainActor
+@Suite("Keyboard Live Preview")
+struct KeyboardLivePreviewTests {
+    @Test("Only with the setting on, Apple Speech already installed, and room to spare")
+    func policy() {
+        let mb = KeyboardLivePreviewPolicy.megabyte
+        #expect(KeyboardLivePreviewPolicy.decide(enabled: false, appleSpeechInstalled: true, available: 500 * mb) == .waveformOnly(reason: "off"))
+        #expect(KeyboardLivePreviewPolicy.decide(enabled: true, appleSpeechInstalled: false, available: 500 * mb)
+            == .waveformOnly(reason: "apple speech not installed"))
+        #expect(KeyboardLivePreviewPolicy.decide(enabled: true, appleSpeechInstalled: true, available: 80 * mb) == .waveformOnly(reason: "short of memory"))
+        #expect(KeyboardLivePreviewPolicy.decide(enabled: true, appleSpeechInstalled: true, available: 0) == .waveformOnly(reason: "short of memory"))
+        #expect(KeyboardLivePreviewPolicy.decide(enabled: true, appleSpeechInstalled: true, available: 0, allowZeroAsUnlimited: true) == .preview)
+        #expect(KeyboardLivePreviewPolicy.decide(enabled: true, appleSpeechInstalled: true, available: 200 * mb) == .preview)
+        #expect(KeyboardLivePreviewPolicy.keepsRunning(available: 100 * mb))
+        #expect(!KeyboardLivePreviewPolicy.keepsRunning(available: 40 * mb))
+    }
+
+    @Test("Listening, words, Done freezes at once, and the dictation's end clears it")
+    func transitions() {
+        var preview = KeyboardLivePreview()
+        #expect(preview.phase == .idle && preview.displayText == nil)
+        preview.begin()
+        #expect(preview.phase == .checking && !preview.acceptsAudio)
+        preview.receive("ignored", isFinal: false)
+        #expect(preview.displayText == nil)
+        preview.decided(.preview)
+        #expect(preview.phase == .listening && preview.acceptsAudio)
+        preview.receive("let's file", isFinal: false)
+        #expect(preview.phase == .showing && preview.displayText == "let's file")
+        preview.receive("Let's file it", isFinal: true)
+        preview.receive("in linear", isFinal: false)
+        #expect(preview.displayText == "Let's file it in linear")
+        preview.receive("in Linear.", isFinal: false)
+        #expect(preview.displayText == "Let's file it in Linear.")
+
+        // Done: frozen right away; later results never change it.
+        preview.stop()
+        #expect(preview.phase == .frozen && !preview.acceptsAudio)
+        preview.receive("late words", isFinal: true)
+        #expect(preview.displayText == "Let's file it in Linear.")
+        preview.fail("late failure")
+        #expect(preview.phase == .frozen)
+        preview.reset()
+        #expect(preview.phase == .idle && preview.displayText == nil)
+    }
+
+    @Test("Not ready, a failure, or low memory fall back to the waveform alone")
+    func fallbacks() {
+        var preview = KeyboardLivePreview()
+        preview.begin()
+        preview.decided(.waveformOnly(reason: "apple speech not installed"))
+        #expect(preview.phase == .waveformOnly(reason: "apple speech not installed"))
+        #expect(!preview.acceptsAudio && preview.displayText == nil)
+        // A late decision changes nothing.
+        preview.decided(.preview)
+        #expect(!preview.acceptsAudio)
+
+        preview.begin()
+        preview.decided(.preview)
+        preview.receive("half a sent", isFinal: false)
+        preview.fail("short of memory")
+        #expect(preview.phase == .waveformOnly(reason: "short of memory") && preview.displayText == nil)
+
+        // Done while still checking never waits for the check.
+        preview.begin()
+        preview.stop()
+        #expect(preview.phase == .waveformOnly(reason: "stopped"))
+        preview.decided(.preview)
+        #expect(!preview.acceptsAudio)
+    }
+
+    @Test("Long previews show the newest words")
+    func showsTail() throws {
+        var preview = KeyboardLivePreview()
+        preview.begin()
+        preview.decided(.preview)
+        let words = (1...60).map { "word\($0)" }.joined(separator: " ")
+        preview.receive(words, isFinal: false)
+        let shown = try #require(preview.displayText)
+        #expect(shown.hasPrefix("…"))
+        #expect(shown.hasSuffix("word60"))
+        #expect(shown.count <= KeyboardLivePreview.maxDisplayCharacters + 1)
+        #expect(!shown.dropFirst().hasPrefix(" "))
+    }
+
+    @Test("The recording panel shows the preview's words over a dimmed waveform, and the waveform alone without them")
+    func panelShowsPreview() throws {
+        let model = KeyboardDictationModel()
+        model.hasFullAccess = true
+        model.canDictateInKeyboard = true
+        let keyboard = FullKeyboardView(model: model, target: KeyboardTextBuffer())
+        keyboard.orientationOverride = .portrait
+        keyboard.frame = CGRect(x: 0, y: 0, width: 440, height: keyboard.preferredHeight)
+        keyboard.layoutIfNeeded()
+        keyboard.setRecording(true)
+        let panel = try #require(keyboard.recordingPanel)
+        #expect(panel.previewLabel.isHidden)
+
+        model.livePreviewText = "Let's file it in Linear"
+        #expect(!panel.previewLabel.isHidden)
+        #expect(panel.previewLabel.text == "Let's file it in Linear")
+        #expect(panel.scope.alpha < 1)
+
+        model.livePreviewText = nil
+        #expect(panel.previewLabel.isHidden)
+        #expect(panel.scope.alpha == 1)
+    }
+}

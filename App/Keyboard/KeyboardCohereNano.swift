@@ -1,4 +1,5 @@
 import AfterwordCore
+import AfterwordKeyboardKit
 @preconcurrency import CoreML
 import Foundation
 
@@ -36,8 +37,8 @@ final class KeyboardCohereNano {
     struct Unavailable: Error {
         let reason: String
 
-        /// The model is loading (`KeyboardLocalDictation.recognize` may wait for it).
-        static let stillLoading = "still loading"
+        /// The model is loading, or queued to (`KeyboardLocalDictation.recognize` may wait for it).
+        static let stillLoading = KeyboardSpeechModelLoad.stillLoading
     }
 
     private struct Loaded {
@@ -60,6 +61,8 @@ final class KeyboardCohereNano {
     /// Why the model goes once the transcription under way ends (nil: it stays).
     private var releaseAfterTranscription: String?
     private var lastNote = ""
+    /// The keyboard will load the model once the typing model's load is done (`queueLoad`).
+    private(set) var isQueued = false
 
     /// After a memory warning, no new load in this process for this long.
     static let reloadAfterWarning: TimeInterval = 300
@@ -71,12 +74,34 @@ final class KeyboardCohereNano {
     /// A load is under way (compiling for the Neural Engine, the first time).
     var isLoading: Bool { loadTask != nil }
 
-    /// Waits up to `timeout` for a load under way to finish. Returns whether the model is loaded
-    /// then. Used when a dictation has nothing else to take it (Apple Speech's model isn't
-    /// installed) and the alternative is losing what was said.
+    /// The model as a dictation sees it: loaded, loading, queued behind the typing model's load,
+    /// or why not.
+    var loadStatus: KeyboardSpeechModelLoad {
+        if loaded != nil { return .loaded }
+        if loadTask != nil { return .loading }
+        if isQueued { return .queued }
+        if case .unavailable(let reason) = state { return .unavailable(reason) }
+        return .notLoaded
+    }
+
+    /// The keyboard holds the load back until the typing model's is done: a dictation meanwhile
+    /// sees it as still loading (and may wait for it) rather than not loaded.
+    func queueLoad() {
+        guard loaded == nil, loadTask == nil, canTake() else { return }
+        isQueued = true
+    }
+
+    /// The held-back load won't happen (the keyboard hid, or another engine was chosen).
+    func cancelQueuedLoad() {
+        isQueued = false
+    }
+
+    /// Waits up to `timeout` for a load under way (or queued) to finish. Returns whether the
+    /// model is loaded then. Used when a dictation has nothing else to take it (Apple Speech's
+    /// model isn't installed) and the alternative is losing what was said.
     func waitForLoad(timeout: Duration) async throws -> Bool {
         let deadline = ContinuousClock.now + timeout
-        while loadTask != nil, ContinuousClock.now < deadline {
+        while loadStatus.isPending, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(200))
         }
         return loaded != nil
@@ -98,6 +123,7 @@ final class KeyboardCohereNano {
     /// memory allow it, unloading Parakeet first. `memoryWarned`: iOS warned this keyboard about
     /// memory since it opened.
     func warmUp(memoryWarned: Bool = false) {
+        isQueued = false
         if !notedLaunch {
             notedLaunch = true
             CohereNanoModelStore.keyboardLoadGuard()?.noteLaunch()
@@ -229,13 +255,7 @@ final class KeyboardCohereNano {
     func transcribe(_ url: URL, audioSeconds: Double) async -> Result<Transcript, Unavailable> {
         let before = Self.memory()
         guard let loaded else {
-            let reason: String
-            switch state {
-            case .loading: reason = Unavailable.stillLoading
-            case .unavailable(let why): reason = why
-            case .idle, .ready: reason = "not loaded"
-            }
-            return .failure(Unavailable(reason: reason))
+            return .failure(Unavailable(reason: loadStatus.unavailableReason ?? "not loaded"))
         }
         guard CohereNanoModelStore.installed()?.directory == loaded.directory else {
             release(reason: "removed")
@@ -280,6 +300,7 @@ final class KeyboardCohereNano {
     /// and no new load starts in this process for `reloadAfterWarning`.
     func handleMemoryWarning() {
         memoryWarnedAt = Date()
+        isQueued = false
         if let inFlight = loadTask {
             loadTask = nil
             inFlight.cancel()
@@ -296,6 +317,7 @@ final class KeyboardCohereNano {
 
     /// Another engine is chosen: the model goes, now or once its transcription ends.
     func releaseIfUnused() {
+        isQueued = false
         if let inFlight = loadTask {
             loadTask = nil
             inFlight.cancel()
@@ -313,6 +335,7 @@ final class KeyboardCohereNano {
     /// engines, and Parakeet before it loads). A transcription under way keeps its own reference
     /// until it finishes.
     func unload() async {
+        isQueued = false
         let inFlight = loadTask
         inFlight?.cancel()
         loadTask = nil

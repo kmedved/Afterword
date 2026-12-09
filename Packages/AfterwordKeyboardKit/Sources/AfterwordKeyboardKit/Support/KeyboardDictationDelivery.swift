@@ -1,0 +1,189 @@
+import AfterwordCore
+import Foundation
+
+/// Where a finished dictation goes once it's back: a warm-session `KeyboardResult`, or an
+/// in-keyboard dictation the keyboard couldn't type (`KeyboardHeldDictation`). It types itself in
+/// only while the keyboard shows in the field it started in; anywhere else it's offered as Paste
+/// dictation in the strip.
+///
+/// An offer stays on every poll until it's pasted (exactly once, `paste`), dismissed (`dismiss`),
+/// claimed by another keyboard, or expires. A later poll never consumes it: a result of this
+/// keyboard's own job offered because the field changed is remembered (`offeredResultIDs`) and
+/// offered again, and only a job this keyboard cancelled has its result consumed unseen.
+@MainActor
+public final class KeyboardDictationDelivery {
+    public struct Offer: Equatable, Sendable {
+        public let id: String
+        public let text: String
+        /// A held in-keyboard dictation (else a warm-session result).
+        public let held: Bool
+        public let style: DictationStyle?
+
+        public init(id: String, text: String, held: Bool, style: DictationStyle?) {
+            self.id = id
+            self.text = text
+            self.held = held
+            self.style = style
+        }
+
+        init(_ result: KeyboardResult) {
+            self.init(id: result.id, text: result.text, held: false, style: result.style)
+        }
+
+        init(_ held: KeyboardHeldDictation) {
+            self.init(id: held.id, text: held.text, held: true, style: held.style)
+        }
+    }
+
+    /// The keyboard's side of one poll.
+    public struct Context: Sendable {
+        public var isShown: Bool
+        public var currentDocument: UUID?
+        /// This keyboard's warm-session job, and the field it started in.
+        public var warmJobID: String?
+        public var warmJobDocument: UUID?
+        /// A dictation handed to Afterword by opening it, and its field.
+        public var handoffJobID: String?
+        public var handoffDocument: UUID?
+
+        public init(
+            isShown: Bool,
+            currentDocument: UUID?,
+            warmJobID: String? = nil,
+            warmJobDocument: UUID? = nil,
+            handoffJobID: String? = nil,
+            handoffDocument: UUID? = nil
+        ) {
+            self.isShown = isShown
+            self.currentDocument = currentDocument
+            self.warmJobID = warmJobID
+            self.warmJobDocument = warmJobDocument
+            self.handoffJobID = handoffJobID
+            self.handoffDocument = handoffDocument
+        }
+    }
+
+    /// What a poll did that the keyboard acts on.
+    public struct Report: Equatable, Sendable {
+        /// This keyboard's job whose result came back (the keyboard settles it).
+        public var finishedJobID: String?
+        /// That job was the handoff (the keyboard forgets it).
+        public var finishedHandoff = false
+        /// Results and held dictations that went in by themselves.
+        public var insertedIDs: [String] = []
+
+        public init() {}
+    }
+
+    /// What the strip offers as Paste dictation now.
+    public private(set) var offer: Offer?
+    /// Jobs this keyboard cancelled: their results are consumed without going in.
+    private var cancelledJobIDs: Set<String> = []
+    /// Results of this keyboard's own jobs it offered instead of typing: offered on every poll
+    /// after, never typed by themselves later and never taken for a cancelled job's.
+    private var offeredResultIDs: Set<String> = []
+
+    public init() {}
+
+    /// The job was cancelled here: its result, if one still comes, never goes in.
+    public func cancel(jobID: String) {
+        cancelledJobIDs.insert(jobID)
+    }
+
+    /// Reads the bridge's newest result and held dictation: types in what belongs in this field
+    /// (`insert`), and keeps the rest offered (`offer`).
+    @discardableResult
+    public func poll(
+        bridge: KeyboardBridge,
+        context: Context,
+        at now: TimeInterval = Date().timeIntervalSince1970,
+        insert: (String, DictationStyle?) -> Void
+    ) -> Report {
+        var report = Report()
+        var next: Offer?
+        if let result = bridge.pendingResult(at: now) {
+            if cancelledJobIDs.contains(result.jobID) {
+                // Cancelled here: consumed quietly, without going in.
+                bridge.claimResult(result.id)
+            } else if offeredResultIDs.contains(result.id) {
+                // Offered on an earlier poll: it stays offered until Paste, ✕, or it expires.
+                next = Offer(result)
+            } else {
+                let isHandoff = context.handoffJobID == result.jobID
+                let isWarmJob = context.warmJobID == result.jobID
+                if isHandoff || isWarmJob {
+                    report.finishedJobID = result.jobID
+                    report.finishedHandoff = isHandoff
+                    let started = (isHandoff ? context.handoffDocument : nil)
+                        ?? (isWarmJob ? context.warmJobDocument : nil)
+                        ?? result.document
+                    if KeyboardDocument.autoInserts(isShown: context.isShown, started: started, current: context.currentDocument) {
+                        // Exactly one keyboard wins the claim; another one already typed it otherwise.
+                        if bridge.claimResult(result.id) {
+                            insert(result.text, result.style)
+                            report.insertedIDs.append(result.id)
+                        }
+                    } else {
+                        offeredResultIDs.insert(result.id)
+                        next = Offer(result)
+                    }
+                } else {
+                    // Another keyboard's job, or one this keyboard never saw start: offered.
+                    next = Offer(result)
+                }
+            }
+        }
+        if let held = bridge.heldDictation {
+            switch held.delivery(in: context.currentDocument, at: now) {
+            case .insert where context.isShown:
+                bridge.setHeldDictation(nil)
+                insert(held.text, held.style)
+                report.insertedIDs.append(held.id)
+            case .insert, .offer:
+                if next == nil { next = Offer(held) }
+            case .expired:
+                bridge.setHeldDictation(nil)
+            }
+        }
+        offer = next
+        return report
+    }
+
+    /// Paste dictation: the offer goes in once and is gone. False when there's nothing to paste
+    /// or another keyboard already took it.
+    @discardableResult
+    public func paste(bridge: KeyboardBridge, insert: (String, DictationStyle?) -> Void) -> Bool {
+        guard let offer else { return false }
+        self.offer = nil
+        offeredResultIDs.remove(offer.id)
+        if offer.held {
+            switch bridge.heldDictation?.id {
+            case offer.id?:
+                bridge.setHeldDictation(nil)
+            case nil:
+                // Another keyboard typed it already.
+                return false
+            case _?:
+                // A newer held dictation took its place on disk: this one still goes in from
+                // the offer (it would be lost otherwise), and the newer one stays held.
+                break
+            }
+        } else if !bridge.claimResult(offer.id) {
+            return false
+        }
+        insert(offer.text, offer.style)
+        return true
+    }
+
+    /// The offer's ✕: the dictation is dropped for good (no keyboard offers it again).
+    public func dismiss(bridge: KeyboardBridge) {
+        guard let offer else { return }
+        self.offer = nil
+        offeredResultIDs.remove(offer.id)
+        if offer.held {
+            if bridge.heldDictation?.id == offer.id { bridge.setHeldDictation(nil) }
+        } else {
+            bridge.claimResult(offer.id)
+        }
+    }
+}

@@ -175,11 +175,21 @@ public final class AfterwordKeyboardHost {
 
     // MARK: - Dictation
 
+    /// The personal dictionary's terms, which a dictation going in mid-sentence never
+    /// lowercases ("Let's file it in" + "Linear" stays "Linear", though "linear" is a word).
+    public var dictationProtectedTerms: () -> [String] = {
+        KeyboardKitPreferences.current.vocabulary.cleanedTerms
+    }
+
+    /// Whether a lowercase word is a dictionary word, for a dictation going in mid-sentence
+    /// (the system's checker; tests set their own).
+    var dictationWordCheck: ((String) -> Bool)?
+
     /// Types a finished, formatted dictation at the cursor: a two-thumb Dictate's range is
     /// replaced first, the words are joined to the text around them
-    /// (`DictationFormatter.insertionText`), and the strip offers Undo. Returns what went in.
-    /// Verbatim (`style == .verbatim`) keeps the dictation's leading tabs and indentation and
-    /// goes in exactly as written.
+    /// (`DictationFormatter.insertionText`, keeping personal dictionary terms as written), and
+    /// the strip offers Undo. Returns what went in. Verbatim (`style == .verbatim`) keeps the
+    /// dictation's leading tabs and indentation and goes in exactly as written.
     @discardableResult
     public func insertDictation(_ formatted: String, style: DictationStyle? = nil) -> String {
         let trimmed = Self.insertableText(formatted, style: style)
@@ -188,13 +198,20 @@ public final class AfterwordKeyboardHost {
         keyboard.applyPendingSelectionDictation()
         let before = keyboard.engine.target.documentContextBeforeInput ?? ""
         let after = keyboard.engine.target.documentContextAfterInput ?? ""
-        let checker = wordChecker
+        let isWord: (String) -> Bool
+        if let check = dictationWordCheck {
+            isWord = check
+        } else {
+            let checker = wordChecker
+            isWord = { checker.isWordValid($0) }
+        }
         let indented = trimmed.first == " " || trimmed.first == "\t"
         let insertion = indented ? trimmed : DictationFormatter.insertionText(
             for: trimmed,
             before: before,
             after: after,
-            isWord: { checker.isWordValid($0) }
+            isWord: isWord,
+            protectedTerms: dictationProtectedTerms()
         )
         keyboard.engine.target.insertText(insertion)
         keyboard.didInsertDictation(insertion, before: before, after: after)

@@ -1,0 +1,145 @@
+import AfterwordCore
+import Foundation
+
+/// The keyboard's latest in-keyboard dictation as Settings › Keyboard shows it ("Last dictation"):
+/// which engine transcribed it, why another engine took it when the chosen one didn't, and Stop to
+/// text in the field. Never the dictated text.
+public struct KeyboardLastDictation: Codable, Equatable, Sendable {
+    public enum Result: String, Codable, Sendable {
+        /// Typed into its field.
+        case typed
+        /// Held for the next keyboard, or offered as Paste dictation.
+        case held
+        case nothingHeard
+        /// No engine could transcribe it: kept for the next keyboard to try again.
+        case kept
+        case failed
+    }
+
+    /// The engine whose text it is ("cohere-nano", a Parakeet variant, "apple-speech", or "none").
+    public var engineID: String
+    /// Its name as Settings shows it ("Cohere Nano", "Parakeet V2", "Apple Speech").
+    public var engineLabel: String
+    /// The engine chosen in Settings, when another one took the dictation.
+    public var selectedEngineLabel: String?
+    /// Why the chosen engine didn't take it ("longer than 35 s", "still loading"...).
+    public var fallbackReason: String?
+    /// Stop to text in the field, in milliseconds (nil when it didn't go into a field).
+    public var stopToFieldMs: Int?
+    public var audioSeconds: Double?
+    public var result: Result?
+    /// A recording an earlier keyboard left, transcribed again.
+    public var retried: Bool?
+    /// PCM chunks the capture lost (0 for a complete one).
+    public var droppedChunks: Int?
+    public var at: TimeInterval
+
+    public init(
+        engineID: String,
+        engineLabel: String,
+        selectedEngineLabel: String? = nil,
+        fallbackReason: String? = nil,
+        stopToFieldMs: Int? = nil,
+        audioSeconds: Double? = nil,
+        result: Result? = nil,
+        retried: Bool? = nil,
+        droppedChunks: Int? = nil,
+        at: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        self.engineID = engineID
+        self.engineLabel = engineLabel
+        self.selectedEngineLabel = selectedEngineLabel
+        self.fallbackReason = fallbackReason
+        self.stopToFieldMs = stopToFieldMs
+        self.audioSeconds = audioSeconds
+        self.result = result
+        self.retried = retried
+        self.droppedChunks = droppedChunks
+        self.at = at
+    }
+
+    /// One line: "Cohere Nano · 280 ms", "Apple Speech · recording exceeded 35 s".
+    public var summary: String {
+        var parts = [engineLabel]
+        if let fallbackReason {
+            parts.append(Self.describe(fallback: fallbackReason, selected: selectedEngineLabel))
+        }
+        switch result {
+        case .nothingHeard?: parts.append("nothing heard")
+        case .kept?: parts.append("kept to try again")
+        case .failed?: parts.append("failed")
+        case .held?, .typed?, nil: break
+        }
+        if let stopToFieldMs, fallbackReason == nil {
+            parts.append(Self.describe(milliseconds: stopToFieldMs))
+        }
+        if retried == true { parts.append("retried") }
+        if let droppedChunks, droppedChunks > 0 { parts.append("audio incomplete") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// A fallback reason in plain words.
+    public static func describe(fallback reason: String, selected: String?) -> String {
+        let engine = selected ?? "the chosen engine"
+        if reason.hasPrefix("longer than ") {
+            return "recording exceeded " + reason.dropFirst("longer than ".count)
+        }
+        if reason.hasPrefix("short of memory") { return "short of memory" }
+        switch reason {
+        case "still loading": return "\(engine) still loading"
+        case "not loaded": return "\(engine) not loaded"
+        case "not downloaded": return "\(engine) not downloaded"
+        case "memory warning": return "after a memory warning"
+        case "another transcription running": return "\(engine) busy"
+        default: return reason
+        }
+    }
+
+    static func describe(milliseconds: Int) -> String {
+        milliseconds < 1000
+            ? "\(milliseconds) ms"
+            : String(format: "%.1f s", Double(milliseconds) / 1000)
+    }
+}
+
+/// `last-dictation.json` in the keyboard bridge's folder (the App Group), written by the keyboard
+/// as each dictation finishes and read by Settings. Owner-only, and never holds text.
+public enum KeyboardLastDictationTelemetry {
+    public static let fileName = "last-dictation.json"
+
+    public static func url(in directory: URL) -> URL {
+        directory.appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    /// Writes `entry` (replacing the last). Returns whether it's on disk.
+    @discardableResult
+    public static func record(_ entry: KeyboardLastDictation, in directory: URL) -> Bool {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(entry) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let target = url(in: directory)
+            try data.write(to: target, options: [.atomic])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    public static func read(from directory: URL) -> KeyboardLastDictation? {
+        guard let data = try? Data(contentsOf: url(in: directory)) else { return nil }
+        return try? JSONDecoder().decode(KeyboardLastDictation.self, from: data)
+    }
+
+    @discardableResult
+    public static func record(_ entry: KeyboardLastDictation, bridge: KeyboardBridge?) -> Bool {
+        guard let bridge else { return false }
+        return record(entry, in: bridge.directory)
+    }
+
+    public static func read(bridge: KeyboardBridge?) -> KeyboardLastDictation? {
+        bridge.flatMap { read(from: $0.directory) }
+    }
+}

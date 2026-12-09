@@ -245,6 +245,10 @@ final class FullKeyboardView: UIView {
                 self.model.onPasteDictation?()
                 return self.refreshStrip()
             }
+            if self.savedRecordingNotice != nil {
+                self.model.onRetrySavedRecording?()
+                return self.refreshStrip()
+            }
             if self.showsFullAccessHint { return self.openSetupFromHint() }
         }
         stripView.onNextKeyboard = { [weak self] in
@@ -316,6 +320,11 @@ final class FullKeyboardView: UIView {
         model.objectWillChange
             .sink { [weak self] _ in self?.scheduleRefreshFromModel() }
             .store(in: &subscriptions)
+        // A live preview's words redraw the recording panel alone, not the whole keyboard.
+        model.onLivePreviewChange = { [weak self] in
+            guard let self, let panel = self.recordingPanel, self.showsRecording else { return }
+            panel.setPreview(self.model.livePreviewText)
+        }
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitVerticalSizeClass.self]) { (view: FullKeyboardView, _) in
             view.applyAppearance()
@@ -859,7 +868,7 @@ final class FullKeyboardView: UIView {
             statusText: status,
             clipboard: clipboardOffer,
             fullAccessHint: showsFullAccessHint && !model.hasFullAccess,
-            notice: dictationBlockNotice ?? allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? translationNotice ?? modelNotice,
+            notice: dictationBlockNotice ?? allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? savedRecordingNotice ?? translationNotice ?? modelNotice,
             showsClipboardHistory: showsClipboardHistoryInStrip
         )
     }
@@ -880,15 +889,41 @@ final class FullKeyboardView: UIView {
         return KeyboardStripNotice(title: block.line, detail: "", button: block.buttonTitle, dismissible: true)
     }
 
-    /// The notice's ✕ puts away the notice that shows.
+    /// The notice's ✕ puts away the notice that shows (only dismissible ones have one).
     func dismissStripNotice() {
         if dictationBlockNotice != nil { return model.dismissDictationBlock() }
+        guard allowPasteNotice == nil, vocabularyNotice == nil else { return }
+        if stoppedNotice != nil {
+            model.onDismissOfferedDictation?()
+            return refreshStrip()
+        }
+        if savedRecordingNotice != nil {
+            model.onDismissSavedRecording?()
+            return refreshStrip()
+        }
     }
 
-    /// A dictation that finished after the keyboard hid: offered with Paste.
-    private var stoppedNotice: KeyboardStripNotice? {
+    /// A dictation that didn't go in by itself (it finished after the keyboard hid, or in
+    /// another field): offered with Paste and ✕ until one is tapped.
+    var stoppedNotice: KeyboardStripNotice? {
         guard model.hasFullAccess, let text = model.offeredDictation, !text.isEmpty else { return nil }
         return KeyboardStripNotice(title: "Dictation ready", detail: text, button: "Paste", dismissible: true)
+    }
+
+    /// A recording the keyboard couldn't transcribe yet: Retry and ✕ until one is tapped, or
+    /// the keyboard transcribes it by itself.
+    var savedRecordingNotice: KeyboardStripNotice? {
+        guard model.hasFullAccess, let saved = model.savedRecording else { return nil }
+        let length = String(localized: "\(max(1, Int(saved.seconds.rounded()))) s recording")
+        if saved.isRetrying {
+            return KeyboardStripNotice(title: String(localized: "Transcribing saved dictation…"), detail: length, button: "")
+        }
+        return KeyboardStripNotice(
+            title: String(localized: "Dictation saved"),
+            detail: String(localized: "Couldn't transcribe yet · ") + length,
+            button: String(localized: "Retry"),
+            dismissible: true
+        )
     }
 
     func refreshRecordingPanel() {
@@ -897,6 +932,7 @@ final class FullKeyboardView: UIView {
             phase: model.recordingPhase,
             style: model.style
         )
+        panel.setPreview(model.livePreviewText)
     }
 
     /// The snapshot stage's motion scenes press the Dictate key the way a finger would before recording.

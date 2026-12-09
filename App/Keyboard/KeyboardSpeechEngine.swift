@@ -95,7 +95,7 @@ enum KeyboardSpeechEngine {
         return status == .installed
     }
 
-    private static func supportedLocale() async -> Locale? {
+    static func supportedLocale() async -> Locale? {
         let requested = Locale.current.language.languageCode?.identifier == "en" ? Locale.current : Locale(identifier: "en-US")
         return await SpeechTranscriber.supportedLocale(equivalentTo: requested)
     }
@@ -167,5 +167,160 @@ enum KeyboardSpeechEngine {
         }
         guard !text.isEmpty else { throw Failure.empty }
         return text
+    }
+}
+
+/// The live preview's recognizer (`KeyboardLivePreview`): Apple Speech fed the capture's PCM as
+/// it arrives, reporting volatile results, and only when its model is already installed for the
+/// keyboard. It never reserves or downloads a model, and loads none of the keyboard's own
+/// (Parakeet, Cohere Nano), which transcribe the whole recording on Done. `cancel` (Done, Cancel,
+/// a memory warning, or headroom running low) lets it go at once and is never awaited; the
+/// model is released with it (`modelRetention: .whileInUse`). Its text is only shown, never
+/// logged or kept.
+@available(iOS 26.0, *)
+@MainActor
+final class KeyboardLiveSpeechPreview {
+    /// A result: its text, and whether it's final.
+    var onResult: ((String, Bool) -> Void)?
+    /// The preview stopped by itself (back to the waveform), and why.
+    var onFailure: ((String) -> Void)?
+
+    /// Chunks kept while the recognizer starts (about 4 s at 48 kHz); older ones are dropped.
+    static let maxWaitingChunks = 48
+
+    private let inputFormat: AVAudioFormat?
+    private var analyzer: SpeechAnalyzer?
+    private var continuation: AsyncStream<AnalyzerInput>.Continuation?
+    private var converter: AVAudioConverter?
+    private var analyzerFormat: AVAudioFormat?
+    private var waiting: [Data] = []
+    private var tasks: [Task<Void, Never>] = []
+    private var isCancelled = false
+
+    init(sampleRate: Double) {
+        inputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: true)
+    }
+
+    func start() {
+        let task = Task { [weak self] in
+            guard SpeechTranscriber.isAvailable, let locale = await KeyboardSpeechEngine.supportedLocale() else {
+                self?.fail("apple speech unavailable")
+                return
+            }
+            let transcriber = SpeechTranscriber(
+                locale: locale,
+                transcriptionOptions: [],
+                reportingOptions: [.volatileResults],
+                attributeOptions: []
+            )
+            // Only a model already installed for the keyboard: nothing is reserved or downloaded.
+            guard await AssetInventory.status(forModules: [transcriber]) == .installed else {
+                self?.fail("apple speech not installed")
+                return
+            }
+            guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+                self?.fail("no audio format")
+                return
+            }
+            guard let self, !self.isCancelled else { return }
+            let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(256))
+            let analyzer = SpeechAnalyzer(
+                modules: [transcriber],
+                options: SpeechAnalyzer.Options(priority: .utility, modelRetention: .whileInUse)
+            )
+            self.analyzer = analyzer
+            self.continuation = continuation
+            self.analyzerFormat = format
+            if let input = self.inputFormat, input != format {
+                self.converter = AVAudioConverter(from: input, to: format)
+            }
+            let results = Task { [weak self] in
+                do {
+                    for try await result in transcriber.results {
+                        guard let self, !self.isCancelled else { return }
+                        self.onResult?(String(result.text.characters), result.isFinal)
+                    }
+                } catch {
+                    guard let self, !self.isCancelled else { return }
+                    self.fail("recognizer stopped")
+                }
+            }
+            self.tasks.append(results)
+            do {
+                try await analyzer.start(inputSequence: stream)
+            } catch {
+                self.fail("didn't start")
+                return
+            }
+            guard !self.isCancelled else { return }
+            let waiting = self.waiting
+            self.waiting = []
+            waiting.forEach { self.feed($0) }
+        }
+        tasks.append(task)
+    }
+
+    /// The capture's next PCM chunk (16-bit mono at the capture's rate).
+    func append(_ data: Data) {
+        guard !isCancelled else { return }
+        guard continuation != nil else {
+            waiting.append(data)
+            if waiting.count > Self.maxWaitingChunks { waiting.removeFirst(waiting.count - Self.maxWaitingChunks) }
+            return
+        }
+        feed(data)
+    }
+
+    /// Lets the recognizer go now; never waited for.
+    func cancel() {
+        guard !isCancelled else { return }
+        isCancelled = true
+        waiting = []
+        continuation?.finish()
+        continuation = nil
+        tasks.forEach { $0.cancel() }
+        tasks = []
+        if let analyzer {
+            Task { await analyzer.cancelAndFinishNow() }
+        }
+        analyzer = nil
+        converter = nil
+    }
+
+    private func fail(_ reason: String) {
+        guard !isCancelled else { return }
+        cancel()
+        onFailure?(reason)
+    }
+
+    private func feed(_ data: Data) {
+        guard let continuation, let inputFormat, let analyzerFormat else { return }
+        let frames = data.count / 2
+        guard frames > 0, let input = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(frames)) else { return }
+        input.frameLength = AVAudioFrameCount(frames)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress, let target = input.int16ChannelData?[0] else { return }
+            memcpy(target, base, frames * 2)
+        }
+        guard let converter else {
+            continuation.yield(AnalyzerInput(buffer: input))
+            return
+        }
+        let ratio = analyzerFormat.sampleRate / max(1, inputFormat.sampleRate)
+        let capacity = AVAudioFrameCount((Double(frames) * ratio).rounded(.up)) + 64
+        guard let output = AVAudioPCMBuffer(pcmFormat: analyzerFormat, frameCapacity: capacity) else { return }
+        var provided = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, outStatus in
+            if provided {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            provided = true
+            outStatus.pointee = .haveData
+            return input
+        }
+        guard error == nil, status != .error, output.frameLength > 0 else { return }
+        continuation.yield(AnalyzerInput(buffer: output))
     }
 }
