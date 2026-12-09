@@ -87,7 +87,9 @@ final class KeyboardTests: XCTestCase {
         }
         let isOn = (toggle.value as? String) == "1"
         if isOn != enabled {
-            toggle.tap()
+            // In SwiftUI Form on iOS, tapping the center of a Toggle row hits the text label;
+            // tap the trailing UISwitch control directly.
+            toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
             let target = enabled ? "1" : "0"
             let switched = NSPredicate(format: "value == %@", target)
             let wait = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: switched, object: toggle)], timeout: 4)
