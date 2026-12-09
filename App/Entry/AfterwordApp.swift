@@ -4,6 +4,7 @@ import SwiftUI
 import AVFoundation
 #endif
 #if os(iOS)
+import AfterwordKeyboardKit
 import UIKit
 #elseif os(watchOS)
 import WatchKit
@@ -234,6 +235,16 @@ private enum MacSnapshotExporter {
             size: NSSize(width: 580, height: 560),
             to: dirURL.appendingPathComponent("mac-settings.png")
         )
+        renderOffscreen(
+            MacSettingsView(store: store, initialTab: .general),
+            size: NSSize(width: 580, height: 560),
+            to: dirURL.appendingPathComponent("mac-settings-general.png")
+        )
+        renderOffscreen(
+            ThirdPartyNoticesView().background(Color(nsColor: .windowBackgroundColor)),
+            size: NSSize(width: 640, height: 620),
+            to: dirURL.appendingPathComponent("mac-notices.png")
+        )
 
         // 4. Push-to-talk: Settings → Dictation and the HUD pill in each state. Demo runs (the only
         // way an unsigned build gets past CloudKit) have no live controller: use a throwaway one
@@ -316,6 +327,7 @@ private enum MacEngineVerifier {
         case dictationG2 = "--verify-dictation-g2"
         case cohere = "--verify-cohere"
         case cleanup = "--verify-cleanup"
+        case aacCrash = "--verify-aac-crash"
     }
 
     private struct VerificationError: LocalizedError {
@@ -390,6 +402,11 @@ private enum MacEngineVerifier {
                     fflush(nil)
                     continue
                 }
+                if check == .aacCrash {
+                    try await verifyAACCrash(sourceURL, args: args)
+                    fflush(nil)
+                    continue
+                }
 
                 let prepared = try await AudioImportService.prepareImport(from: sourceURL, device: .mac)
                 defer { try? FileManager.default.removeItem(at: prepared.tempDirectoryURL) }
@@ -421,7 +438,7 @@ private enum MacEngineVerifier {
                     try await verifyVideo(prepared, sourceURL: sourceURL, parakeet: parakeet)
                 case .cohere:
                     try await verifyCohere(prepared, args: args, modelsRoot: modelsRoot, log: log)
-                case .dictation, .dictationG2, .cleanup:
+                case .dictation, .dictationG2, .cleanup, .aacCrash:
                     break
                 }
             } catch {
@@ -739,6 +756,10 @@ private enum MacEngineVerifier {
         let baselineWER: Double?
         let phase2WER: Double?
         let proseRegressions: Int
+        let proseClipCount: Int
+        let proseFalseRewrites: Int
+        let proseFalseRewriteRate: Double?
+        let categories: [G2CategoryReport]
         let asrP50Ms: Int
         let asrP95Ms: Int
         let totalP50Ms: Int
@@ -746,6 +767,65 @@ private enum MacEngineVerifier {
         let totalMaxMs: Int
         let gatePass: Bool
         let clips: [G2ClipReport]
+    }
+
+    /// Per-category totals (names, code symbols, CLI flags, amounts, prose): exact expected-token
+    /// hits, word error rate against the reference text, and prose false rewrites.
+    private struct G2CategoryReport: Encodable {
+        let category: String
+        let clipCount: Int
+        let expectedTokens: Int
+        let phase2TokenHits: Int
+        let tokenHitRate: Double?
+        let referenceWords: Int
+        let phase2WEREdits: Int
+        let phase2WER: Double?
+        let proseFalseRewrites: Int
+        let failingClips: [String]
+    }
+
+    private static func g2CategoryReports(_ clips: [G2ClipReport]) -> [G2CategoryReport] {
+        var order: [String] = []
+        var grouped: [String: [G2ClipReport]] = [:]
+        for clip in clips {
+            let key = clip.category ?? clip.kind
+            if grouped[key] == nil { order.append(key) }
+            grouped[key, default: []].append(clip)
+        }
+        return order.map { key in
+            let group = grouped[key] ?? []
+            var expected = 0
+            var hits = 0
+            var refWords = 0
+            var edits = 0
+            var falseRewrites = 0
+            var failing: [String] = []
+            for clip in group {
+                expected += clip.expectedTokens.count
+                let clipHits = clip.kind == "prose"
+                    ? clip.expectedTokens.count - clip.proseMissingTokens.count
+                    : clip.phase2TokenHits
+                hits += clipHits
+                refWords += clip.referenceWords ?? 0
+                edits += clip.phase2WEREdits ?? 0
+                if !clip.proseBadTokens.isEmpty { falseRewrites += 1 }
+                if clipHits < clip.expectedTokens.count || !clip.proseBadTokens.isEmpty {
+                    failing.append(clip.id)
+                }
+            }
+            return G2CategoryReport(
+                category: key,
+                clipCount: group.count,
+                expectedTokens: expected,
+                phase2TokenHits: hits,
+                tokenHitRate: expected > 0 ? Double(hits) / Double(expected) : nil,
+                referenceWords: refWords,
+                phase2WEREdits: edits,
+                phase2WER: refWords > 0 ? Double(edits) / Double(refWords) : nil,
+                proseFalseRewrites: falseRewrites,
+                failingClips: failing
+            )
+        }
     }
 
     private static func g2NormalizedWords(_ text: String) -> [String] {
@@ -904,6 +984,8 @@ private enum MacEngineVerifier {
             var phase2CodeHits = 0
             var totalCodeTokens = 0
             var proseRegressions = 0
+            var proseClipCount = 0
+            var proseFalseRewrites = 0
             var totalBaseEdits = 0
             var totalP2Edits = 0
             var totalRefWords = 0
@@ -1030,6 +1112,10 @@ private enum MacEngineVerifier {
                     let forbidden = clip.forbiddenTokens ?? []
                     badTokens = forbidden.filter { phase2Out.insertionText.contains($0) }
                     missingProse = clip.expectedTokens.filter { !phase2Out.insertionText.localizedCaseInsensitiveContains($0) }
+                    proseClipCount += 1
+                    if !badTokens.isEmpty {
+                        proseFalseRewrites += 1
+                    }
                     if !badTokens.isEmpty || !missingProse.isEmpty {
                         proseRegressions += 1
                     }
@@ -1100,11 +1186,20 @@ private enum MacEngineVerifier {
             } else {
                 ""
             }
+            let falseRewriteRate: Double? = proseClipCount > 0 ? Double(proseFalseRewrites) / Double(proseClipCount) : nil
+            let categoryReports = g2CategoryReports(clipReports)
+            for category in categoryReports {
+                let tokens = category.tokenHitRate.map { String(format: "%d/%d (%.1f%%)", category.phase2TokenHits, category.expectedTokens, $0 * 100.0) } ?? "–"
+                let wer = category.phase2WER.map { String(format: "%.2f%% (%d/%d words)", $0 * 100.0, category.phase2WEREdits, category.referenceWords) } ?? "–"
+                let failing = category.failingClips.isEmpty ? "" : "; failing: " + category.failingClips.joined(separator: ", ")
+                print("[G2 CATEGORY \(engineChoice.rawValue)] \(category.category): clips \(category.clipCount); exact tokens \(tokens); WER \(wer); prose false rewrites \(category.proseFalseRewrites)\(failing)")
+            }
             print(String(
-                format: "[G2 SUMMARY %@ (%@)] code exact tokens: baseline %d/%d (%.1f%%) → phase2 %d/%d (%.1f%%)%@; prose regressions: %d; decode+boost+fmt p50 %d ms, p95 %d ms (asr p95 %d ms); gate: %@",
+                format: "[G2 SUMMARY %@ (%@)] code exact tokens: baseline %d/%d (%.1f%%) → phase2 %d/%d (%.1f%%)%@; prose regressions: %d; prose false rewrites: %d/%d (%.1f%%); decode+boost+fmt p50 %d ms, p95 %d ms (asr p95 %d ms); gate: %@",
                 engineChoice.rawValue, variantLabel,
                 baselineCodeHits, totalCodeTokens, basePct, phase2CodeHits, totalCodeTokens, p2Pct,
-                werNote, proseRegressions, p50, p95, asrP95, pass ? "PASS" : "FAIL"
+                werNote, proseRegressions, proseFalseRewrites, proseClipCount, (falseRewriteRate ?? 0) * 100.0,
+                p50, p95, asrP95, pass ? "PASS" : "FAIL"
             ))
             fflush(nil)
 
@@ -1122,6 +1217,10 @@ private enum MacEngineVerifier {
                 baselineWER: baseWER,
                 phase2WER: p2WER,
                 proseRegressions: proseRegressions,
+                proseClipCount: proseClipCount,
+                proseFalseRewrites: proseFalseRewrites,
+                proseFalseRewriteRate: falseRewriteRate,
+                categories: categoryReports,
                 asrP50Ms: asrP50,
                 asrP95Ms: asrP95,
                 totalP50Ms: p50,
@@ -1572,5 +1671,420 @@ private enum MacEngineVerifier {
         }
     }
 }
+
+// MARK: - Crash-safe ADTS capture (`--verify-aac-crash`)
+
+/// Invariant 1 (never capture only into a close-written-index format) and invariant 4 (deleted
+/// recordings can't resurrect), checked end to end against a real `SIGKILL`.
+/// `scripts/verify-mac-aac-crash.sh` runs both phases:
+///
+/// - `--verify-aac-crash <path> --aac-crash-phase record [--aac-source tone|mic]
+///   [--aac-record-seconds N]` writes ADTS AAC with `AudioCaptureConfiguration`'s capture
+///   settings, through `AVAudioFile` from a synthetic tone (the `AVAudioEngine` backend's writer, no
+///   microphone needed) or through `AVAudioRecorder` from the microphone (the Mac's primary
+///   backend), never closing the file, and prints `[AAC] PROGRESS` lines until it's killed.
+/// - `--verify-aac-crash <path> [--aac-crash-phase verify] [--aac-min-duration-ms N]
+///   [--aac-expect-signal]` treats the killed file as launch recovery does (empty-draft policy,
+///   `AVAudioFile` length, SHA-256), decodes every frame, opens it with `AVURLAsset`, then commits it
+///   to a scratch `FileRecordingRepository` and checks that soft delete → tombstone fences off stale
+///   transcripts, late audio retries, stale manifests, and restore.
+extension MacEngineVerifier {
+    private static func verifyAACCrash(_ url: URL, args: [String]) async throws {
+        switch try argumentValue(for: "--aac-crash-phase", in: args) ?? "verify" {
+        case "record":
+            try await recordAACUntilKilled(url, args: args)
+        case "verify":
+            try await verifyRecoveredAAC(url, args: args)
+        case let other:
+            throw VerificationError("Unknown --aac-crash-phase '\(other)' (record or verify).")
+        }
+    }
+
+    private static func recordAACUntilKilled(_ url: URL, args: [String]) async throws {
+        let source = try argumentValue(for: "--aac-source", in: args) ?? "tone"
+        let maxSeconds = try argumentValue(for: "--aac-record-seconds", in: args).flatMap(Double.init) ?? 30
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fileManager.removeItem(at: url)
+
+        let settings = AudioCaptureConfiguration.voiceDefault.avAudioRecorderAACSettings()
+        var toneFile: AVAudioFile?
+        var recorder: AVAudioRecorder?
+        switch source {
+        case "tone":
+            toneFile = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        case "mic":
+            let micRecorder = try AVAudioRecorder(url: url, settings: settings)
+            guard micRecorder.prepareToRecord(), micRecorder.record() else {
+                throw VerificationError("AVAudioRecorder ADTS did not start (microphone permission?).")
+            }
+            recorder = micRecorder
+        default:
+            throw VerificationError("Unknown --aac-source '\(source)' (tone or mic).")
+        }
+        print("[AAC] RECORDING pid=\(getpid()) source=\(source) \(url.path)")
+        fflush(nil)
+
+        let start = ContinuousClock.now
+        var writtenFrames: Int64 = 0
+        while ContinuousClock.now - start < .seconds(maxSeconds) {
+            if let toneFile {
+                // 100 ms of a two-tone signal per tick, written in real time like a live tap.
+                let format = toneFile.processingFormat
+                let frames = AVAudioFrameCount(format.sampleRate / 10)
+                guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+                      let channel = buffer.floatChannelData?[0] else {
+                    throw VerificationError("Could not allocate a tone buffer.")
+                }
+                buffer.frameLength = frames
+                for index in 0..<Int(frames) {
+                    let t = Double(writtenFrames + Int64(index)) / format.sampleRate
+                    channel[index] = Float(0.25 * sin(2 * .pi * 440 * t) + 0.1 * sin(2 * .pi * 660 * t))
+                }
+                try toneFile.write(from: buffer)
+                writtenFrames += Int64(frames)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            let bytes = ((try? fileManager.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            let elapsedMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
+            print("[AAC] PROGRESS bytes=\(bytes) ms=\(elapsedMs)")
+            fflush(nil)
+        }
+        recorder?.stop()
+        throw VerificationError(
+            "Recorded \(Int(maxSeconds)) s without being killed; scripts/verify-mac-aac-crash.sh sends SIGKILL mid-recording."
+        )
+    }
+
+    private static func verifyRecoveredAAC(_ url: URL, args: [String]) async throws {
+        let minDurationMs = try argumentValue(for: "--aac-min-duration-ms", in: args).flatMap(Int.init) ?? 500
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: url.path) else {
+            throw VerificationError("No recording at \(url.path).")
+        }
+        let byteCount = ((try fileManager.attributesOfItem(atPath: url.path))[.size] as? NSNumber)?.int64Value ?? 0
+
+        // The ADTS stream itself: frame-by-frame sync words, so a killed writer leaves at most one
+        // partial frame at the end and nothing unreadable before it.
+        let scan = scanADTS(try Data(contentsOf: url, options: .mappedIfSafe))
+        guard scan.frames > 0 else {
+            throw VerificationError("No complete ADTS frames in \(byteCount) bytes (sync lost at byte \(scan.validBytes)).")
+        }
+        let streamMs = scan.sampleRate.map { scan.frames * 1_024 * 1_000 / $0 } ?? 0
+        print("[OK] ADTS stream: \(scan.frames) complete frames (~\(streamMs) ms at \(scan.sampleRate ?? 0) Hz), \(byteCount - Int64(scan.validBytes)) trailing bytes after the last complete frame")
+
+        // Exactly what launch recovery does with a killed draft.
+        guard !CaptureHealthPolicy.isEmptyDraft(isADTS: true, byteCount: byteCount, knownWrittenFrames: nil) else {
+            throw VerificationError("Recovery would discard this draft as empty (\(byteCount) bytes).")
+        }
+        let audioFile = try AVAudioFile(forReading: url)
+        let sampleRate = audioFile.processingFormat.sampleRate
+        guard audioFile.length > 0, sampleRate > 0 else {
+            throw VerificationError("AVAudioFile reports no audio frames.")
+        }
+        let durationMs = Int((Double(audioFile.length) / sampleRate * 1_000.0).rounded())
+        guard durationMs >= minDurationMs else {
+            throw VerificationError("Recovered only \(durationMs) ms (expected at least \(minDurationMs) ms).")
+        }
+        print("[OK] AVAudioFile: \(audioFile.length) frames at \(Int(sampleRate)) Hz = \(durationMs) ms (\(byteCount) bytes)")
+
+        // Decode every frame, as playback and transcription read it.
+        guard let chunk = AVAudioPCMBuffer(pcmFormat: audioFile.processingFormat, frameCapacity: 4_096) else {
+            throw VerificationError("Could not allocate a decode buffer.")
+        }
+        var decodedFrames: Int64 = 0
+        var sumSquares = 0.0
+        while audioFile.framePosition < audioFile.length {
+            try audioFile.read(into: chunk)
+            guard chunk.frameLength > 0 else { break }
+            if let samples = chunk.floatChannelData?[0] {
+                for index in 0..<Int(chunk.frameLength) {
+                    sumSquares += Double(samples[index]) * Double(samples[index])
+                }
+            }
+            decodedFrames += Int64(chunk.frameLength)
+        }
+        let rms = decodedFrames > 0 ? (sumSquares / Double(decodedFrames)).squareRoot() : 0
+        guard decodedFrames == audioFile.length else {
+            throw VerificationError("Decoded \(decodedFrames) of \(audioFile.length) frames.")
+        }
+        print(String(format: "[OK] Decoded all %lld frames (RMS %.3f)", decodedFrames, rms))
+        if args.contains("--aac-expect-signal"), rms < 0.02 {
+            throw VerificationError(String(format: "Decoded audio is near-silent (RMS %.4f); the tone did not survive.", rms))
+        }
+
+        let asset = AVURLAsset(url: url)
+        let assetDuration = try await asset.load(.duration)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        let assetMs = Int((assetDuration.seconds * 1_000).rounded())
+        guard assetDuration.seconds.isFinite, assetMs > 0, !tracks.isEmpty else {
+            throw VerificationError("AVURLAsset reports \(assetMs) ms and \(tracks.count) audio track(s).")
+        }
+        print("[OK] AVURLAsset: \(assetMs) ms, \(tracks.count) audio track(s)")
+
+        try await verifyTombstoneFencing(audioURL: url, durationMs: durationMs, byteCount: byteCount)
+        print("[AAC-CRASH] PASS: SIGKILL-truncated ADTS .aac recovered (\(durationMs) ms) and tombstone fencing held")
+    }
+
+    private static func verifyTombstoneFencing(audioURL: URL, durationMs: Int, byteCount: Int64) async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AfterwordAACCrash-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = FileRecordingRepository(rootURL: root)
+        let id = UUID()
+        let start = Date()
+        let manifest = RecordingManifest(
+            id: id,
+            createdAt: start,
+            sourceDevice: .mac,
+            audioFilename: AudioCaptureConfiguration.adtsAACFilename,
+            durationMs: durationMs,
+            audioByteCount: byteCount,
+            audioSHA256: try AudioDigest.sha256Hex(fileURL: audioURL),
+            localeIdentifier: "en_US",
+            endReason: .recovered
+        )
+        func transcript(_ text: String) -> Transcript {
+            Transcript(
+                recordingId: id,
+                engine: ParakeetModelCatalog.engineID,
+                model: "parakeet-tdt-v3",
+                localeIdentifier: "en_US",
+                completedAt: Date(),
+                segments: [TranscriptSegment(startMs: 0, endMs: durationMs, text: text)]
+            )
+        }
+
+        let stored = try await repository.saveRecording(manifest: manifest, audioSourceURL: audioURL)
+        guard stored.audioURL != nil else { throw VerificationError("The repository did not keep the recovered audio.") }
+        try await repository.saveTranscript(transcript("Recovered after SIGKILL."))
+        print("[OK] Committed the recovered recording and a transcript to a scratch repository")
+
+        _ = try await repository.trashRecording(id: id, at: start.addingTimeInterval(1))
+        try await expectFenced("a stale transcript while in Trash", id: id) {
+            try await repository.saveTranscript(transcript("Stale while trashed."))
+        }
+        let tombstone = try await repository.purgeToTombstone(id: id, at: start.addingTimeInterval(2))
+        guard tombstone.isTombstoned else { throw VerificationError("Purge did not leave a tombstone.") }
+        try await expectFenced("a late transcript after purge (sync payload)", id: id) {
+            try await repository.saveTranscript(transcript("Late transcript."), allowTrashed: true)
+        }
+        try await expectFenced("a late audio retry of the same recording", id: id) {
+            _ = try await repository.saveRecording(manifest: manifest, audioSourceURL: audioURL)
+        }
+        try await expectFenced("a stale live manifest from sync", id: id) {
+            try await repository.saveManifestOnly(manifest)
+        }
+        try await expectFenced("restore from Trash", id: id) {
+            _ = try await repository.restoreRecording(id: id)
+        }
+        let merged = try await repository.mergeRemoteManifest(manifest)
+        guard merged.merged.isTombstoned else {
+            throw VerificationError("Merging a stale live server manifest resurrected the recording.")
+        }
+        print("[OK] Fenced: a stale live server manifest merges back to the tombstone")
+
+        guard let final = try await repository.loadRecording(id: id),
+              final.manifest.isTombstoned, final.audioURL == nil, final.transcriptsByEngine.isEmpty else {
+            throw VerificationError("The tombstone kept audio or transcripts.")
+        }
+        let listed = try await repository.listRecordings(includeTrashed: true)
+        guard !listed.contains(where: { $0.id == id }) else {
+            throw VerificationError("The purged recording is still listed.")
+        }
+        print("[OK] Tombstone holds no audio or transcripts and is hidden from the library")
+    }
+
+    private static func expectFenced(_ label: String, id: UUID, _ body: () async throws -> Void) async throws {
+        do {
+            try await body()
+        } catch RecordingRepositoryError.recordingNotLive(let rejected) where rejected == id {
+            print("[OK] Fenced: \(label)")
+            return
+        } catch {
+            throw VerificationError("Tombstone fencing: \(label) failed with an unexpected error: \(error)")
+        }
+        throw VerificationError("Tombstone fencing: \(label) was accepted.")
+    }
+
+    /// Walks ADTS frame headers from the start: complete frames, the sample rate of the first, and
+    /// how many bytes they cover (the rest is a partial frame cut off by the kill, or lost sync).
+    private static func scanADTS(_ data: Data) -> (frames: Int, validBytes: Int, sampleRate: Int?) {
+        let rates = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350]
+        return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var offset = 0
+            var frames = 0
+            var sampleRate: Int?
+            while offset + 7 <= bytes.count {
+                // 12-bit sync word, layer 00.
+                guard bytes[offset] == 0xFF, bytes[offset + 1] & 0xF6 == 0xF0 else { break }
+                let length = (Int(bytes[offset + 3] & 0x03) << 11) | (Int(bytes[offset + 4]) << 3) | (Int(bytes[offset + 5]) >> 5)
+                guard length >= 7, offset + length <= bytes.count else { break }
+                if sampleRate == nil {
+                    let index = Int((bytes[offset + 2] >> 2) & 0x0F)
+                    sampleRate = index < rates.count ? rates[index] : nil
+                }
+                frames += 1
+                offset += length
+            }
+            return (frames, offset, sampleRate)
+        }
+    }
+}
 #endif
+#endif
+
+// MARK: - Third-party notices
+
+#if os(iOS) || os(macOS)
+/// `THIRD_PARTY_NOTICES.md` split into the blocks SwiftUI lays out: headings, paragraphs and list
+/// items (inline Markdown), and license texts shown verbatim. Indented blocks belong to the list
+/// item above them.
+struct ThirdPartyNoticesDocument: Equatable, Sendable {
+    enum Block: Equatable, Sendable {
+        case heading(level: Int, text: String)
+        case paragraph(String, indented: Bool)
+        case listItem(String)
+        case verbatim(String, indented: Bool)
+    }
+
+    let blocks: [Block]
+
+    init(markdown: String) {
+        var blocks: [Block] = []
+        // Prose being joined across wrapped lines, and an open code fence with its indentation.
+        var prose: (isListItem: Bool, indented: Bool, text: String)?
+        var fence: (indent: Int, lines: [String])?
+
+        func flushProse() {
+            guard let current = prose else { return }
+            blocks.append(current.isListItem ? .listItem(current.text) : .paragraph(current.text, indented: current.indented))
+            prose = nil
+        }
+
+        for rawLine in markdown.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            let indent = line.prefix { $0 == " " }.count
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if var open = fence {
+                if trimmed == "```" {
+                    blocks.append(.verbatim(open.lines.joined(separator: "\n"), indented: open.indent > 0))
+                    fence = nil
+                } else {
+                    open.lines.append(String(line.dropFirst(min(open.indent, indent))))
+                    fence = open
+                }
+                continue
+            }
+            if trimmed.hasPrefix("```") {
+                flushProse()
+                fence = (indent, [])
+            } else if trimmed.isEmpty {
+                flushProse()
+            } else if let level = Self.headingLevel(of: trimmed) {
+                flushProse()
+                blocks.append(.heading(level: level, text: String(trimmed.dropFirst(level + 1))))
+            } else if line.hasPrefix("- ") {
+                flushProse()
+                prose = (true, false, String(line.dropFirst(2)))
+            } else if let current = prose {
+                prose = (current.isListItem, current.indented, current.text + " " + trimmed)
+            } else {
+                prose = (false, indent > 0, trimmed)
+            }
+        }
+        if let open = fence {
+            blocks.append(.verbatim(open.lines.joined(separator: "\n"), indented: open.indent > 0))
+        }
+        flushProse()
+        self.blocks = blocks
+    }
+
+    private static func headingLevel(of line: String) -> Int? {
+        let hashes = line.prefix { $0 == "#" }.count
+        guard (1...6).contains(hashes), line.dropFirst(hashes).first == " " else { return nil }
+        return hashes
+    }
+
+    /// The copy bundled with this app: the Mac app's resources, or AfterwordKeyboardKit's copy on iPhone.
+    static func bundled() -> ThirdPartyNoticesDocument? {
+        var url = Bundle.main.url(forResource: "THIRD_PARTY_NOTICES", withExtension: "md")
+        #if os(iOS)
+        url = url ?? KeyboardKitResources.url(forResource: "THIRD_PARTY_NOTICES", withExtension: "md")
+        #endif
+        guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        return ThirdPartyNoticesDocument(markdown: text)
+    }
+}
+
+/// Scrollable, selectable rendering of the bundled third-party notices. The container supplies the
+/// title, so the document's own top-level heading is skipped.
+struct ThirdPartyNoticesView: View {
+    @State private var document: ThirdPartyNoticesDocument?
+    @State private var didLoad = false
+
+    private static let listIndent: CGFloat = 14
+
+    var body: some View {
+        ScrollView {
+            if let document {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(document.blocks.enumerated()), id: \.offset) { _, block in
+                        blockView(block)
+                    }
+                }
+                .padding()
+                .textSelection(.enabled)
+            } else if didLoad {
+                ContentUnavailableView(
+                    "Notices Unavailable",
+                    systemImage: "doc.questionmark",
+                    description: Text("This build doesn’t include THIRD_PARTY_NOTICES.md.")
+                )
+                .padding(.top, 40)
+            }
+        }
+        .navigationTitle("Third-Party Notices")
+        .task {
+            guard !didLoad else { return }
+            document = ThirdPartyNoticesDocument.bundled()
+            didLoad = true
+        }
+    }
+
+    @ViewBuilder
+    private func blockView(_ block: ThirdPartyNoticesDocument.Block) -> some View {
+        switch block {
+        case .heading(let level, _) where level == 1:
+            EmptyView()
+        case .heading(let level, let text):
+            Text(Self.inline(text))
+                .font(level == 2 ? .headline : .subheadline.weight(.semibold))
+                .padding(.top, level == 2 ? 10 : 4)
+        case .paragraph(let text, let indented):
+            Text(Self.inline(text))
+                .font(.callout)
+                .padding(.leading, indented ? Self.listIndent : 0)
+        case .listItem(let text):
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: "•")
+                Text(Self.inline(text))
+            }
+            .font(.callout)
+        case .verbatim(let text, let indented):
+            Text(verbatim: text)
+                .font(.caption.monospaced())
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.leading, indented ? Self.listIndent : 0)
+        }
+    }
+
+    private static func inline(_ markdown: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return (try? AttributedString(markdown: markdown, options: options)) ?? AttributedString(markdown)
+    }
+}
 #endif

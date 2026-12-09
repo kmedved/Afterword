@@ -68,6 +68,14 @@ struct MacSettingsView: View {
 
 private struct MacGeneralSettings: View {
     @ObservedObject var loginItem: LoginItemService
+    @State private var showsNotices = false
+
+    private static var versionDescription: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "–"
+        let build = info?["CFBundleVersion"] as? String ?? "–"
+        return "\(version) (\(build))"
+    }
 
     var body: some View {
         Form {
@@ -94,9 +102,45 @@ private struct MacGeneralSettings: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            Section {
+                LabeledContent("Version", value: Self.versionDescription)
+                LabeledContent("Acknowledgements") {
+                    Button("Third-Party Notices…") { showsNotices = true }
+                }
+            } header: {
+                Text("About")
+            } footer: {
+                Text("Licenses and attributions for the open-source code Afterword includes and the models it downloads.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
         .onAppear { loginItem.refreshStatus() }
+        .sheet(isPresented: $showsNotices) {
+            MacThirdPartyNoticesSheet()
+        }
+    }
+}
+
+private struct MacThirdPartyNoticesSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Third-Party Notices")
+                    .font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding()
+            Divider()
+            ThirdPartyNoticesView()
+        }
+        .frame(minWidth: 560, idealWidth: 640, minHeight: 480, idealHeight: 620)
     }
 }
 

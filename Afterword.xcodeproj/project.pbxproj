@@ -18,6 +18,12 @@
 		AF000000000000000000010A /* Assets.xcassets in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000027 /* Assets.xcassets */; };
 		AF000000000000000000010B /* Assets.xcassets in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000027 /* Assets.xcassets */; };
 		AF000000000000000000010C /* Assets.xcassets in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000027 /* Assets.xcassets */; };
+		AF0000000000000000000E02 /* PrivacyInfo.xcprivacy in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000E01 /* PrivacyInfo.xcprivacy */; };
+		AF0000000000000000000E03 /* PrivacyInfo.xcprivacy in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000E01 /* PrivacyInfo.xcprivacy */; };
+		AF0000000000000000000E04 /* PrivacyInfo.xcprivacy in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000E01 /* PrivacyInfo.xcprivacy */; };
+		AF0000000000000000000E05 /* PrivacyInfo.xcprivacy in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000E01 /* PrivacyInfo.xcprivacy */; };
+		AF0000000000000000000E06 /* PrivacyInfo.xcprivacy in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000E01 /* PrivacyInfo.xcprivacy */; };
+		AF0000000000000000000E08 /* THIRD_PARTY_NOTICES.md in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000E07 /* THIRD_PARTY_NOTICES.md */; };
 		AF000000000000000000010D /* Afterword-Keyboard.appex in Embed Foundation Extensions */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000030 /* Afterword-Keyboard.appex */; settings = { ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		AF000000000000000000010E /* AfterwordCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000404 /* AfterwordCore */; };
 		AF000000000000000000010F /* AfterwordKeyboardKit in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000431 /* AfterwordKeyboardKit */; };
@@ -243,6 +249,8 @@
 		AF0000000000000000000027 /* Assets.xcassets */ = { isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Assets.xcassets"; sourceTree = "<group>"; };
 		AF000000000000000000002E /* Keyboard-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Keyboard-Info.plist"; sourceTree = "<group>"; };
 		AF000000000000000000002F /* Keyboard.entitlements */ = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "Keyboard.entitlements"; sourceTree = "<group>"; };
+		AF0000000000000000000E01 /* PrivacyInfo.xcprivacy */ = { isa = PBXFileReference; lastKnownFileType = text.xml; path = "PrivacyInfo.xcprivacy"; sourceTree = "<group>"; };
+		AF0000000000000000000E07 /* THIRD_PARTY_NOTICES.md */ = { isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "THIRD_PARTY_NOTICES.md"; sourceTree = "<group>"; };
 
 		AF0000000000000000000021 /* Afterword-iPhone.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-iPhone.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AF0000000000000000000022 /* Afterword-Watch.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Afterword-Watch.app"; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -311,6 +319,7 @@
 				AF0000000000000000000026 /* ShareExtension.entitlements */,
 				AF000000000000000000002E /* Keyboard-Info.plist */,
 				AF000000000000000000002F /* Keyboard.entitlements */,
+				AF0000000000000000000E01 /* PrivacyInfo.xcprivacy */,
 			);
 			path = Config;
 			sourceTree = "<group>";
@@ -488,6 +497,7 @@
 			children = (
 				AF0000000000000000000807 /* App */,
 				AF0000000000000000000808 /* Products */,
+				AF0000000000000000000E07 /* THIRD_PARTY_NOTICES.md */,
 			);
 			sourceTree = "<group>";
 		};
@@ -640,6 +650,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AF000000000000000000010A /* Assets.xcassets in Resources */,
+				AF0000000000000000000E02 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -648,6 +659,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AF000000000000000000010B /* Assets.xcassets in Resources */,
+				AF0000000000000000000E03 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -657,19 +669,25 @@
 			files = (
 				AF000000000000000000010C /* Assets.xcassets in Resources */,
 				AF000000000000000000028F /* CohereMetalKernels.metal in Resources */,
+				AF0000000000000000000E04 /* PrivacyInfo.xcprivacy in Resources */,
+				AF0000000000000000000E08 /* THIRD_PARTY_NOTICES.md in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		AF0000000000000000000724 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (
+				AF0000000000000000000E05 /* PrivacyInfo.xcprivacy in Resources */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		AF0000000000000000000725 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (
+				AF0000000000000000000E06 /* PrivacyInfo.xcprivacy in Resources */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */

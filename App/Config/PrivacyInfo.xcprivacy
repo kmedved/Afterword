@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Afterword privacy manifest, copied into every bundle: Afterword-Mac, Afterword-iPhone,
+  Afterword-Watch, Afterword-Share, and Afterword-Keyboard (statically linked AfterwordCore,
+  AfterwordKeyboardKit, FluidAudio, and WhisperKit code is attributed to each binary).
+
+  No tracking and no collected data: audio, transcripts, and dictation stay on device or in the
+  user's own private CloudKit database; opt-in BYOK cleanup sends text with the user's own key.
+
+  Required-reason APIs and where Afterword uses them:
+  - UserDefaults CA92.1: app settings and dictation preferences (UserDefaults.standard).
+    1C8F.1: settings, keyboard bridge, and model state shared through the App Group suite.
+  - FileTimestamp C617.1: creation/modification dates and sizes of recordings, caches, and
+    downloaded models inside the app and App Group containers.
+  - SystemBootTime 35F9.1: elapsed-time measurement (ProcessInfo.systemUptime,
+    mach_absolute_time) for dictation latency, key repeat, and timers.
+  - DiskSpace E174.1: checks free space before downloading models or writing denoised audio.
+  - ActiveKeyboards 3EC4.1: the Afterword Keyboard checks the active input modes.
+-->
+<plist version="1.0">
+<dict>
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>CA92.1</string>
+				<string>1C8F.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>C617.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>35F9.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryDiskSpace</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>E174.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryActiveKeyboards</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>3EC4.1</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
