@@ -21,12 +21,16 @@ private let keyboardRecordTint = Color(red: 0.78, green: 0.14, blue: 0.20)
 @MainActor
 final class KeyboardSettingsModel: ObservableObject {
     @Published private(set) var preferences: KeyboardPreferences
+    /// The keyboard's latest in-keyboard dictation: engine, fallback, and Stop to text in the
+    /// field (`last-dictation.json`; never text).
+    @Published private(set) var lastDictation: KeyboardLastDictation?
     let bridge: KeyboardBridge?
     private var observer: KeyboardBridgeSignalObserver?
 
     init(bridge: KeyboardBridge?) {
         self.bridge = bridge
         preferences = bridge?.preferences ?? .default
+        lastDictation = KeyboardLastDictationTelemetry.read(bridge: bridge)
         observer = bridge.map { _ in
             KeyboardBridgeSignalObserver(.preferences) { [weak self] in
                 MainActor.assumeIsolated { self?.reload() }
@@ -35,8 +39,15 @@ final class KeyboardSettingsModel: ObservableObject {
     }
 
     func reload() {
+        reloadLastDictation()
         guard let stored = bridge?.preferences, stored != preferences else { return }
         preferences = stored
+    }
+
+    /// Re-reads the keyboard's latest dictation (Settings shows it while open).
+    func reloadLastDictation() {
+        let latest = KeyboardLastDictationTelemetry.read(bridge: bridge)
+        if latest != lastDictation { lastDictation = latest }
     }
 
     /// A binding that writes only its own field.
@@ -89,6 +100,7 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var newFrom = ""
     @State private var newTo = ""
     @State private var microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
+    @State private var livePreview = KeyboardLivePreviewSetting.isEnabled
     @State private var now = Date()
     private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -126,7 +138,10 @@ struct iPhoneKeyboardSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .tint(keyboardTint)
         .onAppear { model.reload() }
-        .onReceive(clock) { now = $0 }
+        .onReceive(clock) {
+            now = $0
+            model.reloadLastDictation()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             model.reload()
             microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
@@ -237,10 +252,37 @@ struct iPhoneKeyboardSettingsView: View {
             if model.preferences.warmEngine == .cohereNano {
                 cohereNanoModelStatus
             }
+            lastDictationRow
+            Toggle("Live preview while dictating", isOn: $livePreview)
+                .onChange(of: livePreview) { _, on in
+                    KeyboardLivePreviewSetting.isEnabled = on
+                    KeyboardBridgeSignal.preferences.post()
+                }
         } header: {
             Text("Dictation")
         } footer: {
-            Text("Automatic dictates inside the keyboard on iOS 26 and later, and uses the warm session otherwise. With Parakeet or Cohere Nano, the keyboard runs the model itself once it's downloaded and has loaded (the first load after an update takes a few seconds); until then, when the keyboard is short of memory, or for Cohere Nano a dictation over 35 seconds, it dictates with Apple Speech. The warm session keeps Afterword's microphone open in the background so the Dictate key starts instantly. Dictation audio is transcribed on this iPhone and deleted, never saved as a recording or synced.")
+            Text("Automatic dictates inside the keyboard on iOS 26 and later, and uses the warm session otherwise. With Parakeet or Cohere Nano, the keyboard runs the model itself once it's downloaded and has loaded (the first load after an update takes a few seconds); until then, when the keyboard is short of memory, or for Cohere Nano a dictation over 35 seconds, it dictates with Apple Speech. The warm session keeps Afterword's microphone open in the background so the Dictate key starts instantly. Live preview shows your words in the keyboard as you speak, with Apple Speech when its model is already on this iPhone and the keyboard has memory to spare; the chosen engine still writes the final text. Dictation audio is transcribed on this iPhone and deleted, never saved as a recording or synced.")
+        }
+    }
+
+    /// The keyboard's latest in-keyboard dictation: which engine wrote it and how fast
+    /// ("Cohere Nano · 280 ms"), or why another engine took it ("Apple Speech · recording
+    /// exceeded 35 s"). Never the dictated text.
+    @ViewBuilder
+    private var lastDictationRow: some View {
+        if let last = model.lastDictation {
+            VStack(alignment: .leading, spacing: 2) {
+                LabeledContent("Last dictation") {
+                    Text(last.summary)
+                        .multilineTextAlignment(.trailing)
+                }
+                Text(Date(timeIntervalSince1970: last.at).formatted(.relative(presentation: .named)))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+        } else {
+            LabeledContent("Last dictation", value: "None yet")
         }
     }
 

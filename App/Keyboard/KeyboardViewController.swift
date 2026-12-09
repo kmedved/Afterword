@@ -38,8 +38,11 @@ final class KeyboardViewController: UIInputViewController {
     private var settledJobIDs: Set<String> = []
     /// The field an in-keyboard dictation started in, for holding its result.
     private var localJobDocument: UUID?
-    /// What the strip's Paste dictation inserts.
-    private var offered: (id: String, text: String, held: Bool, style: DictationStyle?)?
+    /// Finished dictations: typed in where they belong, else offered as Paste dictation until
+    /// pasted, dismissed, or expired (`KeyboardDictationDelivery`).
+    private let delivery = KeyboardDictationDelivery()
+    /// A retry of a saved recording is waiting for its model or running (the strip says so).
+    private var savedRetryScheduled = false
     /// Whether Apple Speech's model is installed for in-keyboard dictation (iOS 26+), as last
     /// checked: unknown until the check run when the keyboard appears finishes.
     private enum SpeechAssets { case unknown, checking, ready, unavailable }
@@ -84,7 +87,8 @@ final class KeyboardViewController: UIInputViewController {
         super.viewDidLoad()
         // A recording an earlier keyboard couldn't transcribe (or was ended during) is kept for
         // `retryPendingRecording`; an expired one goes now.
-        KeyboardPendingRecordings.protectFromSweep(bridge: bridge)
+        KeyboardPendingRecordings.installLog()
+        KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge)
         // Any other WAV a keyboard iOS terminated mid-dictation left behind (speech) goes right
         // away. Only unprotected files: one an earlier controller in this process is still
         // capturing or transcribing is never touched.
@@ -136,18 +140,40 @@ final class KeyboardViewController: UIInputViewController {
 
     /// iOS 26+: whether Apple Speech's model is installed, checked as the keyboard appears so a
     /// dictation that couldn't be transcribed here goes to Afterword before anything records.
+    /// With Parakeet or Cohere Nano able to take dictations here, the keyboard is ready at once
+    /// and the check (up to 12 s when Apple Speech's model isn't installed) runs in the
+    /// background, never holding a Dictate tap.
     private func checkSpeechAssets(then action: (() -> Void)? = nil) {
         guard #available(iOS 26.0, *), hasFullAccess, preferences.captureMode == .automatic else {
             action?()
             return
         }
-        speechAssets = .checking
+        let readyNow = KeyboardDictationReadiness.isReadyBeforeAppleSpeechCheck(localEngineCanTake: localEngineCanTake)
+        speechAssets = readyNow ? .ready : .checking
+        if readyNow {
+            action?()
+            if dictateAwaitsAssetCheck {
+                dictateAwaitsAssetCheck = false
+                if isShown { dictateTapped() } else { syncDictation() }
+            }
+        }
         Task { [weak self] in
             let readiness = await KeyboardSpeechEngine.readiness()
             guard let self else { return }
             // Parakeet or Cohere Nano in the keyboard takes the dictation without Apple Speech's model.
             let localCanTake = self.localEngineCanTake
-            self.speechAssets = readiness == .installed || localCanTake ? .ready : .unavailable
+            let ready = KeyboardDictationReadiness.isReady(appleSpeechInstalled: readiness == .installed, localEngineCanTake: localCanTake)
+            if readyNow, ready {
+                KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("assets:", [
+                    "appleSpeech": "\(readiness)",
+                    "engine": self.preferences.warmEngine.rawValue,
+                    "localCanTake": "\(localCanTake)",
+                    "result": "ready",
+                    "checked": "background",
+                ]))
+                return
+            }
+            self.speechAssets = ready ? .ready : .unavailable
             KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("assets:", [
                 "appleSpeech": "\(readiness)",
                 "engine": self.preferences.warmEngine.rawValue,
@@ -159,7 +185,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.inKeyboardUnavailable = true
                 self.syncDictation()
             }
-            action?()
+            if !readyNow { action?() }
             if self.dictateAwaitsAssetCheck {
                 self.dictateAwaitsAssetCheck = false
                 if self.isShown { self.dictateTapped() } else { self.syncDictation() }
@@ -231,6 +257,9 @@ final class KeyboardViewController: UIInputViewController {
         dictateAwaitsAssetCheck = false
         engineWarmUpRetry?.cancel()
         engineWarmUpRetry = nil
+        // A load held back for the typing model's won't happen now that the keyboard hides.
+        KeyboardParakeet.shared.cancelQueuedLoad()
+        KeyboardCohereNano.shared.cancelQueuedLoad()
         host?.keyboardWillDisappear()
         // A dictation under way finishes without the keyboard; its text is held for the next one.
         localDictation?.keyboardWillHide()
@@ -276,6 +305,13 @@ final class KeyboardViewController: UIInputViewController {
         let since = waitingSince ?? Date()
         if host?.typingModelIsLoading == true, Date().timeIntervalSince(since) < Self.typingModelPatience {
             if waitingSince == nil { KeyboardDiagnostics.log.info("engine: waits for the typing model's load") }
+            // Queued, not "not loaded": a dictation meanwhile waits for this load (it's still
+            // loading, as far as it knows) rather than fall over to Apple Speech or be kept.
+            switch preferences.warmEngine {
+            case .parakeet: KeyboardParakeet.shared.queueLoad(variant: preferences.parakeetVariant)
+            case .cohereNano: KeyboardCohereNano.shared.queueLoad()
+            case .appleSpeech: break
+            }
             let retry = DispatchWorkItem { [weak self] in self?.warmUpEngine(waitingSince: since) }
             engineWarmUpRetry = retry
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: retry)
@@ -314,12 +350,16 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// Transcribes a recording an earlier keyboard left (`KeyboardPendingRecordings`): its text
-    /// is held, so it types itself into its own field when that's safe, or is offered as Paste
-    /// dictation.
+    /// Transcribes a recording an earlier keyboard left (`KeyboardPendingRecordingStore`): its
+    /// text is held (and read back) before its WAV goes, so it types itself into its own field
+    /// when that's safe, or is offered as Paste dictation, even if this controller is gone by
+    /// then. The strip's Retry calls it too.
     private func retryPendingRecording(checks: Int = 0) {
         guard #available(iOS 26.0, *), isShown, hasFullAccess, localDictation?.isActive != true,
-              preferences.captureMode == .automatic, bridge?.pendingRecording != nil else { return }
+              preferences.captureMode == .automatic, let bridge, bridge.pendingRecording != nil else {
+            savedRetryScheduled = false
+            return
+        }
         // The chosen model may still be waiting for the typing model's load: the retry waits until
         // it is loading or loaded (then `recognize` waits for it), rather than spend an attempt on
         // Apple Speech. A model that never starts loading (set aside, short of memory) gets 20 s.
@@ -329,16 +369,18 @@ final class KeyboardViewController: UIInputViewController {
         case .appleSpeech: true
         }
         if localEngineCanTake, !localLoaded, !speechModelIsLoading, checks < 20 {
+            savedRetryScheduled = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
                 self?.retryPendingRecording(checks: checks + 1)
             }
             return
         }
-        KeyboardPendingRecordings.retry(bridge: bridge, preferences: preferences, typingState: typingModelState) { [weak self] text, style, document in
-            guard let self, let bridge = self.bridge else { return }
-            bridge.setHeldDictation(KeyboardHeldDictation(text: text, document: document, style: style))
-            self.syncDictation()
+        savedRetryScheduled = false
+        // The store holds the bridge for the whole retry; this controller only hears about it.
+        KeyboardPendingRecordings.retry(bridge: bridge, preferences: preferences, typingState: typingModelState) { [weak self] _ in
+            self?.syncDictation()
         }
+        syncDictation()
     }
 
     override func viewWillLayoutSubviews() {
@@ -402,6 +444,16 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         model.onPasteDictation = { [weak self] in self?.pasteOffered() }
+        model.onDismissOfferedDictation = { [weak self] in self?.dismissOffered() }
+        model.onRetrySavedRecording = { [weak self] in
+            guard let self, !self.savedRetryScheduled else { return }
+            self.retryPendingRecording()
+        }
+        model.onDismissSavedRecording = { [weak self] in
+            guard let self, let saved = self.model.savedRecording, !saved.isRetrying else { return }
+            KeyboardPendingRecordingStore.discardSaved(id: saved.id, bridge: self.bridge)
+            self.syncDictation()
+        }
         model.onDictationBlockAction = { [weak self] _ in self?.openAppToRecord() }
     }
 
@@ -447,9 +499,10 @@ final class KeyboardViewController: UIInputViewController {
         dictation.onLoudness = { [weak self] db in self?.model.liveLoudnessDB = db }
         dictation.onOutcome = { [weak self] outcome in
             guard let self else { return false }
-            self.finishLocal(outcome)
-            return true
+            return self.finishLocal(outcome)
         }
+        dictation.onHeld = { [weak self] in self?.syncDictation() }
+        dictation.onLivePreview = { [weak self] text in self?.model.livePreviewText = text }
         dictation.heldDictationBridge = { [weak self] in self?.bridge }
         dictation.onCaptureUnavailable = { [weak self] in self?.inKeyboardUnavailable = true }
         localDictation = dictation
@@ -498,6 +551,7 @@ final class KeyboardViewController: UIInputViewController {
         adoptWarmJobIfNeeded(snapshot: snapshot, now: now)
         // Results first, so a finished job's text goes in before its state reads as done.
         if isShown { deliverResults(bridge: bridge, now: now) }
+        syncSavedRecording(bridge: bridge)
         if let local = localDictation, local.isVisible {
             setPhase(local.phase == .transcribing ? .transcribing : (local.phase == .recording ? .recording : .starting))
         } else if let job = warmJobID {
@@ -700,6 +754,8 @@ final class KeyboardViewController: UIInputViewController {
         } else if let job = warmJobID, let bridge {
             bridge.send(.cancel, jobID: job, style: model.style)
             KeyboardBridgeSignal.command.post()
+            // A result that still comes for it is consumed without going in.
+            delivery.cancel(jobID: job)
             settleWarmJob()
         }
         setPhase(.idle)
@@ -763,17 +819,20 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - Results
 
-    private func finishLocal(_ outcome: KeyboardLocalDictation.Outcome) {
+    /// A finished in-keyboard dictation. Returns whether its text was typed into its field; when
+    /// it wasn't, `KeyboardLocalDictation` holds it (written and read back before its audio goes)
+    /// and it's offered as Paste dictation.
+    @discardableResult
+    private func finishLocal(_ outcome: KeyboardLocalDictation.Outcome) -> Bool {
+        var typed = false
         switch outcome {
         case .text(let text, let style):
-            let typed = KeyboardDocument.autoInserts(isShown: isShown, started: localJobDocument, current: currentDocument)
+            typed = KeyboardDocument.autoInserts(isShown: isShown, started: localJobDocument, current: currentDocument)
             if typed {
                 host?.insertDictation(text, style: style)
-            } else {
-                // Hidden, or now in another (or an unnamed) field: held, and offered as Paste
-                // dictation rather than typed into a field it wasn't meant for.
-                bridge?.setHeldDictation(KeyboardHeldDictation(text: text, document: localJobDocument, style: style))
             }
+            // Otherwise (hidden, or now in another or an unnamed field) it's held and offered as
+            // Paste dictation rather than typed into a field it wasn't meant for.
             // Stop to the text in the field, timed in the keyboard (never the text itself).
             KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("inserted:", [
                 "how": typed ? "typed" : "held",
@@ -799,60 +858,56 @@ final class KeyboardViewController: UIInputViewController {
         }
         localJobDocument = nil
         syncDictation()
+        return typed
     }
 
     /// The warm session's result for this keyboard's job (or a dictation handed to Afterword
     /// just now) goes in by itself only while the keyboard shows in the field it started in;
-    /// anywhere else it, any other fresh result, and a held one for another field are offered.
+    /// anywhere else it, any other fresh result, and a held one for another field are offered,
+    /// and stay offered on every poll until pasted, dismissed, or expired.
     private func deliverResults(bridge: KeyboardBridge, now: TimeInterval) {
-        var offer: (id: String, text: String, held: Bool, style: DictationStyle?)?
-        if let result = bridge.pendingResult(at: now) {
-            if settledJobIDs.contains(result.jobID) {
-                // Already cancelled or settled by this keyboard: consume quietly without inserting.
-                _ = bridge.claimResult(result.id)
-            } else {
-                let handoff = Self.handoffJob?.id == result.jobID ? Self.handoffJob : nil
-                let ours = result.jobID == warmJobID || handoff != nil
-                if ours {
-                    let started = handoff?.document ?? warmJobDocument ?? result.document
-                    if handoff != nil { Self.handoffJob = nil }
-                    settledJobIDs.insert(result.jobID)
-                    if result.jobID == warmJobID { settleWarmJob() }
-                    if KeyboardDocument.autoInserts(isShown: isShown, started: started, current: currentDocument),
-                       bridge.claimResult(result.id) {
-                        host?.insertDictation(result.text, style: result.style)
-                    } else {
-                        offer = (result.id, result.text, false, result.style)
-                    }
-                } else {
-                    offer = (result.id, result.text, false, result.style)
-                }
-            }
+        let handoff = Self.handoffJob
+        let context = KeyboardDictationDelivery.Context(
+            isShown: isShown,
+            currentDocument: currentDocument,
+            warmJobID: warmJobID,
+            warmJobDocument: warmJobDocument,
+            handoffJobID: handoff?.id,
+            handoffDocument: handoff?.document
+        )
+        let report = delivery.poll(bridge: bridge, context: context, at: now) { [weak self] text, style in
+            self?.host?.insertDictation(text, style: style)
         }
-        if let held = bridge.heldDictation {
-            switch held.delivery(in: currentDocument, at: now) {
-            case .insert:
-                bridge.setHeldDictation(nil)
-                host?.insertDictation(held.text, style: held.style)
-            case .offer:
-                if offer == nil { offer = (held.id, held.text, true, held.style) }
-            case .expired:
-                bridge.setHeldDictation(nil)
-            }
+        if let job = report.finishedJobID {
+            if report.finishedHandoff { Self.handoffJob = nil }
+            settledJobIDs.insert(job)
+            if job == warmJobID { settleWarmJob() }
         }
-        offered = offer
-        if model.offeredDictation != offer?.text { model.offeredDictation = offer?.text }
+        let text = delivery.offer?.text
+        if model.offeredDictation != text { model.offeredDictation = text }
+    }
+
+    /// The strip's saved-recording notice: Retry while a recording is kept to try again.
+    private func syncSavedRecording(bridge: KeyboardBridge) {
+        var saved: KeyboardSavedRecording?
+        if #available(iOS 26.0, *), preferences.captureMode == .automatic, localDictation?.isActive != true {
+            saved = KeyboardPendingRecordingStore.savedRecording(bridge: bridge)
+            if savedRetryScheduled { saved?.isRetrying = true }
+        }
+        if model.savedRecording != saved { model.savedRecording = saved }
     }
 
     private func pasteOffered() {
-        guard let offer = offered, let bridge else { return }
-        if offer.held {
-            bridge.setHeldDictation(nil)
-        } else if !bridge.claimResult(offer.id) {
-            return
+        guard let bridge else { return }
+        delivery.paste(bridge: bridge) { [weak self] text, style in
+            self?.host?.insertDictation(text, style: style)
         }
-        host?.insertDictation(offer.text, style: offer.style)
-        offered = nil
-        model.offeredDictation = nil
+        model.offeredDictation = delivery.offer?.text
+    }
+
+    private func dismissOffered() {
+        guard let bridge else { return }
+        delivery.dismiss(bridge: bridge)
+        model.offeredDictation = delivery.offer?.text
     }
 }

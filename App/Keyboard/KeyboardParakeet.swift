@@ -1,4 +1,5 @@
 import AfterwordCore
+import AfterwordKeyboardKit
 @preconcurrency import CoreML
 import Darwin
 import FluidAudio
@@ -42,6 +43,8 @@ final class KeyboardParakeet {
     private var lastNote = ""
     /// Variants whose load guard has noted this process's launch (once per variant).
     private var notedLaunch: Set<String> = []
+    /// The variant the keyboard will load once the typing model's load is done (`queueLoad`).
+    private(set) var queuedVariant: String?
     private lazy var store: ParakeetModelStore? = SharedSpeechModels.parakeetRoot.map {
         ParakeetModelStore(
             modelsRootURL: $0,
@@ -76,9 +79,33 @@ final class KeyboardParakeet {
         store?.isMarkedComplete(variant: variant) ?? false
     }
 
+    /// `variant` as a dictation sees it: loaded, loading, queued behind the typing model's load,
+    /// or why not.
+    func loadStatus(of variant: String) -> KeyboardSpeechModelLoad {
+        if loadedVariant == variant { return .loaded }
+        if state == .loading(variant: variant) { return .loading }
+        if queuedVariant == variant { return .queued }
+        if case .unavailable(let unavailable, let why) = state, unavailable == variant { return .unavailable(why) }
+        return .notLoaded
+    }
+
+    /// The keyboard holds `variant`'s load back until the typing model's is done: a dictation
+    /// meanwhile sees it as still loading (and may wait for it) rather than not loaded.
+    func queueLoad(variant: String) {
+        guard loadedVariant != variant, state != .loading(variant: variant), !setAside.contains(variant),
+              isInstalled(variant) else { return }
+        queuedVariant = variant
+    }
+
+    /// The held-back load won't happen (the keyboard hid, or another engine was chosen).
+    func cancelQueuedLoad() {
+        queuedVariant = nil
+    }
+
     /// Loads `variant` off the main thread when it's installed and fits the keyboard's memory.
     /// `memoryWarned`: iOS warned this keyboard about memory since it opened.
     func warmUp(variant: String, memoryWarned: Bool = false) {
+        queuedVariant = nil
         guard let store else { return note("parakeet: no App Group") }
         if loadedVariant == variant || state == .loading(variant: variant) { return }
         let loads = SharedSpeechModels.parakeetLoadGuard(variant: variant)
@@ -151,12 +178,7 @@ final class KeyboardParakeet {
     func transcribe(_ url: URL, audioSeconds: Double, variant: String) async -> Result<Transcript, Unavailable> {
         let before = Self.memory()
         guard let store, loadedVariant == variant else {
-            let reason: String
-            switch state {
-            case .loading(let loading) where loading == variant: reason = Unavailable.stillLoading
-            case .unavailable(let unavailable, let why) where unavailable == variant: reason = why
-            default: reason = "not loaded"
-            }
+            let reason = store == nil ? "not loaded" : loadStatus(of: variant).unavailableReason ?? "not loaded"
             return .failure(Unavailable(reason: reason))
         }
         guard !isTranscribing else { return .failure(Unavailable(reason: "another transcription running")) }
@@ -202,14 +224,15 @@ final class KeyboardParakeet {
     struct Unavailable: Error {
         let reason: String
 
-        /// The model is loading (`KeyboardLocalDictation.recognize` may wait for it).
-        static let stillLoading = "still loading"
+        /// The model is loading, or queued to (`KeyboardLocalDictation.recognize` may wait for it).
+        static let stillLoading = KeyboardSpeechModelLoad.stillLoading
     }
 
     /// iOS warned the keyboard about memory: the model goes, now or once its transcription ends,
     /// and no new load starts in this process for `reloadAfterWarning`.
     func handleMemoryWarning() {
         memoryWarnedAt = Date()
+        queuedVariant = nil
         if let inFlight = loadTask {
             loadTask = nil
             inFlight.cancel()
@@ -231,7 +254,7 @@ final class KeyboardParakeet {
     /// isn't installed) and the alternative is losing what was said.
     func waitForLoad(of variant: String, timeout: Duration) async throws -> Bool {
         let deadline = ContinuousClock.now + timeout
-        while state == .loading(variant: variant), ContinuousClock.now < deadline {
+        while loadStatus(of: variant).isPending, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(200))
         }
         return loadedVariant == variant
@@ -239,6 +262,7 @@ final class KeyboardParakeet {
 
     /// Another engine is chosen: the model goes, now or once its transcription ends.
     func releaseIfUnused() {
+        queuedVariant = nil
         if let inFlight = loadTask {
             loadTask = nil
             inFlight.cancel()
@@ -256,6 +280,7 @@ final class KeyboardParakeet {
     /// Unloads the model and waits for it to go, a load under way included (the bench between
     /// engines, and Cohere Nano before it loads).
     func unload() async {
+        queuedVariant = nil
         let inFlight = loadTask
         inFlight?.cancel()
         loadTask = nil

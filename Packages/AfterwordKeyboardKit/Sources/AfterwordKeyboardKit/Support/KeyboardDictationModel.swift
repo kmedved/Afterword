@@ -64,10 +64,21 @@ public final class KeyboardDictationModel: ObservableObject {
     /// A short failure shown in the strip's status slot.
     @Published public var failureMessage: String?
     @Published public var dictationBlock: KeyboardDictationBlock?
-    /// A finished dictation that didn't go in by itself, offered as Paste in the strip.
+    /// A finished dictation that didn't go in by itself, offered as Paste in the strip (with ✕)
+    /// until it's pasted or dismissed.
     @Published public var offeredDictation: String?
+    /// A recording the keyboard couldn't transcribe yet, kept to try again: the strip offers
+    /// Retry (and ✕) until it's transcribed or dismissed.
+    @Published public var savedRecording: KeyboardSavedRecording?
     /// Input loudness in dBFS while recording (about -62 silent).
     public var liveLoudnessDB: Float = -62
+    /// The words said so far, while a live preview runs (`KeyboardLivePreview`); nil shows the
+    /// waveform alone. Only the recording panel redraws for it.
+    public var livePreviewText: String? {
+        didSet { if livePreviewText != oldValue { onLivePreviewChange?() } }
+    }
+    /// The recording panel's redraw for `livePreviewText`.
+    var onLivePreviewChange: (() -> Void)?
 
     /// The finger landed on the Dictate key (wall clock), before it is a tap, hold, or slide:
     /// in-keyboard capture arms here so the first words aren't lost.
@@ -85,6 +96,12 @@ public final class KeyboardDictationModel: ObservableObject {
     public var onStyleSelected: ((DictationStyle) -> Void)?
     public var onOpenURL: ((URL) -> Void)?
     public var onPasteDictation: (() -> Void)?
+    /// The offered dictation's ✕: it's dropped.
+    public var onDismissOfferedDictation: (() -> Void)?
+    /// The saved recording's Retry.
+    public var onRetrySavedRecording: (() -> Void)?
+    /// The saved recording's ✕: it's deleted unheard.
+    public var onDismissSavedRecording: (() -> Void)?
     /// The strip's dictation-block button (Open Afterword / Warm Session).
     public var onDictationBlockAction: ((KeyboardDictationBlock) -> Void)?
 
