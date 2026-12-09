@@ -1828,6 +1828,14 @@ private struct PhoneSettingsView: View {
                         }
                     }
                 }
+
+                Section("About") {
+                    NavigationLink {
+                        ThirdPartyNoticesView()
+                    } label: {
+                        Label("Third-Party Notices", systemImage: "doc.text")
+                    }
+                }
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
