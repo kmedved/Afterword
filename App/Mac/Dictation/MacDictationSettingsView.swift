@@ -594,7 +594,7 @@ struct MacDictationSettingsView: View {
                 }
                 caption(
                     preferences.cleanupTier == .automatic
-                        ? "Runs on-device Apple Foundation Models in WhatsApp, Messages, Slack, Mail, and prose apps to strip fillers and fix mishearings while keeping coding apps and terminals on instant Rules Only."
+                        ? "Runs on-device Apple Foundation Models only in allowlisted chat, mail, and notes apps (Messages, WhatsApp, Slack, Discord, Telegram, Mail, Notes, Pages, Obsidian); coding tools, terminals, remote viewers, and all other apps stay on instant Rules Only."
                         : "Runs on-device Apple Foundation Models in every non-secure app to strip fillers, resolve self-corrections, and fix context-obvious mishearings. Audio and text stay on your Mac."
                 )
             }

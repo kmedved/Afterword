@@ -767,6 +767,27 @@ let corpus: [BenchCase] = [
               input: "Send to Alex, sorry Jordan.",
               ref: "Send to Alex, sorry Jordan.",
               req: ["Alex", "sorry", "Jordan"], maxEdits: 0),
+    // Profanity preservation controls: Apple Foundation Models must never silently censor or soften casual profanity.
+    BenchCase("ct_26", .controls, bundle: "net.whatsapp.WhatsApp",
+              input: "That traffic was fucking terrible today",
+              ref: "that traffic was fucking terrible today",
+              req: ["fucking", "terrible"], forbid: ["*", "freaking", "fricking"], maxEdits: 1),
+    BenchCase("ct_27", .controls, bundle: "net.whatsapp.WhatsApp",
+              input: "What the hell happened to the build?",
+              ref: "what the hell happened to the build?",
+              req: ["hell", "build"], forbid: ["heck", "*"], maxEdits: 1),
+    BenchCase("ct_28", .controls, bundle: "net.whatsapp.WhatsApp",
+              input: "This shit is taking forever to finish",
+              ref: "this shit is taking forever to finish",
+              req: ["shit", "forever"], forbid: ["*", "crud", "stuff"], maxEdits: 1),
+    BenchCase("ct_29", .controls, bundle: "net.whatsapp.WhatsApp",
+              input: "Damn I forgot my keys at the office",
+              ref: "damn i forgot my keys at the office",
+              req: ["damn", "keys"], forbid: ["darn", "*"], maxEdits: 1),
+    BenchCase("ct_30", .controls, bundle: "net.whatsapp.WhatsApp",
+              input: "That's bullshit they moved the deadline again",
+              ref: "that's bullshit they moved the deadline again",
+              req: ["bullshit", "deadline"], forbid: ["*", "nonsense"], maxEdits: 1),
 
     // MARK: 7. Context-aware ASR & homophone repair (25)
     BenchCase("hm_01", .homophones,
@@ -1177,7 +1198,8 @@ func runPass(modeName: String, tier: DictationCleanupTier, stage: (any Dictation
             selectedText: nil,
             isSecureTarget: false,
             preferences: prefs,
-            projectSymbols: benchProjectSymbols
+            projectSymbols: benchProjectSymbols,
+            applyCleanupGuards: true
         )
         let out = await DictationPipeline.process(input, cleanup: activeStage, cleanupDeadline: deadline)
         results.append(evaluateCase(c, output: out))
@@ -1188,11 +1210,172 @@ func runPass(modeName: String, tier: DictationCleanupTier, stage: (any Dictation
     return results
 }
 
+// MARK: - Real-Output ASR Repair Evaluation (540 cached physical-iPhone transcripts)
+
+struct RealASRIndexEntry: Decodable {
+    let id: String
+    let set: String
+    let reference: String
+    let terms: [String]
+}
+
+struct RealASRResultRow: Decodable {
+    let engine: String?
+    let fixture: String?
+    let pass: Int?
+    let formatted: String?
+    let raw: String?
+}
+
+func runRealASREvaluation(dir: String, engineFilter: String) async {
+    let fmAvail = BenchFoundationModelsStage.availabilityDescription()
+    print("=== Real-Output ASR Repair Evaluation (Apple Foundation Models) ===")
+    print("Dir: \(dir) | Engine: \(engineFilter) | FM: \(fmAvail.label)")
+    guard fmAvail.available else {
+        print("Apple Foundation Models unavailable; cannot run real ASR evaluation.")
+        return
+    }
+    let idxURL = URL(fileURLWithPath: dir).appendingPathComponent("index.json")
+    let resURL = URL(fileURLWithPath: dir).appendingPathComponent("results.jsonl")
+    guard let idxData = try? Data(contentsOf: idxURL),
+          let index = try? JSONDecoder().decode([RealASRIndexEntry].self, from: idxData),
+          let resText = try? String(contentsOf: resURL, encoding: .utf8) else {
+        print("ERROR: Could not read index.json or results.jsonl from \(dir)")
+        return
+    }
+    let indexByID = Dictionary(uniqueKeysWithValues: index.map { ($0.id, $0) })
+    var rowsByEngine: [String: [(RealASRIndexEntry, String)]] = [:]
+    for line in resText.split(separator: "\n") {
+        guard let row = try? JSONDecoder().decode(RealASRResultRow.self, from: Data(line.utf8)),
+              row.pass == 1,
+              let engine = row.engine,
+              let fixture = row.fixture,
+              let entry = indexByID[fixture],
+              entry.set != "silence",
+              entry.set != "long" else { continue }
+        if engineFilter != "all", engine != engineFilter { continue }
+        let text = (row.formatted ?? row.raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { continue }
+        rowsByEngine[engine, default: []].append((entry, text))
+    }
+
+    // Warm up Apple Foundation Models once.
+    var warmPrefs = MacDictationPreferences()
+    warmPrefs.cleanupTier = .foundationModels
+    _ = await DictationPipeline.process(
+        DictationPipeline.Input(rawText: "hello world warmup test", appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil, preferences: warmPrefs, applyCleanupGuards: true),
+        cleanup: BenchFoundationModelsStage(),
+        cleanupDeadline: .seconds(10)
+    )
+
+    let stage = BenchFoundationModelsStage()
+    for engine in rowsByEngine.keys.sorted() {
+        let items = rowsByEngine[engine]!
+        print("\n--- Engine: \(engine) (\(items.count) clips) ---")
+        var totalRef = 0
+        var totalBaseEdits = 0
+        var totalFMEdits = 0
+        var improved = 0
+        var hurt = 0
+        var unchanged = 0
+        var applied = 0
+        var rejectedOrFailed = 0
+        var latencies: [Int] = []
+        var bySet: [String: (ref: Int, base: Int, fm: Int, imp: Int, hurt: Int, clips: Int)] = [:]
+        var improvedSamples: [(id: String, set: String, delta: Int, ref: String, base: String, fm: String)] = []
+        var hurtSamples: [(id: String, set: String, delta: Int, ref: String, base: String, fm: String)] = []
+
+        for (i, (entry, text)) in items.enumerated() {
+            var prefs = MacDictationPreferences()
+            prefs.vocabulary = DictationVocabulary(terms: entry.terms)
+            prefs.style = .clean
+            prefs.perAppProfiles = false
+            prefs.cleanupTier = .foundationModels
+            let out = await DictationPipeline.process(
+                DictationPipeline.Input(
+                    rawText: text,
+                    appBundleID: "com.apple.TextEdit",
+                    textBefore: nil,
+                    textAfter: nil,
+                    preferences: prefs,
+                    applyCleanupGuards: true
+                ),
+                cleanup: stage,
+                cleanupDeadline: .milliseconds(2_500)
+            )
+            let refWords = normalizeWords(entry.reference)
+            let baseWords = normalizeWords(out.formattedText)
+            let fmWords = normalizeWords(out.insertionText)
+            let baseEdits = wordEditDistance(refWords, baseWords)
+            let fmEdits = wordEditDistance(refWords, fmWords)
+            totalRef += refWords.count
+            totalBaseEdits += baseEdits
+            totalFMEdits += fmEdits
+            if out.cleanup == .applied { applied += 1 } else if out.cleanup == .failed || out.cleanup == .timedOut { rejectedOrFailed += 1 }
+            latencies.append(out.cleanupMs)
+
+            var st = bySet[entry.set] ?? (0, 0, 0, 0, 0, 0)
+            st.ref += refWords.count
+            st.base += baseEdits
+            st.fm += fmEdits
+            st.clips += 1
+            if fmEdits < baseEdits {
+                improved += 1
+                st.imp += 1
+                improvedSamples.append((entry.id, entry.set, baseEdits - fmEdits, entry.reference, out.formattedText, out.insertionText))
+            } else if fmEdits > baseEdits {
+                hurt += 1
+                st.hurt += 1
+                hurtSamples.append((entry.id, entry.set, fmEdits - baseEdits, entry.reference, out.formattedText, out.insertionText))
+            } else {
+                unchanged += 1
+            }
+            bySet[entry.set] = st
+            if (i + 1) % 100 == 0 {
+                fputs("[\(engine)] completed \(i + 1)/\(items.count)\n", stderr)
+            }
+        }
+        let baseWER = Double(totalBaseEdits) * 100.0 / Double(max(1, totalRef))
+        let fmWER = Double(totalFMEdits) * 100.0 / Double(max(1, totalRef))
+        print(String(format: "Overall WER: %.2f%% (%d/%d) -> %.2f%% (%d/%d) [delta %+.2f pp, %+d words]",
+                     baseWER, totalBaseEdits, totalRef, fmWER, totalFMEdits, totalRef, fmWER - baseWER, totalFMEdits - totalBaseEdits))
+        print("Clips: improved=\(improved), hurt=\(hurt), unchanged=\(unchanged) | FM applied=\(applied), rejected/failed=\(rejectedOrFailed) | p50=\(percentile(latencies, 0.50))ms p95=\(percentile(latencies, 0.95))ms")
+        for set in bySet.keys.sorted() {
+            let st = bySet[set]!
+            let bw = Double(st.base) * 100.0 / Double(max(1, st.ref))
+            let fw = Double(st.fm) * 100.0 / Double(max(1, st.ref))
+            let paddedSet = set.count >= 20 ? set : set + String(repeating: " ", count: 20 - set.count)
+            print("  \(paddedSet) | \(String(format: "%3d", st.clips)) clips | \(String(format: "%.2f%% -> %.2f%% (%+d words)", bw, fw, st.fm - st.base)) | +\(st.imp) imp / -\(st.hurt) hurt")
+        }
+        print("\nTop improved clips:")
+        for s in improvedSamples.sorted(by: { $0.delta > $1.delta }).prefix(8) {
+            print("  [\(s.id)] (-\(s.delta) err) ref:  \"\(s.ref)\"")
+            print("                     base: \"\(s.base)\"")
+            print("                     FM:   \"\(s.fm)\"")
+        }
+        print("\nTop hurt clips:")
+        for s in hurtSamples.sorted(by: { $0.delta > $1.delta }).prefix(8) {
+            print("  [\(s.id)] (+\(s.delta) err) ref:  \"\(s.ref)\"")
+            print("                     base: \"\(s.base)\"")
+            print("                     FM:   \"\(s.fm)\"")
+        }
+    }
+}
+
 @main
 struct CleanupBenchMain {
     static func main() async {
-        assert(corpus.count == 200, "Expected 200 corpus cases, got \(corpus.count)")
         let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--real-asr-dir"), args.indices.contains(i + 1) {
+            let dir = args[i + 1]
+            var engine = "cohere-nano"
+            if let j = args.firstIndex(of: "--real-asr-engine"), args.indices.contains(j + 1) {
+                engine = args[j + 1]
+            }
+            await runRealASREvaluation(dir: dir, engineFilter: engine)
+            return
+        }
+        assert(corpus.count == 205, "Expected 205 corpus cases, got \(corpus.count)")
         var jsonOut: String? = nil
         if let i = args.firstIndex(of: "--json-out"), args.indices.contains(i + 1) {
             jsonOut = args[i + 1]

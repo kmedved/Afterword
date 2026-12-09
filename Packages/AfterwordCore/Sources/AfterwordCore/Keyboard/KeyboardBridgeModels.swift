@@ -393,9 +393,11 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public var autoCapitalization: Bool
     public var formatting: DictationFormatter.Options
     public var vocabulary: DictationVocabulary
-    /// Optional cleanup tier for dictation the containing iPhone app transcribes itself (its warm
-    /// session or host-app flows). Never used inside the keyboard extension, which always stays
-    /// rules-only. Unknown or missing values decode as `.rulesOnly`.
+    /// Optional cleanup tier for keyboard dictation. On iOS 26+, `.foundationModels` and
+    /// `.automatic` run out-of-process Apple Foundation Models directly in the keyboard extension
+    /// (zero weights in-process) and in the warm session; `.anthropicCloud` runs BYOK Claude in the
+    /// host app's warm session and falls back to on-device Foundation Models in the keyboard.
+    /// Unknown or missing values decode as `.rulesOnly`.
     public var hostCleanupTier: DictationCleanupTier
 
     public init(

@@ -132,6 +132,51 @@ public enum DictationFormatter {
         )
     }
 
+    /// Re-enforces deterministic style invariants after an LLM cleanup pass (outside Edit Mode and
+    /// `.verbatim`): strips spurious trailing periods when `!options.endsWithPeriod` or on short
+    /// single-line `.casual` texts, and preserves a `.casual` lowercase sentence start when the
+    /// deterministic formatter produced one.
+    public static func enforcePostCleanupStyle(
+        _ text: String,
+        original: String,
+        style: DictationStyle,
+        options: Options
+    ) -> String {
+        guard style != .verbatim else { return text }
+        var result = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !result.isEmpty else { return "" }
+
+        if !options.endsWithPeriod {
+            result = result
+                .components(separatedBy: "\n")
+                .map(DictationTextRules.droppingFinalFullStop)
+                .joined(separator: "\n")
+        } else if style == .casual, !result.contains("\n") {
+            let sentenceEnds = result.filter { ".!?".contains($0) }.count
+            if sentenceEnds <= 3 {
+                result = DictationTextRules.droppingFinalFullStop(result)
+            }
+        }
+
+        if style == .casual,
+           let origFirst = original.first(where: \.isLetter), origFirst.isLowercase,
+           let idx = result.firstIndex(where: \.isLetter), result[idx].isUppercase {
+            // Preserve lowercase casual opener unless the word is an acronym or inner-caps proper noun.
+            let nextIdx = result.index(after: idx)
+            let wordRest = result[nextIdx...].prefix(while: { $0.isLetter || $0 == "'" || $0 == "’" })
+            let isBarePronounI = wordRest.isEmpty && result[idx] == "I"
+            let hasUpperTail = wordRest.contains(where: \.isUppercase)
+            if !hasUpperTail, isBarePronounI || !wordRest.isEmpty {
+                let origWord = original.prefix(while: { $0.isLetter || $0 == "'" || $0 == "’" }).lowercased()
+                let candWord = (String(result[idx]) + String(wordRest)).lowercased()
+                if origWord == candWord {
+                    result.replaceSubrange(idx...idx, with: String(result[idx]).lowercased())
+                }
+            }
+        }
+        return result
+    }
+
     /// `formatted` joined cleanly to the text around the cursor: one space between it and a
     /// word before it, a space before a following word, and (mid-sentence) a lowercase first
     /// word when `isWord` says the lowercase form is a dictionary word (while protecting code

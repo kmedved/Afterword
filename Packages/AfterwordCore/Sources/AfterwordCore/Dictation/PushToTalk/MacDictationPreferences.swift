@@ -277,25 +277,35 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         activeCustomMode?.cleanupTier ?? cleanupTier
     }
 
-    /// Resolves the concrete cleanup tier for `bundleID`:
+    /// Resolves the concrete cleanup tier for `bundleID` (and optional `windowTitle` for
+    /// browser-hosted remote-desktop sessions):
     /// 1. Active custom mode's `cleanupTier` override wins if set.
-    /// 2. Per-app profile `cleanupTier` override (when `perAppProfiles` is on) wins next.
-    /// 3. `.automatic` routes code/prompt/terminal apps to `.rulesOnly` (`< 4 ms`, zero risk of
-    ///    altering code identifiers or CLI flags) and chat/mail/prose apps to `.foundationModels`.
-    public func resolvedCleanupTier(forBundleID bundleID: String?) -> DictationCleanupTier {
+    /// 2. Explicit user per-app override (`appProfiles.overrides[bundleID]?.cleanupTier`, when
+    ///    `perAppProfiles` is on) wins next.
+    /// 3. `.automatic` uses an explicit allowlist: ONLY known chat, mail, and notes/writing apps
+    ///    (`DictationAppProfiles.automaticAIAllowlist`) get on-device `.foundationModels`; remote
+    ///    viewers (Darko Viewer, Screen Sharing, Chrome Remote Desktop), coding tools, terminals,
+    ///    browsers, and unknown apps ALWAYS stay on instant `.rulesOnly` even if `perAppProfiles`
+    ///    is off.
+    public func resolvedCleanupTier(
+        forBundleID bundleID: String?,
+        windowTitle: String? = nil
+    ) -> DictationCleanupTier {
         let rawTier: DictationCleanupTier
         if let modeTier = activeCustomMode?.cleanupTier {
             rawTier = modeTier
-        } else if perAppProfiles, let profileTier = appProfiles.profile(forBundleID: bundleID)?.cleanupTier {
-            rawTier = profileTier
+        } else if perAppProfiles,
+                  let bundleID,
+                  let overrideTier = appProfiles.overrides[bundleID]?.cleanupTier {
+            rawTier = overrideTier
         } else {
             rawTier = cleanupTier
         }
         guard rawTier == .automatic else { return rawTier }
-        if perAppProfiles, let profile = appProfiles.profile(forBundleID: bundleID) {
-            if profile.codeSymbols == true || profile.flattensNewlines {
-                return .rulesOnly
-            }
+        guard let bundleID,
+              !DictationAppProfiles.isRemoteViewer(bundleID: bundleID, windowTitle: windowTitle),
+              DictationAppProfiles.automaticAIAllowlist.contains(bundleID) else {
+            return .rulesOnly
         }
         return .foundationModels
     }

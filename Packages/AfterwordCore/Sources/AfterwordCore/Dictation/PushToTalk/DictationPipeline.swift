@@ -130,6 +130,52 @@ public struct DictationAppProfiles: Codable, Equatable, Sendable {
         "com.microsoft.Outlook": .mail,
     ]
 
+    /// Known remote-desktop viewer apps whose remote window content is opaque (could be T3 Code
+    /// or a terminal on another Mac). `Automatic` cleanup ALWAYS stays `.rulesOnly` in these apps.
+    public static let remoteViewerBundleIDs: Set<String> = [
+        "com.kmedved.darko-display.viewer",
+        "com.apple.ScreenSharing",
+        "com.microsoft.rdc.macos",
+        "com.realvnc.vncviewer",
+    ]
+
+    /// Returns true if the target is a known remote-desktop viewer (including browser-hosted
+    /// Chrome Remote Desktop tabs).
+    public static func isRemoteViewer(bundleID: String?, windowTitle: String? = nil) -> Bool {
+        guard let bundleID else { return false }
+        if remoteViewerBundleIDs.contains(bundleID) { return true }
+        if (bundleID == "com.google.Chrome" || bundleID.hasPrefix("com.google.Chrome.") || bundleID == "com.apple.Safari"),
+           let title = windowTitle,
+           title.localizedCaseInsensitiveContains("Remote Desktop") {
+            return true
+        }
+        return false
+    }
+
+    /// Explicit allowlist of chat, mail, and notes/writing apps that receive on-device Apple
+    /// Foundation Models cleanup under `DictationCleanupTier.automatic`. Everything else (coding
+    /// apps, terminals, unknown IDEs, browsers, and remote viewers) stays on instant `.rulesOnly`.
+    public static let automaticAIAllowlist: Set<String> = [
+        // Chat
+        "com.apple.MobileSMS",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.Discord",
+        "net.whatsapp.WhatsApp",
+        "ru.keepcoder.Telegram",
+        // Mail
+        "com.apple.mail",
+        "com.microsoft.Outlook",
+        "com.readdle.SparkDesktop",
+        "com.superhuman.Superhuman",
+        "com.mimestream.Mimestream",
+        // Notes & writing
+        "com.apple.Notes",
+        "com.apple.TextEdit",
+        "com.apple.iWork.Pages",
+        "net.shinyfrog.bear",
+        "md.obsidian",
+    ]
+
     /// The override, else the built-in default, else nil.
     public func profile(forBundleID bundleID: String?) -> DictationAppProfile? {
         guard let bundleID else { return nil }
@@ -210,6 +256,9 @@ public enum DictationPipeline {
         public var projectSymbols: [String]
         /// Optional dictionary word checker for mid-sentence continuation lowercasing.
         public var isWord: (@Sendable (String) -> Bool)?
+        /// When true (production LLM callers and benchmarks), applies `DictationCleanupSkipPolicy`
+        /// before calling the stage and `DictationCleanupGuard` before accepting its output.
+        public var applyCleanupGuards: Bool
 
         public init(
             rawText: String,
@@ -220,7 +269,8 @@ public enum DictationPipeline {
             isSecureTarget: Bool = false,
             preferences: MacDictationPreferences,
             projectSymbols: [String] = [],
-            isWord: (@Sendable (String) -> Bool)? = nil
+            isWord: (@Sendable (String) -> Bool)? = nil,
+            applyCleanupGuards: Bool = false
         ) {
             self.rawText = rawText
             self.appBundleID = appBundleID
@@ -231,6 +281,7 @@ public enum DictationPipeline {
             self.preferences = preferences
             self.projectSymbols = projectSymbols
             self.isWord = isWord
+            self.applyCleanupGuards = applyCleanupGuards
         }
     }
 
@@ -316,8 +367,18 @@ public enum DictationPipeline {
             return trimmed
         }()
         // Verbatim style must never be altered by an LLM cleanup stage (Select-to-Rewrite Edit Mode
-        // still runs when the user explicitly selected text to transform).
-        let shouldRunCleanup = !isBlank(formatted) && (style != .verbatim || effectiveSelectedText != nil)
+        // still runs when the user explicitly selected text to transform). Production callers also
+        // apply `DictationCleanupSkipPolicy` so trivial 1-2 word replies skip LLM latency cleanly.
+        let skippedByPolicy = input.applyCleanupGuards
+            && DictationCleanupSkipPolicy.shouldSkipLLM(
+                text: formatted,
+                style: style,
+                isSecure: input.isSecureTarget,
+                hasSelectionForEdit: effectiveSelectedText != nil
+            )
+        let shouldRunCleanup = !isBlank(formatted)
+            && !skippedByPolicy
+            && (style != .verbatim || effectiveSelectedText != nil)
         if let cleanup, shouldRunCleanup {
             let request = DictationCleanupRequest(
                 text: formatted,
@@ -339,10 +400,21 @@ public enum DictationPipeline {
                 if trimmed.isEmpty {
                     outcome = .failed
                 } else if effectiveSelectedText == nil, style != .verbatim {
-                    // An LLM may re-case or "correct" dictionary words; the personal dictionary's
-                    // spellings (and keep-lowercase technical terms) always win over its guess.
-                    cleaned = restoringDictionarySpellings(in: trimmed, input: input, options: resolved.options)
-                    outcome = .applied
+                    if input.applyCleanupGuards,
+                       !DictationCleanupGuard.accepts(original: formatted, candidate: trimmed, style: style).accepted {
+                        outcome = .failed
+                    } else {
+                        // An LLM may re-case or "correct" dictionary words, or tack a final period
+                        // onto a `.casual` / `endsWithPeriod == false` utterance; restore both.
+                        let restored = restoringDictionarySpellings(in: trimmed, input: input, options: resolved.options)
+                        cleaned = DictationFormatter.enforcePostCleanupStyle(
+                            restored,
+                            original: formatted,
+                            style: style,
+                            options: resolved.options
+                        )
+                        outcome = .applied
+                    }
                 } else {
                     cleaned = trimmed
                     outcome = .applied

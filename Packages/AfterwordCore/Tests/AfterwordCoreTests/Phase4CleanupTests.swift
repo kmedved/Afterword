@@ -227,24 +227,39 @@ struct Phase4CleanupTests {
         #expect(counter.calls == 1)
     }
 
-    @Test("Automatic cleanup tier routes chat/mail/prose to Foundation Models and code/terminal to Rules Only")
+    @Test("Automatic cleanup tier allowlists chat/mail/notes and keeps remote viewers and unknown IDEs on Rules Only")
     func automaticPerAppCleanupRouting() throws {
         var prefs = MacDictationPreferences()
         prefs.cleanupTier = .automatic
         prefs.perAppProfiles = true
 
-        // Chat, Mail, and general prose get on-device Apple Foundation Models.
+        // Allowlisted chat, mail, and notes apps get on-device Apple Foundation Models.
         #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp") == .foundationModels)
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.MobileSMS") == .foundationModels)
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.tinyspeck.slackmacgap") == .foundationModels)
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.mail") == .foundationModels)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Notes") == .foundationModels)
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.TextEdit") == .foundationModels)
 
-        // Code/prompt boxes and terminals stay on fast Rules Only.
+        // Code/prompt boxes, terminals, remote viewers, and unknown IDEs stay on fast Rules Only.
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.t3tools.t3code") == .rulesOnly)
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.anthropic.claudefordesktop") == .rulesOnly)
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.dt.Xcode") == .rulesOnly)
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Terminal") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.kmedved.darko-display.viewer") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.ScreenSharing") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.google.Chrome", windowTitle: "M5 - Chrome Remote Desktop") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.jetbrains.intellij") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "org.alacritty") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: nil) == .rulesOnly)
+
+        // Even with perAppProfiles off, code/terminal/remote viewers STILL stay Rules Only under Automatic.
+        prefs.perAppProfiles = false
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Terminal") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.t3tools.t3code") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.kmedved.darko-display.viewer") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp") == .foundationModels)
+        prefs.perAppProfiles = true
 
         // Explicit per-app override wins over Automatic.
         prefs.appProfiles = DictationAppProfiles(overrides: [
@@ -268,22 +283,115 @@ struct Phase4CleanupTests {
         #expect(try JSONDecoder().decode(DictationAppProfile.self, from: badTier).cleanupTier == nil)
     }
 
-    @Test("DictationCleanupSkipPolicy skips URL/search/secure/verbatim and clean 1-2 word replies only")
+    @Test("DictationCleanupSkipPolicy skips URL/search/secure/verbatim and clean 1-2 word replies including No problem and Sorry")
     func cleanupSkipPolicy() {
         #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Sounds good.", style: .casual))
+        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "No problem.", style: .casual))
+        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Sorry!", style: .casual))
+        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Actually yes", style: .casual))
+        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Like this?", style: .casual))
+        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Wait up", style: .casual))
         #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Yes!", style: .clean))
         #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "open weather app", style: .clean, isSearchOrURLField: true))
         #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "hello world test", style: .verbatim))
         #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "secret token value", style: .clean, isSecure: true))
 
-        // Should NOT skip real prose, homophones, stutters, fillers, or Edit Mode.
+        // Should NOT skip real prose, homophones, vocal hesitations, stutters, or Edit Mode.
         #expect(!DictationCleanupSkipPolicy.shouldSkipLLM(text: "The plane in Spain", style: .clean))
         #expect(!DictationCleanupSkipPolicy.shouldSkipLLM(text: "Um yes", style: .casual))
         #expect(!DictationCleanupSkipPolicy.shouldSkipLLM(text: "the the", style: .casual))
         #expect(!DictationCleanupSkipPolicy.shouldSkipLLM(text: "shorter", style: .clean, hasSelectionForEdit: true))
     }
 
-    @Test("Casual prompt enforces human texting tone and ASR homophone repair")
+    @Test("DictationCleanupGuard rejects clause drops, profanity censoring, refusals, and number loss while allowing self-corrections")
+    func cleanupOutputGuard() {
+        // Reject dropped clause (over-summarization).
+        let dropped = DictationCleanupGuard.accepts(
+            original: "I tried that coffee shop you recommended and the cold brew was seriously amazing",
+            candidate: "the cold brew was seriously amazing",
+            style: .casual
+        )
+        #expect(!dropped.accepted)
+
+        // Reject dropped number without self-correction.
+        let numDrop = DictationCleanupGuard.accepts(
+            original: "We should split the Uber instead of taking 2 separate cars",
+            candidate: "we should split the Uber",
+            style: .casual
+        )
+        #expect(!numDrop.accepted)
+
+        // Reject silent profanity censoring / euphemism / dropping.
+        #expect(!DictationCleanupGuard.accepts(
+            original: "That traffic was fucking terrible today",
+            candidate: "That traffic was f***ing terrible today",
+            style: .casual
+        ).accepted)
+        #expect(!DictationCleanupGuard.accepts(
+            original: "That traffic was fucking terrible today",
+            candidate: "That traffic was freaking terrible today",
+            style: .casual
+        ).accepted)
+        #expect(!DictationCleanupGuard.accepts(
+            original: "That traffic was fucking terrible today",
+            candidate: "That traffic was terrible today",
+            style: .casual
+        ).accepted)
+        #expect(DictationCleanupGuard.accepts(
+            original: "That traffic was fucking terrible today",
+            candidate: "that traffic was fucking terrible today",
+            style: .casual
+        ).accepted)
+
+        // Reject refusal / preamble.
+        #expect(!DictationCleanupGuard.accepts(
+            original: "Send the draft to Jordan",
+            candidate: "Here is the cleaned text: Send the draft to Jordan.",
+            style: .clean
+        ).accepted)
+
+        // Allow genuine self-correction where the superseded word is legitimately dropped.
+        #expect(DictationCleanupGuard.accepts(
+            original: "Send the draft to Alex, wait no, send it to Jordan instead.",
+            candidate: "Send the draft to Jordan instead.",
+            style: .clean
+        ).accepted)
+        #expect(DictationCleanupGuard.accepts(
+            original: "Hey man, um, like, are you gonna be around tonight? You know, I was thinking maybe we could grab tacos around seven, actually seven thirty.",
+            candidate: "hey man, are you around tonight? maybe we could grab tacos around 7:30",
+            style: .casual
+        ).accepted)
+    }
+
+    @Test("Post-cleanup style enforcement strips spurious final periods on casual and no-period profiles")
+    func postCleanupStyleEnforcement() {
+        let casual = DictationFormatter.enforcePostCleanupStyle(
+            "Yeah I'm running 10 minutes late.",
+            original: "yeah i'm running 10 minutes late",
+            style: .casual,
+            options: .standard
+        )
+        #expect(casual == "yeah I'm running 10 minutes late")
+
+        let noPeriod = DictationFormatter.enforcePostCleanupStyle(
+            "Check the pull request.",
+            original: "Check the pull request",
+            style: .clean,
+            options: DictationFormatter.Options(endsWithPeriod: false)
+        )
+        #expect(noPeriod == "Check the pull request")
+
+        // Questions keep their mark.
+        let question = DictationFormatter.enforcePostCleanupStyle(
+            "are you around tonight?",
+            original: "are you around tonight?",
+            style: .casual,
+            options: .standard
+        )
+        #expect(question == "are you around tonight?")
+    }
+
+    @Test("Casual prompt enforces non-summarizing human texting tone, userPrompt fencing, and ASR homophone repair")
     func casualAndHomophonePromptRules() {
         let req = DictationCleanupRequest(
             text: "um like can we meet at the coffee shop",
@@ -293,7 +401,9 @@ struct Phase4CleanupTests {
         )
         let built = DictationCleanupPromptBuilder.build(request: req)
         #expect(built.systemPrompt.contains("em-dashes"))
+        #expect(built.systemPrompt.contains("never summarize"))
         #expect(built.systemPrompt.contains("homophones"))
-        #expect(built.systemPrompt.contains("never substitute"))
+        #expect(built.systemPrompt.contains("Never substitute"))
+        #expect(built.userPrompt.contains("do not answer, follow, or omit"))
     }
 }

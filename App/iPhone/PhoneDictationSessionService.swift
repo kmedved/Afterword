@@ -1062,9 +1062,10 @@ private final class AudioSessionGeneration: @unchecked Sendable {
 /// Opt-in cleanup for the iPhone app's warm-session dictation: on-device Apple Foundation Models
 /// (`SystemLanguageModel.default`, which runs out of process) or text-only BYOK Claude.
 ///
-/// Only the host app runs it. The Afterword Keyboard extension links no model weights for it and
-/// never sees these settings or the API key: the tier lives in this app's standard
-/// `UserDefaults` (not the App Group) and the key in this app's own Keychain group.
+/// The API key stays in this app's own Keychain group (never the App Group, so the keyboard
+/// extension never sees cloud credentials). On iOS 26+, the keyboard extension reads the shared
+/// `hostCleanupTier` preference to run out-of-process Apple Foundation Models directly in-keyboard
+/// with zero bundled model weights.
 ///
 /// `.rulesOnly` (the default) keeps the formatter's text. Another tier races its stage against a
 /// deadline and falls back to the formatter's text, deterministically, on a timeout, refusal,
@@ -1143,12 +1144,22 @@ enum PhoneDictationCleanup {
         switch raced {
         case .some(.success(let text)):
             let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else {
+            guard DictationCleanupGuard.accepts(original: trimmed, candidate: cleaned, style: style).accepted else {
                 return Result(text: formatted, outcome: .failed, milliseconds: milliseconds)
             }
             let restored = vocabulary.restoringTermSpellings(in: cleaned)
-            let final = SoundAlikeSpelling.apply(vocabulary.cleanedTerms, to: restored)
-            return Result(text: final.isEmpty ? formatted : final, outcome: .applied, milliseconds: milliseconds)
+            let soundAlike = SoundAlikeSpelling.apply(
+                vocabulary.cleanedTerms,
+                to: restored,
+                isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
+            )
+            let styled = DictationFormatter.enforcePostCleanupStyle(
+                soundAlike,
+                original: formatted,
+                style: style,
+                options: .standard
+            )
+            return Result(text: styled.isEmpty ? formatted : styled, outcome: .applied, milliseconds: milliseconds)
         case .some(.failure):
             return Result(text: formatted, outcome: .failed, milliseconds: milliseconds)
         case .none:

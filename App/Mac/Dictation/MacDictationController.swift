@@ -1007,7 +1007,23 @@ final class MacDictationController: ObservableObject {
             let target = await self.inserter.currentTarget(readsSelection: selectionPolicy)
             if self.capturing === dictation {
                 self.targetAppName = target.appName
-                self.activeStyle = dictation.preferences.resolvedProfile(forBundleID: target.appBundleID).style
+                let resolvedProfile = dictation.preferences.resolvedProfile(forBundleID: target.appBundleID)
+                self.activeStyle = resolvedProfile.style
+                // Prewarm Apple Foundation Models while the user is still speaking so cold loads
+                // hide behind capture time.
+                if !target.isSecure,
+                   resolvedProfile.style != .verbatim,
+                   dictation.preferences.resolvedCleanupTier(
+                       forBundleID: target.appBundleID,
+                       windowTitle: target.windowTitle
+                   ) == .foundationModels {
+                    FoundationModelsCleanupStage.prewarm(
+                        style: resolvedProfile.style,
+                        vocabulary: dictation.preferences.vocabulary,
+                        customMode: dictation.preferences.activeCustomMode,
+                        locale: dictation.preferences.locale
+                    )
+                }
             }
             return target
         }
@@ -1216,6 +1232,7 @@ final class MacDictationController: ObservableObject {
         let keyDownTarget = await dictation.keyDownTarget?.value ?? .unknown
         let sameTarget = inserter.isSameTarget(keyDownTarget, releaseTarget)
         let targetBundleID = releaseTarget.appBundleID ?? keyDownTarget.appBundleID
+        let targetWindowTitle = releaseTarget.windowTitle ?? keyDownTarget.windowTitle
         // Select-to-Rewrite only when opted in, never into a secure target, and never in a
         // terminal-style profile (a highlighted selection there is scrollback; the dictation is
         // inserted literally instead of rewriting it).
@@ -1231,6 +1248,7 @@ final class MacDictationController: ObservableObject {
         let cleanupResolution = MacDictationCleanupFactory.resolve(
             preferences: prefs,
             targetBundleID: targetBundleID,
+            targetWindowTitle: targetWindowTitle,
             isSecure: releaseTarget.isSecure,
             hasSelectionForEdit: hasSelection
         )
@@ -1246,7 +1264,8 @@ final class MacDictationController: ObservableObject {
                 isSecureTarget: releaseTarget.isSecure,
                 preferences: prefs,
                 projectSymbols: projectSymbols,
-                isWord: Self.continuationWordChecker(for: prefs)
+                isWord: Self.continuationWordChecker(for: prefs),
+                applyCleanupGuards: true
             ),
             cleanup: cleanupResolution.stage,
             cleanupDeadline: cleanupResolution.deadline

@@ -13,9 +13,35 @@ struct FoundationModelsCleanupStage: DictationCleanupStage, Sendable {
     var displayName: String { "On-Device AI" }
 
     let includeSurroundingContext: Bool
+    let locale: Locale?
 
-    init(includeSurroundingContext: Bool = false) {
+    init(includeSurroundingContext: Bool = false, locale: Locale? = nil) {
         self.includeSurroundingContext = includeSurroundingContext
+        self.locale = locale
+    }
+
+    static func prewarm(
+        style: DictationStyle,
+        vocabulary: DictationVocabulary,
+        customMode: DictationCustomMode?,
+        locale: Locale?
+    ) {
+        #if canImport(FoundationModels)
+        guard #available(macOS 26.0, *),
+              case .available = SystemLanguageModel.default.availability else { return }
+        let targetLocale = locale ?? Locale.current
+        guard SystemLanguageModel.default.supportsLocale(targetLocale) else { return }
+        let request = DictationCleanupRequest(
+            text: "",
+            style: style,
+            appBundleID: nil,
+            vocabulary: vocabulary,
+            customMode: customMode
+        )
+        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
+        let session = LanguageModelSession(instructions: built.systemPrompt)
+        session.prewarm()
+        #endif
     }
 
     static func availabilityDescription() -> (available: Bool, label: String) {
@@ -42,20 +68,16 @@ struct FoundationModelsCleanupStage: DictationCleanupStage, Sendable {
     }
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
-        if DictationCleanupSkipPolicy.shouldSkipLLM(
-            text: request.text,
-            style: request.style,
-            isSecure: request.isSecureTarget,
-            hasSelectionForEdit: request.selectedText != nil
-        ) {
-            return request.text
-        }
         #if canImport(FoundationModels)
         guard #available(macOS 26.0, *) else {
             throw CleanupServiceError.unavailable("Apple Foundation Models requires macOS 26+.")
         }
         guard case .available = SystemLanguageModel.default.availability else {
             throw CleanupServiceError.unavailable(Self.availabilityDescription().label)
+        }
+        let targetLocale = locale ?? Locale.current
+        guard SystemLanguageModel.default.supportsLocale(targetLocale) else {
+            throw CleanupServiceError.unavailable("Apple Foundation Models does not support \(targetLocale.identifier).")
         }
         let built = DictationCleanupPromptBuilder.build(
             request: request,
@@ -228,13 +250,17 @@ enum MacDictationCleanupFactory {
     static func resolve(
         preferences: MacDictationPreferences,
         targetBundleID: String?,
+        targetWindowTitle: String? = nil,
         isSecure: Bool,
         hasSelectionForEdit: Bool
     ) -> Resolution {
         guard !isSecure else {
             return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
         }
-        var tier = preferences.resolvedCleanupTier(forBundleID: targetBundleID)
+        var tier = preferences.resolvedCleanupTier(
+            forBundleID: targetBundleID,
+            windowTitle: targetWindowTitle
+        )
         // Select-to-Rewrite Edit Mode requires an LLM stage; if the user is on `.rulesOnly` and
         // selects text with Edit Mode on, automatically use on-device Apple Foundation Models if
         // available. Never with Edit Mode off (the default: a selection is replaced literally), and
@@ -256,9 +282,10 @@ enum MacDictationCleanupFactory {
             }
             return Resolution(
                 stage: FoundationModelsCleanupStage(
-                    includeSurroundingContext: preferences.cloudCleanup.sendSurroundingContext
+                    includeSurroundingContext: preferences.cloudCleanup.sendSurroundingContext,
+                    locale: preferences.locale
                 ),
-                deadline: max(timeout, .milliseconds(3_500)),
+                deadline: max(timeout, .milliseconds(2_000)),
                 usesCloud: false
             )
         case .localLLM:

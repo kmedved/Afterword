@@ -441,7 +441,7 @@ struct iPhoneKeyboardSettingsView: View {
         Picker("Text Cleanup", selection: $warmCleanupTier) {
             Text("Rules Only (Fastest)").tag(DictationCleanupTier.rulesOnly)
             Text("Apple Foundation Models (On-Device)").tag(DictationCleanupTier.foundationModels)
-            Text("Claude Cloud (Warm Session BYOK)").tag(DictationCleanupTier.anthropicCloud)
+            Text("Claude Cloud (Warm Session · FM In-Keyboard)").tag(DictationCleanupTier.anthropicCloud)
         }
         .onAppear {
             if model.preferences.hostCleanupTier != warmCleanupTier,

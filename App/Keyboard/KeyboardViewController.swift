@@ -38,6 +38,10 @@ final class KeyboardViewController: UIInputViewController {
     private var settledJobIDs: Set<String> = []
     /// The field an in-keyboard dictation started in, for holding its result.
     private var localJobDocument: UUID?
+    /// Per-document style overrides chosen from the keyboard strip (bounded to 32 documents so
+    /// switching a Mail draft to Polished doesn't overwrite the user's default style back in WhatsApp).
+    private var documentStyleOverrides: [UUID: DictationStyle] = [:]
+    private var documentStyleOrder: [UUID] = []
     /// Finished dictations: typed in where they belong, else offered as Paste dictation until
     /// pasted, dismissed, or expired (`KeyboardDictationDelivery`).
     private let delivery = KeyboardDictationDelivery()
@@ -131,7 +135,7 @@ final class KeyboardViewController: UIInputViewController {
         inKeyboardUnavailable = false
         reportFullAccess(force: true)
         reloadPreferences()
-        model.style = preferences.style
+        model.style = effectiveStyleForCurrentField()
         host?.prepareForField()
         checkSpeechAssets()
         syncDictation()
@@ -391,6 +395,10 @@ final class KeyboardViewController: UIInputViewController {
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         host?.textDidChange()
+        if localDictation?.isActive != true, warmJobID == nil {
+            let resolved = effectiveStyleForCurrentField()
+            if model.style != resolved { model.style = resolved }
+        }
     }
 
     override func selectionDidChange(_ textInput: UITextInput?) {
@@ -492,6 +500,7 @@ final class KeyboardViewController: UIInputViewController {
         let dictation = KeyboardLocalDictation(hostView: view)
         dictation.preferences = { [weak self] in self?.preferences ?? .default }
         dictation.typingModelState = { [weak self] in self?.typingModelState ?? "off" }
+        dictation.isKeyboardShown = { [weak self] in self?.isShown ?? false }
         dictation.onPhaseChange = { [weak self] _ in
             self?.syncDictation()
             self?.schedulePoll()
@@ -723,7 +732,11 @@ final class KeyboardViewController: UIInputViewController {
             localJobDocument = currentDocument
             let local = makeLocalDictation()
             local.jobDocument = localJobDocument
-            if !local.begin(style: model.style, isSearchOrURLField: isSearchOrURLTarget) {
+            if !local.begin(
+                style: model.style,
+                isSearchOrURLField: isSearchOrURLTarget,
+                fieldTraits: nonPIIFieldTraitsSummary
+            ) {
                 model.dictationBlock = .memory
             }
         case .insufficientMemory:
@@ -733,8 +746,9 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// True when the active host text field is a URL bar, search box, email address, or number pad
-    /// where LLM text cleanup should never rewrite what the user dictated.
+    /// True when the active host text field is a URL bar, search box, email/username/OTP field,
+    /// code/SSH terminal (`autocorrectionType == .no && autocapitalizationType == .none`), or
+    /// number pad where LLM text cleanup should never rewrite what the user dictated.
     private var isSearchOrURLTarget: Bool {
         let proxy = textDocumentProxy
         switch proxy.keyboardType {
@@ -743,12 +757,42 @@ final class KeyboardViewController: UIInputViewController {
         default:
             break
         }
-        switch proxy.returnKeyType {
-        case .search, .go:
-            return true
-        default:
-            return false
+        if let contentType = proxy.textContentType {
+            switch contentType {
+            case .URL, .emailAddress, .username, .oneTimeCode, .telephoneNumber, .password, .newPassword:
+                return true
+            default:
+                break
+            }
         }
+        if proxy.autocorrectionType == .no && proxy.autocapitalizationType == .none {
+            return true
+        }
+        if proxy.returnKeyType == .search {
+            return true
+        }
+        if proxy.returnKeyType == .go && proxy.autocorrectionType == .no {
+            return true
+        }
+        return false
+    }
+
+    /// Privacy-safe summary of `UITextInputTraits` (never text) for keyboard diagnostics.
+    private var nonPIIFieldTraitsSummary: String {
+        let proxy = textDocumentProxy
+        let kb = proxy.keyboardType?.rawValue ?? -1
+        let ret = proxy.returnKeyType?.rawValue ?? -1
+        let ac = proxy.autocorrectionType?.rawValue ?? -1
+        let cap = proxy.autocapitalizationType?.rawValue ?? -1
+        let ct = proxy.textContentType?.rawValue ?? "none"
+        return "kb=\(kb),ret=\(ret),ac=\(ac),cap=\(cap),ct=\(ct)"
+    }
+
+    private func effectiveStyleForCurrentField() -> DictationStyle {
+        if let doc = currentDocument, let override = documentStyleOverrides[doc] {
+            return override
+        }
+        return preferences.style
     }
 
     private func stopTapped() {
@@ -782,10 +826,14 @@ final class KeyboardViewController: UIInputViewController {
     private func select(_ style: DictationStyle) {
         model.style = style
         localDictation?.updateStyle(style)
-        preferences.style = style
-        if let bridge {
-            bridge.updatePreferences { $0.style = style }
-            KeyboardBridgeSignal.preferences.post()
+        if let doc = currentDocument {
+            documentStyleOverrides[doc] = style
+            documentStyleOrder.removeAll { $0 == doc }
+            documentStyleOrder.append(doc)
+            if documentStyleOrder.count > 32, let oldest = documentStyleOrder.first {
+                documentStyleOrder.removeFirst()
+                documentStyleOverrides.removeValue(forKey: oldest)
+            }
         }
     }
 

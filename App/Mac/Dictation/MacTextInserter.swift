@@ -565,22 +565,10 @@ final class MacTextInserter {
         "com.google.Chrome.", "com.todesktop.", "com.jetbrains.", "dev.warp.", "org.mozilla.", "com.electron.",
     ]
 
-    static let remoteViewerBundleIDs: Set<String> = [
-        "com.kmedved.darko-display.viewer",
-        "com.apple.ScreenSharing",
-        "com.microsoft.rdc.macos",
-        "com.realvnc.vncviewer",
-    ]
+    static let remoteViewerBundleIDs: Set<String> = DictationAppProfiles.remoteViewerBundleIDs
 
     static func isRemoteViewerTarget(bundleID: String?, windowTitle: String?) -> Bool {
-        guard let bundleID else { return false }
-        if remoteViewerBundleIDs.contains(bundleID) { return true }
-        if (bundleID == "com.google.Chrome" || bundleID.hasPrefix("com.google.Chrome.") || bundleID == "com.apple.Safari"),
-           let title = windowTitle,
-           title.localizedCaseInsensitiveContains("Remote Desktop") {
-            return true
-        }
-        return false
+        DictationAppProfiles.isRemoteViewer(bundleID: bundleID, windowTitle: windowTitle)
     }
 
     /// Why AX insertion is skipped for `app`, or nil to try it (with verification).

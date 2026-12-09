@@ -81,6 +81,10 @@ final class KeyboardLocalDictation {
     var preferences: () -> KeyboardPreferences = { .default }
     /// The typing model's state as the diagnostics log names it ("loaded", "off", ...).
     var typingModelState: () -> String = { "off" }
+    /// Whether the keyboard view controller is still visible on screen. When false (app switch or
+    /// screen lock), LLM cleanup is skipped so `KeyboardHeldDictation` persists before iOS suspends
+    /// the extension.
+    var isKeyboardShown: @MainActor @Sendable () -> Bool = { true }
 
     private(set) var phase: Phase = .idle {
         didSet { if phase != oldValue { onPhaseChange?(phase) } }
@@ -91,6 +95,7 @@ final class KeyboardLocalDictation {
     private var isCommitted = false
     private var style: DictationStyle = .polished
     private var isSearchOrURLField = false
+    private var fieldTraits: String?
     private var stopFallback: DispatchWorkItem?
     /// Holds this dictation alive from Stop until `finishCapture` hands its WAV to the
     /// transcription task, so a keyboard controller going away mid-flush never drops it.
@@ -179,17 +184,23 @@ final class KeyboardLocalDictation {
 
     /// The tap: the armed capture becomes a dictation (arming now if the touch-down didn't).
     @discardableResult
-    func begin(style: DictationStyle, isSearchOrURLField: Bool = false) -> Bool {
+    func begin(style: DictationStyle, isSearchOrURLField: Bool = false, fieldTraits: String? = nil) -> Bool {
         if phase == .idle, !arm() { return false }
         guard phase == .arming else { return phase == .starting || phase == .recording }
         self.style = style
         self.isSearchOrURLField = isSearchOrURLField
+        self.fieldTraits = fieldTraits
         isCommitted = true
         phase = pcm == nil ? .starting : .recording
         let limit = DispatchWorkItem { [weak self] in self?.stop() }
         durationLimit = limit
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.maxDuration, execute: limit)
         startLivePreviewIfWanted()
+        let prefs = preferences()
+        if !isSearchOrURLField, style != .verbatim,
+           prefs.hostCleanupTier.usesFoundationModels || prefs.hostCleanupTier == .anthropicCloud {
+            KeyboardFoundationCleanup.prewarm(style: style, preferences: prefs)
+        }
         return true
     }
 
@@ -507,7 +518,9 @@ final class KeyboardLocalDictation {
             typingState: typingModelState(),
             flush: flush,
             capture: capture,
-            isSearchOrURLField: isSearchOrURLField
+            isSearchOrURLField: isSearchOrURLField,
+            fieldTraits: fieldTraits,
+            isKeyboardShown: isKeyboardShown
         )
         // Saved before anything else (the checkpoint's record, when the keyboard hid, with its
         // final length): if no engine can transcribe it now, or iOS ends the keyboard mid-way,
@@ -675,6 +688,7 @@ final class KeyboardLocalDictation {
         var reason: String?
         var cleanup: String?
         var cleanupMs: Int?
+        var cleanupCold: Bool?
         var cleanupReason: String?
     }
 
@@ -705,17 +719,30 @@ final class KeyboardLocalDictation {
                 )
             }.value
             var finalText = formatted
-            if !formatted.isEmpty, preferences.hostCleanupTier.usesFoundationModels {
-                let cleaned = await KeyboardFoundationCleanup.clean(
-                    formatted,
-                    style: record.style,
-                    preferences: preferences,
-                    isSearchOrURLField: context.isSearchOrURLField
-                )
-                finalText = cleaned.text
-                trace.cleanup = cleaned.status
-                trace.cleanupMs = cleaned.milliseconds
-                trace.cleanupReason = cleaned.reason
+            let wantsInKeyboardCleanup = preferences.hostCleanupTier.usesFoundationModels
+                || preferences.hostCleanupTier == .anthropicCloud
+            if !formatted.isEmpty, wantsInKeyboardCleanup {
+                let shownNow = await MainActor.run { context.isKeyboardShown() }
+                if retry {
+                    trace.cleanup = "skipped"
+                    trace.cleanupReason = "retry"
+                } else if !shownNow {
+                    // Keyboard already hid: persist held text immediately instead of risking suspension.
+                    trace.cleanup = "skipped"
+                    trace.cleanupReason = "hidden"
+                } else {
+                    let cleaned = await KeyboardFoundationCleanup.clean(
+                        formatted,
+                        style: record.style,
+                        preferences: preferences,
+                        isSearchOrURLField: context.isSearchOrURLField
+                    )
+                    finalText = cleaned.text
+                    trace.cleanup = cleaned.status
+                    trace.cleanupMs = cleaned.milliseconds
+                    trace.cleanupCold = cleaned.wasCold
+                    trace.cleanupReason = cleaned.reason
+                }
             }
             trace.result = finalText.isEmpty ? "empty" : "text"
             finished = Finished(outcome: finalText.isEmpty ? .nothingHeard : .text(finalText, style: record.style), keep: false)
@@ -755,7 +782,9 @@ final class KeyboardLocalDictation {
             ("attempt", retry ? String(record.attempts) : nil),
             ("cleanup", trace.cleanup),
             ("cleanupMs", trace.cleanupMs.map(String.init)),
+            ("cleanupCold", trace.cleanupCold.map { $0 ? "true" : "false" }),
             ("cleanupReason", trace.cleanupReason),
+            ("field", retry ? nil : context.fieldTraits),
         ]
         if let capture = context.capture {
             // Whether every chunk the page made reached the WAV: an incomplete capture says so.
@@ -890,21 +919,29 @@ struct KeyboardTranscriptionContext: Sendable {
     let flush: Double?
     /// Nil for a retried recording.
     let capture: Capture?
-    /// True when the active text field is a URL, email, search, or numeric field.
+    /// True when the active text field is a URL, email, search, code/SSH, or numeric field.
     let isSearchOrURLField: Bool
+    /// Non-PII UITextInputTraits summary ("kb=... ret=... content=...") for diagnostics.
+    let fieldTraits: String?
+    /// Checked right before LLM cleanup so a disappearing keyboard skips XPC and persists text fast.
+    let isKeyboardShown: @MainActor @Sendable () -> Bool
 
     init(
         peak: Float?,
         typingState: String,
         flush: Double? = nil,
         capture: Capture? = nil,
-        isSearchOrURLField: Bool = false
+        isSearchOrURLField: Bool = false,
+        fieldTraits: String? = nil,
+        isKeyboardShown: @escaping @MainActor @Sendable () -> Bool = { true }
     ) {
         peakDBFS = peak.map { String(format: "%.0f", 20 * log10(max($0, 0.000_01))) }
         self.typingState = typingState
         self.flush = flush
         self.capture = capture
         self.isSearchOrURLField = isSearchOrURLField
+        self.fieldTraits = fieldTraits
+        self.isKeyboardShown = isKeyboardShown
     }
 }
 
@@ -912,21 +949,47 @@ struct KeyboardTranscriptionContext: Sendable {
 ///
 /// `FoundationModels.framework` runs out of process in Apple's system daemon (zero model weights
 /// inside the keyboard's 177 MB Jetsam limit). Every call is guarded by memory headroom, smart
-/// field/length skip rules (`DictationCleanupSkipPolicy`), a strict deadline race, post-LLM
-/// personal-dictionary restoration, and deterministic fallback to the formatter's text.
+/// field/length skip rules (`DictationCleanupSkipPolicy`), locale support, prewarm-on-record, a
+/// strict 1.5 s deadline race, `DictationCleanupGuard` acceptance check, post-LLM personal
+/// dictionary & style enforcement, and deterministic fallback to the formatter's text.
 enum KeyboardFoundationCleanup {
     struct Outcome: Sendable {
         let text: String
         /// "applied", "skipped", "timedOut", "failed", or "unavailable".
         let status: String
         let milliseconds: Int
+        let wasCold: Bool?
         let reason: String?
     }
 
     /// Minimum free memory before invoking an out-of-process FoundationModels XPC request.
     private static let minAvailableBytes: UInt64 = 48 * 1024 * 1024
-    /// Strict wall-clock ceiling so a cold/stalled model never holds up a dictation.
-    private static let deadline: Duration = .milliseconds(3_000)
+    /// Tight interactive ceiling so a cold/stalled model never holds up a dictation.
+    private static let deadline: Duration = .milliseconds(1_500)
+    /// Tracks whether this keyboard process has completed a FoundationModels call yet (for cold/warm logging).
+    private static let hasWarmed = OSAllocatedUnfairLock(initialState: false)
+
+    @MainActor
+    static func prewarm(style: DictationStyle, preferences: KeyboardPreferences) {
+        #if canImport(FoundationModels)
+        guard #available(iOS 26.0, *),
+              case .available = SystemLanguageModel.default.availability else { return }
+        let locale = preferences.formatting.language.map(Locale.init(identifier:)) ?? Locale.current
+        guard SystemLanguageModel.default.supportsLocale(locale) else { return }
+        let available = UInt64(os_proc_available_memory())
+        let allowZero = KeyboardLocalDictation.allowsZeroHeadroom
+        if !(allowZero && available == 0), available < minAvailableBytes { return }
+        let request = DictationCleanupRequest(
+            text: "",
+            style: style,
+            appBundleID: nil,
+            vocabulary: preferences.vocabulary
+        )
+        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
+        let session = LanguageModelSession(instructions: built.systemPrompt)
+        session.prewarm()
+        #endif
+    }
 
     static func clean(
         _ formatted: String,
@@ -941,17 +1004,17 @@ enum KeyboardFoundationCleanup {
             isSearchOrURLField: isSearchOrURLField
         ) {
             let reason = isSearchOrURLField ? "search_or_url_field" : (style == .verbatim ? "verbatim" : "short_clean")
-            return Outcome(text: formatted, status: "skipped", milliseconds: 0, reason: reason)
+            return Outcome(text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: reason)
         }
         let available = await MainActor.run { KeyboardLocalDictation.memoryHeadroom }
         let allowZero = await MainActor.run { KeyboardLocalDictation.allowsZeroHeadroom }
         if !(allowZero && available == 0), available < minAvailableBytes {
-            return Outcome(text: formatted, status: "skipped", milliseconds: 0, reason: "low_memory")
+            return Outcome(text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: "low_memory")
         }
 
         #if canImport(FoundationModels)
         guard #available(iOS 26.0, *) else {
-            return Outcome(text: formatted, status: "unavailable", milliseconds: 0, reason: "requires_ios26")
+            return Outcome(text: formatted, status: "unavailable", milliseconds: 0, wasCold: nil, reason: "requires_ios26")
         }
         switch SystemLanguageModel.default.availability {
         case .available:
@@ -963,9 +1026,17 @@ enum KeyboardFoundationCleanup {
             case .modelNotReady: "model_not_ready"
             @unknown default: "unavailable"
             }
-            return Outcome(text: formatted, status: "unavailable", milliseconds: 0, reason: label)
+            return Outcome(text: formatted, status: "unavailable", milliseconds: 0, wasCold: nil, reason: label)
+        }
+        let locale = preferences.formatting.language.map(Locale.init(identifier:)) ?? Locale.current
+        guard SystemLanguageModel.default.supportsLocale(locale) else {
+            return Outcome(text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: "unsupported_locale")
         }
 
+        let wasCold = hasWarmed.withLock { warmed -> Bool in
+            let cold = !warmed
+            return cold
+        }
         let request = DictationCleanupRequest(
             text: formatted,
             style: style,
@@ -980,26 +1051,39 @@ enum KeyboardFoundationCleanup {
 
         switch raced {
         case .some(.success(let raw)):
+            hasWarmed.withLock { $0 = true }
             let stripped = stripWrappers(raw)
-            guard !stripped.isEmpty else {
-                return Outcome(text: formatted, status: "failed", milliseconds: ms, reason: "empty")
+            let verdict = DictationCleanupGuard.accepts(original: formatted, candidate: stripped, style: style)
+            guard verdict.accepted else {
+                return Outcome(text: formatted, status: "failed", milliseconds: ms, wasCold: wasCold, reason: verdict.reason ?? "rejected")
             }
-            let restored = preferences.vocabulary.restoringTermSpellings(in: stripped)
-            let final = SoundAlikeSpelling.apply(
+            let restored = preferences.vocabulary.restoringTermSpellings(
+                in: stripped,
+                preserveLowercase: preferences.formatting.preserveLowercaseTerms,
+                joinSpokenIdentifiers: preferences.formatting.codeSymbols
+            )
+            let soundAlike = SoundAlikeSpelling.apply(
                 preferences.vocabulary.cleanedTerms,
                 to: restored,
                 language: preferences.formatting.language,
+                allowDistinctiveLowercaseTerms: preferences.formatting.preserveLowercaseTerms,
                 isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
             )
-            return Outcome(text: final.isEmpty ? formatted : final, status: "applied", milliseconds: ms, reason: nil)
+            let styled = DictationFormatter.enforcePostCleanupStyle(
+                soundAlike,
+                original: formatted,
+                style: style,
+                options: preferences.formatting
+            )
+            return Outcome(text: styled.isEmpty ? formatted : styled, status: "applied", milliseconds: ms, wasCold: wasCold, reason: nil)
         case .some(.failure(let error)):
             let ns = error as NSError
-            return Outcome(text: formatted, status: "failed", milliseconds: ms, reason: "\(ns.domain):\(ns.code)")
+            return Outcome(text: formatted, status: "failed", milliseconds: ms, wasCold: wasCold, reason: "\(ns.domain):\(ns.code)")
         case .none:
-            return Outcome(text: formatted, status: "timedOut", milliseconds: ms, reason: "deadline")
+            return Outcome(text: formatted, status: "timedOut", milliseconds: ms, wasCold: wasCold, reason: "deadline")
         }
         #else
-        return Outcome(text: formatted, status: "unavailable", milliseconds: 0, reason: "no_framework")
+        return Outcome(text: formatted, status: "unavailable", milliseconds: 0, wasCold: nil, reason: "no_framework")
         #endif
     }
 
