@@ -63,12 +63,166 @@ struct BenchFoundationModelsStage: DictationCleanupStage, Sendable {
 enum BenchError: Error, LocalizedError {
     case unavailable(String)
     case empty
+    case http(Int, String)
 
     var errorDescription: String? {
         switch self {
         case .unavailable(let s): s
         case .empty: "Empty response"
+        case .http(let code, let body): "HTTP \(code): \(body.prefix(160))"
         }
+    }
+}
+
+// MARK: - Production-identical Anthropic, Gemini, and Local MLX Cleanup Stages
+
+struct BenchAnthropicStage: DictationCleanupStage, Sendable {
+    let model: DictationCloudModel
+    let apiKey: String
+    let timeoutMs: Int
+    let client = AnthropicCleanupClient()
+
+    var displayName: String { model.rawValue }
+
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
+        let config = DictationCloudCleanupConfig(model: model, timeoutMs: timeoutMs)
+        let raw = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
+        let cleaned = BenchFoundationModelsStage.stripWrappers(raw)
+        guard !cleaned.isEmpty else { throw BenchError.empty }
+        return cleaned
+    }
+}
+
+struct BenchGeminiStage: DictationCleanupStage, Sendable {
+    let model: String
+    let apiKey: String
+    let timeoutMs: Int
+
+    var displayName: String { model }
+
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
+        let urlStr = "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)"
+        guard let url = URL(string: urlStr) else { throw BenchError.unavailable("Invalid Gemini URL") }
+        let payload: [String: Any] = [
+            "systemInstruction": ["parts": [["text": built.systemPrompt]]],
+            "contents": [["role": "user", "parts": [["text": built.userPrompt]]]],
+            "generationConfig": [
+                "temperature": 0.1,
+                "maxOutputTokens": 1024,
+                "thinkingConfig": ["thinkingBudget": 0],
+            ],
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = TimeInterval(timeoutMs) / 1_000.0
+        req.setValue("application/json", forHTTPHeaderField: "content-type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            throw BenchError.http(status, String(data: data, encoding: .utf8) ?? "")
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let candidates = json["candidates"] as? [[String: Any]],
+              let content = candidates.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]],
+              let text = parts.compactMap({ $0["text"] as? String }).last else {
+            throw BenchError.empty
+        }
+        let cleaned = BenchFoundationModelsStage.stripWrappers(text)
+        guard !cleaned.isEmpty else { throw BenchError.empty }
+        return cleaned
+    }
+}
+
+struct BenchLocalLLMStage: DictationCleanupStage, Sendable {
+    let endpointURL: URL
+    let model: String
+    let timeoutMs: Int
+
+    var displayName: String { model }
+
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
+        let payload: [String: Any] = [
+            "model": model,
+            "temperature": 0.1,
+            "max_tokens": 1024,
+            "messages": [
+                ["role": "system", "content": built.systemPrompt],
+                ["role": "user", "content": built.userPrompt],
+            ],
+        ]
+        var req = URLRequest(url: endpointURL)
+        req.httpMethod = "POST"
+        req.timeoutInterval = TimeInterval(timeoutMs) / 1_000.0
+        req.setValue("application/json", forHTTPHeaderField: "content-type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            throw BenchError.http(status, String(data: data, encoding: .utf8) ?? "")
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]],
+              let message = choices.first?["message"] as? [String: Any],
+              let text = message["content"] as? String else {
+            throw BenchError.empty
+        }
+        let cleaned = BenchFoundationModelsStage.stripWrappers(text)
+        guard !cleaned.isEmpty else { throw BenchError.empty }
+        return cleaned
+    }
+}
+
+func resolveBenchStage(args: [String]) -> (name: String, stage: (any DictationCleanupStage)?, status: String, deadline: Duration) {
+    var stageArg = "fm"
+    if let i = args.firstIndex(of: "--stage"), args.indices.contains(i + 1) {
+        stageArg = args[i + 1]
+    }
+    let env = ProcessInfo.processInfo.environment
+    switch stageArg {
+    case "fm":
+        let avail = BenchFoundationModelsStage.availabilityDescription()
+        return ("foundationModels", avail.available ? BenchFoundationModelsStage() : nil, avail.label, .milliseconds(3_500))
+    case "haiku":
+        guard let key = env["ANTHROPIC_API_KEY"], !key.isEmpty else {
+            return ("claude-haiku-5-5", nil, "Missing ANTHROPIC_API_KEY", .milliseconds(6_000))
+        }
+        return ("claude-haiku-5-5", BenchAnthropicStage(model: .haiku55, apiKey: key, timeoutMs: 8_000), "Ready (Anthropic API)", .milliseconds(8_000))
+    case "sonnet":
+        guard let key = env["ANTHROPIC_API_KEY"], !key.isEmpty else {
+            return ("claude-sonnet-5-5", nil, "Missing ANTHROPIC_API_KEY", .milliseconds(8_000))
+        }
+        return ("claude-sonnet-5-5", BenchAnthropicStage(model: .sonnet55, apiKey: key, timeoutMs: 8_000), "Ready (Anthropic API)", .milliseconds(8_000))
+    case "opus":
+        guard let key = env["ANTHROPIC_API_KEY"], !key.isEmpty else {
+            return ("claude-opus-5-5", nil, "Missing ANTHROPIC_API_KEY", .milliseconds(12_000))
+        }
+        return ("claude-opus-5-5", BenchAnthropicStage(model: .opus55, apiKey: key, timeoutMs: 12_000), "Ready (Anthropic API)", .milliseconds(12_000))
+    case "gemini-lite":
+        guard let key = env["GEMINI_API_KEY"], !key.isEmpty else {
+            return ("gemini-3.1-flash-lite", nil, "Missing GEMINI_API_KEY", .milliseconds(8_000))
+        }
+        return ("gemini-3.1-flash-lite", BenchGeminiStage(model: "gemini-3.1-flash-lite", apiKey: key, timeoutMs: 8_000), "Ready (Gemini API)", .milliseconds(8_000))
+    case "gemini-flash":
+        guard let key = env["GEMINI_API_KEY"], !key.isEmpty else {
+            return ("gemini-3.5-flash", nil, "Missing GEMINI_API_KEY", .milliseconds(8_000))
+        }
+        return ("gemini-3.5-flash", BenchGeminiStage(model: "gemini-3.5-flash", apiKey: key, timeoutMs: 8_000), "Ready (Gemini API)", .milliseconds(8_000))
+    case "local-llm":
+        var urlStr = "http://127.0.0.1:18080/v1/chat/completions"
+        var model = "mlx-community/Qwen2.5-14B-Instruct-4bit"
+        if let i = args.firstIndex(of: "--local-url"), args.indices.contains(i + 1) { urlStr = args[i + 1] }
+        if let i = args.firstIndex(of: "--local-model"), args.indices.contains(i + 1) { model = args[i + 1] }
+        guard let url = URL(string: urlStr) else {
+            return (model, nil, "Invalid --local-url", .milliseconds(8_000))
+        }
+        return (model, BenchLocalLLMStage(endpointURL: url, model: model, timeoutMs: 10_000), "Ready (\(urlStr))", .milliseconds(10_000))
+    default:
+        return (stageArg, nil, "Unknown --stage \(stageArg)", .milliseconds(3_500))
     }
 }
 
@@ -1177,37 +1331,81 @@ func summarize(mode: String, outcomes: [CaseOutcome]) -> ModeSummary {
     )
 }
 
-func runPass(modeName: String, tier: DictationCleanupTier, stage: (any DictationCleanupStage)?, deadline: Duration) async -> [CaseOutcome] {
-    var results: [CaseOutcome] = []
-    results.reserveCapacity(corpus.count)
-    for (idx, c) in corpus.enumerated() {
-        var prefs = MacDictationPreferences()
-        prefs.vocabulary = benchVocabulary
-        prefs.perAppProfiles = (c.styleOverride == nil)
-        if let override = c.styleOverride {
-            prefs.style = override
+func runPass(
+    modeName: String,
+    tier: DictationCleanupTier,
+    stage: (any DictationCleanupStage)?,
+    deadline: Duration,
+    concurrency: Int = 1
+) async -> [CaseOutcome] {
+    let workers = max(1, stage == nil ? 1 : concurrency)
+    if workers == 1 {
+        var results: [CaseOutcome] = []
+        results.reserveCapacity(corpus.count)
+        for (idx, c) in corpus.enumerated() {
+            let outcome = await runOneCase(c, tier: tier, stage: stage, deadline: deadline)
+            results.append(outcome)
+            if stage != nil, (idx + 1) % 25 == 0 {
+                fputs("[\(modeName)] completed \(idx + 1)/\(corpus.count)\n", stderr)
+            }
         }
-        prefs.cleanupTier = tier
-        let resolvedTier = prefs.resolvedCleanupTier(forBundleID: c.appBundleID)
-        let activeStage: (any DictationCleanupStage)? = (resolvedTier == .rulesOnly) ? nil : stage
-        let input = DictationPipeline.Input(
-            rawText: c.input,
-            appBundleID: c.appBundleID,
-            textBefore: nil,
-            textAfter: nil,
-            selectedText: nil,
-            isSecureTarget: false,
-            preferences: prefs,
-            projectSymbols: benchProjectSymbols,
-            applyCleanupGuards: true
-        )
-        let out = await DictationPipeline.process(input, cleanup: activeStage, cleanupDeadline: deadline)
-        results.append(evaluateCase(c, output: out))
-        if stage != nil, (idx + 1) % 25 == 0 {
-            fputs("[\(modeName)] completed \(idx + 1)/\(corpus.count)\n", stderr)
+        return results
+    }
+    var ordered = [CaseOutcome?](repeating: nil, count: corpus.count)
+    var nextIndex = 0
+    var completed = 0
+    await withTaskGroup(of: (Int, CaseOutcome).self) { group in
+        func launchNext() {
+            guard nextIndex < corpus.count else { return }
+            let idx = nextIndex
+            nextIndex += 1
+            let c = corpus[idx]
+            group.addTask {
+                let outcome = await runOneCase(c, tier: tier, stage: stage, deadline: deadline)
+                return (idx, outcome)
+            }
+        }
+        for _ in 0..<min(workers, corpus.count) { launchNext() }
+        for await (idx, outcome) in group {
+            ordered[idx] = outcome
+            completed += 1
+            if completed % 25 == 0 || completed == corpus.count {
+                fputs("[\(modeName)] completed \(completed)/\(corpus.count)\n", stderr)
+            }
+            launchNext()
         }
     }
-    return results
+    return ordered.compactMap { $0 }
+}
+
+func runOneCase(
+    _ c: BenchCase,
+    tier: DictationCleanupTier,
+    stage: (any DictationCleanupStage)?,
+    deadline: Duration
+) async -> CaseOutcome {
+    var prefs = MacDictationPreferences()
+    prefs.vocabulary = benchVocabulary
+    prefs.perAppProfiles = (c.styleOverride == nil)
+    if let override = c.styleOverride {
+        prefs.style = override
+    }
+    prefs.cleanupTier = tier
+    let resolvedTier = prefs.resolvedCleanupTier(forBundleID: c.appBundleID)
+    let activeStage: (any DictationCleanupStage)? = (resolvedTier == .rulesOnly) ? nil : stage
+    let input = DictationPipeline.Input(
+        rawText: c.input,
+        appBundleID: c.appBundleID,
+        textBefore: nil,
+        textAfter: nil,
+        selectedText: nil,
+        isSecureTarget: false,
+        preferences: prefs,
+        projectSymbols: benchProjectSymbols,
+        applyCleanupGuards: true
+    )
+    let out = await DictationPipeline.process(input, cleanup: activeStage, cleanupDeadline: deadline)
+    return evaluateCase(c, output: out)
 }
 
 // MARK: - Real-Output ASR Repair Evaluation (540 cached physical-iPhone transcripts)
@@ -1227,12 +1425,51 @@ struct RealASRResultRow: Decodable {
     let raw: String?
 }
 
-func runRealASREvaluation(dir: String, engineFilter: String) async {
-    let fmAvail = BenchFoundationModelsStage.availabilityDescription()
-    print("=== Real-Output ASR Repair Evaluation (Apple Foundation Models) ===")
-    print("Dir: \(dir) | Engine: \(engineFilter) | FM: \(fmAvail.label)")
-    guard fmAvail.available else {
-        print("Apple Foundation Models unavailable; cannot run real ASR evaluation.")
+struct RealASRSetSummary: Encodable {
+    let clips: Int
+    let refWords: Int
+    let baseEdits: Int
+    let stageEdits: Int
+    let baseWER: Double
+    let stageWER: Double
+    let improved: Int
+    let hurt: Int
+}
+
+struct RealASRReport: Encodable {
+    let stageName: String
+    let engine: String
+    let clips: Int
+    let refWords: Int
+    let baseEdits: Int
+    let stageEdits: Int
+    let baseWER: Double
+    let stageWER: Double
+    let deltaPP: Double
+    let improved: Int
+    let hurt: Int
+    let unchanged: Int
+    let applied: Int
+    let rejectedOrFailed: Int
+    let p50Ms: Int
+    let p95Ms: Int
+    let bySet: [String: RealASRSetSummary]
+}
+
+func runRealASREvaluation(
+    dir: String,
+    engineFilter: String,
+    stageName: String,
+    stage: (any DictationCleanupStage)?,
+    status: String,
+    deadline: Duration,
+    concurrency: Int,
+    jsonOut: String?
+) async {
+    print("=== Real-Output ASR Repair Evaluation (\(stageName)) ===")
+    print("Dir: \(dir) | Engine: \(engineFilter) | Stage: \(status) | Concurrency: \(concurrency)")
+    guard let stage else {
+        print("Stage unavailable (\(status)); cannot run real ASR evaluation.")
         return
     }
     let idxURL = URL(fileURLWithPath: dir).appendingPathComponent("index.json")
@@ -1259,33 +1496,31 @@ func runRealASREvaluation(dir: String, engineFilter: String) async {
         rowsByEngine[engine, default: []].append((entry, text))
     }
 
-    // Warm up Apple Foundation Models once.
+    // Warm up once (primes local model or ephemeral prompt cache).
     var warmPrefs = MacDictationPreferences()
     warmPrefs.cleanupTier = .foundationModels
     _ = await DictationPipeline.process(
         DictationPipeline.Input(rawText: "hello world warmup test", appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil, preferences: warmPrefs, applyCleanupGuards: true),
-        cleanup: BenchFoundationModelsStage(),
-        cleanupDeadline: .seconds(10)
+        cleanup: stage,
+        cleanupDeadline: .seconds(15)
     )
 
-    let stage = BenchFoundationModelsStage()
     for engine in rowsByEngine.keys.sorted() {
         let items = rowsByEngine[engine]!
         print("\n--- Engine: \(engine) (\(items.count) clips) ---")
-        var totalRef = 0
-        var totalBaseEdits = 0
-        var totalFMEdits = 0
-        var improved = 0
-        var hurt = 0
-        var unchanged = 0
-        var applied = 0
-        var rejectedOrFailed = 0
-        var latencies: [Int] = []
-        var bySet: [String: (ref: Int, base: Int, fm: Int, imp: Int, hurt: Int, clips: Int)] = [:]
-        var improvedSamples: [(id: String, set: String, delta: Int, ref: String, base: String, fm: String)] = []
-        var hurtSamples: [(id: String, set: String, delta: Int, ref: String, base: String, fm: String)] = []
 
-        for (i, (entry, text)) in items.enumerated() {
+        struct ClipEval: Sendable {
+            let entry: RealASRIndexEntry
+            let baseText: String
+            let outText: String
+            let outcome: DictationCleanupOutcome
+            let cleanupMs: Int
+            let refCount: Int
+            let baseEdits: Int
+            let fmEdits: Int
+        }
+
+        @Sendable func evalClip(_ entry: RealASRIndexEntry, _ text: String) async -> ClipEval {
             var prefs = MacDictationPreferences()
             prefs.vocabulary = DictationVocabulary(terms: entry.terms)
             prefs.style = .clean
@@ -1301,63 +1536,129 @@ func runRealASREvaluation(dir: String, engineFilter: String) async {
                     applyCleanupGuards: true
                 ),
                 cleanup: stage,
-                cleanupDeadline: .milliseconds(2_500)
+                cleanupDeadline: deadline
             )
             let refWords = normalizeWords(entry.reference)
             let baseWords = normalizeWords(out.formattedText)
             let fmWords = normalizeWords(out.insertionText)
-            let baseEdits = wordEditDistance(refWords, baseWords)
-            let fmEdits = wordEditDistance(refWords, fmWords)
-            totalRef += refWords.count
-            totalBaseEdits += baseEdits
-            totalFMEdits += fmEdits
-            if out.cleanup == .applied { applied += 1 } else if out.cleanup == .failed || out.cleanup == .timedOut { rejectedOrFailed += 1 }
-            latencies.append(out.cleanupMs)
+            return ClipEval(
+                entry: entry,
+                baseText: out.formattedText,
+                outText: out.insertionText,
+                outcome: out.cleanup,
+                cleanupMs: out.cleanupMs,
+                refCount: refWords.count,
+                baseEdits: wordEditDistance(refWords, baseWords),
+                fmEdits: wordEditDistance(refWords, fmWords)
+            )
+        }
 
-            var st = bySet[entry.set] ?? (0, 0, 0, 0, 0, 0)
-            st.ref += refWords.count
-            st.base += baseEdits
-            st.fm += fmEdits
+        var evals = [ClipEval?](repeating: nil, count: items.count)
+        let workers = max(1, concurrency)
+        var nextIdx = 0
+        var done = 0
+        await withTaskGroup(of: (Int, ClipEval).self) { group in
+            func launch() {
+                guard nextIdx < items.count else { return }
+                let idx = nextIdx
+                nextIdx += 1
+                let (entry, text) = items[idx]
+                group.addTask { (idx, await evalClip(entry, text)) }
+            }
+            for _ in 0..<min(workers, items.count) { launch() }
+            for await (idx, ev) in group {
+                evals[idx] = ev
+                done += 1
+                if done % 100 == 0 || done == items.count {
+                    fputs("[\(stageName)/\(engine)] completed \(done)/\(items.count)\n", stderr)
+                }
+                launch()
+            }
+        }
+
+        var totalRef = 0
+        var totalBaseEdits = 0
+        var totalFMEdits = 0
+        var improved = 0
+        var hurt = 0
+        var unchanged = 0
+        var applied = 0
+        var rejectedOrFailed = 0
+        var latencies: [Int] = []
+        var bySet: [String: (ref: Int, base: Int, fm: Int, imp: Int, hurt: Int, clips: Int)] = [:]
+        var improvedSamples: [(id: String, set: String, delta: Int, ref: String, base: String, fm: String)] = []
+        var hurtSamples: [(id: String, set: String, delta: Int, ref: String, base: String, fm: String)] = []
+
+        for ev in evals.compactMap({ $0 }) {
+            totalRef += ev.refCount
+            totalBaseEdits += ev.baseEdits
+            totalFMEdits += ev.fmEdits
+            if ev.outcome == .applied { applied += 1 }
+            else if ev.outcome == .failed || ev.outcome == .timedOut { rejectedOrFailed += 1 }
+            latencies.append(ev.cleanupMs)
+
+            var st = bySet[ev.entry.set] ?? (0, 0, 0, 0, 0, 0)
+            st.ref += ev.refCount
+            st.base += ev.baseEdits
+            st.fm += ev.fmEdits
             st.clips += 1
-            if fmEdits < baseEdits {
+            if ev.fmEdits < ev.baseEdits {
                 improved += 1
                 st.imp += 1
-                improvedSamples.append((entry.id, entry.set, baseEdits - fmEdits, entry.reference, out.formattedText, out.insertionText))
-            } else if fmEdits > baseEdits {
+                improvedSamples.append((ev.entry.id, ev.entry.set, ev.baseEdits - ev.fmEdits, ev.entry.reference, ev.baseText, ev.outText))
+            } else if ev.fmEdits > ev.baseEdits {
                 hurt += 1
                 st.hurt += 1
-                hurtSamples.append((entry.id, entry.set, fmEdits - baseEdits, entry.reference, out.formattedText, out.insertionText))
+                hurtSamples.append((ev.entry.id, ev.entry.set, ev.fmEdits - ev.baseEdits, ev.entry.reference, ev.baseText, ev.outText))
             } else {
                 unchanged += 1
             }
-            bySet[entry.set] = st
-            if (i + 1) % 100 == 0 {
-                fputs("[\(engine)] completed \(i + 1)/\(items.count)\n", stderr)
-            }
+            bySet[ev.entry.set] = st
         }
         let baseWER = Double(totalBaseEdits) * 100.0 / Double(max(1, totalRef))
         let fmWER = Double(totalFMEdits) * 100.0 / Double(max(1, totalRef))
+        let p50 = percentile(latencies, 0.50)
+        let p95 = percentile(latencies, 0.95)
         print(String(format: "Overall WER: %.2f%% (%d/%d) -> %.2f%% (%d/%d) [delta %+.2f pp, %+d words]",
                      baseWER, totalBaseEdits, totalRef, fmWER, totalFMEdits, totalRef, fmWER - baseWER, totalFMEdits - totalBaseEdits))
-        print("Clips: improved=\(improved), hurt=\(hurt), unchanged=\(unchanged) | FM applied=\(applied), rejected/failed=\(rejectedOrFailed) | p50=\(percentile(latencies, 0.50))ms p95=\(percentile(latencies, 0.95))ms")
+        print("Clips: improved=\(improved), hurt=\(hurt), unchanged=\(unchanged) | applied=\(applied), rejected/failed=\(rejectedOrFailed) | p50=\(p50)ms p95=\(p95)ms")
+        var bySetReport: [String: RealASRSetSummary] = [:]
         for set in bySet.keys.sorted() {
             let st = bySet[set]!
             let bw = Double(st.base) * 100.0 / Double(max(1, st.ref))
             let fw = Double(st.fm) * 100.0 / Double(max(1, st.ref))
+            bySetReport[set] = RealASRSetSummary(
+                clips: st.clips, refWords: st.ref, baseEdits: st.base, stageEdits: st.fm,
+                baseWER: bw, stageWER: fw, improved: st.imp, hurt: st.hurt
+            )
             let paddedSet = set.count >= 20 ? set : set + String(repeating: " ", count: 20 - set.count)
             print("  \(paddedSet) | \(String(format: "%3d", st.clips)) clips | \(String(format: "%.2f%% -> %.2f%% (%+d words)", bw, fw, st.fm - st.base)) | +\(st.imp) imp / -\(st.hurt) hurt")
+        }
+        if let jsonOut {
+            let report = RealASRReport(
+                stageName: stageName, engine: engine, clips: items.count, refWords: totalRef,
+                baseEdits: totalBaseEdits, stageEdits: totalFMEdits, baseWER: baseWER, stageWER: fmWER,
+                deltaPP: fmWER - baseWER, improved: improved, hurt: hurt, unchanged: unchanged,
+                applied: applied, rejectedOrFailed: rejectedOrFailed, p50Ms: p50, p95Ms: p95, bySet: bySetReport
+            )
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? enc.encode(report) {
+                try? data.write(to: URL(fileURLWithPath: jsonOut))
+                print("Wrote JSON report: \(jsonOut)")
+            }
         }
         print("\nTop improved clips:")
         for s in improvedSamples.sorted(by: { $0.delta > $1.delta }).prefix(8) {
             print("  [\(s.id)] (-\(s.delta) err) ref:  \"\(s.ref)\"")
             print("                     base: \"\(s.base)\"")
-            print("                     FM:   \"\(s.fm)\"")
+            print("                     out:  \"\(s.fm)\"")
         }
         print("\nTop hurt clips:")
         for s in hurtSamples.sorted(by: { $0.delta > $1.delta }).prefix(8) {
             print("  [\(s.id)] (+\(s.delta) err) ref:  \"\(s.ref)\"")
             print("                     base: \"\(s.base)\"")
-            print("                     FM:   \"\(s.fm)\"")
+            print("                     out:  \"\(s.fm)\"")
         }
     }
 }
@@ -1366,24 +1667,34 @@ func runRealASREvaluation(dir: String, engineFilter: String) async {
 struct CleanupBenchMain {
     static func main() async {
         let args = CommandLine.arguments
+        let resolved = resolveBenchStage(args: args)
+        var concurrency = 1
+        if let cIdx = args.firstIndex(of: "--concurrency"), args.indices.contains(cIdx + 1),
+           let parsed = Int(args[cIdx + 1]) {
+            concurrency = max(1, min(12, parsed))
+        }
+        var jsonOut: String? = nil
+        if let i = args.firstIndex(of: "--json-out"), args.indices.contains(i + 1) {
+            jsonOut = args[i + 1]
+        }
+
         if let i = args.firstIndex(of: "--real-asr-dir"), args.indices.contains(i + 1) {
             let dir = args[i + 1]
             var engine = "cohere-nano"
             if let j = args.firstIndex(of: "--real-asr-engine"), args.indices.contains(j + 1) {
                 engine = args[j + 1]
             }
-            await runRealASREvaluation(dir: dir, engineFilter: engine)
+            await runRealASREvaluation(
+                dir: dir, engineFilter: engine,
+                stageName: resolved.name, stage: resolved.stage, status: resolved.status,
+                deadline: resolved.deadline, concurrency: concurrency, jsonOut: jsonOut
+            )
             return
         }
         assert(corpus.count == 205, "Expected 205 corpus cases, got \(corpus.count)")
-        var jsonOut: String? = nil
-        if let i = args.firstIndex(of: "--json-out"), args.indices.contains(i + 1) {
-            jsonOut = args[i + 1]
-        }
 
-        let fmAvail = BenchFoundationModelsStage.availabilityDescription()
-        print("=== Afterword Mac Cleanup Benchmark (\(corpus.count) pairs) ===")
-        print("Apple Foundation Models: available=\(fmAvail.available) (\(fmAvail.label))")
+        print("=== Afterword Mac Cleanup Benchmark (\(corpus.count) pairs · \(resolved.name)) ===")
+        print("Stage: \(resolved.name) | available=\(resolved.stage != nil) (\(resolved.status)) | concurrency=\(concurrency)")
 
         let rulesOutcomes = await runPass(modeName: "rulesOnly", tier: .rulesOnly, stage: nil, deadline: .milliseconds(1_500))
         let rulesSummary = summarize(mode: "rulesOnly", outcomes: rulesOutcomes)
@@ -1392,26 +1703,31 @@ struct CleanupBenchMain {
         var fmSummary: ModeSummary? = nil
         var autoOutcomes: [CaseOutcome] = []
         var autoSummary: ModeSummary? = nil
-        if fmAvail.available {
-            // Warm up Foundation Models once so first-case model load doesn't skew latency.
+        if let activeStage = resolved.stage {
+            // Warm up once so model load or prompt cache write doesn't skew latency.
             var warmPrefs = MacDictationPreferences()
             warmPrefs.cleanupTier = .foundationModels
             _ = await DictationPipeline.process(
-                DictationPipeline.Input(rawText: "hello world test", appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil, preferences: warmPrefs),
-                cleanup: BenchFoundationModelsStage(),
-                cleanupDeadline: .seconds(10)
+                DictationPipeline.Input(rawText: "hello world test", appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil, preferences: warmPrefs, applyCleanupGuards: true),
+                cleanup: activeStage,
+                cleanupDeadline: .seconds(15)
             )
-            fmOutcomes = await runPass(modeName: "foundationModels", tier: .foundationModels, stage: BenchFoundationModelsStage(), deadline: .milliseconds(3_500))
-            fmSummary = summarize(mode: "foundationModels", outcomes: fmOutcomes)
+            fmOutcomes = await runPass(
+                modeName: resolved.name,
+                tier: .foundationModels,
+                stage: activeStage,
+                deadline: resolved.deadline,
+                concurrency: concurrency
+            )
+            fmSummary = summarize(mode: resolved.name, outcomes: fmOutcomes)
 
-            // Also compute Automatic mode directly by reusing rulesOnly for code/terminal apps and FM for prose/chat/mail.
             autoOutcomes = zip(corpus, zip(rulesOutcomes, fmOutcomes)).map { c, pair in
                 var p = MacDictationPreferences()
                 p.perAppProfiles = (c.styleOverride == nil)
                 p.cleanupTier = .automatic
                 return p.resolvedCleanupTier(forBundleID: c.appBundleID) == .rulesOnly ? pair.0 : pair.1
             }
-            autoSummary = summarize(mode: "automatic", outcomes: autoOutcomes)
+            autoSummary = summarize(mode: "auto(\(resolved.name))", outcomes: autoOutcomes)
         }
 
         func pct(_ n: Int, _ d: Int) -> String {
@@ -1426,8 +1742,8 @@ struct CleanupBenchMain {
         if let jsonOut {
             let report = BenchReport(
                 corpusSize: corpus.count,
-                foundationModelsAvailable: fmAvail.available,
-                foundationModelsStatus: fmAvail.label,
+                foundationModelsAvailable: resolved.stage != nil,
+                foundationModelsStatus: resolved.status,
                 rulesOnly: rulesSummary,
                 foundationModels: fmSummary,
                 rulesOutcomes: rulesOutcomes,

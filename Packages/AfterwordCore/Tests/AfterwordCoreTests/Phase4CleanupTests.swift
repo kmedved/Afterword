@@ -43,11 +43,22 @@ struct Phase4CleanupTests {
         let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
         #expect(json["model"] as? String == "claude-opus-5-5")
         #expect(json["fallbacks"] as? String == "default")
+        #expect((json["max_tokens"] as? Int ?? 0) >= 1_024)
         let outputConfig = try #require(json["output_config"] as? [String: Any])
         #expect(outputConfig["effort"] as? String == "low")
         let systemBlocks = try #require(json["system"] as? [[String: Any]])
         let cacheControl = try #require(systemBlocks.first?["cache_control"] as? [String: Any])
         #expect(cacheControl["type"] as? String == "ephemeral")
+
+        // Haiku 5.5 uses low effort; Sonnet 5.5 disables standalone thinking via between_tools.
+        let haikuJSON = try #require(try JSONSerialization.jsonObject(
+            with: try AnthropicCleanupClient.buildRequestBody(prompt: built, model: .haiku55)
+        ) as? [String: Any])
+        #expect((haikuJSON["output_config"] as? [String: Any])?["effort"] as? String == "low")
+        let sonnetJSON = try #require(try JSONSerialization.jsonObject(
+            with: try AnthropicCleanupClient.buildRequestBody(prompt: built, model: .sonnet55)
+        ) as? [String: Any])
+        #expect((sonnetJSON["thinking"] as? [String: Any])?["type"] as? String == "between_tools")
 
         let urlReq = AnthropicCleanupClient.buildURLRequest(apiKey: "sk-ant-test", body: body, timeoutSeconds: 2.5)
         #expect(urlReq.value(forHTTPHeaderField: "anthropic-beta") == AnthropicCleanupClient.fallbackBetaHeader)

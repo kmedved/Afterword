@@ -60,11 +60,21 @@ public enum DictationCloudModel: String, Codable, CaseIterable, Sendable, Identi
         }
     }
 
-    /// Adaptive reasoning effort passed in `output_config.effort` for Opus 5.5.
+    /// Adaptive reasoning effort passed in `output_config.effort`.
+    /// Setting `"low"` on Haiku 5.5 and Opus 5.5 keeps interactive dictation latency low.
     public var effortLevel: String? {
         switch self {
-        case .opus55: return "low"
-        case .sonnet55, .haiku55: return nil
+        case .opus55, .haiku55: return "low"
+        case .sonnet55: return nil
+        }
+    }
+
+    /// Optional `thinking.type` value for models that support disabling standalone thinking
+    /// (Sonnet 5.5 uses `"between_tools"` to skip reasoning blocks on single-turn cleanup).
+    public var thinkingType: String? {
+        switch self {
+        case .sonnet55: return "between_tools"
+        case .opus55, .haiku55: return nil
         }
     }
 }
@@ -596,7 +606,9 @@ public struct AnthropicCleanupClient: Sendable {
         model: DictationCloudModel
     ) throws -> Data {
         let inputChars = prompt.userPrompt.count
-        let maxTokens = max(256, min(2_048, inputChars * 2))
+        // Adaptive thinking on Opus 5.5 consumes output tokens; keep a >= 1024 floor so thinking
+        // never exhausts `max_tokens` before the cleaned text block is emitted.
+        let maxTokens = max(1_024, min(2_048, inputChars * 2))
         var payload: [String: Any] = [
             "model": model.rawValue,
             "max_tokens": maxTokens,
@@ -617,6 +629,9 @@ public struct AnthropicCleanupClient: Sendable {
         ]
         if let effort = model.effortLevel {
             payload["output_config"] = ["effort": effort]
+        }
+        if let thinkingType = model.thinkingType {
+            payload["thinking"] = ["type": thinkingType]
         }
         return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
     }
