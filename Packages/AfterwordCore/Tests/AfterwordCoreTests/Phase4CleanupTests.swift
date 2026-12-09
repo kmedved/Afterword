@@ -50,11 +50,12 @@ struct Phase4CleanupTests {
         let cacheControl = try #require(systemBlocks.first?["cache_control"] as? [String: Any])
         #expect(cacheControl["type"] as? String == "ephemeral")
 
-        // Haiku 5.5 uses low effort; Sonnet 5.5 disables standalone thinking via between_tools.
+        // Haiku 5.5 disables thinking; Sonnet 5.5 disables standalone thinking via between_tools.
         let haikuJSON = try #require(try JSONSerialization.jsonObject(
             with: try AnthropicCleanupClient.buildRequestBody(prompt: built, model: .haiku55)
         ) as? [String: Any])
-        #expect((haikuJSON["output_config"] as? [String: Any])?["effort"] as? String == "low")
+        #expect((haikuJSON["thinking"] as? [String: Any])?["type"] as? String == "disabled")
+        #expect(haikuJSON["output_config"] == nil)
         let sonnetJSON = try #require(try JSONSerialization.jsonObject(
             with: try AnthropicCleanupClient.buildRequestBody(prompt: built, model: .sonnet55)
         ) as? [String: Any])

@@ -80,15 +80,56 @@ struct BenchAnthropicStage: DictationCleanupStage, Sendable {
     let model: DictationCloudModel
     let apiKey: String
     let timeoutMs: Int
+    let disableThinking: Bool
     let client = AnthropicCleanupClient()
 
-    var displayName: String { model.rawValue }
+    init(model: DictationCloudModel, apiKey: String, timeoutMs: Int, disableThinking: Bool = false) {
+        self.model = model
+        self.apiKey = apiKey
+        self.timeoutMs = timeoutMs
+        self.disableThinking = disableThinking
+    }
+
+    var displayName: String { disableThinking ? "\(model.rawValue) (no-think)" : model.rawValue }
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
-        let config = DictationCloudCleanupConfig(model: model, timeoutMs: timeoutMs)
-        let raw = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
-        let cleaned = BenchFoundationModelsStage.stripWrappers(raw)
+        if !disableThinking {
+            let config = DictationCloudCleanupConfig(model: model, timeoutMs: timeoutMs)
+            let raw = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
+            let cleaned = BenchFoundationModelsStage.stripWrappers(raw)
+            guard !cleaned.isEmpty else { throw BenchError.empty }
+            return cleaned
+        }
+        let url = URL(string: "https://api.anthropic.com/v1/messages")!
+        let payload: [String: Any] = [
+            "model": model.rawValue,
+            "max_tokens": 1024,
+            "thinking": ["type": "disabled"],
+            "system": built.systemPrompt,
+            "messages": [["role": "user", "content": built.userPrompt]],
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = TimeInterval(timeoutMs) / 1_000.0
+        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        req.setValue("application/json", forHTTPHeaderField: "content-type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            throw BenchError.http(status, String(data: data, encoding: .utf8) ?? "")
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let blocks = json["content"] as? [[String: Any]] else {
+            throw BenchError.empty
+        }
+        let text = blocks
+            .filter { ($0["type"] as? String) == "text" }
+            .compactMap { $0["text"] as? String }
+            .joined()
+        let cleaned = BenchFoundationModelsStage.stripWrappers(text)
         guard !cleaned.isEmpty else { throw BenchError.empty }
         return cleaned
     }
@@ -98,20 +139,38 @@ struct BenchGeminiStage: DictationCleanupStage, Sendable {
     let model: String
     let apiKey: String
     let timeoutMs: Int
+    let thinkingLevel: String?
 
-    var displayName: String { model }
+    init(model: String, apiKey: String, timeoutMs: Int, thinkingLevel: String? = nil) {
+        self.model = model
+        self.apiKey = apiKey
+        self.timeoutMs = timeoutMs
+        self.thinkingLevel = thinkingLevel
+    }
+
+    var displayName: String {
+        if let thinkingLevel {
+            return "\(model) (\(thinkingLevel.lowercased()))"
+        }
+        return model
+    }
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
         let urlStr = "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)"
         guard let url = URL(string: urlStr) else { throw BenchError.unavailable("Invalid Gemini URL") }
+        let thinkingConfig: [String: Any] = if let thinkingLevel {
+            ["thinkingLevel": thinkingLevel]
+        } else {
+            ["thinkingBudget": 0]
+        }
         let payload: [String: Any] = [
             "systemInstruction": ["parts": [["text": built.systemPrompt]]],
             "contents": [["role": "user", "parts": [["text": built.userPrompt]]]],
             "generationConfig": [
                 "temperature": 0.1,
                 "maxOutputTokens": 1024,
-                "thinkingConfig": ["thinkingBudget": 0],
+                "thinkingConfig": thinkingConfig,
             ],
         ]
         var req = URLRequest(url: url)
@@ -127,13 +186,138 @@ struct BenchGeminiStage: DictationCleanupStage, Sendable {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let candidates = json["candidates"] as? [[String: Any]],
               let content = candidates.first?["content"] as? [String: Any],
-              let parts = content["parts"] as? [[String: Any]],
-              let text = parts.compactMap({ $0["text"] as? String }).last else {
+              let parts = content["parts"] as? [[String: Any]] else {
             throw BenchError.empty
         }
+        let text = parts
+            .filter { ($0["thought"] as? Bool) != true }
+            .compactMap { $0["text"] as? String }
+            .joined()
         let cleaned = BenchFoundationModelsStage.stripWrappers(text)
         guard !cleaned.isEmpty else { throw BenchError.empty }
         return cleaned
+    }
+}
+
+struct BenchOpenAIResponsesStage: DictationCleanupStage, Sendable {
+    let model: String
+    let effort: String
+    let apiKey: String
+    let timeoutMs: Int
+
+    var displayName: String { "\(model) (\(effort))" }
+
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
+        let url = URL(string: "https://api.openai.com/v1/responses")!
+        let payload: [String: Any] = [
+            "model": model,
+            "instructions": built.systemPrompt,
+            "input": built.userPrompt,
+            "reasoning": ["effort": effort],
+            "max_output_tokens": 1024,
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = TimeInterval(timeoutMs) / 1_000.0
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "content-type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            throw BenchError.http(status, String(data: data, encoding: .utf8) ?? "")
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let outputs = json["output"] as? [[String: Any]] else {
+            throw BenchError.empty
+        }
+        var chunks: [String] = []
+        for item in outputs where (item["type"] as? String) == "message" {
+            if let contents = item["content"] as? [[String: Any]] {
+                for c in contents where (c["type"] as? String) == "output_text" {
+                    if let t = c["text"] as? String { chunks.append(t) }
+                }
+            }
+        }
+        let cleaned = BenchFoundationModelsStage.stripWrappers(chunks.joined())
+        guard !cleaned.isEmpty else { throw BenchError.empty }
+        return cleaned
+    }
+}
+
+struct BenchCodexStage: DictationCleanupStage, Sendable {
+    let model: String
+    let effort: String
+    let timeoutMs: Int
+
+    var displayName: String { "\(model) (codex-\(effort))" }
+
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
+        let prompt = built.systemPrompt + "\n\n" + built.userPrompt
+        let model = self.model
+        let effort = self.effort
+        return try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+                proc.currentDirectoryURL = URL(fileURLWithPath: "/tmp")
+                proc.arguments = [
+                    "codex", "exec", "--json",
+                    "-m", model,
+                    "-c", "model_reasoning_effort=\(effort)",
+                    "-c", "mcp_servers={}",
+                    "-s", "read-only",
+                    "--skip-git-repo-check",
+                    "--ephemeral",
+                    prompt,
+                ]
+                proc.standardInput = FileHandle.nullDevice
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+                do {
+                    try proc.run()
+                } catch {
+                    cont.resume(throwing: error)
+                    return
+                }
+                let killer = DispatchWorkItem {
+                    if proc.isRunning { proc.terminate() }
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: killer)
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                killer.cancel()
+                guard proc.terminationStatus == 0 else {
+                    let msg = String(data: errData, encoding: .utf8) ?? "exit \(proc.terminationStatus)"
+                    cont.resume(throwing: BenchError.http(Int(proc.terminationStatus), msg))
+                    return
+                }
+                let stdout = String(data: outData, encoding: .utf8) ?? ""
+                var lastText = ""
+                for line in stdout.split(separator: "\n") {
+                    guard let d = line.data(using: .utf8),
+                          let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                          (obj["type"] as? String) == "item.completed",
+                          let item = obj["item"] as? [String: Any],
+                          (item["type"] as? String) == "agent_message",
+                          let text = item["text"] as? String else {
+                        continue
+                    }
+                    lastText = text
+                }
+                let cleaned = BenchFoundationModelsStage.stripWrappers(lastText)
+                if cleaned.isEmpty {
+                    cont.resume(throwing: BenchError.empty)
+                } else {
+                    cont.resume(returning: cleaned)
+                }
+            }
+        }
     }
 }
 
@@ -192,6 +376,11 @@ func resolveBenchStage(args: [String]) -> (name: String, stage: (any DictationCl
             return ("claude-haiku-5-5", nil, "Missing ANTHROPIC_API_KEY", .milliseconds(6_000))
         }
         return ("claude-haiku-5-5", BenchAnthropicStage(model: .haiku55, apiKey: key, timeoutMs: 8_000), "Ready (Anthropic API)", .milliseconds(8_000))
+    case "haiku-nothink":
+        guard let key = env["ANTHROPIC_API_KEY"], !key.isEmpty else {
+            return ("claude-haiku-5-5-nothink", nil, "Missing ANTHROPIC_API_KEY", .milliseconds(6_000))
+        }
+        return ("claude-haiku-5-5-nothink", BenchAnthropicStage(model: .haiku55, apiKey: key, timeoutMs: 8_000, disableThinking: true), "Ready (Anthropic API, thinking=disabled)", .milliseconds(8_000))
     case "sonnet":
         guard let key = env["ANTHROPIC_API_KEY"], !key.isEmpty else {
             return ("claude-sonnet-5-5", nil, "Missing ANTHROPIC_API_KEY", .milliseconds(8_000))
@@ -207,11 +396,40 @@ func resolveBenchStage(args: [String]) -> (name: String, stage: (any DictationCl
             return ("gemini-3.1-flash-lite", nil, "Missing GEMINI_API_KEY", .milliseconds(8_000))
         }
         return ("gemini-3.1-flash-lite", BenchGeminiStage(model: "gemini-3.1-flash-lite", apiKey: key, timeoutMs: 8_000), "Ready (Gemini API)", .milliseconds(8_000))
+    case "gemini-35-lite":
+        guard let key = env["GEMINI_API_KEY"], !key.isEmpty else {
+            return ("gemini-3.5-flash-lite", nil, "Missing GEMINI_API_KEY", .milliseconds(8_000))
+        }
+        return ("gemini-3.5-flash-lite", BenchGeminiStage(model: "gemini-3.5-flash-lite", apiKey: key, timeoutMs: 8_000, thinkingLevel: "MINIMAL"), "Ready (Gemini API, MINIMAL)", .milliseconds(8_000))
     case "gemini-flash":
         guard let key = env["GEMINI_API_KEY"], !key.isEmpty else {
             return ("gemini-3.5-flash", nil, "Missing GEMINI_API_KEY", .milliseconds(8_000))
         }
         return ("gemini-3.5-flash", BenchGeminiStage(model: "gemini-3.5-flash", apiKey: key, timeoutMs: 8_000), "Ready (Gemini API)", .milliseconds(8_000))
+    case "gemini-36-flash":
+        guard let key = env["GEMINI_API_KEY"], !key.isEmpty else {
+            return ("gemini-3.6-flash", nil, "Missing GEMINI_API_KEY", .milliseconds(8_000))
+        }
+        return ("gemini-3.6-flash", BenchGeminiStage(model: "gemini-3.6-flash", apiKey: key, timeoutMs: 8_000), "Ready (Gemini API, tb=0)", .milliseconds(8_000))
+    case "hydrogen":
+        guard let key = env["GEMINI_API_KEY"], !key.isEmpty else {
+            return ("gemini-4-hydrogen", nil, "Missing GEMINI_API_KEY", .milliseconds(12_000))
+        }
+        return ("gemini-4-hydrogen", BenchGeminiStage(model: "gemini-4-hydrogen", apiKey: key, timeoutMs: 12_000, thinkingLevel: "LOW"), "Ready (Gemini API, LOW)", .milliseconds(12_000))
+    case "openai-terra":
+        guard let key = env["OPENAI_API_KEY"], !key.isEmpty else {
+            return ("gpt-6.1-terra", nil, "Missing OPENAI_API_KEY", .milliseconds(8_000))
+        }
+        return ("gpt-6.1-terra", BenchOpenAIResponsesStage(model: "gpt-6.1-terra", effort: "none", apiKey: key, timeoutMs: 8_000), "Ready (OpenAI Responses API)", .milliseconds(8_000))
+    case "openai-luna":
+        guard let key = env["OPENAI_API_KEY"], !key.isEmpty else {
+            return ("gpt-6-luna", nil, "Missing OPENAI_API_KEY", .milliseconds(8_000))
+        }
+        return ("gpt-6-luna", BenchOpenAIResponsesStage(model: "gpt-6-luna", effort: "none", apiKey: key, timeoutMs: 8_000), "Ready (OpenAI Responses API)", .milliseconds(8_000))
+    case "terra":
+        return ("gpt-6.1-terra", BenchCodexStage(model: "gpt-6.1-terra", effort: "none", timeoutMs: 25_000), "Ready (Codex CLI, effort=none)", .milliseconds(25_000))
+    case "luna":
+        return ("gpt-6-luna", BenchCodexStage(model: "gpt-6-luna", effort: "none", timeoutMs: 25_000), "Ready (Codex CLI, effort=none)", .milliseconds(25_000))
     case "local-llm":
         var urlStr = "http://127.0.0.1:18080/v1/chat/completions"
         var model = "mlx-community/Qwen2.5-14B-Instruct-4bit"

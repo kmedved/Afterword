@@ -61,20 +61,22 @@ public enum DictationCloudModel: String, Codable, CaseIterable, Sendable, Identi
     }
 
     /// Adaptive reasoning effort passed in `output_config.effort`.
-    /// Setting `"low"` on Haiku 5.5 and Opus 5.5 keeps interactive dictation latency low.
+    /// Setting `"low"` on Opus 5.5 keeps interactive dictation latency low.
     public var effortLevel: String? {
         switch self {
-        case .opus55, .haiku55: return "low"
-        case .sonnet55: return nil
+        case .opus55: return "low"
+        case .sonnet55, .haiku55: return nil
         }
     }
 
     /// Optional `thinking.type` value for models that support disabling standalone thinking
-    /// (Sonnet 5.5 uses `"between_tools"` to skip reasoning blocks on single-turn cleanup).
+    /// (Sonnet 5.5 uses `"between_tools"`, Haiku 5.5 uses `"disabled"` — measured faster and
+    /// higher-accuracy than adaptive low effort on both synthetic and 540 real speech clips).
     public var thinkingType: String? {
         switch self {
         case .sonnet55: return "between_tools"
-        case .opus55, .haiku55: return nil
+        case .haiku55: return "disabled"
+        case .opus55: return nil
         }
     }
 }
