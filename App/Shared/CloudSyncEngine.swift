@@ -3,6 +3,107 @@ import AfterwordCore
 import CloudKit
 import Foundation
 
+/// Multi-part identifiers one Mac scanned from its pinned project folders, shared with the user's
+/// other Macs so a Mac with no pinned repos (Mac Studio) still recognizes the identifiers a hub Mac
+/// (M5 Hub) scanned.
+///
+/// One small `DictationProjectSymbols` record per Mac, `dictation-project-symbols-<hostID>`, in
+/// the `Library` zone only (never `Audio`), written only by the Mac it names, so Macs never
+/// overwrite each other's lists. It carries the bounded identifier names themselves and nothing
+/// else: no file paths, no file contents, no audio. Every symbol must pass
+/// `ProjectVocabularyScanner.isMultiPartIdentifier` (ASCII letters, digits, `_`, `-`; 5–64
+/// characters) on the way out and on the way in, so a path or prose can never ride along.
+struct DictationProjectSymbols: Codable, Equatable, Sendable {
+    static let recordType = "DictationProjectSymbols"
+    static let recordNamePrefix = "dictation-project-symbols-"
+    /// Per Mac; the same budget the scanner uses.
+    static let maxSymbols = ProjectVocabularyScanner.maxSymbols
+
+    /// A random per-install ID (`UUID`), not a hardware identifier.
+    var hostID: String
+    /// The Mac's computer name ("M5 Hub"), for display only.
+    var hostLabel: String
+    var symbols: [String]
+    var updatedAt: Date
+
+    init(hostID: String, hostLabel: String, symbols: [String], updatedAt: Date) {
+        self.hostID = hostID
+        self.hostLabel = String(hostLabel.prefix(64))
+        self.symbols = Self.sanitized(symbols)
+        self.updatedAt = updatedAt
+    }
+
+    var recordID: CKRecord.ID {
+        CKRecord.ID(recordName: Self.recordNamePrefix + hostID, zoneID: CloudKitSchema.libraryZoneID)
+    }
+
+    /// Multi-part identifiers only, trimmed, de-duplicated case-insensitively (first spelling
+    /// wins), in order, at most `maxSymbols`.
+    static func sanitized(_ symbols: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in symbols {
+            let symbol = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard ProjectVocabularyScanner.isMultiPartIdentifier(symbol),
+                  seen.insert(symbol.lowercased()).inserted else { continue }
+            result.append(symbol)
+            if result.count >= maxSymbols { break }
+        }
+        return result
+    }
+
+    /// The host ID a `Library`-zone record ID names, or nil for any other record.
+    static func hostID(of recordID: CKRecord.ID) -> String? {
+        let name = recordID.recordName
+        guard recordID.zoneID == CloudKitSchema.libraryZoneID, name.hasPrefix(recordNamePrefix) else { return nil }
+        let hostID = String(name.dropFirst(recordNamePrefix.count))
+        guard let uuid = UUID(uuidString: hostID), hostID == uuid.uuidString.lowercased() else { return nil }
+        return hostID
+    }
+
+    func apply(to existing: CKRecord?) -> CKRecord {
+        let record = existing ?? CKRecord(recordType: Self.recordType, recordID: recordID)
+        record["schemaVersion"] = 1 as NSNumber
+        record["hostID"] = hostID as NSString
+        record["hostLabel"] = hostLabel as NSString
+        // An empty list is stored as no field (CloudKit can't type an empty list).
+        record["symbols"] = symbols.isEmpty ? nil : symbols as NSArray
+        record["updatedAt"] = updatedAt as NSDate
+        return record
+    }
+
+    init?(record: CKRecord) {
+        guard record.recordType == Self.recordType,
+              let hostID = Self.hostID(of: record.recordID),
+              (record["hostID"] as? String).map({ $0 == hostID }) ?? true else { return nil }
+        self.init(
+            hostID: hostID,
+            hostLabel: record["hostLabel"] as? String ?? "",
+            symbols: record["symbols"] as? [String] ?? [],
+            updatedAt: record["updatedAt"] as? Date ?? record.modificationDate ?? .distantPast
+        )
+    }
+
+    /// This install's host ID: random, created once, kept in `UserDefaults` so a rebuilt sync
+    /// state keeps writing the same record.
+    static func localHostID(defaults: UserDefaults = .standard) -> String {
+        let key = "AfterwordDictationProjectSymbolsHostID"
+        if let stored = defaults.string(forKey: key), let uuid = UUID(uuidString: stored),
+           stored == uuid.uuidString.lowercased() {
+            return stored
+        }
+        let fresh = UUID().uuidString.lowercased()
+        defaults.set(fresh, forKey: key)
+        return fresh
+    }
+}
+
+/// A change to another Mac's synced project symbols, fetched from CloudKit.
+enum DictationProjectSymbolsChange: Sendable {
+    case updated(DictationProjectSymbols)
+    case removed(hostID: String)
+}
+
 enum CloudSyncStatus: Equatable, Sendable {
     case idle
     case syncing
@@ -91,6 +192,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         var dirtyDictationTerms: Set<String> = []
         var dirtyDictationReplacements: Set<UUID> = []
         var dirtyDictationProfiles: Set<String> = []
+        /// This Mac's pinned-project symbols as last published, and whether CloudKit still needs them.
+        var localProjectSymbols: DictationProjectSymbols?
+        var dirtyProjectSymbols: Bool = false
 
         init() {}
 
@@ -121,6 +225,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             dirtyDictationTerms = try c.decodeIfPresent(Set<String>.self, forKey: .dirtyDictationTerms) ?? []
             dirtyDictationReplacements = try c.decodeIfPresent(Set<UUID>.self, forKey: .dirtyDictationReplacements) ?? []
             dirtyDictationProfiles = try c.decodeIfPresent(Set<String>.self, forKey: .dirtyDictationProfiles) ?? []
+            localProjectSymbols = try? c.decodeIfPresent(DictationProjectSymbols.self, forKey: .localProjectSymbols)
+            dirtyProjectSymbols = (try? c.decodeIfPresent(Bool.self, forKey: .dirtyProjectSymbols)) ?? false
         }
     }
 
@@ -138,6 +244,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private let onRecordingsRemoved: (@Sendable (Set<UUID>) -> Void)?
     /// Fired when remote personal-dictionary or per-app profile records update the synced ledger.
     private let onDictationLedgerChanged: (@Sendable (DictationSyncLedger) -> Void)?
+    /// Fired when another Mac's pinned-project symbols arrive or go away.
+    private let onProjectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)?
+    /// This install's `DictationProjectSymbols` host ID.
+    private let projectSymbolsHostID: String
 
     private var engine: CKSyncEngine?
     private var state: DurableSyncState
@@ -179,7 +289,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         onLibraryChanged: @escaping @Sendable () -> Void,
         onStatusChanged: @escaping @Sendable (CloudSyncStatus) -> Void,
         onRecordingsRemoved: (@Sendable (Set<UUID>) -> Void)? = nil,
-        onDictationLedgerChanged: (@Sendable (DictationSyncLedger) -> Void)? = nil
+        onDictationLedgerChanged: (@Sendable (DictationSyncLedger) -> Void)? = nil,
+        onProjectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = nil
     ) throws {
         self.role = role
         guard let identifier = Bundle.main.object(forInfoDictionaryKey: "AfterwordCloudKitContainer") as? String,
@@ -196,6 +307,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         self.onStatusChanged = onStatusChanged
         self.onRecordingsRemoved = onRecordingsRemoved
         self.onDictationLedgerChanged = onDictationLedgerChanged
+        self.onProjectSymbolsChanged = onProjectSymbolsChanged
+        self.projectSymbolsHostID = DictationProjectSymbols.localHostID()
         self.dictationLedgerURL = rootURL.appendingPathComponent("DictationSyncLedger.json")
         self.dictationLedger = DictationSyncLedger.load(from: rootURL.appendingPathComponent("DictationSyncLedger.json"))
 
@@ -433,6 +546,35 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     func currentDictationLedger() -> DictationSyncLedger {
         dictationLedger
+    }
+
+    /// Mac: publishes the multi-part identifiers this Mac scanned from its pinned project folders
+    /// as its own `Library`-zone `DictationProjectSymbols` record (names only, never paths).
+    ///
+    /// An empty list never creates a record (a Mac without pinned projects publishes nothing);
+    /// it only empties this Mac's earlier record (all projects unpinned). An unchanged list is a
+    /// no-op, so rescans don't re-upload.
+    func publishLocalProjectSymbols(_ symbols: [String], hostLabel: String) async {
+        guard role == .mac else { return }
+        let sanitized = DictationProjectSymbols.sanitized(symbols)
+        if let current = state.localProjectSymbols {
+            guard current.symbols != sanitized || current.hostLabel != String(hostLabel.prefix(64)) else { return }
+        } else if sanitized.isEmpty {
+            return
+        }
+        state.localProjectSymbols = DictationProjectSymbols(
+            hostID: projectSymbolsHostID,
+            hostLabel: hostLabel,
+            symbols: sanitized,
+            updatedAt: Date()
+        )
+        state.dirtyProjectSymbols = true
+        persistState()
+        log.info("Queued \(sanitized.count) pinned-project symbols for CloudKit Library sync")
+        if let engine {
+            enqueuePendingChanges(on: engine)
+        }
+        _ = await syncNow(sendOnly: false)
     }
 
     /// Initiates the ordered Mac permanent purge:
@@ -733,6 +875,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         // clears the flag and reconciles from scratch.
         guard !state.isPausedForUserPurge else { return }
         hasReconciledLocalData = true
+        if let symbols = state.localProjectSymbols, !state.dirtyProjectSymbols, !hasCachedServerRecord(symbols.recordID) {
+            // Never acknowledged by this server (zone reset, purge resume, crash before caching).
+            state.dirtyProjectSymbols = true
+            persistState()
+        }
         guard let recordings = try? await repository.listRecordings(includeTrashed: true, includeTombstones: includeTombstones) else {
             return
         }
@@ -1004,6 +1151,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             for profKey in state.dirtyDictationProfiles {
                 desired.append(.saveRecord(CloudKitSchema.RecordKind.dictationProfile(profKey).recordID))
             }
+            // 3c. This Mac's pinned-project symbols (Library zone only, names only).
+            if state.dirtyProjectSymbols, let symbols = state.localProjectSymbols {
+                desired.append(.saveRecord(symbols.recordID))
+            }
         }
 
         // 4. Stray deletes (self-cleaning tombstoned audio/transcripts + purge step 2 deletes)
@@ -1073,6 +1224,17 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 recordIDsToDelete.append(recordID)
 
             case .saveRecord(let recordID):
+                if let hostID = DictationProjectSymbols.hostID(of: recordID) {
+                    if isQuotaBlocked { continue }
+                    guard hostID == projectSymbolsHostID, let symbols = state.localProjectSymbols,
+                          symbols.hostID == hostID else {
+                        // Only this Mac's own record is ever written from here.
+                        syncEngine.state.remove(pendingRecordZoneChanges: [change])
+                        continue
+                    }
+                    recordsToSave.append(symbols.apply(to: loadCachedServerRecord(recordID)))
+                    continue
+                }
                 guard let kind = CloudKitSchema.RecordKind(recordID: recordID) else {
                     syncEngine.state.remove(pendingRecordZoneChanges: [change])
                     continue
@@ -1319,8 +1481,17 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     }
                 case .transcript:
                     state.serverTranscriptModels.removeValue(forKey: deletion.recordID.recordName)
-                case .dictationTerm, .dictationReplacement, .dictationProfile, nil:
+                case .dictationTerm, .dictationReplacement, .dictationProfile:
                     break
+                case nil:
+                    if let hostID = DictationProjectSymbols.hostID(of: deletion.recordID) {
+                        if hostID == projectSymbolsHostID {
+                            // Deleted elsewhere (iCloud data management): put it back while this Mac has symbols.
+                            if state.localProjectSymbols != nil { state.dirtyProjectSymbols = true }
+                        } else {
+                            onProjectSymbolsChanged?(.removed(hostID: hostID))
+                        }
+                    }
                 }
             }
             persistStateAndFlushServerRecords()
@@ -1409,6 +1580,15 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
         for saved in result.savedRecords {
             queueServerRecordCache(saved)
+            if DictationProjectSymbols.hostID(of: saved.recordID) != nil {
+                // Only clear when no newer local list replaced the one this save carried.
+                if let local = state.localProjectSymbols, local.recordID == saved.recordID,
+                   (saved["updatedAt"] as? Date) == local.updatedAt {
+                    state.dirtyProjectSymbols = false
+                    log.info("CloudKit saved \(local.symbols.count) pinned-project symbols")
+                }
+                continue
+            }
             guard let kind = CloudKitSchema.RecordKind(recordID: saved.recordID) else { continue }
             switch kind {
             case .recording(let id):
@@ -1517,6 +1697,23 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     ) async -> UUID? {
         let recordID = failure.record.recordID
         let code = failure.error.code
+
+        if DictationProjectSymbols.hostID(of: recordID) != nil {
+            // Each Mac is the only writer of its own record, so the local list always wins: retry on
+            // the server's current change tag, or as a new record when the server lost it.
+            switch code {
+            case .serverRecordChanged:
+                if let serverRecord = failure.error.serverRecord { queueServerRecordCache(serverRecord) }
+                if state.localProjectSymbols != nil { state.dirtyProjectSymbols = true }
+                return nil
+            case .unknownItem:
+                removeCachedServerRecord(recordID)
+                if state.localProjectSymbols != nil { state.dirtyProjectSymbols = true }
+                return nil
+            default:
+                break
+            }
+        }
 
         switch code {
         case .serverRecordChanged:
@@ -1683,6 +1880,17 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// failed apply is re-fetched instead of being masked by a fresh change tag). Returns the recording ID when
     /// the remote change moved a live recording to Trash or tombstoned it.
     private func acceptFetchedRecord(_ record: CKRecord, syncEngine: CKSyncEngine) async throws -> UUID? {
+        if let hostID = DictationProjectSymbols.hostID(of: record.recordID) {
+            guard fetchZones.contains(record.recordID.zoneID),
+                  let snapshot = DictationProjectSymbols(record: record) else { return nil }
+            if hostID == projectSymbolsHostID {
+                // Our own record: keep its change tag so the next save applies on top of it.
+                queueServerRecordCache(record)
+            } else {
+                onProjectSymbolsChanged?(.updated(snapshot))
+            }
+            return nil
+        }
         guard fetchZones.contains(record.recordID.zoneID),
               let kind = CloudKitSchema.RecordKind(recordID: record.recordID),
               kind.recordType == record.recordType else {

@@ -228,8 +228,12 @@ enum MacDictationCleanupFactory {
         }
         var tier = preferences.effectiveCleanupTier
         // Select-to-Rewrite Edit Mode requires an LLM stage; if the user is on `.rulesOnly` and
-        // selects text with Edit Mode on, automatically use on-device Apple Foundation Models if available.
-        if tier == .rulesOnly, hasSelectionForEdit, preferences.editModeEnabled,
+        // selects text with Edit Mode on, automatically use on-device Apple Foundation Models if
+        // available. Never with Edit Mode off (the default: a selection is replaced literally), and
+        // never for a terminal-style profile, where a highlighted selection is scrollback.
+        let editModeApplies = hasSelectionForEdit
+            && MacDictationController.allowsEditMode(preferences, bundleID: targetBundleID, isSecure: isSecure)
+        if tier == .rulesOnly, editModeApplies,
            FoundationModelsCleanupStage.availabilityDescription().available {
             tier = .foundationModels
         }

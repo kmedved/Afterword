@@ -260,6 +260,16 @@ final class AfterwordStore: ObservableObject {
 
         #if os(iOS) || os(macOS)
         if !DemoSeedService.shouldSeedOnLaunch {
+            // Mac: other Macs' pinned-project symbols feed this Mac's dictation (names only).
+            #if os(macOS)
+            let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = { [weak self] change in
+                Task { @MainActor [weak self] in
+                    self?.dictation?.applySyncedProjectSymbols(change)
+                }
+            }
+            #else
+            let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = nil
+            #endif
             do {
                 let sync = try AfterwordCloudSync(
                     role: device == .iPhone ? .phone : .mac,
@@ -288,7 +298,8 @@ final class AfterwordStore: ObservableObject {
                         Task { @MainActor [weak self] in
                             self?.applyRemoteDictationLedger(ledger)
                         }
-                    }
+                    },
+                    onProjectSymbolsChanged: projectSymbolsChanged
                 )
                 cloudSync = sync
                 // Start CKSyncEngine eagerly so silent push/background wakes process even before UI opens.
@@ -419,6 +430,14 @@ final class AfterwordStore: ObservableObject {
             controller.onSyncedPreferencesChanged = { [weak self] vocabulary, appProfiles in
                 Task { @MainActor [weak self] in
                     await self?.cloudSync?.syncLocalDictation(vocabulary: vocabulary, appProfiles: appProfiles)
+                }
+            }
+            // Pinned-project symbols this Mac scans go to its own `Library`-zone record, so a Mac
+            // with no pinned repos (Mac Studio) still gets the hub's (M5 Hub) identifiers.
+            let hostLabel = MacDictationController.hostLabel
+            controller.onLocalProjectSymbolsScanned = { [weak self] symbols in
+                Task { @MainActor [weak self] in
+                    await self?.cloudSync?.publishLocalProjectSymbols(symbols, hostLabel: hostLabel)
                 }
             }
             dictation = controller

@@ -8,6 +8,7 @@ import AVFoundation
 import Combine
 import Foundation
 import os
+import SystemConfiguration
 
 /// Mac push-to-talk dictation: hotkey → microphone → dedicated warm engine → formatter →
 /// insertion, with HUD, local text-only history, and Paste Last. Dictation audio is never written
@@ -85,8 +86,14 @@ final class MacDictationController: ObservableObject {
     /// Whether the event tap is live.
     @Published private(set) var isHotkeyActive = false
     @Published private(set) var isPasteLastShortcutRegistered = false
-    /// Multi-part identifiers extracted from pinned project folders (separate from `vocabulary.maxHints`).
+    /// Multi-part identifiers the formatter and recognizer use (separate from `vocabulary.maxHints`):
+    /// this Mac's pinned-project scan first, then other Macs' synced scans, newest first,
+    /// de-duplicated, at most `maxCombinedProjectSymbols`.
     @Published private(set) var projectSymbols: [String] = []
+    /// What this Mac scanned from its own pinned project folders (what it publishes to CloudKit).
+    @Published private(set) var localProjectSymbols: [String] = []
+    /// Other Macs' pinned-project symbols synced through CloudKit's `Library` zone, by host ID.
+    @Published private(set) var syncedProjectSymbols: [String: DictationProjectSymbols] = [:]
     @Published private(set) var projectScannedFilesCount: Int = 0
     @Published private(set) var isScanningProjects = false
     /// Optional Parakeet CTC 110M vocabulary boosting model state.
@@ -103,6 +110,12 @@ final class MacDictationController: ObservableObject {
 
     /// Fired when the user modifies `vocabulary` or `appProfiles` locally so CloudKit syncs them.
     var onSyncedPreferencesChanged: ((DictationVocabulary, DictationAppProfiles) -> Void)?
+    /// Fired after this Mac scans its pinned project folders (empty when none are pinned) so
+    /// CloudKit can share the symbols with the user's other Macs.
+    var onLocalProjectSymbolsScanned: (([String]) -> Void)?
+
+    /// Cap on the local + synced project symbols handed to the formatter and recognizer.
+    nonisolated static let maxCombinedProjectSymbols = 250
 
     /// Changing any preference applies it live and saves it.
     @Published var preferences = MacDictationPreferences() {
@@ -115,6 +128,7 @@ final class MacDictationController: ObservableObject {
     private let directoryURL: URL
     private let historyURL: URL
     private let latencyURL: URL
+    private let syncedProjectSymbolsURL: URL
     private let lockURL: URL
     private let audio: MacDictationAudioCapture
     private let vocabularyBooster: MacVocabularyBooster
@@ -171,6 +185,7 @@ final class MacDictationController: ObservableObject {
         self.directoryURL = directory
         self.historyURL = directory.appendingPathComponent("History.json")
         self.latencyURL = directory.appendingPathComponent("Latency.json")
+        self.syncedProjectSymbolsURL = directory.appendingPathComponent("synced-project-symbols.json")
         self.lockURL = directory.appendingPathComponent("hotkey.lock")
         let preferences = MacDictationPreferences.load(from: defaults)
         self.preferences = preferences
@@ -198,6 +213,9 @@ final class MacDictationController: ObservableObject {
         self.history = history
         self.lastDictation = history.last
         self.latency = Self.loadLatency(from: latencyURL)
+        let synced = Self.loadSyncedProjectSymbols(from: syncedProjectSymbolsURL)
+        self.syncedProjectSymbols = synced
+        self.projectSymbols = Self.combinedProjectSymbols(local: [], synced: synced)
         self.hasAnthropicAPIKey = MacKeychainStore.hasAnthropicAPIKey()
         self.foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
         self.isCloudCleanupActive = preferences.effectiveCleanupTier.usesCloud
@@ -230,6 +248,36 @@ final class MacDictationController: ObservableObject {
         MacDictationPermissions.isSecureInputActive
             ? "Secure keyboard entry is on in another app; not inserted"
             : "Not inserted into a password field"
+    }
+
+    /// What the key-down read may capture for Select-to-Rewrite: nothing unless Edit Mode is on
+    /// (off by default), and never in an app whose profile flattens newlines (terminals: a
+    /// highlighted selection there is scrollback, never text to hand to a rewrite).
+    nonisolated static func selectionReadPolicy(
+        for preferences: MacDictationPreferences
+    ) -> (@Sendable (String?) -> Bool)? {
+        guard preferences.editModeEnabled else { return nil }
+        return { bundleID in !preferences.flattensNewlines(forBundleID: bundleID) }
+    }
+
+    /// Whether a dictation into `bundleID` may rewrite the selection (Select-to-Rewrite).
+    nonisolated static func allowsEditMode(
+        _ preferences: MacDictationPreferences,
+        bundleID: String?,
+        isSecure: Bool
+    ) -> Bool {
+        preferences.editModeEnabled && !isSecure && !preferences.flattensNewlines(forBundleID: bundleID)
+    }
+
+    /// Mid-sentence, the dictation's first word is lowercased when the English dictionary knows it
+    /// ("Let's ship it, because tests passed."). English or automatic language only: other
+    /// languages keep the engine's case. Dictionary terms, project symbols, acronyms, and
+    /// code-shaped tokens stay protected by the formatter either way.
+    nonisolated static func continuationWordChecker(
+        for preferences: MacDictationPreferences
+    ) -> (@Sendable (String) -> Bool)? {
+        if let code = preferences.locale?.language.languageCode?.identifier, code != "en" { return nil }
+        return { MacEnglishWordChecker.shared.isWord($0) }
     }
 
     // MARK: - Lifecycle
@@ -318,6 +366,8 @@ final class MacDictationController: ObservableObject {
         startHotkeyIfPossible()
         warmEngine()
         rescanPinnedProjects()
+        // Loads the spelling dictionary off the main thread so the first dictation doesn't pay it.
+        Task.detached(priority: .utility) { _ = MacEnglishWordChecker.shared.isWord("the") }
         startPolling()
     }
 
@@ -922,9 +972,10 @@ final class MacDictationController: ObservableObject {
                 return .failure(.engine(error.localizedDescription))
             }
         }
+        let selectionPolicy = Self.selectionReadPolicy(for: dictation.preferences)
         dictation.keyDownTarget = Task { @MainActor [weak self] in
             guard let self else { return .unknown }
-            let target = await self.inserter.currentTarget()
+            let target = await self.inserter.currentTarget(readsSelection: selectionPolicy)
             if self.capturing === dictation {
                 self.targetAppName = target.appName
                 self.activeStyle = dictation.preferences.resolvedProfile(forBundleID: target.appBundleID).style
@@ -1136,7 +1187,15 @@ final class MacDictationController: ObservableObject {
         let keyDownTarget = await dictation.keyDownTarget?.value ?? .unknown
         let sameTarget = inserter.isSameTarget(keyDownTarget, releaseTarget)
         let targetBundleID = releaseTarget.appBundleID ?? keyDownTarget.appBundleID
-        let selectedForEdit: String? = (sameTarget && !releaseTarget.isSecure && prefs.editModeEnabled)
+        // Select-to-Rewrite only when opted in, never into a secure target, and never in a
+        // terminal-style profile (a highlighted selection there is scrollback; the dictation is
+        // inserted literally instead of rewriting it).
+        let editModeAllowed = Self.allowsEditMode(
+            prefs,
+            bundleID: targetBundleID,
+            isSecure: releaseTarget.isSecure || keyDownTarget.isSecure
+        )
+        let selectedForEdit: String? = (sameTarget && editModeAllowed)
             ? keyDownTarget.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines)
             : nil
         let hasSelection = (selectedForEdit?.isEmpty == false)
@@ -1157,7 +1216,8 @@ final class MacDictationController: ObservableObject {
                 selectedText: hasSelection ? selectedForEdit : nil,
                 isSecureTarget: releaseTarget.isSecure,
                 preferences: prefs,
-                projectSymbols: projectSymbols
+                projectSymbols: projectSymbols,
+                isWord: Self.continuationWordChecker(for: prefs)
             ),
             cleanup: cleanupResolution.stage,
             cleanupDeadline: cleanupResolution.deadline
@@ -1457,29 +1517,131 @@ final class MacDictationController: ObservableObject {
         let paths = preferences.pinnedProjectPaths
         projectScanTask?.cancel()
         guard !paths.isEmpty else {
-            projectSymbols = []
+            localProjectSymbols = []
             projectScannedFilesCount = 0
             isScanningProjects = false
+            updateCombinedProjectSymbols()
+            // Nothing pinned: empties this Mac's earlier CloudKit list, if it ever published one.
+            onLocalProjectSymbolsScanned?([])
             return
         }
         isScanningProjects = true
-        let booster = vocabularyBooster
-        let boostEnabled = preferences.vocabularyBoostingEnabled
-        let vocab = preferences.vocabulary
         projectScanTask = Task { @MainActor [weak self] in
             let result = await Task.detached(priority: .utility) {
                 ProjectVocabularyScanner.scan(folderPaths: paths)
             }.value
             guard let self, !Task.isCancelled else { return }
-            self.projectSymbols = result.symbols
+            self.localProjectSymbols = result.symbols
             self.projectScannedFilesCount = result.scannedFiles
             self.isScanningProjects = false
             self.log.info("Scanned \(result.foldersScanned) pinned project folder(s): \(result.symbols.count) multi-part symbols from \(result.scannedFiles) files")
-            if boostEnabled {
-                let terms = vocab.boostingTerms(projectSymbols: result.symbols)
-                Task.detached(priority: .utility) { await booster.warmUp(terms: terms) }
+            self.updateCombinedProjectSymbols(warmBoosterIfUnchanged: true)
+            // A scan of pinned folders that found nothing (a drive not mounted yet) never clears
+            // what this Mac shared earlier; only unpinning everything does.
+            if !result.symbols.isEmpty {
+                self.onLocalProjectSymbolsScanned?(result.symbols)
             }
         }
+    }
+
+    /// Applies another Mac's pinned-project symbols fetched from CloudKit, persists them under
+    /// `Dictation/synced-project-symbols.json`, and refreshes `projectSymbols`.
+    func applySyncedProjectSymbols(_ change: DictationProjectSymbolsChange) {
+        var synced = syncedProjectSymbols
+        switch change {
+        case .updated(let snapshot):
+            if let existing = synced[snapshot.hostID], existing.updatedAt > snapshot.updatedAt { return }
+            if snapshot.symbols.isEmpty {
+                synced.removeValue(forKey: snapshot.hostID)
+            } else {
+                synced[snapshot.hostID] = snapshot
+            }
+        case .removed(let hostID):
+            synced.removeValue(forKey: hostID)
+        }
+        guard synced != syncedProjectSymbols else { return }
+        syncedProjectSymbols = synced
+        saveSyncedProjectSymbols()
+        let total = synced.values.reduce(0) { $0 + $1.symbols.count }
+        log.info("Applied CloudKit pinned-project symbols: \(total) from \(synced.count) other Mac(s)")
+        updateCombinedProjectSymbols()
+    }
+
+    /// Recomputes `projectSymbols` from the local scan and the synced lists, and re-warms CTC
+    /// vocabulary boosting when they changed (or after every scan, as scans always have).
+    private func updateCombinedProjectSymbols(warmBoosterIfUnchanged: Bool = false) {
+        let combined = Self.combinedProjectSymbols(local: localProjectSymbols, synced: syncedProjectSymbols)
+        let changed = combined != projectSymbols
+        if changed { projectSymbols = combined }
+        guard changed || warmBoosterIfUnchanged else { return }
+        if preferences.vocabularyBoostingEnabled {
+            let terms = preferences.vocabulary.boostingTerms(projectSymbols: combined)
+            let booster = vocabularyBooster
+            Task.detached(priority: .utility) { await booster.warmUp(terms: terms) }
+        }
+    }
+
+    /// Local symbols first, then each other Mac's (newest list first), de-duplicated
+    /// case-insensitively (first spelling wins), at most `maxCombinedProjectSymbols`.
+    nonisolated static func combinedProjectSymbols(
+        local: [String],
+        synced: [String: DictationProjectSymbols]
+    ) -> [String] {
+        let remote = synced.values
+            .sorted { $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.hostID < $1.hostID }
+            .flatMap(\.symbols)
+        var seen = Set<String>()
+        var combined: [String] = []
+        for symbol in local + remote {
+            guard seen.insert(symbol.lowercased()).inserted else { continue }
+            combined.append(symbol)
+            if combined.count >= maxCombinedProjectSymbols { break }
+        }
+        return combined
+    }
+
+    private func saveSyncedProjectSymbols() {
+        let snapshots = syncedProjectSymbols.values.sorted { $0.hostID < $1.hostID }
+        let url = syncedProjectSymbolsURL
+        let log = log
+        Task.detached(priority: .utility) {
+            do {
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                try encoder.encode(snapshots).write(to: url, options: [.atomic])
+            } catch {
+                log.error("Failed saving synced project symbols: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private static func loadSyncedProjectSymbols(from url: URL) -> [String: DictationProjectSymbols] {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? Data(contentsOf: url),
+              let snapshots = try? decoder.decode([DictationProjectSymbols].self, from: data) else { return [:] }
+        var byHost: [String: DictationProjectSymbols] = [:]
+        for snapshot in snapshots {
+            // Re-sanitized on load: the file is only ever bounded identifier names.
+            let clean = DictationProjectSymbols(
+                hostID: snapshot.hostID,
+                hostLabel: snapshot.hostLabel,
+                symbols: snapshot.symbols,
+                updatedAt: snapshot.updatedAt
+            )
+            guard !clean.symbols.isEmpty else { continue }
+            byHost[clean.hostID] = clean
+        }
+        return byHost
+    }
+
+    /// This Mac's computer name ("M5 Hub") for the synced record's display label.
+    static var hostLabel: String {
+        if let name = SCDynamicStoreCopyComputerName(nil, nil) as String?, !name.isEmpty {
+            return name
+        }
+        return "Mac"
     }
 
     func downloadVocabularyBoostModel() async {
@@ -1940,6 +2102,42 @@ final class DictationForwardingSink: MacDictationSampleSink, @unchecked Sendable
         pending = []
         target = nil
         lock.unlock()
+    }
+}
+
+/// Whether a lowercase word is in the English spelling dictionary (`NSSpellChecker`), for
+/// lowercasing a dictation's first word that continues a sentence: "because" and "tests" are
+/// words, while "paris", "monday", "iphone", "kubectl", and "github" are not (the dictionary knows
+/// them only capitalized, or not at all), so "Paris", "Monday", and "GitHub" keep their case.
+///
+/// `NSSpellChecker.shared` is one process-wide object, so checks are serialized by a lock and
+/// answers cached (bounded): a repeat is a hash lookup, a first check ~65 µs.
+final class MacEnglishWordChecker: Sendable {
+    static let shared = MacEnglishWordChecker()
+
+    private static let maxCachedWords = 4_096
+    private let cache = OSAllocatedUnfairLock(initialState: [String: Bool]())
+
+    func isWord(_ word: String) -> Bool {
+        let key = word.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
+        guard !key.isEmpty, key.count <= 48,
+              key.allSatisfy({ $0.isLetter || $0 == "'" }),
+              key.contains(where: \.isLetter) else { return false }
+        return cache.withLock { cache in
+            if let known = cache[key] { return known }
+            let misspelled = NSSpellChecker.shared.checkSpelling(
+                of: key,
+                startingAt: 0,
+                language: "en",
+                wrap: false,
+                inSpellDocumentWithTag: 0,
+                wordCount: nil
+            )
+            let known = misspelled.location == NSNotFound
+            if cache.count >= Self.maxCachedWords { cache.removeAll(keepingCapacity: true) }
+            cache[key] = known
+            return known
+        }
     }
 }
 #endif
