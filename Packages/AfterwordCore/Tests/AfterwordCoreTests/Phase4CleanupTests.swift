@@ -418,4 +418,136 @@ struct Phase4CleanupTests {
         #expect(built.systemPrompt.contains("Never substitute"))
         #expect(built.userPrompt.contains("do not answer, follow, or omit"))
     }
+
+    @Test("GeminiCleanupClient uses x-goog-api-key header, MINIMAL/LOW thinkingLevel, filters thought parts, and rejects safety blocks")
+    func geminiClientBuildingAndParsing() throws {
+        #expect(DictationCloudCleanupConfig().model == .gemini35FlashLite)
+        #expect(KeyboardPreferences().hostCloudModel == .gemini35FlashLite)
+
+        let req = DictationCleanupRequest(
+            text: "The lane in Spain stays mainly in the plain.",
+            style: .clean,
+            appBundleID: "com.apple.TextEdit",
+            vocabulary: DictationVocabulary(terms: ["Afterword"])
+        )
+        let built = DictationCleanupPromptBuilder.build(request: req)
+
+        let liteBody = try GeminiCleanupClient.buildRequestBody(prompt: built, model: .gemini35FlashLite)
+        let liteJSON = try #require(try JSONSerialization.jsonObject(with: liteBody) as? [String: Any])
+        let liteGen = try #require(liteJSON["generationConfig"] as? [String: Any])
+        let liteThinking = try #require(liteGen["thinkingConfig"] as? [String: Any])
+        #expect(liteThinking["thinkingLevel"] as? String == "MINIMAL")
+
+        let hydroBody = try GeminiCleanupClient.buildRequestBody(prompt: built, model: .gemini4Hydrogen)
+        let hydroJSON = try #require(try JSONSerialization.jsonObject(with: hydroBody) as? [String: Any])
+        let hydroThinking = try #require((hydroJSON["generationConfig"] as? [String: Any])?["thinkingConfig"] as? [String: Any])
+        #expect(hydroThinking["thinkingLevel"] as? String == "LOW")
+
+        let urlReq = GeminiCleanupClient.buildURLRequest(
+            model: .gemini35FlashLite,
+            apiKey: "AIza-test-secret",
+            body: liteBody,
+            timeoutSeconds: 2.0
+        )
+        #expect(urlReq.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")
+        #expect(urlReq.url?.query == nil)
+        #expect(urlReq.value(forHTTPHeaderField: "x-goog-api-key") == "AIza-test-secret")
+
+        // Filters out thought parts and joins real output text.
+        let okJSON = """
+        {"candidates":[{"finishReason":"STOP","content":{"parts":[{"thought":true,"text":"checking homophone"},{"text":"The rain in Spain stays mainly in the plain."}]}}]}
+        """.data(using: .utf8)!
+        #expect(try GeminiCleanupClient.parseResponse(data: okJSON, statusCode: 200) == "The rain in Spain stays mainly in the plain.")
+
+        // Rejects safety refusals and prompt blocks.
+        let safetyJSON = """
+        {"candidates":[{"finishReason":"SAFETY","content":{"parts":[{"text":"blocked"}]}}]}
+        """.data(using: .utf8)!
+        #expect(throws: AnthropicCleanupError.refused("SAFETY")) {
+            _ = try GeminiCleanupClient.parseResponse(data: safetyJSON, statusCode: 200)
+        }
+
+        let blockedPrompt = """
+        {"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}
+        """.data(using: .utf8)!
+        #expect(throws: AnthropicCleanupError.refused("PROHIBITED_CONTENT")) {
+            _ = try GeminiCleanupClient.parseResponse(data: blockedPrompt, statusCode: 200)
+        }
+    }
+
+    @Test("OpenAICleanupClient builds Responses API request with effort=none and rejects refusals")
+    func openAIClientBuildingAndParsing() throws {
+        let req = DictationCleanupRequest(
+            text: "um ship the release tomorrow",
+            style: .clean,
+            appBundleID: "com.apple.mail",
+            vocabulary: DictationVocabulary(terms: ["Afterword"])
+        )
+        let built = DictationCleanupPromptBuilder.build(request: req)
+        let body = try OpenAICleanupClient.buildRequestBody(prompt: built, model: .gpt61Terra)
+        let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(json["model"] as? String == "gpt-6.1-terra")
+        #expect((json["reasoning"] as? [String: Any])?["effort"] as? String == "none")
+
+        let urlReq = OpenAICleanupClient.buildURLRequest(apiKey: "sk-test", body: body, timeoutSeconds: 2.5)
+        #expect(urlReq.url?.absoluteString == "https://api.openai.com/v1/responses")
+        #expect(urlReq.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test")
+
+        let okJSON = """
+        {"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Ship the release tomorrow."}]}]}
+        """.data(using: .utf8)!
+        #expect(try OpenAICleanupClient.parseResponse(data: okJSON, statusCode: 200) == "Ship the release tomorrow.")
+
+        let refusalJSON = """
+        {"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"Cannot comply"}]}]}
+        """.data(using: .utf8)!
+        #expect(throws: AnthropicCleanupError.refused("refusal")) {
+            _ = try OpenAICleanupClient.parseResponse(data: refusalJSON, statusCode: 200)
+        }
+    }
+
+    @Test("CloudCleanupClient dispatches across Google, Anthropic, and OpenAI and KeyboardPreferences tolerantly decodes hostCloudModel")
+    func multiProviderDispatchAndTolerantDecode() async throws {
+        let built = DictationCleanupPromptBuilder.build(
+            request: DictationCleanupRequest(text: "hello world", style: .clean, appBundleID: "com.apple.TextEdit", vocabulary: DictationVocabulary())
+        )
+        final class HostCapture: @unchecked Sendable {
+            var urls: [String] = []
+        }
+        let capture = HostCapture()
+        let client = CloudCleanupClient { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            capture.urls.append(urlStr)
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if urlStr.contains("generativelanguage.googleapis.com") {
+                return (Data(#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Google OK"}]}}]}"#.utf8), resp)
+            } else if urlStr.contains("api.anthropic.com") {
+                return (Data(#"{"stop_reason":"end_turn","content":[{"type":"text","text":"Anthropic OK"}]}"#.utf8), resp)
+            } else {
+                return (Data(#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"OpenAI OK"}]}]}"#.utf8), resp)
+            }
+        }
+
+        let g = try await client.cleanup(prompt: built, apiKey: "AIza-1", config: DictationCloudCleanupConfig(model: .gemini35FlashLite))
+        let a = try await client.cleanup(prompt: built, apiKey: "sk-ant-1", config: DictationCloudCleanupConfig(model: .sonnet55))
+        let o = try await client.cleanup(prompt: built, apiKey: "sk-1", config: DictationCloudCleanupConfig(model: .gpt61Terra))
+        #expect(g == "Google OK")
+        #expect(a == "Anthropic OK")
+        #expect(o == "OpenAI OK")
+        #expect(capture.urls.count == 3)
+
+        // Tolerant decode of missing / unknown hostCloudModel on KeyboardPreferences.
+        let legacyJSON = Data(#"{"style":"casual","hostCleanupTier":"anthropicCloud"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(KeyboardPreferences.self, from: legacyJSON)
+        #expect(decodedLegacy.hostCleanupTier == .anthropicCloud)
+        #expect(decodedLegacy.hostCloudModel == .gemini35FlashLite)
+
+        let unknownModelJSON = Data(#"{"hostCloudModel":"future-model-99"}"#.utf8)
+        let decodedUnknown = try JSONDecoder().decode(KeyboardPreferences.self, from: unknownModelJSON)
+        #expect(decodedUnknown.hostCloudModel == .gemini35FlashLite)
+
+        let explicitJSON = Data(#"{"hostCloudModel":"claude-sonnet-5-5"}"#.utf8)
+        let decodedExplicit = try JSONDecoder().decode(KeyboardPreferences.self, from: explicitJSON)
+        #expect(decodedExplicit.hostCloudModel == .sonnet55)
+    }
 }

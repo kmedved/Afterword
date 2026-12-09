@@ -608,42 +608,47 @@ struct MacDictationSettingsView: View {
             }
 
             if preferences.cleanupTier == .anthropicCloud {
-                Picker("Claude Model", selection: $controller.preferences.cloudCleanup.model) {
+                let selectedProvider = preferences.cloudCleanup.model.provider
+                let hasKey = controller.hasSelectedCloudAPIKey
+                Picker("Cloud Model", selection: $controller.preferences.cloudCleanup.model) {
                     ForEach(DictationCloudModel.allCases) { model in
                         Text(model.displayName).tag(model)
                     }
                 }
+                .onChange(of: preferences.cloudCleanup.model.provider) { _, _ in
+                    apiKeyInput = ""
+                }
                 HStack(spacing: 8) {
                     SecureField(
-                        controller.hasAnthropicAPIKey ? "Key saved in Keychain (enter to replace)" : "Anthropic API Key (sk-ant-…)",
+                        hasKey ? "\(selectedProvider.displayName) key saved in Keychain (enter to replace)" : selectedProvider.keyPlaceholder,
                         text: $apiKeyInput
                     )
                     .textFieldStyle(.roundedBorder)
                     Button("Save") {
-                        controller.saveAnthropicAPIKey(apiKeyInput)
+                        controller.saveCloudAPIKey(apiKeyInput, for: selectedProvider)
                         apiKeyInput = ""
                     }
                     .controlSize(.small)
                     .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if controller.hasAnthropicAPIKey {
+                    if hasKey {
                         Button("Clear", role: .destructive) {
-                            controller.clearAnthropicAPIKey()
+                            controller.clearCloudAPIKey(for: selectedProvider)
                         }
                         .controlSize(.small)
                     }
                 }
                 Toggle(
-                    "Sync API key via iCloud Keychain",
+                    "Sync API keys via iCloud Keychain",
                     isOn: Binding(
                         get: { preferences.cloudCleanup.syncKeyInICloudKeychain },
-                        set: { controller.updateAnthropicKeychainSync($0) }
+                        set: { controller.updateCloudKeychainSync($0) }
                     )
                 )
                 Toggle(
                     "Send surrounding text around cursor",
                     isOn: $controller.preferences.cloudCleanup.sendSurroundingContext
                 )
-                caption("Text-only opt-in (audio never leaves your Mac). Password managers and secure fields are always blocked; offline or refusal falls back to on-device rules.")
+                caption("Text-only opt-in (audio never leaves your Mac). Keys stay in Keychain per provider. Password managers and secure fields are always blocked; offline or refusal falls back to on-device rules.")
             }
 
             Toggle("Select-to-Rewrite Edit Mode", isOn: $controller.preferences.editModeEnabled)
@@ -724,7 +729,7 @@ struct MacDictationSettingsView: View {
         } header: {
             Text("Cleanup & Rewrite")
         } footer: {
-            footnote("Rules Only is fastest (<10 ms). Apple Intelligence runs on-device; Claude Cloud is strictly opt-in text-only.")
+            footnote("Rules Only is fastest (<10 ms). Apple Intelligence runs on-device; Cloud AI is strictly opt-in text-only.")
         }
     }
 

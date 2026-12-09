@@ -5,6 +5,7 @@ import Foundation
 #if canImport(FoundationModels)
 import FoundationModels
 #endif
+import Security
 import UIKit
 import os
 
@@ -197,8 +198,7 @@ final class KeyboardLocalDictation {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.maxDuration, execute: limit)
         startLivePreviewIfWanted()
         let prefs = preferences()
-        if !isSearchOrURLField, style != .verbatim,
-           prefs.hostCleanupTier.usesFoundationModels || prefs.hostCleanupTier == .anthropicCloud {
+        if !isSearchOrURLField, style != .verbatim, prefs.hostCleanupTier.usesFoundationModels {
             KeyboardFoundationCleanup.prewarm(style: style, preferences: prefs)
         }
         return true
@@ -687,6 +687,7 @@ final class KeyboardLocalDictation {
         var result = "kept"
         var reason: String?
         var cleanup: String?
+        var cleanupEngine: String?
         var cleanupMs: Int?
         var cleanupCold: Bool?
         var cleanupReason: String?
@@ -719,8 +720,8 @@ final class KeyboardLocalDictation {
                 )
             }.value
             var finalText = formatted
-            let wantsInKeyboardCleanup = preferences.hostCleanupTier.usesFoundationModels
-                || preferences.hostCleanupTier == .anthropicCloud
+            let cleanupTier = preferences.hostCleanupTier
+            let wantsInKeyboardCleanup = cleanupTier.usesFoundationModels || cleanupTier == .anthropicCloud
             if !formatted.isEmpty, wantsInKeyboardCleanup {
                 let shownNow = await MainActor.run { context.isKeyboardShown() }
                 if retry {
@@ -730,6 +731,18 @@ final class KeyboardLocalDictation {
                     // Keyboard already hid: persist held text immediately instead of risking suspension.
                     trace.cleanup = "skipped"
                     trace.cleanupReason = "hidden"
+                } else if cleanupTier == .anthropicCloud {
+                    let cleaned = await KeyboardCloudCleanup.clean(
+                        formatted,
+                        style: record.style,
+                        preferences: preferences,
+                        isSearchOrURLField: context.isSearchOrURLField
+                    )
+                    finalText = cleaned.text
+                    trace.cleanup = cleaned.status
+                    trace.cleanupEngine = preferences.hostCloudModel.rawValue
+                    trace.cleanupMs = cleaned.milliseconds
+                    trace.cleanupReason = cleaned.reason
                 } else {
                     let cleaned = await KeyboardFoundationCleanup.clean(
                         formatted,
@@ -739,6 +752,7 @@ final class KeyboardLocalDictation {
                     )
                     finalText = cleaned.text
                     trace.cleanup = cleaned.status
+                    trace.cleanupEngine = "apple-fm"
                     trace.cleanupMs = cleaned.milliseconds
                     trace.cleanupCold = cleaned.wasCold
                     trace.cleanupReason = cleaned.reason
@@ -781,6 +795,7 @@ final class KeyboardLocalDictation {
             ("pending", retry ? "retry" : nil),
             ("attempt", retry ? String(record.attempts) : nil),
             ("cleanup", trace.cleanup),
+            ("cleanupEngine", trace.cleanupEngine),
             ("cleanupMs", trace.cleanupMs.map(String.init)),
             ("cleanupCold", trace.cleanupCold.map { $0 ? "true" : "false" }),
             ("cleanupReason", trace.cleanupReason),
@@ -1053,29 +1068,14 @@ enum KeyboardFoundationCleanup {
         case .some(.success(let raw)):
             hasWarmed.withLock { $0 = true }
             let stripped = stripWrappers(raw)
-            let verdict = DictationCleanupGuard.accepts(original: formatted, candidate: stripped, style: style)
-            guard verdict.accepted else {
-                return Outcome(text: formatted, status: "failed", milliseconds: ms, wasCold: wasCold, reason: verdict.reason ?? "rejected")
-            }
-            let restored = preferences.vocabulary.restoringTermSpellings(
-                in: stripped,
-                preserveLowercase: preferences.formatting.preserveLowercaseTerms,
-                joinSpokenIdentifiers: preferences.formatting.codeSymbols
-            )
-            let soundAlike = SoundAlikeSpelling.apply(
-                preferences.vocabulary.cleanedTerms,
-                to: restored,
-                language: preferences.formatting.language,
-                allowDistinctiveLowercaseTerms: preferences.formatting.preserveLowercaseTerms,
-                isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
-            )
-            let styled = DictationFormatter.enforcePostCleanupStyle(
-                soundAlike,
-                original: formatted,
+            return acceptAndRestore(
+                stripped,
+                formatted: formatted,
                 style: style,
-                options: preferences.formatting
+                preferences: preferences,
+                ms: ms,
+                wasCold: wasCold
             )
-            return Outcome(text: styled.isEmpty ? formatted : styled, status: "applied", milliseconds: ms, wasCold: wasCold, reason: nil)
         case .some(.failure(let error)):
             let ns = error as NSError
             return Outcome(text: formatted, status: "failed", milliseconds: ms, wasCold: wasCold, reason: "\(ns.domain):\(ns.code)")
@@ -1085,6 +1085,39 @@ enum KeyboardFoundationCleanup {
         #else
         return Outcome(text: formatted, status: "unavailable", milliseconds: 0, wasCold: nil, reason: "no_framework")
         #endif
+    }
+
+    static func acceptAndRestore(
+        _ candidate: String,
+        formatted: String,
+        style: DictationStyle,
+        preferences: KeyboardPreferences,
+        ms: Int,
+        wasCold: Bool?
+    ) -> Outcome {
+        let verdict = DictationCleanupGuard.accepts(original: formatted, candidate: candidate, style: style)
+        guard verdict.accepted else {
+            return Outcome(text: formatted, status: "failed", milliseconds: ms, wasCold: wasCold, reason: verdict.reason ?? "rejected")
+        }
+        let restored = preferences.vocabulary.restoringTermSpellings(
+            in: candidate,
+            preserveLowercase: preferences.formatting.preserveLowercaseTerms,
+            joinSpokenIdentifiers: preferences.formatting.codeSymbols
+        )
+        let soundAlike = SoundAlikeSpelling.apply(
+            preferences.vocabulary.cleanedTerms,
+            to: restored,
+            language: preferences.formatting.language,
+            allowDistinctiveLowercaseTerms: preferences.formatting.preserveLowercaseTerms,
+            isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
+        )
+        let styled = DictationFormatter.enforcePostCleanupStyle(
+            soundAlike,
+            original: formatted,
+            style: style,
+            options: preferences.formatting
+        )
+        return Outcome(text: styled.isEmpty ? formatted : styled, status: "applied", milliseconds: ms, wasCold: wasCold, reason: nil)
     }
 
     #if canImport(FoundationModels)
@@ -1119,7 +1152,7 @@ enum KeyboardFoundationCleanup {
     }
     #endif
 
-    private static func stripWrappers(_ raw: String) -> String {
+    static func stripWrappers(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("```"), text.hasSuffix("```") {
             let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
@@ -1134,7 +1167,7 @@ enum KeyboardFoundationCleanup {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private final class DeadlineGate: Sendable {
+    final class DeadlineGate: Sendable {
         private struct State {
             var continuation: CheckedContinuation<Result<String, any Error>?, Never>?
             var decided = false
@@ -1164,6 +1197,146 @@ enum KeyboardFoundationCleanup {
                 if decided.0 { continuation.resume(returning: decided.1) }
             }
         }
+    }
+}
+
+/// Opt-in text-only BYOK Cloud AI cleanup directly inside the keyboard extension.
+///
+/// Reads the selected provider's API key from Afterword's shared Keychain access group
+/// (`$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID)`, never App Group files or UserDefaults),
+/// enforces `DictationCleanupSkipPolicy`, races HTTPS cleanup against a strict 2.0 s deadline,
+/// validates output with `DictationCleanupGuard`, restores personal dictionary spellings and
+/// style constraints, and falls back deterministically to the formatter's text on offline,
+/// timeout, refusal, missing key, or guard rejection. Zero bundled weights in-process.
+enum KeyboardCloudCleanup {
+    private static let keychainService = "com.kmedved.afterword.dictation"
+    private static let deadline: Duration = .milliseconds(2_000)
+    private static let client = CloudCleanupClient()
+
+    static func clean(
+        _ formatted: String,
+        style: DictationStyle,
+        preferences: KeyboardPreferences,
+        isSearchOrURLField: Bool
+    ) async -> KeyboardFoundationCleanup.Outcome {
+        if DictationCleanupSkipPolicy.shouldSkipLLM(
+            text: formatted,
+            style: style,
+            isSecure: false,
+            isSearchOrURLField: isSearchOrURLField
+        ) {
+            let reason = isSearchOrURLField ? "search_or_url_field" : (style == .verbatim ? "verbatim" : "short_clean")
+            return KeyboardFoundationCleanup.Outcome(
+                text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: reason
+            )
+        }
+
+        let model = preferences.hostCloudModel
+        guard let apiKey = loadAPIKey(for: model.provider) else {
+            return KeyboardFoundationCleanup.Outcome(
+                text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: "missing_key"
+            )
+        }
+
+        let request = DictationCleanupRequest(
+            text: formatted,
+            style: style,
+            appBundleID: nil,
+            vocabulary: preferences.vocabulary
+        )
+        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
+        let config = DictationCloudCleanupConfig(
+            model: model,
+            timeoutMs: 2_000,
+            sendSurroundingContext: false
+        )
+
+        let started = ContinuousClock.now
+        let raced = await race(prompt: built, apiKey: apiKey, config: config, deadline: deadline)
+        let elapsed = started.duration(to: .now).components
+        let ms = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
+
+        switch raced {
+        case .some(.success(let raw)):
+            let stripped = KeyboardFoundationCleanup.stripWrappers(raw)
+            return KeyboardFoundationCleanup.acceptAndRestore(
+                stripped,
+                formatted: formatted,
+                style: style,
+                preferences: preferences,
+                ms: ms,
+                wasCold: nil
+            )
+        case .some(.failure(let error)):
+            let reason: String
+            if let cloudErr = error as? AnthropicCleanupError {
+                switch cloudErr {
+                case .missingAPIKey: reason = "missing_key"
+                case .deniedApp: reason = "denied_app"
+                case .secureTarget: reason = "secure_target"
+                case .httpError(let code, _): reason = "http_\(code)"
+                case .refused(let why): reason = "refused_\(why)"
+                case .unexpectedStopReason(let why): reason = "stop_\(why)"
+                case .emptyOutput: reason = "empty"
+                case .invalidResponse: reason = "invalid_json"
+                }
+            } else {
+                let ns = error as NSError
+                reason = "\(ns.domain):\(ns.code)"
+            }
+            return KeyboardFoundationCleanup.Outcome(
+                text: formatted, status: "failed", milliseconds: ms, wasCold: nil, reason: reason
+            )
+        case .none:
+            return KeyboardFoundationCleanup.Outcome(
+                text: formatted, status: "timedOut", milliseconds: ms, wasCold: nil, reason: "deadline"
+            )
+        }
+    }
+
+    private static func loadAPIKey(for provider: DictationCloudProvider) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: provider.keychainAccount,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        let key = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (key?.isEmpty == false) ? key : nil
+    }
+
+    private static func race(
+        prompt: DictationCleanupPromptBuilder.BuiltPrompt,
+        apiKey: String,
+        config: DictationCloudCleanupConfig,
+        deadline: Duration
+    ) async -> Result<String, any Error>? {
+        let gate = KeyboardFoundationCleanup.DeadlineGate()
+        let work = Task {
+            do {
+                let text = try await client.cleanup(prompt: prompt, apiKey: apiKey, config: config)
+                gate.deliver(.success(text))
+            } catch {
+                gate.deliver(.failure(error))
+            }
+        }
+        let timer = Task {
+            try? await Task.sleep(for: deadline)
+            gate.deliver(nil)
+        }
+        let result = await withTaskCancellationHandler {
+            await gate.value()
+        } onCancel: {
+            gate.deliver(nil)
+        }
+        work.cancel()
+        timer.cancel()
+        return result
     }
 }
 

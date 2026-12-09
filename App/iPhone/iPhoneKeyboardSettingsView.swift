@@ -102,8 +102,10 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
     @State private var livePreview = KeyboardLivePreviewSetting.isEnabled
     @State private var warmCleanupTier = PhoneDictationCleanup.tier
-    @State private var anthropicKeyDraft = ""
-    @State private var hasAnthropicKey = PhoneKeychainStore.hasAnthropicAPIKey()
+    @State private var warmCloudModel = PhoneDictationCleanup.cloudConfig.model
+    @State private var cloudKeyDraft = ""
+    @State private var configuredCloudProviders = PhoneKeychainStore.configuredProviders()
+    @State private var syncCloudKeysInICloud = PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
     @State private var showsSetupDetails = false
     @State private var showsAdvanced = false
     @State private var now = Date()
@@ -441,13 +443,21 @@ struct iPhoneKeyboardSettingsView: View {
         Picker("Text Cleanup", selection: $warmCleanupTier) {
             Text("Rules Only (Fastest)").tag(DictationCleanupTier.rulesOnly)
             Text("Apple Foundation Models (On-Device)").tag(DictationCleanupTier.foundationModels)
-            Text("Claude Cloud (Warm Session · FM In-Keyboard)").tag(DictationCleanupTier.anthropicCloud)
+            Text("Cloud AI (Text-Only BYOK)").tag(DictationCleanupTier.anthropicCloud)
         }
         .onAppear {
             if model.preferences.hostCleanupTier != warmCleanupTier,
                PhoneDictationCleanup.supportedTiers.contains(model.preferences.hostCleanupTier) {
                 warmCleanupTier = model.preferences.hostCleanupTier
             }
+            warmCloudModel = model.preferences.hostCloudModel
+            var cfg = PhoneDictationCleanup.cloudConfig
+            if cfg.model != warmCloudModel {
+                cfg.model = warmCloudModel
+                PhoneDictationCleanup.cloudConfig = cfg
+            }
+            syncCloudKeysInICloud = cfg.syncKeyInICloudKeychain
+            configuredCloudProviders = PhoneKeychainStore.configuredProviders()
         }
         .onChange(of: warmCleanupTier) { _, newValue in
             PhoneDictationCleanup.tier = newValue
@@ -458,31 +468,67 @@ struct iPhoneKeyboardSettingsView: View {
                 .font(.footnote)
         }
         if warmCleanupTier == .anthropicCloud {
-            if hasAnthropicKey {
+            let selectedProvider = warmCloudModel.provider
+            let hasKey = configuredCloudProviders.contains(selectedProvider)
+            Picker("Cloud Model", selection: $warmCloudModel) {
+                ForEach(DictationCloudModel.allCases) { choice in
+                    Text(choice.displayName).tag(choice)
+                }
+            }
+            .onChange(of: warmCloudModel) { oldValue, newValue in
+                if oldValue.provider != newValue.provider {
+                    cloudKeyDraft = ""
+                }
+                var cfg = PhoneDictationCleanup.cloudConfig
+                cfg.model = newValue
+                PhoneDictationCleanup.cloudConfig = cfg
+                model.update { $0.hostCloudModel = newValue }
+            }
+            if hasKey {
                 HStack {
-                    Label("Anthropic API key saved in Keychain", systemImage: "key.fill")
+                    Label("\(selectedProvider.displayName) key saved in Keychain", systemImage: "key.fill")
                         .font(.footnote)
                         .foregroundStyle(keyboardTint)
                     Spacer()
                     Button("Remove", role: .destructive) {
-                        PhoneKeychainStore.deleteAnthropicAPIKey()
-                        hasAnthropicKey = false
+                        PhoneKeychainStore.deleteAPIKey(for: selectedProvider)
+                        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
                     }
                     .font(.footnote)
                 }
             } else {
                 HStack {
-                    SecureField("Anthropic API key (sk-ant-…)", text: $anthropicKeyDraft)
+                    SecureField(selectedProvider.keyPlaceholder, text: $cloudKeyDraft)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Button("Save") {
-                        let saved = PhoneKeychainStore.saveAnthropicAPIKey(anthropicKeyDraft, synchronizable: false)
-                        anthropicKeyDraft = ""
-                        hasAnthropicKey = saved && PhoneKeychainStore.hasAnthropicAPIKey()
+                        _ = PhoneKeychainStore.saveAPIKey(
+                            cloudKeyDraft,
+                            for: selectedProvider,
+                            synchronizable: syncCloudKeysInICloud
+                        )
+                        cloudKeyDraft = ""
+                        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
                     }
-                    .disabled(anthropicKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(cloudKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
+            Toggle("Sync API keys via iCloud Keychain", isOn: $syncCloudKeysInICloud)
+                .font(.footnote)
+                .onChange(of: syncCloudKeysInICloud) { _, newValue in
+                    var cfg = PhoneDictationCleanup.cloudConfig
+                    cfg.syncKeyInICloudKeychain = newValue
+                    PhoneDictationCleanup.cloudConfig = cfg
+                    for provider in DictationCloudProvider.allCases {
+                        if let existing = PhoneKeychainStore.loadAPIKey(for: provider) {
+                            PhoneKeychainStore.saveAPIKey(existing, for: provider, synchronizable: newValue)
+                        }
+                    }
+                    configuredCloudProviders = PhoneKeychainStore.configuredProviders()
+                }
+            Text("Runs directly in the keyboard (with Full Access) and in warm sessions. Only transcribed text is sent—audio never leaves your iPhone. Falls back to Rules Only if offline.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 

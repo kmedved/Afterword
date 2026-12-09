@@ -101,12 +101,20 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var isDownloadingVocabularyBoost = false
     @Published private(set) var vocabularyBoostDownloadProgress: Double = 0
     @Published private(set) var vocabularyBoostError: String?
-    /// True when the active cleanup tier will send text to Anthropic Cloud (always surfaced in HUD).
+    /// True when the active cleanup tier will send text to BYOK Cloud AI (always surfaced in HUD).
     @Published private(set) var isCloudCleanupActive = false
     /// True when Select-to-Rewrite Edit Mode is rewriting a non-empty selection.
     @Published private(set) var isEditModeActive = false
-    @Published private(set) var hasAnthropicAPIKey = false
+    @Published private(set) var configuredCloudProviders: Set<DictationCloudProvider> = []
     @Published private(set) var foundationModelsStatus: String = "Checking…"
+
+    var hasSelectedCloudAPIKey: Bool {
+        configuredCloudProviders.contains(preferences.cloudCleanup.model.provider)
+    }
+
+    var hasAnthropicAPIKey: Bool {
+        configuredCloudProviders.contains(.anthropic)
+    }
 
     /// Fired when the user modifies `vocabulary` or `appProfiles` locally so CloudKit syncs them.
     var onSyncedPreferencesChanged: ((DictationVocabulary, DictationAppProfiles) -> Void)?
@@ -216,7 +224,7 @@ final class MacDictationController: ObservableObject {
         let synced = Self.loadSyncedProjectSymbols(from: syncedProjectSymbolsURL)
         self.syncedProjectSymbols = synced
         self.projectSymbols = Self.combinedProjectSymbols(local: [], synced: synced)
-        self.hasAnthropicAPIKey = MacKeychainStore.hasAnthropicAPIKey()
+        self.configuredCloudProviders = MacKeychainStore.configuredProviders()
         self.foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
         self.isCloudCleanupActive = preferences.effectiveCleanupTier.usesCloud
     }
@@ -514,7 +522,7 @@ final class MacDictationController: ObservableObject {
             endCaptureForLostHotkey(reason: "Accessibility revoked")
             stopHotkey()
         }
-        hasAnthropicAPIKey = MacKeychainStore.hasAnthropicAPIKey()
+        configuredCloudProviders = MacKeychainStore.configuredProviders()
         foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
         isCloudCleanupActive = preferences.effectiveCleanupTier.usesCloud
         updateIdlePhase()
@@ -522,24 +530,30 @@ final class MacDictationController: ObservableObject {
 
     // MARK: - Phase 4 Cleanup, Keychain, & Custom Modes
 
-    func saveAnthropicAPIKey(_ key: String) {
+    func saveCloudAPIKey(_ key: String, for provider: DictationCloudProvider) {
         let sync = preferences.cloudCleanup.syncKeyInICloudKeychain
-        _ = MacKeychainStore.saveAnthropicAPIKey(key, synchronizable: sync)
-        hasAnthropicAPIKey = MacKeychainStore.hasAnthropicAPIKey()
+        _ = MacKeychainStore.saveAPIKey(key, for: provider, synchronizable: sync)
+        configuredCloudProviders = MacKeychainStore.configuredProviders()
     }
 
-    func clearAnthropicAPIKey() {
-        MacKeychainStore.deleteAnthropicAPIKey()
-        hasAnthropicAPIKey = false
+    func clearCloudAPIKey(for provider: DictationCloudProvider) {
+        MacKeychainStore.deleteAPIKey(for: provider)
+        configuredCloudProviders = MacKeychainStore.configuredProviders()
     }
 
-    func updateAnthropicKeychainSync(_ synchronizable: Bool) {
+    func updateCloudKeychainSync(_ synchronizable: Bool) {
         preferences.cloudCleanup.syncKeyInICloudKeychain = synchronizable
-        if let existing = MacKeychainStore.loadAnthropicAPIKey() {
-            _ = MacKeychainStore.saveAnthropicAPIKey(existing, synchronizable: synchronizable)
-            hasAnthropicAPIKey = MacKeychainStore.hasAnthropicAPIKey()
+        for provider in DictationCloudProvider.allCases {
+            if let existing = MacKeychainStore.loadAPIKey(for: provider) {
+                _ = MacKeychainStore.saveAPIKey(existing, for: provider, synchronizable: synchronizable)
+            }
         }
+        configuredCloudProviders = MacKeychainStore.configuredProviders()
     }
+
+    func saveAnthropicAPIKey(_ key: String) { saveCloudAPIKey(key, for: .anthropic) }
+    func clearAnthropicAPIKey() { clearCloudAPIKey(for: .anthropic) }
+    func updateAnthropicKeychainSync(_ synchronizable: Bool) { updateCloudKeychainSync(synchronizable) }
 
     func addStarterCustomModes() {
         var existingIDs = Set(preferences.customModes.map(\.id))

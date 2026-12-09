@@ -176,23 +176,24 @@ struct LocalLLMCleanupStage: DictationCleanupStage, Sendable {
     }
 }
 
-// MARK: - Opt-In Text-Only Anthropic Cloud Cleanup Stage
+// MARK: - Opt-In Text-Only Multi-Provider BYOK Cloud Cleanup Stage
 
-/// Sends **text only** (never audio) to Anthropic Messages API when explicitly enabled, honoring
-/// password-manager deny-list, secure-target guard, Keychain-only BYOK key, and refusal/offline fallback.
-struct AnthropicCloudCleanupStage: DictationCleanupStage, Sendable {
-    var displayName: String { "Claude" }
+/// Sends **text only** (never audio) to the selected BYOK cloud provider (Google Gemini, Anthropic
+/// Claude, or OpenAI) when explicitly enabled, honoring the password-manager deny-list,
+/// secure-target guard, Keychain-only BYOK key, and refusal/offline fallback.
+struct CloudCleanupStage: DictationCleanupStage, Sendable {
+    var displayName: String { config.model.provider.shortName }
 
     let config: DictationCloudCleanupConfig
     let extraDeniedBundleIDs: [String]
-    let apiKeyProvider: @Sendable () -> String?
-    let client: AnthropicCleanupClient
+    let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
+    let client: CloudCleanupClient
 
     init(
         config: DictationCloudCleanupConfig,
         extraDeniedBundleIDs: [String],
-        apiKeyProvider: @escaping @Sendable () -> String? = { MacKeychainStore.loadAnthropicAPIKey() },
-        client: AnthropicCleanupClient = AnthropicCleanupClient()
+        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String? = { MacKeychainStore.loadAPIKey(for: $0) },
+        client: CloudCleanupClient = CloudCleanupClient()
     ) {
         self.config = config
         self.extraDeniedBundleIDs = extraDeniedBundleIDs
@@ -210,7 +211,7 @@ struct AnthropicCloudCleanupStage: DictationCleanupStage, Sendable {
         ) else {
             throw AnthropicCleanupError.deniedApp
         }
-        guard let apiKey = apiKeyProvider(), !apiKey.isEmpty else {
+        guard let apiKey = apiKeyProvider(config.model.provider), !apiKey.isEmpty else {
             throw AnthropicCleanupError.missingAPIKey
         }
         let built = DictationCleanupPromptBuilder.build(
@@ -221,6 +222,8 @@ struct AnthropicCloudCleanupStage: DictationCleanupStage, Sendable {
         return FoundationModelsCleanupStage.stripWrappers(text)
     }
 }
+
+typealias AnthropicCloudCleanupStage = CloudCleanupStage
 
 // MARK: - Factory
 

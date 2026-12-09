@@ -20,5 +20,9 @@
 	<array>
 		<string>$(AFTERWORD_APP_GROUP)</string>
 	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID)</string>
+	</array>
 </dict>
 </plist>

@@ -37,7 +37,8 @@ final class PhoneDictationSessionService: ObservableObject {
     @Published var cleanupTier: DictationCleanupTier = PhoneDictationCleanup.tier {
         didSet { PhoneDictationCleanup.tier = cleanupTier }
     }
-    @Published private(set) var hasAnthropicAPIKey = PhoneKeychainStore.hasAnthropicAPIKey()
+    @Published private(set) var configuredCloudProviders = PhoneKeychainStore.configuredProviders()
+    var hasAnthropicAPIKey: Bool { configuredCloudProviders.contains(.anthropic) }
     /// How the last warm-session dictation's cleanup went (nil until one ran with a tier on).
     @Published private(set) var lastCleanupOutcome: DictationCleanupOutcome?
 
@@ -823,19 +824,38 @@ final class PhoneDictationSessionService: ObservableObject {
         }
     }
 
-    // MARK: - Cleanup settings (host app only)
+    // MARK: - Cleanup settings (host app & shared Keychain)
 
-    /// Saves the BYOK Anthropic key to this app's own Keychain (never the App Group, so the
-    /// keyboard extension can't read it). An empty key clears it.
-    func saveAnthropicAPIKey(_ key: String) {
-        PhoneKeychainStore.saveAnthropicAPIKey(key, synchronizable: PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain)
-        hasAnthropicAPIKey = PhoneKeychainStore.hasAnthropicAPIKey()
+    /// Saves a BYOK provider API key to Afterword's shared Keychain access group (never the App
+    /// Group files or UserDefaults). An empty key clears it.
+    func saveCloudAPIKey(_ key: String, for provider: DictationCloudProvider) {
+        PhoneKeychainStore.saveAPIKey(
+            key,
+            for: provider,
+            synchronizable: PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
+        )
+        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
     }
 
-    func clearAnthropicAPIKey() {
-        PhoneKeychainStore.deleteAnthropicAPIKey()
-        hasAnthropicAPIKey = false
+    func clearCloudAPIKey(for provider: DictationCloudProvider) {
+        PhoneKeychainStore.deleteAPIKey(for: provider)
+        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
     }
+
+    func updateCloudKeychainSync(_ synchronizable: Bool) {
+        var config = PhoneDictationCleanup.cloudConfig
+        config.syncKeyInICloudKeychain = synchronizable
+        PhoneDictationCleanup.cloudConfig = config
+        for provider in DictationCloudProvider.allCases {
+            if let existing = PhoneKeychainStore.loadAPIKey(for: provider) {
+                PhoneKeychainStore.saveAPIKey(existing, for: provider, synchronizable: synchronizable)
+            }
+        }
+        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
+    }
+
+    func saveAnthropicAPIKey(_ key: String) { saveCloudAPIKey(key, for: .anthropic) }
+    func clearAnthropicAPIKey() { clearCloudAPIKey(for: .anthropic) }
 
     // MARK: - Snapshot
 
@@ -1059,13 +1079,13 @@ private final class AudioSessionGeneration: @unchecked Sendable {
 
 // MARK: - Opt-in warm-session cleanup (host app only)
 
-/// Opt-in cleanup for the iPhone app's warm-session dictation: on-device Apple Foundation Models
-/// (`SystemLanguageModel.default`, which runs out of process) or text-only BYOK Claude.
+/// Opt-in cleanup for iPhone warm-session dictation: on-device Apple Foundation Models
+/// (`SystemLanguageModel.default`, which runs out of process) or text-only BYOK Cloud AI
+/// (Google Gemini, Anthropic Claude, or OpenAI).
 ///
-/// The API key stays in this app's own Keychain group (never the App Group, so the keyboard
-/// extension never sees cloud credentials). On iOS 26+, the keyboard extension reads the shared
-/// `hostCleanupTier` preference to run out-of-process Apple Foundation Models directly in-keyboard
-/// with zero bundled model weights.
+/// API keys stay strictly in Afterword's shared Keychain access group (never the App Group
+/// files, UserDefaults, logs, or CloudKit), so both the warm session and the keyboard extension
+/// (when Full Access is enabled) can invoke the user's selected cloud model.
 ///
 /// `.rulesOnly` (the default) keeps the formatter's text. Another tier races its stage against a
 /// deadline and falls back to the formatter's text, deterministically, on a timeout, refusal,
@@ -1122,7 +1142,7 @@ enum PhoneDictationCleanup {
         vocabulary: DictationVocabulary,
         tier: DictationCleanupTier,
         config: DictationCloudCleanupConfig,
-        apiKeyProvider: @escaping @Sendable () -> String? = { PhoneKeychainStore.loadAnthropicAPIKey() }
+        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String? = { PhoneKeychainStore.loadAPIKey(for: $0) }
     ) async -> Result {
         let trimmed = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -1170,7 +1190,7 @@ enum PhoneDictationCleanup {
     static func stage(
         for tier: DictationCleanupTier,
         config: DictationCloudCleanupConfig,
-        apiKeyProvider: @escaping @Sendable () -> String?
+        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String?
     ) -> (stage: any DictationCleanupStage, deadline: Duration)? {
         let timeout = Duration.milliseconds(config.effectiveTimeoutMs)
         switch tier {
@@ -1181,7 +1201,7 @@ enum PhoneDictationCleanup {
             // The on-device model's first token can take a moment after a cold start.
             return (PhoneFoundationModelsCleanupStage(), max(timeout, .milliseconds(3_500)))
         case .anthropicCloud:
-            return (PhoneAnthropicCleanupStage(config: config, apiKeyProvider: apiKeyProvider), timeout)
+            return (PhoneCloudCleanupStage(config: config, apiKeyProvider: apiKeyProvider), timeout)
         }
     }
 
@@ -1303,17 +1323,19 @@ struct PhoneFoundationModelsCleanupStage: DictationCleanupStage {
     }
 }
 
-/// Opt-in text-only Claude cleanup with the user's own key (Keychain only).
-struct PhoneAnthropicCleanupStage: DictationCleanupStage {
-    var displayName: String { "Claude" }
+/// Opt-in text-only multi-provider BYOK cloud cleanup with the user's own key (Keychain only).
+struct PhoneCloudCleanupStage: DictationCleanupStage {
+    var displayName: String { config.model.provider.shortName }
 
     let config: DictationCloudCleanupConfig
-    let apiKeyProvider: @Sendable () -> String?
-    var client = AnthropicCleanupClient()
+    let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
+    var client = CloudCleanupClient()
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         guard !request.isSecureTarget else { throw AnthropicCleanupError.secureTarget }
-        guard let apiKey = apiKeyProvider(), !apiKey.isEmpty else { throw AnthropicCleanupError.missingAPIKey }
+        guard let apiKey = apiKeyProvider(config.model.provider), !apiKey.isEmpty else {
+            throw AnthropicCleanupError.missingAPIKey
+        }
         let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
         let text = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
         return PhoneDictationCleanup.stripWrappers(text)
@@ -1325,19 +1347,19 @@ enum PhoneCleanupError: Error {
     case emptyResponse
 }
 
-/// The BYOK Anthropic key for warm-session cleanup, in this app's own Keychain access group
-/// (never the App Group, so the keyboard extension can't read it). The same service and account
-/// as the Mac's, so a key the user chose to sync through iCloud Keychain is found here too.
-/// Never stored in `UserDefaults`, preferences, logs, or CloudKit.
+/// BYOK provider API keys for warm-session and in-keyboard cleanup, stored in Afterword's
+/// shared Keychain access group (`$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID)`). Uses the
+/// exact same service and per-provider account names as the Mac app so keys synced via iCloud
+/// Keychain work seamlessly across Mac, iPhone, and the iPhone Keyboard.
+/// Never stored in `UserDefaults`, App Group files, preferences, logs, or CloudKit.
 enum PhoneKeychainStore {
     private static let service = "com.kmedved.afterword.dictation"
-    private static let anthropicAccount = "anthropic-api-key"
 
-    static func loadAnthropicAPIKey() -> String? {
+    static func loadAPIKey(for provider: DictationCloudProvider) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: anthropicAccount,
+            kSecAttrAccount as String: provider.keychainAccount,
             kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
@@ -1349,34 +1371,46 @@ enum PhoneKeychainStore {
         return (key?.isEmpty == false) ? key : nil
     }
 
-    static func hasAnthropicAPIKey() -> Bool {
-        loadAnthropicAPIKey() != nil
+    static func hasAPIKey(for provider: DictationCloudProvider) -> Bool {
+        loadAPIKey(for: provider) != nil
+    }
+
+    static func configuredProviders() -> Set<DictationCloudProvider> {
+        Set(DictationCloudProvider.allCases.filter { hasAPIKey(for: $0) })
     }
 
     @discardableResult
-    static func saveAnthropicAPIKey(_ rawKey: String, synchronizable: Bool) -> Bool {
+    static func saveAPIKey(_ rawKey: String, for provider: DictationCloudProvider, synchronizable: Bool) -> Bool {
         let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        deleteAnthropicAPIKey()
+        deleteAPIKey(for: provider)
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return true }
         let attributes: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: anthropicAccount,
+            kSecAttrAccount as String: provider.keychainAccount,
             kSecAttrSynchronizable as String: synchronizable ? kCFBooleanTrue! : kCFBooleanFalse!,
-            // The warm session finishes dictations in the background, possibly while locked.
+            // Warm sessions and keyboard dictations may run right after unlock or in background.
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
             kSecValueData as String: data,
         ]
         return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
     }
 
-    static func deleteAnthropicAPIKey() {
+    static func deleteAPIKey(for provider: DictationCloudProvider) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: anthropicAccount,
+            kSecAttrAccount as String: provider.keychainAccount,
             kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
         ]
         SecItemDelete(query as CFDictionary)
     }
+
+    static func loadAnthropicAPIKey() -> String? { loadAPIKey(for: .anthropic) }
+    static func hasAnthropicAPIKey() -> Bool { hasAPIKey(for: .anthropic) }
+    @discardableResult
+    static func saveAnthropicAPIKey(_ rawKey: String, synchronizable: Bool) -> Bool {
+        saveAPIKey(rawKey, for: .anthropic, synchronizable: synchronizable)
+    }
+    static func deleteAnthropicAPIKey() { deleteAPIKey(for: .anthropic) }
 }

@@ -395,10 +395,15 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public var vocabulary: DictationVocabulary
     /// Optional cleanup tier for keyboard dictation. On iOS 26+, `.foundationModels` and
     /// `.automatic` run out-of-process Apple Foundation Models directly in the keyboard extension
-    /// (zero weights in-process) and in the warm session; `.anthropicCloud` runs BYOK Claude in the
-    /// host app's warm session and falls back to on-device Foundation Models in the keyboard.
+    /// (zero weights in-process) and in the warm session; `.anthropicCloud` runs opt-in text-only
+    /// BYOK cloud cleanup (`hostCloudModel`, defaulting to `gemini-3.5-flash-lite`) directly in
+    /// both the keyboard (when Full Access is enabled) and the warm session via the shared
+    /// Keychain access group, falling back deterministically to Rules Only if offline or unkeyed.
     /// Unknown or missing values decode as `.rulesOnly`.
     public var hostCleanupTier: DictationCleanupTier
+    /// Selected BYOK cloud model for keyboard & warm-session cleanup when `hostCleanupTier == .anthropicCloud`.
+    /// Unknown or missing values decode as `.gemini35FlashLite`.
+    public var hostCloudModel: DictationCloudModel
 
     public init(
         style: DictationStyle = .polished,
@@ -412,7 +417,8 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         autoCapitalization: Bool = true,
         formatting: DictationFormatter.Options = .standard,
         vocabulary: DictationVocabulary = DictationVocabulary(),
-        hostCleanupTier: DictationCleanupTier = .rulesOnly
+        hostCleanupTier: DictationCleanupTier = .rulesOnly,
+        hostCloudModel: DictationCloudModel = .gemini35FlashLite
     ) {
         self.style = style
         self.captureMode = captureMode
@@ -426,13 +432,14 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         self.formatting = formatting
         self.vocabulary = vocabulary
         self.hostCleanupTier = hostCleanupTier
+        self.hostCloudModel = hostCloudModel
     }
 
     public static let `default` = KeyboardPreferences()
 
     private enum CodingKeys: String, CodingKey {
         case style, captureMode, warmDuration, warmEngine, parakeetVariant, autocorrect, swipeTyping, haptics
-        case autoCapitalization, formatting, vocabulary, hostCleanupTier
+        case autoCapitalization, formatting, vocabulary, hostCleanupTier, hostCloudModel
     }
 
     public init(from decoder: Decoder) throws {
@@ -454,6 +461,8 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         formatting = value(.formatting, defaults.formatting)
         vocabulary = value(.vocabulary, defaults.vocabulary)
         hostCleanupTier = value(.hostCleanupTier, defaults.hostCleanupTier)
+        let rawCloudModel = (try? container.decodeIfPresent(String.self, forKey: .hostCloudModel)) ?? nil
+        hostCloudModel = rawCloudModel.flatMap(DictationCloudModel.init(rawValue:)) ?? defaults.hostCloudModel
     }
 }
 

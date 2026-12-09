@@ -21,7 +21,7 @@ public enum DictationCleanupTier: String, Codable, CaseIterable, Sendable, Ident
         case .automatic: "Automatic (On-Device AI for Chat & Mail)"
         case .foundationModels: "Apple Foundation Models (All Apps · On-Device)"
         case .localLLM: "Local LLM Endpoint (Loopback)"
-        case .anthropicCloud: "Claude Cloud Cleanup (Text-Only BYOK)"
+        case .anthropicCloud: "Cloud AI Cleanup (Text-Only BYOK)"
         }
     }
 
@@ -44,39 +44,115 @@ public enum DictationCleanupTier: String, Codable, CaseIterable, Sendable, Ident
     }
 }
 
-/// Curated Anthropic Claude models for opt-in text-only dictation cleanup.
-public enum DictationCloudModel: String, Codable, CaseIterable, Sendable, Identifiable {
-    case opus55 = "claude-opus-5-5"
-    case sonnet55 = "claude-sonnet-5-5"
-    case haiku55 = "claude-haiku-5-5"
+/// Supported BYOK cloud providers for opt-in text-only dictation cleanup.
+public enum DictationCloudProvider: String, Codable, CaseIterable, Sendable, Identifiable {
+    case google
+    case anthropic
+    case openai
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .opus55: "Claude Opus 5.5 (Low Effort · Recommended)"
-        case .sonnet55: "Claude Sonnet 5.5"
-        case .haiku55: "Claude Haiku 5.5 (Fastest)"
+        case .google: "Google Gemini"
+        case .anthropic: "Anthropic Claude"
+        case .openai: "OpenAI"
         }
     }
 
-    /// Adaptive reasoning effort passed in `output_config.effort`.
+    public var shortName: String {
+        switch self {
+        case .google: "Gemini"
+        case .anthropic: "Claude"
+        case .openai: "OpenAI"
+        }
+    }
+
+    /// Stable Keychain account name shared across Mac, iPhone, and iPhone Keyboard.
+    /// Existing Anthropic keys keep `"anthropic-api-key"` for zero-migration compatibility.
+    public var keychainAccount: String {
+        switch self {
+        case .google: "google-api-key"
+        case .anthropic: "anthropic-api-key"
+        case .openai: "openai-api-key"
+        }
+    }
+
+    public var keyPlaceholder: String {
+        switch self {
+        case .google: "Google Gemini API Key (AIza…)"
+        case .anthropic: "Anthropic API Key (sk-ant-…)"
+        case .openai: "OpenAI API Key (sk-…)"
+        }
+    }
+}
+
+/// Curated BYOK cloud models for opt-in text-only dictation cleanup across Google, Anthropic,
+/// and OpenAI. Defaults to `gemini-3.5-flash-lite` (measured fastest p50/p95 and top speed/WER
+/// tradeoff across 205 synthetic pairs + 540 real physical-iPhone transcripts).
+public enum DictationCloudModel: String, Codable, CaseIterable, Sendable, Identifiable {
+    case gemini35FlashLite = "gemini-3.5-flash-lite"
+    case sonnet55 = "claude-sonnet-5-5"
+    case haiku55 = "claude-haiku-5-5"
+    case gemini4Hydrogen = "gemini-4-hydrogen"
+    case gpt61Terra = "gpt-6.1-terra"
+    case opus55 = "claude-opus-5-5"
+
+    public var id: String { rawValue }
+
+    public var provider: DictationCloudProvider {
+        switch self {
+        case .gemini35FlashLite, .gemini4Hydrogen: .google
+        case .sonnet55, .haiku55, .opus55: .anthropic
+        case .gpt61Terra: .openai
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .gemini35FlashLite: "Gemini 3.5 Flash-Lite (Fastest · Recommended)"
+        case .sonnet55: "Claude Sonnet 5.5 (Highest Accuracy)"
+        case .haiku55: "Claude Haiku 5.5 (Fast)"
+        case .gemini4Hydrogen: "Gemini 4 Hydrogen (Most Conservative)"
+        case .gpt61Terra: "GPT-6.1 Terra (Fast)"
+        case .opus55: "Claude Opus 5.5 (Low Effort)"
+        }
+    }
+
+    /// Adaptive reasoning effort passed in Anthropic `output_config.effort`.
     /// Setting `"low"` on Opus 5.5 keeps interactive dictation latency low.
     public var effortLevel: String? {
         switch self {
         case .opus55: return "low"
-        case .sonnet55, .haiku55: return nil
+        case .sonnet55, .haiku55, .gemini35FlashLite, .gemini4Hydrogen, .gpt61Terra: return nil
         }
     }
 
-    /// Optional `thinking.type` value for models that support disabling standalone thinking
+    /// Optional Anthropic `thinking.type` value for models that support disabling standalone thinking
     /// (Sonnet 5.5 uses `"between_tools"`, Haiku 5.5 uses `"disabled"` — measured faster and
     /// higher-accuracy than adaptive low effort on both synthetic and 540 real speech clips).
     public var thinkingType: String? {
         switch self {
         case .sonnet55: return "between_tools"
         case .haiku55: return "disabled"
-        case .opus55: return nil
+        case .opus55, .gemini35FlashLite, .gemini4Hydrogen, .gpt61Terra: return nil
+        }
+    }
+
+    /// Gemini `generationConfig.thinkingConfig.thinkingLevel` value.
+    public var geminiThinkingLevel: String? {
+        switch self {
+        case .gemini35FlashLite: return "MINIMAL"
+        case .gemini4Hydrogen: return "LOW"
+        case .sonnet55, .haiku55, .opus55, .gpt61Terra: return nil
+        }
+    }
+
+    /// OpenAI Responses API `reasoning.effort` value.
+    public var openAIReasoningEffort: String? {
+        switch self {
+        case .gpt61Terra: return "none"
+        case .gemini35FlashLite, .gemini4Hydrogen, .sonnet55, .haiku55, .opus55: return nil
         }
     }
 }
@@ -137,15 +213,15 @@ public struct DictationCustomMode: Codable, Equatable, Hashable, Sendable, Ident
     ]
 }
 
-/// Configuration for on-device local LLM and opt-in text-only Anthropic cloud cleanup.
-/// API keys are NEVER stored here — they live exclusively in macOS Keychain.
+/// Configuration for on-device local LLM and opt-in text-only BYOK cloud cleanup.
+/// API keys are NEVER stored here — they live exclusively in Keychain.
 public struct DictationCloudCleanupConfig: Codable, Equatable, Sendable {
     public var model: DictationCloudModel
     /// Timeout ceiling in milliseconds (clamped 500...10_000).
     public var timeoutMs: Int
     /// Strictly opt-in: off by default so surrounding text around the cursor never leaves the Mac.
     public var sendSurroundingContext: Bool
-    /// Optional iCloud Keychain sync for the BYOK API key (`kSecAttrSynchronizable`). Off by default.
+    /// Optional iCloud Keychain sync for BYOK API keys (`kSecAttrSynchronizable`). Off by default.
     public var syncKeyInICloudKeychain: Bool
     /// Local OpenAI-compatible endpoint (e.g. MLX Server, Ollama, LM Studio). Loopback-only by default.
     public var localLLMEndpoint: String
@@ -154,7 +230,7 @@ public struct DictationCloudCleanupConfig: Codable, Equatable, Sendable {
     public var allowNonLoopbackLocalLLM: Bool
 
     public init(
-        model: DictationCloudModel = .opus55,
+        model: DictationCloudModel = .gemini35FlashLite,
         timeoutMs: Int = 2_500,
         sendSurroundingContext: Bool = false,
         syncKeyInICloudKeychain: Bool = false,
@@ -573,14 +649,14 @@ public enum AnthropicCleanupError: Error, LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .missingAPIKey: "No Anthropic API key configured in Keychain."
+        case .missingAPIKey: "No API key configured in Keychain for the selected cloud model."
         case .deniedApp: "Cloud cleanup is disabled for this app."
         case .secureTarget: "Cloud cleanup is disabled in secure fields."
-        case .httpError(let code, let body): "Anthropic API returned HTTP \(code): \(body.prefix(160))"
+        case .httpError(let code, let body): "Cloud cleanup API returned HTTP \(code): \(body.prefix(160))"
         case .refused(let reason): "Cloud cleanup refused (\(reason)); used on-device text."
-        case .unexpectedStopReason(let reason): "Unexpected stop_reason '\(reason)'."
+        case .unexpectedStopReason(let reason): "Unexpected stop reason '\(reason)'."
         case .emptyOutput: "Cloud cleanup returned empty text."
-        case .invalidResponse: "Invalid JSON response from Anthropic API."
+        case .invalidResponse: "Invalid JSON response from cloud cleanup API."
         }
     }
 }
@@ -702,5 +778,262 @@ public struct AnthropicCleanupClient: Sendable {
         let (data, response) = try await loader(req)
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
         return try Self.parseResponse(data: data, statusCode: statusCode)
+    }
+}
+
+// MARK: - Native Google Gemini API Client (Text-Only Opt-In)
+
+/// Lightweight native HTTPS client for Google's Generative Language API (`generateContent`),
+/// sending the API key strictly in the `x-goog-api-key` header (never in URL query parameters),
+/// using `thinkingLevel` (`MINIMAL` for `gemini-3.5-flash-lite`, `LOW` for `gemini-4-hydrogen`),
+/// filtering thought parts, and rejecting blocked/safety finish reasons.
+public struct GeminiCleanupClient: Sendable {
+    public typealias DataLoader = AnthropicCleanupClient.DataLoader
+
+    private let loader: DataLoader
+
+    public init(loader: @escaping DataLoader = { request in
+        try await URLSession.shared.data(for: request)
+    }) {
+        self.loader = loader
+    }
+
+    public static func endpointURL(for model: DictationCloudModel) -> URL {
+        URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model.rawValue):generateContent")!
+    }
+
+    public static func buildRequestBody(
+        prompt: DictationCleanupPromptBuilder.BuiltPrompt,
+        model: DictationCloudModel
+    ) throws -> Data {
+        let inputChars = prompt.userPrompt.count
+        let maxTokens = max(1_024, min(2_048, inputChars * 2))
+        var genConfig: [String: Any] = [
+            "temperature": 0.1,
+            "maxOutputTokens": maxTokens,
+        ]
+        if let level = model.geminiThinkingLevel {
+            genConfig["thinkingConfig"] = ["thinkingLevel": level]
+        } else {
+            genConfig["thinkingConfig"] = ["thinkingBudget": 0]
+        }
+        let payload: [String: Any] = [
+            "systemInstruction": ["parts": [["text": prompt.systemPrompt]]],
+            "contents": [["role": "user", "parts": [["text": prompt.userPrompt]]]],
+            "generationConfig": genConfig,
+        ]
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
+
+    public static func buildURLRequest(
+        model: DictationCloudModel,
+        apiKey: String,
+        body: Data,
+        timeoutSeconds: TimeInterval
+    ) -> URLRequest {
+        var req = URLRequest(url: endpointURL(for: model))
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeoutSeconds
+        req.setValue("application/json", forHTTPHeaderField: "content-type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        req.httpBody = body
+        return req
+    }
+
+    public static func parseResponse(data: Data, statusCode: Int) throws -> String {
+        guard (200...299).contains(statusCode) else {
+            let msg = String(data: data, encoding: .utf8) ?? ""
+            throw AnthropicCleanupError.httpError(statusCode, msg)
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw AnthropicCleanupError.invalidResponse
+        }
+        if let feedback = obj["promptFeedback"] as? [String: Any],
+           let blockReason = feedback["blockReason"] as? String, !blockReason.isEmpty {
+            throw AnthropicCleanupError.refused(blockReason)
+        }
+        guard let candidates = obj["candidates"] as? [[String: Any]],
+              let first = candidates.first else {
+            throw AnthropicCleanupError.invalidResponse
+        }
+        let finishReason = (first["finishReason"] as? String) ?? "STOP"
+        switch finishReason {
+        case "STOP", "MAX_TOKENS":
+            break
+        case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII":
+            throw AnthropicCleanupError.refused(finishReason)
+        default:
+            throw AnthropicCleanupError.unexpectedStopReason(finishReason)
+        }
+        guard let content = first["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]] else {
+            throw AnthropicCleanupError.emptyOutput
+        }
+        let text = parts
+            .filter { ($0["thought"] as? Bool) != true }
+            .compactMap { $0["text"] as? String }
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            throw AnthropicCleanupError.emptyOutput
+        }
+        return text
+    }
+
+    public func cleanup(
+        prompt: DictationCleanupPromptBuilder.BuiltPrompt,
+        apiKey: String,
+        config: DictationCloudCleanupConfig
+    ) async throws -> String {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { throw AnthropicCleanupError.missingAPIKey }
+        let body = try Self.buildRequestBody(prompt: prompt, model: config.model)
+        let req = Self.buildURLRequest(
+            model: config.model,
+            apiKey: trimmedKey,
+            body: body,
+            timeoutSeconds: TimeInterval(config.effectiveTimeoutMs) / 1_000.0
+        )
+        let (data, response) = try await loader(req)
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
+        return try Self.parseResponse(data: data, statusCode: statusCode)
+    }
+}
+
+// MARK: - Native OpenAI Responses API Client (Text-Only Opt-In)
+
+/// Lightweight native HTTPS client for `https://api.openai.com/v1/responses` using
+/// `reasoning.effort = "none"` for fast dictation models (`gpt-6.1-terra`) and rejecting
+/// refusal blocks before accepting output text.
+public struct OpenAICleanupClient: Sendable {
+    public static let endpointURL = URL(string: "https://api.openai.com/v1/responses")!
+
+    public typealias DataLoader = AnthropicCleanupClient.DataLoader
+
+    private let loader: DataLoader
+
+    public init(loader: @escaping DataLoader = { request in
+        try await URLSession.shared.data(for: request)
+    }) {
+        self.loader = loader
+    }
+
+    public static func buildRequestBody(
+        prompt: DictationCleanupPromptBuilder.BuiltPrompt,
+        model: DictationCloudModel
+    ) throws -> Data {
+        let inputChars = prompt.userPrompt.count
+        let maxTokens = max(1_024, min(2_048, inputChars * 2))
+        var payload: [String: Any] = [
+            "model": model.rawValue,
+            "instructions": prompt.systemPrompt,
+            "input": prompt.userPrompt,
+            "max_output_tokens": maxTokens,
+        ]
+        if let effort = model.openAIReasoningEffort {
+            payload["reasoning"] = ["effort": effort]
+        }
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
+
+    public static func buildURLRequest(
+        apiKey: String,
+        body: Data,
+        timeoutSeconds: TimeInterval
+    ) -> URLRequest {
+        var req = URLRequest(url: endpointURL)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeoutSeconds
+        req.setValue("application/json", forHTTPHeaderField: "content-type")
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.httpBody = body
+        return req
+    }
+
+    public static func parseResponse(data: Data, statusCode: Int) throws -> String {
+        guard (200...299).contains(statusCode) else {
+            let msg = String(data: data, encoding: .utf8) ?? ""
+            throw AnthropicCleanupError.httpError(statusCode, msg)
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw AnthropicCleanupError.invalidResponse
+        }
+        if let status = obj["status"] as? String, status != "completed", status != "incomplete" {
+            throw AnthropicCleanupError.unexpectedStopReason(status)
+        }
+        guard let outputs = obj["output"] as? [[String: Any]] else {
+            throw AnthropicCleanupError.invalidResponse
+        }
+        var chunks: [String] = []
+        for item in outputs where (item["type"] as? String) == "message" {
+            guard let content = item["content"] as? [[String: Any]] else { continue }
+            for block in content {
+                let kind = block["type"] as? String
+                if kind == "refusal" {
+                    throw AnthropicCleanupError.refused("refusal")
+                }
+                if kind == "output_text", let text = block["text"] as? String {
+                    chunks.append(text)
+                }
+            }
+        }
+        let joined = chunks.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !joined.isEmpty else {
+            throw AnthropicCleanupError.emptyOutput
+        }
+        return joined
+    }
+
+    public func cleanup(
+        prompt: DictationCleanupPromptBuilder.BuiltPrompt,
+        apiKey: String,
+        config: DictationCloudCleanupConfig
+    ) async throws -> String {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { throw AnthropicCleanupError.missingAPIKey }
+        let body = try Self.buildRequestBody(prompt: prompt, model: config.model)
+        let req = Self.buildURLRequest(
+            apiKey: trimmedKey,
+            body: body,
+            timeoutSeconds: TimeInterval(config.effectiveTimeoutMs) / 1_000.0
+        )
+        let (data, response) = try await loader(req)
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
+        return try Self.parseResponse(data: data, statusCode: statusCode)
+    }
+}
+
+// MARK: - Unified Multi-Provider BYOK Cloud Cleanup Facade
+
+/// Dispatches opt-in text-only cleanup to Google Gemini, Anthropic Claude, or OpenAI Responses
+/// based on `config.model.provider`.
+public struct CloudCleanupClient: Sendable {
+    public typealias DataLoader = AnthropicCleanupClient.DataLoader
+
+    private let gemini: GeminiCleanupClient
+    private let anthropic: AnthropicCleanupClient
+    private let openai: OpenAICleanupClient
+
+    public init(loader: @escaping DataLoader = { request in
+        try await URLSession.shared.data(for: request)
+    }) {
+        self.gemini = GeminiCleanupClient(loader: loader)
+        self.anthropic = AnthropicCleanupClient(loader: loader)
+        self.openai = OpenAICleanupClient(loader: loader)
+    }
+
+    public func cleanup(
+        prompt: DictationCleanupPromptBuilder.BuiltPrompt,
+        apiKey: String,
+        config: DictationCloudCleanupConfig
+    ) async throws -> String {
+        switch config.model.provider {
+        case .google:
+            return try await gemini.cleanup(prompt: prompt, apiKey: apiKey, config: config)
+        case .anthropic:
+            return try await anthropic.cleanup(prompt: prompt, apiKey: apiKey, config: config)
+        case .openai:
+            return try await openai.cleanup(prompt: prompt, apiKey: apiKey, config: config)
+        }
     }
 }

@@ -1355,13 +1355,13 @@ private enum MacEngineVerifier {
         print("[Cleanup] Apple Foundation Models availability: available=\(availability.available) (\(availability.label))")
 
         // 1. Offline / refusal cloud fallback invariant: must always fall back cleanly to on-device formatter.
-        let offlineClient = AnthropicCleanupClient { _ in
+        let offlineClient = CloudCleanupClient { _ in
             throw URLError(.notConnectedToInternet)
         }
-        let offlineStage = AnthropicCloudCleanupStage(
-            config: DictationCloudCleanupConfig(),
+        let offlineStage = CloudCleanupStage(
+            config: DictationCloudCleanupConfig(model: .gemini35FlashLite),
             extraDeniedBundleIDs: [],
-            apiKeyProvider: { "sk-ant-offline-test" },
+            apiKeyProvider: { _ in "AIza-offline-test" },
             client: offlineClient
         )
         let fallbackOut = await DictationPipeline.process(
