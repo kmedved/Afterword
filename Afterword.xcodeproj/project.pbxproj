@@ -513,6 +513,7 @@
 				AF0000000000000000000721 /* Resources */,
 				AF0000000000000000000302 /* Embed Watch Content */,
 				AF0000000000000000000305 /* Embed Foundation Extensions */,
+				AF0000000000000000000E09 /* Strip Unused FluidAudio LuxTTS Resources */,
 			);
 			buildRules = ();
 			dependencies = (
@@ -554,6 +555,7 @@
 				AF0000000000000000000713 /* Sources */,
 				AF0000000000000000000703 /* Frameworks */,
 				AF0000000000000000000723 /* Resources */,
+				AF0000000000000000000E0A /* Strip Unused FluidAudio LuxTTS Resources */,
 			);
 			buildRules = ();
 			dependencies = ();
@@ -590,6 +592,7 @@
 				AF0000000000000000000715 /* Sources */,
 				AF0000000000000000000705 /* Frameworks */,
 				AF0000000000000000000725 /* Resources */,
+				AF0000000000000000000E0B /* Strip Unused FluidAudio LuxTTS Resources */,
 			);
 			buildRules = ();
 			dependencies = ();
@@ -691,6 +694,51 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		AF0000000000000000000E09 /* Strip Unused FluidAudio LuxTTS Resources */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputFileListPaths = ();
+			inputPaths = ();
+			name = "Strip Unused FluidAudio LuxTTS Resources";
+			outputFileListPaths = ();
+			outputPaths = ();
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "rm -rf \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/FluidAudio_LuxTtsG2pResources.bundle\"\n";
+		};
+		AF0000000000000000000E0A /* Strip Unused FluidAudio LuxTTS Resources */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputFileListPaths = ();
+			inputPaths = ();
+			name = "Strip Unused FluidAudio LuxTTS Resources";
+			outputFileListPaths = ();
+			outputPaths = ();
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "rm -rf \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/FluidAudio_LuxTtsG2pResources.bundle\"\n";
+		};
+		AF0000000000000000000E0B /* Strip Unused FluidAudio LuxTTS Resources */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputFileListPaths = ();
+			inputPaths = ();
+			name = "Strip Unused FluidAudio LuxTTS Resources";
+			outputFileListPaths = ();
+			outputPaths = ();
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "rm -rf \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/FluidAudio_LuxTtsG2pResources.bundle\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		AF0000000000000000000711 /* Sources */ = {

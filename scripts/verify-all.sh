@@ -128,6 +128,9 @@ run_logged "$LOGS/mac-build.log" xcodebuild -project "$REPO_ROOT/Afterword.xcode
   -destination 'platform=macOS,arch=arm64' -derivedDataPath "$DERIVED_DATA/App" CODE_SIGNING_ALLOWED=NO build
 require_in_bundle "$DERIVED_DATA/App/Build/Products/Debug/Afterword-Mac.app/Contents/Resources" \
   PrivacyInfo.xcprivacy THIRD_PARTY_NOTICES.md
+[[ ! -e "$DERIVED_DATA/App/Build/Products/Debug/Afterword-Mac.app/Contents/Resources/FluidAudio_LuxTtsG2pResources.bundle" ]] \
+  || fail "Afterword-Mac.app still contains unused FluidAudio_LuxTtsG2pResources.bundle"
+echo "[OK] FluidAudio_LuxTtsG2pResources.bundle stripped from Afterword-Mac.app"
 done_step
 
 # ---------------------------------------------------------------------------------------------
@@ -144,6 +147,9 @@ WATCH_APP="$(find "$PHONE_APP" -maxdepth 2 -name 'Afterword-Watch.app' -type d |
 require_in_bundle "$WATCH_APP" PrivacyInfo.xcprivacy
 require_in_bundle "$PHONE_APP/PlugIns/Afterword-Share.appex" PrivacyInfo.xcprivacy
 require_in_bundle "$PHONE_APP/PlugIns/Afterword-Keyboard.appex" PrivacyInfo.xcprivacy
+LEFTOVER_TTS="$(find "$PHONE_APP" -name 'FluidAudio_LuxTtsG2pResources.bundle' 2>/dev/null || true)"
+[[ -z "$LEFTOVER_TTS" ]] || fail "iOS bundle still contains unused FluidAudio_LuxTtsG2pResources.bundle: $LEFTOVER_TTS"
+echo "[OK] FluidAudio_LuxTtsG2pResources.bundle stripped from Afterword-iPhone.app and embedded targets"
 done_step
 
 # ---------------------------------------------------------------------------------------------

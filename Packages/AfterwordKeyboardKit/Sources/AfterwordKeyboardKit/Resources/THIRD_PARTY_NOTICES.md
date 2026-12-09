@@ -362,14 +362,10 @@ FluidAudio includes these third-party components, listed in its `ThirdPartyLicen
   AFFILIATES, Apache License 2.0) and links rustfst (Copyright (c) Alexandre Caulier and the
   rustfst contributors), flate2 (Copyright (c) Alex Crichton and the flate2 contributors), and
   other Rust crates, each under the MIT License or the Apache License 2.0.
-- **Text-to-speech front ends** (Kokoro, LuxTTS, and their Japanese, Spanish, French, and English
-  pronunciation resources) under the licenses in FluidAudio's `ThirdPartyLicenses` directory.
-  Afterword does not use FluidAudio's text-to-speech. FluidAudio's package copies LuxTTS's
-  English pronunciation data (`FluidAudio_LuxTtsG2pResources.bundle`) into apps that link it;
-  that data was generated with eSpeak NG (Copyright (C) 2005-2014 Jonathan Duddington,
-  Copyright (C) 2015-2026 Reece H. Dunn and contributors, GPL-3.0-or-later,
-  <https://github.com/espeak-ng/espeak-ng>) and keyed by word lists from FrequencyWords by
-  Hermit Dave (CC BY-SA 4.0) and dwyl/english-words (Unlicense).
+- **Text-to-speech front ends** (Kokoro and LuxTTS): Afterword does not use FluidAudio's
+  text-to-speech, and Afterword's build phases strip `FluidAudio_LuxTtsG2pResources.bundle`
+  (eSpeak NG / FrequencyWords pronunciation data) so none of those TTS resource files are shipped
+  in any Afterword app or extension bundle.
 
 ### Models downloaded through FluidAudio
 
