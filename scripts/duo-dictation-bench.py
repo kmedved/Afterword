@@ -155,7 +155,8 @@ def run_xcode(output, log_path, *args):
     with log_path.open("w") as log:
         run("xcodebuild", "-project", TARGET + ".xcodeproj", "-scheme", TARGET, "-configuration", "Release",
             "-derivedDataPath", str(output / "DerivedData"), "-jobs", "6", *args,
-            cwd=output, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=420)
+            cwd=output, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True, timeout=420)
 
 
 def await_test_device(device, seconds, open_settings):

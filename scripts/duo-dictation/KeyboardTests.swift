@@ -41,13 +41,18 @@ final class KeyboardTests: XCTestCase {
             XCTFail("The Afterword keyboard settings did not open.")
             return false
         }
-        let start = settings.buttons["Start"].firstMatch
-        let stop = settings.buttons["Stop"].firstMatch
-        for _ in 0..<2 where !start.isHittable && !stop.isHittable { settings.swipeUp() }
-        guard settings.staticTexts["Automatic (In-Keyboard)"].firstMatch.exists else {
+        let captureMode = settings.descendants(matching: .any).matching(NSPredicate(
+            format: "label CONTAINS 'Automatic (In-Keyboard)'"
+        )).firstMatch
+        for _ in 0..<2 where !captureMode.exists { settings.swipeDown() }
+        for _ in 0..<3 where !captureMode.exists { settings.swipeUp() }
+        guard captureMode.exists else {
             XCTFail("Capture Mode was not set to Automatic (In-Keyboard).")
             return false
         }
+        let start = settings.buttons["Start"].firstMatch
+        let stop = settings.buttons["Stop"].firstMatch
+        for _ in 0..<2 where !start.isHittable && !stop.isHittable { settings.swipeUp() }
         if stop.isHittable {
             let ready = settings.descendants(matching: .any).matching(NSPredicate(
                 format: "label BEGINSWITH 'Warm session: Warm'"
@@ -74,6 +79,7 @@ final class KeyboardTests: XCTestCase {
             return false
         }
         let toggle = settings.switches["Live preview while dictating"].firstMatch
+        for _ in 0..<2 where !toggle.isHittable { settings.swipeDown() }
         for _ in 0..<4 where !toggle.isHittable { settings.swipeUp() }
         guard toggle.waitForExistence(timeout: 4) else {
             XCTFail("The 'Live preview while dictating' switch did not appear.")
@@ -104,6 +110,7 @@ final class KeyboardTests: XCTestCase {
         let row = settings.descendants(matching: .any).matching(NSPredicate(
             format: "label CONTAINS 'Last dictation'"
         )).firstMatch
+        for _ in 0..<2 where !row.isHittable { settings.swipeDown() }
         for _ in 0..<4 where !row.isHittable { settings.swipeUp() }
         guard row.waitForExistence(timeout: 4) else {
             XCTFail("The 'Last dictation' row did not appear in Keyboard Settings.")

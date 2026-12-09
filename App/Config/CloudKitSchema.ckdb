@@ -1,0 +1,132 @@
+// Afterword Private CloudKit Schema (iCloud.com.kmedved.afterword)
+//
+// Authoritative declarative schema matching App/Shared/CloudKitSchema.swift and
+// App/Shared/CloudSyncEngine.swift. All records live exclusively in the user's
+// Private Database across two custom zones:
+//   - Library zone: Recording, Transcript, DictationTerm, DictationReplacement,
+//                   DictationProfile, DictationProjectSymbols
+//   - Audio zone:   AudioFile
+//
+// Why this file exists: CloudKit Development creates fields lazily (JIT) only when
+// a non-nil value is written, whereas Production forbids JIT schema creation.
+// Importing this file into Development via `./scripts/cloudkit-schema.sh import`
+// guarantees every record type and nullable field (such as deletedAt, trashedAt,
+// continuationOf, profileJSON, and DictationProjectSymbols) exists before
+// promoting Development -> Production in CloudKit Console.
+
+DEFINE SCHEMA
+
+    RECORD TYPE Recording (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        audioByteCount    INT64,
+        audioFilename     STRING,
+        audioSHA256       STRING,
+        continuationOf    STRING,
+        createdAt         TIMESTAMP,
+        deletedAt         TIMESTAMP,
+        durationMs        INT64,
+        endReason         STRING,
+        localeIdentifier  STRING,
+        sourceDevice      STRING,
+        title             STRING,
+        titleModifiedAt   TIMESTAMP,
+        trashedAt         TIMESTAMP,
+        trashedModifiedAt TIMESTAMP,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE AudioFile (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        audioSHA256 STRING,
+        file        ASSET,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE Transcript (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        completedAt      TIMESTAMP,
+        engine           STRING,
+        file             ASSET,
+        localeIdentifier STRING,
+        model            STRING,
+        recording        REFERENCE,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE DictationTerm (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        deletedAt  TIMESTAMP,
+        modifiedAt TIMESTAMP,
+        term       STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE DictationReplacement (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        deletedAt  TIMESTAMP,
+        "from"     STRING,
+        modifiedAt TIMESTAMP,
+        "to"       STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE DictationProfile (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        bundleID    STRING,
+        deletedAt   TIMESTAMP,
+        modifiedAt  TIMESTAMP,
+        profileJSON STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE DictationProjectSymbols (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        hostID        STRING,
+        hostLabel     STRING,
+        schemaVersion INT64,
+        symbols       LIST<STRING>,
+        updatedAt     TIMESTAMP,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );

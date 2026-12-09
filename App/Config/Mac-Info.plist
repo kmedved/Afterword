@@ -4,5 +4,9 @@
 <dict>
 	<key>AfterwordCloudKitContainer</key>
 	<string>$(AFTERWORD_CLOUDKIT_CONTAINER)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Afterword transcribes recordings and dictation with Apple's on-device speech recognition. Audio stays on this Mac.</string>
 </dict>
 </plist>

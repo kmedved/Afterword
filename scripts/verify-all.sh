@@ -93,6 +93,28 @@ plutil -lint -s "$PBXPROJ" || fail "project.pbxproj does not parse"
 refs="$(grep -c 'PrivacyInfo.xcprivacy in Resources \*/,' "$PBXPROJ" || true)"
 [[ "$refs" -ge 5 ]] || fail "PrivacyInfo.xcprivacy is in $refs Copy Bundle Resources phases (expected all 5 targets)"
 echo "[OK] PrivacyInfo.xcprivacy is in the Copy Bundle Resources phase of all 5 targets"
+
+CKDB="$REPO_ROOT/App/Config/CloudKitSchema.ckdb"
+[[ -f "$CKDB" ]] || fail "missing $CKDB"
+for plist in "$REPO_ROOT"/App/Config/*-Info.plist; do
+  plutil -lint -s "$plist" || fail "plutil -lint $plist"
+done
+/usr/bin/python3 -I - "$CKDB" "$REPO_ROOT/App/Shared/CloudKitSchema.swift" "$REPO_ROOT/App/Shared/CloudSyncEngine.swift" <<'PY'
+import re, sys
+ckdb_path, schema_swift, sync_swift = sys.argv[1:4]
+ckdb = open(ckdb_path).read()
+swift_code = open(schema_swift).read() + "\n" + open(sync_swift).read()
+expected_types = {"Recording", "AudioFile", "Transcript", "DictationTerm", "DictationReplacement", "DictationProfile", "DictationProjectSymbols"}
+declared_types = set(re.findall(r'RECORD\s+TYPE\s+"?([A-Za-z0-9_]+)"?\s*\(', ckdb))
+missing_types = sorted(expected_types - declared_types)
+if missing_types:
+    sys.exit(f"CloudKitSchema.ckdb is missing record types: {missing_types}")
+written_fields = set(re.findall(r'record\["([A-Za-z0-9_]+)"\]\s*=', swift_code))
+missing_fields = [f for f in sorted(written_fields) if not re.search(rf'\b"?{re.escape(f)}"?\s+(?:STRING|INT64|TIMESTAMP|ASSET|REFERENCE|DOUBLE|BYTES|LIST<)', ckdb)]
+if missing_fields:
+    sys.exit(f"CloudKitSchema.ckdb is missing fields written in Swift: {missing_fields}")
+print(f"[OK] CloudKitSchema.ckdb declares all {len(expected_types)} record types and {len(written_fields)} written fields")
+PY
 done_step
 
 # ---------------------------------------------------------------------------------------------
