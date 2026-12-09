@@ -1,0 +1,10 @@
+// Distribution override for TestFlight / App Store (iOS + Watch) and Developer ID
+// notarized direct distribution (Mac).
+//
+// Pass ONLY to distribution archive commands via `-xcconfig App/Config/Distribution.xcconfig`
+// (see scripts/release-archive.sh and docs/RELEASE_PIPELINE.md). Daily personal Debug and
+// Release builds stay on Signing.xcconfig's Development CloudKit environment untouched.
+#include "Signing.xcconfig"
+
+AFTERWORD_CLOUDKIT_ENVIRONMENT = Production
+AFTERWORD_APS_ENVIRONMENT = production

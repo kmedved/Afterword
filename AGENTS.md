@@ -48,8 +48,12 @@ Do **not** regress any of these without explicit new evidence:
 ## Useful Commands
 
 ```bash
-# One-command full local verification gate (notices parity, PrivacyInfo.xcprivacy, Core + KeyboardKit tests, Mac/iPhone/Watch/Bench builds)
+# One-command full local verification gate (notices parity, PrivacyInfo.xcprivacy, CloudKitSchema.ckdb parity, Core + KeyboardKit tests, Mac/iPhone/Watch/Bench builds)
 ./scripts/verify-all.sh
+
+# App Store (iOS+Watch) & notarized Developer ID (Mac) preflight and unsigned archive dry-runs (see docs/RELEASE_PIPELINE.md)
+./scripts/release-preflight.sh
+./scripts/release-archive.sh ios --dry-run && ./scripts/release-archive.sh mac --dry-run
 
 # Run core unit tests (with full Xcode selected)
 cd Packages/AfterwordCore && swift test
