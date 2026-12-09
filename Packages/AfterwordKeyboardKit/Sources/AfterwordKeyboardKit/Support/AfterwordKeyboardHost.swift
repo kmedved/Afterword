@@ -242,6 +242,12 @@ public final class AfterwordKeyboardHost {
 public enum KeyboardCommonWordChecker {
     private static let cache = OSAllocatedUnfairLock(initialState: [String: Bool]())
     private static let maxCachedWords = 4_096
+    private static let namesList: BundledWordList? = KeyboardKitResources
+        .url(forResource: "en", withExtension: "names")
+        .flatMap(BundledWordList.init(url:))
+    private static let validList: BundledWordList? = KeyboardKitResources
+        .url(forResource: "en", withExtension: "valid")
+        .flatMap(BundledWordList.init(url:))
 
     public static func isCommonEnglishWord(_ raw: String) -> Bool {
         let lower = raw.lowercased()
@@ -262,10 +268,10 @@ public enum KeyboardCommonWordChecker {
 
     private static func compute(_ lower: String) -> Bool {
         // High capitalization share in Google Books Ngram data means it's predominantly a proper name.
-        if let nameShare = BundledWordList.bundled("en", "names")?.value(of: lower), nameShare >= 90 {
+        if let nameShare = namesList?.value(of: lower), nameShare >= 90 {
             return false
         }
-        if BundledWordList.bundled("en", "valid")?.contains(lower) == true {
+        if validList?.contains(lower) == true {
             return true
         }
         let checker = UITextChecker()
