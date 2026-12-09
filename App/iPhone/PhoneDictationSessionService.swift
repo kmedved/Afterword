@@ -2,6 +2,11 @@ import AfterwordCore
 import AVFAudio
 import Combine
 import Foundation
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
+import os
+import Security
 import UIKit
 
 /// The iPhone app's warm dictation session for the Afterword keyboard.
@@ -27,6 +32,13 @@ final class PhoneDictationSessionService: ObservableObject {
     @Published private(set) var state: KeyboardDictationState = .offline
     @Published private(set) var expiresAt: Date?
     @Published private(set) var lastMessage: String?
+    /// Opt-in cleanup for warm-session dictations (`PhoneDictationCleanup`); `.rulesOnly` by default.
+    @Published var cleanupTier: DictationCleanupTier = PhoneDictationCleanup.tier {
+        didSet { PhoneDictationCleanup.tier = cleanupTier }
+    }
+    @Published private(set) var hasAnthropicAPIKey = PhoneKeychainStore.hasAnthropicAPIKey()
+    /// How the last warm-session dictation's cleanup went (nil until one ran with a tier on).
+    @Published private(set) var lastCleanupOutcome: DictationCleanupOutcome?
 
     var isWarm: Bool { engine != nil }
 
@@ -35,7 +47,7 @@ final class PhoneDictationSessionService: ObservableObject {
     private let isRecordingLibraryAudio: () -> Bool
     private let isPlayingLibraryAudio: () -> Bool
     private let installedParakeetVariants: () -> Set<String>
-    private let transcribeWithParakeet: (URL, Locale, String) async throws -> Transcript
+    private let transcribeWithParakeet: (URL, Locale, String) async throws -> AfterwordCore.Transcript
     private let isCohereNanoInstalled: () -> Bool
     /// Returns the raw text.
     private let transcribeWithCohereNano: (URL) async throws -> String
@@ -82,7 +94,7 @@ final class PhoneDictationSessionService: ObservableObject {
         isRecordingLibraryAudio: @escaping () -> Bool,
         isPlayingLibraryAudio: @escaping () -> Bool,
         installedParakeetVariants: @escaping () -> Set<String>,
-        transcribeWithParakeet: @escaping (URL, Locale, String) async throws -> Transcript,
+        transcribeWithParakeet: @escaping (URL, Locale, String) async throws -> AfterwordCore.Transcript,
         isCohereNanoInstalled: @escaping () -> Bool,
         transcribeWithCohereNano: @escaping (URL) async throws -> String,
         onWillStartWarmSession: @escaping () -> Void
@@ -676,6 +688,8 @@ final class PhoneDictationSessionService: ObservableObject {
             return
         }
         let preferences = preferences
+        let cleanupTier = PhoneDictationCleanup.tier
+        let cloudConfig = PhoneDictationCleanup.cloudConfig
         // Finish and deliver even when the app goes to the background mid-transcription.
         let backgroundTask = WarmDictationBackgroundTask()
         transcription = Task { [weak self] in
@@ -695,6 +709,21 @@ final class PhoneDictationSessionService: ObservableObject {
                     DictationFormatter.format(raw, style: job.style, vocabulary: preferences.vocabulary, options: preferences.formatting)
                 }.value
                 guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
+                // Opt-in text-only cleanup, here in the host app only; any failure keeps the
+                // formatter's text.
+                if let text = formatted, !text.isEmpty, cleanupTier != .rulesOnly {
+                    let cleaned = await PhoneDictationCleanup.clean(
+                        text,
+                        style: job.style,
+                        vocabulary: preferences.vocabulary,
+                        tier: cleanupTier,
+                        config: cloudConfig
+                    )
+                    guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
+                    formatted = cleaned.text
+                    self.lastCleanupOutcome = cleaned.outcome
+                    self.log.info("Keyboard dictation cleanup (\(cleanupTier.rawValue)): \(cleaned.outcome.rawValue) in \(cleaned.milliseconds) ms")
+                }
             }
             self.transcription = nil
             self.activeJob = nil
@@ -770,6 +799,20 @@ final class PhoneDictationSessionService: ObservableObject {
             log.warning("Keyboard dictation transcription failed: \(error.localizedDescription)")
             return .failure("Couldn't transcribe")
         }
+    }
+
+    // MARK: - Cleanup settings (host app only)
+
+    /// Saves the BYOK Anthropic key to this app's own Keychain (never the App Group, so the
+    /// keyboard extension can't read it). An empty key clears it.
+    func saveAnthropicAPIKey(_ key: String) {
+        PhoneKeychainStore.saveAnthropicAPIKey(key, synchronizable: PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain)
+        hasAnthropicAPIKey = PhoneKeychainStore.hasAnthropicAPIKey()
+    }
+
+    func clearAnthropicAPIKey() {
+        PhoneKeychainStore.deleteAnthropicAPIKey()
+        hasAnthropicAPIKey = false
     }
 
     // MARK: - Snapshot
@@ -989,5 +1032,314 @@ private final class AudioSessionGeneration: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return value
+    }
+}
+
+// MARK: - Opt-in warm-session cleanup (host app only)
+
+/// Opt-in cleanup for the iPhone app's warm-session dictation: on-device Apple Foundation Models
+/// (`SystemLanguageModel.default`, which runs out of process) or text-only BYOK Claude.
+///
+/// Only the host app runs it. The Afterword Keyboard extension links no model weights for it and
+/// never sees these settings or the API key: the tier lives in this app's standard
+/// `UserDefaults` (not the App Group) and the key in this app's own Keychain group.
+///
+/// `.rulesOnly` (the default) keeps the formatter's text. Another tier races its stage against a
+/// deadline and falls back to the formatter's text, deterministically, on a timeout, refusal,
+/// being offline, a missing key, or the model being unavailable. Only text is ever sent (never
+/// audio), without surrounding text, and `.verbatim` dictations are never rewritten. iOS shows no
+/// third-party keyboard in secure fields and tells it nothing about the host app, so the opt-in
+/// covers every app the keyboard types into.
+enum PhoneDictationCleanup {
+    /// Tiers the iPhone offers (no local LLM endpoint).
+    static let supportedTiers: [DictationCleanupTier] = [.rulesOnly, .foundationModels, .anthropicCloud]
+
+    private static let tierKey = "AfterwordPhoneDictationCleanupTier"
+    private static let cloudConfigKey = "AfterwordPhoneDictationCloudCleanup"
+
+    static var tier: DictationCleanupTier {
+        get {
+            let stored = UserDefaults.standard.string(forKey: tierKey).flatMap(DictationCleanupTier.init(rawValue:))
+            return stored.flatMap { supportedTiers.contains($0) ? $0 : nil } ?? .rulesOnly
+        }
+        set {
+            UserDefaults.standard.set(supportedTiers.contains(newValue) ? newValue.rawValue : DictationCleanupTier.rulesOnly.rawValue, forKey: tierKey)
+        }
+    }
+
+    /// Model and timeout for Claude cleanup. Surrounding text is never sent from the iPhone.
+    static var cloudConfig: DictationCloudCleanupConfig {
+        get {
+            var config = UserDefaults.standard.data(forKey: cloudConfigKey)
+                .flatMap { try? JSONDecoder().decode(DictationCloudCleanupConfig.self, from: $0) }
+                ?? DictationCloudCleanupConfig()
+            config.sendSurroundingContext = false
+            return config
+        }
+        set {
+            var config = newValue
+            config.sendSurroundingContext = false
+            if let data = try? JSONEncoder().encode(config) {
+                UserDefaults.standard.set(data, forKey: cloudConfigKey)
+            }
+        }
+    }
+
+    struct Result: Sendable {
+        var text: String
+        var outcome: DictationCleanupOutcome
+        var milliseconds: Int
+    }
+
+    /// `formatted` cleaned up by `tier`, or `formatted` itself when the tier is off, the style is
+    /// verbatim, or the stage fails or misses its deadline.
+    static func clean(
+        _ formatted: String,
+        style: DictationStyle,
+        vocabulary: DictationVocabulary,
+        tier: DictationCleanupTier,
+        config: DictationCloudCleanupConfig,
+        apiKeyProvider: @escaping @Sendable () -> String? = { PhoneKeychainStore.loadAnthropicAPIKey() }
+    ) async -> Result {
+        let trimmed = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, style != .verbatim,
+              let resolved = stage(for: tier, config: config, apiKeyProvider: apiKeyProvider) else {
+            return Result(text: formatted, outcome: .skipped, milliseconds: 0)
+        }
+        let request = DictationCleanupRequest(
+            text: trimmed,
+            style: style,
+            appBundleID: nil,
+            vocabulary: vocabulary
+        )
+        let clock = ContinuousClock()
+        let start = clock.now
+        let raced = await race(resolved.stage, request: request, deadline: resolved.deadline)
+        let elapsed = start.duration(to: clock.now).components
+        let milliseconds = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
+        switch raced {
+        case .some(.success(let text)):
+            let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty
+                ? Result(text: formatted, outcome: .failed, milliseconds: milliseconds)
+                : Result(text: cleaned, outcome: .applied, milliseconds: milliseconds)
+        case .some(.failure):
+            return Result(text: formatted, outcome: .failed, milliseconds: milliseconds)
+        case .none:
+            return Result(text: formatted, outcome: .timedOut, milliseconds: milliseconds)
+        }
+    }
+
+    static func stage(
+        for tier: DictationCleanupTier,
+        config: DictationCloudCleanupConfig,
+        apiKeyProvider: @escaping @Sendable () -> String?
+    ) -> (stage: any DictationCleanupStage, deadline: Duration)? {
+        let timeout = Duration.milliseconds(config.effectiveTimeoutMs)
+        switch tier {
+        case .rulesOnly, .localLLM:
+            return nil
+        case .foundationModels:
+            guard foundationModelsAvailability().available else { return nil }
+            // The on-device model's first token can take a moment after a cold start.
+            return (PhoneFoundationModelsCleanupStage(), max(timeout, .milliseconds(3_500)))
+        case .anthropicCloud:
+            return (PhoneAnthropicCleanupStage(config: config, apiKeyProvider: apiKeyProvider), timeout)
+        }
+    }
+
+    static func foundationModelsAvailability() -> (available: Bool, label: String) {
+        #if canImport(FoundationModels)
+        if #available(iOS 26.0, *) {
+            switch SystemLanguageModel.default.availability {
+            case .available:
+                return (true, "Ready (On-Device)")
+            case .unavailable(let reason):
+                switch reason {
+                case .appleIntelligenceNotEnabled: return (false, "Turn on Apple Intelligence in Settings")
+                case .deviceNotEligible: return (false, "This iPhone doesn't support Apple Intelligence")
+                case .modelNotReady: return (false, "Downloading the on-device model…")
+                @unknown default: return (false, "Unavailable on this iPhone")
+                }
+            }
+        }
+        #endif
+        return (false, "Requires iOS 26")
+    }
+
+    /// The stage's result, or nil when `deadline` passed (or the caller was cancelled) first.
+    /// A stage that overruns is cancelled and never awaited, so it can't hold up the dictation.
+    private static func race(
+        _ stage: any DictationCleanupStage,
+        request: DictationCleanupRequest,
+        deadline: Duration
+    ) async -> Swift.Result<String, any Error>? {
+        let race = CleanupDeadlineRace()
+        let work = Task {
+            do {
+                race.deliver(.success(try await stage.cleanup(request)))
+            } catch {
+                race.deliver(.failure(error))
+            }
+        }
+        let timer = Task {
+            try? await Task.sleep(for: deadline)
+            race.deliver(nil)
+        }
+        let result = await withTaskCancellationHandler {
+            await race.value()
+        } onCancel: {
+            race.deliver(nil)
+        }
+        work.cancel()
+        timer.cancel()
+        return result
+    }
+
+    static func stripWrappers(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```"), text.hasSuffix("```") {
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            if lines.count >= 3 {
+                text = lines.dropFirst().dropLast().joined(separator: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        for tag in ["<transcript>", "</transcript>", "<rewritten>", "</rewritten>"] {
+            text = text.replacingOccurrences(of: tag, with: "")
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// The first of the stage's result, the deadline, or cancellation wins; the rest are ignored.
+private final class CleanupDeadlineRace: Sendable {
+    private struct State {
+        var continuation: CheckedContinuation<Swift.Result<String, any Error>?, Never>?
+        var decided = false
+        var value: Swift.Result<String, any Error>?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func deliver(_ value: Swift.Result<String, any Error>?) {
+        let continuation: CheckedContinuation<Swift.Result<String, any Error>?, Never>? = state.withLockUnchecked { state in
+            guard !state.decided else { return nil }
+            state.decided = true
+            state.value = value
+            defer { state.continuation = nil }
+            return state.continuation
+        }
+        continuation?.resume(returning: value)
+    }
+
+    func value() async -> Swift.Result<String, any Error>? {
+        await withCheckedContinuation { continuation in
+            let decided: (Bool, Swift.Result<String, any Error>?) = state.withLockUnchecked { state in
+                if state.decided { return (true, state.value) }
+                state.continuation = continuation
+                return (false, nil)
+            }
+            if decided.0 { continuation.resume(returning: decided.1) }
+        }
+    }
+}
+
+/// On-device cleanup with Apple Foundation Models; never touches the network.
+struct PhoneFoundationModelsCleanupStage: DictationCleanupStage {
+    var displayName: String { "On-Device AI" }
+
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        #if canImport(FoundationModels)
+        guard #available(iOS 26.0, *), case .available = SystemLanguageModel.default.availability else {
+            throw PhoneCleanupError.unavailable
+        }
+        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
+        let session = LanguageModelSession(instructions: built.systemPrompt)
+        let response = try await session.respond(to: built.userPrompt, options: GenerationOptions(temperature: 0.1))
+        let cleaned = PhoneDictationCleanup.stripWrappers(response.content)
+        guard !cleaned.isEmpty else { throw PhoneCleanupError.emptyResponse }
+        return cleaned
+        #else
+        throw PhoneCleanupError.unavailable
+        #endif
+    }
+}
+
+/// Opt-in text-only Claude cleanup with the user's own key (Keychain only).
+struct PhoneAnthropicCleanupStage: DictationCleanupStage {
+    var displayName: String { "Claude" }
+
+    let config: DictationCloudCleanupConfig
+    let apiKeyProvider: @Sendable () -> String?
+    var client = AnthropicCleanupClient()
+
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        guard !request.isSecureTarget else { throw AnthropicCleanupError.secureTarget }
+        guard let apiKey = apiKeyProvider(), !apiKey.isEmpty else { throw AnthropicCleanupError.missingAPIKey }
+        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
+        let text = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
+        return PhoneDictationCleanup.stripWrappers(text)
+    }
+}
+
+enum PhoneCleanupError: Error {
+    case unavailable
+    case emptyResponse
+}
+
+/// The BYOK Anthropic key for warm-session cleanup, in this app's own Keychain access group
+/// (never the App Group, so the keyboard extension can't read it). The same service and account
+/// as the Mac's, so a key the user chose to sync through iCloud Keychain is found here too.
+/// Never stored in `UserDefaults`, preferences, logs, or CloudKit.
+enum PhoneKeychainStore {
+    private static let service = "com.kmedved.afterword.dictation"
+    private static let anthropicAccount = "anthropic-api-key"
+
+    static func loadAnthropicAPIKey() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: anthropicAccount,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        let key = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (key?.isEmpty == false) ? key : nil
+    }
+
+    static func hasAnthropicAPIKey() -> Bool {
+        loadAnthropicAPIKey() != nil
+    }
+
+    @discardableResult
+    static func saveAnthropicAPIKey(_ rawKey: String, synchronizable: Bool) -> Bool {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        deleteAnthropicAPIKey()
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return true }
+        let attributes: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: anthropicAccount,
+            kSecAttrSynchronizable as String: synchronizable ? kCFBooleanTrue! : kCFBooleanFalse!,
+            // The warm session finishes dictations in the background, possibly while locked.
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecValueData as String: data,
+        ]
+        return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func deleteAnthropicAPIKey() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: anthropicAccount,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+        ]
+        SecItemDelete(query as CFDictionary)
     }
 }

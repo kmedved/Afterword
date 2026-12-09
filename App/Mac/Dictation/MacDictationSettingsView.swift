@@ -499,8 +499,12 @@ struct MacDictationSettingsView: View {
                 caption("Text-only opt-in (audio never leaves your Mac). Password managers and secure fields are always blocked; offline or refusal falls back to on-device rules.")
             }
 
-            Toggle("Select-to-Rewrite Edit Mode", isOn: $controller.preferences.editModeEnabled)
-            caption("Highlight text in any non-secure app, hold your hotkey, and speak an instruction (e.g., “make this more concise”) to rewrite the selection in place.")
+            Toggle("Select-to-Rewrite Edit Mode (opt-in)", isOn: $controller.preferences.editModeEnabled)
+            caption(
+                preferences.editModeEnabled
+                    ? "On: highlight text in a non-secure app, hold your hotkey, and speak an instruction (e.g., “make this more concise”) to have the cleanup model rewrite the selection in place. Terminals never rewrite (a selection there is scrollback)."
+                    : "Off by default: selecting text and dictating replaces the selection with exactly what you said; nothing selected is read or sent to a model. Turn on to speak instructions that rewrite the selection instead."
+            )
 
             Picker(
                 "Active Custom Mode",
@@ -712,8 +716,14 @@ struct MacDictationSettingsView: View {
                     Button("Add Folder…", action: pickPinnedProjectFolder)
                         .controlSize(.small)
                 }
+                if !controller.syncedProjectSymbols.isEmpty {
+                    let synced = controller.syncedProjectSymbols.values.sorted { $0.hostLabel < $1.hostLabel }
+                    let hosts = synced.map { $0.hostLabel.isEmpty ? "another Mac" : $0.hostLabel }
+                    let count = synced.reduce(0) { $0 + $1.symbols.count }
+                    caption("Also using \(count) symbols synced via iCloud from \(ListFormatter.localizedString(byJoining: hosts)) (names only; no paths or files).")
+                }
                 if preferences.pinnedProjectPaths.isEmpty {
-                    caption("Pin code repositories to bias multi-part file and type names (respects .gitignore; single common words are ignored).")
+                    caption("Pin code repositories to bias multi-part file and type names (respects .gitignore; single common words are ignored). Symbol names, never paths, sync to your other Macs.")
                 } else {
                     VStack(spacing: 0) {
                         ForEach(preferences.pinnedProjectPaths, id: \.self) { path in
