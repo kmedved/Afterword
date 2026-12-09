@@ -1,4 +1,5 @@
 import AfterwordCore
+import AfterwordKeyboardKit
 import AVFAudio
 import Combine
 import Foundation
@@ -706,7 +707,13 @@ final class PhoneDictationSessionService: ObservableObject {
             if case .success(let raw) = outcome {
                 // Formatting is pure string work; keep it off the main actor.
                 formatted = await Task.detached(priority: .userInitiated) {
-                    DictationFormatter.format(raw, style: job.style, vocabulary: preferences.vocabulary, options: preferences.formatting)
+                    DictationFormatter.format(
+                        raw,
+                        style: job.style,
+                        vocabulary: preferences.vocabulary,
+                        options: preferences.formatting,
+                        isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
+                    )
                 }.value
                 guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
                 // Opt-in text-only cleanup, here in the host app only; any failure keeps the
@@ -720,7 +727,22 @@ final class PhoneDictationSessionService: ObservableObject {
                         config: cloudConfig
                     )
                     guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
-                    formatted = cleaned.text
+                    if cleaned.outcome == .applied, job.style != .verbatim {
+                        let restored = preferences.vocabulary.restoringTermSpellings(
+                            in: cleaned.text,
+                            preserveLowercase: preferences.formatting.preserveLowercaseTerms,
+                            joinSpokenIdentifiers: preferences.formatting.codeSymbols
+                        )
+                        formatted = SoundAlikeSpelling.apply(
+                            preferences.vocabulary.cleanedTerms,
+                            to: restored,
+                            language: preferences.formatting.language,
+                            allowDistinctiveLowercaseTerms: preferences.formatting.preserveLowercaseTerms,
+                            isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
+                        )
+                    } else {
+                        formatted = cleaned.text
+                    }
                     self.lastCleanupOutcome = cleaned.outcome
                     self.log.info("Keyboard dictation cleanup (\(cleanupTier.rawValue)): \(cleaned.outcome.rawValue) in \(cleaned.milliseconds) ms")
                 }

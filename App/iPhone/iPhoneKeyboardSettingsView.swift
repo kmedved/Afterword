@@ -101,6 +101,9 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var newTo = ""
     @State private var microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
     @State private var livePreview = KeyboardLivePreviewSetting.isEnabled
+    @State private var warmCleanupTier = PhoneDictationCleanup.tier
+    @State private var anthropicKeyDraft = ""
+    @State private var hasAnthropicKey = PhoneKeychainStore.hasAnthropicAPIKey()
     @State private var now = Date()
     private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -120,6 +123,7 @@ struct iPhoneKeyboardSettingsView: View {
             setupSection
             dictationSection
             styleSection
+            warmCleanupSection
             dictionarySection
             replacementsSection
             typingSection
@@ -385,6 +389,56 @@ struct iPhoneKeyboardSettingsView: View {
             }
         } footer: {
             Text(model.preferences.style.shortDescription)
+        }
+    }
+
+    private var warmCleanupSection: some View {
+        let fmStatus = PhoneDictationCleanup.foundationModelsAvailability()
+        return Section {
+            Picker("Warm-Session Cleanup", selection: $warmCleanupTier) {
+                ForEach(PhoneDictationCleanup.supportedTiers, id: \.self) { tier in
+                    Text(tier.displayName).tag(tier)
+                }
+            }
+            .onChange(of: warmCleanupTier) { _, newValue in
+                PhoneDictationCleanup.tier = newValue
+                model.update { $0.hostCleanupTier = newValue }
+            }
+            if warmCleanupTier == .foundationModels {
+                LabeledContent("Apple Intelligence", value: fmStatus.label)
+                    .font(.footnote)
+            }
+            if warmCleanupTier == .anthropicCloud {
+                if hasAnthropicKey {
+                    HStack {
+                        Label("Anthropic API key saved in Keychain", systemImage: "key.fill")
+                            .font(.footnote)
+                            .foregroundStyle(keyboardTint)
+                        Spacer()
+                        Button("Remove", role: .destructive) {
+                            PhoneKeychainStore.deleteAnthropicAPIKey()
+                            hasAnthropicKey = false
+                        }
+                        .font(.footnote)
+                    }
+                } else {
+                    HStack {
+                        SecureField("Anthropic API key (sk-ant-…)", text: $anthropicKeyDraft)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("Save") {
+                            let saved = PhoneKeychainStore.saveAnthropicAPIKey(anthropicKeyDraft, synchronizable: false)
+                            anthropicKeyDraft = ""
+                            hasAnthropicKey = saved && PhoneKeychainStore.hasAnthropicAPIKey()
+                        }
+                        .disabled(anthropicKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+        } header: {
+            Text("Warm-Session AI Cleanup (Opt-In)")
+        } footer: {
+            Text("Applies only to host-app warm-session dictations — never inside the keyboard extension and never on Verbatim style. Audio always stays on this iPhone; timeouts or offline errors fall back cleanly to on-device rules.")
         }
     }
 

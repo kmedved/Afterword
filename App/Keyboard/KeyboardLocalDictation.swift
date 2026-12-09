@@ -682,7 +682,13 @@ final class KeyboardLocalDictation {
             let raw = try await recognize(url, audioSeconds: record.seconds, preferences: preferences, trace: &trace)
             // Formatting is pure string work: off the main actor, so typing never stalls.
             let formatted = await Task.detached(priority: .userInitiated) {
-                DictationFormatter.format(raw, style: record.style, vocabulary: preferences.vocabulary, options: preferences.formatting)
+                DictationFormatter.format(
+                    raw,
+                    style: record.style,
+                    vocabulary: preferences.vocabulary,
+                    options: preferences.formatting,
+                    isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
+                )
             }.value
             trace.result = formatted.isEmpty ? "empty" : "text"
             finished = Finished(outcome: formatted.isEmpty ? .nothingHeard : .text(formatted, style: record.style), keep: false)

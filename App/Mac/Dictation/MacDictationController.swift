@@ -266,7 +266,7 @@ final class MacDictationController: ObservableObject {
         bundleID: String?,
         isSecure: Bool
     ) -> Bool {
-        preferences.editModeEnabled && !isSecure && !preferences.flattensNewlines(forBundleID: bundleID)
+        preferences.editModeApplies(forBundleID: bundleID, isSecureTarget: isSecure)
     }
 
     /// Mid-sentence, the dictation's first word is lowercased when the English dictionary knows it
