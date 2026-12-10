@@ -433,3 +433,55 @@ struct WhisperKitTranscriptionEngine: TranscriptionEngine, Sendable {
     }
 }
 #endif
+
+#if os(macOS) && DEBUG
+/// Debug-only harness for `--verify-asr-bench`: one WhisperKit model folder (for example a
+/// whisperkittools conversion of a fine-tuned Whisper) over in-memory 16 kHz samples, English,
+/// greedy, no timestamps, optionally primed with a dictionary prompt.
+final class WhisperKitBenchRunner: @unchecked Sendable {
+    private let pipe: WhisperKit
+    private let options: DecodingOptions
+    let promptTokenCount: Int
+
+    init(modelFolder: URL, prompt: String?) async throws {
+        let config = WhisperKitConfig(
+            modelFolder: modelFolder.path,
+            tokenizerFolder: modelFolder,
+            verbose: false,
+            logLevel: .error,
+            prewarm: true,
+            load: true,
+            download: false
+        )
+        let pipe = try await WhisperKit(config)
+        var promptTokens: [Int]?
+        if let prompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty,
+           let tokenizer = pipe.tokenizer {
+            promptTokens = tokenizer.encode(text: " " + prompt)
+                .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+        }
+        self.pipe = pipe
+        self.promptTokenCount = promptTokens?.count ?? 0
+        self.options = DecodingOptions(
+            verbose: false,
+            task: .transcribe,
+            language: "en",
+            temperature: 0,
+            usePrefillPrompt: true,
+            detectLanguage: false,
+            skipSpecialTokens: true,
+            withoutTimestamps: true,
+            wordTimestamps: false,
+            promptTokens: promptTokens,
+            chunkingStrategy: .vad
+        )
+    }
+
+    func transcribe(_ samples: [Float]) async throws -> String {
+        let results = try await pipe.transcribe(audioArray: samples, decodeOptions: options)
+        return results.map(\.text)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+#endif

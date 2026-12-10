@@ -328,6 +328,7 @@ private enum MacEngineVerifier {
         case cohere = "--verify-cohere"
         case cleanup = "--verify-cleanup"
         case aacCrash = "--verify-aac-crash"
+        case asrBench = "--verify-asr-bench"
     }
 
     private struct VerificationError: LocalizedError {
@@ -407,6 +408,11 @@ private enum MacEngineVerifier {
                     fflush(nil)
                     continue
                 }
+                if check == .asrBench {
+                    try await verifyASRBench(sourceURL, args: args, modelsRoot: modelsRoot, log: log)
+                    fflush(nil)
+                    continue
+                }
 
                 let prepared = try await AudioImportService.prepareImport(from: sourceURL, device: .mac)
                 defer { try? FileManager.default.removeItem(at: prepared.tempDirectoryURL) }
@@ -438,7 +444,7 @@ private enum MacEngineVerifier {
                     try await verifyVideo(prepared, sourceURL: sourceURL, parakeet: parakeet)
                 case .cohere:
                     try await verifyCohere(prepared, args: args, modelsRoot: modelsRoot, log: log)
-                case .dictation, .dictationG2, .cleanup, .aacCrash:
+                case .dictation, .dictationG2, .cleanup, .aacCrash, .asrBench:
                     break
                 }
             } catch {
@@ -892,7 +898,19 @@ private enum MacEngineVerifier {
         let noGateFail = args.contains("--no-gate-fail") || engineArg == "all"
         let quiet = args.contains("--quiet")
 
-        let engineSpecs: [MacDictationEngineChoice] = switch engineArg {
+        // `--g2-raw-jsonl <file>` scores another engine's raw transcripts ({"id", "hyp"} per line) with the
+        // same dictionary pipeline and metrics instead of running an Afterword engine.
+        let rawOverride: [String: String]? = try (try argumentValue(for: "--g2-raw-jsonl", in: args)).map { path in
+            var map: [String: String] = [:]
+            for line in try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n") {
+                guard let object = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      let id = object["id"] as? String else { continue }
+                map[id] = object["hyp"] as? String ?? ""
+            }
+            return map
+        }
+        let rawLabel = try argumentValue(for: "--g2-raw-label", in: args) ?? "external"
+        var engineSpecs: [MacDictationEngineChoice] = switch engineArg {
         case "parakeet": [.parakeet]
         case "cohere-2b", "cohere2B", "cohere-2.0": [.cohere2B]
         case "cohere", "cohere-nano", "cohereNano": [.cohereNano]
@@ -900,6 +918,7 @@ private enum MacEngineVerifier {
         default:
             throw VerificationError("Unknown --dictation-engine '\(engineArg)' (parakeet, cohere-2b, cohere-nano, or all).")
         }
+        if rawOverride != nil { engineSpecs = [.cohereNano] }
 
         let scan = ProjectVocabularyScanner.scan(folderPaths: manifest.projectFolders)
         print("[G2] Scanned \(scan.foldersScanned) project folder(s): \(scan.symbols.count) multi-part symbols from \(scan.scannedFiles) files")
@@ -950,7 +969,14 @@ private enum MacEngineVerifier {
             let parakeetStore: ParakeetModelStore?
             let cohereStore: CohereModelStore?
             let compute = MacDictationTranscriber.defaultCompute
+            let engineLabel = rawOverride != nil ? "external:\(rawLabel)" : engineChoice.rawValue
 
+            if rawOverride != nil {
+                parakeetStore = nil
+                cohereStore = nil
+                variantLabel = rawLabel
+                backendLabel = "external"
+            } else {
             switch engineChoice {
             case .parakeet:
                 let store = ParakeetModelStore(modelsRootURL: modelsRoot.appendingPathComponent("Parakeet", isDirectory: true), log: log)
@@ -977,8 +1003,9 @@ private enum MacEngineVerifier {
             case .automatic, .appleSpeech:
                 continue
             }
+            }
 
-            print("[G2] Running engine=\(engineChoice.rawValue) variant=\(variantLabel) backend=\(backendLabel) across \(loadedClips.count) clips…")
+            print("[G2] Running engine=\(engineLabel) variant=\(variantLabel) backend=\(backendLabel) across \(loadedClips.count) clips…")
             fflush(nil)
 
             var baselineCodeHits = 0
@@ -1005,7 +1032,12 @@ private enum MacEngineVerifier {
                 let asrMs: Int
                 let rescored: String
                 let boostMs: Int
-                if let parakeetStore {
+                if let rawOverride {
+                    rawText = rawOverride[clip.id] ?? ""
+                    asrMs = 0
+                    rescored = rawText
+                    boostMs = 0
+                } else if let parakeetStore {
                     let decoded = try await parakeetStore.transcribeDictationSamplesWithTimings(
                         samples,
                         locale: nil,
@@ -1105,7 +1137,7 @@ private enum MacEngineVerifier {
                     baselineCodeHits += bHits
                     phase2CodeHits += pHits
                     if !quiet {
-                        print("[G2 \(engineChoice.rawValue) code \(clip.id)] baseline \(bHits)/\(clip.expectedTokens.count) → phase2 \(pHits)/\(clip.expectedTokens.count) (\(totalMs) ms, asr \(asrMs) ms, boost \(boostMs) ms, fmt \(fmtMs) ms)")
+                        print("[G2 \(engineLabel) code \(clip.id)] baseline \(bHits)/\(clip.expectedTokens.count) → phase2 \(pHits)/\(clip.expectedTokens.count) (\(totalMs) ms, asr \(asrMs) ms, boost \(boostMs) ms, fmt \(fmtMs) ms)")
                         print("    base: \(baselineOut.insertionText)")
                         print("    p2:   \(phase2Out.insertionText)")
                     }
@@ -1121,7 +1153,7 @@ private enum MacEngineVerifier {
                         proseRegressions += 1
                     }
                     if !quiet {
-                        print("[G2 \(engineChoice.rawValue) prose \(clip.id)] bad=\(badTokens) missing=\(missingProse) (\(totalMs) ms, asr \(asrMs) ms, boost \(boostMs) ms, fmt \(fmtMs) ms)")
+                        print("[G2 \(engineLabel) prose \(clip.id)] bad=\(badTokens) missing=\(missingProse) (\(totalMs) ms, asr \(asrMs) ms, boost \(boostMs) ms, fmt \(fmtMs) ms)")
                         print("    p2:   \(phase2Out.insertionText)")
                     }
                 }
@@ -1193,11 +1225,11 @@ private enum MacEngineVerifier {
                 let tokens = category.tokenHitRate.map { String(format: "%d/%d (%.1f%%)", category.phase2TokenHits, category.expectedTokens, $0 * 100.0) } ?? "–"
                 let wer = category.phase2WER.map { String(format: "%.2f%% (%d/%d words)", $0 * 100.0, category.phase2WEREdits, category.referenceWords) } ?? "–"
                 let failing = category.failingClips.isEmpty ? "" : "; failing: " + category.failingClips.joined(separator: ", ")
-                print("[G2 CATEGORY \(engineChoice.rawValue)] \(category.category): clips \(category.clipCount); exact tokens \(tokens); WER \(wer); prose false rewrites \(category.proseFalseRewrites)\(failing)")
+                print("[G2 CATEGORY \(engineLabel)] \(category.category): clips \(category.clipCount); exact tokens \(tokens); WER \(wer); prose false rewrites \(category.proseFalseRewrites)\(failing)")
             }
             print(String(
                 format: "[G2 SUMMARY %@ (%@)] code exact tokens: baseline %d/%d (%.1f%%) → phase2 %d/%d (%.1f%%)%@; prose regressions: %d; prose false rewrites: %d/%d (%.1f%%); decode+boost+fmt p50 %d ms, p95 %d ms (asr p95 %d ms); gate: %@",
-                engineChoice.rawValue, variantLabel,
+                engineLabel, variantLabel,
                 baselineCodeHits, totalCodeTokens, basePct, phase2CodeHits, totalCodeTokens, p2Pct,
                 werNote, proseRegressions, proseFalseRewrites, proseClipCount, (falseRewriteRate ?? 0) * 100.0,
                 p50, p95, asrP95, pass ? "PASS" : "FAIL"
@@ -1205,7 +1237,7 @@ private enum MacEngineVerifier {
             fflush(nil)
 
             reports.append(G2EngineReport(
-                engine: engineChoice.rawValue,
+                engine: engineLabel,
                 variant: variantLabel,
                 backend: backendLabel,
                 ctcInstalled: engineChoice == .parakeet && ctcInstalled,
@@ -2073,6 +2105,190 @@ extension MacEngineVerifier {
             }
             return (frames, offset, sampleRate)
         }
+    }
+}
+
+/// `--verify-asr-bench <manifest.jsonl> --bench-engine cohere-nano|cohere-2b|whisperkit --json-out <rows.jsonl>
+///   [--bench-repeats N] [--whisperkit-model-folder DIR] [--whisperkit-prompt-file FILE]`
+///
+/// Transcribes each `{"id", "wav"}` clip from 16 kHz samples already in memory, English, after one warm-up,
+/// and writes `{"id", "hyp", "dur", "proc_s", "times_s", "distinct_hyps", "path"}` per clip plus
+/// `<rows.jsonl>.meta.json` (load time, footprint). `proc_s` is wall clock around one transcription, the same
+/// measure as upstream cohere-metal's `eval`. With `--bench-repeats N`, each clip runs N times back to back and
+/// `distinct_hyps` counts how many different texts came out (1 = deterministic). Cohere clips up to 30 s take the
+/// dictation path (one window, no word timing); longer clips take the recording path (pause-aware windows + timing).
+extension MacEngineVerifier {
+    private struct ASRBenchClip: Decodable {
+        let id: String
+        let wav: String
+    }
+
+    private struct ASRBenchRow: Encodable {
+        let id: String
+        let hyp: String
+        let dur: Double
+        let proc_s: Double
+        let times_s: [Double]
+        let distinct_hyps: Int
+        let path: String
+    }
+
+    private enum ASRBenchEngine {
+        case cohere(CohereModelStore, variant: String)
+        case whisperKit(WhisperKitBenchRunner)
+    }
+
+    private static func benchSeconds(_ duration: Duration) -> Double {
+        Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+    }
+
+    private static func benchFootprintMB() -> (current: Double, peak: Double) {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return (0, 0) }
+        return (Double(info.phys_footprint) / 1_048_576, Double(info.ledger_phys_footprint_peak) / 1_048_576)
+    }
+
+    private static func benchTranscribe(
+        _ engine: ASRBenchEngine,
+        samples: [Float],
+        url: URL
+    ) async throws -> (text: String, path: String) {
+        switch engine {
+        case .cohere(let store, let variant):
+            let english = Locale(identifier: "en_US")
+            if samples.count <= 30 * 16_000 {
+                let out = try await store.transcribeDictationWindow(
+                    samples: samples, locale: english, variant: variant, includeTiming: false
+                )
+                return (out.text.trimmingCharacters(in: .whitespacesAndNewlines), "dictation")
+            }
+            let transcript = try await store.transcribe(
+                recordingId: UUID(), audioURL: url, locale: english, variant: variant
+            )
+            return (transcript.plainText.trimmingCharacters(in: .whitespacesAndNewlines), "recording")
+        case .whisperKit(let runner):
+            return (try await runner.transcribe(samples), "whisperkit")
+        }
+    }
+
+    private static func verifyASRBench(_ manifestURL: URL, args: [String], modelsRoot: URL, log: AppLog) async throws {
+        let engineArg = try argumentValue(for: "--bench-engine", in: args) ?? "cohere-nano"
+        guard let outPath = try argumentValue(for: "--json-out", in: args) else {
+            throw VerificationError("--verify-asr-bench needs --json-out <rows.jsonl>.")
+        }
+        let repeats = max(1, Int(try argumentValue(for: "--bench-repeats", in: args) ?? "1") ?? 1)
+        let clips = try String(contentsOf: manifestURL, encoding: .utf8)
+            .split(separator: "\n")
+            .map { try JSONDecoder().decode(ASRBenchClip.self, from: Data($0.utf8)) }
+        var loaded: [(clip: ASRBenchClip, samples: [Float])] = []
+        loaded.reserveCapacity(clips.count)
+        for clip in clips {
+            loaded.append((clip, try MacDictationAudioFile.read16kMono(URL(fileURLWithPath: clip.wav))))
+        }
+
+        let footprintBefore = benchFootprintMB().current
+        let loadStart = ContinuousClock.now
+        let engine: ASRBenchEngine
+        var meta: [String: Any] = ["engine": engineArg]
+        switch engineArg {
+        case "cohere-nano", "cohere-2b":
+            let variant = engineArg == "cohere-2b" ? CohereModelCatalog.cohere2BID : CohereModelCatalog.cohereNanoID
+            let store = CohereModelStore(
+                modelsRootURL: modelsRoot.appendingPathComponent("Cohere", isDirectory: true),
+                metalModelsRootURL: modelsRoot.appendingPathComponent("CohereMetal", isDirectory: true),
+                log: log
+            )
+            let backend = try await store.loadInstalledForDictation(variant: variant)
+            guard backend == .metal4 else {
+                throw VerificationError("Cohere '\(variant)' loaded on \(backend.displayName), not Metal 4.")
+            }
+            meta["variant"] = variant
+            meta["backend"] = backend.displayName
+            engine = .cohere(store, variant: variant)
+        case "whisperkit":
+            guard let folder = try argumentValue(for: "--whisperkit-model-folder", in: args) else {
+                throw VerificationError("--bench-engine whisperkit needs --whisperkit-model-folder <dir>.")
+            }
+            let prompt = try (try argumentValue(for: "--whisperkit-prompt-file", in: args))
+                .map { try String(contentsOfFile: $0, encoding: .utf8) }
+            let runner = try await WhisperKitBenchRunner(modelFolder: URL(fileURLWithPath: folder, isDirectory: true), prompt: prompt)
+            meta["model_folder"] = folder
+            meta["prompt_tokens"] = runner.promptTokenCount
+            engine = .whisperKit(runner)
+        default:
+            throw VerificationError("Unknown --bench-engine '\(engineArg)' (cohere-nano, cohere-2b, whisperkit).")
+        }
+        let loadSeconds = benchSeconds(ContinuousClock.now - loadStart)
+        let footprintLoaded = benchFootprintMB().current
+
+        // One warm-up so shader compilation and first-use allocation stay out of every clip's time.
+        if let first = loaded.first {
+            let warm = Array(first.samples.prefix(4 * 16_000))
+            _ = try await benchTranscribe(engine, samples: warm, url: URL(fileURLWithPath: first.clip.wav))
+        }
+
+        FileManager.default.createFile(atPath: outPath, contents: nil)
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: outPath))
+        defer { try? handle.close() }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var audioSeconds = 0.0
+        var processSeconds = 0.0
+        var nondeterministic = 0
+        for (index, item) in loaded.enumerated() {
+            let url = URL(fileURLWithPath: item.clip.wav)
+            var times: [Double] = []
+            var texts: [String] = []
+            var path = ""
+            for _ in 0..<repeats {
+                let start = ContinuousClock.now
+                let out = try await benchTranscribe(engine, samples: item.samples, url: url)
+                times.append(benchSeconds(ContinuousClock.now - start))
+                texts.append(out.text)
+                path = out.path
+            }
+            let distinct = Set(texts).count
+            if distinct > 1 { nondeterministic += 1 }
+            let duration = Double(item.samples.count) / 16_000
+            audioSeconds += duration
+            processSeconds += times[0]
+            let row = ASRBenchRow(
+                id: item.clip.id, hyp: texts[0], dur: duration, proc_s: times[0],
+                times_s: times, distinct_hyps: distinct, path: path
+            )
+            handle.write(try encoder.encode(row))
+            handle.write(Data("\n".utf8))
+            if (index + 1) % 50 == 0 || index + 1 == loaded.count {
+                print("[ASR bench \(engineArg)] \(index + 1)/\(loaded.count) clips")
+                fflush(nil)
+            }
+        }
+
+        let footprint = benchFootprintMB()
+        meta["clips"] = loaded.count
+        meta["repeats"] = repeats
+        meta["nondeterministic_clips"] = nondeterministic
+        meta["load_s"] = loadSeconds
+        meta["audio_s"] = audioSeconds
+        meta["proc_s"] = processSeconds
+        meta["footprint_before_load_mb"] = footprintBefore
+        meta["footprint_after_load_mb"] = footprintLoaded
+        meta["footprint_end_mb"] = footprint.current
+        meta["footprint_peak_mb"] = footprint.peak
+        meta["timing"] = "wall clock around one transcription of 16 kHz samples in memory"
+        let metaData = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys])
+        try metaData.write(to: URL(fileURLWithPath: outPath + ".meta.json"))
+        print(String(
+            format: "[ASR bench %@] %d clips, %.0f s of audio in %.2f s (%.0fx real time); load %.2f s; footprint peak %.0f MB; nondeterministic clips %d",
+            engineArg, loaded.count, audioSeconds, processSeconds, audioSeconds / max(processSeconds, 1e-9),
+            loadSeconds, footprint.peak, nondeterministic
+        ))
     }
 }
 #endif
