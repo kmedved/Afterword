@@ -130,19 +130,24 @@ nonisolated final class CleanupV3Engine: @unchecked Sendable {
     }
 
     /// Loads and warms the model on its queue when it's installed and not loaded yet.
-    func prepare() {
-        guard injectedScorer == nil, isInstalled else { return }
+    /// `completion` (on that queue) says whether this call's load succeeded; it isn't called
+    /// when no load starts (already loaded, already loading, or not installed).
+    @discardableResult
+    func prepare(completion: (@Sendable (Bool) -> Void)? = nil) -> Bool {
+        guard injectedScorer == nil, isInstalled else { return false }
         stateLock.lock()
         let start = loaded == nil && !loading
         if start { loading = true }
         stateLock.unlock()
-        guard start else { return }
+        guard start else { return false }
         queue.async {
-            _ = try? self.loadedOnQueue()
+            let ok = (try? self.loadedOnQueue()) != nil
             self.stateLock.lock()
             self.loading = false
             self.stateLock.unlock()
+            completion?(ok)
         }
+        return true
     }
 
     func unload() {

@@ -69,7 +69,7 @@ final class PhoneDictationSessionService: ObservableObject {
     private var expiryTimer: Timer?
     private var interruptionObserver: NSObjectProtocol?
     private var configurationObserver: NSObjectProtocol?
-    private var activeJob: (id: String, style: DictationStyle, document: UUID?)?
+    private var activeJob: (id: String, style: DictationStyle, document: UUID?, blocksCleanup: Bool)?
     private var recordingStartedAt: Date?
     private var transcription: Task<Void, Never>?
     /// The last queued keyboard command handled (`KeyboardBridge.commands(after:)`).
@@ -198,7 +198,7 @@ final class PhoneDictationSessionService: ObservableObject {
                     return
                 }
                 guard await self.startWarmSession(keepWarm: true, jobID: jobID) else { return }
-                self.begin(jobID: jobID, style: style, document: intent.document)
+                self.begin(jobID: jobID, style: style, document: intent.document, blocksCleanup: intent.blocksCleanup)
             }
         }
     }
@@ -610,7 +610,7 @@ final class PhoneDictationSessionService: ObservableObject {
             } else {
                 guard await startWarmSession(keepWarm: false, jobID: command.jobID) else { return }
             }
-            begin(jobID: command.jobID, style: command.style, document: command.document)
+            begin(jobID: command.jobID, style: command.style, document: command.document, blocksCleanup: command.blocksCleanup)
         case .stop:
             guard activeJob?.id == command.jobID else { return }
             finish()
@@ -624,7 +624,7 @@ final class PhoneDictationSessionService: ObservableObject {
         }
     }
 
-    private func begin(jobID: String, style: DictationStyle, document: UUID?) {
+    private func begin(jobID: String, style: DictationStyle, document: UUID?, blocksCleanup: Bool = false) {
         switch WarmDictationPolicy.startDecision(activeJobID: activeJob?.id, requestedJobID: jobID, isTranscribing: state == .transcribing) {
         case .alreadyRunning:
             return
@@ -650,9 +650,11 @@ final class PhoneDictationSessionService: ObservableObject {
             fail("Couldn't record the dictation", jobID: jobID)
             return
         }
-        activeJob = (jobID, style, document)
+        activeJob = (jobID, style, document, blocksCleanup)
         recordingStartedAt = Date()
         state = .recording
+        // Fast Local loads while the user speaks (a no-op once loaded, or on another tier).
+        if !blocksCleanup { PhoneDictationCleanup.prepareLocalTaggerIfSelected() }
         lastMessage = nil
         extendExpiry(keepWarm: preferences.warmDuration.seconds != nil)
         publishSnapshot(signal: true)
@@ -719,7 +721,8 @@ final class PhoneDictationSessionService: ObservableObject {
                 guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
                 // Opt-in text-only cleanup, here in the host app only; any failure keeps the
                 // formatter's text.
-                if let text = formatted, !text.isEmpty, cleanupTier != .rulesOnly {
+                // Never in a field that keeps dictation as heard (logins, URLs, search, terminals).
+                if let text = formatted, !text.isEmpty, cleanupTier != .rulesOnly, !job.blocksCleanup {
                     let cleaned = await PhoneDictationCleanup.clean(
                         text,
                         style: job.style,
@@ -1079,6 +1082,87 @@ private final class AudioSessionGeneration: @unchecked Sendable {
 
 // MARK: - Opt-in warm-session cleanup (host app only)
 
+/// Fast Local's model on this iPhone: the app downloads it on demand (30 MB, SHA-256 pinned)
+/// into the App Group, where its warm session and the keyboard load it.
+@MainActor
+final class PhoneCleanupTaggerInstaller: ObservableObject {
+    enum Status: Equatable {
+        case unavailable
+        case notInstalled
+        case downloading(Double)
+        case preparing
+        case ready
+        case failed(String)
+    }
+
+    static let shared = PhoneCleanupTaggerInstaller()
+
+    @Published private(set) var status: Status
+    private var task: Task<Void, Never>?
+
+    private init() {
+        guard let root = SharedSpeechModels.cleanupTaggerRoot else {
+            status = .unavailable
+            return
+        }
+        status = CleanupTaggerModel.isInstalled(root: root) ? .ready : .notInstalled
+    }
+
+    var statusText: String {
+        switch status {
+        case .unavailable: "Needs the App Group (a signed build)"
+        case .notInstalled: "Not downloaded (30 MB)"
+        case .downloading(let share): "Downloading… \(Int((share * 100).rounded()))%"
+        case .preparing: "Preparing the model…"
+        case .ready: "Ready (On-Device)"
+        case .failed(let message): message
+        }
+    }
+
+    /// Starts (or retries) the download; a no-op while one runs or once installed.
+    func install() {
+        guard task == nil, let root = SharedSpeechModels.cleanupTaggerRoot else { return }
+        if CleanupTaggerModel.isInstalled(root: root) {
+            status = .ready
+            return
+        }
+        status = .downloading(0)
+        task = Task { [weak self] in
+            do {
+                try await CleanupTaggerModel.install(
+                    root: root,
+                    progress: { share in
+                        Task { @MainActor in
+                            if case .downloading = self?.status { self?.status = .downloading(share) }
+                        }
+                    },
+                    preparing: { Task { @MainActor in self?.status = .preparing } }
+                )
+                // A fresh install gets a fresh start in the keyboard.
+                SharedSpeechModels.cleanupTaggerLoadGuard()?.forget()
+                self?.status = .ready
+                PhoneDictationCleanup.prepareLocalTaggerIfSelected()
+            } catch is CancellationError {
+                self?.status = .notInstalled
+            } catch {
+                self?.status = .failed(error.localizedDescription)
+            }
+            self?.task = nil
+        }
+    }
+
+    /// Deletes the model; Fast Local keeps the formatter's text until it's back.
+    func remove() {
+        task?.cancel()
+        task = nil
+        SharedSpeechModels.cleanupTagger.unload()
+        if let root = SharedSpeechModels.cleanupTaggerRoot {
+            CleanupTaggerModel.remove(root: root)
+        }
+        status = SharedSpeechModels.cleanupTaggerRoot == nil ? .unavailable : .notInstalled
+    }
+}
+
 /// Opt-in cleanup for iPhone warm-session dictation: on-device Apple Foundation Models
 /// (`SystemLanguageModel.default`, which runs out of process) or text-only BYOK Cloud AI
 /// (Google Gemini, Anthropic Claude, or OpenAI).
@@ -1094,8 +1178,14 @@ private final class AudioSessionGeneration: @unchecked Sendable {
 /// third-party keyboard in secure fields and tells it nothing about the host app, so the opt-in
 /// covers every app the keyboard types into.
 enum PhoneDictationCleanup {
+    /// Loads Fast Local's model ahead of a dictation when it's the tier (a no-op once loaded).
+    static func prepareLocalTaggerIfSelected() {
+        guard tier == .localTagger else { return }
+        SharedSpeechModels.cleanupTagger.prepare()
+    }
+
     /// Tiers the iPhone offers (no local LLM endpoint).
-    static let supportedTiers: [DictationCleanupTier] = [.rulesOnly, .foundationModels, .anthropicCloud]
+    static let supportedTiers: [DictationCleanupTier] = [.rulesOnly, .localTagger, .foundationModels, .anthropicCloud]
 
     private static let tierKey = "AfterwordPhoneDictationCleanupTier"
     private static let cloudConfigKey = "AfterwordPhoneDictationCloudCleanup"
@@ -1196,6 +1286,12 @@ enum PhoneDictationCleanup {
         switch tier {
         case .rulesOnly, .localLLM:
             return nil
+        case .localTagger:
+            // Fails open (keeps the formatter's text) until the model is downloaded and loaded.
+            let tagger = SharedSpeechModels.cleanupTagger
+            guard tagger.isInstalled else { return nil }
+            tagger.prepare()
+            return (CleanupTaggerStage(tagger: tagger), CleanupTaggerStage.deadline)
         case .automatic, .foundationModels:
             guard foundationModelsAvailability().available else { return nil }
             // The on-device model's first token can take a moment after a cold start.

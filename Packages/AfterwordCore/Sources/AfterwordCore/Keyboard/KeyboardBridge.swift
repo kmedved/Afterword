@@ -107,10 +107,13 @@ public final class KeyboardBridge: @unchecked Sendable {
         jobID: String,
         style: DictationStyle? = nil,
         sentAt: TimeInterval = Date().timeIntervalSince1970,
-        document: UUID? = nil
+        document: UUID? = nil,
+        blocksCleanup: Bool = false
     ) -> KeyboardCommand {
         let style = style ?? preferences.style
-        let command = KeyboardCommand(kind: kind, jobID: jobID, style: style, sentAt: sentAt, document: document)
+        let command = KeyboardCommand(
+            kind: kind, jobID: jobID, style: style, sentAt: sentAt, document: document, blocksCleanup: blocksCleanup
+        )
         withExclusiveAccess(onLockFailure: { () }) {
             var queue = unlockedCommandQueue()
             queue.append(command)

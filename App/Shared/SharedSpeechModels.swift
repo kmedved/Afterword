@@ -28,6 +28,21 @@ enum SharedSpeechModels {
         modelsRoot?.appendingPathComponent(CohereNanoModelStore.folderName, isDirectory: true)
     }
 
+    /// Fast Local's cleanup model: `models/cleanup-v3` (`CleanupTaggerModel`). Only the app
+    /// downloads it; the app's warm session and the keyboard load it.
+    static var cleanupTaggerRoot: URL? { modelsRoot }
+
+    /// This process's one Fast Local tagger (thread-safe); it lets the model go under memory
+    /// pressure.
+    static let cleanupTagger = CleanupTagger(modelRoot: modelsRoot)
+
+    /// The keyboard's crash-loop guard for loading the Fast Local model (`KeyboardTaggerCleanup`).
+    static func cleanupTaggerLoadGuard() -> KeyboardModelLoadGuard? {
+        KeyboardBridge.appGroupIdentifier()
+            .flatMap { UserDefaults(suiteName: $0) }
+            .map { KeyboardModelLoadGuard(model: "keyboardCleanupTagger", defaults: $0) }
+    }
+
     /// The keyboard's crash-loop guard for loading Parakeet `variant` (`KeyboardParakeet`), kept
     /// in the App Group's defaults so the app can forget it when it downloads the model again.
     static func parakeetLoadGuard(variant: String) -> KeyboardModelLoadGuard? {

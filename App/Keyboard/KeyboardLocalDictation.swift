@@ -201,6 +201,9 @@ final class KeyboardLocalDictation {
         if !isSearchOrURLField, style != .verbatim, prefs.hostCleanupTier.usesFoundationModels {
             KeyboardFoundationCleanup.prewarm(style: style, preferences: prefs)
         }
+        if !isSearchOrURLField, style != .verbatim, prefs.hostCleanupTier == .localTagger {
+            KeyboardTaggerCleanup.prewarm(typingState: typingModelState())
+        }
         return true
     }
 
@@ -726,6 +729,7 @@ final class KeyboardLocalDictation {
             var finalText = formatted
             let cleanupTier = preferences.hostCleanupTier
             let wantsInKeyboardCleanup = cleanupTier.usesFoundationModels || cleanupTier == .anthropicCloud
+                || cleanupTier == .localTagger
             if !formatted.isEmpty, wantsInKeyboardCleanup {
                 let shownNow = await MainActor.run { context.isKeyboardShown() }
                 if retry {
@@ -735,6 +739,20 @@ final class KeyboardLocalDictation {
                     // Keyboard already hid: persist held text immediately instead of risking suspension.
                     trace.cleanup = "skipped"
                     trace.cleanupReason = "hidden"
+                } else if cleanupTier == .localTagger {
+                    let cleaned = await KeyboardTaggerCleanup.clean(
+                        formatted,
+                        style: record.style,
+                        preferences: preferences,
+                        isSearchOrURLField: context.isSearchOrURLField,
+                        typingState: context.typingState
+                    )
+                    finalText = cleaned.text
+                    trace.cleanup = cleaned.status
+                    trace.cleanupEngine = "fast-local"
+                    trace.cleanupMs = cleaned.milliseconds
+                    trace.cleanupCold = cleaned.wasCold
+                    trace.cleanupReason = cleaned.reason
                 } else if cleanupTier == .anthropicCloud {
                     let cleaned = await KeyboardCloudCleanup.clean(
                         formatted,
@@ -961,6 +979,123 @@ struct KeyboardTranscriptionContext: Sendable {
         self.isSearchOrURLField = isSearchOrURLField
         self.fieldTraits = fieldTraits
         self.isKeyboardShown = isKeyboardShown
+    }
+}
+
+/// Fast Local inside the keyboard: Hex's `CleanupTaggerV3.1` (`CleanupTagger`), on iPhones with
+/// 8 GB of memory or more only. Its model (about 36 MB loaded) loads while the user speaks, never
+/// beside another Core ML load (Cohere Nano, Parakeet or the typing model), never without
+/// `loadHeadroom` free, and never again once two loads in a row ended the keyboard
+/// (`KeyboardModelLoadGuard`). A dictation never waits for it: until it's loaded, the formatter's
+/// text goes in. A memory warning lets it go.
+@MainActor
+enum KeyboardTaggerCleanup {
+    /// 8 GB iPhones report a little under 8 GB of physical memory.
+    static let minimumPhysicalMemory: UInt64 = 7_000_000_000
+    /// Free memory a load needs before it starts (the model adds about 36 MB).
+    static let loadHeadroom: UInt64 = 96 << 20
+    /// Free memory a run needs.
+    static let runHeadroom: UInt64 = 32 << 20
+
+    private static var notedLaunch = false
+
+    static var tagger: CleanupTagger { SharedSpeechModels.cleanupTagger }
+
+    static var isEligibleDevice: Bool {
+        ProcessInfo.processInfo.physicalMemory >= minimumPhysicalMemory
+    }
+
+    /// Why the model can't load now, or nil when it may (or already has).
+    static func loadBlocker(typingState: String) -> String? {
+        guard isEligibleDevice else { return "device_memory" }
+        guard tagger.isInstalled else { return "not_installed" }
+        if tagger.isLoaded { return nil }
+        if tagger.isLoading { return "loading" }
+        if SharedSpeechModels.cleanupTaggerLoadGuard()?.isSetAside == true { return "set_aside" }
+        if KeyboardCohereNano.shared.isLoading || KeyboardParakeet.shared.isLoading || typingState == "loading" {
+            return "other_model_loading"
+        }
+        let available = KeyboardLocalDictation.memoryHeadroom
+        if !(KeyboardLocalDictation.allowsZeroHeadroom && available == 0), available < loadHeadroom {
+            return "low_memory"
+        }
+        return nil
+    }
+
+    /// Starts loading the model when nothing stands in the way (the dictation's start).
+    static func prewarm(typingState: String) {
+        let loads = SharedSpeechModels.cleanupTaggerLoadGuard()
+        if !notedLaunch {
+            notedLaunch = true
+            loads?.noteLaunch()
+        }
+        guard !tagger.isLoaded, loadBlocker(typingState: typingState) == nil else { return }
+        loads?.begin()
+        let started = ContinuousClock.now
+        let didStart = tagger.prepare { loaded in
+            let elapsed = started.duration(to: .now).components
+            let ms = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
+            Task { @MainActor in
+                SharedSpeechModels.cleanupTaggerLoadGuard()?.end(loaded: loaded)
+                KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("cleanup model:", [
+                    ("result", loaded ? "loaded" : "failed"),
+                    ("ms", String(ms)),
+                ] + KeyboardParakeet.memory().fields))
+            }
+        }
+        if !didStart { loads?.end(loaded: false) }
+    }
+
+    static func handleMemoryWarning() {
+        tagger.unload()
+    }
+
+    static func clean(
+        _ formatted: String,
+        style: DictationStyle,
+        preferences: KeyboardPreferences,
+        isSearchOrURLField: Bool,
+        typingState: String
+    ) async -> KeyboardFoundationCleanup.Outcome {
+        if DictationCleanupSkipPolicy.shouldSkipLLM(
+            text: formatted,
+            style: style,
+            isSecure: false,
+            isSearchOrURLField: isSearchOrURLField
+        ) {
+            let reason = isSearchOrURLField ? "search_or_url_field" : (style == .verbatim ? "verbatim" : "short_clean")
+            return .init(text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: reason)
+        }
+        guard isEligibleDevice else {
+            return .init(text: formatted, status: "unavailable", milliseconds: 0, wasCold: nil, reason: "device_memory")
+        }
+        guard tagger.isInstalled else {
+            return .init(text: formatted, status: "unavailable", milliseconds: 0, wasCold: nil, reason: "not_installed")
+        }
+        guard tagger.isLoaded else {
+            let blocker = loadBlocker(typingState: typingState)
+            prewarm(typingState: typingState)
+            return .init(text: formatted, status: "skipped", milliseconds: 0, wasCold: true, reason: blocker ?? "loading")
+        }
+        let available = KeyboardLocalDictation.memoryHeadroom
+        if !(KeyboardLocalDictation.allowsZeroHeadroom && available == 0), available < runHeadroom {
+            return .init(text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: "low_memory")
+        }
+        let started = ContinuousClock.now
+        let cleaned = await tagger.cleanIfLoaded(
+            formatted,
+            casual: style == .casual,
+            protectedTerms: preferences.vocabulary.recognitionHints,
+            budget: 0.2
+        )
+        let elapsed = started.duration(to: .now).components
+        let ms = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
+        guard let cleaned else {
+            return .init(text: formatted, status: "failed", milliseconds: ms, wasCold: false, reason: "tagger")
+        }
+        return KeyboardFoundationCleanup.acceptAndRestore(
+            cleaned, formatted: formatted, style: style, preferences: preferences, ms: ms, wasCold: false
+        )
     }
 }
 

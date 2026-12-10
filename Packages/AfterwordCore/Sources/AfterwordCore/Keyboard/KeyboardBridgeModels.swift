@@ -102,6 +102,9 @@ public struct KeyboardCommand: Codable, Equatable, Sendable {
     public let sentAt: TimeInterval
     /// The field the dictation started in, carried to its result.
     public let document: UUID?
+    /// The field leaves dictation as heard (`KeyboardFieldPolicy.blocksTextCleanup`: logins,
+    /// URLs, search boxes, number pads, terminals), so the app runs no cleanup tier on it.
+    public let blocksCleanup: Bool
 
     public init(
         id: String = UUID().uuidString,
@@ -109,7 +112,8 @@ public struct KeyboardCommand: Codable, Equatable, Sendable {
         jobID: String,
         style: DictationStyle = .polished,
         sentAt: TimeInterval = Date().timeIntervalSince1970,
-        document: UUID? = nil
+        document: UUID? = nil,
+        blocksCleanup: Bool = false
     ) {
         self.id = id
         self.kind = kind
@@ -117,6 +121,23 @@ public struct KeyboardCommand: Codable, Equatable, Sendable {
         self.style = style
         self.sentAt = sentAt
         self.document = document
+        self.blocksCleanup = blocksCleanup
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, jobID, style, sentAt, document, blocksCleanup
+    }
+
+    /// Tolerant: a command written before `blocksCleanup` existed reads as false.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        kind = try container.decode(KeyboardCommandKind.self, forKey: .kind)
+        jobID = try container.decode(String.self, forKey: .jobID)
+        style = try container.decode(DictationStyle.self, forKey: .style)
+        sentAt = try container.decode(TimeInterval.self, forKey: .sentAt)
+        document = try container.decodeIfPresent(UUID.self, forKey: .document)
+        blocksCleanup = (try? container.decodeIfPresent(Bool.self, forKey: .blocksCleanup)) ?? false
     }
 
     /// Commands older than this are ignored by the app (it was suspended when it was sent).
@@ -336,12 +357,35 @@ public struct KeyboardHandoffIntent: Codable, Equatable, Sendable {
     public let createdAt: TimeInterval
     /// The field the keyboard was in when it opened the link.
     public let document: UUID?
+    /// That field leaves dictation as heard (`KeyboardCommand.blocksCleanup`).
+    public let blocksCleanup: Bool
 
-    public init(id: String, kind: Kind, createdAt: TimeInterval = Date().timeIntervalSince1970, document: UUID?) {
+    public init(
+        id: String,
+        kind: Kind,
+        createdAt: TimeInterval = Date().timeIntervalSince1970,
+        document: UUID?,
+        blocksCleanup: Bool = false
+    ) {
         self.id = id
         self.kind = kind
         self.createdAt = createdAt
         self.document = document
+        self.blocksCleanup = blocksCleanup
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, createdAt, document, blocksCleanup
+    }
+
+    /// Tolerant: an intent written before `blocksCleanup` existed reads as false.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        kind = try container.decode(Kind.self, forKey: .kind)
+        createdAt = try container.decode(TimeInterval.self, forKey: .createdAt)
+        document = try container.decodeIfPresent(UUID.self, forKey: .document)
+        blocksCleanup = (try? container.decodeIfPresent(Bool.self, forKey: .blocksCleanup)) ?? false
     }
 
     /// A handoff older than this is refused (the app took too long to open, or it is a replay).

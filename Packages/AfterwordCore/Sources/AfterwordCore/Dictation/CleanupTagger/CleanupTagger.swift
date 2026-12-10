@@ -56,8 +56,12 @@ public final class CleanupTagger: @unchecked Sendable {
     public var isLoading: Bool { engine?.isLoading ?? false }
 
     /// Starts loading the installed model off the caller's thread; a no-op when it's loaded,
-    /// loading, or not installed.
-    public func prepare() { engine?.prepare() }
+    /// loading, or not installed. Returns whether a load started; `completion` then says whether
+    /// it succeeded (the keyboard's crash-loop guard brackets the load with it).
+    @discardableResult
+    public func prepare(completion: (@Sendable (Bool) -> Void)? = nil) -> Bool {
+        engine?.prepare(completion: completion) ?? false
+    }
 
     /// Lets the model go (memory pressure also does this on its own).
     public func unload() { engine?.unload() }

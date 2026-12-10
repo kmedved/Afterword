@@ -284,6 +284,7 @@ final class KeyboardViewController: UIInputViewController {
         localDictation?.handleMemoryWarning()
         KeyboardParakeet.shared.handleMemoryWarning()
         KeyboardCohereNano.shared.handleMemoryWarning()
+        KeyboardTaggerCleanup.handleMemoryWarning()
         KeyboardDiagnostics.log.warning("memory warning \(KeyboardParakeet.memory())")
     }
 
@@ -822,7 +823,10 @@ final class KeyboardViewController: UIInputViewController {
         warmJobID = job
         warmJobSentAt = Date().timeIntervalSince1970
         warmJobDocument = currentDocument
-        bridge.send(.start, jobID: job, style: model.style, sentAt: warmJobSentAt, document: warmJobDocument)
+        bridge.send(
+            .start, jobID: job, style: model.style, sentAt: warmJobSentAt, document: warmJobDocument,
+            blocksCleanup: isSearchOrURLTarget
+        )
         KeyboardBridgeSignal.command.post()
         setPhase(.starting)
         schedulePoll()
@@ -840,7 +844,9 @@ final class KeyboardViewController: UIInputViewController {
         let now = Date().timeIntervalSince1970
         let document = currentDocument
         guard bridge.registerHandoff(
-            KeyboardHandoffIntent(id: job, kind: .startRecording, createdAt: now, document: document),
+            KeyboardHandoffIntent(
+                id: job, kind: .startRecording, createdAt: now, document: document, blocksCleanup: isSearchOrURLTarget
+            ),
             at: Date(timeIntervalSince1970: now)
         ) else {
             showFailure("Open Afterword to dictate")

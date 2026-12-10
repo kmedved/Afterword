@@ -102,6 +102,7 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
     @State private var livePreview = KeyboardLivePreviewSetting.isEnabled
     @State private var warmCleanupTier = PhoneDictationCleanup.tier
+    @ObservedObject private var fastLocal = PhoneCleanupTaggerInstaller.shared
     @State private var warmCloudModel = PhoneDictationCleanup.cloudConfig.model
     @State private var cloudKeyDraft = ""
     @State private var configuredCloudProviders = PhoneKeychainStore.configuredProviders()
@@ -442,6 +443,7 @@ struct iPhoneKeyboardSettingsView: View {
         let fmStatus = PhoneDictationCleanup.foundationModelsAvailability()
         Picker("Text Cleanup", selection: $warmCleanupTier) {
             Text("Rules Only (Fastest)").tag(DictationCleanupTier.rulesOnly)
+            Text("Fast Local (On-Device · ~3 ms)").tag(DictationCleanupTier.localTagger)
             Text("Apple Foundation Models (On-Device)").tag(DictationCleanupTier.foundationModels)
             Text("Cloud AI (Text-Only BYOK)").tag(DictationCleanupTier.anthropicCloud)
         }
@@ -469,6 +471,30 @@ struct iPhoneKeyboardSettingsView: View {
         .onChange(of: warmCleanupTier) { _, newValue in
             PhoneDictationCleanup.tier = newValue
             model.update { $0.hostCleanupTier = newValue }
+            if newValue == .localTagger {
+                fastLocal.install()
+                PhoneDictationCleanup.prepareLocalTaggerIfSelected()
+            }
+        }
+        if warmCleanupTier == .localTagger {
+            LabeledContent("Fast Local Model") {
+                HStack(spacing: 8) {
+                    Text(fastLocal.statusText)
+                    switch fastLocal.status {
+                    case .notInstalled, .failed:
+                        Button(fastLocal.status == .notInstalled ? "Download" : "Retry") { fastLocal.install() }
+                            .buttonStyle(.borderless)
+                    case .downloading, .preparing:
+                        ProgressView()
+                    case .ready, .unavailable:
+                        EmptyView()
+                    }
+                }
+            }
+            .font(.footnote)
+            Text("Removes ums, stutters and simple self-corrections (\u{201C}Tuesday, actually Wednesday\u{201D}) in a few milliseconds, and never adds a word you didn't say. Runs in Afterword and, on iPhones with 8 GB of memory or more, inside the keyboard; never in login, URL, search or number fields. A one-time 30 MB download; until it's ready, dictation uses Rules Only.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
         if warmCleanupTier.usesFoundationModels {
             LabeledContent("Apple Intelligence", value: fmStatus.label)

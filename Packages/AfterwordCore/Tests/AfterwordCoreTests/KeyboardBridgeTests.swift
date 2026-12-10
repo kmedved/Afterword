@@ -11,6 +11,22 @@ private func makeBridge() throws -> (KeyboardBridge, URL) {
 
 @Suite("Keyboard Bridge App Group Persistence")
 struct KeyboardBridgeTests {
+    @Test("A field that blocks cleanup is carried to the app's warm session, and older messages read as not blocked")
+    func blocksCleanupTravelsWithTheJob() throws {
+        let command = KeyboardCommand(kind: .start, jobID: "J", style: .clean, sentAt: 1, document: nil, blocksCleanup: true)
+        let decoded = try JSONDecoder().decode(KeyboardCommand.self, from: JSONEncoder().encode(command))
+        #expect(decoded == command)
+        #expect(decoded.blocksCleanup)
+        let older = #"{"id":"A","kind":"start","jobID":"J","style":"clean","sentAt":1}"#
+        #expect(try JSONDecoder().decode(KeyboardCommand.self, from: Data(older.utf8)).blocksCleanup == false)
+
+        let intent = KeyboardHandoffIntent(id: "J", kind: .startRecording, createdAt: 1, document: nil, blocksCleanup: true)
+        let roundTripped = try JSONDecoder().decode(KeyboardHandoffIntent.self, from: JSONEncoder().encode(intent))
+        #expect(roundTripped == intent)
+        let olderIntent = #"{"id":"J","kind":"startRecording","createdAt":1}"#
+        #expect(try JSONDecoder().decode(KeyboardHandoffIntent.self, from: Data(olderIntent.utf8)).blocksCleanup == false)
+    }
+
     @Test("An empty bridge reads defaults: offline snapshot, default preferences, nothing pending")
     func defaults() throws {
         let (bridge, directory) = try makeBridge()
