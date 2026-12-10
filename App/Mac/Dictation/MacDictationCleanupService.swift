@@ -255,14 +255,18 @@ enum MacDictationCleanupFactory {
         targetBundleID: String?,
         targetWindowTitle: String? = nil,
         isSecure: Bool,
-        hasSelectionForEdit: Bool
+        hasSelectionForEdit: Bool,
+        hasConfiguredCloudKey: Bool? = nil
     ) -> Resolution {
         guard !isSecure else {
             return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
         }
+        let hasCloudKey = hasConfiguredCloudKey
+            ?? MacKeychainStore.hasAPIKey(for: preferences.cloudCleanup.model.provider)
         var tier = preferences.resolvedCleanupTier(
             forBundleID: targetBundleID,
-            windowTitle: targetWindowTitle
+            windowTitle: targetWindowTitle,
+            hasConfiguredCloudKey: hasCloudKey
         )
         // Select-to-Rewrite Edit Mode requires an LLM stage; if the user is on `.rulesOnly` and
         // selects text with Edit Mode on, automatically use on-device Apple Foundation Models if

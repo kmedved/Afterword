@@ -532,7 +532,10 @@ struct MacDictationSettingsView: View {
                 let options = Self.optionsDescription(
                     profile,
                     resolvedCleanup: preferences.cleanupTier == .automatic || profile.cleanupTier != nil
-                        ? preferences.resolvedCleanupTier(forBundleID: bundleID)
+                        ? preferences.resolvedCleanupTier(
+                            forBundleID: bundleID,
+                            hasConfiguredCloudKey: controller.hasSelectedCloudAPIKey
+                        )
                         : nil
                 )
                 if !options.isEmpty {
@@ -592,9 +595,17 @@ struct MacDictationSettingsView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
+                if preferences.cleanupTier == .automatic {
+                    Toggle(
+                        "Use Cloud AI (BYOK) in Chat & Mail",
+                        isOn: $controller.preferences.cloudCleanup.useCloudInAutomatic
+                    )
+                }
                 caption(
                     preferences.cleanupTier == .automatic
-                        ? "Runs on-device Apple Foundation Models only in allowlisted chat, mail, and notes apps (Messages, WhatsApp, Slack, Discord, Telegram, Mail, Notes, Pages, Obsidian); coding tools, terminals, remote viewers, and all other apps stay on instant Rules Only."
+                        ? (preferences.cloudCleanup.useCloudInAutomatic
+                            ? "Uses BYOK Cloud AI (text-only) in allowlisted chat, mail, and notes apps (Messages, WhatsApp, Slack, Discord, Telegram, Mail, Notes, Pages, Obsidian), while keeping coding tools, terminals, remote viewers, and all other apps on instant Rules Only."
+                            : "Runs on-device Apple Foundation Models only in allowlisted chat, mail, and notes apps (Messages, WhatsApp, Slack, Discord, Telegram, Mail, Notes, Pages, Obsidian); coding tools, terminals, remote viewers, and all other apps stay on instant Rules Only.")
                         : "Runs on-device Apple Foundation Models in every non-secure app to strip fillers, resolve self-corrections, and fix context-obvious mishearings. Audio and text stay on your Mac."
                 )
             }
@@ -607,7 +618,8 @@ struct MacDictationSettingsView: View {
                 caption("Loopback-only by default (127.0.0.1 / localhost) so text stays on your Mac.")
             }
 
-            if preferences.cleanupTier == .anthropicCloud {
+            if preferences.cleanupTier == .anthropicCloud
+                || (preferences.cleanupTier == .automatic && preferences.cloudCleanup.useCloudInAutomatic) {
                 let selectedProvider = preferences.cloudCleanup.model.provider
                 let hasKey = controller.hasSelectedCloudAPIKey
                 Picker("Cloud Model", selection: $controller.preferences.cloudCleanup.model) {
@@ -617,6 +629,17 @@ struct MacDictationSettingsView: View {
                 }
                 .onChange(of: preferences.cloudCleanup.model.provider) { _, _ in
                     apiKeyInput = ""
+                }
+                if let missingWarning = controller.missingCloudKeyWarning {
+                    warning(missingWarning)
+                    if let configuredFallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
+                        controller.configuredCloudProviders.contains($0)
+                    }) {
+                        Button("Switch to \(configuredFallback.defaultModel.displayName)") {
+                            controller.preferences.cloudCleanup.model = configuredFallback.defaultModel
+                        }
+                        .controlSize(.small)
+                    }
                 }
                 HStack(spacing: 8) {
                     SecureField(
@@ -648,7 +671,11 @@ struct MacDictationSettingsView: View {
                     "Send surrounding text around cursor",
                     isOn: $controller.preferences.cloudCleanup.sendSurroundingContext
                 )
-                caption("Text-only opt-in (audio never leaves your Mac). Keys stay in Keychain per provider. Password managers and secure fields are always blocked; offline or refusal falls back to on-device rules.")
+                caption(
+                    preferences.cleanupTier == .anthropicCloud
+                        ? "Applies to every non-denied app. Choose Automatic with \"Use Cloud AI in Chat & Mail\" to keep Terminal, Xcode, T3 Code, and remote viewers on instant Rules Only."
+                        : "Text-only opt-in (audio never leaves your Mac). Keys stay in Keychain per provider. Password managers and secure fields are always blocked; offline or refusal falls back to on-device rules."
+                )
             }
 
             Toggle("Select-to-Rewrite Edit Mode", isOn: $controller.preferences.editModeEnabled)

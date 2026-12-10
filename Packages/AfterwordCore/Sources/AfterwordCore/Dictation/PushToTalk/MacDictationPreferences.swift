@@ -283,13 +283,16 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     /// 2. Explicit user per-app override (`appProfiles.overrides[bundleID]?.cleanupTier`, when
     ///    `perAppProfiles` is on) wins next.
     /// 3. `.automatic` uses an explicit allowlist: ONLY known chat, mail, and notes/writing apps
-    ///    (`DictationAppProfiles.automaticAIAllowlist`) get on-device `.foundationModels`; remote
-    ///    viewers (Darko Viewer, Screen Sharing, Chrome Remote Desktop), coding tools, terminals,
-    ///    browsers, and unknown apps ALWAYS stay on instant `.rulesOnly` even if `perAppProfiles`
-    ///    is off.
+    ///    (`DictationAppProfiles.automaticAIAllowlist`) get AI cleanup—using opt-in BYOK Cloud AI
+    ///    when `cloudCleanup.useCloudInAutomatic` is enabled and `hasConfiguredCloudKey` is true
+    ///    (and the app is not on the privacy deny-list), otherwise on-device `.foundationModels`.
+    ///    Remote viewers (Darko Viewer, Screen Sharing, Chrome Remote Desktop), coding tools,
+    ///    terminals, browsers, and unknown apps ALWAYS stay on instant `.rulesOnly` even if
+    ///    `perAppProfiles` is off.
     public func resolvedCleanupTier(
         forBundleID bundleID: String?,
-        windowTitle: String? = nil
+        windowTitle: String? = nil,
+        hasConfiguredCloudKey: Bool = false
     ) -> DictationCleanupTier {
         let rawTier: DictationCleanupTier
         if let modeTier = activeCustomMode?.cleanupTier {
@@ -306,6 +309,11 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
               !DictationAppProfiles.isRemoteViewer(bundleID: bundleID, windowTitle: windowTitle),
               DictationAppProfiles.automaticAIAllowlist.contains(bundleID) else {
             return .rulesOnly
+        }
+        if cloudCleanup.useCloudInAutomatic,
+           hasConfiguredCloudKey,
+           !DictationPrivacyDenyList.isDenied(bundleID: bundleID, extraDenied: deniedCloudBundleIDs) {
+            return .anthropicCloud
         }
         return .foundationModels
     }

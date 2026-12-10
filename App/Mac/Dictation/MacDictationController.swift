@@ -225,8 +225,45 @@ final class MacDictationController: ObservableObject {
         self.syncedProjectSymbols = synced
         self.projectSymbols = Self.combinedProjectSymbols(local: [], synced: synced)
         self.configuredCloudProviders = MacKeychainStore.configuredProviders()
+        self.reconcileCloudModelIfNeeded()
         self.foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
-        self.isCloudCleanupActive = preferences.effectiveCleanupTier.usesCloud
+        self.isCloudCleanupActive = Self.cloudCleanupCanRun(
+            preferences: preferences,
+            configuredProviders: configuredCloudProviders
+        )
+    }
+
+    static func cloudCleanupCanRun(
+        preferences: MacDictationPreferences,
+        configuredProviders: Set<DictationCloudProvider>
+    ) -> Bool {
+        let tier = preferences.effectiveCleanupTier
+        if tier.usesCloud { return true }
+        return tier == .automatic
+            && preferences.cloudCleanup.useCloudInAutomatic
+            && configuredProviders.contains(preferences.cloudCleanup.model.provider)
+    }
+
+    /// True when the user selected a cloud-capable cleanup tier (`Cloud AI` or `Automatic` with
+    /// BYOK cloud enabled) but has no Keychain API key for the chosen model's provider.
+    var missingCloudKeyWarning: String? {
+        let wantsCloud = preferences.effectiveCleanupTier.usesCloud
+            || (preferences.effectiveCleanupTier == .automatic && preferences.cloudCleanup.useCloudInAutomatic)
+        guard wantsCloud, !hasSelectedCloudAPIKey else { return nil }
+        let provider = preferences.cloudCleanup.model.provider
+        return "No \(provider.displayName) API key saved — cloud cleanup will skip and fall back to Rules Only until a key is saved."
+    }
+
+    /// Migrates an unconfigured cloud model (e.g., legacy `claude-opus-5-5` saved on an existing
+    /// Mac before Gemini became default) when another provider already has a saved API key.
+    private func reconcileCloudModelIfNeeded() {
+        let reconciled = DictationCloudCleanupConfig.reconciledModel(
+            current: preferences.cloudCleanup.model,
+            configuredProviders: configuredCloudProviders
+        )
+        if reconciled != preferences.cloudCleanup.model {
+            preferences.cloudCleanup.model = reconciled
+        }
     }
 
     /// Effective engine and Parakeet variant after resolving `.automatic` against installed models.
@@ -523,8 +560,12 @@ final class MacDictationController: ObservableObject {
             stopHotkey()
         }
         configuredCloudProviders = MacKeychainStore.configuredProviders()
+        reconcileCloudModelIfNeeded()
         foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
-        isCloudCleanupActive = preferences.effectiveCleanupTier.usesCloud
+        isCloudCleanupActive = Self.cloudCleanupCanRun(
+            preferences: preferences,
+            configuredProviders: configuredCloudProviders
+        )
         updateIdlePhase()
     }
 
@@ -534,11 +575,23 @@ final class MacDictationController: ObservableObject {
         let sync = preferences.cloudCleanup.syncKeyInICloudKeychain
         _ = MacKeychainStore.saveAPIKey(key, for: provider, synchronizable: sync)
         configuredCloudProviders = MacKeychainStore.configuredProviders()
+        if preferences.cloudCleanup.model.provider != provider,
+           !configuredCloudProviders.contains(preferences.cloudCleanup.model.provider) {
+            preferences.cloudCleanup.model = provider.defaultModel
+        }
+        isCloudCleanupActive = Self.cloudCleanupCanRun(
+            preferences: preferences,
+            configuredProviders: configuredCloudProviders
+        )
     }
 
     func clearCloudAPIKey(for provider: DictationCloudProvider) {
         MacKeychainStore.deleteAPIKey(for: provider)
         configuredCloudProviders = MacKeychainStore.configuredProviders()
+        isCloudCleanupActive = Self.cloudCleanupCanRun(
+            preferences: preferences,
+            configuredProviders: configuredCloudProviders
+        )
     }
 
     func updateCloudKeychainSync(_ synchronizable: Bool) {
@@ -549,6 +602,7 @@ final class MacDictationController: ObservableObject {
             }
         }
         configuredCloudProviders = MacKeychainStore.configuredProviders()
+        reconcileCloudModelIfNeeded()
     }
 
     func saveAnthropicAPIKey(_ key: String) { saveCloudAPIKey(key, for: .anthropic) }
@@ -1029,7 +1083,8 @@ final class MacDictationController: ObservableObject {
                    resolvedProfile.style != .verbatim,
                    dictation.preferences.resolvedCleanupTier(
                        forBundleID: target.appBundleID,
-                       windowTitle: target.windowTitle
+                       windowTitle: target.windowTitle,
+                       hasConfiguredCloudKey: self.hasSelectedCloudAPIKey
                    ) == .foundationModels {
                     FoundationModelsCleanupStage.prewarm(
                         style: resolvedProfile.style,
@@ -1264,9 +1319,13 @@ final class MacDictationController: ObservableObject {
             targetBundleID: targetBundleID,
             targetWindowTitle: targetWindowTitle,
             isSecure: releaseTarget.isSecure,
-            hasSelectionForEdit: hasSelection
+            hasSelectionForEdit: hasSelection,
+            hasConfiguredCloudKey: hasSelectedCloudAPIKey
         )
-        isCloudCleanupActive = cleanupResolution.usesCloud
+        if cleanupResolution.usesCloud && !hasSelectedCloudAPIKey {
+            log.warning("Cloud cleanup skipped: no \(prefs.cloudCleanup.model.provider.displayName, privacy: .public) API key saved in Keychain")
+        }
+        isCloudCleanupActive = cleanupResolution.usesCloud && hasSelectedCloudAPIKey
         isEditModeActive = hasSelection && cleanupResolution.stage != nil
         let output = await DictationPipeline.process(
             DictationPipeline.Input(
@@ -1285,7 +1344,10 @@ final class MacDictationController: ObservableObject {
             cleanupDeadline: cleanupResolution.deadline
         )
         isEditModeActive = false
-        isCloudCleanupActive = prefs.effectiveCleanupTier.usesCloud
+        isCloudCleanupActive = Self.cloudCleanupCanRun(
+            preferences: prefs,
+            configuredProviders: configuredCloudProviders
+        )
         dictation.timings.formatEnd = ProcessInfo.processInfo.systemUptime
         activeStyle = output.style
 

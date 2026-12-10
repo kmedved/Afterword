@@ -267,6 +267,10 @@ final class KeyboardLocalDictation {
         } else if phase == .starting || phase == .recording {
             checkpoint()
             stop(flushDeadline: Self.hideFlushDeadline)
+        } else if phase == .transcribing {
+            // Abort any in-flight cloud/on-device cleanup wait immediately so the already-transcribed
+            // text settles into `KeyboardHeldDictation` before iOS suspends the disappearing extension.
+            KeyboardFoundationCleanup.DeadlineGate.abortActiveForHide()
         }
     }
 
@@ -1065,7 +1069,7 @@ enum KeyboardFoundationCleanup {
         let ms = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
 
         switch raced {
-        case .some(.success(let raw)):
+        case .value(.success(let raw)):
             hasWarmed.withLock { $0 = true }
             let stripped = stripWrappers(raw)
             return acceptAndRestore(
@@ -1076,10 +1080,12 @@ enum KeyboardFoundationCleanup {
                 ms: ms,
                 wasCold: wasCold
             )
-        case .some(.failure(let error)):
+        case .value(.failure(let error)):
             let ns = error as NSError
             return Outcome(text: formatted, status: "failed", milliseconds: ms, wasCold: wasCold, reason: "\(ns.domain):\(ns.code)")
-        case .none:
+        case .hidden:
+            return Outcome(text: formatted, status: "skipped", milliseconds: ms, wasCold: wasCold, reason: "hidden")
+        case .deadline:
             return Outcome(text: formatted, status: "timedOut", milliseconds: ms, wasCold: wasCold, reason: "deadline")
         }
         #else
@@ -1126,25 +1132,27 @@ enum KeyboardFoundationCleanup {
         instructions: String,
         prompt: String,
         deadline: Duration
-    ) async -> Result<String, any Error>? {
+    ) async -> DeadlineGate.RaceResult {
         let gate = DeadlineGate()
+        let token = DeadlineGate.registerActive(gate)
+        defer { DeadlineGate.unregisterActive(token) }
         let work = Task {
             do {
                 let session = LanguageModelSession(instructions: instructions)
                 let response = try await session.respond(to: prompt, options: GenerationOptions(temperature: 0.1))
-                gate.deliver(.success(response.content))
+                gate.deliver(.value(.success(response.content)))
             } catch {
-                gate.deliver(.failure(error))
+                gate.deliver(.value(.failure(error)))
             }
         }
         let timer = Task {
             try? await Task.sleep(for: deadline)
-            gate.deliver(nil)
+            gate.deliver(.deadline)
         }
         let result = await withTaskCancellationHandler {
             await gate.value()
         } onCancel: {
-            gate.deliver(nil)
+            gate.deliver(.deadline)
         }
         work.cancel()
         timer.cancel()
@@ -1168,16 +1176,43 @@ enum KeyboardFoundationCleanup {
     }
 
     final class DeadlineGate: Sendable {
+        enum RaceResult: Sendable {
+            case value(Result<String, any Error>)
+            case deadline
+            case hidden
+        }
+
         private struct State {
-            var continuation: CheckedContinuation<Result<String, any Error>?, Never>?
+            var continuation: CheckedContinuation<RaceResult, Never>?
             var decided = false
-            var value: Result<String, any Error>?
+            var value: RaceResult = .deadline
+        }
+
+        private static let activeGates = OSAllocatedUnfairLock(initialState: [UUID: DeadlineGate]())
+
+        static func registerActive(_ gate: DeadlineGate) -> UUID {
+            let id = UUID()
+            activeGates.withLockUnchecked { $0[id] = gate }
+            return id
+        }
+
+        static func unregisterActive(_ id: UUID) {
+            activeGates.withLockUnchecked { _ = $0.removeValue(forKey: id) }
+        }
+
+        /// Immediately aborts every in-flight cleanup deadline so `keyboardWillHide()` can settle
+        /// transcribed text into `KeyboardHeldDictation` without waiting for network or XPC timeout.
+        static func abortActiveForHide() {
+            let gates = activeGates.withLockUnchecked { Array($0.values) }
+            for gate in gates {
+                gate.deliver(.hidden)
+            }
         }
 
         private let state = OSAllocatedUnfairLock(initialState: State())
 
-        func deliver(_ value: Result<String, any Error>?) {
-            let continuation: CheckedContinuation<Result<String, any Error>?, Never>? = state.withLockUnchecked { state in
+        func deliver(_ value: RaceResult) {
+            let continuation: CheckedContinuation<RaceResult, Never>? = state.withLockUnchecked { state in
                 guard !state.decided else { return nil }
                 state.decided = true
                 state.value = value
@@ -1187,12 +1222,12 @@ enum KeyboardFoundationCleanup {
             continuation?.resume(returning: value)
         }
 
-        func value() async -> Result<String, any Error>? {
+        func value() async -> RaceResult {
             await withCheckedContinuation { continuation in
-                let decided: (Bool, Result<String, any Error>?) = state.withLockUnchecked { state in
+                let decided: (Bool, RaceResult) = state.withLockUnchecked { state in
                     if state.decided { return (true, state.value) }
                     state.continuation = continuation
-                    return (false, nil)
+                    return (false, .deadline)
                 }
                 if decided.0 { continuation.resume(returning: decided.1) }
             }
@@ -1234,7 +1269,7 @@ enum KeyboardCloudCleanup {
         let model = preferences.hostCloudModel
         guard let apiKey = loadAPIKey(for: model.provider) else {
             return KeyboardFoundationCleanup.Outcome(
-                text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: "missing_key"
+                text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: "missing_key_\(model.provider.rawValue)"
             )
         }
 
@@ -1257,7 +1292,7 @@ enum KeyboardCloudCleanup {
         let ms = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
 
         switch raced {
-        case .some(.success(let raw)):
+        case .value(.success(let raw)):
             let stripped = KeyboardFoundationCleanup.stripWrappers(raw)
             return KeyboardFoundationCleanup.acceptAndRestore(
                 stripped,
@@ -1267,7 +1302,7 @@ enum KeyboardCloudCleanup {
                 ms: ms,
                 wasCold: nil
             )
-        case .some(.failure(let error)):
+        case .value(.failure(let error)):
             let reason: String
             if let cloudErr = error as? AnthropicCleanupError {
                 switch cloudErr {
@@ -1287,7 +1322,11 @@ enum KeyboardCloudCleanup {
             return KeyboardFoundationCleanup.Outcome(
                 text: formatted, status: "failed", milliseconds: ms, wasCold: nil, reason: reason
             )
-        case .none:
+        case .hidden:
+            return KeyboardFoundationCleanup.Outcome(
+                text: formatted, status: "skipped", milliseconds: ms, wasCold: nil, reason: "hidden"
+            )
+        case .deadline:
             return KeyboardFoundationCleanup.Outcome(
                 text: formatted, status: "timedOut", milliseconds: ms, wasCold: nil, reason: "deadline"
             )
@@ -1315,24 +1354,26 @@ enum KeyboardCloudCleanup {
         apiKey: String,
         config: DictationCloudCleanupConfig,
         deadline: Duration
-    ) async -> Result<String, any Error>? {
+    ) async -> KeyboardFoundationCleanup.DeadlineGate.RaceResult {
         let gate = KeyboardFoundationCleanup.DeadlineGate()
+        let token = KeyboardFoundationCleanup.DeadlineGate.registerActive(gate)
+        defer { KeyboardFoundationCleanup.DeadlineGate.unregisterActive(token) }
         let work = Task {
             do {
                 let text = try await client.cleanup(prompt: prompt, apiKey: apiKey, config: config)
-                gate.deliver(.success(text))
+                gate.deliver(.value(.success(text)))
             } catch {
-                gate.deliver(.failure(error))
+                gate.deliver(.value(.failure(error)))
             }
         }
         let timer = Task {
             try? await Task.sleep(for: deadline)
-            gate.deliver(nil)
+            gate.deliver(.deadline)
         }
         let result = await withTaskCancellationHandler {
             await gate.value()
         } onCancel: {
-            gate.deliver(nil)
+            gate.deliver(.deadline)
         }
         work.cancel()
         timer.cancel()

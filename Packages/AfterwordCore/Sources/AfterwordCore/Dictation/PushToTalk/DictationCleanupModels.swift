@@ -18,10 +18,10 @@ public enum DictationCleanupTier: String, Codable, CaseIterable, Sendable, Ident
     public var displayName: String {
         switch self {
         case .rulesOnly: "Rules Only (Fastest · On-Device)"
-        case .automatic: "Automatic (On-Device AI for Chat & Mail)"
+        case .automatic: "Automatic (AI for Chat & Mail · Rules for Code)"
         case .foundationModels: "Apple Foundation Models (All Apps · On-Device)"
         case .localLLM: "Local LLM Endpoint (Loopback)"
-        case .anthropicCloud: "Cloud AI Cleanup (Text-Only BYOK)"
+        case .anthropicCloud: "Cloud AI Cleanup (All Apps · Text-Only BYOK)"
         }
     }
 
@@ -85,6 +85,21 @@ public enum DictationCloudProvider: String, Codable, CaseIterable, Sendable, Ide
         case .openai: "OpenAI API Key (sk-…)"
         }
     }
+
+    /// Recommended default model when a key is saved or auto-reconciled for this provider.
+    public var defaultModel: DictationCloudModel {
+        switch self {
+        case .google: .gemini35FlashLite
+        case .anthropic: .sonnet55
+        case .openai: .gpt61Terra
+        }
+    }
+
+    /// Priority order when migrating an unconfigured legacy cloud model to a provider that already
+    /// has a saved API key in Keychain.
+    public static let preferredReconciliationOrder: [DictationCloudProvider] = [
+        .google, .anthropic, .openai,
+    ]
 }
 
 /// Curated BYOK cloud models for opt-in text-only dictation cleanup across Google, Anthropic,
@@ -223,6 +238,10 @@ public struct DictationCloudCleanupConfig: Codable, Equatable, Sendable {
     public var sendSurroundingContext: Bool
     /// Optional iCloud Keychain sync for BYOK API keys (`kSecAttrSynchronizable`). Off by default.
     public var syncKeyInICloudKeychain: Bool
+    /// Strictly opt-in: when true and `.automatic` cleanup is active with a saved API key, allowlisted
+    /// chat/mail/notes apps use BYOK Cloud AI while coding tools, terminals, and remote viewers stay on
+    /// instant `.rulesOnly`. Defaults to `false` so `.automatic` never touches the network unasked.
+    public var useCloudInAutomatic: Bool
     /// Local OpenAI-compatible endpoint (e.g. MLX Server, Ollama, LM Studio). Loopback-only by default.
     public var localLLMEndpoint: String
     public var localLLMModel: String
@@ -234,6 +253,7 @@ public struct DictationCloudCleanupConfig: Codable, Equatable, Sendable {
         timeoutMs: Int = 2_500,
         sendSurroundingContext: Bool = false,
         syncKeyInICloudKeychain: Bool = false,
+        useCloudInAutomatic: Bool = false,
         localLLMEndpoint: String = "http://127.0.0.1:11434/v1/chat/completions",
         localLLMModel: String = "mlx-community/Qwen2.5-3B-Instruct-4bit",
         allowNonLoopbackLocalLLM: Bool = false
@@ -242,9 +262,28 @@ public struct DictationCloudCleanupConfig: Codable, Equatable, Sendable {
         self.timeoutMs = timeoutMs
         self.sendSurroundingContext = sendSurroundingContext
         self.syncKeyInICloudKeychain = syncKeyInICloudKeychain
+        self.useCloudInAutomatic = useCloudInAutomatic
         self.localLLMEndpoint = localLLMEndpoint
         self.localLLMModel = localLLMModel
         self.allowNonLoopbackLocalLLM = allowNonLoopbackLocalLLM
+    }
+
+    /// Returns the selected model when its provider has a saved API key; otherwise, if another
+    /// provider has a saved key (e.g., an existing Mac had legacy `claude-opus-5-5` saved and the
+    /// user saved/synced a Google key), returns that provider's recommended default model.
+    public static func reconciledModel(
+        current: DictationCloudModel,
+        configuredProviders: Set<DictationCloudProvider>
+    ) -> DictationCloudModel {
+        if configuredProviders.contains(current.provider) {
+            return current
+        }
+        for provider in DictationCloudProvider.preferredReconciliationOrder {
+            if configuredProviders.contains(provider) {
+                return provider.defaultModel
+            }
+        }
+        return current
     }
 
     public var effectiveTimeoutMs: Int {
@@ -262,6 +301,7 @@ public struct DictationCloudCleanupConfig: Codable, Equatable, Sendable {
         case timeoutMs
         case sendSurroundingContext
         case syncKeyInICloudKeychain
+        case useCloudInAutomatic
         case localLLMEndpoint
         case localLLMModel
         case allowNonLoopbackLocalLLM
@@ -275,6 +315,7 @@ public struct DictationCloudCleanupConfig: Codable, Equatable, Sendable {
         self.timeoutMs = ((try? c.decodeIfPresent(Int.self, forKey: .timeoutMs)) ?? nil) ?? defaults.timeoutMs
         self.sendSurroundingContext = ((try? c.decodeIfPresent(Bool.self, forKey: .sendSurroundingContext)) ?? nil) ?? defaults.sendSurroundingContext
         self.syncKeyInICloudKeychain = ((try? c.decodeIfPresent(Bool.self, forKey: .syncKeyInICloudKeychain)) ?? nil) ?? defaults.syncKeyInICloudKeychain
+        self.useCloudInAutomatic = ((try? c.decodeIfPresent(Bool.self, forKey: .useCloudInAutomatic)) ?? nil) ?? defaults.useCloudInAutomatic
         self.localLLMEndpoint = ((try? c.decodeIfPresent(String.self, forKey: .localLLMEndpoint)) ?? nil) ?? defaults.localLLMEndpoint
         self.localLLMModel = ((try? c.decodeIfPresent(String.self, forKey: .localLLMModel)) ?? nil) ?? defaults.localLLMModel
         self.allowNonLoopbackLocalLLM = ((try? c.decodeIfPresent(Bool.self, forKey: .allowNonLoopbackLocalLLM)) ?? nil) ?? defaults.allowNonLoopbackLocalLLM

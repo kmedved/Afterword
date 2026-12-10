@@ -550,4 +550,40 @@ struct Phase4CleanupTests {
         let decodedExplicit = try JSONDecoder().decode(KeyboardPreferences.self, from: explicitJSON)
         #expect(decodedExplicit.hostCloudModel == .sonnet55)
     }
+
+    @Test("Automatic cleanup tier routes allowlisted prose apps to BYOK Cloud only when opted in with a key, while protecting code/terminals/remote viewers")
+    func automaticBYOKCloudAllowlistAndModelReconciliation() throws {
+        var prefs = MacDictationPreferences()
+        prefs.cleanupTier = .automatic
+        prefs.cloudCleanup.useCloudInAutomatic = true
+
+        // Allowlisted chat/mail/notes apps use Cloud when opted in + key present, else Apple FM.
+        #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp", hasConfiguredCloudKey: true) == .anthropicCloud)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.MobileSMS", hasConfiguredCloudKey: true) == .anthropicCloud)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.mail", hasConfiguredCloudKey: true) == .anthropicCloud)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp", hasConfiguredCloudKey: false) == .foundationModels)
+
+        // Coding apps, terminals, remote viewers, and password managers NEVER route to cloud under Automatic.
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.t3tools.t3code", hasConfiguredCloudKey: true) == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Terminal", hasConfiguredCloudKey: true) == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.dt.Xcode", hasConfiguredCloudKey: true) == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.kmedved.darko-display.viewer", hasConfiguredCloudKey: true) == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.google.Chrome", windowTitle: "M5 - Chrome Remote Desktop", hasConfiguredCloudKey: true) == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.1password.1password", hasConfiguredCloudKey: true) == .rulesOnly)
+
+        // With opt-in flag off (default), allowlisted apps stay strictly on-device even if a key exists.
+        prefs.cloudCleanup.useCloudInAutomatic = false
+        #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp", hasConfiguredCloudKey: true) == .foundationModels)
+
+        // Tolerant decode defaults useCloudInAutomatic to false for existing configs.
+        let legacyConfig = try JSONDecoder().decode(DictationCloudCleanupConfig.self, from: Data(#"{"model":"claude-opus-5-5"}"#.utf8))
+        #expect(legacyConfig.model == .opus55)
+        #expect(!legacyConfig.useCloudInAutomatic)
+
+        // Legacy unconfigured model reconciles to a configured provider's recommended default.
+        #expect(DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.google]) == .gemini35FlashLite)
+        #expect(DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.openai]) == .gpt61Terra)
+        #expect(DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.anthropic, .google]) == .opus55)
+        #expect(DictationCloudCleanupConfig.reconciledModel(current: .gemini35FlashLite, configuredProviders: []) == .gemini35FlashLite)
+    }
 }

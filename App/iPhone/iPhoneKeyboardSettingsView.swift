@@ -450,14 +450,21 @@ struct iPhoneKeyboardSettingsView: View {
                PhoneDictationCleanup.supportedTiers.contains(model.preferences.hostCleanupTier) {
                 warmCleanupTier = model.preferences.hostCleanupTier
             }
-            warmCloudModel = model.preferences.hostCloudModel
+            configuredCloudProviders = PhoneKeychainStore.configuredProviders()
+            let reconciled = DictationCloudCleanupConfig.reconciledModel(
+                current: model.preferences.hostCloudModel,
+                configuredProviders: configuredCloudProviders
+            )
+            warmCloudModel = reconciled
+            if reconciled != model.preferences.hostCloudModel {
+                model.update { $0.hostCloudModel = reconciled }
+            }
             var cfg = PhoneDictationCleanup.cloudConfig
-            if cfg.model != warmCloudModel {
-                cfg.model = warmCloudModel
+            if cfg.model != reconciled {
+                cfg.model = reconciled
                 PhoneDictationCleanup.cloudConfig = cfg
             }
             syncCloudKeysInICloud = cfg.syncKeyInICloudKeychain
-            configuredCloudProviders = PhoneKeychainStore.configuredProviders()
         }
         .onChange(of: warmCleanupTier) { _, newValue in
             PhoneDictationCleanup.tier = newValue
@@ -511,6 +518,20 @@ struct iPhoneKeyboardSettingsView: View {
                         configuredCloudProviders = PhoneKeychainStore.configuredProviders()
                     }
                     .disabled(cloudKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                Label(
+                    "No \(selectedProvider.displayName) API key saved — cloud cleanup will fall back to Rules Only until a key is saved.",
+                    systemImage: "exclamationmark.triangle"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+                if let fallbackProvider = DictationCloudProvider.preferredReconciliationOrder.first(where: {
+                    configuredCloudProviders.contains($0)
+                }) {
+                    Button("Switch to \(fallbackProvider.defaultModel.displayName)") {
+                        warmCloudModel = fallbackProvider.defaultModel
+                    }
+                    .font(.footnote)
                 }
             }
             Toggle("Sync API keys via iCloud Keychain", isOn: $syncCloudKeysInICloud)

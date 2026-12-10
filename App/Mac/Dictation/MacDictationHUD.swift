@@ -39,6 +39,15 @@ final class MacDictationHUD {
                     self?.update(phase: phase, showsHUD: showsHUD)
                 }
             }
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.hideTask != nil else { return }
+                    // Dismiss a lingering result pill when switching Spaces so it doesn't follow.
+                    self.hide(duration: 0)
+                }
+            }
             .store(in: &cancellables)
     }
 
@@ -65,9 +74,14 @@ final class MacDictationHUD {
             return
         }
         switch phase {
-        case .listening, .transcribing:
+        case .listening:
             cancelPendingHide()
-            show()
+            // Always re-home to the active monitor when a new dictation starts, even if a prior
+            // result pill is still lingering/fading on another display.
+            show(reposition: true)
+        case .transcribing:
+            cancelPendingHide()
+            show(reposition: false)
         case .inserted:
             show()
             scheduleHide(after: Self.insertedLinger)
@@ -105,14 +119,23 @@ final class MacDictationHUD {
 
     // MARK: Panel
 
-    private func show() {
+    private func show(reposition: Bool = false) {
         guard let panel = panelIfAvailable() else { return }
-        guard !isShowing else { return }
+        if isShowing {
+            if reposition {
+                position(panel)
+                panel.orderFrontRegardless()
+            }
+            return
+        }
         isShowing = true
         generation &+= 1
-        // Reposition only when fully hidden, so a show that overtakes a fade-out doesn't jump.
-        if !panel.isVisible {
+        // Reposition when hidden or starting a fresh dictation, so cross-monitor transitions never
+        // leave the pill stranded on the previous display.
+        if !panel.isVisible || reposition {
             position(panel)
+        }
+        if !panel.isVisible {
             panel.alphaValue = 0
         }
         // Never `makeKey`: the panel must not take focus from the app being dictated into.
