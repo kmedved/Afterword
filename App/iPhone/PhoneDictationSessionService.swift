@@ -1254,7 +1254,12 @@ enum PhoneDictationCleanup {
         switch raced {
         case .some(.success(let text)):
             let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard DictationCleanupGuard.accepts(original: trimmed, candidate: cleaned, style: style).accepted else {
+            guard DictationCleanupGuard.accepts(
+                original: trimmed,
+                candidate: cleaned,
+                style: style,
+                glossaryTerms: vocabulary.cleanedTerms
+            ).accepted else {
                 return Result(text: formatted, outcome: .failed, milliseconds: milliseconds)
             }
             let restored = vocabulary.restoringTermSpellings(in: cleaned)

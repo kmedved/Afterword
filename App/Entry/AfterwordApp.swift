@@ -1798,7 +1798,12 @@ private enum MacEngineVerifier {
             recordingId: prepared.manifest.id, audioURL: audioURL ?? prepared.audioURL, locale: locale
         )
         let elapsed = String(format: "%.3f", Date().timeIntervalSince(start))
-        print("[OK] \(label) (\(elapsed) s, \(transcript.segments.count) segments): \(transcript.plainText)")
+        let validRanges = transcript.segments.allSatisfy { $0.endMs > $0.startMs }
+        let monotonic = zip(transcript.segments, transcript.segments.dropFirst()).allSatisfy { $0.startMs <= $1.startMs }
+        let span = transcript.segments.first.flatMap { first in
+            transcript.segments.last.map { "\(first.startMs)..\($0.endMs)ms" }
+        } ?? "empty"
+        print("[OK] \(label) (\(elapsed) s, \(transcript.segments.count) segments, span \(span), validRanges=\(validRanges), monotonic=\(monotonic)): \(transcript.plainText)")
         fflush(nil)
         return transcript
     }

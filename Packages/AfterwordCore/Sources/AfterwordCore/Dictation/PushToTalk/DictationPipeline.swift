@@ -401,7 +401,12 @@ public enum DictationPipeline {
                     outcome = .failed
                 } else if effectiveSelectedText == nil, style != .verbatim {
                     if input.applyCleanupGuards,
-                       !DictationCleanupGuard.accepts(original: formatted, candidate: trimmed, style: style).accepted {
+                       !DictationCleanupGuard.accepts(
+                           original: formatted,
+                           candidate: trimmed,
+                           style: style,
+                           glossaryTerms: preferences.vocabulary.cleanedTerms
+                       ).accepted {
                         outcome = .failed
                     } else {
                         // An LLM may re-case or "correct" dictionary words, or tack a final period

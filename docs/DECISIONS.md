@@ -376,7 +376,7 @@ Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both;
 
 ## 14. Mac ASR Shootout: Afterword Metal 4 Cohere vs Upstream `cohere-metal`, `nanoattention`, and TheWhisper (2026-12-09)
 
-**Decision:** Keep Afterword's own Metal 4 Cohere engine and take three upstream `cohere-metal` correctness fixes. Upstream's only speed edge is its INT4 decoder. On Nano it clears the bar set before the run (at least 10% faster on short clips at equal accuracy). It isn't ported here, because Nano isn't a Mac dictation default and the gain is 1.5–3.5 ms per clip. On 2B, Afterword is as fast or faster. Don't adopt `nanoattention`. Don't add TheWhisper as an engine.
+**Decision:** Keep Afterword's own Metal 4 Cohere engine and take three upstream `cohere-metal` correctness fixes. Upstream's Nano speed lead (10–16% on 2–15 s clips in FP16 encoder, 16–29% in INT8 `q8q4`) comes from its `.apple10Wide` Nano encoder tiling and native Metal 4 INT8 `gemm_q8` encoder (both Afterword and upstream already use a 4-bit decoder by default). That clears the pre-set Nano speed bar, but isn't ported here because Nano isn't a Mac dictation default and the gain is 1.5–3.5 ms per clip. On 2B (the Studio's default), Afterword is 9–12% faster on 8–30 s clips and within 1.4 ms at 2 s. Don't adopt `nanoattention`. Don't add TheWhisper for push-to-talk (367 ms plain / 1.1 s prompted); hosted Core ML evaluation for batch Whisper is tracked separately below.
 
 **The three fixes:**
 - **Residual tile:** the residual multiplies for clips under about 6.4 s no longer use the 16x32/4 tile, which can add part of the result twice (upstream `0acad39`/`bcd0895`).
@@ -432,8 +432,8 @@ An earlier version of this table mixed hub runs with different warm-ups and GPU 
 |---|---:|---:|---:|---:|
 | Afterword Nano, before / fixed | 10.1 / 10.2 | 14.7 / 14.4 | 21.6 / 21.2 | 38.9 / 39.3 |
 | `cohere-metal` Nano, default (INT4 decoder) | 8.6 | 12.9 | 18.5 | 38.6 |
-| `cohere-metal` Nano, fp16 decoder (`COHERE_METAL_INT4=none`) | 9.9 | 15.6 | 23.4 | 48.9 |
-| `cohere-metal` Nano, 8-bit export | **7.2** | **11.6** | **17.7** | **37.3** |
+| `cohere-metal` Nano, INT8 decoder (`COHERE_METAL_INT4=none`) | 9.9 | 15.6 | 23.4 | 48.9 |
+| `cohere-metal` Nano, 8-bit export (`q8q4`) | **7.2** | **11.6** | **17.7** | **37.3** |
 | `cohere-metal` Nano, 200 MB compact | 8.7 | 13.0 | 19.4 | 39.7 |
 | `nanoattention` Nano Q8 | 10.7 | 15.4 | 22.7 | 45.9 |
 | Afterword 2B, before / fixed | 29.1 / 29.0 | **38.2 / 38.2** | **55.4 / 55.5** | **99.6 / 100.0** |
@@ -441,7 +441,7 @@ An earlier version of this table mixed hub runs with different warm-ups and GPU 
 | `nanoattention` 2B Q8 | 31.8 | 46.4 | 67.5 | 133.8 |
 | TheWhisper turbo (WhisperKit, Neural Engine) | 367 | 461 | 605 | 896 |
 
-The fp16-decoder row comes from a second three-round pass of the fixed Afterword Nano against both upstream Nano decoders. Afterword's numbers repeated within 0.2 ms (10.0 / 14.4 / 21.0 / 39.2), and upstream's default repeated exactly.
+The INT8-decoder row (`COHERE_METAL_INT4=none`) comes from a second three-round pass of the fixed Afterword Nano against both upstream Nano decoders. Afterword's numbers repeated within 0.2 ms (10.0 / 14.4 / 21.0 / 39.2), and upstream's default repeated exactly.
 
 **Findings:**
 - **All Cohere ports transcribe the same.** Every Nano port lands at 3.64–3.72% and every 2B port at exactly 2.99%. The upstream 200 MB compact Nano keeps full-precision accuracy at a quarter of the size. Afterword's recording path splits long audio into windows of 20 s or less, which costs one word per long clip on Nano relative to upstream's 35 s windows (1.18 vs 0.59); 2B shows no difference.
@@ -450,24 +450,56 @@ The fp16-decoder row comes from a second three-round pass of the fixed Afterword
   - Upstream reports that the double add reproduces on an M4, not on M5 chips. The fix is for other Macs.
   - On the idle Studio, the fixed build's warm latency is within 0.4 ms of the baseline's on every clip.
 - **Repeat loops:**
-  - **In real use:** 0 of 61 Studio Cohere 2B dictations and 0 of 12 Cohere recordings had one. The guard is insurance.
-  - **On silence:** the guard's silence gate removed Nano's made-up text on 1 of 3 silence clips.
+  - **In recordings:** 0 of 12 real Cohere recordings had a loop (61 Studio dictation rows inspected earlier were 60 repeats of one soak-test sentence, so not real-use evidence). The guard is insurance.
+  - **On silence:** the guard's silence gate (`-60 dBFS`) removed Nano's made-up text on 1 of 3 silence clips while leaving quiet speech (`-50 dBFS` peak) untouched.
 - **Speed:**
-  - **Nano:** upstream's default is 10–16% faster than Afterword on 2–15 s clips (8.6 vs 10.2 ms at 2 s) and equal at 30 s. Its 8-bit export is 16–29% faster.
-    - With its decoder in fp16, upstream ties or trails Afterword in the same pass (9.9 vs 10.0 ms at 2 s, 48.9 vs 39.2 ms at 30 s), at 3.70% WER. The edge is the INT4 decoder, not the kernels.
+  - **Nano:** upstream's default (FP16 encoder, INT4 decoder) is 10–16% faster than Afterword on 2–15 s clips (8.6 vs 10.2 ms at 2 s) and equal at 30 s. Its 8-bit export (`q8q4`, INT8 encoder + INT4 decoder) is 16–29% faster (7.2 ms at 2 s).
+    - Both Afterword (`CohereMetalEngine.swift:707–736`, `quantize_rows_q4`/`gemv_q4`) and upstream's default already run an INT4 decoder; `COHERE_METAL_INT4=none` runs upstream's INT8 decoder (9.9 vs 10.0 ms at 2 s, 48.9 vs 39.2 ms at 30 s, 3.70% WER). Upstream's Nano lead therefore comes from its `.apple10Wide` Nano encoder tiles plus the INT8 `gemm_q8` encoder in `q8q4`.
     - That clears the bar set before the run (at least 10% faster on short clips, accuracy within 0.1 points: 3.67 vs 3.69).
-    - It isn't ported here. Nano isn't a Mac dictation default, the gain is 1.5–3.5 ms per clip, and push-to-talk's end-to-end p95 is 85–111 ms (G1). If Nano becomes a Mac default, port the INT4 decoder together with `keepWarm()`.
-  - **2B, the Studio's default:** Afterword is 9–12% faster than upstream 2.15B on 8–30 s clips and 1.4 ms (5%) slower at 2 s, below the 10% bar.
+    - It isn't ported here. Nano isn't a Mac dictation default, the gain is 1.5–3.5 ms per clip, and push-to-talk's end-to-end p95 is 85–111 ms (G1). If Nano becomes a Mac default, port upstream's Nano encoder tiles / `gemm_q8` together with `keepWarm()`.
+  - **2B, the Studio's default:** Afterword is 9–12% faster than upstream 2.15B on 8–30 s clips (Afterword has explicit large-M `1280/3840` 2B tiles; upstream falls through to `16x32/2`) and 1.4 ms (5%) slower at 2 s, below the 10% bar.
   - **`nanoattention`:** slower than both at every length (Nano 5–17%, 2B 10–34% behind Afterword), so it fails its 20% bar by a wide margin.
 - **GPU clocks matter more than the engine on short Nano clips.**
   - On the hub, the same 2 s Nano clip took 33–35 ms after only a short warm-up and 10–15 ms after a 30 s warm-up. That's why the Studio protocol gives every engine the same 30 s warm-up.
   - In real use the single tiny key-down wake doesn't raise the clocks enough. 2B gains only about 5 ms (37 → 32) from warm clocks.
   - Upstream's fix is `keepWarm()`: a full pass on 1 s of silence every 200 ms while the key is held. It's worth porting only if Nano becomes a dictation default.
-- **TheWhisper is a real fine-tune.**
-  - It gets 3.68% vs stock turbo's 4.67%, fixes stock turbo's long-form failure (8.24 → 0.88), and has the best dictation-style WER (2.56%).
-  - With the dictionary as a prompt it gets 4 more of 58 coding terms right than Cohere 2B (43 vs 39). Even so, its overall WER is worse (3.68 vs 2.99; G2 5.74 vs 5.07).
-  - It takes 367 ms plain on the idle Studio's 2 s clip, 13× Cohere 2B's 29 ms, and about 1.1 s with the prompt (G2, hub). That fails Afterword's 300 ms push-to-talk gate.
-  - It ties Nano (3.68 vs 3.69), so it doesn't clear the bar for a keyboard test on the iPhone Duo.
+- **TheWhisper is a real fine-tune, but unsuited for push-to-talk.**
+  - It gets 3.68% vs stock turbo's 4.67% overall (and 0.88% vs 8.24% on the 2 long clips, 340 words), while paired bootstrap confirms Cohere 2B beats TheWhisper overall (+0.69 pp, 95% CI +0.29 to +1.12).
+  - On Dictation TTS, TheWhisper leads under the keyboard bench normalizer (2.56% vs Cohere 2B's 3.18%), but flips under the standard Whisper English normalizer (3.30% vs Cohere 2B's 2.72%).
+  - On G2 (58 exact terms), prompted TheWhisper reaches 43 vs Cohere 2B's 39 after Afterword's pipeline (9 won / 5 lost, McNemar p ≈ 0.42 — not separated on 58 terms). The proper-names lift (15/18 vs 11/18 plain) came from Whisper prompting rather than the fine-tune: stock Whisper turbo with the same prompt reached 16/18.
+  - It takes 367 ms plain on the idle Studio's 2 s clip (encoder alone is 269 ms ANE / 321 ms GPU because Whisper pads to a fixed 30 s window), 13× Cohere 2B's 29 ms, and about 1.1 s with the 109-token prompt (G2, hub). That fails Afterword's 300 ms push-to-talk gate.
+  - It ties Nano overall (3.68 vs 3.69), so it doesn't clear the bar for a keyboard test on the iPhone Duo.
+- **Not tested in the initial shootout:** quantized Cohere 2.15B (`q8/q4` / `mixed`) and upstream `--beam`, hosted `enconvo/thewhisper-large-v3-turbo-coreml`, TheStage's proprietary commercial-seat Apple SDK runtime, Alfonso's CUDA-only GGUF, non-English languages, and first-dictation latency after a long idle gap.
+
+### Follow-Up Team Verification & Decisions (2026-12-10)
+
+Following joint review across Opus, Fable, Astra, Carbon, and Neon, we ran four bounded follow-up tracks:
+
+1. **Quantized Metal 4 Cohere 2.15B (`q8/q4` & `q8/mixed`) and `--beam` (CLI-only probe via upstream `cohere-metal`):**
+   - **Result — `q8/q4` clears every bar (recommended next-sprint port; NOT ported in this sprint):**
+     - **Size:** `2,050.0 MiB` weights + `40.56 MiB` Afterword 2B alignment heads = **`2,090.6 MiB` (`-49.2%` vs Afterword FP16 `4,112.6 MiB`)**, clearing the `≥ 40%` reduction bar.
+     - **Accuracy (545 clips + G2):** **`2.99%` WER** with literally **`0 / 545` clips different from Afterword 2B FP16** (`delta = +0.000 pp`, 95% CI `[+0.000, +0.000]`), `0/3` silence hallucinations, G2 `39/58` (`5.41%` WER, `0/8` prose false rewrites). `q8/mixed` (`2,074.3 MiB`) also matched `2.99%` (`delta = +0.000 pp`, CI `[-0.071, +0.072]`).
+     - **Throughput & cold load (M5 Hub):** `216.9×` RTFx vs `114.9×` FP16 (`+89%`), cold load `0.08 s` vs `1.23 s`.
+     - **Idle Mac Studio (`Mac17,14`) warm latency (3 rotated rounds, same 30 s warm-up + 11-run drop-1 protocol, GPU `0–10%` busy):**
+       | Engine (idle Mac Studio, median ms) | 2 s | 8 s | 15 s | 30 s |
+       |---|---:|---:|---:|---:|
+       | `up-2.15b-q8q4` (INT8 enc + INT4 dec) | **`20.7`** (`20.6–21.3`) | **`32.4`** (`32.0–32.4`) | **`49.5`** (`49.0–49.7`) | **`101.1`** (`100.0–101.3`) |
+       | `up-2.15b` (FP16 enc + INT4 dec, same rounds) | `27.7` (`27.7–28.6`) | `43.8` (`43.7–44.7`) | `61.4` (`60.9–61.6`) | `114.0` (`113.3–115.8`) |
+       | Afterword 2B FP16 (from table above) | `29.0` | `38.2` | `55.5` | `100.0` |
+     - Even without Afterword's large-M 2B encoder tiles, `up-2.15b-q8q4` cuts 2 s / 8 s / 15 s latency by **29% / 15% / 11%** vs Afterword FP16 and matches at 30 s (`101.1` vs `100.0 ms`). Porting native INT8 encoder quantization (`gemm_q8`) into `CohereMetalEngine` (preserving Afterword's large-M 2B tiles and GPU alignment heads) is an explicit user decision point for the next sprint.
+   - **Result — `--beam` fails its bar (drop):** both `full-q8q4 --beam` (`140.0×` RTFx) and `full-fp16 --beam` (`101.7×` RTFx) moved 545-clip WER by only **`-0.078 pp`** (`2.99% → 2.91%`, `5` clips better / `1` worse; `q8q4` 95% CI `[-0.165, +0.000]`) and G2 by `+1/58` (`39 → 40`), missing the `≥ 0.15 pp` / `+3/58` bar.
+
+2. **Hosted `TheWhisper Large v3 Turbo` Core ML (`enconvo/thewhisper-large-v3-turbo-coreml`, CC BY 4.0) — SHIPPED as opt-in Whisper preset:**
+   - **License audit:** `TheStageAI/AppleSDK` is proprietary commercial-seat licensed (disqualified). `enconvo/thewhisper-large-v3-turbo-coreml` (6-bit AudioEncoder + 8-bit TextDecoder, **`665.3 MB`**, pinned to HF commit `5823379d8e53f2f33dfb9bf60fa4dc958ec132ae`) is **CC BY 4.0** (from `TheStageAI/thewhisper-large-v3-turbo` commit `54ee03e5`, CC BY 4.0, built on MIT `openai/whisper-large-v3-turbo`).
+   - **Accuracy & speed (545 clips + G2 via WhisperKit 1.1.1 ANE):** **`3.77%` overall WER** (vs stock Whisper Turbo `4.67%`, paired bootstrap delta `-0.907 pp`, 95% CI `[-1.600, -0.309]`, `89` better / `60` worse; statistically tied with `~1.6 GB` FP16 `opus-tw-fp16` at `+0.088 pp`, CI `[-0.028, +0.216]`), **`0.88%` long WER** (vs stock `8.24%`), **`0/3` silence** (vs stock `1/3`), `19.3×` RTFx (`339 / 432 ms` p50/p95 vs FP16 `16.0×` / `411 ms`), warm load `1.42 s`, `352 MB` peak footprint, `0` nondeterministic clips; G2 **`41/58 (70.7%)`**, `0/8` prose false rewrites. Production `WhisperKitTranscriptionEngine` smoke test (`--verify-engines --variant thewhisper-large-v3-turbo`, `withoutTimestamps: false`, VAD, isolated offline `--models-dir`) passed with `2.69 s` cached offline reload + 28.8 s transcription, `2` segments (`span 80..28720ms`, `validRanges=true`, `monotonic=true`).
+   - **Decision:** Added `thewhisper-large-v3-turbo` as an opt-in English-recommended preset in `WhisperModelCatalog` (pinned HF revision, root-layout `HubApiWrapper.snapshot` download and self-contained offline `tokenizerFolder` in `WhisperKitModelStore`, tied rank `4` in `TranscriptModelQuality` pending non-English FLEURS, CC BY 4.0 attribution in both byte-identical copies of `THIRD_PARTY_NOTICES.md`). Stock presets stay default and intact.
+
+3. **Glossary-aware `DictationCleanupGuard` fix & G2 Cleanup + Personal Dictionary screen (`Ap-2b-g2rows.jsonl`):**
+   - **Fix:** `DictationCleanupGuard.accepts(..., glossaryTerms:)` now applies tight, anchor-bounded LCS gap credit for newly introduced personal-dictionary terms (capped at `2 × glossaryCandTokensInGap`, and **granting zero credit if the gap overwrote an already-exact glossary term**, catching small-model wrong-name swaps like Apple FM turning `"Quabina Mensah"` into `"Oluwaseun Adeyemi"`), wired across Mac (`DictationPipeline`), iPhone warm session (`PhoneDictationSessionService`), and iPhone keyboard (`KeyboardLocalDictation`).
+   - **Screen (`Ap-2b-g2rows.jsonl`, 40 G2 clips, 26 dictionary terms, 200 project symbols — `Rules Only` remains default):**
+     - **Coding (`com.t3tools.t3code` / `com.apple.Terminal`):** `Rules Only` `39/58` (`11/18` names, `5.07%` WER, `0/8` prose); `Fast Local` `39/58` (`0` applied — properly suppressed in coding apps); `Apple FM` `45/58` (pre-fix `43/58`, `16/18` names, `3.38%` WER, `480 / 544 ms` — tightened guard rejected FM's wrong-person swap on `names_03` while rescuing `names_08`, though FM still had `1/8` prose regression on `prose_01` `"camel case" → "camelCase"` and dropped `--delete` on `cli_07`); `Gemini 3.5 Flash-Lite` **`50/58`** (pre-fix `48/58`), **`18/18` proper names (100%!)**, `14/15` code, `10/16` CLI, **`0/8` prose**, **`1.69%` WER** (`527 / 764 ms` p50/p95 — guard fix rescued `names_08` `"Aluwasun Adayemi" → "Oluwaseun Adeyemi"`).
+     - **Messages (`com.apple.MobileSMS`) / Notes (`com.apple.Notes`):** `Fast Local` runs in `2–3 ms` with `0/8` prose regressions (`+3` tokens on code/clock formatting, `15.54% → 14.19%` WER); `Apple FM` reaches `15–16/18` names (`guardRej 2→1` on Notes blocking the wrong-name swap, `1` prose paraphrase miss on Messages `prose_05`); `Gemini 3.5 Flash-Lite` reaches `16–17/18` names (vs `14–15/18` pre-fix, rescuing `names_08`), `0/8` prose regressions (`528–540 ms` p50).
+     - **Still deferred:** 400-term synthetic corpus, non-English FLEURS multilingual check, 15-min idle-gap Studio latency, and opt-in local audio retention (needs explicit user privacy approval).
 
 **Reproduce:**
 ```sh

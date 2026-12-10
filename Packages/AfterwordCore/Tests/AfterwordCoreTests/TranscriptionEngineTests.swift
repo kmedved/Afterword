@@ -110,6 +110,12 @@ struct TranscriptionEngineTests {
     func whisperCatalogHelpers() {
         #expect(WhisperModelCatalog.preset(for: WhisperModelCatalog.recommendedMacDefault)?.displayName == "Large v3 Turbo")
         #expect(WhisperModelCatalog.preset(for: WhisperModelCatalog.recommendedCompactDefault)?.displayName == "Large v3 Turbo (Compact)")
+        let theWhisper = WhisperModelCatalog.preset(for: WhisperModelCatalog.theWhisperTurboID)
+        #expect(theWhisper?.displayName == "TheWhisper Large v3 Turbo")
+        #expect(theWhisper?.repository == WhisperModelCatalog.theWhisperTurboRepository)
+        #expect(theWhisper?.revision == WhisperModelCatalog.theWhisperTurboRevision)
+        #expect(theWhisper?.isRootLayout == true)
+        #expect(TranscriptModelQuality.rank(engine: WhisperModelCatalog.engineID, model: WhisperModelCatalog.theWhisperTurboID) == 4)
         #expect(WhisperModelCatalog.displayName(for: "custom-model") == "custom-model")
 
         let raw = "<|startoftranscript|><|en|><|0.00|>  Hello   world.  <|2.50|><|endoftext|>"

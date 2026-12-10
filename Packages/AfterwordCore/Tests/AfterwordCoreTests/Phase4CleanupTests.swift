@@ -698,4 +698,86 @@ struct Phase4CleanupTests {
             Issue.record("Expected first delivered value to win, got \(first)")
         }
     }
+
+    @Test("DictationCleanupGuard accepts multi-token personal-dictionary name repairs while still rejecting real clause drops")
+    func cleanupGuardGlossaryNameRepairAndClauseDropProtection() {
+        let glossary = ["PostgreSQL", "Oluwaseun Adeyemi", "Niamh", "Kwabena", "Mensah"]
+
+        // 1. Multi-token phonetic miss collapsed to personal-dictionary name ("a luwa soon adayami" -> "Oluwaseun Adeyemi").
+        // Without glossary terms this fails at 6/9 (66.7% < 70%).
+        let withoutGlossary = DictationCleanupGuard.accepts(
+            original: "Open the PostgreSQL dashboard and ping a luwa soon adayami.",
+            candidate: "Open the PostgreSQL dashboard and ping Oluwaseun Adeyemi.",
+            style: .clean
+        )
+        #expect(!withoutGlossary.accepted)
+        #expect(withoutGlossary.reason == "clause_dropped")
+
+        let withGlossary = DictationCleanupGuard.accepts(
+            original: "Open the PostgreSQL dashboard and ping a luwa soon adayami.",
+            candidate: "Open the PostgreSQL dashboard and ping Oluwaseun Adeyemi.",
+            style: .clean,
+            glossaryTerms: glossary
+        )
+        #expect(withGlossary.accepted)
+
+        // 2. Two short phonetic name misses repaired in a short sentence.
+        let twoNames = DictationCleanupGuard.accepts(
+            original: "Ask neve and quabina to merge today.",
+            candidate: "Ask Niamh and Kwabena to merge today.",
+            style: .clean,
+            glossaryTerms: glossary
+        )
+        #expect(twoNames.accepted)
+
+        // 3. Adversarial clause drop WITH an already-present glossary term MUST still be rejected.
+        let dropWithExistingTerm = DictationCleanupGuard.accepts(
+            original: "Open the PostgreSQL dashboard and check the retry loop before Friday afternoon.",
+            candidate: "Open the PostgreSQL dashboard.",
+            style: .clean,
+            glossaryTerms: glossary
+        )
+        #expect(!dropWithExistingTerm.accepted)
+        #expect(dropWithExistingTerm.reason == "clause_dropped")
+
+        // 4. Adversarial clause drop elsewhere in a sentence where a glossary name WAS repaired MUST still be rejected.
+        let dropElsewhereWithRepair = DictationCleanupGuard.accepts(
+            original: "Ask neve to deploy the staging server and email the board before dinner tonight.",
+            candidate: "Ask Niamh to deploy tonight.",
+            style: .clean,
+            glossaryTerms: glossary
+        )
+        #expect(!dropElsewhereWithRepair.accepted)
+        #expect(dropElsewhereWithRepair.reason == "clause_dropped")
+
+        // 5. Adversarial clause drop right next to a repaired glossary name MUST still be rejected (capped credit).
+        let dropAdjacentToRepair = DictationCleanupGuard.accepts(
+            original: "Ping a luwa soon adayami about the quarterly budget review and send the final slides before Friday.",
+            candidate: "Ping Oluwaseun Adeyemi.",
+            style: .clean,
+            glossaryTerms: glossary
+        )
+        #expect(!dropAdjacentToRepair.accepted)
+        #expect(dropAdjacentToRepair.reason == "clause_dropped")
+
+        // 6. Overwriting an already-exact glossary term with a different glossary name (seen on Apple FM:
+        //    "Quabina Mensah" -> "Oluwaseun Adeyemi") MUST be rejected, while fixing only the misheard
+        //    first name ("Quabina Mensah" -> "Kwabena Mensah") passes.
+        let wrongGlossarySwap = DictationCleanupGuard.accepts(
+            original: "Quabina Mensah joined the platform team today.",
+            candidate: "Oluwaseun Adeyemi joined the platform team today.",
+            style: .clean,
+            glossaryTerms: glossary
+        )
+        #expect(!wrongGlossarySwap.accepted)
+        #expect(wrongGlossarySwap.reason == "clause_dropped")
+
+        let rightFirstNameRepair = DictationCleanupGuard.accepts(
+            original: "Quabina Mensah joined the platform team today.",
+            candidate: "Kwabena Mensah joined the platform team today.",
+            style: .clean,
+            glossaryTerms: glossary
+        )
+        #expect(rightFirstNameRepair.accepted)
+    }
 }

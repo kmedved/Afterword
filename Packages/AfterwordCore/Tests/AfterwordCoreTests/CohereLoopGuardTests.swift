@@ -37,6 +37,10 @@ struct CohereLoopGuardTests {
         var speech = [Float](repeating: 0.0005, count: 16_000)
         speech[8_000] = 0.2
         #expect(!CohereLoopGuard.isSilent(ArraySlice(speech)))
+        // Quiet speech attenuated to -50 dBFS peak (~0.00316) must pass through untouched.
+        var quietSpeech = [Float](repeating: 0, count: 16_000)
+        quietSpeech[4_000] = 0.00316228
+        #expect(!CohereLoopGuard.isSilent(ArraySlice(quietSpeech)))
         #expect(CohereLoopGuard.isSilent(ArraySlice([Float]())))
     }
 

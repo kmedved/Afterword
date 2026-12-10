@@ -8,6 +8,13 @@ public struct WhisperModelPreset: Codable, Sendable, Equatable, Hashable, Identi
     public let approximateSize: String
     public let isMultilingual: Bool
     public let summary: String
+    /// Hugging Face model repository hosting the Core ML artifacts.
+    public let repository: String
+    /// Optional pinned Git commit SHA in `repository` (nil uses the repository's default branch).
+    public let revision: String?
+    /// True when the Core ML `.mlmodelc` folders and `tokenizer.json` live at the repository root
+    /// instead of under an `openai_whisper-<variant>` subfolder.
+    public let isRootLayout: Bool
 
     public init(
         id: String,
@@ -15,7 +22,10 @@ public struct WhisperModelPreset: Codable, Sendable, Equatable, Hashable, Identi
         shortName: String,
         approximateSize: String,
         isMultilingual: Bool,
-        summary: String
+        summary: String,
+        repository: String = WhisperModelCatalog.modelRepository,
+        revision: String? = nil,
+        isRootLayout: Bool = false
     ) {
         self.id = id
         self.displayName = displayName
@@ -23,6 +33,9 @@ public struct WhisperModelPreset: Codable, Sendable, Equatable, Hashable, Identi
         self.approximateSize = approximateSize
         self.isMultilingual = isMultilingual
         self.summary = summary
+        self.repository = repository
+        self.revision = revision
+        self.isRootLayout = isRootLayout
     }
 }
 
@@ -32,6 +45,9 @@ public enum WhisperModelCatalog {
     public static let modelRepository = "argmaxinc/whisperkit-coreml"
     public static let recommendedMacDefault = "large-v3-v20240930_turbo"
     public static let recommendedCompactDefault = "large-v3-v20240930_turbo_632MB"
+    public static let theWhisperTurboID = "thewhisper-large-v3-turbo"
+    public static let theWhisperTurboRepository = "enconvo/thewhisper-large-v3-turbo-coreml"
+    public static let theWhisperTurboRevision = "5823379d8e53f2f33dfb9bf60fa4dc958ec132ae"
 
     public static let presets: [WhisperModelPreset] = [
         WhisperModelPreset(
@@ -41,6 +57,17 @@ public enum WhisperModelCatalog {
             approximateSize: "~1.6 GB",
             isMultilingual: true,
             summary: "Recommended on Mac — highest speed and accuracy across languages."
+        ),
+        WhisperModelPreset(
+            id: theWhisperTurboID,
+            displayName: "TheWhisper Large v3 Turbo",
+            shortName: "TheWhisper Turbo",
+            approximateSize: "~665 MB",
+            isMultilingual: true,
+            summary: "Recommended for English Whisper — fine-tuned Large v3 Turbo (CC BY 4.0) with stronger long-audio accuracy in a compact 665 MB download.",
+            repository: theWhisperTurboRepository,
+            revision: theWhisperTurboRevision,
+            isRootLayout: true
         ),
         WhisperModelPreset(
             id: "large-v3-v20240930_turbo_632MB",

@@ -114,32 +114,45 @@ actor WhisperKitModelStore {
         return found
     }
 
+    private func isCompleteModelFolder(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        let contents = Set((try? fm.contentsOfDirectory(atPath: url.path)) ?? [])
+        let requiredArtifacts = ["AudioEncoder.mlmodelc", "MelSpectrogram.mlmodelc", "TextDecoder.mlmodelc", "config.json"]
+        // An interrupted download can leave an `.mlmodelc` folder without its compiled weights.
+        return requiredArtifacts.allSatisfy { artifact in
+            guard contents.contains(artifact) else { return false }
+            guard artifact.hasSuffix(".mlmodelc") else { return true }
+            return fm.fileExists(atPath: url.appendingPathComponent(artifact).appendingPathComponent("coremldata.bin").path)
+        }
+    }
+
     func modelFolderURL(for variant: String) -> URL? {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: modelsRootURL.path),
-              let enumerator = fm.enumerator(
-                at: modelsRootURL,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-              ) else {
+        guard fm.fileExists(atPath: modelsRootURL.path) else { return nil }
+
+        if let preset = WhisperModelCatalog.preset(for: variant), preset.isRootLayout {
+            let hubRepo = HubApiWrapper(downloadBase: modelsRootURL)
+                .localRepoLocation(HubApiWrapper.Repo(id: preset.repository, type: .models))
+            let directVariant = modelsRootURL.appendingPathComponent(variant, isDirectory: true)
+            for candidate in [hubRepo, directVariant] where isCompleteModelFolder(candidate) {
+                return candidate
+            }
+            return nil
+        }
+
+        guard let enumerator = fm.enumerator(
+            at: modelsRootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
             return nil
         }
 
         let targetSuffix = "openai_whisper-\(variant)"
-        let requiredArtifacts = ["AudioEncoder.mlmodelc", "MelSpectrogram.mlmodelc", "TextDecoder.mlmodelc", "config.json"]
         while let url = enumerator.nextObject() as? URL {
             let name = url.lastPathComponent
-            if name == targetSuffix || name == variant {
-                let contents = Set((try? fm.contentsOfDirectory(atPath: url.path)) ?? [])
-                // An interrupted download can leave an `.mlmodelc` folder without its compiled weights.
-                let complete = requiredArtifacts.allSatisfy { artifact in
-                    guard contents.contains(artifact) else { return false }
-                    guard artifact.hasSuffix(".mlmodelc") else { return true }
-                    return fm.fileExists(atPath: url.appendingPathComponent(artifact).appendingPathComponent("coremldata.bin").path)
-                }
-                if complete {
-                    return url
-                }
+            if (name == targetSuffix || name == variant), isCompleteModelFolder(url) {
+                return url
             }
         }
         return nil
@@ -170,12 +183,28 @@ actor WhisperKitModelStore {
         if let existing = modelFolderURL(for: variant) {
             folder = existing
             progressHandler(0.95)
+        } else if let preset = WhisperModelCatalog.preset(for: variant), preset.isRootLayout {
+            let hubApi = HubApiWrapper(downloadBase: modelsRootURL, useBackgroundSession: false)
+            let repo = HubApiWrapper.Repo(id: preset.repository, type: .models)
+            let downloaded = try await hubApi.snapshot(
+                from: repo,
+                revision: preset.revision ?? "main",
+                matching: []
+            ) { progress in
+                let scaled = min(max(progress.fractionCompleted, 0), 1) * 0.95
+                progressHandler(scaled)
+            }
+            guard isCompleteModelFolder(downloaded) else {
+                throw TranscriptionError.failed(reason: "Downloaded Whisper model '\(variant)' is missing required CoreML artifacts.")
+            }
+            folder = downloaded
         } else {
+            let repo = WhisperModelCatalog.preset(for: variant)?.repository ?? WhisperModelCatalog.modelRepository
             folder = try await WhisperKit.download(
                 variant: variant,
                 downloadBase: modelsRootURL,
                 useBackgroundSession: false,
-                from: WhisperModelCatalog.modelRepository,
+                from: repo,
                 progressCallback: { progress in
                     // Reserve 95%-100% for local tokenizer warm-download so UI never shows 100% prematurely.
                     let scaled = min(max(progress.fractionCompleted, 0), 1) * 0.95
@@ -361,10 +390,13 @@ actor WhisperKitModelStore {
         defer { loadingVariant = nil }
 
         log.info("Loading WhisperKit CoreML model '\(variant)'")
+        let tokenizerFolderURL: URL = FileManager.default.fileExists(
+            atPath: folderURL.appendingPathComponent("tokenizer.json").path
+        ) ? folderURL : modelsRootURL
         let config = WhisperKitConfig(
             downloadBase: modelsRootURL,
             modelFolder: folderURL.path,
-            tokenizerFolder: modelsRootURL,
+            tokenizerFolder: tokenizerFolderURL,
             verbose: false,
             logLevel: .error,
             prewarm: true,

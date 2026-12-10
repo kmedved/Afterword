@@ -1237,7 +1237,12 @@ enum KeyboardFoundationCleanup {
         ms: Int,
         wasCold: Bool?
     ) -> Outcome {
-        let verdict = DictationCleanupGuard.accepts(original: formatted, candidate: candidate, style: style)
+        let verdict = DictationCleanupGuard.accepts(
+            original: formatted,
+            candidate: candidate,
+            style: style,
+            glossaryTerms: preferences.vocabulary.cleanedTerms
+        )
         guard verdict.accepted else {
             return Outcome(text: formatted, status: "failed", milliseconds: ms, wasCold: wasCold, reason: verdict.reason ?? "rejected")
         }

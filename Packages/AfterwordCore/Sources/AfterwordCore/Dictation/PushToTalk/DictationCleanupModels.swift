@@ -463,7 +463,8 @@ public enum DictationCleanupGuard {
         original: String,
         candidate: String,
         style: DictationStyle,
-        isEditMode: Bool = false
+        isEditMode: Bool = false,
+        glossaryTerms: [String] = []
     ) -> Verdict {
         let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .reject("empty") }
@@ -528,16 +529,31 @@ public enum DictationCleanupGuard {
                     return [tok]
                 })
                 var kept = 0
+                var unmatchedOrig = Set<String>()
                 for word in origContent {
                     if tokenMatches(word, in: candExpanded) {
                         kept += 1
+                    } else {
+                        unmatchedOrig.insert(word)
                     }
+                }
+                var glossaryCompressionDelta = 0
+                if !unmatchedOrig.isEmpty, !glossaryTerms.isEmpty {
+                    let credit = glossaryReplacementCredit(
+                        origWords: origWords,
+                        candWords: candWords,
+                        unmatchedOrigContent: unmatchedOrig,
+                        glossaryTerms: glossaryTerms
+                    )
+                    kept += credit.creditedOrigTokens
+                    glossaryCompressionDelta = credit.compressionDelta
                 }
                 let retention = Double(kept) / Double(origContent.count)
                 if retention < 0.70 {
                     return .reject("clause_dropped")
                 }
-                let minWords = max(3, Int(floor(Double(origContent.count) * 0.55)))
+                let effectiveOrigCount = max(1, origContent.count - glossaryCompressionDelta)
+                let minWords = max(3, Int(floor(Double(effectiveOrigCount) * 0.55)))
                 if candWords.count < minWords {
                     return .reject("over_trimmed")
                 }
@@ -545,6 +561,103 @@ public enum DictationCleanupGuard {
         }
 
         return .ok
+    }
+
+    /// Credits ONLY unmatched original content tokens situated inside an anchor-bounded replacement
+    /// gap where the candidate introduced one or more personal-dictionary (`glossaryTerms`) tokens
+    /// (for example `"a luwa soon adayami"` → `"Oluwaseun Adeyemi"`). Each gap's credit is capped at
+    /// `2 × glossaryCandidateTokensInGap`, so a real clause drop elsewhere or adjacent to a glossary
+    /// term is still rejected as `clause_dropped`.
+    private static func glossaryReplacementCredit(
+        origWords: [String],
+        candWords: [String],
+        unmatchedOrigContent: Set<String>,
+        glossaryTerms: [String]
+    ) -> (creditedOrigTokens: Int, compressionDelta: Int) {
+        let glossaryTokens = Set(
+            glossaryTerms
+                .flatMap { normalizedTokens($0) }
+                .filter { !fillerWords.contains($0) && $0.count >= 2 }
+        )
+        guard !glossaryTokens.isEmpty,
+              origWords.count <= 250,
+              candWords.count <= 250 else {
+            return (0, 0)
+        }
+
+        let anchors = tokenLCSAnchors(origWords: origWords, candWords: candWords)
+        var credited = Set<String>()
+        var compressionDelta = 0
+
+        let bounds: [(Int, Int)] = [(-1, -1)] + anchors + [(origWords.count, candWords.count)]
+        for idx in 0..<(bounds.count - 1) {
+            let (oPrev, cPrev) = bounds[idx]
+            let (oNext, cNext) = bounds[idx + 1]
+            let oStart = oPrev + 1
+            let cStart = cPrev + 1
+            guard oStart < oNext, cStart < cNext else { continue }
+
+            let glossaryInGap = candWords[cStart..<cNext].filter { glossaryTokens.contains($0) }.count
+            guard glossaryInGap > 0 else { continue }
+            // Never credit a gap that overwrote an already-exact glossary term with a different one
+            // (e.g., a small model turning "Quabina Mensah" into "Oluwaseun Adeyemi" where "Mensah"
+            // was already exact in the transcript).
+            guard !origWords[oStart..<oNext].contains(where: { glossaryTokens.contains($0) }) else { continue }
+
+            var gapUnmatched: [String] = []
+            var seenInGap = Set<String>()
+            for tok in origWords[oStart..<oNext] {
+                if unmatchedOrigContent.contains(tok), !credited.contains(tok), seenInGap.insert(tok).inserted {
+                    gapUnmatched.append(tok)
+                }
+            }
+            let allowed = min(gapUnmatched.count, glossaryInGap * 2)
+            for tok in gapUnmatched.prefix(allowed) {
+                credited.insert(tok)
+            }
+            if allowed > glossaryInGap {
+                compressionDelta += allowed - glossaryInGap
+            }
+        }
+        return (credited.count, compressionDelta)
+    }
+
+    private static func tokensAlign(_ orig: String, _ cand: String) -> Bool {
+        if orig == cand { return true }
+        if let mapped = numberWords[orig], mapped == cand { return true }
+        if let mapped = numberWords[cand], mapped == orig { return true }
+        if orig.count >= 4, cand.count >= 4, orig.prefix(4) == cand.prefix(4) { return true }
+        return false
+    }
+
+    private static func tokenLCSAnchors(origWords: [String], candWords: [String]) -> [(Int, Int)] {
+        let m = origWords.count
+        let n = candWords.count
+        guard m > 0, n > 0 else { return [] }
+        var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
+        for i in stride(from: m - 1, through: 0, by: -1) {
+            for j in stride(from: n - 1, through: 0, by: -1) {
+                if tokensAlign(origWords[i], candWords[j]) {
+                    dp[i][j] = dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
+                }
+            }
+        }
+        var anchors: [(Int, Int)] = []
+        var i = 0, j = 0
+        while i < m, j < n {
+            if tokensAlign(origWords[i], candWords[j]) {
+                anchors.append((i, j))
+                i += 1
+                j += 1
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+        return anchors
     }
 
     private static func normalizedTokens(_ text: String) -> [String] {

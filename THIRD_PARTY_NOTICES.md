@@ -478,6 +478,24 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## TheWhisper Large v3 Turbo (TheStage AI / Enconvo Core ML)
+
+Afterword offers an optional on-device download of **TheWhisper Large v3 Turbo** in Core ML format
+from Enconvo (<https://huggingface.co/enconvo/thewhisper-large-v3-turbo-coreml>, pinned to commit
+`5823379d8e53f2f33dfb9bf60fa4dc958ec132ae`), a 6-bit encoder / 8-bit decoder Core ML conversion of
+TheStage AI's **TheWhisper v3** (<https://huggingface.co/TheStageAI/thewhisper-large-v3-turbo>,
+commit `54ee03e5829a5b9e258f0f7ad64606bbc16706d1`, itself fine-tuned from OpenAI's MIT-licensed
+`openai/whisper-large-v3-turbo`), licensed under
+[Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
+It is not bundled with Afterword and is not endorsed by TheStage AI or OpenAI.
+
+```
+TheWhisper Large v3 Turbo by TheStage AI (https://huggingface.co/TheStageAI/thewhisper-large-v3-turbo),
+licensed under CC BY 4.0. Built on openai/whisper-large-v3-turbo (MIT).
+Core ML conversion (6-bit AudioEncoder / 8-bit TextDecoder palettization) by Enconvo
+(https://huggingface.co/enconvo/thewhisper-large-v3-turbo-coreml), licensed under CC BY 4.0.
+```
+
 ## Apache License 2.0
 
 FluidAudio, VBx, NeMo text processing, swift-transformers, LocalVQE, and the Cohere models above

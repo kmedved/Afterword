@@ -10,7 +10,7 @@ public enum TranscriptModelQuality {
         switch engine.lowercased() {
         case WhisperModelCatalog.engineID:
             switch model {
-            case "large-v3-v20240930_turbo": return 4
+            case "large-v3-v20240930_turbo", WhisperModelCatalog.theWhisperTurboID: return 4
             case "large-v3-v20240930_turbo_632MB": return 3
             case "small": return 2
             case "base.en": return 1
