@@ -23,7 +23,7 @@ struct TypingLearning: Equatable, Sendable {
         for correction in corrections where correction.kind == .undone || correction.kind == .keptTyped {
             rejections[correction.final.lowercased(), default: 0] += 1
         }
-        let rejected = Set(rejections.keys)
+        let rejected = Set(rejections.filter { $0.key.count >= 3 || $0.value >= minimumCount }.keys)
 
         // typo → lowercased word → (spelling, count)
         var fixes: [String: [String: (spelling: String, count: Int)]] = [:]
@@ -113,5 +113,11 @@ extension TypingJournalCorrection {
     /// mind ("Sunda" → "Saturday") teaches nothing, in a journal written before this check too.
     var teaches: Bool {
         kind != .retyped || TypingLearning.isSlip(typed: typed, final: final, language: language)
+    }
+
+    /// Whether this correction counts as a word fix (excluding undone or kept-as-typed
+    /// rejections and non-slip retypes) under Words you fix most.
+    var isTypingFix: Bool {
+        kind != .undone && kind != .keptTyped && teaches
     }
 }

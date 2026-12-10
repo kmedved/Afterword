@@ -748,33 +748,10 @@ final class KeyboardViewController: UIInputViewController {
 
     /// True when the active host text field is a URL bar, search box, email/username/OTP field,
     /// code/SSH terminal (`autocorrectionType == .no && autocapitalizationType == .none`), or
-    /// number pad where LLM text cleanup should never rewrite what the user dictated.
+    /// number pad where LLM text cleanup should never rewrite what the user dictated. Shared
+    /// with the keys' literal typing (`KeyboardFieldPolicy`), so typing and dictation agree.
     private var isSearchOrURLTarget: Bool {
-        let proxy = textDocumentProxy
-        switch proxy.keyboardType {
-        case .URL, .emailAddress, .webSearch, .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad:
-            return true
-        default:
-            break
-        }
-        if let contentType = proxy.textContentType {
-            switch contentType {
-            case .URL, .emailAddress, .username, .oneTimeCode, .telephoneNumber, .password, .newPassword:
-                return true
-            default:
-                break
-            }
-        }
-        if proxy.autocorrectionType == .no && proxy.autocapitalizationType == .none {
-            return true
-        }
-        if proxy.returnKeyType == .search {
-            return true
-        }
-        if proxy.returnKeyType == .go && proxy.autocorrectionType == .no {
-            return true
-        }
-        return false
+        KeyboardFieldPolicy.blocksTextCleanup(KeyboardFieldTraits(textDocumentProxy))
     }
 
     /// Privacy-safe summary of `UITextInputTraits` (never text) for keyboard diagnostics.

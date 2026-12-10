@@ -23,8 +23,8 @@ enum KeyboardClipboardOffer: Equatable {
     /// opens iOS's keyboard list, where a switch to the next keyboard could land elsewhere
     /// (`KeyboardInputModes.route`).
     case code(canPaste: Bool, opensList: Bool = false)
-    /// An empty field iOS marks as a username or password (`KeyboardClipboardTracker.expectsLogin`)
-    /// with Apple's keyboard among the user's keyboards: the Passwords chip takes the person
+    /// A username, password or email field (`KeyboardClipboardTracker.expectsLogin`), empty or
+    /// not, with Apple's keyboard among the user's keyboards: the Passwords chip takes the person
     /// there, by Code from Messages' route, since iOS offers saved logins (Passwords, and
     /// managers' AutoFill extensions) only in Apple's keyboard's bar.
     case passwords(canPaste: Bool, opensList: Bool = false)
@@ -168,27 +168,35 @@ struct KeyboardClipboardTracker {
         pasteboard: UIPasteboard = .general,
         now: Date = Date()
     ) -> KeyboardClipboardOffer? {
-        guard fieldIsEmpty else { return nil }
         // Without Full Access a keyboard can't use the clipboard at all.
-        let fresh = hasFullAccess && hasFreshCopy(pasteboard: pasteboard, now: now)
+        let fresh = { hasFullAccess && fieldIsEmpty && self.hasFreshCopy(pasteboard: pasteboard, now: now) }
+        // Afterword (from Jex, MIT): Passwords stays once something is typed or filled in (Safari
+        // keeps a remembered email there), as Apple's bar keeps offering logins; a login field
+        // types literally (`KeyboardFieldPolicy`), so it has no words to give way to.
+        if Self.expectsLogin(textContentType: textContentType, keyboardType: keyboardType),
+           let route = appleKeyboardRoute(false) {
+            return .passwords(canPaste: fresh(), opensList: route == .list || !canSwitchKeyboard)
+        }
+        guard fieldIsEmpty else { return nil }
         if Self.expectsCode(textContentType: textContentType, keyboardType: keyboardType, autocorrectionType: autocorrectionType),
            let route = appleKeyboardRoute(Self.isNumberPad(keyboardType)) {
-            return .code(canPaste: fresh, opensList: route == .list || !canSwitchKeyboard)
+            return .code(canPaste: fresh(), opensList: route == .list || !canSwitchKeyboard)
         }
-        if Self.expectsLogin(textContentType: textContentType), let route = appleKeyboardRoute(false) {
-            return .passwords(canPaste: fresh, opensList: route == .list || !canSwitchKeyboard)
-        }
-        return fresh ? .paste : nil
+        return fresh() ? .paste : nil
     }
 
-    /// A username, password or new-password field. In practice Afterword meets only usernames, and
-    /// only on the web (Safari's `autocomplete="username"`, iOS 26.5 and 27.2): iOS brings its own
-    /// keyboard to a native `.username` field and to every secure one. An email field can't be
-    /// told apart from one outside a login form (a keyboard sees only its own field's traits),
-    /// so it gets no chip.
-    static func expectsLogin(textContentType: UITextContentType?) -> Bool {
-        guard let textContentType else { return false }
-        return [.username, .password, .newPassword].contains(textContentType)
+    /// A username, password or new-password field, and (from Jex) an email field, by its content
+    /// type or its email keyboard. In practice Afterword meets these only on the web (Safari's
+    /// `autocomplete="username"` or `"email"`, and `type="email"`; iOS 26.5 and 27.2): iOS brings
+    /// its own keyboard to a native `.username` field and to every secure one. Most sites sign in
+    /// with an email address; a keyboard can't tell a login form's email field from another, but
+    /// Apple's keyboard offers AutoFill (logins, your addresses) in every email field, so the chip
+    /// shows in all of them. It only offers: the keys never switch away by themselves.
+    static func expectsLogin(textContentType: UITextContentType?, keyboardType: UIKeyboardType? = nil) -> Bool {
+        if let textContentType {
+            return [.username, .password, .newPassword, .emailAddress].contains(textContentType)
+        }
+        return keyboardType == .emailAddress
     }
 
     /// A `.oneTimeCode` field with a number pad, or with autocorrection set either way: WebKit

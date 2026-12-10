@@ -87,6 +87,7 @@ extension FullKeyboardEngine {
             liftTrackpad(&trackpad, movingCursor: false)
         }
         removeSelectionTouch(id)
+        resumeTypingLMAfterTrackpad()
         onChange?()
         return true
     }
@@ -98,6 +99,7 @@ extension FullKeyboardEngine {
             removeSelectionTouch(touch)
         }
         trackpadSelectionState.session = nil
+        resumeTypingLMAfterTrackpad()
         onChange?()
         return true
     }
@@ -106,6 +108,7 @@ extension FullKeyboardEngine {
     func dismissTrackpadSelectionIfNeeded() {
         guard let session = trackpadSelectionState.session, session.phase == .actions else { return }
         trackpadSelectionState.session = nil
+        resumeTypingLMAfterTrackpad()
         onChange?()
     }
 
@@ -118,6 +121,8 @@ extension FullKeyboardEngine {
         copy: (String) -> Void
     ) -> Bool {
         guard let session = trackpadSelectionState.session, session.phase == .actions else { return false }
+        // Every action ends the selection; the typing model then reads where the cursor is.
+        defer { resumeTypingLMAfterTrackpad() }
         let verification = verifySelection(session)
         let selected = session.selectedText
         switch action {

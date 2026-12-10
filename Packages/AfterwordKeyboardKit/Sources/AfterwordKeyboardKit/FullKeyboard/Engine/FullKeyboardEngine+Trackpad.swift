@@ -10,6 +10,29 @@ extension FullKeyboardEngine {
         touches.values.contains(where: \.isTrackpad)
     }
 
+    /// Afterword: the typing model waits while the trackpad or a two-thumb selection has the
+    /// cursor. Each move restarts `syncTypingLM`'s 40 ms debounce, so a thumb resting mid-drag
+    /// ran HexTypingLM-38M on the Neural Engine for a boundary the cursor was about to leave.
+    var typingLMWaitsForTrackpad: Bool {
+        isTrackpadActive || trackpadSelectionState.session != nil
+    }
+
+    /// `syncTypingLM`, unless the trackpad has the cursor: then the boundary waits for the lift
+    /// (`resumeTypingLMAfterTrackpad`).
+    func syncTypingLMUnlessTrackpad(before: String?) {
+        guard typingLMWaitsForTrackpad else {
+            neuralTyping.heldForTrackpad = false
+            return syncTypingLM(before: before)
+        }
+        neuralTyping.heldForTrackpad = true
+    }
+
+    /// The trackpad or selection let go: the typing model reads where the cursor stopped, once.
+    func resumeTypingLMAfterTrackpad() {
+        guard neuralTyping.heldForTrackpad, !typingLMWaitsForTrackpad else { return }
+        refreshSuggestions()
+    }
+
     /// The space bar held `trackpadHoldDelay` without sliding: the trackpad starts where the
     /// finger is, as Apple's does, so letting go types no space (a press held to move the
     /// cursor used to type one beside the space already there).
@@ -112,6 +135,7 @@ extension FullKeyboardEngine {
         guard movingCursor else { return }
         log(&touch, offset)
         if offset != 0 { trackpadMovedCursor(by: offset) }
+        resumeTypingLMAfterTrackpad()
     }
 
     private func moveCursor(_ touch: inout ActiveTouch, id: Int, by offset: Int) {

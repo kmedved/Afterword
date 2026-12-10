@@ -5,6 +5,16 @@ import AfterwordCore
 /// trackpad's own code so `FullKeyboardEngine.swift` stays readable.
 @MainActor
 extension FullKeyboardEngine {
+    /// Afterword (from Jex): a credential, handle or code field types exactly what was tapped
+    /// (`KeyboardFieldPolicy.keepsTextLiteral`), whatever its autocorrection trait says.
+    var needsLiteralText: Bool {
+        KeyboardFieldPolicy.keepsTextLiteral(KeyboardFieldTraits(
+            keyboardType: target.keyboardType,
+            textContentType: target.textContentType,
+            isSecureTextEntry: target.isSecureTextEntry
+        ))
+    }
+
     /// Whether the target proxy moved to a different field or changed its initial layer / emoji
     /// capability since `configureForField()` last ran (including `.text` ↔ `.numbersAndPunctuation`,
     /// `.default` ↔ `.asciiCapable`, and distinct `documentIdentifier`s).
