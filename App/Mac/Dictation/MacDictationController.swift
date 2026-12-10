@@ -1323,7 +1323,7 @@ final class MacDictationController: ObservableObject {
             hasConfiguredCloudKey: hasSelectedCloudAPIKey
         )
         if cleanupResolution.usesCloud && !hasSelectedCloudAPIKey {
-            log.warning("Cloud cleanup skipped: no \(prefs.cloudCleanup.model.provider.displayName, privacy: .public) API key saved in Keychain")
+            log.warning("Cloud cleanup skipped: no \(prefs.cloudCleanup.model.provider.displayName) API key saved in Keychain")
         }
         isCloudCleanupActive = cleanupResolution.usesCloud && hasSelectedCloudAPIKey
         isEditModeActive = hasSelection && cleanupResolution.stage != nil
