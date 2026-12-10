@@ -1,5 +1,6 @@
 import AfterwordCore
 import Foundation
+import HexCleanupV3
 #if canImport(FoundationModels)
 import FoundationModels
 #endif
@@ -361,6 +362,82 @@ struct BenchLocalLLMStage: DictationCleanupStage, Sendable {
     }
 }
 
+
+// MARK: - Hex CleanupTaggerV3.1 (bench-only port, `HexCleanupV3` target)
+
+/// ASR policy for Hex's tagger: `qwen3` (punctuated: Cohere, Whisper), `parakeet`, `apple`, or
+/// `auto` (real-ASR eval maps each engine to its family). `--tagger-asr` sets it.
+nonisolated(unsafe) var benchTaggerASR = "qwen3"
+
+func taggerASR(forEngine engine: String) -> String {
+    guard benchTaggerASR == "auto" else { return benchTaggerASR }
+    if engine.hasPrefix("parakeet") || engine == "fluid-speech-pro" { return "parakeet" }
+    if engine.hasPrefix("apple") { return "apple" }
+    return "qwen3"
+}
+
+let benchHexTagger = HexCleanupTagger()
+
+/// Post-format: the tagger fills the cleanup-tier slot after Afterword's rules, under the same
+/// `DictationCleanupGuard` and post-cleanup style enforcement as the LLM tiers.
+struct BenchHexTaggerStage: DictationCleanupStage, Sendable {
+    var displayName: String { "Hex tagger" }
+    let asr: String
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        guard let out = await benchHexTagger.clean(
+            request.text,
+            asr: asr,
+            casual: request.style == .casual,
+            protectedTerms: request.vocabulary.cleanedTerms
+        ) else { throw BenchError.empty }
+        return out
+    }
+}
+
+/// Pre-format, Hex's own order: the tagger reads the transcript as the recognizer wrote it, then
+/// Afterword's full rules-only pipeline runs on its output. Handled in `runOneCase`/`evalClip`.
+struct BenchHexTaggerPreStage: DictationCleanupStage, Sendable {
+    var displayName: String { "Hex tagger (pre)" }
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String { request.text }
+}
+
+/// Runs the tagger on raw text first; returns the text to feed the rules-only pipeline, the
+/// tagger's latency, and whether it produced output (nil means it failed open).
+func taggerPreClean(_ raw: String, asr: String, style: DictationStyle, protectedTerms: [String]) async -> (text: String, ms: Int, ok: Bool) {
+    guard style != .verbatim else { return (raw, 0, true) }
+    let clock = ContinuousClock()
+    let start = clock.now
+    let out = await benchHexTagger.clean(raw, asr: asr, casual: style == .casual, protectedTerms: protectedTerms)
+    let d = start.duration(to: clock.now)
+    let ms = Int(d.components.seconds * 1000) + Int(d.components.attoseconds / 1_000_000_000_000_000)
+    return (out ?? raw, ms, out != nil)
+}
+
+func runTaggerSmoke() async {
+    print("=== Hex CleanupTaggerV3.1 smoke (Hex's real_v3_bundle cases) ===")
+    print("Model loaded: \(await benchHexTagger.warm())")
+    let terms = ["useState", "CloudSync"]
+    let cases = [
+        "We can, uh, ship today.",
+        "Keep useState and --no-verify unchanged.",
+        "Let's meet at 1830.",
+        "Send the report on Tuesday, no wait, Wednesday.",
+        "Switch the Cloud sync client.",
+        "Um, so I was going to send the notes at two thirty, actually let's meet tomorrow.",
+        "I I think we should, uh, ship the the build on Friday, I mean Monday.",
+        "email me at john dot smith at gmail dot com",
+        "um so the meeting is at three pm no wait four pm",
+    ]
+    for asr in ["qwen3", "parakeet", "apple"] {
+        for casual in [false, true] {
+            for text in cases {
+                let out = await benchHexTagger.clean(text, asr: asr, casual: casual, protectedTerms: terms, budget: 2.0) ?? "<nil>"
+                print("\(asr) casual=\(casual): \(text.debugDescription) -> \(out.debugDescription)")
+            }
+        }
+    }
+}
+
 func resolveBenchStage(args: [String]) -> (name: String, stage: (any DictationCleanupStage)?, status: String, deadline: Duration) {
     var stageArg = "fm"
     if let i = args.firstIndex(of: "--stage"), args.indices.contains(i + 1) {
@@ -430,6 +507,10 @@ func resolveBenchStage(args: [String]) -> (name: String, stage: (any DictationCl
         return ("gpt-6.1-terra", BenchCodexStage(model: "gpt-6.1-terra", effort: "none", timeoutMs: 25_000), "Ready (Codex CLI, effort=none)", .milliseconds(25_000))
     case "luna":
         return ("gpt-6-luna", BenchCodexStage(model: "gpt-6-luna", effort: "none", timeoutMs: 25_000), "Ready (Codex CLI, effort=none)", .milliseconds(25_000))
+    case "tagger":
+        return ("hex-tagger-post", BenchHexTaggerStage(asr: benchTaggerASR), benchHexTagger.isInstalled ? "Ready (CleanupTaggerV3.1, post-format)" : "Model missing", .milliseconds(1_500))
+    case "tagger-pre":
+        return ("hex-tagger-pre", BenchHexTaggerPreStage(), benchHexTagger.isInstalled ? "Ready (CleanupTaggerV3.1, pre-format)" : "Model missing", .milliseconds(1_500))
     case "local-llm":
         var urlStr = "http://127.0.0.1:18080/v1/chat/completions"
         var model = "mlx-community/Qwen2.5-14B-Instruct-4bit"
@@ -1610,6 +1691,23 @@ func runOneCase(
     }
     prefs.cleanupTier = tier
     let resolvedTier = prefs.resolvedCleanupTier(forBundleID: c.appBundleID)
+    if stage is BenchHexTaggerPreStage {
+        let style = prefs.resolvedProfile(forBundleID: c.appBundleID).style
+        let pre = await taggerPreClean(c.input, asr: benchTaggerASR, style: style, protectedTerms: benchVocabulary.cleanedTerms + benchProjectSymbols)
+        let input = DictationPipeline.Input(
+            rawText: pre.text, appBundleID: c.appBundleID, textBefore: nil, textAfter: nil, selectedText: nil,
+            isSecureTarget: false, preferences: prefs, projectSymbols: benchProjectSymbols, applyCleanupGuards: true
+        )
+        let out = await DictationPipeline.process(input, cleanup: nil, cleanupDeadline: deadline)
+        let o = evaluateCase(c, output: out)
+        return CaseOutcome(
+            id: o.id, category: o.category, input: o.input, reference: o.reference, output: o.output,
+            cleanupOutcome: pre.ok ? (pre.text == c.input ? "unchanged" : "applied") : "failed",
+            totalMs: o.totalMs + pre.ms, cleanupMs: pre.ms, passed: o.passed, requiredHits: o.requiredHits,
+            requiredTotal: o.requiredTotal, forbiddenHits: o.forbiddenHits, preambleOrFence: o.preambleOrFence,
+            wordEdits: o.wordEdits, controlDrifted: o.controlDrifted
+        )
+    }
     let activeStage: (any DictationCleanupStage)? = (resolvedTier == .rulesOnly) ? nil : stage
     let input = DictationPipeline.Input(
         rawText: c.input,
@@ -1725,6 +1823,9 @@ func runRealASREvaluation(
 
     for engine in rowsByEngine.keys.sorted() {
         let items = rowsByEngine[engine]!
+        let engineName = engine
+        let stage: (any DictationCleanupStage)? = stage is BenchHexTaggerStage
+            ? BenchHexTaggerStage(asr: taggerASR(forEngine: engine)) : stage
         print("\n--- Engine: \(engine) (\(items.count) clips) ---")
 
         struct ClipEval: Sendable {
@@ -1744,6 +1845,24 @@ func runRealASREvaluation(
             prefs.style = .clean
             prefs.perAppProfiles = false
             prefs.cleanupTier = .foundationModels
+            if stage is BenchHexTaggerPreStage {
+                let base = await DictationPipeline.process(
+                    DictationPipeline.Input(rawText: text, appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil, preferences: prefs, applyCleanupGuards: true),
+                    cleanup: nil
+                )
+                let pre = await taggerPreClean(text, asr: taggerASR(forEngine: engineName), style: .clean, protectedTerms: entry.terms)
+                let out = await DictationPipeline.process(
+                    DictationPipeline.Input(rawText: pre.text, appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil, preferences: prefs, applyCleanupGuards: true),
+                    cleanup: nil
+                )
+                let refWords = normalizeWords(entry.reference)
+                return ClipEval(
+                    entry: entry, baseText: base.insertionText, outText: out.insertionText,
+                    outcome: pre.ok ? .applied : .failed, cleanupMs: pre.ms, refCount: refWords.count,
+                    baseEdits: wordEditDistance(refWords, normalizeWords(base.insertionText)),
+                    fmEdits: wordEditDistance(refWords, normalizeWords(out.insertionText))
+                )
+            }
             let out = await DictationPipeline.process(
                 DictationPipeline.Input(
                     rawText: text,
@@ -1885,7 +2004,29 @@ func runRealASREvaluation(
 struct CleanupBenchMain {
     static func main() async {
         let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--tagger-asr"), args.indices.contains(i + 1) {
+            benchTaggerASR = args[i + 1]
+        }
+        if let i = args.firstIndex(of: "--tagger-file"), args.indices.contains(i + 1) {
+            // One JSON object per line: {"id", "ref", "text"}; prints the tagger's output for each.
+            _ = await benchHexTagger.warm()
+            let lines = (try? String(contentsOfFile: args[i + 1], encoding: .utf8))?.split(separator: "\n") ?? []
+            for line in lines {
+                guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: String],
+                      let text = obj["text"] else { continue }
+                let out = await benchHexTagger.clean(text, asr: benchTaggerASR, protectedTerms: [], budget: 2.0) ?? "<nil>"
+                print("[\(obj["id"] ?? "?")]\n  ref: \(obj["ref"] ?? "")\n  in:  \(text)\n  out: \(out)\(out == text ? "  (unchanged)" : "")")
+            }
+            return
+        }
+        if args.contains("--tagger-smoke") {
+            await runTaggerSmoke()
+            return
+        }
         let resolved = resolveBenchStage(args: args)
+        if resolved.stage is BenchHexTaggerStage || resolved.stage is BenchHexTaggerPreStage {
+            fputs("Warming Hex tagger: loaded=\(await benchHexTagger.warm())\n", stderr)
+        }
         var concurrency = 1
         if let cIdx = args.firstIndex(of: "--concurrency"), args.indices.contains(cIdx + 1),
            let parsed = Int(args[cIdx + 1]) {
