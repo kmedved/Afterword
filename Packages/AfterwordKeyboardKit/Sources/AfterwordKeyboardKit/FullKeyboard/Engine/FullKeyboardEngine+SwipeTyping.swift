@@ -124,9 +124,10 @@ extension FullKeyboardEngine {
     }
 
     /// Whether a letter touch may become a swipe now: on the letters page of a text or web
-    /// search field (not an address or a URL), with no accent menu open.
+    /// search field (not an address or a URL), with no accent menu open. Afterword (from Jex):
+    /// never in a literal field (`needsLiteralText`), where a swipe would type a word.
     var allowsSwipes: Bool {
-        layerState.layer == .letters && field.takesWords && activeAccentMenu == nil
+        !needsLiteralText && layerState.layer == .letters && field.takesWords && activeAccentMenu == nil
     }
 
     /// The letter keys a swipe is read against, where they're drawn.

@@ -305,6 +305,33 @@ Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both;
   - **Memory:** loading and running it adds about `33 MB` peak memory footprint (`2.2 → 35.2 MB`; `95 MB` RSS including mapped weights). That fits the Mac and the iPhone host app's warm session. Inside the keyboard it would sit on top of the `62.5 MB` measured peak (`Cohere Nano` + `HexTypingLM-38M` + Live Word Preview), which is unverified on device.
 - **Packaging & verification gate:** Added `PrivacyInfo.xcprivacy` across all 5 targets, complete `THIRD_PARTY_NOTICES.md` + Mac/iPhone Acknowledgements UI, automatic build-phase stripping of unused `FluidAudio_LuxTtsG2pResources.bundle` (eSpeak NG GPL-3.0 / CC BY-SA TTS data) from `Afterword-Mac`, `Afterword-iPhone`, and `Afterword-Keyboard` verified absent by one-command `./scripts/verify-all.sh` (6/6 steps passing). Deploy `DictationProjectSymbols` schema to CloudKit Production alongside the Watch hardware pass before external distribution.
 
+## 12. iPhone Keyboard: Hex Resync & Literal Fields (2026-12-09)
+
+**Decision:** Resync the keyboard to Hex `dev` `25604a4d`, and make login-style fields type exactly what was tapped, with one `KeyboardFieldPolicy` shared by typing and dictation cleanup. This was prompted by Jex (github.com/joelhooks/jex), Joel Hooks's MIT iOS fork of Hex. Details and the keep-list for future merges are in [UPSTREAM.md](../Packages/AfterwordKeyboardKit/UPSTREAM.md).
+
+- **Cross-row taps (Hex #3664):** at `0bc0d8db`, the swipe-fitted `en.hxkg` key Gaussians also scored taps. A tap at the exact centre of the key one row off (`i`/`o` landing on `j`/`k`) went uncorrected: "thjs", "thjnk", "everythjnf", "versikn", "workjng" and "mornjng" stayed as typed. That was `17/23` before and is `23/23` after (`TypingRegressionTests.testCrossRowSlipsAtKeyCentresCorrect`). The typing-policy suites with the real `HexTypingLM-38M` are unchanged: `215/215` and `210/210`, and the contested set is `101/225` both before and after.
+- **Literal fields:** a web login form that leaves autocorrection and capitals at Default used to get "teh jsmith" capitalized and corrected. `FullKeyboardEngine.needsLiteralText` now covers:
+  - secure entry;
+  - `.emailAddress` and `.URL` keyboards;
+  - the username, email, URL, password, new-password, one-time-code, phone, card-number and card-security-code content types.
+
+  It turns off auto-capitals, autocorrect, text replacement, suggestions, swipe typing, smart quotes and dashes, and the double-space period. Web search boxes also keep `"` and `-` straight now. Keyboard dictation cleanup asks the same policy (`blocksTextCleanup`). That keeps the previous search, URL and number-pad rules, and adds secure entry and the card content types.
+- **Passwords chip in email fields (from Jex):** email fields, by content type or Safari's `type="email"` keyboard, now offer the strip's Passwords chip, which takes you to Apple's keyboard where iOS AutoFill lives. In login and email fields the chip also stays after something is typed or filled in, since those fields have no word suggestions now. It only offers: unlike Jex's opt-in "Switch for passwords", the keys never switch keyboards by themselves.
+- **Typing model waits during trackpad drags:** every cursor move from the space-bar trackpad restarted `syncTypingLM`'s `40 ms` debounce, so a thumb resting mid-drag ran `HexTypingLM-38M` on the Neural Engine for a spot the cursor was about to leave. The model now waits while the trackpad or a two-thumb selection has the cursor, and reads the field once where the cursor stopped. In `TrackpadAndPasswordsTests`, a 5-pause drag went from `5` model runs to `0`, with `1` at the lift.
+- **Not adopted:**
+  - **Jex's Gboard context model:** Google's code and weights.
+  - **Hex #3644 (streaming audio):** Afterword's keyboard already writes capture to disk as it records, and Cohere Nano and FluidAudio already read it in chunks, so there is nothing to save.
+  - **Hex #3740's Typing insights editing:** Afterword has no such screen. Only the keyboard's `editedAt` reload came along.
+  - **Jex's other extras:** key hints, SpaceCursor, "Switch for passwords", incognito, long-press delay, cursor speed and clipboard history.
+- **Memory on the physical iPhone Duo (iOS 27.3, `scripts/duo-dictation-bench.py`, largest keyboard footprint against a `177 MB` limit):** unchanged. Runs vary by about `3 MB`.
+
+  | Lane | Before (`0bc0d8db`) | After (`25604a4d` + literal fields) |
+  |---|---:|---:|
+  | `--lane automatic --require-typing-ready` | `58.4 MB` | `58.3 MB`, `58.6 MB` |
+  | `--lane live-preview` (`Cohere Nano` + `HexTypingLM-38M` + Live Word Preview) | `62.4 MB`, `65.2 MB` | `62.3 MB`, `62.5 MB` |
+
+  Every run above passed on `Cohere Nano`. On both builds, the first dictation after an install still goes to Apple Speech (`fallback="still loading"`, `63.1 MB` before and `63.9 MB` after) while Nano's Core ML compile runs. That run is a warm-up and isn't counted.
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

@@ -176,6 +176,15 @@ Hex's English resources carry these sources, which Afterword passes on unchanged
 
 `en.names` holds capitalization shares counted in the same Google Books Ngram data.
 
+## Jex (joelhooks/jex)
+
+The keyboard's literal-field check (`KeyboardFieldPolicy`, in
+`Packages/AfterwordKeyboardKit/Sources/AfterwordKeyboardKit/Support/KeyboardFieldPolicy.swift`),
+which keeps username, email, URL, password, code and card fields exactly as typed, and the
+Passwords chip in email fields (`KeyboardClipboardTracker.expectsLogin` and `offer`, in
+`FullKeyboard/KeyboardClipboard.swift`) are adapted from Jex (<https://github.com/joelhooks/jex>),
+a fork of Hex released under Hex's MIT License, reproduced above.
+
 ## HexTypingLM-38M (Smart context autocorrect)
 
 Afterword's iPhone app downloads Hex's neural typing model, **HexTypingLM-38M v1** (fp16 Core ML),

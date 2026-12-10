@@ -162,13 +162,15 @@ extension FullKeyboardEngine {
         target.documentContextBeforeInput.map(SmartPunctuation.plain)
     }
 
-    /// Smart quotes in this field: a text or web search field that doesn't turn them off.
+    /// Smart quotes in this field: a prose text field that doesn't turn them off. Afterword
+    /// (from Jex): not a web search field, whose syntax needs the ASCII `"` and `-` tapped, nor
+    /// a literal field (`needsLiteralText`, which also covers secure entry).
     var smartQuotes: Bool {
-        field.takesWords && target.isSecureTextEntry != true && SmartPunctuation.isOn(target.smartQuotesType)
+        field == .text && !needsLiteralText && SmartPunctuation.isOn(target.smartQuotesType)
     }
 
     var smartDashes: Bool {
-        field.takesWords && target.isSecureTextEntry != true && SmartPunctuation.isOn(target.smartDashesType)
+        field == .text && !needsLiteralText && SmartPunctuation.isOn(target.smartDashesType)
     }
 
     /// `text` as it goes into the field, after `previous` (the character before the cursor in

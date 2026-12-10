@@ -3,9 +3,23 @@
 `Sources/AfterwordKeyboardKit/FullKeyboard/` is adapted from MIT-licensed
 [anomalyco/hex](https://github.com/anomalyco/hex) (`ios/HEXShared/FullKeyboard`).
 
-**Last synced:** Hex `dev` at `0bc0d8db` (2026-12-08). Use this as `<base-commit>` next time.
+**Last synced:** Hex `dev` at `25604a4d` (2026-12-09). Use this as `<base-commit>` next time.
 
-This sync brought in Hex's autocorrect work from Dec 2–8, 2026:
+The 2026-12-09 sync (`0bc0d8db` → `25604a4d`) brought in:
+
+- **Cross-row taps correct again (#3664):** the swipe-fitted `en.hxkg` key Gaussians no longer
+  score taps (they stay for swipes). With them, a tap at the exact centre of the key one row off
+  (`i`/`o` landing low on `j`/`k`) went uncorrected: "thjs", "thjnk", "everythjnf",
+  "versikn", "workjng" and "mornjng" stayed as typed (17/23 before, 23/23 after;
+  `TypingRegressionTests`). Also a steady suggestion strip with no flash on each key, and no
+  lowercase typo rewritten into a mostly-capitalized proper noun.
+- **Short words stay correctable and fairer key borders (#3626)**, **swipe fixes (#3625)**,
+  and **neural typeahead (#3587):** next-word and completion slots from HexTypingLM-38M's
+  already-computed odds, with no extra model calls per key.
+- **Learned-typing-fix reload (#3740, keyboard half only):** the journal reloads when another
+  process edits a fix (`editedAt`).
+
+The 2026-12-08 sync brought in Hex's autocorrect work from Dec 2–8, 2026:
 
 - **Typing policy H1 (#3488):** leaves code and CLI tokens, URLs, paths, emails, handles,
   `camelCase` and `snake_case` as typed. It also splits a missed space before a capitalized name
@@ -31,6 +45,9 @@ These stay out and are kept compiling as inert hooks
 - **Multi-language input-mode signals:** Afterword's keyboard types English only.
 - **Clipboard history:** the code came along with the sync but stays off
   (`experiments.clipboardHistory`) and isn't offered in Settings.
+- **Editing typing fixes from Typing insights (#3740):** Hex's app-side
+  `TypingJournal.removeTypingFix` / `updateTypingFix` and `TypingJournalSnapshot.typingFixes`
+  (Afterword has no Typing insights screen). Resolve those two conflict regions to Afterword's side.
 
 Afterword also keeps its own dictation recording panel, with the style button that Hex removed.
 
@@ -38,6 +55,24 @@ Afterword also keeps its own dictation recording panel, with the style button th
 
 Keep these when merging Hex again (they are small edits inside upstream files):
 
+- **Literal fields (from Jex, github.com/joelhooks/jex, MIT):** `FullKeyboardEngine.needsLiteralText`
+  (in `Engine/FullKeyboardEngine+Field.swift`) asks `KeyboardFieldPolicy.keepsTextLiteral`
+  (`Support/KeyboardFieldPolicy.swift`), and guards `autoCapitalizationMode`,
+  `refreshSuggestions`, `acceptSuggestion`, `applyTextReplacement`, `finishWord` and `typeSpace`
+  in `Engine/FullKeyboardEngine.swift`, plus `allowsSwipes` (`Engine/FullKeyboardEngine+SwipeTyping.swift`)
+  and `smartQuotes` / `smartDashes` (`SmartPunctuation.swift`, which also keep a web search box's
+  `"` and `-` straight). Username, email, URL, password, code and card fields type
+  exactly what was tapped even when the host leaves autocorrection and capitals at Default (a web
+  login form). The keyboard's dictation cleanup asks the same policy (`blocksTextCleanup`).
+- **Passwords chip in email fields (from Jex, MIT):** `KeyboardClipboardTracker.expectsLogin`
+  also takes `.emailAddress` content and the email keyboard, and `offer` keeps Passwords in a
+  login or email field once something is typed (`KeyboardClipboard.swift`). Chip only: Jex's
+  "Switch for passwords" stays out.
+- **Typing model waits for the trackpad:** `refreshSuggestions` calls
+  `syncTypingLMUnlessTrackpad` (`Engine/FullKeyboardEngine+Trackpad.swift`), which holds the
+  boundary while `typingLMWaitsForTrackpad` (`NeuralTyping.heldForTrackpad`). The lift, the
+  two-thumb selection's end, cancel or action, and a cancelled touch call
+  `resumeTypingLMAfterTrackpad`, so the model reads the field once where the cursor stopped.
 - `TypingJournal.blockedContentTypes`: also blocks every postal-address and payment-card
   content type, so the typing model and learning stay out of them as Settings promises.
 - `TypingLMArchiveWriter` (in `Support/TypingModelDownload.swift`): keeps a completion that
