@@ -14,7 +14,9 @@ bridge in `Packages/AfterwordCore/Sources/AfterwordCore/Keyboard` are adapted fr
 `en.hxkg`, `en.spellings`, `en.valid`, `en.names`, `never-suggest.tsv`), its neural typing
 model runtime and installer (Smart context autocorrect), its Cohere Transcribe 2.0 Nano
 runtime, in-keyboard loader and installer (keyboard dictation, `App/Shared/CohereNano`,
-`App/Keyboard/KeyboardCohereNano.swift`, `App/iPhone/CohereNanoInstaller.swift`), and its
+`App/Keyboard/KeyboardCohereNano.swift`, `App/iPhone/CohereNanoInstaller.swift`), its
+`CleanupTaggerV3.1` cleanup runtime and archive reader (Fast Local cleanup,
+`Packages/AfterwordCore/Sources/AfterwordCore/Dictation/CleanupTagger`), and its
 CC0-1.0 typing-policy test suites
 (`Packages/AfterwordKeyboardKit/Tests/AfterwordKeyboardKitTests/TypingPolicySuites`).
 
@@ -200,6 +202,19 @@ trained it from scratch (no base or teacher model) on these permissively license
   [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
 - **Aya Dataset** (Cohere Labs), licensed under the
   [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+
+## Hex CleanupTaggerV3.1 (Fast Local cleanup)
+
+Afterword's Mac and iPhone apps download Hex's dictation cleanup model, **CleanupTaggerV3.1**
+(`HexCleanupTagger-3-macos.zip`: an INT8 Core ML token tagger with its tokenizer and decoding
+weights), from Hex's release `model-cleanup-tagger-3`
+(<https://github.com/anomalyco/hex/releases/tag/model-cleanup-tagger-3>), pinned by size and
+SHA-256, and compile it on the device. It is not bundled with Afterword. Anomaly fine-tuned it
+from **Ettin encoder 32M** by the Johns Hopkins University Center for Language and Speech
+Processing (`jhu-clsp/ettin-encoder-32m`, <https://huggingface.co/jhu-clsp/ettin-encoder-32m>, a
+ModernBERT-architecture encoder), licensed under the
+[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) (full text below); Hex's release
+states the model is Apache-2.0.
 
 ## Cohere Transcribe 2.0 Nano for keyboard dictation (Hex's iOS conversion)
 
