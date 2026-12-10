@@ -31,6 +31,14 @@ SPEECH_CASES = (
     ("long-prompt", "Daniel", "Review the latest pull request. First check the retry behavior in the transcription coordinator. Then run the keyboard tests and tell me whether the last word appears when I stop talking."),
     ("silence", None, ""),
 )
+# Fast Local (Hex's CleanupTaggerV3.1 in the keyboard): spoken with a self-correction, graded
+# against the cleaned sentence (Cohere Nano's transcript of this clip, cleaned, in the 540-clip
+# bench). The fourth field is what's spoken.
+FAST_LOCAL_CASE = (
+    "fast-local-correction", "Samantha",
+    "Tell Maya I will arrive Wednesday, and bring the blue folder.",
+    "Tell Maya I will arrive Tuesday, actually Wednesday, and bring the blue folder.",
+)
 LONG_KEYBOARD_CASE = (
     "keyboard-long", "Samantha",
     "Bring the green bag when you leave the house. Walk down the street and stop at the corner. "
@@ -62,7 +70,7 @@ def duo_id(requested):
     return matches[0]
 
 
-def make_fixtures(folder, automatic=False, include_models=True, silence=False):
+def make_fixtures(folder, automatic=False, include_models=True, silence=False, fast_local=False):
     folder.mkdir(exist_ok=True)
     cases = []
     source = SPEECH_CASES if include_models else SPEECH_CASES[:1]
@@ -70,7 +78,11 @@ def make_fixtures(folder, automatic=False, include_models=True, silence=False):
         source += (LONG_KEYBOARD_CASE,)
     if silence:
         source = tuple(case for case in SPEECH_CASES if case[0] == "silence")
-    for slug, voice, reference in source:
+    if fast_local:
+        source = tuple(case for case in SPEECH_CASES if case[0].startswith("quick-message")) + (FAST_LOCAL_CASE,)
+    for case in source:
+        slug, voice, reference = case[:3]
+        spoken = case[3] if len(case) > 3 else reference
         wav = folder / (slug + ".wav")
         if voice is None:
             with wave.open(str(wav), "wb") as quiet:
@@ -79,7 +91,7 @@ def make_fixtures(folder, automatic=False, include_models=True, silence=False):
         else:
             aiff = folder / (slug + ".aiff")
             rate = "115" if slug == LONG_KEYBOARD_CASE[0] else "170"
-            run("say", "-v", voice, "-r", rate, "-o", str(aiff), reference)
+            run("say", "-v", voice, "-r", rate, "-o", str(aiff), spoken)
             run("afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(wav))
             aiff.unlink()
         with wave.open(str(wav), "rb") as audio:
@@ -265,15 +277,47 @@ def verify_keyboard_live_preview(before, after, output):
     print(f"Largest logged keyboard footprint during live preview: {peak}.", flush=True)
 
 
-def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_ready, silence=False, live_preview=False):
+def verify_keyboard_fast_local(before, after, output):
+    fresh = fresh_keyboard_logs(before, after)
+    results = [line.split("dictation: ", 1)[1] for line in fresh if "dictation: engine=" in line]
+    loads = [line.split("cleanup model: ", 1)[1] for line in fresh if "cleanup model: " in line]
+    inserted = [line.split("inserted: ", 1)[1] for line in fresh if "inserted: " in line]
+    (output / "keyboard-fast-local.txt").write_text("\n".join(loads + results + inserted) + "\n")
+    if len(results) != 5:
+        raise SystemExit(f"Expected five dictations, found {len(results)}. See keyboard-fast-local.txt.")
+    last = results[-1]
+    if not last.startswith("engine=cohere-nano result=text "):
+        raise SystemExit(f"The Fast Local clip did not run on Cohere Nano. {last}")
+    if "cleanupEngine=fast-local" not in last or "cleanup=applied" not in last:
+        raise SystemExit(f"Fast Local did not clean the last dictation in the keyboard. {last}")
+    if not any(load.startswith("result=loaded") for load in loads):
+        raise SystemExit(f"The keyboard never logged a Fast Local model load. {loads}")
+    footprints = [float(value) for line in fresh for value in re.findall(r"\bfootprint(?: |MB=)(\d+(?:\.\d+)?)", line)]
+    limits = [float(value) for line in fresh for value in re.findall(r"\blimitMB=(\d+(?:\.\d+)?)", line)]
+    peak = f"{max(footprints):.1f} MB" if footprints else "unknown"
+    limit = f"{max(limits):.1f} MB" if limits else "unknown"
+    cleanup_ms = re.search(r"\bcleanupMs=(\d+)", last)
+    typing = re.search(r"\btypingReady=(true|false)", last)
+    print("Fast Local model loads:\n" + "\n".join(loads), flush=True)
+    print("Dictations:\n" + "\n".join(results), flush=True)
+    print("Insertions:\n" + "\n".join(inserted), flush=True)
+    print(f"Fast Local cleanup on the last clip: {cleanup_ms[1] if cleanup_ms else '?'} ms; typing model loaded: "
+          f"{typing[1] if typing else '?'}; peak keyboard footprint {peak} of {limit}.", flush=True)
+
+
+def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_ready, silence=False, live_preview=False,
+                  fast_local=False):
     result = output / f"Keyboard-{uuid.uuid4().hex[:8]}.xcresult"
-    log_name = "live-preview.log" if live_preview else "silence.log" if silence else "automatic.log" if automatic else "keyboard.log"
+    log_name = "live-preview.log" if live_preview else "silence.log" if silence else "fast-local.log" if fast_local \
+        else "automatic.log" if automatic else "keyboard.log"
     log = output / log_name
     method = "testAutomaticFromIdle" if automatic else "testDictateIntoAnotherApp"
     if silence:
         method = "testSilenceInKeyboard"
     elif live_preview:
         method = "testLivePreviewInKeyboard"
+    elif fast_local:
+        method = "testFastLocalInKeyboard"
     print("Waiting for the Duo to be ready for the UI test.", flush=True)
     await_test_device(device, wait_for_unlock, open_settings=automatic)
     suffix = result.stem
@@ -291,6 +335,8 @@ def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_rea
                 after = keyboard_logs(device, output, "after-" + suffix)
                 if silence:
                     verify_keyboard_silence(before, after, output)
+                elif fast_local:
+                    verify_keyboard_fast_local(before, after, output)
                 elif live_preview:
                     verify_keyboard_live_preview(before, after, output)
                 else:
@@ -395,8 +441,8 @@ def main():
     parser.add_argument("--profile", default="iPhone Duo Development Wildcard")
     parser.add_argument("--output", type=Path, help="Run directory, defaults to a fresh temporary directory.")
     parser.add_argument("--team", help="Development team, defaults to App/Config/Signing.local.xcconfig.")
-    parser.add_argument("--lane", choices=("all", "models", "keyboard", "automatic", "silence", "live-preview"), default="all",
-                        help="Compare recognizers and test the configured route (all), run the in-keyboard Nano suite (automatic), test silent capture (silence), or test opt-in live word preview (live-preview).")
+    parser.add_argument("--lane", choices=("all", "models", "keyboard", "automatic", "silence", "live-preview", "fast-local"), default="all",
+                        help="Compare recognizers and test the configured route (all), run the in-keyboard Nano suite (automatic), test silent capture (silence), test opt-in live word preview (live-preview), or test Fast Local cleanup in the keyboard (fast-local).")
     parser.add_argument("--wait-for-unlock", type=int, default=240, help="Seconds to wait for the Duo's UI to become available.")
     parser.add_argument("--build-only", action="store_true", help="Sign the harness without installing or launching anything.")
     parser.add_argument("--require-typing-ready", action="store_true", help="Require the typing model to be loaded for the final Nano clip.")
@@ -410,7 +456,9 @@ def main():
     include_models = args.lane in ("models", "all")
     silence = args.lane == "silence"
     live_preview = args.lane == "live-preview"
-    fixtures = make_fixtures(output / "Fixtures", automatic=args.lane == "automatic", include_models=include_models, silence=silence)
+    fast_local = args.lane == "fast-local"
+    fixtures = make_fixtures(output / "Fixtures", automatic=args.lane == "automatic", include_models=include_models,
+                             silence=silence, fast_local=fast_local)
     generate_project(output, team, args.profile, include_models=include_models)
     build_for_device(output)
     if args.build_only:
@@ -422,12 +470,12 @@ def main():
         except (subprocess.SubprocessError, SystemExit) as error:
             print(f"Recognizer benchmark did not complete. {error}", file=sys.stderr, flush=True)
             passed = False
-    if args.lane in ("keyboard", "automatic", "silence", "live-preview", "all"):
+    if args.lane in ("keyboard", "automatic", "silence", "live-preview", "fast-local", "all"):
         try:
-            keyboard_test(device, output, automatic=args.lane in ("automatic", "silence", "live-preview"),
+            keyboard_test(device, output, automatic=args.lane in ("automatic", "silence", "live-preview", "fast-local"),
                           wait_for_unlock=args.wait_for_unlock,
                           require_typing_ready=args.require_typing_ready,
-                          silence=silence, live_preview=live_preview)
+                          silence=silence, live_preview=live_preview, fast_local=fast_local)
         except (subprocess.SubprocessError, SystemExit) as error:
             print(f"Keyboard test did not pass. {error}", file=sys.stderr, flush=True)
             passed = False

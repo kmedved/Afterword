@@ -61,8 +61,46 @@ final class KeyboardPCMFile {
     }
 }
 
+/// Decides the capture page's microphone requests. It is stateless and never released, so the
+/// web view always has an answer: a web view left with no UI delegate (its capture torn down or
+/// released while WebKit still validates a `getUserMedia` request) falls back to WebKit's own
+/// permission alert, and UIKit aborts an app extension that presents one
+/// (`_UIApplicationAssertForExtensionType`, seen on the Duo on 2026-12-09).
 @MainActor
-final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+private final class KeyboardCapturePermissionDelegate: NSObject, WKUIDelegate {
+    /// The keyboard's own page in its main frame, as `KeyboardCapturePagePolicy` allows.
+    static let page = KeyboardCapturePermissionDelegate(grants: true)
+    /// After teardown: every request is denied.
+    static let denyAll = KeyboardCapturePermissionDelegate(grants: false)
+
+    private let grants: Bool
+
+    private init(grants: Bool) {
+        self.grants = grants
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
+    ) {
+        // Only the keyboard's own page; the system microphone permission still applies.
+        // Its exact origin (https, its host, the default port) in its main frame.
+        let granted = grants && KeyboardCapturePagePolicy.grantsMicrophone(
+            scheme: origin.protocol,
+            host: origin.host,
+            port: origin.port,
+            isMainFrame: frame.isMainFrame,
+            isMicrophone: type == .microphone
+        )
+        decisionHandler(granted ? .grant : .deny)
+    }
+}
+
+@MainActor
+final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     enum Event {
         case started(sampleRate: Double)
         /// One PCM chunk, numbered from 1 per capture (`KeyboardCaptureChunkLedger`).
@@ -96,7 +134,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         super.init()
         configuration.userContentController.add(WeakMessageHandler(self), name: Self.messageHandlerName)
         webView.navigationDelegate = self
-        webView.uiDelegate = self
+        webView.uiDelegate = KeyboardCapturePermissionDelegate.page
         webView.isUserInteractionEnabled = false
         webView.isAccessibilityElement = false
         webView.alpha = 0.02
@@ -130,7 +168,8 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         startWhenLoaded = false
         webView.stopLoading()
         webView.navigationDelegate = nil
-        webView.uiDelegate = nil
+        // Never nil: a request still in flight gets a denial, not WebKit's alert.
+        webView.uiDelegate = KeyboardCapturePermissionDelegate.denyAll
         webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageHandlerName)
         webView.removeFromSuperview()
     }
@@ -141,25 +180,6 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             startWhenLoaded = false
             start()
         }
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
-        initiatedByFrame frame: WKFrameInfo,
-        type: WKMediaCaptureType,
-        decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
-    ) {
-        // Only the keyboard's own page; the system microphone permission still applies.
-        // Its exact origin (https, its host, the default port) in its main frame.
-        let granted = KeyboardCapturePagePolicy.grantsMicrophone(
-            scheme: origin.protocol,
-            host: origin.host,
-            port: origin.port,
-            isMainFrame: frame.isMainFrame,
-            isMicrophone: type == .microphone
-        )
-        decisionHandler(granted ? .grant : .deny)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

@@ -201,9 +201,7 @@ final class KeyboardLocalDictation {
         if !isSearchOrURLField, style != .verbatim, prefs.hostCleanupTier.usesFoundationModels {
             KeyboardFoundationCleanup.prewarm(style: style, preferences: prefs)
         }
-        if !isSearchOrURLField, style != .verbatim, prefs.hostCleanupTier == .localTagger {
-            KeyboardTaggerCleanup.prewarm(typingState: typingModelState())
-        }
+
         return true
     }
 
@@ -983,7 +981,8 @@ struct KeyboardTranscriptionContext: Sendable {
 }
 
 /// Fast Local inside the keyboard: Hex's `CleanupTaggerV3.1` (`CleanupTagger`), on iPhones with
-/// 8 GB of memory or more only. Its model (about 36 MB loaded) loads while the user speaks, never
+/// 8 GB of memory or more only. Its model (about 36 MB loaded) loads once a dictation has been
+/// transcribed (the microphone closed, the speech model already in memory), never
 /// beside another Core ML load (Cohere Nano, Parakeet or the typing model), never without
 /// `loadHeadroom` free, and never again once two loads in a row ended the keyboard
 /// (`KeyboardModelLoadGuard`). A dictation never waits for it: until it's loaded, the formatter's
@@ -1022,7 +1021,7 @@ enum KeyboardTaggerCleanup {
         return nil
     }
 
-    /// Starts loading the model when nothing stands in the way (the dictation's start).
+    /// Starts loading the model when nothing stands in the way (after a dictation's transcript).
     static func prewarm(typingState: String) {
         let loads = SharedSpeechModels.cleanupTaggerLoadGuard()
         if !notedLaunch {
@@ -1057,6 +1056,10 @@ enum KeyboardTaggerCleanup {
         isSearchOrURLField: Bool,
         typingState: String
     ) async -> KeyboardFoundationCleanup.Outcome {
+        // The capture is over and the speech model is in memory: the moment to load, for this
+        // dictation if it's quick enough, otherwise for the next.
+        let blocker = loadBlocker(typingState: typingState)
+        if !tagger.isLoaded, blocker == nil { prewarm(typingState: typingState) }
         if DictationCleanupSkipPolicy.shouldSkipLLM(
             text: formatted,
             style: style,
@@ -1073,8 +1076,6 @@ enum KeyboardTaggerCleanup {
             return .init(text: formatted, status: "unavailable", milliseconds: 0, wasCold: nil, reason: "not_installed")
         }
         guard tagger.isLoaded else {
-            let blocker = loadBlocker(typingState: typingState)
-            prewarm(typingState: typingState)
             return .init(text: formatted, status: "skipped", milliseconds: 0, wasCold: true, reason: blocker ?? "loading")
         }
         let available = KeyboardLocalDictation.memoryHeadroom

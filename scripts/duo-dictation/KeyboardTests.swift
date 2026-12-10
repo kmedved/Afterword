@@ -33,6 +33,61 @@ final class KeyboardTests: XCTestCase {
         runDictation(requireInKeyboard: true, sequence: ["quick-message"])
     }
 
+    /// Fast Local in the keyboard: picks the tier (the app downloads the model on the phone),
+    /// then warm-up clips (Cohere Nano, the typing model and the cleanup model load) and the
+    /// self-correction clip, graded against the cleaned sentence. Restores the tier after.
+    @MainActor
+    func testFastLocalInKeyboard() {
+        guard prepareAutomatic() else { return }
+        let fastLocal = "Fast Local (On-Device · ~3 ms)"
+        guard let found = setCleanupTier(fastLocal) else { return }
+        // A run stopped before its restore leaves Fast Local on; put back the default then.
+        let previous = found == fastLocal ? "Rules Only (Fastest)" : found
+        defer { _ = setCleanupTier(previous) }
+        let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
+        // SwiftUI reads the status row as one element ("Fast Local Model, Ready (On-Device)").
+        let ready = settings.descendants(matching: .any).matching(NSPredicate(
+            format: "label CONTAINS 'Ready (On-Device)'"
+        )).firstMatch
+        guard ready.waitForExistence(timeout: 240) else {
+            XCTFail("The Fast Local model did not become ready in the app.")
+            return
+        }
+        // Four warm-ups: Cohere Nano compiles after an install (about 27 s), and Fast Local loads
+        // only after a dictation Nano transcribed, never while the microphone opens.
+        runDictation(requireInKeyboard: true, sequence: [
+            "quick-message", "quick-message", "quick-message", "quick-message", "fast-local-correction",
+        ])
+    }
+
+    /// Picks `option` in Text Cleanup; returns the option it replaced, or nil after a failure.
+    @MainActor
+    private func setCleanupTier(_ option: String) -> String? {
+        let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
+        settings.activate()
+        guard settings.navigationBars["Keyboard"].waitForExistence(timeout: 5) else {
+            XCTFail("The Afterword keyboard settings did not open for the cleanup tier.")
+            return nil
+        }
+        let picker = settings.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Text Cleanup'")).firstMatch
+        for _ in 0..<2 where !picker.isHittable { settings.swipeDown() }
+        for _ in 0..<6 where !picker.isHittable { settings.swipeUp() }
+        guard picker.waitForExistence(timeout: 4), picker.isHittable else {
+            XCTFail("The Text Cleanup picker did not appear.")
+            return nil
+        }
+        let current = picker.label.components(separatedBy: ", ").dropFirst().joined(separator: ", ")
+        if current == option { return current }
+        picker.tap()
+        let choice = settings.buttons[option].firstMatch
+        guard choice.waitForExistence(timeout: 4) else {
+            XCTFail("Text Cleanup has no option \(option).")
+            return nil
+        }
+        choice.tap()
+        return current.isEmpty ? "Rules Only (Fastest)" : current
+    }
+
     @MainActor
     private func prepareAutomatic() -> Bool {
         let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")

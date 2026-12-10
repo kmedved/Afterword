@@ -170,6 +170,10 @@ private struct KeyboardFixtureView: View {
                     Button("Play silence") { Task { await playFixture("silence") } }
                         .accessibilityIdentifier("play-silence")
                 }
+                if Bundle.main.url(forResource: "fast-local-correction", withExtension: "wav", subdirectory: "Fixtures") != nil {
+                    Button("Play fast local") { Task { await playFixture("fast-local-correction") } }
+                        .accessibilityIdentifier("play-fast-local-correction")
+                }
             }
             .disabled(player != nil)
             Button("Clear fixture field") { input = "" }
