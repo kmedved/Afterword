@@ -152,8 +152,6 @@ private final class CohereMetalGPU {
 private final class CohereMetalWeights {
     let index: CohereMetalIndex
     let buffer: MTLBuffer
-    private let mapping: UnsafeMutableRawPointer
-    private let mappedLength: Int
 
     init(device: MTLDevice, folder: URL) throws {
         let indexURL = folder.appendingPathComponent("index.json")
@@ -172,7 +170,9 @@ private final class CohereMetalWeights {
         guard fd >= 0 else { throw CohereMetalError.missingModel(weightsURL.path) }
         defer { close(fd) }
         var info = stat()
-        fstat(fd, &info)
+        guard fstat(fd, &info) == 0 else {
+            throw CohereMetalError.badModel("Cannot stat weights.bin")
+        }
         let length = Int(info.st_size)
         guard length > 0, length % Int(getpagesize()) == 0 else {
             throw CohereMetalError.badModel("weights.bin size (\(length)) is not page-aligned")
@@ -180,22 +180,18 @@ private final class CohereMetalWeights {
         guard let pointer = mmap(nil, length, PROT_READ, MAP_PRIVATE, fd, 0), pointer != MAP_FAILED else {
             throw CohereMetalError.badModel("mmap failed for weights.bin")
         }
+        // The buffer owns the mapping and unmaps it when Metal releases the buffer, not when this object goes
+        // away while a command buffer that reads the weights may still be in flight (upstream cohere-metal d9926b8).
         guard let buffer = device.makeBuffer(
             bytesNoCopy: pointer,
             length: length,
             options: .storageModeShared,
-            deallocator: nil
+            deallocator: { pointer, length in munmap(pointer, length) }
         ) else {
             munmap(pointer, length)
             throw CohereMetalError.badModel("Could not wrap weights.bin in Metal buffer")
         }
-        self.mapping = pointer
-        self.mappedLength = length
         self.buffer = buffer
-    }
-
-    deinit {
-        munmap(mapping, mappedLength)
     }
 
     func offset(_ name: String) throws -> Int {
@@ -779,6 +775,10 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
 
     // MARK: - Kernel Encoding Helpers
 
+    /// Unpaired (D, D) and (D, F) shapes take the residual epilogue (`out += y`). They must never use 16x32/4 or
+    /// 32x16/4: with 4 simdgroups on those tiles, matmul2d can hand one output element to two simdgroups, so the
+    /// residual is added twice and the two adds race (upstream cohere-metal 0acad39 and bcd0895). That hit every
+    /// clip under ~6.4 s (M <= 80), so the same short clip could transcribe differently from run to run.
     private static func gemmTile(M: Int, N: Int, K: Int, paired: Bool) -> (Int, Int, Int) {
         switch (N, K, paired) {
         // Nano (D=768, F=2304)
@@ -786,13 +786,13 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         case (768, 2304, false): M <= 160 ? (32, 32, 4) : (64, 32, 2)
         case (2304, 768, false), (2048, 768, false): M <= 160 ? (64, 32, 4) : (32, 128, 4)
         case (768, 768, true): M <= 80 ? (16, 32, 2) : M <= 160 ? (32, 32, 4) : (64, 32, 2)
-        case (768, 768, false): M <= 80 ? (16, 32, 4) : M <= 160 ? (16, 32, 2) : (32, 64, 4)
+        case (768, 768, false): M <= 160 ? (16, 32, 2) : (32, 64, 4)
         // 2B (D=1280, F=3840)
         case (3840, 1280, true): M <= 80 ? (32, 32, 2) : (32, 128, 4)
         case (1280, 3840, false): M <= 160 ? (32, 32, 4) : (64, 64, 4)
         case (3840, 1280, false), (2048, 1280, false): M <= 160 ? (64, 32, 4) : (32, 128, 4)
         case (1280, 1280, true): M <= 80 ? (16, 32, 2) : M <= 160 ? (32, 32, 4) : (64, 64, 4)
-        case (1280, 1280, false): M <= 80 ? (16, 32, 4) : M <= 160 ? (32, 32, 4) : (32, 64, 4)
+        case (1280, 1280, false): M <= 80 ? (16, 32, 2) : M <= 160 ? (32, 32, 4) : (32, 64, 4)
         default: (64, 32, 4)
         }
     }

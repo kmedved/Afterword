@@ -1501,12 +1501,59 @@ actor CohereModelStore {
         defer { activeDictationCount -= 1 }
         let runner = try ensureDictationRunner(variant: variant)
         let langKey = CohereModelCatalog.languageKey(for: locale)
-        return try runner.transcribeWindow(
-            audio: samples,
+        return try Self.transcribeGuardedWindow(
+            runner: runner,
+            audio: samples[...],
             langKey: langKey,
-            modeKey: "clean",
             offsetMs: 0,
             includeTiming: includeTiming
+        )
+    }
+
+    /// One window with repetition-loop recovery and silence gating (`CohereLoopGuard`): a silent window skips the
+    /// model; a window that hits the token cap or loops on a phrase is split at its quietest point near the middle
+    /// and both halves are transcribed again, keeping word times absolute through `offsetMs`.
+    nonisolated static func transcribeGuardedWindow(
+        runner: any CohereWindowRunner,
+        audio: ArraySlice<Float>,
+        langKey: String,
+        offsetMs: Int,
+        includeTiming: Bool,
+        depth: Int = 0
+    ) throws -> CohereWindowResult {
+        let seconds = Double(audio.count) / Double(CohereLoopGuard.sampleRate)
+        if CohereLoopGuard.isSilent(audio) {
+            return CohereWindowResult(text: "", words: [], windowSeconds: seconds, capped: false)
+        }
+        let result = try runner.transcribeWindow(
+            audio: Array(audio),
+            langKey: langKey,
+            modeKey: "clean",
+            offsetMs: offsetMs,
+            includeTiming: includeTiming
+        )
+        guard CohereLoopGuard.shouldSplit(text: result.text, capped: result.capped, sampleCount: audio.count, depth: depth) else {
+            return result
+        }
+        let cut = CohereLoopGuard.quietSplitIndex(audio)
+        let left = try transcribeGuardedWindow(
+            runner: runner, audio: audio[audio.startIndex..<cut], langKey: langKey,
+            offsetMs: offsetMs, includeTiming: includeTiming, depth: depth + 1
+        )
+        let right = try transcribeGuardedWindow(
+            runner: runner, audio: audio[cut..<audio.endIndex], langKey: langKey,
+            offsetMs: offsetMs + (cut - audio.startIndex) * 1_000 / CohereLoopGuard.sampleRate,
+            includeTiming: includeTiming, depth: depth + 1
+        )
+        let text = [left.text, right.text]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return CohereWindowResult(
+            text: text,
+            words: left.words + right.words,
+            windowSeconds: seconds,
+            capped: left.capped || right.capped
         )
     }
 
@@ -1649,10 +1696,10 @@ actor CohereModelStore {
         let holdbackMs = 2_000
 
         if samples.count <= maxChunkSamples {
-            let result = try runner.transcribeWindow(
-                audio: samples,
+            let result = try Self.transcribeGuardedWindow(
+                runner: runner,
+                audio: samples[...],
                 langKey: langKey,
-                modeKey: "clean",
                 offsetMs: 0,
                 includeTiming: true
             )
@@ -1668,10 +1715,10 @@ actor CohereModelStore {
             if remaining <= maxChunkSamples {
                 let slice = Array(samples[cursor..<samples.count])
                 let offsetMs = cursor * 1_000 / sampleRate
-                let result = try runner.transcribeWindow(
-                    audio: slice,
+                let result = try Self.transcribeGuardedWindow(
+                    runner: runner,
+                    audio: slice[...],
                     langKey: langKey,
-                    modeKey: "clean",
                     offsetMs: offsetMs,
                     includeTiming: true
                 )
@@ -1688,10 +1735,10 @@ actor CohereModelStore {
             ), (samples.count - pauseSample) >= minChunkSamples {
                 let slice = Array(samples[cursor..<pauseSample])
                 let offsetMs = cursor * 1_000 / sampleRate
-                let result = try runner.transcribeWindow(
-                    audio: slice,
+                let result = try Self.transcribeGuardedWindow(
+                    runner: runner,
+                    audio: slice[...],
                     langKey: langKey,
-                    modeKey: "clean",
                     offsetMs: offsetMs,
                     includeTiming: true
                 )
@@ -1704,10 +1751,10 @@ actor CohereModelStore {
             // keep words ending `<= duration - 2.0 s`, and advance raw PCM to `lastKept.endMs * 16`.
             let slice = Array(samples[cursor..<windowEnd])
             let offsetMs = cursor * 1_000 / sampleRate
-            let result = try runner.transcribeWindow(
-                audio: slice,
+            let result = try Self.transcribeGuardedWindow(
+                runner: runner,
+                audio: slice[...],
                 langKey: langKey,
-                modeKey: "clean",
                 offsetMs: offsetMs,
                 includeTiming: true
             )
