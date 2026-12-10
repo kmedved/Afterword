@@ -475,19 +475,21 @@ The INT8-decoder row (`COHERE_METAL_INT4=none`) comes from a second three-round 
 
 Following joint review across Opus, Fable, Astra, Carbon, and Neon, we ran four bounded follow-up tracks:
 
-1. **Quantized Metal 4 Cohere 2.15B (`q8/q4` & `q8/mixed`) and `--beam` (CLI-only probe via upstream `cohere-metal`):**
-   - **Result — `q8/q4` clears every bar (recommended next-sprint port; NOT ported in this sprint):**
-     - **Size:** `2,050.0 MiB` weights + `40.56 MiB` Afterword 2B alignment heads = **`2,090.6 MiB` (`-49.2%` vs Afterword FP16 `4,112.6 MiB`)**, clearing the `≥ 40%` reduction bar.
-     - **Accuracy (545 clips + G2):** **`2.99%` WER** with literally **`0 / 545` clips different from Afterword 2B FP16** (`delta = +0.000 pp`, 95% CI `[+0.000, +0.000]`), `0/3` silence hallucinations, G2 `39/58` (`5.41%` WER, `0/8` prose false rewrites). `q8/mixed` (`2,074.3 MiB`) also matched `2.99%` (`delta = +0.000 pp`, CI `[-0.071, +0.072]`).
-     - **Throughput & cold load (M5 Hub):** `216.9×` RTFx vs `114.9×` FP16 (`+89%`), cold load `0.08 s` vs `1.23 s`.
-     - **Idle Mac Studio (`Mac17,14`) warm latency (3 rotated rounds, same 30 s warm-up + 11-run drop-1 protocol, GPU `0–10%` busy):**
-       | Engine (idle Mac Studio, median ms) | 2 s | 8 s | 15 s | 30 s |
-       |---|---:|---:|---:|---:|
-       | `up-2.15b-q8q4` (INT8 enc + INT4 dec) | **`20.7`** (`20.6–21.3`) | **`32.4`** (`32.0–32.4`) | **`49.5`** (`49.0–49.7`) | **`101.1`** (`100.0–101.3`) |
-       | `up-2.15b` (FP16 enc + INT4 dec, same rounds) | `27.7` (`27.7–28.6`) | `43.8` (`43.7–44.7`) | `61.4` (`60.9–61.6`) | `114.0` (`113.3–115.8`) |
-       | Afterword 2B FP16 (from table above) | `29.0` | `38.2` | `55.5` | `100.0` |
-     - Even without Afterword's large-M 2B encoder tiles, `up-2.15b-q8q4` cuts 2 s / 8 s / 15 s latency by **29% / 15% / 11%** vs Afterword FP16 and matches at 30 s (`101.1` vs `100.0 ms`). Porting native INT8 encoder quantization (`gemm_q8`) into `CohereMetalEngine` (preserving Afterword's large-M 2B tiles and GPU alignment heads) is an explicit user decision point for the next sprint.
-   - **Result — `--beam` fails its bar (drop):** both `full-q8q4 --beam` (`140.0×` RTFx) and `full-fp16 --beam` (`101.7×` RTFx) moved 545-clip WER by only **`-0.078 pp`** (`2.99% → 2.91%`, `5` clips better / `1` worse; `q8q4` 95% CI `[-0.165, +0.000]`) and G2 by `+1/58` (`39 → 40`), missing the `≥ 0.15 pp` / `+3/58` bar.
+1. **Quantized Metal 4 Cohere 2.15B & Nano (`q8/q4`) — SHIPPED in Afterword (and `--beam` dropped):**
+   - **Initial CLI probe (`cohere-metal`):** `up-2.15b-q8q4` (`2,050.0 MiB` + `40.56 MiB` alignment = `2,090.6 MiB`, `-49.2%`) scored `2.99%` WER (`0/545` clips different from `Ap-2b`, CI `[+0.000, +0.000]`), `0/3` silence, G2 `39/58`, `0.08 s` load, and `20.7 / 32.4 / 49.5 / 101.1 ms` on idle Mac Studio (vs `up-2.15b` FP16 `27.7 / 43.8 / 61.4 / 114.0 ms`).
+   - **Shipped native Afterword Metal 4 Q8/Q4 port:**
+     - **Pure-Swift conversion & zero-download migration (`CohereSafetensorsConverter.swift`):** new downloads emit per-row symmetric INT8 encoder linears (`i8` + `f32` `.s`) and group-32 pre-packed 4-bit decoder linears + `dec.head.w` (`q4` + `f16` `.s`), keeping `dec.embed`, subsampler, cross-KV, and all `40.56 MiB` 10 ms GPU alignment heads untouched in FP16/F32. Existing FP16 installs upgrade atomically in place (`quantizeInstalledDirectoryIfFP16`, SIMD `vImageConvert_Planar16FtoPlanarF` + 16-way `DispatchQueue.concurrentPerform`) in **`3.97 s`** for 2B (`4.0 GiB → 2.1 GiB`) and **`0.96 s`** for Nano (`871 MiB → 470 MiB`) with zero network traffic.
+     - **Metal 4 `gemm_q8` & zero-copy `q4` decoder (`CohereMetalKernels.metal`, `CohereMetalEngine.swift`):** added native `half × int8_t → float` `matmul2d` `gemm_q8` kernels, zero-copy `weights.buffer` binding for pre-packed `q4` decoder weights (eliminating runtime GPU quantization & `packed` buffer allocation while remaining 100% backward-compatible with legacy FP16 checkpoints), typed `PipelineKey` caching, and `isQ8` 2B tiling (`16×32/2` for `M ≤ 200`, large-M 2B tiles for `M > 200`, keeping all residual shapes off `16×32/4` and `32×16/4`).
+     - **Measured Afterword Q8/Q4 verification:**
+       - **545 clips (M5 Hub):** **2B Q8/Q4** **`2.99%` WER** (identical on every subset to FP16 `2.99%`, `2/545` minor diffs, `0/3` silence, `191.9×` vs `117.4×` RTFx, `28.5 / 40.1 ms` vs `49.2 / 74.9 ms` `≤10 s` p50/p95); **Nano Q8/Q4** **`3.67%` WER** (vs FP16 `3.69%`, `0/3` silence, `471.9×` vs `335.7×` RTFx).
+       - **Determinism & 10 ms alignment & G2:** `0/24` nondeterministic clips across 20 repeats on both 2B and Nano; `--verify-cohere` verified `1,700` tensors + 10 ms GPU alignment heads (`31.0×` RT incl. cold load); G2 2B Q8/Q4 exact match **`39/58` (`5.07%` WER, `0/8` prose, PASS)**.
+       - **Idle Mac Studio (`Mac17,14`, `-O`, 3 rotated rounds, GPU `0–6%` busy, same binary FP16 vs Q8/Q4):**
+         | Engine (idle Mac Studio, median ms) | Size (incl. align) | Cold Load | Peak RAM | 2 s | 8 s | 15 s | 30 s |
+         |---|---:|---:|---:|---:|---:|---:|---:|
+         | **Afterword 2B Q8/Q4** | **`2.1 GiB`** (`-49%`) | **`0.07–0.10 s`** | **`342 MB`** | **`21.1`** (`20.9–21.2`) | **`33.7`** (`33.6–34.1`) | **`51.1`** (`51.0–51.1`) | **`97.5`** (`97.5–97.5`) |
+         | Afterword 2B FP16 (same rounds) | `4.0 GiB` | `1.31–1.91 s` | `424 MB` | `29.2` (`28.8–30.5`) | `38.1` (`38.0–39.2`) | `55.6` (`55.4–56.7`) | `100.0` (`99.5–101.7`) |
+         | **Afterword Nano Q8/Q4** | **`470 MiB`** (`-46%`) | **`0.10 s`** | **`299 MB`** | **`8.3`** (`8.3–8.4`) | **`12.7`** (`12.7–13.1`) | **`18.9`** (`18.9–19.2`) | **`38.4`** (`38.4–39.2`) |
+   - **`--beam` fails its bar (dropped):** both `full-q8q4 --beam` (`140.0×` RTFx) and `full-fp16 --beam` (`101.7×` RTFx) moved 545-clip WER by only **`-0.078 pp`** (`2.99% → 2.91%`, `5` clips better / `1` worse; `q8q4` 95% CI `[-0.165, +0.000]`) and G2 by `+1/58` (`39 → 40`), missing the `≥ 0.15 pp` / `+3/58` bar.
 
 2. **Hosted `TheWhisper Large v3 Turbo` Core ML (`enconvo/thewhisper-large-v3-turbo-coreml`, CC BY 4.0) — SHIPPED as opt-in Whisper preset:**
    - **License audit:** `TheStageAI/AppleSDK` is proprietary commercial-seat licensed (disqualified). `enconvo/thewhisper-large-v3-turbo-coreml` (6-bit AudioEncoder + 8-bit TextDecoder, **`665.3 MB`**, pinned to HF commit `5823379d8e53f2f33dfb9bf60fa4dc958ec132ae`) is **CC BY 4.0** (from `TheStageAI/thewhisper-large-v3-turbo` commit `54ee03e5`, CC BY 4.0, built on MIT `openai/whisper-large-v3-turbo`).

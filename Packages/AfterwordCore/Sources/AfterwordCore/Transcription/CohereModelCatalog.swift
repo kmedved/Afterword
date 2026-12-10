@@ -2,7 +2,7 @@ import Foundation
 
 /// Runtime backend executing a Cohere Transcribe model on Mac.
 public enum CohereRuntimeBackend: String, Codable, Sendable, Equatable, Hashable {
-    /// Native Swift + Metal 4 GPU kernels (macOS 26+ Apple Silicon; fp16 encoder, 4-bit GPU decoder).
+    /// Native Swift + Metal 4 GPU kernels (macOS 26+ Apple Silicon; INT8 encoder, 4-bit GPU decoder).
     case metal4
     /// FluidVoice-Labs 8-bit Core ML export (fallback for older macOS or existing Core ML installs).
     case coreML
@@ -73,19 +73,19 @@ public enum CohereModelCatalog {
             displayName: "Cohere Transcribe 2 (2B · GPU)",
             shortName: "Transcribe 2 (2B)",
             approximateSize: "~2.1 GB",
-            metalApproximateSize: "~4.1 GB",
+            metalApproximateSize: "~2.1 GB",
             repoID: "FluidVoice-Labs/cohere-transcribe-2.0-coreml-8bit",
             hfRepoID: "CohereLabs/cohere-transcribe-2.0",
             folderName: "cohere-2.0",
             isNano: false,
-            summary: "Highest accuracy across 14 languages with 10 ms word alignment (runs on Metal 4 GPU on macOS 26+ with zero Neural Engine contention)."
+            summary: "Highest accuracy across 14 languages with 10 ms word alignment (native INT8/INT4 Metal 4 GPU on macOS 26+ with zero Neural Engine contention)."
         ),
         CohereModelPreset(
             id: cohereNanoID,
             displayName: "Cohere Transcribe 2.0 Nano",
             shortName: "Transcribe 2.0 Nano",
             approximateSize: "~508 MB",
-            metalApproximateSize: "~860 MB",
+            metalApproximateSize: "~460 MB",
             repoID: "FluidVoice-Labs/cohere-transcribe-2.0-nano-coreml-8bit",
             hfRepoID: "CohereLabs/cohere-transcribe-2.0-nano",
             folderName: "cohere-2.0-nano",

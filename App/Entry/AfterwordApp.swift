@@ -2211,11 +2211,13 @@ extension MacEngineVerifier {
         switch engineArg {
         case "cohere-nano", "cohere-2b":
             let variant = engineArg == "cohere-2b" ? CohereModelCatalog.cohere2BID : CohereModelCatalog.cohereNanoID
-            let root = (try argumentValue(for: "--cohere-models-root", in: args))
-                .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? modelsRoot
+            let explicitRoot = try argumentValue(for: "--cohere-models-root", in: args)
+            let root = explicitRoot.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? modelsRoot
+            let autoUpgrade = args.contains("--quantize-cohere-metal") || explicitRoot == nil
             let store = CohereModelStore(
                 modelsRootURL: root.appendingPathComponent("Cohere", isDirectory: true),
                 metalModelsRootURL: root.appendingPathComponent("CohereMetal", isDirectory: true),
+                autoUpgradeFP16ToQ8Q4: autoUpgrade,
                 log: log
             )
             let backend = try await store.loadInstalledForDictation(variant: variant)

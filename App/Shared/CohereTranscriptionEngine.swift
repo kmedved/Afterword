@@ -899,6 +899,7 @@ actor CohereModelStore {
     let modelsRootURL: URL
     let metalModelsRootURL: URL
     private let log: AppLog
+    private let autoUpgradeFP16ToQ8Q4: Bool
 
     private static let activeStagingNames = OSAllocatedUnfairLock(initialState: Set<String>())
 
@@ -910,10 +911,16 @@ actor CohereModelStore {
     /// Tracks variants whose Metal 4 load fell back to Core ML for a specific `index.json` mtime.
     private var metalFallbackModDates: [String: Date] = [:]
 
-    init(modelsRootURL: URL, metalModelsRootURL: URL? = nil, log: AppLog) {
+    init(
+        modelsRootURL: URL,
+        metalModelsRootURL: URL? = nil,
+        autoUpgradeFP16ToQ8Q4: Bool = true,
+        log: AppLog
+    ) {
         self.modelsRootURL = modelsRootURL
         self.metalModelsRootURL = metalModelsRootURL
             ?? modelsRootURL.deletingLastPathComponent().appendingPathComponent("CohereMetal", isDirectory: true)
+        self.autoUpgradeFP16ToQ8Q4 = autoUpgradeFP16ToQ8Q4
         self.log = log
         for dir in [self.modelsRootURL, self.metalModelsRootURL] {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1147,9 +1154,15 @@ actor CohereModelStore {
         guard fileSize > 0, fileSize % CohereMetalModelConverter.pageAlignment == 0 else {
             throw TranscriptionError.failed(reason: "Cohere Metal 4 weights.bin is not page-aligned (\(fileSize) bytes).")
         }
-        for (_, entry) in index.tensors {
-            guard entry.offset >= 0, entry.offset < fileSize else {
-                throw TranscriptionError.failed(reason: "Cohere Metal 4 tensor offset out of bounds.")
+        for (name, entry) in index.tensors {
+            guard let byteCount = CohereMetalModelConverter.byteCount(for: entry),
+                  entry.offset >= 0, entry.offset + byteCount <= fileSize else {
+                throw TranscriptionError.failed(reason: "Cohere Metal 4 tensor '\(name)' offset/size out of bounds.")
+            }
+            if entry.dtype == "i8" || entry.dtype == "q4" {
+                guard index.tensors[name + ".s"] != nil else {
+                    throw TranscriptionError.failed(reason: "Cohere Metal 4 quantized tensor '\(name)' is missing scale '\(name).s'.")
+                }
             }
         }
         return index.tensors.count
@@ -1616,7 +1629,33 @@ actor CohereModelStore {
         let start = ContinuousClock.now
         if preferredBackend == .metal4, #available(macOS 26.0, *) {
             do {
-                let runner = try CohereMetalRunner(modelDir: metalModelDirectory(for: variant))
+                let modelDir = metalModelDirectory(for: variant)
+                if autoUpgradeFP16ToQ8Q4,
+                   batchRunner?.variant != variant,
+                   dictationRunner?.variant != variant {
+                    let upgradeStart = ContinuousClock.now
+                    let beforeBytes = (try? FileManager.default.attributesOfItem(
+                        atPath: modelDir.appendingPathComponent("weights.bin").path
+                    )[.size] as? Int) ?? 0
+                    do {
+                        if try CohereMetalModelConverter.quantizeInstalledDirectoryIfFP16(modelDir) {
+                            let afterBytes = (try? FileManager.default.attributesOfItem(
+                                atPath: modelDir.appendingPathComponent("weights.bin").path
+                            )[.size] as? Int) ?? 0
+                            let upgradeMs = Int(Double((ContinuousClock.now - upgradeStart).components.seconds) * 1000
+                                + Double((ContinuousClock.now - upgradeStart).components.attoseconds) / 1e15)
+                            let beforeMiB = Double(beforeBytes) / 1_048_576.0
+                            let afterMiB = Double(afterBytes) / 1_048_576.0
+                            log.info(String(
+                                format: "Upgraded Cohere '%@' Metal 4 weights to Q8/Q4 in %d ms (%.1f MiB -> %.1f MiB)",
+                                variant, upgradeMs, beforeMiB, afterMiB
+                            ))
+                        }
+                    } catch {
+                        log.warning("Cohere '\(variant)' in-place Q8/Q4 upgrade skipped (keeping FP16): \(error.localizedDescription)")
+                    }
+                }
+                let runner = try CohereMetalRunner(modelDir: modelDir)
                 metalFallbackModDates.removeValue(forKey: variant)
                 let elapsedMs = Int(Double((ContinuousClock.now - start).components.seconds) * 1000
                     + Double((ContinuousClock.now - start).components.attoseconds) / 1e15)
