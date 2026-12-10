@@ -376,7 +376,7 @@ Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both;
 
 ## 14. Mac ASR Shootout: Afterword Metal 4 Cohere vs Upstream `cohere-metal`, `nanoattention`, and TheWhisper (2026-12-09)
 
-**Decision:** Keep Afterword's own Metal 4 Cohere engine. Take three upstream `cohere-metal` correctness fixes, but none of its speed work. Don't adopt `nanoattention`. Don't add TheWhisper as an engine.
+**Decision:** Keep Afterword's own Metal 4 Cohere engine and take three upstream `cohere-metal` correctness fixes. Upstream's only speed edge is its INT4 decoder. On Nano it clears the bar set before the run (at least 10% faster on short clips at equal accuracy). It isn't ported here, because Nano isn't a Mac dictation default and the gain is 1.5–3.5 ms per clip. On 2B, Afterword is as fast or faster. Don't adopt `nanoattention`. Don't add TheWhisper as an engine.
 
 **The three fixes:**
 - **Residual tile:** the residual multiplies for clips under about 6.4 s no longer use the 16x32/4 tile, which can add part of the result twice (upstream `0acad39`/`bcd0895`).
@@ -384,12 +384,13 @@ Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both;
 - **`CohereLoopGuard`:** adapted from upstream `6cd458c`. It skips silent windows (peak below -60 dBFS). A window that hits the token cap or repeats a phrase is split at its quietest point and both halves are transcribed again.
 
 **Method (fully automated; `scripts/asr-shootout/run.sh`, scored by `scripts/asr-shootout/score.py` with the keyboard bench's normalizer):**
-- **Hardware:** the M5 Max hub (`Mac17,7`, macOS 27.3). The Studio is also an M5 Max (`Mac17,14`), but the Debug development profile doesn't include its UDID, so the bench couldn't run there.
-- **Background load:** other agents' simulators and screen capture kept the GPU at about 52% busy. Latency gaps under about 20% are noise.
+- **Hardware:**
+  - **Accuracy, coding terms, and determinism:** the M5 Max hub (`Mac17,7`, macOS 27.3). Other agents' simulators and screen capture kept its GPU 45–60% busy, which changes timing but not transcripts.
+  - **Latency:** the Mac Studio (`Mac17,14`, M5 Max, macOS 27.3), idle. The Debug builds were signed with the two-Mac development profile. The installed `/Applications/Afterword.app` was left untouched; the bench read an APFS clone of its Cohere models (`--cohere-models-root`).
 - **Clips:**
   - accuracy: the keyboard bench's 545 fixed-reference clips (66 min, §10);
   - coding terms: the 40-prompt G2 corpus, with every engine's raw text sent through Afterword's own dictionary pipeline via `--verify-dictation-g2 --g2-raw-jsonl`;
-  - latency: 2/8/15/30 s clips, warm, timed by wall clock around each transcription.
+  - latency: 2/8/15/30 s clips, warm, timed by wall clock around each transcription, with one protocol for every engine (below).
 - **Contenders:**
   - **Afterword:** `--verify-asr-bench`, before (A) and after (A′) the fixes.
   - **Upstream `cohere-metal`:** `03ee5b8`, its own export and `eval`, with the default INT4 decoder.
@@ -400,7 +401,7 @@ Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both;
 | WER % (lower is better) | LS clean | LS other | FLEURS | Babble 10 | Babble 5 | Pink 10 | Dictation TTS (terms /108) | Long | Text on silence | **All** |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Afterword Nano, before / **fixed** | 2.25 | 3.78 | 5.01 | 2.97 | 6.29 | 2.26 | 3.94 (94) | 1.18 | 1/3 → **0/3** | **3.69** |
-| `cohere-metal` Nano fp16 / 8-bit / 200 MB | 2.25 | 3.72–3.78 | 5.01–5.10 | 2.97 | 6.18–6.89 | 2.26–2.61 | 3.11–3.94 (92–94) | 0.59 | 0/3 | 3.64–3.67 |
+| `cohere-metal` Nano default (INT4 decoder) / 8-bit / 200 MB | 2.25 | 3.72–3.78 | 5.01–5.10 | 2.97 | 6.18–6.89 | 2.26–2.61 | 3.11–3.94 (92–94) | 0.59 | 0/3 | 3.64–3.67 |
 | `nanoattention` Nano Q8 | 2.25 | 3.78 | 5.01 | 2.97 | 6.18 | 2.26 | 4.35 (94) | 0.59 | 1/3 | 3.72 |
 | Afterword 2B, before / fixed; `cohere-metal` 2.15B | 1.91 | 3.08 | 4.23 | 2.49 | 4.04 | 2.26 | 3.18 (99) | 0.59 | 0/3 | **2.99** |
 | `nanoattention` 2B Q8 | 2.00 | 3.02 | 4.23 | 2.49 | 3.92 | 2.26 | 3.18 (99) | 0.59 | 0/3 | **2.99** |
@@ -409,51 +410,73 @@ Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both;
 
 | G2 coding corpus (58 exact terms, 8 prose controls) | Raw terms | After Afterword's dictionary pipeline | WER after pipeline | Prose regressions | Per-clip ASR p50 |
 |---|---:|---:|---:|---:|---:|
-| Cohere 2B (Afterword, `cohere-metal`, `nanoattention` identical) | 23 | 39 | **5.07%** | 0 | 37 ms |
-| Cohere Nano | 20 | 38 | 6.08% | 0 | 15 ms |
+| Cohere 2B (Afterword, `cohere-metal`, `nanoattention` identical) | 23 | 39 | **5.07%** | 0 | 32 ms |
+| Cohere Nano | 20 | 38 | 6.08% | 0 | 13 ms |
 | TheWhisper, plain | 31 | 42 | 7.09% | 0 | 380 ms |
 | TheWhisper, dictionary as prompt | 35 | **43** | 5.74% | 0 | **1,099 ms** |
 | Stock Whisper turbo, plain / prompted | 22 / 28 | 34 / 39 | 9.12% / 8.45% | 0 | ~380 ms / ~1.1 s |
 
-The stock-turbo rows are a rerun: in the first pass the process ended early, after 33 and 6 clips, and the rerun finished all 40 cleanly.
+The per-clip p50 is on the busy hub, so it only shows the order of magnitude. The stock-turbo rows are a rerun: in the first pass the process ended early, after 33 and 6 clips, and the rerun finished all 40 cleanly. The Afterword Cohere rows were rerun after a fix: the G2 verifier warmed Cohere with 1 s of silence, which the new silence gate skips, so its first clip ran cold. It now warms up on the first clip; terms and WER came out identical.
 
-**Warm latency** is the median of 30–40 runs per clip, in ms. The columns are the 2 s / 8 s / 15 s / 30 s clips.
-- **Nano:**
-  - Afterword: 10–11 (steady) / 14.5 / 20.8 / 38.2
-  - `cohere-metal`: 11.6 / 16.8 / 26.1 / 56.3 (its 30 s clip is split into two windows)
-  - `nanoattention`: 13.5 / 17.9 / 26.0 / 64.8
-- **2B:**
-  - Afterword: 31.3 / 39.9 / 58.7 / 103.6
-  - `cohere-metal`: 32.6 / 50.6 / 99.2 / 220.1
-  - `nanoattention`: 33.5 / 49.1 / 102.0 / 240.2
-- **TheWhisper (WhisperKit, Neural Engine):** 375 / 475 / 613 / 897
+**Warm latency (Mac Studio, idle):** every engine got the same protocol.
+- **Warm-up:** one process per engine run. It loads, runs its harness's own untimed warm-up, then runs the 30 s clip 11 times, untimed.
+- **Timed runs:** the 2/8/15/30 s clips, each 11 times back to back. The first run of each is dropped and the median of the other 10 kept.
+- **Rounds:** three, with the engine order rotated each round. Each cell is the median of the three rounds. In every Cohere cell the rounds agree within 2.5 ms (ranges in `latency.md`).
+- **No `--bench-wake`:** no other engine has a key-down wake.
+- **`nanoattention`:** it runs one clip per process and times only its last run. Its value is its own time for run 11, after an 11-run warm-up process on the 30 s clip.
+- **Load:** the GPU read 0–5% busy in the samples taken before each round. The first read of each set showed 96–97%, a stale counter.
+
+An earlier version of this table mixed hub runs with different warm-ups and GPU loads, and it overstated Afterword's lead. This table replaces it.
+
+| Warm latency, median ms | 2 s | 8 s | 15 s | 30 s |
+|---|---:|---:|---:|---:|
+| Afterword Nano, before / fixed | 10.1 / 10.2 | 14.7 / 14.4 | 21.6 / 21.2 | 38.9 / 39.3 |
+| `cohere-metal` Nano, default (INT4 decoder) | 8.6 | 12.9 | 18.5 | 38.6 |
+| `cohere-metal` Nano, fp16 decoder (`COHERE_METAL_INT4=none`) | 9.9 | 15.6 | 23.4 | 48.9 |
+| `cohere-metal` Nano, 8-bit export | **7.2** | **11.6** | **17.7** | **37.3** |
+| `cohere-metal` Nano, 200 MB compact | 8.7 | 13.0 | 19.4 | 39.7 |
+| `nanoattention` Nano Q8 | 10.7 | 15.4 | 22.7 | 45.9 |
+| Afterword 2B, before / fixed | 29.1 / 29.0 | **38.2 / 38.2** | **55.4 / 55.5** | **99.6 / 100.0** |
+| `cohere-metal` 2.15B | **27.6** | 43.6 | 60.7 | 113.2 |
+| `nanoattention` 2B Q8 | 31.8 | 46.4 | 67.5 | 133.8 |
+| TheWhisper turbo (WhisperKit, Neural Engine) | 367 | 461 | 605 | 896 |
+
+The fp16-decoder row comes from a second three-round pass of the fixed Afterword Nano against both upstream Nano decoders. Afterword's numbers repeated within 0.2 ms (10.0 / 14.4 / 21.0 / 39.2), and upstream's default repeated exactly.
 
 **Findings:**
 - **All Cohere ports transcribe the same.** Every Nano port lands at 3.64–3.72% and every 2B port at exactly 2.99%. The upstream 200 MB compact Nano keeps full-precision accuracy at a quarter of the size. Afterword's recording path splits long audio into windows of 20 s or less, which costs one word per long clip on Nano relative to upstream's 35 s windows (1.18 vs 0.59); 2B shows no difference.
 - **The residual-tile fix is latent on M5 Max.**
   - 24 clips of 6 s or less, run 20 times each, gave identical text in both builds, and accuracy didn't change.
   - Upstream reports that the double add reproduces on an M4, not on M5 chips. The fix is for other Macs.
-  - With the GPU warm, the fixed build's latency equals the baseline's.
+  - On the idle Studio, the fixed build's warm latency is within 0.4 ms of the baseline's on every clip.
 - **Repeat loops:**
   - **In real use:** 0 of 61 Studio Cohere 2B dictations and 0 of 12 Cohere recordings had one. The guard is insurance.
   - **On silence:** the guard's silence gate removed Nano's made-up text on 1 of 3 silence clips.
-- **GPU clocks dominate Nano's short-clip latency.**
-  - The same 2 s clip takes about 33 ms for the first 10–20 back-to-back runs and 10 ms after that.
-  - The single tiny key-down wake doesn't raise the clocks enough. 2B gains only about 5 ms (37 → 32) from warm clocks.
+- **Speed:**
+  - **Nano:** upstream's default is 10–16% faster than Afterword on 2–15 s clips (8.6 vs 10.2 ms at 2 s) and equal at 30 s. Its 8-bit export is 16–29% faster.
+    - With its decoder in fp16, upstream ties or trails Afterword in the same pass (9.9 vs 10.0 ms at 2 s, 48.9 vs 39.2 ms at 30 s), at 3.70% WER. The edge is the INT4 decoder, not the kernels.
+    - That clears the bar set before the run (at least 10% faster on short clips, accuracy within 0.1 points: 3.67 vs 3.69).
+    - It isn't ported here. Nano isn't a Mac dictation default, the gain is 1.5–3.5 ms per clip, and push-to-talk's end-to-end p95 is 85–111 ms (G1). If Nano becomes a Mac default, port the INT4 decoder together with `keepWarm()`.
+  - **2B, the Studio's default:** Afterword is 9–12% faster than upstream 2.15B on 8–30 s clips and 1.4 ms (5%) slower at 2 s, below the 10% bar.
+  - **`nanoattention`:** slower than both at every length (Nano 5–17%, 2B 10–34% behind Afterword), so it fails its 20% bar by a wide margin.
+- **GPU clocks matter more than the engine on short Nano clips.**
+  - On the hub, the same 2 s Nano clip took 33–35 ms after only a short warm-up and 10–15 ms after a 30 s warm-up. That's why the Studio protocol gives every engine the same 30 s warm-up.
+  - In real use the single tiny key-down wake doesn't raise the clocks enough. 2B gains only about 5 ms (37 → 32) from warm clocks.
   - Upstream's fix is `keepWarm()`: a full pass on 1 s of silence every 200 ms while the key is held. It's worth porting only if Nano becomes a dictation default.
 - **TheWhisper is a real fine-tune.**
   - It gets 3.68% vs stock turbo's 4.67%, fixes stock turbo's long-form failure (8.24 → 0.88), and has the best dictation-style WER (2.56%).
   - With the dictionary as a prompt it gets 4 more of 58 coding terms right than Cohere 2B (43 vs 39). Even so, its overall WER is worse (3.68 vs 2.99; G2 5.74 vs 5.07).
-  - It takes 380 ms plain and 1.1 s with the prompt per short clip, 10–30× slower than Cohere on the GPU. That fails Afterword's 300 ms push-to-talk gate.
+  - It takes 367 ms plain on the idle Studio's 2 s clip, 13× Cohere 2B's 29 ms, and about 1.1 s with the prompt (G2, hub). That fails Afterword's 300 ms push-to-talk gate.
   - It ties Nano (3.68 vs 3.69), so it doesn't clear the bar for a keyboard test on the iPhone Duo.
 
 **Reproduce:**
 ```sh
-OUT=/tmp/asr-shootout/results scripts/asr-shootout/run.sh accuracy|g2|determinism|latency [labels...]
+OUT=/tmp/asr-shootout/results UPSTREAM=~/src/cohere-metal scripts/asr-shootout/run.sh accuracy|g2|determinism|latency [labels...]
 python3 -I scripts/asr-shootout/score.py ~/Library/Caches/afterword-keyboard-bench/fixtures-v1/index.json LABEL=rows.jsonl ...
+python3 -I scripts/asr-shootout/latency.py /tmp/asr-shootout/results    # run.sh latency prints this table itself
 ```
 
-The paths for the Afterword binaries, the upstream checkout, the `nano` binary, and the converted WhisperKit folders are environment variables documented at the top of `run.sh`.
+The paths for the Afterword binaries and their models, the upstream checkout (`UPSTREAM`, no default) and its models, the `nano` binary, and the converted WhisperKit folders are environment variables documented at the top of `run.sh`. To run the Debug app on a second Mac, embed a development profile that lists that Mac and re-sign with the build's `.xcent` (`codesign --force --sign <identity> -o runtime --entitlements <xcent> --generate-entitlement-der`).
 
 ---
 

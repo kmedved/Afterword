@@ -995,7 +995,11 @@ private enum MacEngineVerifier {
                     log: log
                 )
                 let backend = try await store.loadInstalledForDictation(variant: variant)
-                _ = try? await store.transcribeDictationWindow(samples: [Float](repeating: 0, count: 16_000), locale: nil, variant: variant, includeTiming: false)
+                // Warm up once on real speech before timing clips. Silence would not warm anything: the silence
+                // gate (`CohereLoopGuard.isSilent`) returns before the model runs.
+                if let warmup = loadedClips.first?.samples {
+                    _ = try? await store.transcribeDictationWindow(samples: warmup, locale: nil, variant: variant, includeTiming: false)
+                }
                 parakeetStore = nil
                 cohereStore = store
                 variantLabel = variant
@@ -2109,7 +2113,7 @@ extension MacEngineVerifier {
 }
 
 /// `--verify-asr-bench <manifest.jsonl> --bench-engine cohere-nano|cohere-2b|whisperkit --json-out <rows.jsonl>
-///   [--bench-repeats N] [--bench-wake] [--whisperkit-model-folder DIR] [--whisperkit-prompt-file FILE]`
+///   [--bench-repeats N] [--bench-wake] [--cohere-models-root DIR] [--whisperkit-model-folder DIR] [--whisperkit-prompt-file FILE]`
 ///
 /// Transcribes each `{"id", "wav"}` clip from 16 kHz samples already in memory, English, after one warm-up,
 /// and writes `{"id", "hyp", "dur", "proc_s", "times_s", "distinct_hyps", "path"}` per clip plus
@@ -2118,6 +2122,7 @@ extension MacEngineVerifier {
 /// `distinct_hyps` counts how many different texts came out (1 = deterministic). `--bench-wake` fires Cohere's
 /// push-to-talk GPU clock wake before each (untimed), as key-down does in real dictation. Cohere clips up to 30 s take the
 /// dictation path (one window, no word timing); longer clips take the recording path (pause-aware windows + timing).
+/// `--cohere-models-root` reads `Cohere/` and `CohereMetal/` from another folder (default: the app's Models folder).
 extension MacEngineVerifier {
     private struct ASRBenchClip: Decodable {
         let id: String
@@ -2201,12 +2206,15 @@ extension MacEngineVerifier {
         switch engineArg {
         case "cohere-nano", "cohere-2b":
             let variant = engineArg == "cohere-2b" ? CohereModelCatalog.cohere2BID : CohereModelCatalog.cohereNanoID
+            let root = (try argumentValue(for: "--cohere-models-root", in: args))
+                .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? modelsRoot
             let store = CohereModelStore(
-                modelsRootURL: modelsRoot.appendingPathComponent("Cohere", isDirectory: true),
-                metalModelsRootURL: modelsRoot.appendingPathComponent("CohereMetal", isDirectory: true),
+                modelsRootURL: root.appendingPathComponent("Cohere", isDirectory: true),
+                metalModelsRootURL: root.appendingPathComponent("CohereMetal", isDirectory: true),
                 log: log
             )
             let backend = try await store.loadInstalledForDictation(variant: variant)
+            meta["models_root"] = root.path
             guard backend == .metal4 else {
                 throw VerificationError("Cohere '\(variant)' loaded on \(backend.displayName), not Metal 4.")
             }
