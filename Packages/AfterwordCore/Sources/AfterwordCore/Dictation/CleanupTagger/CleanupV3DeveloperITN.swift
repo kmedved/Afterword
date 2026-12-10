@@ -1,3 +1,5 @@
+#if !os(watchOS)
+// Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3` (see THIRD_PARTY_NOTICES.md).
 import Foundation
 
 /// Deterministic developer ITN for Cleanup v3 (`src/dictation/cleanup/v2/post/dev_itn.rs`).
@@ -345,3 +347,4 @@ nonisolated enum CleanupV3DeveloperITN {
             || (byte >= 0x61 && byte <= 0x7A)
     }
 }
+#endif

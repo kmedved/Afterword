@@ -1,3 +1,5 @@
+#if !os(watchOS)
+// Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3` (see THIRD_PARTY_NOTICES.md).
 import Foundation
 
 /// Dotted, 24-hour military, and split-range clock formatting (`src/dictation/cleanup/v2/clock.rs`).
@@ -228,3 +230,4 @@ nonisolated enum CleanupV3Clock {
         return (String(head), String(tail))
     }
 }
+#endif

@@ -1,3 +1,5 @@
+#if !os(watchOS)
+// Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3` (see THIRD_PARTY_NOTICES.md).
 import Foundation
 
 /// ASR family policy for schema-3 decoding (`src/dictation/cleanup/v2/v3/config.rs`).
@@ -5,17 +7,6 @@ nonisolated enum CleanupV3Asr: String, CaseIterable, Equatable, Sendable {
     case qwen3
     case parakeet
     case apple
-
-    init(engine: DictationEngine) {
-        switch engine {
-        case .appleSpeech, .onDeviceRecognizer:
-            self = .apple
-        case .parakeetV2, .parakeetUltra:
-            self = .parakeet
-        case .undecided, .cohereNano:
-            self = .qwen3
-        }
-    }
 
     var name: String { rawValue }
 
@@ -276,3 +267,4 @@ nonisolated struct CleanupV3Logits: Equatable, Sendable {
         }
     }
 }
+#endif

@@ -1,3 +1,5 @@
+#if !os(watchOS)
+// Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3` (see THIRD_PARTY_NOTICES.md).
 import Foundation
 
 /// Vocabulary protection shared with the schema-3 safety kernel (`src/dictation/cleanup/guard.rs`).
@@ -202,3 +204,4 @@ nonisolated enum CleanupV3Safety {
         return restored
     }
 }
+#endif

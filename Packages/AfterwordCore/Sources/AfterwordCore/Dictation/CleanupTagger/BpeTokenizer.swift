@@ -1,3 +1,5 @@
+#if !os(watchOS)
+// Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3` (see THIRD_PARTY_NOTICES.md).
 import Foundation
 
 /// Hugging Face byte-level BPE tokenizer (`src/dictation/cleanup/v2/bpe.rs`).
@@ -360,3 +362,4 @@ nonisolated final class BpeTokenizer: Sendable {
         (UInt64(left) << 32) | UInt64(right)
     }
 }
+#endif

@@ -1,5 +1,12 @@
-import CoreML
+#if canImport(CoreML) && !os(watchOS)
+@preconcurrency import CoreML
 import Foundation
+
+// Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3/CleanupV3Engine.swift`
+// (see THIRD_PARTY_NOTICES.md). Afterword changes: an explicit model folder instead of Hex's
+// model store, the ASR policy and style passed directly, a dispatch memory-pressure source in
+// place of UIKit's memory warning, and `cleanIfLoaded`, which fails open at once while the
+// model is still loading so a dictation never waits on a cold load.
 
 /// Per-dictation deadline calculation (`src/dictation/cleanup/v2/budget.rs`).
 nonisolated enum CleanupV3Budget: Equatable, Sendable {
@@ -32,29 +39,10 @@ nonisolated enum CleanupV3Budget: Equatable, Sendable {
     }
 }
 
-/// Host-app protocol seam for Cleanup Tagger v3.1; production uses `CleanupV3Engine.shared`,
-/// and unit tests inject deterministic scorers or spies.
-nonisolated protocol CleanupV3Cleaning: Sendable {
-    func prepare()
-    func unload()
-    func clean(
-        _ text: String,
-        engine: DictationEngine,
-        style: DictationStyle,
-        protectedTerms: [String]
-    ) async -> String?
-}
-
-/// On-device schema-3 `CleanupTaggerV3.1` engine for Hex Mobile (`src/dictation/cleanup/v2/v3/`).
-///
-/// Runs strictly inside the container app (`HEXMobile`), never inside `HEXKeyboard.appex`:
-/// downloads `HexCleanupTagger-3-macos.zip` into `Application Support/models/cleanup-v3/`
-/// in the background when missing, loads `CleanupTaggerV3.mlpackage` on `.cpuOnly`, warms on a
-/// dedicated serial queue, unloads on memory warnings or when toggled off, and fails open within
-/// its time budget while preserving every newline and paragraph break.
-nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable {
-    static let shared = CleanupV3Engine()
-
+/// Schema-3 `CleanupTaggerV3.1` engine (`src/dictation/cleanup/v2/v3/`). Loads the compiled
+/// model on `.cpuOnly`, warms on a dedicated serial queue, unloads under memory pressure or on
+/// request, and fails open within its time budget while preserving every newline.
+nonisolated final class CleanupV3Engine: @unchecked Sendable {
     private static let warmUpLine =
         "Um, so I was going to send the notes at two thirty, actually let's meet tomorrow."
 
@@ -63,17 +51,15 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         case deadlineExpired
         case badOutputShape(String)
         case missingAtomScores
+        case notInstalled
 
         var errorDescription: String? {
             switch self {
-            case .emptyInput:
-                "the cleanup v3 model was given no words"
-            case .deadlineExpired:
-                "cleanup deadline expired"
-            case .badOutputShape(let name):
-                "the cleanup v3 model's \(name) has the wrong shape"
-            case .missingAtomScores:
-                "cleanup v3 missing atom scores"
+            case .emptyInput: "the cleanup v3 model was given no words"
+            case .deadlineExpired: "cleanup deadline expired"
+            case .badOutputShape(let name): "the cleanup v3 model's \(name) has the wrong shape"
+            case .missingAtomScores: "cleanup v3 missing atom scores"
+            case .notInstalled: "the cleanup model is not installed"
             }
         }
     }
@@ -90,121 +76,121 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         let config: CleanupV3Config
     }
 
-    private let queue = DispatchQueue(label: "anomaly.hex.cleanup-tagger-v3", qos: .userInitiated)
-    private let directory: URL
-    private let modelsDirectory: URL
-    private let usesDefaultDirectory: Bool
-    private let mayDownload: @Sendable () async -> Bool
+    private let queue = DispatchQueue(label: "afterword.cleanup-tagger-v3", qos: .userInitiated)
+    private let directory: URL?
     private let injectedScorer: LineScorer?
     private let defaultBudgetOverride: TimeInterval?
+    private let stateLock = NSLock()
+    /// Guarded by `stateLock` for reads off the queue; written only on `queue`.
     private var loaded: Loaded?
-    private var memoryWarningObserver: NSObjectProtocol?
+    private var loading = false
+    private var memoryPressure: DispatchSourceMemoryPressure?
 
-    init(
-        directory: URL = CleanupV3ModelStore.defaultDirectory,
-        modelsDirectory: URL = CleanupV3ModelStore.modelsDirectory,
-        usesDefaultDirectory: Bool = CleanupV3ModelStore.usesDefaultDirectory,
-        mayDownload: @escaping @Sendable () async -> Bool = CleanupV3ModelStore.defaultMayDownload,
-        observeMemoryWarnings: Bool = true
-    ) {
+    /// `directory`: the installed `cleanup-v3` folder (`CleanupTaggerModel.installed(in:)`).
+    init(directory: URL, unloadsUnderMemoryPressure: Bool = true) {
         self.directory = directory
-        self.modelsDirectory = modelsDirectory
-        self.usesDefaultDirectory = usesDefaultDirectory
-        self.mayDownload = mayDownload
         self.injectedScorer = nil
         self.defaultBudgetOverride = nil
-        // Bench: no UIKit memory-warning hook on macOS.
-
+        if unloadsUnderMemoryPressure {
+            let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
+            source.setEventHandler { [weak self] in self?.unload() }
+            source.resume()
+            memoryPressure = source
+        }
     }
 
     /// Deterministic test initializer that exercises multi-line splitting, atomization,
     /// Span-CRF decoding, permanent safety, and post-processing without Core ML weights on disk.
     init(scorer: @escaping LineScorer, budget: TimeInterval? = nil) {
-        self.directory = CleanupV3ModelStore.defaultDirectory
-        self.modelsDirectory = CleanupV3ModelStore.modelsDirectory
-        self.usesDefaultDirectory = false
-        self.mayDownload = { false }
+        self.directory = nil
         self.injectedScorer = scorer
         self.defaultBudgetOverride = budget
     }
 
     deinit {
-        if let memoryWarningObserver {
-            NotificationCenter.default.removeObserver(memoryWarningObserver)
-        }
+        memoryPressure?.cancel()
     }
 
     var isInstalled: Bool {
         if injectedScorer != nil { return true }
-        return CleanupV3ModelStore.isInstalled(in: directory, requirePin: usesDefaultDirectory)
+        return directory.flatMap { CleanupTaggerModel.installed(in: $0) } != nil
     }
 
     var isLoaded: Bool {
-        queue.sync { loaded != nil }
+        if injectedScorer != nil { return true }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return loaded != nil
     }
 
+    var isLoading: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return loading
+    }
+
+    /// Loads and warms the model on its queue when it's installed and not loaded yet.
     func prepare() {
-        guard injectedScorer == nil else { return }
-        if CleanupV3ModelStore.isInstalled(in: directory, requirePin: usesDefaultDirectory) {
-            warmInstalled()
-        } else if usesDefaultDirectory {
-            CleanupV3ModelStore.startInstall(
-                modelsDir: modelsDirectory,
-                mayDownload: mayDownload
-            ) { [weak self] in
-                self?.warmInstalled()
-            }
-        }
-    }
-
-    private func warmInstalled() {
+        guard injectedScorer == nil, isInstalled else { return }
+        stateLock.lock()
+        let start = loaded == nil && !loading
+        if start { loading = true }
+        stateLock.unlock()
+        guard start else { return }
         queue.async {
             _ = try? self.loadedOnQueue()
+            self.stateLock.lock()
+            self.loading = false
+            self.stateLock.unlock()
         }
     }
 
     func unload() {
         queue.async {
+            self.stateLock.lock()
             self.loaded = nil
+            self.stateLock.unlock()
         }
     }
 
-    func clean(
-        _ text: String,
-        engine: DictationEngine = .undecided,
-        style: DictationStyle = .polished,
-        protectedTerms: [String] = []
-    ) async -> String? {
-        let budget = defaultBudgetOverride
-            ?? CleanupV3Budget.forText(text, loaded: isLoaded).duration
-        return await clean(
-            text,
-            engine: engine,
-            style: style,
-            protectedTerms: protectedTerms,
-            within: budget
-        )
+    /// Blocks until the queue has finished any load in flight (tests and benchmarks).
+    func waitForQueue() {
+        queue.sync {}
     }
 
-    func clean(
+    /// The cleaned text, or nil when the model isn't loaded yet (it starts loading; this call
+    /// never waits for it), the budget runs out, or anything fails.
+    func cleanIfLoaded(
         _ text: String,
-        engine: DictationEngine = .undecided,
-        style: DictationStyle = .polished,
-        protectedTerms: [String] = [],
-        within budget: TimeInterval
+        asr: CleanupV3Asr,
+        casual: Bool,
+        protectedTerms: [String],
+        within budget: TimeInterval? = nil
     ) async -> String? {
-        guard !Task.isCancelled else { return nil }
-        if injectedScorer == nil && !CleanupV3ModelStore.isInstalled(in: directory, requirePin: usesDefaultDirectory) {
+        guard isLoaded else {
             prepare()
             return nil
         }
+        return await clean(text, asr: asr, casual: casual, protectedTerms: protectedTerms, within: budget)
+    }
+
+    /// The cleaned text, or nil when the budget runs out or anything fails. A cold model loads
+    /// inside the budget (`CleanupV3Budget.loading`).
+    func clean(
+        _ text: String,
+        asr: CleanupV3Asr,
+        casual: Bool,
+        protectedTerms: [String],
+        within budget: TimeInterval? = nil
+    ) async -> String? {
+        guard !Task.isCancelled else { return nil }
+        guard isInstalled else { return nil }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return text
         }
-
-        let asr = CleanupV3Asr(engine: engine)
-        let casual = style == .casual
-        let nanos = Int64(max(1, (budget * 1_000_000_000).rounded()))
+        let seconds = budget ?? defaultBudgetOverride
+            ?? CleanupV3Budget.forText(text, loaded: isLoaded).duration
+        let nanos = Int64(max(1, (seconds * 1_000_000_000).rounded()))
         let deadline = ContinuousClock.now.advanced(by: .nanoseconds(nanos))
         let gate = OnceGate()
 
@@ -362,34 +348,27 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
     }
 
     private func loadedOnQueue() throws -> Loaded {
-        if let loaded { return loaded }
+        stateLock.lock()
+        let current = loaded
+        stateLock.unlock()
+        if let current { return current }
+        guard let directory, let installed = CleanupTaggerModel.installed(in: directory) else {
+            throw EngineError.notInstalled
+        }
 
-        let runtimeData = try Data(contentsOf: directory.appendingPathComponent(CleanupV3ModelStore.runtimeName))
-        let config = try CleanupV3Config.parse(runtimeData)
-        let tokenizerData = try Data(contentsOf: directory.appendingPathComponent(CleanupV3ModelStore.tokenizerName))
-        let tokenizer = try BpeTokenizer.fromJSON(tokenizerData)
-
+        let config = try CleanupV3Config.parse(try Data(contentsOf: installed.runtime))
+        let tokenizer = try BpeTokenizer.fromJSON(try Data(contentsOf: installed.tokenizer))
         if config.prefixTokens {
             for token in CleanupV3Config.requiredPrefixTokens {
                 _ = try tokenizer.prefixID(token)
             }
         }
 
-        let compiledURL = try CleanupV3ModelStore.resolveCompiledModelURL(in: directory)
         let configuration = MLModelConfiguration()
         // Weight-only INT8 ModernBERT/GeGLU gives only 44% fixture agreement on
         // GPU/ANE versus 100% on CPU_ONLY. This is a correctness lock, not a preference.
         configuration.computeUnits = .cpuOnly
-
-        let model: MLModel
-        do {
-            model = try MLModel(contentsOf: compiledURL, configuration: configuration)
-        } catch {
-            if compiledURL.lastPathComponent.hasPrefix("CleanupTaggerV3.") {
-                try? FileManager.default.removeItem(at: compiledURL)
-            }
-            throw error
-        }
+        let model = try MLModel(contentsOf: installed.compiledModel, configuration: configuration)
 
         let warmWords = CleanupV3Atoms(Self.warmUpLine).modelWords()
         _ = try Self.scoreWords(
@@ -403,7 +382,9 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         }
 
         let state = Loaded(model: model, tokenizer: tokenizer, config: config)
+        stateLock.lock()
         loaded = state
+        stateLock.unlock()
         return state
     }
 
@@ -474,3 +455,4 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         return flat
     }
 }
+#endif

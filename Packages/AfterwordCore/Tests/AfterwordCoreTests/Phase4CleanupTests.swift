@@ -239,6 +239,61 @@ struct Phase4CleanupTests {
         #expect(counter.calls == 1)
     }
 
+    @Test("Fast Local (localTagger) runs only in chat, mail and notes apps, never in terminals, coding apps or remote viewers")
+    func fastLocalCleanupRouting() throws {
+        var prefs = MacDictationPreferences()
+        prefs.cleanupTier = .localTagger
+        prefs.perAppProfiles = true
+
+        for prose in ["net.whatsapp.WhatsApp", "com.apple.MobileSMS", "com.tinyspeck.slackmacgap", "com.apple.mail", "com.apple.Notes", "com.apple.TextEdit"] {
+            #expect(prefs.resolvedCleanupTier(forBundleID: prose) == .localTagger, "\(prose)")
+        }
+        for literal in [
+            "com.t3tools.t3code", "com.anthropic.claudefordesktop", "com.apple.dt.Xcode", "com.apple.Terminal",
+            "com.googlecode.iterm2", "com.kmedved.darko-display.viewer", "com.apple.ScreenSharing",
+            "com.jetbrains.intellij", "org.alacritty", "com.google.Chrome",
+        ] {
+            #expect(prefs.resolvedCleanupTier(forBundleID: literal) == .rulesOnly, "\(literal)")
+        }
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.google.Chrome", windowTitle: "M5 - Chrome Remote Desktop") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: nil) == .rulesOnly)
+
+        prefs.perAppProfiles = false
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Terminal") == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp") == .localTagger)
+        prefs.perAppProfiles = true
+
+        // A per-app choice is honored in a prose app off the allowlist, never in a terminal or
+        // coding profile (built-in or the user's own) or a remote viewer.
+        var explicit = MacDictationPreferences()
+        explicit.perAppProfiles = true
+        explicit.appProfiles = DictationAppProfiles(overrides: [
+            "com.google.Chrome": DictationAppProfile(style: .clean, cleanupTier: .localTagger),
+            "com.apple.Terminal": DictationAppProfile(style: .clean, cleanupTier: .localTagger),
+            "com.t3tools.t3code": DictationAppProfile(style: .clean, cleanupTier: .localTagger),
+            "com.example.Editor": DictationAppProfile(style: .clean, cleanupTier: .localTagger, codeSymbols: true),
+            "com.apple.ScreenSharing": DictationAppProfile(style: .clean, cleanupTier: .localTagger),
+        ])
+        #expect(explicit.resolvedCleanupTier(forBundleID: "com.google.Chrome") == .localTagger)
+        #expect(explicit.resolvedCleanupTier(forBundleID: "com.google.Chrome", windowTitle: "Chrome Remote Desktop") == .rulesOnly)
+        #expect(explicit.resolvedCleanupTier(forBundleID: "com.apple.Terminal") == .rulesOnly)
+        #expect(explicit.resolvedCleanupTier(forBundleID: "com.t3tools.t3code") == .rulesOnly)
+        #expect(explicit.resolvedCleanupTier(forBundleID: "com.example.Editor") == .rulesOnly)
+        #expect(explicit.resolvedCleanupTier(forBundleID: "com.apple.ScreenSharing") == .rulesOnly)
+
+        // Tolerant decoding: the new tier round-trips, and an unknown tier keeps the default.
+        var saved = MacDictationPreferences()
+        saved.cleanupTier = .localTagger
+        let decoded = try JSONDecoder().decode(MacDictationPreferences.self, from: JSONEncoder().encode(saved))
+        #expect(decoded.cleanupTier == .localTagger)
+        let future = try JSONDecoder().decode(MacDictationPreferences.self, from: Data(#"{"cleanupTier":"someFutureTier"}"#.utf8))
+        #expect(future.cleanupTier == .rulesOnly)
+        let keyboard = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"hostCleanupTier":"localTagger"}"#.utf8))
+        #expect(keyboard.hostCleanupTier == .localTagger)
+        #expect(DictationCleanupTier.localTagger.usesLocalTagger)
+        #expect(!DictationCleanupTier.localTagger.usesCloud && !DictationCleanupTier.localTagger.usesFoundationModels)
+    }
+
     @Test("Automatic cleanup tier allowlists chat/mail/notes and keeps remote viewers and unknown IDEs on Rules Only")
     func automaticPerAppCleanupRouting() throws {
         var prefs = MacDictationPreferences()

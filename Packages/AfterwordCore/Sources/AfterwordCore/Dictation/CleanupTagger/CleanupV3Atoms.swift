@@ -1,3 +1,5 @@
+#if !os(watchOS)
+// Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3` (see THIRD_PARTY_NOTICES.md).
 import Foundation
 
 /// One lossless atom slice and its trailing separator (`src/dictation/cleanup/v2/atoms.rs`).
@@ -105,3 +107,4 @@ nonisolated struct CleanupV3Atoms: Equatable, Sendable {
         return String(view)
     }
 }
+#endif

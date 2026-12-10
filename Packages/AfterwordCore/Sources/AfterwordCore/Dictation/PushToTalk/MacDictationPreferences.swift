@@ -272,6 +272,14 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         return customModes.first { $0.id == activeCustomModeID }
     }
 
+    /// True when the global tier, a per-app choice, or a custom mode can pick Fast Local, so its
+    /// model should be on this Mac and loaded.
+    public var mayUseLocalTagger: Bool {
+        cleanupTier == .localTagger
+            || (perAppProfiles && appProfiles.overrides.values.contains { $0.cleanupTier == .localTagger })
+            || customModes.contains { $0.cleanupTier == .localTagger }
+    }
+
     /// Effective cleanup tier for this utterance (active custom mode override wins over global tier).
     public var effectiveCleanupTier: DictationCleanupTier {
         activeCustomMode?.cleanupTier ?? cleanupTier
@@ -289,20 +297,40 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     ///    Remote viewers (Darko Viewer, Screen Sharing, Chrome Remote Desktop), coding tools,
     ///    terminals, browsers, and unknown apps ALWAYS stay on instant `.rulesOnly` even if
     ///    `perAppProfiles` is off.
+    /// 4. `.localTagger` (Fast Local) follows the same allowlist as `.automatic` when it is the
+    ///    global or custom-mode tier; an explicit per-app choice is honored anywhere except
+    ///    terminal and coding profiles (`flattensNewlines` or `codeSymbols`, built-in or resolved)
+    ///    and remote viewers, where it is always `.rulesOnly`.
     public func resolvedCleanupTier(
         forBundleID bundleID: String?,
         windowTitle: String? = nil,
         hasConfiguredCloudKey: Bool = false
     ) -> DictationCleanupTier {
         let rawTier: DictationCleanupTier
+        var chosenForThisApp = false
         if let modeTier = activeCustomMode?.cleanupTier {
             rawTier = modeTier
         } else if perAppProfiles,
                   let bundleID,
                   let overrideTier = appProfiles.overrides[bundleID]?.cleanupTier {
             rawTier = overrideTier
+            chosenForThisApp = true
         } else {
             rawTier = cleanupTier
+        }
+        if rawTier == .localTagger {
+            guard let bundleID,
+                  !DictationAppProfiles.isRemoteViewer(bundleID: bundleID, windowTitle: windowTitle) else {
+                return .rulesOnly
+            }
+            guard chosenForThisApp else {
+                return DictationAppProfiles.automaticAIAllowlist.contains(bundleID) ? .localTagger : .rulesOnly
+            }
+            let builtIn = DictationAppProfiles.builtInDefaults[bundleID]
+            let resolved = resolvedProfile(forBundleID: bundleID)
+            let literal = builtIn?.flattensNewlines == true || builtIn?.codeSymbols == true
+                || resolved.flattensNewlines || resolved.options.codeSymbols
+            return literal ? .rulesOnly : .localTagger
         }
         guard rawTier == .automatic else { return rawTier }
         guard let bundleID,

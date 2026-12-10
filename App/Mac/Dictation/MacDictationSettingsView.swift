@@ -9,6 +9,7 @@ import SwiftUI
 /// Settings → Dictation.
 struct MacDictationSettingsView: View {
     @ObservedObject var controller: MacDictationController
+    @ObservedObject private var fastLocal = MacCleanupTaggerService.shared
     var transcription: TranscriptionCoordinator? = nil
 
     @State private var newTerm = ""
@@ -531,7 +532,8 @@ struct MacDictationSettingsView: View {
                     .font(.callout)
                 let options = Self.optionsDescription(
                     profile,
-                    resolvedCleanup: preferences.cleanupTier == .automatic || profile.cleanupTier != nil
+                    resolvedCleanup: preferences.cleanupTier == .automatic || preferences.cleanupTier == .localTagger
+                        || profile.cleanupTier != nil
                         ? preferences.resolvedCleanupTier(
                             forBundleID: bundleID,
                             hasConfiguredCloudKey: controller.hasSelectedCloudAPIKey
@@ -587,6 +589,27 @@ struct MacDictationSettingsView: View {
                 ForEach(DictationCleanupTier.allCases) { tier in
                     Text(tier.displayName).tag(tier)
                 }
+            }
+
+            if preferences.mayUseLocalTagger {
+                LabeledContent("Fast Local Model") {
+                    HStack(spacing: 8) {
+                        Text(fastLocal.statusText)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        switch fastLocal.status {
+                        case .notInstalled, .failed:
+                            Button(fastLocal.status == .notInstalled ? "Download" : "Retry") { fastLocal.install() }
+                                .controlSize(.small)
+                        case .ready:
+                            Button("Remove") { fastLocal.remove() }
+                                .controlSize(.small)
+                        case .downloading, .preparing:
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                caption("Hex's on-device cleanup model removes ums, stutters and simple self-corrections (\u{201C}Tuesday, actually Wednesday\u{201D}) in about 3 ms, and never adds a word you didn't say. It runs in chat, mail and notes apps; coding tools, terminals, remote viewers and other apps stay on Rules Only. A one-time 30 MB download; until it's ready, dictation uses Rules Only.")
             }
 
             if preferences.cleanupTier.usesFoundationModels {

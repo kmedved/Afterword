@@ -359,6 +359,7 @@ final class MacDictationController: ObservableObject {
             MainActor.assumeIsolated { self?.inserter.settlePendingRestore() }
         })
         applyEnabledState()
+        MacCleanupTaggerService.shared.sync(with: preferences)
         // Even when push-to-talk is disabled on this Mac (e.g. an always-on transcription hub),
         // scan pinned project folders on launch so synced multi-part symbols reach other Macs.
         if !preferences.isEnabled, !preferences.pinnedProjectPaths.isEmpty {
@@ -1079,13 +1080,18 @@ final class MacDictationController: ObservableObject {
                 self.activeStyle = resolvedProfile.style
                 // Prewarm Apple Foundation Models while the user is still speaking so cold loads
                 // hide behind capture time.
+                let keyDownTier = dictation.preferences.resolvedCleanupTier(
+                    forBundleID: target.appBundleID,
+                    windowTitle: target.windowTitle,
+                    hasConfiguredCloudKey: self.hasSelectedCloudAPIKey
+                )
+                if keyDownTier == .localTagger {
+                    // A no-op once loaded; otherwise it loads while the user speaks.
+                    MacCleanupTaggerService.sharedTagger.prepare()
+                }
                 if !target.isSecure,
                    resolvedProfile.style != .verbatim,
-                   dictation.preferences.resolvedCleanupTier(
-                       forBundleID: target.appBundleID,
-                       windowTitle: target.windowTitle,
-                       hasConfiguredCloudKey: self.hasSelectedCloudAPIKey
-                   ) == .foundationModels {
+                   keyDownTier == .foundationModels {
                     FoundationModelsCleanupStage.prewarm(
                         style: resolvedProfile.style,
                         vocabulary: dictation.preferences.vocabulary,
@@ -1845,6 +1851,9 @@ final class MacDictationController: ObservableObject {
                 let booster = vocabularyBooster
                 Task.detached(priority: .utility) { await booster.warmUp(terms: terms) }
             }
+        }
+        if preferences.mayUseLocalTagger != oldValue.mayUseLocalTagger || preferences.isEnabled != oldValue.isEnabled {
+            MacCleanupTaggerService.shared.sync(with: preferences)
         }
         guard isStarted else { return }
 

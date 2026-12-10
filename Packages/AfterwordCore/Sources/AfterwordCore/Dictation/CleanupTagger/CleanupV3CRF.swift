@@ -1,3 +1,5 @@
+#if !os(watchOS)
+// Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3` (see THIRD_PARTY_NOTICES.md).
 import Foundation
 
 /// Post-CRF structural action class (`src/dictation/cleanup/v2/decode.rs::Action`).
@@ -102,10 +104,16 @@ nonisolated struct CleanupV3CRF: Equatable, Sendable, Decodable {
         }
     }
 
-    func gated(_ emissions: [[Float]], floor: Double) -> [Int] {
-        var path = viterbi(emissions)
-        guard !path.isEmpty else { return path }
-        let count = path.count
+    private struct Posteriors {
+        let alpha: [[Double]]
+        let beta: [[Double]]
+        let z: Double
+    }
+
+    /// Forward and backward log-scores and the log-partition, or nil when no legal path exists.
+    private func posteriors(_ emissions: [[Float]]) -> Posteriors? {
+        let count = emissions.count
+        guard count > 0 else { return nil }
         let n = start.count
 
         var alpha = [[Double]](repeating: [Double](repeating: -.infinity, count: n), count: count)
@@ -127,9 +135,20 @@ nonisolated struct CleanupV3CRF: Equatable, Sendable, Decodable {
         }
 
         let z = Self.lse((0..<n).map { i in alpha[count - 1][i] + end[i] })
-        guard z.isFinite else {
+        return z.isFinite ? Posteriors(alpha: alpha, beta: beta, z: z) : nil
+    }
+
+    func gated(_ emissions: [[Float]], floor: Double) -> [Int] {
+        var path = viterbi(emissions)
+        guard !path.isEmpty else { return path }
+        let count = path.count
+        let n = start.count
+        guard let posteriors = posteriors(emissions) else {
             return [Int](repeating: 0, count: count)
         }
+        let alpha = posteriors.alpha
+        let beta = posteriors.beta
+        let z = posteriors.z
 
         var a = 0
         while a < count {
@@ -150,6 +169,41 @@ nonisolated struct CleanupV3CRF: Equatable, Sendable, Decodable {
             }
             let mass = Self.lse((1..<n).map { j in restricted[j] + beta[b - 1][j] })
             if exp(mass - z) < floor {
+                for index in a..<b {
+                    path[index] = 0
+                }
+            }
+            a = b
+        }
+        return path
+    }
+
+    /// Gates each BIO span `[B_k, I_k, ...]` in the Viterbi path by its exact marginal
+    /// posterior `P(Y[a..<b] = [B_k, I_k, ...] | X)`, with unrestricted context outside
+    /// `a..<b`; spans below `floor` revert to `O` (Hex #3701, `crf.rs::gated_bio`).
+    func gatedBio(_ emissions: [[Float]], floor: Double) -> [Int] {
+        var path = viterbi(emissions)
+        guard !path.isEmpty else { return path }
+        let count = path.count
+        guard let posteriors = posteriors(emissions) else {
+            return [Int](repeating: 0, count: count)
+        }
+        var a = 0
+        while a < count {
+            if path[a] % 2 == 0 {
+                path[a] = 0
+                a += 1
+                continue
+            }
+            let inside = path[a] + 1
+            var b = a + 1
+            var internalScore = 0.0
+            while b < count && path[b] == inside {
+                internalScore += trans[path[b - 1]][inside] + Double(emissions[b][inside])
+                b += 1
+            }
+            let mass = posteriors.alpha[a][path[a]] + internalScore + posteriors.beta[b - 1][path[b - 1]]
+            if exp(mass - posteriors.z) < floor {
                 for index in a..<b {
                     path[index] = 0
                 }
@@ -229,3 +283,4 @@ nonisolated struct CleanupV3CRF: Equatable, Sendable, Decodable {
         return crf
     }
 }
+#endif

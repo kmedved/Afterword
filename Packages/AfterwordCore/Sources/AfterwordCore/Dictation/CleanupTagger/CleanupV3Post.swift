@@ -1,3 +1,5 @@
+#if !os(watchOS)
+// Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3` (see THIRD_PARTY_NOTICES.md).
 import Foundation
 
 /// Schema-3 post-tagger consistency passes (`src/dictation/cleanup/v2/post.rs` + `post/dev_itn.rs`).
@@ -551,3 +553,4 @@ nonisolated enum CleanupV3Post {
         CleanupV3DeveloperITN.normalizeDeveloperTokens(alignEmailHandles(normalizeMixedDotEmails(text)))
     }
 }
+#endif

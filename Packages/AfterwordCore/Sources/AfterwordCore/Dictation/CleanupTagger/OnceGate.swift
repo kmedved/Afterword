@@ -1,3 +1,5 @@
+#if !os(watchOS)
+// Adapted from MIT-licensed anomalyco/hex `ios/HEXShared/OnceGate.swift` (see THIRD_PARTY_NOTICES.md).
 import Foundation
 
 /// Coordinates a single-winner race between asynchronous work, a timeout, and task cancellation.
@@ -60,3 +62,4 @@ nonisolated final class OnceGate: @unchecked Sendable {
         onCancel?()
     }
 }
+#endif

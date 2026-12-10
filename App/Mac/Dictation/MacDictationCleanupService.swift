@@ -243,6 +243,113 @@ enum CleanupServiceError: Error, LocalizedError, Sendable {
     }
 }
 
+// MARK: - Fast Local (Hex's on-device CleanupTaggerV3.1)
+
+/// Fast Local's model on this Mac: downloaded on demand (30 MB, SHA-256 pinned) into
+/// `Application Support/Afterword/Models/CleanupTagger`, and one loaded `CleanupTagger` kept while
+/// any tier can use it. A dictation never waits on the download or a cold load
+/// (`CleanupTaggerStage` fails open to Rules Only until the model is ready).
+@MainActor
+final class MacCleanupTaggerService: ObservableObject {
+    enum Status: Equatable {
+        case notInstalled
+        case downloading(Double)
+        case preparing
+        case ready
+        case failed(String)
+    }
+
+    static let shared = MacCleanupTaggerService()
+
+    nonisolated static let modelRoot: URL = {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL.applicationSupportDirectory
+        let folder = ProcessInfo.processInfo.arguments.contains("--seed-demo") ? "Afterword-Demo" : "Afterword"
+        return appSupport
+            .appendingPathComponent(folder, isDirectory: true)
+            .appendingPathComponent("Models", isDirectory: true)
+            .appendingPathComponent("CleanupTagger", isDirectory: true)
+    }()
+
+    /// The process's one tagger (thread-safe; the dictation pipeline uses it off the main actor).
+    nonisolated static let sharedTagger = CleanupTagger(modelRoot: MacCleanupTaggerService.modelRoot)
+    nonisolated var tagger: CleanupTagger { Self.sharedTagger }
+
+    @Published private(set) var status: Status
+    private var installTask: Task<Void, Never>?
+
+    private init() {
+        status = CleanupTaggerModel.isInstalled(root: Self.modelRoot) ? .ready : .notInstalled
+    }
+
+    var statusText: String {
+        switch status {
+        case .notInstalled: "Not downloaded (30 MB)"
+        case .downloading(let share): "Downloading… \(Int((share * 100).rounded()))%"
+        case .preparing: "Preparing the model…"
+        case .ready: tagger.isLoaded ? "Ready (On-Device)" : "Downloaded"
+        case .failed(let message): message
+        }
+    }
+
+    /// Downloads the model when Fast Local can run here and loads it once it's on disk; lets it
+    /// go when nothing uses it.
+    func sync(with preferences: MacDictationPreferences) {
+        guard preferences.isEnabled, preferences.mayUseLocalTagger else {
+            tagger.unload()
+            return
+        }
+        if CleanupTaggerModel.isInstalled(root: Self.modelRoot) {
+            status = .ready
+            tagger.prepare()
+        } else {
+            install()
+        }
+    }
+
+    /// Starts (or retries) the download; a no-op while one runs or once installed.
+    func install() {
+        guard installTask == nil else { return }
+        if CleanupTaggerModel.isInstalled(root: Self.modelRoot) {
+            status = .ready
+            tagger.prepare()
+            return
+        }
+        status = .downloading(0)
+        installTask = Task { [weak self] in
+            do {
+                try await CleanupTaggerModel.install(
+                    root: Self.modelRoot,
+                    progress: { share in
+                        Task { @MainActor in
+                            if case .downloading = self?.status { self?.status = .downloading(share) }
+                        }
+                    },
+                    preparing: {
+                        Task { @MainActor in self?.status = .preparing }
+                    }
+                )
+                self?.status = .ready
+                self?.tagger.prepare()
+            } catch is CancellationError {
+                self?.status = .notInstalled
+            } catch {
+                self?.status = .failed(error.localizedDescription)
+            }
+            self?.installTask = nil
+        }
+    }
+
+    /// Deletes the model (Settings); Fast Local falls back to Rules Only until it's back.
+    func remove() {
+        installTask?.cancel()
+        installTask = nil
+        tagger.unload()
+        CleanupTaggerModel.remove(root: Self.modelRoot)
+        status = .notInstalled
+    }
+}
+
 enum MacDictationCleanupFactory {
     struct Resolution: Sendable {
         let stage: (any DictationCleanupStage)?
@@ -274,7 +381,7 @@ enum MacDictationCleanupFactory {
         // never for a terminal-style profile, where a highlighted selection is scrollback.
         let editModeApplies = hasSelectionForEdit
             && MacDictationController.allowsEditMode(preferences, bundleID: targetBundleID, isSecure: isSecure)
-        if tier == .rulesOnly, editModeApplies,
+        if tier == .rulesOnly || tier == .localTagger, editModeApplies,
            FoundationModelsCleanupStage.availabilityDescription().available {
             tier = .foundationModels
         }
@@ -283,6 +390,12 @@ enum MacDictationCleanupFactory {
         switch tier {
         case .rulesOnly:
             return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
+        case .localTagger:
+            return Resolution(
+                stage: CleanupTaggerStage(tagger: MacCleanupTaggerService.sharedTagger),
+                deadline: CleanupTaggerStage.deadline,
+                usesCloud: false
+            )
         case .automatic, .foundationModels:
             guard FoundationModelsCleanupStage.availabilityDescription().available else {
                 return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)

@@ -1,3 +1,5 @@
+#if !os(watchOS)
+// Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3` (see THIRD_PARTY_NOTICES.md).
 import Foundation
 
 /// Schema-3 structural decoder and delta-only renderer (`src/dictation/cleanup/v2/v3.rs` + `v3/render.rs`).
@@ -35,16 +37,17 @@ nonisolated enum CleanupV3Decoder {
         }
         var states = CleanupV3CRF.actionCRF(config.actionCRF, keepBias: settings.keepBias)
             .gated(emissions, floor: settings.minSpanProb)
-        let spans = CleanupV3CRF.spanCRF().viterbi(logits.map(\.span))
+        let spans = CleanupV3CRF.spanCRF().gatedBio(logits.map(\.span), floor: settings.minSpanProb)
         var actions = states.map(CleanupV3Action.fromState)
         let paired = states.map { $0 >= 11 }
         let words = atoms.items.map(\.core)
-        let restored = CleanupV3Safety.enforce(
+        var restored = CleanupV3Safety.enforce(
             words: words,
             actions: &actions,
             paired: paired,
             terms: protectedTerms
         )
+        restored += keepMisboundedCorrections(atoms: atoms, logits: logits, actions: &actions, decode: settings)
         for index in states.indices where !actions[index].isDelete {
             states[index] = 0
         }
@@ -58,6 +61,58 @@ nonisolated enum CleanupV3Decoder {
             asr: asr
         )
         return (rendered, states, restored)
+    }
+
+    /// Afterword: keeps a self-correction as spoken when its deletion would leave the model
+    /// contradicting itself, starting a sentence (a confident CAP_FIRST on a lowercase word) right
+    /// after a kept word that doesn't end one. The retracted span was cut short ("Turn off the
+    /// feature flag, wait, no, leave it on" losing only "flag, wait, no,"), and half a retracted
+    /// instruction can read as its opposite, so the whole correction stays.
+    static func keepMisboundedCorrections(
+        atoms: CleanupV3Atoms,
+        logits: [CleanupV3Logits],
+        actions: inout [CleanupV3Action],
+        decode: CleanupV3Decode
+    ) -> Int {
+        var restored = 0
+        var start = 0
+        while start < actions.count {
+            guard actions[start].isDelete else {
+                start += 1
+                continue
+            }
+            var end = start
+            while end < actions.count && actions[end].isDelete {
+                end += 1
+            }
+            if actions[start..<end].contains(.deleteCorrection),
+               start > 0, end < actions.count,
+               !endsWithScalar(in: terminalMarks, strippingClosingWrappersFrom: atoms.items[start - 1].core),
+               atoms.items[end].core.unicodeScalars.first.map({ $0.properties.isLowercase }) == true,
+               winner(logits[end].casing, floor: decode.minCaseEditProb) == 1 {
+                for index in start..<end {
+                    actions[index] = .keep
+                }
+                restored += end - start
+            }
+            start = end
+        }
+        return restored
+    }
+
+    /// True when `rendered` so far ends a sentence or a line (or is empty), so the next word may
+    /// take a capital.
+    private static func endsSentence(_ rendered: String) -> Bool {
+        if rendered.hasSuffix("\n- ") { return true }
+        var scalars = Array(rendered.unicodeScalars)
+        while let last = scalars.last, last == " " || last == "\t" {
+            scalars.removeLast()
+        }
+        while let last = scalars.last, closingWrappers.contains(last) {
+            scalars.removeLast()
+        }
+        guard let last = scalars.last else { return true }
+        return terminalMarks.contains(last) || last == "\n"
     }
 
     private static func winner(_ logits: [Float], floor: Double) -> Int {
@@ -244,7 +299,25 @@ nonisolated enum CleanupV3Decoder {
 
             let caseLocked = CleanupV3Safety.caseLocked(core)
                 || atoms.items[start...i].contains { CleanupV3Safety.caseLocked($0.core) }
-            let caseEdit = caseLocked ? 0 : winner(logits[start].casing, floor: decode.minCaseEditProb)
+            var caseEdit: Int
+            if caseLocked {
+                caseEdit = 0
+            } else {
+                let edit = winner(logits[start].casing, floor: decode.minCaseEditProb)
+                // Leading words deleted from a line that began with a capital: the first word
+                // kept starts the sentence (Hex #3701), unless ALL_CAPS won.
+                if m == 0, start > 0, edit != 3,
+                   atoms.items[0].core.unicodeScalars.first.map({ $0.properties.isUppercase }) == true {
+                    caseEdit = 1
+                } else {
+                    caseEdit = edit
+                }
+            }
+            // Afterword: the tagger reads text the formatter already cased, so a capital it adds
+            // mid-sentence ("So Maybe we could") is never a sentence start; keep the word's case.
+            if caseEdit == 1, m > 0, !Self.endsSentence(out) {
+                caseEdit = 0
+            }
 
             let casedCore = casing(core, edit: caseEdit)
             let trailing = (next == nil && seam)
@@ -283,3 +356,4 @@ nonisolated enum CleanupV3Decoder {
         return String(view)
     }
 }
+#endif

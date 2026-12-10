@@ -1,6 +1,5 @@
 import AfterwordCore
 import Foundation
-import HexCleanupV3
 #if canImport(FoundationModels)
 import FoundationModels
 #endif
@@ -376,7 +375,39 @@ func taggerASR(forEngine engine: String) -> String {
     return "qwen3"
 }
 
-let benchHexTagger = HexCleanupTagger()
+/// The shipping `CleanupTagger` (AfterwordCore), installed through `CleanupTaggerModel.install`
+/// (the pinned release, SHA-256 checked) into `AFTERWORD_CLEANUP_TAGGER_ROOT`, by default
+/// `~/Library/Caches/afterword-hex-cleanup-tagger/root`.
+let benchTaggerRoot: URL = {
+    if let root = ProcessInfo.processInfo.environment["AFTERWORD_CLEANUP_TAGGER_ROOT"] {
+        return URL(fileURLWithPath: root, isDirectory: true)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/afterword-hex-cleanup-tagger/root", isDirectory: true)
+}()
+let benchHexTagger = CleanupTagger(modelRoot: benchTaggerRoot, unloadsUnderMemoryPressure: false)
+
+func taggerPolicy(_ asr: String) -> CleanupTagger.Policy {
+    switch asr {
+    case "parakeet": .parakeet
+    case "apple": .apple
+    default: .punctuated
+    }
+}
+
+/// Installs the model on first use (about 30 MB from GitHub) and loads it.
+func ensureBenchTagger() async -> Bool {
+    if !benchHexTagger.isInstalled {
+        fputs("Installing CleanupTaggerV3.1 into \(benchTaggerRoot.path)…\n", stderr)
+        do {
+            try await CleanupTaggerModel.install(root: benchTaggerRoot)
+        } catch {
+            fputs("Install failed: \(error.localizedDescription)\n", stderr)
+            return false
+        }
+    }
+    return await benchHexTagger.warm()
+}
 
 /// Post-format: the tagger fills the cleanup-tier slot after Afterword's rules, under the same
 /// `DictationCleanupGuard` and post-cleanup style enforcement as the LLM tiers.
@@ -386,9 +417,9 @@ struct BenchHexTaggerStage: DictationCleanupStage, Sendable {
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         guard let out = await benchHexTagger.clean(
             request.text,
-            asr: asr,
             casual: request.style == .casual,
-            protectedTerms: request.vocabulary.cleanedTerms
+            protectedTerms: request.vocabulary.recognitionHints,
+            policy: taggerPolicy(asr)
         ) else { throw BenchError.empty }
         return out
     }
@@ -407,7 +438,7 @@ func taggerPreClean(_ raw: String, asr: String, style: DictationStyle, protected
     guard style != .verbatim else { return (raw, 0, true) }
     let clock = ContinuousClock()
     let start = clock.now
-    let out = await benchHexTagger.clean(raw, asr: asr, casual: style == .casual, protectedTerms: protectedTerms)
+    let out = await benchHexTagger.clean(raw, casual: style == .casual, protectedTerms: protectedTerms, policy: taggerPolicy(asr))
     let d = start.duration(to: clock.now)
     let ms = Int(d.components.seconds * 1000) + Int(d.components.attoseconds / 1_000_000_000_000_000)
     return (out ?? raw, ms, out != nil)
@@ -415,7 +446,7 @@ func taggerPreClean(_ raw: String, asr: String, style: DictationStyle, protected
 
 func runTaggerSmoke() async {
     print("=== Hex CleanupTaggerV3.1 smoke (Hex's real_v3_bundle cases) ===")
-    print("Model loaded: \(await benchHexTagger.warm())")
+    print("Model loaded: \(await ensureBenchTagger())")
     let terms = ["useState", "CloudSync"]
     let cases = [
         "We can, uh, ship today.",
@@ -431,7 +462,7 @@ func runTaggerSmoke() async {
     for asr in ["qwen3", "parakeet", "apple"] {
         for casual in [false, true] {
             for text in cases {
-                let out = await benchHexTagger.clean(text, asr: asr, casual: casual, protectedTerms: terms, budget: 2.0) ?? "<nil>"
+                let out = await benchHexTagger.clean(text, casual: casual, protectedTerms: terms, policy: taggerPolicy(asr), budget: 2.0) ?? "<nil>"
                 print("\(asr) casual=\(casual): \(text.debugDescription) -> \(out.debugDescription)")
             }
         }
@@ -509,6 +540,9 @@ func resolveBenchStage(args: [String]) -> (name: String, stage: (any DictationCl
         return ("gpt-6-luna", BenchCodexStage(model: "gpt-6-luna", effort: "none", timeoutMs: 25_000), "Ready (Codex CLI, effort=none)", .milliseconds(25_000))
     case "tagger":
         return ("hex-tagger-post", BenchHexTaggerStage(asr: benchTaggerASR), benchHexTagger.isInstalled ? "Ready (CleanupTaggerV3.1, post-format)" : "Model missing", .milliseconds(1_500))
+    case "tagger-prod":
+        // The shipping stage exactly: punctuated policy, 200 ms tagger budget, fail-open.
+        return ("fast-local", CleanupTaggerStage(tagger: benchHexTagger), "Ready (CleanupTaggerStage)", CleanupTaggerStage.deadline)
     case "tagger-pre":
         return ("hex-tagger-pre", BenchHexTaggerPreStage(), benchHexTagger.isInstalled ? "Ready (CleanupTaggerV3.1, pre-format)" : "Model missing", .milliseconds(1_500))
     case "local-llm":
@@ -2009,12 +2043,12 @@ struct CleanupBenchMain {
         }
         if let i = args.firstIndex(of: "--tagger-file"), args.indices.contains(i + 1) {
             // One JSON object per line: {"id", "ref", "text"}; prints the tagger's output for each.
-            _ = await benchHexTagger.warm()
+            _ = await ensureBenchTagger()
             let lines = (try? String(contentsOfFile: args[i + 1], encoding: .utf8))?.split(separator: "\n") ?? []
             for line in lines {
                 guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: String],
                       let text = obj["text"] else { continue }
-                let out = await benchHexTagger.clean(text, asr: benchTaggerASR, protectedTerms: [], budget: 2.0) ?? "<nil>"
+                let out = await benchHexTagger.clean(text, casual: false, protectedTerms: [], policy: taggerPolicy(benchTaggerASR), budget: 2.0) ?? "<nil>"
                 print("[\(obj["id"] ?? "?")]\n  ref: \(obj["ref"] ?? "")\n  in:  \(text)\n  out: \(out)\(out == text ? "  (unchanged)" : "")")
             }
             return
@@ -2024,8 +2058,8 @@ struct CleanupBenchMain {
             return
         }
         let resolved = resolveBenchStage(args: args)
-        if resolved.stage is BenchHexTaggerStage || resolved.stage is BenchHexTaggerPreStage {
-            fputs("Warming Hex tagger: loaded=\(await benchHexTagger.warm())\n", stderr)
+        if resolved.stage is BenchHexTaggerStage || resolved.stage is BenchHexTaggerPreStage || resolved.stage is CleanupTaggerStage {
+            fputs("Warming Hex tagger: loaded=\(await ensureBenchTagger())\n", stderr)
         }
         var concurrency = 1
         if let cIdx = args.firstIndex(of: "--concurrency"), args.indices.contains(cIdx + 1),

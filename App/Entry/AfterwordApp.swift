@@ -1350,6 +1350,80 @@ private enum MacEngineVerifier {
         await store.unloadCachedRunner()
     }
 
+    /// This process's physical footprint in MB (what memory limits count).
+    private static func footprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : 0
+    }
+
+    private static func verifyFastLocalCleanup() async throws {
+        var prefs = MacDictationPreferences()
+        prefs.cleanupTier = .localTagger
+        for (bundleID, expectsStage) in [
+            ("com.apple.Notes", true), ("net.whatsapp.WhatsApp", true), ("com.apple.Terminal", false),
+            ("com.t3tools.t3code", false), ("com.kmedved.darko-display.viewer", false), ("com.google.Chrome", false),
+        ] {
+            let resolution = MacDictationCleanupFactory.resolve(
+                preferences: prefs, targetBundleID: bundleID, isSecure: false, hasSelectionForEdit: false
+            )
+            guard (resolution.stage is CleanupTaggerStage) == expectsStage, !resolution.usesCloud else {
+                throw VerificationError("Fast Local routing wrong for \(bundleID)")
+            }
+        }
+        let secure = MacDictationCleanupFactory.resolve(
+            preferences: prefs, targetBundleID: "com.apple.Notes", isSecure: true, hasSelectionForEdit: false
+        )
+        guard secure.stage == nil else { throw VerificationError("Fast Local ran in a secure field") }
+        print("[OK] Fast Local routing: chat/mail/notes only; Terminal, T3 Code, Darko Viewer, Chrome and secure fields stay Rules Only")
+
+        let root = MacCleanupTaggerService.modelRoot
+        let installStart = ContinuousClock.now
+        try await CleanupTaggerModel.install(root: root)
+        print("[OK] Fast Local model installed at \(CleanupTaggerModel.directory(in: root).path) (\(MacDictationTranscriber.milliseconds(ContinuousClock.now - installStart)) ms)")
+        let tagger = MacCleanupTaggerService.sharedTagger
+        tagger.unload()
+        try await Task.sleep(for: .milliseconds(50))
+        let before = footprintMB()
+        let loadStart = ContinuousClock.now
+        guard await tagger.warm() else { throw VerificationError("Fast Local model did not load") }
+        let loadMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - loadStart)
+        print(String(format: "[OK] Fast Local loaded in %d ms; footprint %.1f -> %.1f MB (+%.1f MB)", loadMs, before, footprintMB(), footprintMB() - before))
+
+        let notes = MacDictationCleanupFactory.resolve(
+            preferences: prefs, targetBundleID: "com.apple.Notes", isSecure: false, hasSelectionForEdit: false
+        )
+        for (raw, expected) in [
+            ("um so we can uh ship today", "So we can ship today."),
+            ("send the report on Tuesday, no wait, Wednesday", "Send the report on Wednesday."),
+            ("turn off the feature flag, wait, no, leave it on but lower the rollout to ten percent", nil),
+        ] as [(String, String?)] {
+            let start = ContinuousClock.now
+            let output = await DictationPipeline.process(
+                DictationPipeline.Input(
+                    rawText: raw, appBundleID: "com.apple.Notes", textBefore: nil, textAfter: nil,
+                    preferences: prefs, applyCleanupGuards: true
+                ),
+                cleanup: notes.stage,
+                cleanupDeadline: notes.deadline
+            )
+            let ms = MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
+            print("[Fast Local] \(ms) ms total, cleanup \(output.cleanupMs) ms, \(output.cleanup.rawValue): \"\(output.insertionText)\"")
+            if let expected, output.insertionText != expected {
+                throw VerificationError("Fast Local produced \"\(output.insertionText)\", expected \"\(expected)\"")
+            }
+            if expected == nil, output.insertionText.localizedCaseInsensitiveContains("feature Leave") {
+                throw VerificationError("Fast Local cut a self-correction short: \(output.insertionText)")
+            }
+        }
+        print("[OK] Fast Local cleaned fillers and a self-correction, and kept a misbounded correction as spoken")
+    }
+
     private static func verifyCleanup() async throws {
         let availability = FoundationModelsCleanupStage.availabilityDescription()
         print("[Cleanup] Apple Foundation Models availability: available=\(availability.available) (\(availability.label))")
@@ -1402,6 +1476,9 @@ private enum MacEngineVerifier {
             throw VerificationError("Unknown (nil) bundle ID did not fail closed for cloud cleanup!")
         }
         print("[OK] Password manager deny-list blocked cloud cleanup for com.1password.1password and nil bundle ID")
+
+        // 2b. Fast Local (Hex's CleanupTaggerV3.1): routing, then the real model end to end.
+        try await verifyFastLocalCleanup()
 
         // 3. On-device Apple Foundation Models real inference (when Apple Intelligence is available on this Mac).
         if availability.available {

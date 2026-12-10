@@ -1,3 +1,5 @@
+#if !os(watchOS)
+// Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3` (see THIRD_PARTY_NOTICES.md).
 import Foundation
 
 /// Span categories emitted by Cleanup Tagger v3's BIO span head (`src/dictation/cleanup/v2/itn.rs`).
@@ -402,8 +404,10 @@ nonisolated enum CleanupV3ITN {
             return time
         }
         if let ordinal = ordinalsTable[normalized[count - 1]] {
+            // Afterword: a lone ordinal word stays as spoken ("the third attempt", "first of
+            // all"); dates already have their digits from `SpokenNumbers` before the tagger.
             if count == 1 {
-                return "\(ordinal.value)\(ordinal.suffix)"
+                return nil
             }
             if let prefix = intWords(Array(normalized[..<(count - 1)])) {
                 let (sum, overflow) = prefix.addingReportingOverflow(ordinal.value)
@@ -530,24 +534,9 @@ nonisolated enum CleanupV3ITN {
         return (hasScheme || bare) ? joined : nil
     }
 
+    /// A CODE span through the closed grammar from Hex #3701 (`CleanupV3ITNCode`).
     static func code(_ tokens: [String]) -> String? {
-        let normalized = norms(tokens)
-        guard !normalized.isEmpty else { return nil }
-        if normalized.contains(where: { symbolsTable[$0] != nil || $0 == "forward" }) {
-            let joined = symbolJoin(normalized)
-            return matches(codeMarkRegex, joined) ? joined : nil
-        }
-        if (2...6).contains(normalized.count) && normalized.allSatisfy({ matches(identifierRegex, $0) }) {
-            var out = normalized[0]
-            for word in normalized.dropFirst() {
-                if let first = word.first {
-                    out.append(String(first).uppercased())
-                    out.append(contentsOf: word.dropFirst())
-                }
-            }
-            return out
-        }
-        return nil
+        CleanupV3ITNCode.code(tokens)
     }
 
     static func format(_ kind: CleanupV3SpanKind, tokens: [String]) -> String? {
@@ -585,3 +574,4 @@ nonisolated enum CleanupV3ITN {
         return format(kind, tokens: cores).map { "\(lead)\($0)\(trail)" }
     }
 }
+#endif

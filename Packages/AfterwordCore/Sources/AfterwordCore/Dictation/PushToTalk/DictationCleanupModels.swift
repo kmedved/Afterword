@@ -8,6 +8,10 @@ import Foundation
 /// network error, or refusal.
 public enum DictationCleanupTier: String, Codable, CaseIterable, Sendable, Identifiable {
     case rulesOnly
+    /// Hex's on-device `CleanupTaggerV3.1` (`CleanupTagger`): fillers, stutters and simple
+    /// self-corrections removed in a few milliseconds, never a word it didn't hear. Chat, mail and
+    /// notes apps only (`MacDictationPreferences.resolvedCleanupTier`).
+    case localTagger
     case automatic
     case foundationModels
     case localLLM
@@ -18,6 +22,7 @@ public enum DictationCleanupTier: String, Codable, CaseIterable, Sendable, Ident
     public var displayName: String {
         switch self {
         case .rulesOnly: "Rules Only (Fastest · On-Device)"
+        case .localTagger: "Fast Local (~3 ms · On-Device · Chat, Mail & Notes)"
         case .automatic: "Automatic (AI for Chat & Mail · Rules for Code)"
         case .foundationModels: "Apple Foundation Models (All Apps · On-Device)"
         case .localLLM: "Local LLM Endpoint (Loopback)"
@@ -28,6 +33,7 @@ public enum DictationCleanupTier: String, Codable, CaseIterable, Sendable, Ident
     public var shortBadge: String {
         switch self {
         case .rulesOnly: "Rules"
+        case .localTagger: "Fast Local"
         case .automatic: "Auto AI"
         case .foundationModels: "On-Device AI"
         case .localLLM: "Local LLM"
@@ -41,6 +47,11 @@ public enum DictationCleanupTier: String, Codable, CaseIterable, Sendable, Ident
 
     public var usesFoundationModels: Bool {
         self == .foundationModels || self == .automatic
+    }
+
+    /// The on-device cleanup tagger (`CleanupTagger`), which needs its 30 MB model downloaded.
+    public var usesLocalTagger: Bool {
+        self == .localTagger
     }
 }
 
