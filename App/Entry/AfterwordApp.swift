@@ -492,7 +492,11 @@ private enum MacEngineVerifier {
         print("[OK] Loaded \(audioMs) ms of 16 kHz mono audio")
 
         let parakeetRoot = modelsRoot.appendingPathComponent("Parakeet", isDirectory: true)
-        let transcriber = MacDictationTranscriber(parakeetModelsRootURL: parakeetRoot, log: log)
+        let transcriber = MacDictationTranscriber(
+            parakeetModelsRootURL: parakeetRoot,
+            cohereQuantizedUpgrade: args.contains("--quantize-cohere-metal") ? .synchronous : .off,
+            log: log
+        )
         let installed = await transcriber.installedParakeetVariants()
         print("[Dictation] Installed Parakeet models: \(installed.sorted().joined(separator: ", "))")
         let computeLabel = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_COMPUTE"] ?? MacDictationTranscriber.defaultCompute.rawValue
@@ -992,6 +996,7 @@ private enum MacEngineVerifier {
                 let store = CohereModelStore(
                     modelsRootURL: modelsRoot.appendingPathComponent("Cohere", isDirectory: true),
                     metalModelsRootURL: modelsRoot.appendingPathComponent("CohereMetal", isDirectory: true),
+                    quantizedUpgrade: args.contains("--quantize-cohere-metal") ? .synchronous : .off,
                     log: log
                 )
                 let backend = try await store.loadInstalledForDictation(variant: variant)
@@ -1291,7 +1296,12 @@ private enum MacEngineVerifier {
             .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? modelsRoot
         let cohereRoot = effectiveModelsRoot.appendingPathComponent("Cohere", isDirectory: true)
         let cohereMetalRoot = effectiveModelsRoot.appendingPathComponent("CohereMetal", isDirectory: true)
-        let store = CohereModelStore(modelsRootURL: cohereRoot, metalModelsRootURL: cohereMetalRoot, log: log)
+        let store = CohereModelStore(
+            modelsRootURL: cohereRoot,
+            metalModelsRootURL: cohereMetalRoot,
+            quantizedUpgrade: args.contains("--quantize-cohere-metal") ? .synchronous : .off,
+            log: log
+        )
         let requested = try argumentValue(for: "--cohere-variant", in: args) ?? "both"
         let variants: [String] = requested == "both"
             ? [CohereModelCatalog.cohereNanoID, CohereModelCatalog.cohere2BID]
@@ -2142,6 +2152,14 @@ extension MacEngineVerifier {
         let times_s: [Double]
         let distinct_hyps: Int
         let path: String
+        /// Word timings from the 10 ms alignment heads (`--bench-timing`, Cohere only): [text, startMs, endMs].
+        let words: [ASRBenchWord]?
+    }
+
+    private struct ASRBenchWord: Encodable {
+        let w: String
+        let s: Int
+        let e: Int
     }
 
     private enum ASRBenchEngine {
@@ -2168,23 +2186,32 @@ extension MacEngineVerifier {
     private static func benchTranscribe(
         _ engine: ASRBenchEngine,
         samples: [Float],
-        url: URL
-    ) async throws -> (text: String, path: String) {
+        url: URL,
+        timing: Bool = false
+    ) async throws -> (text: String, path: String, words: [ASRBenchWord]?) {
+        func benchWords(_ pieces: [TimedTextPiece]) -> [ASRBenchWord] {
+            pieces.map { ASRBenchWord(w: $0.text, s: $0.startMs, e: $0.endMs) }
+        }
         switch engine {
         case .cohere(let store, let variant):
             let english = Locale(identifier: "en_US")
             if samples.count <= 30 * 16_000 {
                 let out = try await store.transcribeDictationWindow(
-                    samples: samples, locale: english, variant: variant, includeTiming: false
+                    samples: samples, locale: english, variant: variant, includeTiming: timing
                 )
-                return (out.text.trimmingCharacters(in: .whitespacesAndNewlines), "dictation")
+                return (out.text.trimmingCharacters(in: .whitespacesAndNewlines), "dictation", timing ? benchWords(out.words) : nil)
+            }
+            if timing {
+                let pieces = try await store.transcribeWords(audioURL: url, locale: english, variant: variant)
+                let text = pieces.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                return (text, "recording", benchWords(pieces))
             }
             let transcript = try await store.transcribe(
                 recordingId: UUID(), audioURL: url, locale: english, variant: variant
             )
-            return (transcript.plainText.trimmingCharacters(in: .whitespacesAndNewlines), "recording")
+            return (transcript.plainText.trimmingCharacters(in: .whitespacesAndNewlines), "recording", nil)
         case .whisperKit(let runner):
-            return (try await runner.transcribe(samples), "whisperkit")
+            return (try await runner.transcribe(samples), "whisperkit", nil)
         }
     }
 
@@ -2195,6 +2222,8 @@ extension MacEngineVerifier {
         }
         let repeats = max(1, Int(try argumentValue(for: "--bench-repeats", in: args) ?? "1") ?? 1)
         let wake = args.contains("--bench-wake")
+        // Word timings change what is measured (alignment heads run), so they are opt-in and recorded in meta.
+        let timing = args.contains("--bench-timing")
         let clips = try String(contentsOf: manifestURL, encoding: .utf8)
             .split(separator: "\n")
             .map { try JSONDecoder().decode(ASRBenchClip.self, from: Data($0.utf8)) }
@@ -2213,15 +2242,22 @@ extension MacEngineVerifier {
             let variant = engineArg == "cohere-2b" ? CohereModelCatalog.cohere2BID : CohereModelCatalog.cohereNanoID
             let explicitRoot = try argumentValue(for: "--cohere-models-root", in: args)
             let root = explicitRoot.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? modelsRoot
-            let autoUpgrade = args.contains("--quantize-cohere-metal") || explicitRoot == nil
+            // Verifiers never modify an installed model unless asked: a newer verifier upgrading the shared
+            // folder under an older running app would break that app's next load.
             let store = CohereModelStore(
                 modelsRootURL: root.appendingPathComponent("Cohere", isDirectory: true),
                 metalModelsRootURL: root.appendingPathComponent("CohereMetal", isDirectory: true),
-                autoUpgradeFP16ToQ8Q4: autoUpgrade,
+                quantizedUpgrade: args.contains("--quantize-cohere-metal")
+                    ? .synchronous
+                    : args.contains("--cohere-background-upgrade") ? .background : .off,
                 log: log
             )
             let backend = try await store.loadInstalledForDictation(variant: variant)
             meta["models_root"] = root.path
+            let indexURL = store.metalModelDirectory(for: variant).appendingPathComponent("index.json")
+            if let index = try? JSONDecoder().decode(CohereMetalIndex.self, from: Data(contentsOf: indexURL)) {
+                meta["metal_weight_layout"] = CohereMetalModelConverter.weightLayout(index).rawValue
+            }
             guard backend == .metal4 else {
                 throw VerificationError("Cohere '\(variant)' loaded on \(backend.displayName), not Metal 4.")
             }
@@ -2263,15 +2299,17 @@ extension MacEngineVerifier {
             var times: [Double] = []
             var texts: [String] = []
             var path = ""
+            var words: [ASRBenchWord]?
             for _ in 0..<repeats {
                 if wake, case .cohere(let store, let variant) = engine {
                     await store.wakeDictationGPU(variant: variant)
                 }
                 let start = ContinuousClock.now
-                let out = try await benchTranscribe(engine, samples: item.samples, url: url)
+                let out = try await benchTranscribe(engine, samples: item.samples, url: url, timing: timing)
                 times.append(benchSeconds(ContinuousClock.now - start))
                 texts.append(out.text)
                 path = out.path
+                if words == nil { words = out.words }
             }
             let distinct = Set(texts).count
             if distinct > 1 { nondeterministic += 1 }
@@ -2280,7 +2318,7 @@ extension MacEngineVerifier {
             processSeconds += times[0]
             let row = ASRBenchRow(
                 id: item.clip.id, hyp: texts[0], dur: duration, proc_s: times[0],
-                times_s: times, distinct_hyps: distinct, path: path
+                times_s: times, distinct_hyps: distinct, path: path, words: words
             )
             handle.write(try encoder.encode(row))
             handle.write(Data("\n".utf8))
@@ -2294,6 +2332,7 @@ extension MacEngineVerifier {
         meta["clips"] = loaded.count
         meta["repeats"] = repeats
         meta["wake"] = wake
+        meta["word_timing"] = timing
         meta["nondeterministic_clips"] = nondeterministic
         meta["load_s"] = loadSeconds
         meta["audio_s"] = audioSeconds

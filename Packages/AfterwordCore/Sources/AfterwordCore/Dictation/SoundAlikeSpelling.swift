@@ -248,6 +248,26 @@ public enum SoundAlikeSpelling {
         max(heard.count, term.count) <= shortWordLength ? 1 : 2
     }
 
+    /// Whether one to three spoken words (`["a", "luwa", "soon"]`, `["adayami"]`) sound like the single
+    /// dictionary word `term` (`"Oluwaseun"`, `"Adeyemi"`), for `DictationCleanupGuard`'s glossary credit.
+    /// The words are joined, then must share `term`'s folded spelling, or its consonant skeleton (Metaphone
+    /// consonants with vowels dropped, at least two of them) within `max(2, term letters / 3)` letter edits.
+    /// `"Quabina"` never matches `"Oluwaseun"`, and `"cancel"` never matches `"Adeyemi"`.
+    public static func spokenSpanMatches(_ heard: [String], term: String) -> Bool {
+        let joined = letters(heard.joined())
+        let target = letters(term)
+        guard joined.count >= 3, target.count >= 3 else { return false }
+        if folded(joined) == folded(target) { return true }
+        let targetSkeleton = consonantSkeleton(target)
+        guard targetSkeleton.count >= 2, consonantSkeleton(joined) == targetSkeleton else { return false }
+        return editDistance(joined, target, limit: max(2, target.count / 3)) != nil
+    }
+
+    /// Metaphone consonants of `word` with every vowel (including a sounded leading one) removed.
+    private static func consonantSkeleton(_ word: String) -> String {
+        String(consonants(Array(word)).filter { !isVowel($0) })
+    }
+
     /// Whether the word at `range` is part of a literal token (e-mail, URL, path, `snake_case`
     /// name, CLI flag, `key=value`, `#tag`, `$VAR`, inline code) rather than a spoken word,
     /// mirroring `DictationVocabulary.wordRegex`'s boundaries: never right after `@ / \ + _ - . = # $ ~`

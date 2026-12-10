@@ -348,9 +348,11 @@ public enum CohereMetalModelConverter {
     public static let requiredOutputFiles = ["weights.bin", "index.json", "vocab.json", "ctc_vocab.json"]
 
     /// Weight precision for Metal 4 `weights.bin` exports.
-    /// `.q8q4` quantizes Conformer encoder linear weights to per-row symmetric INT8 (`i8` + `.s` `f32`)
-    /// and decoder linear weights + output head to group-32 4-bit (`q4` + `.s` `f16`), cutting Cohere 2B
-    /// on disk and in unified RAM from ~4.1 GiB to ~2.1 GiB with zero measured WER loss across 545 clips.
+    /// `.q8q4` quantizes Conformer encoder linear weights to per-row symmetric INT8 (stored as
+    /// `<name>.i8` with `f32` scales `<name>.i8.s`) and decoder linear weights + output head to group-32
+    /// 4-bit (`<name>.q4` with `f16` scale/offset pairs `<name>.q4.s`), cutting Cohere 2B on disk and in
+    /// unified RAM from ~4.1 GiB to ~2.1 GiB with zero measured WER loss across 545 clips. Callers pick
+    /// `.q8q4` only on GPUs where the INT8 kernels are validated (Apple GPU family 9, M3 and newer).
     public enum QuantizationMode: String, Sendable, Equatable {
         case fp16
         case q8q4
@@ -378,7 +380,7 @@ public enum CohereMetalModelConverter {
         sourceDirectory: URL,
         outputDirectory: URL,
         modelID: String,
-        quantization: QuantizationMode = .q8q4,
+        quantization: QuantizationMode = .fp16,
         progressHandler: (@Sendable (Double) -> Void)? = nil
     ) throws -> CohereMetalIndex {
         let fm = FileManager.default
@@ -500,8 +502,9 @@ public enum CohereMetalModelConverter {
             let qBytes = quantized.withUnsafeBufferPointer { buf in
                 Data(bytes: buf.baseAddress!, count: buf.count)
             }
-            try writeAligned(name: name, bytes: qBytes, shape: shape, dtype: "i8")
-            try putF32(name + ".s", scales, shape: [rows])
+            let stored = name + Self.int8Suffix
+            try writeAligned(name: stored, bytes: qBytes, shape: shape, dtype: "i8")
+            try putF32(stored + Self.scaleSuffix, scales, shape: [rows])
         }
 
         func putQ4(_ name: String, _ values: [Float], shape: [Int]) throws {
@@ -520,8 +523,9 @@ public enum CohereMetalModelConverter {
             let sBytes = scalesAndOffsets.withUnsafeBufferPointer { buf in
                 Data(bytes: buf.baseAddress!, count: buf.count * MemoryLayout<UInt16>.size)
             }
-            try writeAligned(name: name, bytes: qBytes, shape: shape, dtype: "q4")
-            try writeAligned(name: name + ".s", bytes: sBytes, shape: [rows, cols / 32, 2], dtype: "f16")
+            let stored = name + Self.q4Suffix
+            try writeAligned(name: stored, bytes: qBytes, shape: shape, dtype: "q4")
+            try writeAligned(name: stored + Self.scaleSuffix, bytes: sBytes, shape: [rows, cols / 32, 2], dtype: "f16")
         }
 
         func putEncLinear(_ name: String, _ values: [Float], shape: [Int]) throws {
@@ -834,51 +838,231 @@ public enum CohereMetalModelConverter {
         }
     }
 
+    // MARK: Quantized tensor naming & layout
+
+    /// Quantized linear weights never sit under their plain FP16 name. INT8 encoder linears are stored as
+    /// `<name>.i8` (per-row `f32` scales `<name>.i8.s`) and 4-bit decoder linears + head as `<name>.q4`
+    /// (group-32 `f16` scale/offset pairs `<name>.q4.s`). A build that predates Q8/Q4 (or `0a2d1c2`, which
+    /// stored them under the plain name) looks up `<name>`, finds nothing, and refuses to load with
+    /// "Missing tensor", instead of binding INT8 / 4-bit bytes as FP16 and transcribing garbage.
+    public static let int8Suffix = ".i8"
+    public static let q4Suffix = ".q4"
+    public static let scaleSuffix = ".s"
+
+    static let encoderLinearSuffixes = [
+        ".ff1.gu.w", ".ff1.down.w", ".attn.qkv.w", ".attn.o.w",
+        ".conv.pw1.w", ".conv.pw2.w", ".ff2.gu.w", ".ff2.down.w",
+    ]
+    static let decoderLinearSuffixes = [
+        ".self.qkv.w", ".self.o.w", ".cross.q.w", ".cross.o.w", ".mlp.gu.w", ".mlp.down.w",
+    ]
+
+    /// Where a logical weight (`enc.0.ff1.gu.w`, `dec.head.w`, `sub.out.w`, ...) is stored in `index.json`.
+    public struct StoredTensor: Sendable, Equatable {
+        /// Key in `index.tensors` (`<name>`, `<name>.i8`, or `<name>.q4`).
+        public let name: String
+        public let entry: CohereMetalIndex.TensorEntry
+
+        public var isQuantized: Bool { entry.dtype == "i8" || entry.dtype == "q4" }
+        /// Key of the scale tensor for INT8 / 4-bit weights (`<stored name>.s`), nil otherwise.
+        public var scaleName: String? { isQuantized ? name + CohereMetalModelConverter.scaleSuffix : nil }
+    }
+
+    /// Resolves a logical weight name: `<name>.i8`, then `<name>.q4`, then `<name>` itself (FP16/FP32, or an
+    /// unsuffixed `0a2d1c2` INT8 / 4-bit tensor whose scales are `<name>.s`).
+    public static func storedTensor(
+        _ name: String,
+        in tensors: [String: CohereMetalIndex.TensorEntry]
+    ) -> StoredTensor? {
+        if let entry = tensors[name + int8Suffix] { return StoredTensor(name: name + int8Suffix, entry: entry) }
+        if let entry = tensors[name + q4Suffix] { return StoredTensor(name: name + q4Suffix, entry: entry) }
+        guard let entry = tensors[name] else { return nil }
+        return StoredTensor(name: name, entry: entry)
+    }
+
     /// True if `name` is one of the 8 Conformer encoder linear weight matrices per block quantized to INT8.
     public static func isEncoderLinearWeight(_ name: String) -> Bool {
         guard name.hasPrefix("enc.") else { return false }
-        return name.hasSuffix(".ff1.gu.w")
-            || name.hasSuffix(".ff1.down.w")
-            || name.hasSuffix(".attn.qkv.w")
-            || name.hasSuffix(".attn.o.w")
-            || name.hasSuffix(".conv.pw1.w")
-            || name.hasSuffix(".conv.pw2.w")
-            || name.hasSuffix(".ff2.gu.w")
-            || name.hasSuffix(".ff2.down.w")
+        return encoderLinearSuffixes.contains { name.hasSuffix($0) }
     }
 
     /// True if `name` is one of the 6 decoder linear weight matrices per block pre-packed to 4-bit.
     public static func isDecoderLinearWeight(_ name: String) -> Bool {
         guard name.hasPrefix("dec.") else { return false }
-        return name.hasSuffix(".self.qkv.w")
-            || name.hasSuffix(".self.o.w")
-            || name.hasSuffix(".cross.q.w")
-            || name.hasSuffix(".cross.o.w")
-            || name.hasSuffix(".mlp.gu.w")
-            || name.hasSuffix(".mlp.down.w")
+        return decoderLinearSuffixes.contains { name.hasSuffix($0) }
     }
 
-    /// True when an installed Metal 4 model index already stores encoder linears in `i8`
-    /// and (when dimensions are divisible by 32) decoder linears + `dec.head.w` in `q4`.
-    public static func isQuantizedQ8Q4(_ index: CohereMetalIndex) -> Bool {
-        for (name, entry) in index.tensors {
-            if isEncoderLinearWeight(name) {
-                guard entry.dtype == "i8", index.tensors[name + ".s"]?.dtype == "f32" else {
-                    return false
+    /// Every logical weight a Q8/Q4 export quantizes, with its quantized dtype, from the index's layer counts.
+    public static func quantizableLinearNames(_ index: CohereMetalIndex) -> [(name: String, dtype: String)] {
+        var names: [(name: String, dtype: String)] = []
+        for i in 0..<max(0, index.config.encoder.layers) {
+            for suffix in encoderLinearSuffixes { names.append(("enc.\(i)\(suffix)", "i8")) }
+        }
+        for i in 0..<max(0, index.config.decoder.layers) {
+            for suffix in decoderLinearSuffixes { names.append(("dec.\(i)\(suffix)", "q4")) }
+        }
+        names.append(("dec.head.w", "q4"))
+        return names
+    }
+
+    /// How an installed Metal 4 model stores its encoder/decoder linear weights.
+    public enum WeightLayout: String, Sendable, Equatable {
+        /// Every linear is FP16 (pre-Q8/Q4 export, or a Mac whose GPU is not cleared for the INT8 kernels).
+        case fp16
+        /// Every linear is INT8 / 4-bit under `.i8` / `.q4` names (the current layout).
+        case q8q4
+        /// Every linear is INT8 / 4-bit, some under their plain name (`0a2d1c2`): needs an `index.json` re-key only.
+        case legacyUnsuffixedQ8Q4
+        /// A mix of FP16 and quantized linears, or missing/unknown ones.
+        case mixed
+    }
+
+    public static func weightLayout(_ index: CohereMetalIndex) -> WeightLayout {
+        var fp16 = 0, suffixed = 0, legacy = 0, other = 0
+        let embedCols = index.tensors["dec.embed"]?.shape.last ?? 0
+        for (name, quantizedDType) in quantizableLinearNames(index) {
+            guard let stored = storedTensor(name, in: index.tensors) else {
+                // FP16 exports carry no separate head; the decoder packs `dec.embed` at load.
+                if name == "dec.head.w" {
+                    if embedCols > 0, embedCols % 32 == 0 { fp16 += 1 }
+                } else {
+                    other += 1
                 }
-            } else if isDecoderLinearWeight(name), entry.shape.count == 2, entry.shape[1] % 32 == 0 {
-                guard entry.dtype == "q4", index.tensors[name + ".s"]?.dtype == "f16" else {
-                    return false
-                }
+                continue
+            }
+            switch stored.entry.dtype {
+            case quantizedDType:
+                if stored.name == name { legacy += 1 } else { suffixed += 1 }
+            case "f16":
+                // A 4-bit export keeps decoder matrices whose width is not a multiple of 32 in FP16.
+                if quantizedDType == "q4", (stored.entry.shape.last ?? 0) % 32 != 0 { continue }
+                fp16 += 1
+            default:
+                other += 1
             }
         }
-        if let embed = index.tensors["dec.embed"], embed.shape.count == 2, embed.shape[1] % 32 == 0 {
-            guard index.tensors["dec.head.w"]?.dtype == "q4",
-                  index.tensors["dec.head.w.s"]?.dtype == "f16" else {
+        if other > 0 { return .mixed }
+        if fp16 == 0, legacy == 0, suffixed > 0 { return .q8q4 }
+        if fp16 == 0, legacy > 0 { return .legacyUnsuffixedQ8Q4 }
+        if suffixed == 0, legacy == 0 { return .fp16 }
+        return .mixed
+    }
+
+    /// True when an installed Metal 4 model index stores every encoder linear as `.i8` and every decoder
+    /// linear + `dec.head.w` (when widths are multiples of 32) as `.q4`, each with its scales.
+    public static func isQuantizedQ8Q4(_ index: CohereMetalIndex) -> Bool {
+        weightLayout(index) == .q8q4
+    }
+
+    /// Whether any tensor in the index is INT8 or 4-bit (either naming).
+    public static func containsQuantizedTensors(_ index: CohereMetalIndex) -> Bool {
+        index.tensors.values.contains { $0.dtype == "i8" || $0.dtype == "q4" }
+    }
+
+    /// Why an index cannot be trusted against a `weights.bin` of `weightsByteCount` bytes, or nil when every
+    /// tensor lies inside the file and every INT8 / 4-bit tensor has a scale tensor of the right dtype and shape.
+    public static func validationFailure(_ index: CohereMetalIndex, weightsByteCount: Int) -> String? {
+        for (name, entry) in index.tensors {
+            guard let nBytes = byteCount(for: entry),
+                  entry.offset >= 0,
+                  entry.offset <= weightsByteCount,
+                  nBytes <= weightsByteCount - entry.offset else {
+                return "tensor '\(name)' (\(entry.dtype) \(entry.shape) at \(entry.offset)) lies outside weights.bin (\(weightsByteCount) bytes)"
+            }
+            switch entry.dtype {
+            case "i8":
+                guard entry.shape.count == 2,
+                      let scale = index.tensors[name + scaleSuffix],
+                      scale.dtype == "f32",
+                      scale.shape == [entry.shape[0]] else {
+                    return "INT8 tensor '\(name)' has no f32 scales '\(name)\(scaleSuffix)' of shape [\(entry.shape.first ?? 0)]"
+                }
+            case "q4":
+                guard entry.shape.count == 2, entry.shape[1] % 32 == 0,
+                      let scale = index.tensors[name + scaleSuffix],
+                      scale.dtype == "f16",
+                      scale.shape == [entry.shape[0], entry.shape[1] / 32, 2] else {
+                    return "4-bit tensor '\(name)' has no f16 scale/offset pairs '\(name)\(scaleSuffix)'"
+                }
+            default:
+                break
+            }
+        }
+        return nil
+    }
+
+    /// `index` with every unsuffixed `0a2d1c2` INT8 / 4-bit tensor (and its `.s` scales) renamed to the
+    /// `.i8` / `.q4` layout. Offsets are unchanged, so the same `weights.bin` serves the result.
+    public static func rekeyedLegacyQuantizedIndex(_ index: CohereMetalIndex) -> CohereMetalIndex {
+        var renamedBases: [String: String] = [:]
+        for (name, entry) in index.tensors {
+            if entry.dtype == "i8", !name.hasSuffix(int8Suffix) { renamedBases[name] = name + int8Suffix }
+            if entry.dtype == "q4", !name.hasSuffix(q4Suffix) { renamedBases[name] = name + q4Suffix }
+        }
+        guard !renamedBases.isEmpty else { return index }
+        var tensors: [String: CohereMetalIndex.TensorEntry] = [:]
+        for (name, entry) in index.tensors {
+            if let renamed = renamedBases[name] {
+                tensors[renamed] = entry
+            } else if name.hasSuffix(scaleSuffix),
+                      let renamedBase = renamedBases[String(name.dropLast(scaleSuffix.count))] {
+                tensors[renamedBase + scaleSuffix] = entry
+            } else {
+                tensors[name] = entry
+            }
+        }
+        return CohereMetalIndex(format_version: index.format_version, config: index.config, tensors: tensors)
+    }
+
+    // MARK: Staging folder names
+
+    /// `<prefix><folder>-p<pid>-<UUID>`: the staging name `CohereModelStore` sweeps once `pid` has exited.
+    public static func stagingName(
+        prefix: String = ".staging-",
+        folderName: String,
+        pid: Int32 = ProcessInfo.processInfo.processIdentifier,
+        uuid: UUID = UUID()
+    ) -> String {
+        "\(prefix)\(folderName)-p\(pid)-\(uuid.uuidString)"
+    }
+
+    /// The owning PID in a `stagingName(...)` folder name, or nil.
+    public static func owningPID(fromStagingName name: String) -> Int32? {
+        // UUID suffix is 36 chars (8-4-4-4-12), preceded by "-p<pid>-".
+        guard name.count > 40 else { return nil }
+        let beforeUUID = name.dropLast(37)
+        guard let marker = beforeUUID.range(of: "-p", options: .backwards) else { return nil }
+        let pidText = beforeUUID[marker.upperBound...]
+        guard !pidText.isEmpty, pidText.allSatisfy(\.isNumber), let pid = Int32(pidText), pid > 0 else {
+            return nil
+        }
+        return pid
+    }
+
+    /// Whether a hidden folder left in a models root is abandoned staging that may be deleted:
+    /// - `.staging-` / `.raw-` folders not in use by this process whose owning process has exited
+    ///   (or that are this process's own and no longer registered as active);
+    /// - `0a2d1c2`'s `.<folder>.q8upgrade-<UUID>` upgrade staging, which carries no PID, once untouched for an hour.
+    public static func isAbandonedStaging(
+        name: String,
+        modifiedAt: Date?,
+        now: Date = Date(),
+        selfPID: Int32 = ProcessInfo.processInfo.processIdentifier,
+        isActiveInThisProcess: Bool,
+        isProcessAlive: (Int32) -> Bool
+    ) -> Bool {
+        if name.hasPrefix(".staging-") || name.hasPrefix(".raw-") {
+            guard !isActiveInThisProcess else { return false }
+            if let owner = owningPID(fromStagingName: name), owner != selfPID, isProcessAlive(owner) {
                 return false
             }
+            return true
         }
-        return true
+        if name.hasPrefix("."), name.contains(".q8upgrade-") {
+            guard let modifiedAt else { return false }
+            return now.timeIntervalSince(modifiedAt) > 3_600
+        }
+        return false
     }
 
     /// Per-row symmetric INT8 quantization matching `cohere-metal` `export.py:quantize_i8` and
@@ -1012,26 +1196,121 @@ public enum CohereMetalModelConverter {
         return (packed, sm)
     }
 
-    /// Atomically upgrades an installed FP16 Metal 4 directory (`weights.bin` + `index.json`) in place
-    /// to Q8/Q4 (`i8` encoder linears + `q4` decoder linears & head) with zero network access while
-    /// preserving all subsampler, cross-KV, embedding, and 10 ms alignment weights verbatim.
-    /// Returns `true` if the directory was upgraded, `false` if it was already Q8/Q4.
+    // MARK: In-place FP16 → Q8/Q4 upgrade
+
+    /// What `upgradeInstalledDirectory` did.
+    public enum UpgradeOutcome: String, Sendable, Equatable {
+        /// Already `.i8` / `.q4`; nothing changed.
+        case alreadyQuantized
+        /// A `0a2d1c2` folder: `index.json` re-keyed to `.i8` / `.q4` names; `weights.bin` untouched.
+        case rekeyed
+        /// FP16 linears quantized into a new folder that atomically replaced the old one.
+        case quantized
+        /// Another thread or process holds the upgrade lock (`.skipIfBusy` only); nothing changed.
+        case busy
+    }
+
+    public enum UpgradeLockMode: Sendable {
+        /// Block until the upgrade lock is free (CLI verifiers).
+        case wait
+        /// Return `.busy` at once if another thread or process is upgrading (the app's background upgrade).
+        case skipIfBusy
+    }
+
+    public enum UpgradeError: Error, LocalizedError, Sendable, Equatable {
+        case lockFailed(String)
+        case sourceChanged(String)
+        case invalidModel(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .lockFailed(let why): "Could not take the Cohere Q8/Q4 upgrade lock: \(why)"
+            case .sourceChanged(let why): "Cohere model folder changed during the Q8/Q4 upgrade (\(why)); left it as it is."
+            case .invalidModel(let why): "Cohere model folder can't be upgraded: \(why)"
+            }
+        }
+    }
+
+    /// The lock file every upgrade of `modelDirectory` holds (`flock`, shared by all threads and processes).
+    public static func upgradeLockURL(for modelDirectory: URL) -> URL {
+        modelDirectory.deletingLastPathComponent()
+            .appendingPathComponent(".\(modelDirectory.lastPathComponent).q8q4.lock", isDirectory: false)
+    }
+
+    /// Upgrades an installed Metal 4 folder (`weights.bin` + `index.json`) in place to the `.i8` / `.q4` layout
+    /// with no network access, keeping the subsampler, cross-KV, embedding, and 10 ms alignment weights byte-identical.
+    ///
+    /// - Holds an exclusive `flock` on `upgradeLockURL(for:)` for the whole upgrade, so app stores, verifiers,
+    ///   and other processes never upgrade the same folder at once.
+    /// - A `0a2d1c2` folder only gets `index.json` re-keyed (atomic `rename`).
+    /// - An FP16 folder is quantized into `stagingDirectory` (default `.staging-<folder>-p<pid>-<UUID>` next to it,
+    ///   which `CohereModelStore` sweeps if this process dies), `fsync`ed, then swapped with the original by one
+    ///   `renamex_np(RENAME_SWAP)`. The swap fails rather than resurrect a folder deleted mid-upgrade, and the
+    ///   upgrade aborts if `index.json` or `weights.bin` changed since it started. The old FP16 files are deleted
+    ///   after the swap; a runner that already mapped them keeps reading them until it lets go.
     @discardableResult
-    public static func quantizeInstalledDirectoryIfFP16(
-        _ modelDirectory: URL
-    ) throws -> Bool {
+    public static func upgradeInstalledDirectory(
+        _ modelDirectory: URL,
+        stagingDirectory: URL? = nil,
+        lockMode: UpgradeLockMode = .wait
+    ) throws -> UpgradeOutcome {
+        try upgradeInstalledDirectory(modelDirectory, stagingDirectory: stagingDirectory, lockMode: lockMode, beforeSwap: nil)
+    }
+
+    /// `beforeSwap` runs after staging is complete and before the source check + swap (tests only).
+    static func upgradeInstalledDirectory(
+        _ modelDirectory: URL,
+        stagingDirectory: URL?,
+        lockMode: UpgradeLockMode,
+        beforeSwap: (() throws -> Void)?
+    ) throws -> UpgradeOutcome {
         let fm = FileManager.default
-        let indexURL = modelDirectory.appendingPathComponent("index.json")
-        let weightsURL = modelDirectory.appendingPathComponent("weights.bin")
-        let oldIndex = try JSONDecoder().decode(CohereMetalIndex.self, from: Data(contentsOf: indexURL))
-        if isQuantizedQ8Q4(oldIndex) {
-            return false
+        let lockFD = open(upgradeLockURL(for: modelDirectory).path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
+        guard lockFD >= 0 else { throw UpgradeError.lockFailed(String(cString: strerror(errno))) }
+        defer { close(lockFD) } // closing the descriptor releases the flock
+        while flock(lockFD, lockMode == .wait ? LOCK_EX : (LOCK_EX | LOCK_NB)) != 0 {
+            if errno == EINTR { continue }
+            if errno == EWOULDBLOCK { return .busy }
+            throw UpgradeError.lockFailed(String(cString: strerror(errno)))
         }
 
-        let mapped = try Data(contentsOf: weightsURL, options: .mappedIfSafe)
-        let stagingDir = modelDirectory.deletingLastPathComponent()
-            .appendingPathComponent(".\(modelDirectory.lastPathComponent).q8upgrade-\(UUID().uuidString)", isDirectory: true)
+        let indexURL = modelDirectory.appendingPathComponent("index.json")
+        let weightsURL = modelDirectory.appendingPathComponent("weights.bin")
+        let sourceBefore = try SourceIdentity(modelDirectory)
+        let oldIndex = try JSONDecoder().decode(CohereMetalIndex.self, from: Data(contentsOf: indexURL))
+        if let failure = validationFailure(oldIndex, weightsByteCount: sourceBefore.weightsSize) {
+            throw UpgradeError.invalidModel(failure)
+        }
+
+        let layout = weightLayout(oldIndex)
+        switch layout {
+        case .q8q4:
+            return .alreadyQuantized
+        case .legacyUnsuffixedQ8Q4:
+            let rekeyed = rekeyedLegacyQuantizedIndex(oldIndex)
+            let tmpURL = modelDirectory.appendingPathComponent(".index.json.rekey-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: tmpURL) }
+            try writeSynced(encodeIndex(rekeyed), to: tmpURL)
+            try beforeSwap?()
+            guard try SourceIdentity(modelDirectory) == sourceBefore else {
+                throw UpgradeError.sourceChanged("index.json or weights.bin was replaced")
+            }
+            guard rename(tmpURL.path, indexURL.path) == 0 else {
+                throw UpgradeError.sourceChanged("could not replace index.json: \(String(cString: strerror(errno)))")
+            }
+            return .rekeyed
+        case .fp16, .mixed:
+            break
+        }
+
+        let mapped = try Data(contentsOf: weightsURL, options: .alwaysMapped)
+        guard mapped.count == sourceBefore.weightsSize else {
+            throw UpgradeError.sourceChanged("weights.bin changed size while opening it")
+        }
+        let stagingDir = stagingDirectory ?? modelDirectory.deletingLastPathComponent()
+            .appendingPathComponent(stagingName(folderName: modelDirectory.lastPathComponent), isDirectory: true)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        // After a successful swap this path holds the old FP16 folder, so this also deletes it.
         defer { try? fm.removeItem(at: stagingDir) }
 
         // Copy auxiliary vocab/metadata files into the atomic swap directory.
@@ -1043,7 +1322,9 @@ public enum CohereMetalModelConverter {
         }
 
         let outWeightsURL = stagingDir.appendingPathComponent("weights.bin")
-        fm.createFile(atPath: outWeightsURL.path, contents: nil)
+        guard fm.createFile(atPath: outWeightsURL.path, contents: nil) else {
+            throw UpgradeError.invalidModel("could not create \(outWeightsURL.path)")
+        }
         let fh = try FileHandle(forWritingTo: outWeightsURL)
         defer { try? fh.close() }
 
@@ -1062,83 +1343,57 @@ public enum CohereMetalModelConverter {
             offset += bytes.count
         }
 
-        func readF16AsFloats(_ entry: CohereMetalIndex.TensorEntry, name: String) throws -> [Float] {
-            guard entry.dtype == "f16", let nBytes = Self.byteCount(for: entry),
-                  entry.offset >= 0, entry.offset + nBytes <= mapped.count else {
-                throw ConversionError.invalidConfig("Invalid f16 tensor '\(name)' during Q8/Q4 upgrade.")
-            }
-            let count = nBytes / 2
-            var out = [Float](repeating: 0, count: count)
-            #if canImport(Accelerate)
-            if count > 0 {
-                let status: vImage_Error = mapped.withUnsafeBytes { raw in
-                    out.withUnsafeMutableBufferPointer { dst in
-                        var sBuf = vImage_Buffer(
-                            data: UnsafeMutableRawPointer(mutating: raw.baseAddress!.advanced(by: entry.offset)),
-                            height: 1,
-                            width: vImagePixelCount(count),
-                            rowBytes: count * MemoryLayout<UInt16>.size
-                        )
-                        var dBuf = vImage_Buffer(
-                            data: UnsafeMutableRawPointer(dst.baseAddress!),
-                            height: 1,
-                            width: vImagePixelCount(count),
-                            rowBytes: count * MemoryLayout<Float>.size
-                        )
-                        return vImageConvert_Planar16FtoPlanarF(&sBuf, &dBuf, 0)
-                    }
-                }
-                if status == kvImageNoError { return out }
-            }
-            #endif
-            mapped.withUnsafeBytes { raw in
-                let src = raw.baseAddress!.advanced(by: entry.offset).assumingMemoryBound(to: UInt16.self)
-                out.withUnsafeMutableBufferPointer { dst in
-                    guard let d = dst.baseAddress else { return }
-                    for i in 0..<count {
-                        d[i] = Self.float16BitsToFloat(UInt16(littleEndian: src[i]))
-                    }
-                }
-            }
-            return out
+        func bytes(of entry: CohereMetalIndex.TensorEntry) -> Data {
+            // `validationFailure` already proved every entry lies inside `mapped`.
+            mapped.subdata(in: entry.offset..<(entry.offset + byteCount(for: entry)!))
         }
 
-        // Preserve original file order so layout stays deterministic and streaming-friendly.
-        let ordered = oldIndex.tensors.sorted { $0.value.offset < $1.value.offset }
-        for (name, entry) in ordered {
-            guard let nBytes = Self.byteCount(for: entry),
-                  entry.offset >= 0, entry.offset + nBytes <= mapped.count else {
-                throw ConversionError.invalidConfig("Tensor '\(name)' out of bounds in weights.bin.")
+        func floats(of entry: CohereMetalIndex.TensorEntry, name: String) throws -> [Float] {
+            guard entry.dtype == "f16" else {
+                throw UpgradeError.invalidModel("expected f16 tensor '\(name)', found \(entry.dtype)")
             }
+            return mapped.withUnsafeBytes { raw in
+                float16ToFloat32(raw.baseAddress!.advanced(by: entry.offset), count: byteCount(for: entry)! / 2)
+            }
+        }
 
-            if isEncoderLinearWeight(name), entry.dtype == "f16", entry.shape.count == 2 {
-                let floats = try readF16AsFloats(entry, name: name)
-                let (q, s) = Self.quantizeInt8PerRow(floats, rows: entry.shape[0], cols: entry.shape[1])
-                let qBytes = q.withUnsafeBufferPointer { Data(bytes: $0.baseAddress!, count: $0.count) }
-                let sBytes = s.withUnsafeBufferPointer { Data(bytes: $0.baseAddress!, count: $0.count * MemoryLayout<Float>.size) }
-                try writeAligned(name: name, bytes: qBytes, shape: entry.shape, dtype: "i8")
-                try writeAligned(name: name + ".s", bytes: sBytes, shape: [entry.shape[0]], dtype: "f32")
+        func writeQ4(_ storedName: String, _ values: [Float], shape: [Int]) throws {
+            let (packed, sm) = try quantizeQ4Group32(values, rows: shape[0], cols: shape[1])
+            try writeAligned(name: storedName, bytes: Data(packed), shape: shape, dtype: "q4")
+            let sBytes = sm.withUnsafeBufferPointer { Data(buffer: $0) }
+            try writeAligned(name: storedName + scaleSuffix, bytes: sBytes, shape: [shape[0], shape[1] / 32, 2], dtype: "f16")
+        }
+
+        // Unsuffixed INT8 / 4-bit tensors (`0a2d1c2`, in a mixed folder) move to `.i8` / `.q4` with their scales.
+        var legacyRenames: [String: String] = [:]
+        for (name, entry) in oldIndex.tensors {
+            if entry.dtype == "i8", !name.hasSuffix(int8Suffix) { legacyRenames[name] = name + int8Suffix }
+            if entry.dtype == "q4", !name.hasSuffix(q4Suffix) { legacyRenames[name] = name + q4Suffix }
+        }
+        let hasHead = storedTensor("dec.head.w", in: oldIndex.tensors) != nil
+
+        // Preserve original file order so layout stays deterministic and streaming-friendly.
+        for (name, entry) in oldIndex.tensors.sorted(by: { $0.value.offset < $1.value.offset }) {
+            if name.hasSuffix(scaleSuffix), legacyRenames[String(name.dropLast(scaleSuffix.count))] != nil {
+                continue // written next to its weight below
+            }
+            if let renamed = legacyRenames[name] {
+                try writeAligned(name: renamed, bytes: bytes(of: entry), shape: entry.shape, dtype: entry.dtype)
+                let scale = oldIndex.tensors[name + scaleSuffix]!
+                try writeAligned(name: renamed + scaleSuffix, bytes: bytes(of: scale), shape: scale.shape, dtype: scale.dtype)
+            } else if isEncoderLinearWeight(name), entry.dtype == "f16", entry.shape.count == 2 {
+                let values = try floats(of: entry, name: name)
+                let (q, s) = quantizeInt8PerRow(values, rows: entry.shape[0], cols: entry.shape[1])
+                let qBytes = q.withUnsafeBufferPointer { Data(buffer: $0) }
+                let sBytes = s.withUnsafeBufferPointer { Data(buffer: $0) }
+                try writeAligned(name: name + int8Suffix, bytes: qBytes, shape: entry.shape, dtype: "i8")
+                try writeAligned(name: name + int8Suffix + scaleSuffix, bytes: sBytes, shape: [entry.shape[0]], dtype: "f32")
             } else if isDecoderLinearWeight(name), entry.dtype == "f16", entry.shape.count == 2, entry.shape[1] % 32 == 0 {
-                let floats = try readF16AsFloats(entry, name: name)
-                let (packed, sm) = try Self.quantizeQ4Group32(floats, rows: entry.shape[0], cols: entry.shape[1])
-                let qBytes = packed.withUnsafeBufferPointer { Data(bytes: $0.baseAddress!, count: $0.count) }
-                let sBytes = sm.withUnsafeBufferPointer { Data(bytes: $0.baseAddress!, count: $0.count * MemoryLayout<UInt16>.size) }
-                try writeAligned(name: name, bytes: qBytes, shape: entry.shape, dtype: "q4")
-                try writeAligned(name: name + ".s", bytes: sBytes, shape: [entry.shape[0], entry.shape[1] / 32, 2], dtype: "f16")
+                try writeQ4(name + q4Suffix, try floats(of: entry, name: name), shape: entry.shape)
             } else {
-                let slice = mapped.subdata(in: entry.offset..<(entry.offset + nBytes))
-                try writeAligned(name: name, bytes: slice, shape: entry.shape, dtype: entry.dtype)
-                if name == "dec.embed",
-                   oldIndex.tensors["dec.head.w"] == nil,
-                   entry.dtype == "f16",
-                   entry.shape.count == 2,
-                   entry.shape[1] % 32 == 0 {
-                    let floats = try readF16AsFloats(entry, name: name)
-                    let (packed, sm) = try Self.quantizeQ4Group32(floats, rows: entry.shape[0], cols: entry.shape[1])
-                    let qBytes = packed.withUnsafeBufferPointer { Data(bytes: $0.baseAddress!, count: $0.count) }
-                    let sBytes = sm.withUnsafeBufferPointer { Data(bytes: $0.baseAddress!, count: $0.count * MemoryLayout<UInt16>.size) }
-                    try writeAligned(name: "dec.head.w", bytes: qBytes, shape: entry.shape, dtype: "q4")
-                    try writeAligned(name: "dec.head.w.s", bytes: sBytes, shape: [entry.shape[0], entry.shape[1] / 32, 2], dtype: "f16")
+                try writeAligned(name: name, bytes: bytes(of: entry), shape: entry.shape, dtype: entry.dtype)
+                if name == "dec.embed", !hasHead, entry.dtype == "f16", entry.shape.count == 2, entry.shape[1] % 32 == 0 {
+                    try writeQ4("dec.head.w" + q4Suffix, try floats(of: entry, name: name), shape: entry.shape)
                 }
             }
         }
@@ -1148,19 +1403,105 @@ public enum CohereMetalModelConverter {
             try fh.write(contentsOf: zeroPadChunk.prefix(tailPad))
             offset += tailPad
         }
+        try fh.synchronize()
         try fh.close()
 
-        let newIndex = CohereMetalIndex(
-            format_version: oldIndex.format_version,
-            config: oldIndex.config,
-            tensors: newEntries
-        )
+        let newIndex = CohereMetalIndex(format_version: oldIndex.format_version, config: oldIndex.config, tensors: newEntries)
+        if let failure = validationFailure(newIndex, weightsByteCount: offset) {
+            throw UpgradeError.invalidModel("upgraded index failed validation: \(failure)")
+        }
+        try writeSynced(encodeIndex(newIndex), to: stagingDir.appendingPathComponent("index.json"))
+        var excluded = URLResourceValues()
+        excluded.isExcludedFromBackup = true
+        var mutableStaging = stagingDir
+        try? mutableStaging.setResourceValues(excluded)
+
+        try beforeSwap?()
+        guard try SourceIdentity(modelDirectory) == sourceBefore else {
+            throw UpgradeError.sourceChanged("index.json or weights.bin was replaced")
+        }
+        #if canImport(Darwin)
+        guard renamex_np(stagingDir.path, modelDirectory.path, UInt32(RENAME_SWAP)) == 0 else {
+            let code = errno
+            if code == ENOENT { throw UpgradeError.sourceChanged("the model folder was removed") }
+            throw UpgradeError.sourceChanged("swap failed: \(String(cString: strerror(code)))")
+        }
+        #else
+        _ = try fm.replaceItemAt(modelDirectory, withItemAt: stagingDir, backupItemName: nil, options: [])
+        #endif
+        return .quantized
+    }
+
+    /// FP16 → FP32 with vImage (falls back to `float16ToFloat32Scalar` if vImage fails or is unavailable).
+    static func float16ToFloat32(_ source: UnsafeRawPointer, count: Int) -> [Float] {
+        guard count > 0 else { return [] }
+        #if canImport(Accelerate)
+        var out = [Float](repeating: 0, count: count)
+        let status: vImage_Error = out.withUnsafeMutableBufferPointer { dst in
+            var sBuf = vImage_Buffer(
+                data: UnsafeMutableRawPointer(mutating: source),
+                height: 1,
+                width: vImagePixelCount(count),
+                rowBytes: count * MemoryLayout<UInt16>.size
+            )
+            var dBuf = vImage_Buffer(
+                data: UnsafeMutableRawPointer(dst.baseAddress!),
+                height: 1,
+                width: vImagePixelCount(count),
+                rowBytes: count * MemoryLayout<Float>.size
+            )
+            return vImageConvert_Planar16FtoPlanarF(&sBuf, &dBuf, 0)
+        }
+        if status == kvImageNoError { return out }
+        #endif
+        return float16ToFloat32Scalar(source, count: count)
+    }
+
+    /// Portable scalar FP16 → FP32 (little-endian source).
+    static func float16ToFloat32Scalar(_ source: UnsafeRawPointer, count: Int) -> [Float] {
+        (0..<count).map { i in
+            float16BitsToFloat(UInt16(littleEndian: source.loadUnaligned(fromByteOffset: i * 2, as: UInt16.self)))
+        }
+    }
+
+    private static func encodeIndex(_ index: CohereMetalIndex) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(newIndex).write(to: stagingDir.appendingPathComponent("index.json"), options: .atomic)
+        return try encoder.encode(index)
+    }
 
-        _ = try fm.replaceItemAt(modelDirectory, withItemAt: stagingDir, backupItemName: nil, options: [])
-        return true
+    /// Writes `data` to a new file at `url` and `fsync`s it before returning.
+    private static func writeSynced(_ data: Data, to url: URL) throws {
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw UpgradeError.invalidModel("could not create \(url.path)")
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+    }
+
+    /// Identity of a model folder and its two data files, to detect a swap or re-download mid-upgrade.
+    private struct SourceIdentity: Equatable {
+        let folder: [Int64]
+        let index: [Int64]
+        let weights: [Int64]
+        var weightsSize: Int { Int(weights[2]) }
+
+        init(_ folder: URL) throws {
+            func identity(_ url: URL) throws -> [Int64] {
+                var info = stat()
+                guard stat(url.path, &info) == 0 else {
+                    throw UpgradeError.sourceChanged("\(url.lastPathComponent) is missing")
+                }
+                return [Int64(info.st_dev), Int64(bitPattern: UInt64(info.st_ino)), Int64(info.st_size),
+                        Int64(info.st_mtimespec.tv_sec), Int64(info.st_mtimespec.tv_nsec)]
+            }
+            // Device + inode only: the folder's own mtime moves whenever anything inside it is created.
+            self.folder = Array(try identity(folder).prefix(2))
+            self.index = try identity(folder.appendingPathComponent("index.json"))
+            self.weights = try identity(folder.appendingPathComponent("weights.bin"))
+        }
     }
 
     // MARK: - Numeric Helpers

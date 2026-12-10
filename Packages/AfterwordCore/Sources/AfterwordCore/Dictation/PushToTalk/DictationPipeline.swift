@@ -405,7 +405,8 @@ public enum DictationPipeline {
                            original: formatted,
                            candidate: trimmed,
                            style: style,
-                           glossaryTerms: preferences.vocabulary.cleanedTerms
+                           glossaryTerms: preferences.vocabulary.cleanedTerms,
+                           isCommonWord: input.isWord
                        ).accepted {
                         outcome = .failed
                     } else {

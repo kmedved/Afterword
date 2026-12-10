@@ -108,13 +108,14 @@ actor MacDictationTranscriber {
         parakeetModelsRootURL: URL,
         cohereModelsRootURL: URL? = nil,
         vocabularyBooster: MacVocabularyBooster? = nil,
+        cohereQuantizedUpgrade: CohereModelStore.QuantizedUpgradePolicy = CohereModelStore.appDefaultPolicy,
         log: AppLog
     ) {
         self.log = log
         self.parakeetStore = ParakeetModelStore(modelsRootURL: parakeetModelsRootURL, log: log)
         let resolvedCohereRoot = cohereModelsRootURL
             ?? parakeetModelsRootURL.deletingLastPathComponent().appendingPathComponent("Cohere", isDirectory: true)
-        self.cohereStore = CohereModelStore(modelsRootURL: resolvedCohereRoot, log: log)
+        self.cohereStore = CohereModelStore(modelsRootURL: resolvedCohereRoot, quantizedUpgrade: cohereQuantizedUpgrade, log: log)
         self.vocabularyBooster = vocabularyBooster
         var compute = Self.defaultCompute
         #if DEBUG

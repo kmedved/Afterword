@@ -464,7 +464,8 @@ public enum DictationCleanupGuard {
         candidate: String,
         style: DictationStyle,
         isEditMode: Bool = false,
-        glossaryTerms: [String] = []
+        glossaryTerms: [String] = [],
+        isCommonWord: (@Sendable (String) -> Bool)? = nil
     ) -> Verdict {
         let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .reject("empty") }
@@ -543,7 +544,8 @@ public enum DictationCleanupGuard {
                         origWords: origWords,
                         candWords: candWords,
                         unmatchedOrigContent: unmatchedOrig,
-                        glossaryTerms: glossaryTerms
+                        glossaryTerms: glossaryTerms,
+                        isCommonWord: isCommonWord
                     )
                     kept += credit.creditedOrigTokens
                     glossaryCompressionDelta = credit.compressionDelta
@@ -563,23 +565,30 @@ public enum DictationCleanupGuard {
         return .ok
     }
 
-    /// Credits ONLY unmatched original content tokens situated inside an anchor-bounded replacement
-    /// gap where the candidate introduced one or more personal-dictionary (`glossaryTerms`) tokens
-    /// (for example `"a luwa soon adayami"` → `"Oluwaseun Adeyemi"`). Each gap's credit is capped at
-    /// `2 × glossaryCandidateTokensInGap`, so a real clause drop elsewhere or adjacent to a glossary
-    /// term is still rejected as `clause_dropped`.
+    /// Credits unmatched original content tokens only where the candidate replaced a misheard name with a
+    /// personal-dictionary (`glossaryTerms`) term that SOUNDS like it: inside an anchor-bounded gap, each
+    /// glossary token the candidate inserted claims the first run of 1–3 original gap tokens, in order, whose
+    /// joined spelling `SoundAlikeSpelling.spokenSpanMatches` it (`"a luwa soon"` → `"Oluwaseun"`,
+    /// `"adayami"` → `"Adeyemi"`). Nothing else in the gap earns credit, so a clause dropped next to the
+    /// repaired name (`"… adayami and cancel the meeting tomorrow"` → `"… Oluwaseun Adeyemi."`) still
+    /// counts against retention. Glossary tokens that are ordinary words (`isCommonWord`, the guard's filler
+    /// list, or `SoundAlikeSpelling.commonSentenceOpeners`) earn nothing, and a gap that already held an exact
+    /// glossary token (a wrong-person swap such as `"Quabina Mensah"` → `"Oluwaseun Adeyemi"`) earns nothing.
     private static func glossaryReplacementCredit(
         origWords: [String],
         candWords: [String],
         unmatchedOrigContent: Set<String>,
-        glossaryTerms: [String]
+        glossaryTerms: [String],
+        isCommonWord: (@Sendable (String) -> Bool)?
     ) -> (creditedOrigTokens: Int, compressionDelta: Int) {
-        let glossaryTokens = Set(
-            glossaryTerms
-                .flatMap { normalizedTokens($0) }
-                .filter { !fillerWords.contains($0) && $0.count >= 2 }
-        )
-        guard !glossaryTokens.isEmpty,
+        let allGlossaryTokens = Set(glossaryTerms.flatMap { normalizedTokens($0) })
+        let creditableGlossaryTokens = allGlossaryTokens.filter { token in
+            token.count >= 3
+                && !fillerWords.contains(token)
+                && !SoundAlikeSpelling.commonSentenceOpeners.contains(token)
+                && isCommonWord?(token) != true
+        }
+        guard !creditableGlossaryTokens.isEmpty,
               origWords.count <= 250,
               candWords.count <= 250 else {
             return (0, 0)
@@ -588,6 +597,7 @@ public enum DictationCleanupGuard {
         let anchors = tokenLCSAnchors(origWords: origWords, candWords: candWords)
         var credited = Set<String>()
         var compressionDelta = 0
+        let maxSpan = 3
 
         let bounds: [(Int, Int)] = [(-1, -1)] + anchors + [(origWords.count, candWords.count)]
         for idx in 0..<(bounds.count - 1) {
@@ -597,26 +607,35 @@ public enum DictationCleanupGuard {
             let cStart = cPrev + 1
             guard oStart < oNext, cStart < cNext else { continue }
 
-            let glossaryInGap = candWords[cStart..<cNext].filter { glossaryTokens.contains($0) }.count
-            guard glossaryInGap > 0 else { continue }
-            // Never credit a gap that overwrote an already-exact glossary term with a different one
-            // (e.g., a small model turning "Quabina Mensah" into "Oluwaseun Adeyemi" where "Mensah"
-            // was already exact in the transcript).
-            guard !origWords[oStart..<oNext].contains(where: { glossaryTokens.contains($0) }) else { continue }
+            let inserted = candWords[cStart..<cNext].filter { creditableGlossaryTokens.contains($0) }
+            guard !inserted.isEmpty else { continue }
+            let origGap = Array(origWords[oStart..<oNext])
+            // Never credit a gap that overwrote an already-exact glossary term with a different one.
+            guard !origGap.contains(where: { allGlossaryTokens.contains($0) }) else { continue }
 
-            var gapUnmatched: [String] = []
-            var seenInGap = Set<String>()
-            for tok in origWords[oStart..<oNext] {
-                if unmatchedOrigContent.contains(tok), !credited.contains(tok), seenInGap.insert(tok).inserted {
-                    gapUnmatched.append(tok)
+            var cursor = 0
+            var creditedInGap = 0
+            for term in inserted {
+                var matched: Range<Int>?
+                search: for start in cursor..<origGap.count {
+                    for length in 1...maxSpan where start + length <= origGap.count {
+                        let span = Array(origGap[start..<(start + length)])
+                        // A span is spoken words only; never a number, and never crosses into another glossary token.
+                        guard span.allSatisfy({ $0.allSatisfy(\.isLetter) }) else { break }
+                        if SoundAlikeSpelling.spokenSpanMatches(span, term: term) {
+                            matched = start..<(start + length)
+                            break search
+                        }
+                    }
                 }
+                guard let matched else { continue }
+                for tok in origGap[matched] where unmatchedOrigContent.contains(tok) {
+                    if credited.insert(tok).inserted { creditedInGap += 1 }
+                }
+                cursor = matched.upperBound
             }
-            let allowed = min(gapUnmatched.count, glossaryInGap * 2)
-            for tok in gapUnmatched.prefix(allowed) {
-                credited.insert(tok)
-            }
-            if allowed > glossaryInGap {
-                compressionDelta += allowed - glossaryInGap
+            if creditedInGap > inserted.count {
+                compressionDelta += creditedInGap - inserted.count
             }
         }
         return (credited.count, compressionDelta)

@@ -780,4 +780,60 @@ struct Phase4CleanupTests {
         )
         #expect(rightFirstNameRepair.accepted)
     }
+
+    @Test("DictationCleanupGuard credits only sound-alike name spans, never a short clause dropped beside the repaired name")
+    func cleanupGuardGlossaryCreditIsPhonetic() {
+        let glossary = ["PostgreSQL", "Oluwaseun Adeyemi", "Niamh", "Kwabena", "Mensah"]
+
+        // The counterexample: 2 inserted name tokens used to buy 4 credits, so "cancel" was credited and
+        // "cancel the meeting tomorrow" vanished at 5/7 = 71% retention. Only "luwa soon adayami" sounds like
+        // the name, so retention is 4/7 and the drop is caught.
+        let shortClauseDrop = DictationCleanupGuard.accepts(
+            original: "Send it to a luwa soon adayami and cancel the meeting tomorrow.",
+            candidate: "Send it to Oluwaseun Adeyemi.",
+            style: .clean,
+            glossaryTerms: glossary
+        )
+        #expect(!shortClauseDrop.accepted)
+        #expect(shortClauseDrop.reason == "clause_dropped")
+
+        // A genuine phonetic repair that needs the credit (4/6 = 67% without it) is still accepted.
+        let original = "Tell Aluwasun Adayemi the deploy finished early."
+        let repaired = "Tell Oluwaseun Adeyemi the deploy finished early."
+        #expect(!DictationCleanupGuard.accepts(original: original, candidate: repaired, style: .clean).accepted)
+        #expect(DictationCleanupGuard.accepts(original: original, candidate: repaired, style: .clean, glossaryTerms: glossary).accepted)
+        #expect(SoundAlikeSpelling.spokenSpanMatches(["a", "luwa", "soon"], term: "Oluwaseun"))
+        #expect(SoundAlikeSpelling.spokenSpanMatches(["aluwasun"], term: "Oluwaseun"))
+        #expect(SoundAlikeSpelling.spokenSpanMatches(["adayami"], term: "Adeyemi"))
+        #expect(!SoundAlikeSpelling.spokenSpanMatches(["cancel"], term: "Adeyemi"))
+        #expect(!SoundAlikeSpelling.spokenSpanMatches(["quabina"], term: "Oluwaseun"))
+        #expect(!SoundAlikeSpelling.spokenSpanMatches(["meeting", "tomorrow"], term: "Oluwaseun"))
+
+        // A wrong-person swap earns nothing, even where the new name has no exact token in the original.
+        let wrongPerson = DictationCleanupGuard.accepts(
+            original: "Tell Quabina Asante the deploy finished early.",
+            candidate: "Tell Oluwaseun Adeyemi the deploy finished early.",
+            style: .clean,
+            glossaryTerms: glossary
+        )
+        #expect(!wrongPerson.accepted)
+        let wrongGlossarySwap = DictationCleanupGuard.accepts(
+            original: "Quabina Mensah joined the platform team today.",
+            candidate: "Oluwaseun Adeyemi joined the platform team today.",
+            style: .clean,
+            glossaryTerms: glossary
+        )
+        #expect(!wrongGlossarySwap.accepted)
+
+        // Ordinary-word dictionary entries ("Fast Local") never earn credit for rewritten text.
+        let commonWordEntry = DictationCleanupGuard.accepts(
+            original: "Switch to the quick device cleanup tonight please.",
+            candidate: "Switch to Fast Local.",
+            style: .clean,
+            glossaryTerms: ["Fast Local"],
+            isCommonWord: { ["fast", "local", "quick", "device", "cleanup", "tonight", "please", "switch"].contains($0) }
+        )
+        #expect(!commonWordEntry.accepted)
+        #expect(commonWordEntry.reason == "clause_dropped")
+    }
 }

@@ -114,6 +114,31 @@ actor WhisperKitModelStore {
         return found
     }
 
+    /// Files a single-model ("root layout") Core ML Whisper repo needs: the three compiled models, config and
+    /// tokenizer JSON, BPE merges, and the license. Anything else a revision carries is not downloaded.
+    /// (`fnmatch` without `FNM_PATHNAME`, so `*` also matches inside the `.mlmodelc` folders.)
+    static let rootLayoutDownloadGlobs = [
+        "AudioEncoder.mlmodelc/*", "MelSpectrogram.mlmodelc/*", "TextDecoder.mlmodelc/*",
+        "*.json", "merges.txt", "LICENSE*",
+    ]
+
+    /// Records which pinned revision a root-layout folder was downloaded at.
+    private static let revisionMarkerName = ".afterword-revision"
+
+    /// Revisions installed before `revisionMarkerName` existed (dd4eeec shipped only this pin).
+    private static let revisionsBeforeMarker = [
+        WhisperModelCatalog.theWhisperTurboID: "5823379d8e53f2f33dfb9bf60fa4dc958ec132ae",
+    ]
+
+    private static func installedRevision(of folder: URL, variant: String) -> String? {
+        if let data = try? Data(contentsOf: folder.appendingPathComponent(revisionMarkerName)),
+           let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !text.isEmpty {
+            return text
+        }
+        return revisionsBeforeMarker[variant]
+    }
+
     private func isCompleteModelFolder(_ url: URL) -> Bool {
         let fm = FileManager.default
         let contents = Set((try? fm.contentsOfDirectory(atPath: url.path)) ?? [])
@@ -126,7 +151,10 @@ actor WhisperKitModelStore {
         }
     }
 
-    func modelFolderURL(for variant: String) -> URL? {
+    /// The complete local folder for `variant`. With `requireCurrentRevision` (the default), a pinned preset's
+    /// folder counts only if it was downloaded at the current pin; `removeModel` passes `false` so an outdated
+    /// download can still be deleted.
+    func modelFolderURL(for variant: String, requireCurrentRevision: Bool = true) -> URL? {
         let fm = FileManager.default
         guard fm.fileExists(atPath: modelsRootURL.path) else { return nil }
 
@@ -135,6 +163,12 @@ actor WhisperKitModelStore {
                 .localRepoLocation(HubApiWrapper.Repo(id: preset.repository, type: .models))
             let directVariant = modelsRootURL.appendingPathComponent(variant, isDirectory: true)
             for candidate in [hubRepo, directVariant] where isCompleteModelFolder(candidate) {
+                // A pinned preset whose pin moved since this folder was downloaded counts as not installed, so
+                // the next download fetches the new revision's files over it.
+                if requireCurrentRevision, let pinned = preset.revision,
+                   Self.installedRevision(of: candidate, variant: variant) != pinned {
+                    continue
+                }
                 return candidate
             }
             return nil
@@ -189,13 +223,16 @@ actor WhisperKitModelStore {
             let downloaded = try await hubApi.snapshot(
                 from: repo,
                 revision: preset.revision ?? "main",
-                matching: []
+                matching: Self.rootLayoutDownloadGlobs
             ) { progress in
                 let scaled = min(max(progress.fractionCompleted, 0), 1) * 0.95
                 progressHandler(scaled)
             }
             guard isCompleteModelFolder(downloaded) else {
                 throw TranscriptionError.failed(reason: "Downloaded Whisper model '\(variant)' is missing required CoreML artifacts.")
+            }
+            if let pinned = preset.revision {
+                try Data(pinned.utf8).write(to: downloaded.appendingPathComponent(Self.revisionMarkerName), options: .atomic)
             }
             folder = downloaded
         } else {
@@ -242,7 +279,7 @@ actor WhisperKitModelStore {
             loadedPipeline = nil
             loadedVariant = nil
         }
-        guard let folder = modelFolderURL(for: variant) else { return }
+        guard let folder = modelFolderURL(for: variant, requireCurrentRevision: false) else { return }
         try FileManager.default.removeItem(at: folder)
         log.info("Removed downloaded WhisperKit model '\(variant)'")
     }

@@ -1258,7 +1258,8 @@ enum PhoneDictationCleanup {
                 original: trimmed,
                 candidate: cleaned,
                 style: style,
-                glossaryTerms: vocabulary.cleanedTerms
+                glossaryTerms: vocabulary.cleanedTerms,
+                isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
             ).accepted else {
                 return Result(text: formatted, outcome: .failed, milliseconds: milliseconds)
             }

@@ -896,15 +896,43 @@ private final class CohereCoreMLRunner: CohereWindowRunner, @unchecked Sendable 
 /// fallback (`Application Support/Afterword/Models/Cohere/`), both `isExcludedFromBackup = true`,
 /// with separate batch vs dictation runner slots.
 actor CohereModelStore {
+    /// What a store does with an installed FP16 (or `0a2d1c2`-layout) Metal 4 folder on an M3-or-newer GPU.
+    enum QuantizedUpgradePolicy: Sendable, Equatable {
+        /// Never modify installed folders (the default, and CLI verifiers without `--quantize-cohere-metal`).
+        case off
+        /// Load what is installed now; upgrade to Q8/Q4 on a background queue under the upgrade lock, then
+        /// reload on the next use after the swap (the app's dictation, coordinator, and live-recording stores).
+        case background
+        /// Upgrade before loading, waiting for the lock (`--quantize-cohere-metal` verifiers and benches).
+        case synchronous
+    }
+
+    /// The policy for the app's own stores (dictation, transcription queue, live recording). Only an installed
+    /// Release app upgrades the shared models folder. A DEBUG build (including every `--verify-*` run, which
+    /// also starts these stores) never does unless launched with `--cohere-background-upgrade`, because a newer
+    /// build upgrading the shared folder would stop an older installed app from loading it.
+    static var appDefaultPolicy: QuantizedUpgradePolicy {
+        #if DEBUG
+        return ProcessInfo.processInfo.arguments.contains("--cohere-background-upgrade") ? .background : .off
+        #else
+        return .background
+        #endif
+    }
+
     let modelsRootURL: URL
     let metalModelsRootURL: URL
     private let log: AppLog
-    private let autoUpgradeFP16ToQ8Q4: Bool
+    private let quantizedUpgrade: QuantizedUpgradePolicy
 
     private static let activeStagingNames = OSAllocatedUnfairLock(initialState: Set<String>())
+    /// Model folders with a Q8/Q4 upgrade queued or running in this process (shared by every store).
+    private static let upgradesInFlight = OSAllocatedUnfairLock(initialState: Set<String>())
 
     private var batchRunner: (variant: String, runner: any CohereWindowRunner)?
     private var dictationRunner: (variant: String, runner: any CohereWindowRunner)?
+    /// The on-disk Metal files each runner was loaded from, so a swapped folder is picked up on next use.
+    private var batchRunnerFiles: MetalFilesIdentity?
+    private var dictationRunnerFiles: MetalFilesIdentity?
     private var activeBatchCount = 0
     private var activeDictationCount = 0
     private var downloadingVariants: Set<String> = []
@@ -914,13 +942,13 @@ actor CohereModelStore {
     init(
         modelsRootURL: URL,
         metalModelsRootURL: URL? = nil,
-        autoUpgradeFP16ToQ8Q4: Bool = true,
+        quantizedUpgrade: QuantizedUpgradePolicy = .off,
         log: AppLog
     ) {
         self.modelsRootURL = modelsRootURL
         self.metalModelsRootURL = metalModelsRootURL
             ?? modelsRootURL.deletingLastPathComponent().appendingPathComponent("CohereMetal", isDirectory: true)
-        self.autoUpgradeFP16ToQ8Q4 = autoUpgradeFP16ToQ8Q4
+        self.quantizedUpgrade = quantizedUpgrade
         self.log = log
         for dir in [self.modelsRootURL, self.metalModelsRootURL] {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -953,6 +981,16 @@ actor CohereModelStore {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let version = obj["format_version"] as? Int,
               version >= CohereMetalModelConverter.currentFormatVersion else {
+            return false
+        }
+        // INT8 / 4-bit weights need an M3-or-newer GPU. Elsewhere such a folder counts as not installed, so
+        // the next download converts FP16 weights over it.
+        if !CohereMetalAvailability.supportsQuantizedWeights,
+           let tensors = obj["tensors"] as? [String: Any],
+           tensors.values.contains(where: { entry in
+               let dtype = (entry as? [String: Any])?["dtype"] as? String
+               return dtype == "i8" || dtype == "q4"
+           }) {
             return false
         }
         return true
@@ -1060,8 +1098,7 @@ actor CohereModelStore {
     }
 
     private static func makeStagingName(prefix: String, folderName: String) -> String {
-        let pid = ProcessInfo.processInfo.processIdentifier
-        return "\(prefix)\(folderName)-p\(pid)-\(UUID().uuidString)"
+        CohereMetalModelConverter.stagingName(prefix: prefix, folderName: folderName)
     }
 
     private static func registerActiveStaging(_ name: String) {
@@ -1076,40 +1113,31 @@ actor CohereModelStore {
         activeStagingNames.withLock { $0.contains(name) }
     }
 
-    /// Parses the owning PID from a `.staging-<folder>-p<pid>-<uuid>` or `.raw-<folder>-p<pid>-<uuid>` name.
-    private static func owningPID(fromStagingName name: String) -> pid_t? {
-        // UUID suffix is 36 chars (8-4-4-4-12), preceded by "-p<pid>-".
-        guard name.count > 40 else { return nil }
-        let beforeUUID = name.dropLast(37) // strips "-<uuid>"
-        guard let marker = beforeUUID.range(of: "-p", options: .backwards) else { return nil }
-        let pidStr = beforeUUID[marker.upperBound...]
-        guard !pidStr.isEmpty, pidStr.allSatisfy(\.isNumber), let pid = pid_t(pidStr), pid > 0 else {
-            return nil
-        }
-        return pid
-    }
-
     private func sweepAbandonedStagingDirectories() {
         Self.sweepAbandonedStagingDirectories(in: [modelsRootURL, metalModelsRootURL])
     }
 
     private static func sweepAbandonedStagingDirectories(in roots: [URL]) {
         let fm = FileManager.default
-        let selfPID = ProcessInfo.processInfo.processIdentifier
         for root in roots {
-            guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else {
+            guard let items = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.contentModificationDateKey]
+            ) else {
                 continue
             }
             for item in items {
                 let name = item.lastPathComponent
-                guard name.hasPrefix(".staging-") || name.hasPrefix(".raw-") else { continue }
-                guard !isActiveStaging(name) else { continue }
-                if let ownerPID = owningPID(fromStagingName: name), ownerPID != selfPID {
-                    // Only remove another process's staging folder once that PID is confirmed gone.
-                    let alive = (kill(ownerPID, 0) == 0) || (errno != ESRCH)
-                    if alive { continue }
+                let modified = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                let abandoned = CohereMetalModelConverter.isAbandonedStaging(
+                    name: name,
+                    modifiedAt: modified,
+                    isActiveInThisProcess: isActiveStaging(name),
+                    isProcessAlive: { pid in kill(pid, 0) == 0 || errno != ESRCH }
+                )
+                if abandoned {
+                    try? fm.removeItem(at: item)
                 }
-                try? fm.removeItem(at: item)
             }
         }
     }
@@ -1154,16 +1182,11 @@ actor CohereModelStore {
         guard fileSize > 0, fileSize % CohereMetalModelConverter.pageAlignment == 0 else {
             throw TranscriptionError.failed(reason: "Cohere Metal 4 weights.bin is not page-aligned (\(fileSize) bytes).")
         }
-        for (name, entry) in index.tensors {
-            guard let byteCount = CohereMetalModelConverter.byteCount(for: entry),
-                  entry.offset >= 0, entry.offset + byteCount <= fileSize else {
-                throw TranscriptionError.failed(reason: "Cohere Metal 4 tensor '\(name)' offset/size out of bounds.")
-            }
-            if entry.dtype == "i8" || entry.dtype == "q4" {
-                guard index.tensors[name + ".s"] != nil else {
-                    throw TranscriptionError.failed(reason: "Cohere Metal 4 quantized tensor '\(name)' is missing scale '\(name).s'.")
-                }
-            }
+        if let failure = CohereMetalModelConverter.validationFailure(index, weightsByteCount: fileSize) {
+            throw TranscriptionError.failed(reason: "Cohere Metal 4 model for '\(variant)' is damaged: \(failure).")
+        }
+        if CohereMetalModelConverter.containsQuantizedTensors(index), !CohereMetalAvailability.supportsQuantizedWeights {
+            throw TranscriptionError.failed(reason: "Cohere Metal 4 model for '\(variant)' holds INT8/4-bit weights, which need an M3 or newer GPU.")
         }
         return index.tensors.count
     }
@@ -1190,10 +1213,13 @@ actor CohereModelStore {
         }
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
+        let quantization: CohereMetalModelConverter.QuantizationMode =
+            CohereMetalAvailability.supportsQuantizedWeights ? .q8q4 : .fp16
         let index = try CohereMetalModelConverter.convert(
             sourceDirectory: snapshotDir,
             outputDirectory: stagingDir,
             modelID: preset.hfRepoID,
+            quantization: quantization,
             progressHandler: progressHandler
         )
         var excluded = URLResourceValues()
@@ -1207,7 +1233,7 @@ actor CohereModelStore {
         metalFallbackModDates.removeValue(forKey: variant)
 
         try Self.installDirectoryAtomically(from: stagingDir, to: targetDir)
-        log.info("Installed Cohere Metal 4 '\(variant)' (\(index.tensors.count) tensors, align=\(index.config.alignment != nil))")
+        log.info("Installed Cohere Metal 4 '\(variant)' (\(quantization.rawValue), \(index.tensors.count) tensors, align=\(index.config.alignment != nil))")
         return targetDir
     }
 
@@ -1617,6 +1643,16 @@ actor CohereModelStore {
         )
     }
 
+    /// Word-level batch transcription with 10 ms alignment-head timings, the same chunking as `transcribe`
+    /// (for benches that compare word timings across weight formats).
+    func transcribeWords(audioURL: URL, locale: Locale?, variant: String) throws -> [TimedTextPiece] {
+        activeBatchCount += 1
+        defer { activeBatchCount -= 1 }
+        let samples = try Self.loadAudioAs16kMonoFloat(url: audioURL)
+        let runner = try ensureBatchRunner(variant: variant)
+        return try decodeBatchWithHoldback(samples: samples, runner: runner, langKey: CohereModelCatalog.languageKey(for: locale))
+    }
+
     // MARK: - Private
 
     private func makeRunner(variant: String, role: String) throws -> any CohereWindowRunner {
@@ -1630,36 +1666,18 @@ actor CohereModelStore {
         if preferredBackend == .metal4, #available(macOS 26.0, *) {
             do {
                 let modelDir = metalModelDirectory(for: variant)
-                if autoUpgradeFP16ToQ8Q4,
-                   batchRunner?.variant != variant,
-                   dictationRunner?.variant != variant {
-                    let upgradeStart = ContinuousClock.now
-                    let beforeBytes = (try? FileManager.default.attributesOfItem(
-                        atPath: modelDir.appendingPathComponent("weights.bin").path
-                    )[.size] as? Int) ?? 0
-                    do {
-                        if try CohereMetalModelConverter.quantizeInstalledDirectoryIfFP16(modelDir) {
-                            let afterBytes = (try? FileManager.default.attributesOfItem(
-                                atPath: modelDir.appendingPathComponent("weights.bin").path
-                            )[.size] as? Int) ?? 0
-                            let upgradeMs = Int(Double((ContinuousClock.now - upgradeStart).components.seconds) * 1000
-                                + Double((ContinuousClock.now - upgradeStart).components.attoseconds) / 1e15)
-                            let beforeMiB = Double(beforeBytes) / 1_048_576.0
-                            let afterMiB = Double(afterBytes) / 1_048_576.0
-                            log.info(String(
-                                format: "Upgraded Cohere '%@' Metal 4 weights to Q8/Q4 in %d ms (%.1f MiB -> %.1f MiB)",
-                                variant, upgradeMs, beforeMiB, afterMiB
-                            ))
-                        }
-                    } catch {
-                        log.warning("Cohere '\(variant)' in-place Q8/Q4 upgrade skipped (keeping FP16): \(error.localizedDescription)")
-                    }
+                if quantizedUpgrade == .synchronous {
+                    prepareQuantizedWeights(variant: variant, modelDir: modelDir)
                 }
                 let runner = try CohereMetalRunner(modelDir: modelDir)
                 metalFallbackModDates.removeValue(forKey: variant)
                 let elapsedMs = Int(Double((ContinuousClock.now - start).components.seconds) * 1000
                     + Double((ContinuousClock.now - start).components.attoseconds) / 1e15)
                 log.info("Loaded Cohere '\(variant)' \(role) runner (Metal 4 GPU) in \(elapsedMs) ms")
+                if quantizedUpgrade == .background {
+                    // Serve what is installed now; the upgraded folder is picked up on the next use after the swap.
+                    prepareQuantizedWeights(variant: variant, modelDir: modelDir)
+                }
                 return runner
             } catch {
                 if isCoreMLInstalled(variant: variant) {
@@ -1699,12 +1717,17 @@ actor CohereModelStore {
         if let existing = batchRunner, existing.variant == variant {
             if shouldUpgradeLoadedRunner(existing, activeCount: activeBatchCount) {
                 batchRunner = nil
+            } else if let reloaded = reloadIfMetalFilesChanged(existing, loadedFiles: &batchRunnerFiles, role: "batch") {
+                batchRunner = (variant, reloaded)
+                return reloaded
             } else {
                 return existing.runner
             }
         }
+        let files = metalFilesIdentity(for: variant)
         let runner = try makeRunner(variant: variant, role: "batch")
         batchRunner = (variant, runner)
+        batchRunnerFiles = runner.backend == .metal4 ? files : nil
         return runner
     }
 
@@ -1712,13 +1735,138 @@ actor CohereModelStore {
         if let existing = dictationRunner, existing.variant == variant {
             if shouldUpgradeLoadedRunner(existing, activeCount: activeDictationCount) {
                 dictationRunner = nil
+            } else if let reloaded = reloadIfMetalFilesChanged(existing, loadedFiles: &dictationRunnerFiles, role: "dictation") {
+                dictationRunner = (variant, reloaded)
+                return reloaded
             } else {
                 return existing.runner
             }
         }
+        let files = metalFilesIdentity(for: variant)
         let runner = try makeRunner(variant: variant, role: "dictation")
         dictationRunner = (variant, runner)
+        dictationRunnerFiles = runner.backend == .metal4 ? files : nil
         return runner
+    }
+
+    // MARK: Q8/Q4 upgrade & reload
+
+    /// Inode identity of a variant's Metal `index.json` + `weights.bin`; changes when the folder is swapped
+    /// (Q8/Q4 upgrade, re-download) or `index.json` is re-keyed.
+    struct MetalFilesIdentity: Equatable, Sendable {
+        let device: UInt64
+        let index: UInt64
+        let weights: UInt64
+    }
+
+    nonisolated private func metalFilesIdentity(for variant: String) -> MetalFilesIdentity? {
+        let dir = metalModelDirectory(for: variant)
+        var indexInfo = stat()
+        var weightsInfo = stat()
+        guard stat(dir.appendingPathComponent("index.json").path, &indexInfo) == 0,
+              stat(dir.appendingPathComponent("weights.bin").path, &weightsInfo) == 0 else {
+            return nil
+        }
+        return MetalFilesIdentity(
+            device: UInt64(bitPattern: Int64(indexInfo.st_dev)),
+            index: UInt64(indexInfo.st_ino),
+            weights: UInt64(weightsInfo.st_ino)
+        )
+    }
+
+    /// Reloads a Metal runner whose folder changed on disk since it loaded. Keeps serving the loaded runner when
+    /// the reload fails or would land on Core ML, and never retries the same on-disk files twice.
+    private func reloadIfMetalFilesChanged(
+        _ existing: (variant: String, runner: any CohereWindowRunner),
+        loadedFiles: inout MetalFilesIdentity?,
+        role: String
+    ) -> (any CohereWindowRunner)? {
+        guard existing.runner.backend == .metal4,
+              let loaded = loadedFiles,
+              let current = metalFilesIdentity(for: existing.variant),
+              current != loaded else {
+            return nil
+        }
+        loadedFiles = current
+        do {
+            let runner = try makeRunner(variant: existing.variant, role: role)
+            guard runner.backend == .metal4 else {
+                log.warning("Cohere '\(existing.variant)' files changed but reloaded on \(runner.backend.displayName); keeping the loaded Metal 4 runner")
+                return nil
+            }
+            log.info("Reloaded Cohere '\(existing.variant)' \(role) runner after its Metal 4 files changed on disk")
+            return runner
+        } catch {
+            log.warning("Cohere '\(existing.variant)' files changed but reload failed; keeping the loaded runner: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Starts (or, for `.synchronous`, runs) the Q8/Q4 upgrade or `0a2d1c2` re-key of an installed Metal folder,
+    /// on M3-or-newer GPUs only. `.background` never blocks the load: it returns at once, the upgrade runs on a
+    /// utility queue, and at most one upgrade per folder is queued per process (other processes are kept out by
+    /// the converter's `flock`).
+    private func prepareQuantizedWeights(variant: String, modelDir: URL) {
+        guard quantizedUpgrade != .off, CohereMetalAvailability.supportsQuantizedWeights else { return }
+        let key = modelDir.standardizedFileURL.path
+        let stagingName = Self.makeStagingName(prefix: ".staging-", folderName: modelDir.lastPathComponent)
+        let stagingDir = modelDir.deletingLastPathComponent().appendingPathComponent(stagingName, isDirectory: true)
+        let log = self.log
+        switch quantizedUpgrade {
+        case .off:
+            return
+        case .synchronous:
+            Self.registerActiveStaging(stagingName)
+            defer { Self.unregisterActiveStaging(stagingName) }
+            Self.runQuantizedUpgrade(variant: variant, modelDir: modelDir, stagingDir: stagingDir, lockMode: .wait, log: log)
+        case .background:
+            guard Self.upgradesInFlight.withLock({ $0.insert(key).inserted }) else { return }
+            Self.registerActiveStaging(stagingName)
+            DispatchQueue.global(qos: .utility).async {
+                defer {
+                    Self.unregisterActiveStaging(stagingName)
+                    _ = Self.upgradesInFlight.withLock { $0.remove(key) }
+                }
+                Self.runQuantizedUpgrade(variant: variant, modelDir: modelDir, stagingDir: stagingDir, lockMode: .skipIfBusy, log: log)
+            }
+        }
+    }
+
+    private nonisolated static func runQuantizedUpgrade(
+        variant: String,
+        modelDir: URL,
+        stagingDir: URL,
+        lockMode: CohereMetalModelConverter.UpgradeLockMode,
+        log: AppLog
+    ) {
+        let weightsPath = modelDir.appendingPathComponent("weights.bin").path
+        let beforeBytes = (try? FileManager.default.attributesOfItem(atPath: weightsPath)[.size] as? Int) ?? 0
+        let start = ContinuousClock.now
+        do {
+            let outcome = try CohereMetalModelConverter.upgradeInstalledDirectory(
+                modelDir,
+                stagingDirectory: stagingDir,
+                lockMode: lockMode
+            )
+            let elapsed = ContinuousClock.now - start
+            let ms = Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+            switch outcome {
+            case .quantized:
+                let afterBytes = (try? FileManager.default.attributesOfItem(atPath: weightsPath)[.size] as? Int) ?? 0
+                log.info(String(
+                    format: "Upgraded Cohere '%@' Metal 4 weights to Q8/Q4 in %d ms (%.1f MiB -> %.1f MiB)",
+                    variant, ms, Double(beforeBytes) / 1_048_576.0, Double(afterBytes) / 1_048_576.0
+                ))
+            case .rekeyed:
+                log.info("Re-keyed Cohere '\(variant)' Q8/Q4 index to .i8/.q4 tensor names in \(ms) ms")
+            case .busy:
+                log.info("Cohere '\(variant)' Q8/Q4 upgrade is already running elsewhere; will retry on a later load")
+            case .alreadyQuantized:
+                break
+            }
+        } catch {
+            log.warning("Cohere '\(variant)' Q8/Q4 upgrade skipped (keeping current weights): \(error.localizedDescription)")
+        }
     }
 
     /// Pause-aware batch chunking capped at `<= 20.0 s` with `2.0 s` word-boundary holdback when

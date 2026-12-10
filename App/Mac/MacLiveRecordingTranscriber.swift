@@ -32,7 +32,7 @@ final class MacLiveRecordingTranscriber: ObservableObject {
     private var pumpTask: Task<Void, Never>?
 
     init(cohereModelsRootURL: URL, parakeetModelsRootURL: URL, log: AppLog) {
-        self.cohereStore = CohereModelStore(modelsRootURL: cohereModelsRootURL, log: log)
+        self.cohereStore = CohereModelStore(modelsRootURL: cohereModelsRootURL, quantizedUpgrade: CohereModelStore.appDefaultPolicy, log: log)
         self.parakeetStore = ParakeetModelStore(modelsRootURL: parakeetModelsRootURL, log: log)
         self.log = log
     }

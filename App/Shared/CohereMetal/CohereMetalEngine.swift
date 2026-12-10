@@ -38,6 +38,16 @@ private final class CohereMetalLibraryCache: @unchecked Sendable {
         return true
     }
 
+    /// Whether this GPU may run INT8 `gemm_q8` / Q4 weights: Apple GPU family 9 (M3) and newer, where the
+    /// Q8/Q4 kernels were validated (M3/M4 upstream, M5 here). M1/M2 stay on FP16 weights.
+    func supportsQuantizedWeights() -> Bool {
+        guard isDeviceAndShaderAvailable() else { return false }
+        lock.lock()
+        let device = cachedDevice
+        lock.unlock()
+        return device?.supportsFamily(.apple9) == true
+    }
+
     func deviceAndLibrary() throws -> (MTLDevice, MTLLibrary) {
         lock.lock()
         if let dev = cachedDevice, let lib = cachedLibrary {
@@ -93,6 +103,16 @@ enum CohereMetalAvailability {
     static var isSupported: Bool {
         if #available(macOS 26.0, *) {
             return CohereMetalLibraryCache.shared.isDeviceAndShaderAvailable()
+        }
+        return false
+    }
+
+    /// Whether this Mac converts and upgrades Cohere Metal 4 weights to INT8 / 4-bit (Q8/Q4) and loads such
+    /// folders: Apple GPU family 9 (M3) and newer. Older GPUs keep FP16 weights, and a Q8/Q4 folder there is
+    /// treated as not installed so a re-download converts FP16 again.
+    static var supportsQuantizedWeights: Bool {
+        if #available(macOS 26.0, *) {
+            return CohereMetalLibraryCache.shared.supportsQuantizedWeights()
         }
         return false
     }
@@ -164,22 +184,29 @@ private final class CohereMetalGPU {
 private final class CohereMetalWeights {
     let index: CohereMetalIndex
     let buffer: MTLBuffer
+    /// Logical weight name -> where it is stored, for every INT8 / 4-bit weight (`.i8`, `.q4`, or `0a2d1c2`'s
+    /// unsuffixed layout). Every other name is stored under itself.
+    private let quantized: [String: CohereMetalModelConverter.StoredTensor]
 
+    /// Reads `index.json` and maps `weights.bin` through one descriptor of the model folder (`openat`), so an
+    /// upgrade or re-download that atomically swaps the folder can never pair one version's index with the
+    /// other's weights. Every tensor is then checked against the mapped length, and every INT8 / 4-bit tensor
+    /// must carry scales of the right dtype and shape.
     init(device: MTLDevice, folder: URL) throws {
-        let indexURL = folder.appendingPathComponent("index.json")
-        let weightsURL = folder.appendingPathComponent("weights.bin")
-        guard FileManager.default.fileExists(atPath: indexURL.path),
-              FileManager.default.fileExists(atPath: weightsURL.path) else {
-            throw CohereMetalError.missingModel(folder.path)
-        }
-        let index = try JSONDecoder().decode(CohereMetalIndex.self, from: Data(contentsOf: indexURL))
+        let dirFD = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard dirFD >= 0 else { throw CohereMetalError.missingModel(folder.path) }
+        defer { close(dirFD) }
+
+        let indexFD = openat(dirFD, "index.json", O_RDONLY | O_CLOEXEC)
+        guard indexFD >= 0 else { throw CohereMetalError.missingModel(folder.appendingPathComponent("index.json").path) }
+        let indexData = try FileHandle(fileDescriptor: indexFD, closeOnDealloc: true).readToEnd() ?? Data()
+        let index = try JSONDecoder().decode(CohereMetalIndex.self, from: indexData)
         guard index.format_version >= CohereMetalModelConverter.currentFormatVersion else {
             throw CohereMetalError.badModel("Outdated Metal weight format v\(index.format_version)")
         }
-        self.index = index
 
-        let fd = open(weightsURL.path, O_RDONLY)
-        guard fd >= 0 else { throw CohereMetalError.missingModel(weightsURL.path) }
+        let fd = openat(dirFD, "weights.bin", O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw CohereMetalError.missingModel(folder.appendingPathComponent("weights.bin").path) }
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0 else {
@@ -189,6 +216,23 @@ private final class CohereMetalWeights {
         guard length > 0, length % Int(getpagesize()) == 0 else {
             throw CohereMetalError.badModel("weights.bin size (\(length)) is not page-aligned")
         }
+        if let failure = CohereMetalModelConverter.validationFailure(index, weightsByteCount: length) {
+            throw CohereMetalError.badModel(failure)
+        }
+        var quantized: [String: CohereMetalModelConverter.StoredTensor] = [:]
+        for (name, _) in CohereMetalModelConverter.quantizableLinearNames(index) {
+            if let stored = CohereMetalModelConverter.storedTensor(name, in: index.tensors), stored.isQuantized {
+                quantized[name] = stored
+            }
+        }
+        if !quantized.isEmpty, !CohereMetalAvailability.supportsQuantizedWeights {
+            throw CohereMetalError.unavailable(
+                "This Cohere model folder holds INT8/4-bit weights, which need an M3 or newer GPU. Remove and re-download the model."
+            )
+        }
+        self.index = index
+        self.quantized = quantized
+
         guard let pointer = mmap(nil, length, PROT_READ, MAP_PRIVATE, fd, 0), pointer != MAP_FAILED else {
             throw CohereMetalError.badModel("mmap failed for weights.bin")
         }
@@ -205,6 +249,23 @@ private final class CohereMetalWeights {
         }
         self.buffer = buffer
     }
+
+    /// A weight matrix's offset, shape, and dtype (`f16`, `i8`, `q4`), plus its scale tensor's offset when quantized.
+    func matrix(_ name: String) throws -> (offset: Int, shape: [Int], dtype: String, scaleOffset: Int?) {
+        if let stored = quantized[name], let scaleName = stored.scaleName {
+            return (stored.entry.offset, stored.entry.shape, stored.entry.dtype, try offset(scaleName))
+        }
+        guard let entry = index.tensors[name] else {
+            throw CohereMetalError.badModel("Missing tensor '\(name)' in index.json")
+        }
+        guard entry.dtype == "f16" else {
+            throw CohereMetalError.badModel("Weight '\(name)' is \(entry.dtype), expected f16")
+        }
+        return (entry.offset, entry.shape, entry.dtype, nil)
+    }
+
+    /// Whether `name` is stored as an INT8 / 4-bit matrix.
+    func isQuantized(_ name: String) -> Bool { quantized[name] != nil }
 
     func offset(_ name: String) throws -> Int {
         guard let entry = index.tensors[name] else {
@@ -699,7 +760,7 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
             (.crossQ, "cross.q.w"), (.crossO, "cross.o.w"),
             (.gateUp, "mlp.gu.w"), (.down, "mlp.down.w")
         ]
-        let headName = weights.index.tensors["dec.head.w"] != nil ? "dec.head.w" : "dec.embed"
+        let headName = weights.isQuantized("dec.head.w") ? "dec.head.w" : "dec.embed"
         var jobs: [(role: Role, name: String)] = [(.head, headName)]
         for i in 0..<dc.layers { jobs += names.map { ($0.0, "dec.\(i).\($0.1)") } }
 
@@ -708,20 +769,16 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         var at: [String: (q: Int, s: Int)] = [:]
         var size = 0
         for job in jobs {
-            guard let entry = weights.index.tensors[job.name] else {
-                throw CohereMetalError.badModel("Missing decoder tensor '\(job.name)' in index.json")
-            }
-            if entry.dtype == "q4" || entry.dtype == "i8" {
-                loc[job.name] = (
-                    weights.buffer,
-                    entry.offset,
-                    try weights.offset(job.name + ".s"),
-                    entry.dtype == "q4"
-                )
+            let m = try weights.matrix(job.name)
+            if let scaleOffset = m.scaleOffset {
+                loc[job.name] = (weights.buffer, m.offset, scaleOffset, m.dtype == "q4")
                 continue
             }
+            guard m.shape.count == 2, m.shape[1] % 32 == 0 else {
+                throw CohereMetalError.badModel("Decoder weight '\(job.name)' shape \(m.shape) can't be 4-bit packed")
+            }
             runtimeJobs.append(job)
-            let rows = entry.shape[0], K = entry.shape[1]
+            let rows = m.shape[0], K = m.shape[1]
             let q = size
             let sc = q + rows * K / 2
             size = (sc + rows * K / 32 * 4 + 255) / 256 * 256
@@ -867,13 +924,17 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         epi: Epi,
         scale: Float = 1
     ) throws {
-        let isQ8 = weights.index.tensors[wt]?.dtype == "i8"
+        let m = try weights.matrix(wt)
+        guard m.dtype == "f16" || m.dtype == "i8" else {
+            throw CohereMetalError.badModel("Encoder weight '\(wt)' is \(m.dtype); gemm takes f16 or i8")
+        }
+        let isQ8 = m.dtype == "i8"
         let (tm, tn, sgs) = Self.gemmTile(isQ8: isQ8, M: M, N: N, K: K, paired: epi == .swiglu || epi == .glu)
         let prefix = isQ8 ? "gemm_q8" : "gemm"
         let p = try gpu.pipeline("\(prefix)_\(tm)x\(tn)_\(sgs)", epi: epi.rawValue, hasBias: bias != nil)
         e.setComputePipelineState(p)
         e.setBuffer(x.0, offset: x.1, index: 0)
-        e.setBuffer(weights.buffer, offset: try weights.offset(wt), index: 1)
+        e.setBuffer(weights.buffer, offset: m.offset, index: 1)
         if let bias {
             e.setBuffer(weights.buffer, offset: try weights.offset(bias), index: 2)
         } else {
@@ -882,8 +943,8 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         e.setBuffer(out.0, offset: out.1, index: 3)
         var params = (Int32(M), Int32(N), Int32(K), scale)
         e.setBytes(&params, length: 16, index: 4)
-        if isQ8 {
-            e.setBuffer(weights.buffer, offset: try weights.offset(wt + ".s"), index: 5)
+        if isQ8, let scaleOffset = m.scaleOffset {
+            e.setBuffer(weights.buffer, offset: scaleOffset, index: 5)
         }
         e.dispatchThreadgroups(
             MTLSize(width: (N + tn - 1) / tn, height: (M + tm - 1) / tm, depth: 1),
@@ -1308,7 +1369,7 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
 
     private func warmPipelines() throws {
         let D = cfg.encoder.dim, F = cfg.encoder.ffn
-        let encIsQ8 = weights.index.tensors["enc.0.ff1.gu.w"]?.dtype == "i8"
+        let encIsQ8 = weights.isQuantized("enc.0.ff1.gu.w")
         let fp16Shapes: [(N: Int, K: Int, epi: Epi, bias: Bool)] = [
             (256, 256, .silu, true),
             (D, 4096, .float, true),

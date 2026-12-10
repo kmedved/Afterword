@@ -205,7 +205,7 @@ final class TranscriptionCoordinator: ObservableObject {
         #if os(macOS)
         let resolvedCohereRoot = cohereModelsRootURL
             ?? modelsRootURL.deletingLastPathComponent().appendingPathComponent("Cohere", isDirectory: true)
-        self.cohereStore = CohereModelStore(modelsRootURL: resolvedCohereRoot, log: log)
+        self.cohereStore = CohereModelStore(modelsRootURL: resolvedCohereRoot, quantizedUpgrade: CohereModelStore.appDefaultPolicy, log: log)
         #endif
         self.denoiseService = AudioDenoiseService(modelsRootURL: denoiseModelsRootURL, log: log)
         self.diarizerService = SpeakerDiarizationService(modelsRootURL: diarizerModelsRootURL, log: log)

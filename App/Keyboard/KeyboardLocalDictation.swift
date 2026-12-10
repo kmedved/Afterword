@@ -1241,7 +1241,8 @@ enum KeyboardFoundationCleanup {
             original: formatted,
             candidate: candidate,
             style: style,
-            glossaryTerms: preferences.vocabulary.cleanedTerms
+            glossaryTerms: preferences.vocabulary.cleanedTerms,
+            isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
         )
         guard verdict.accepted else {
             return Outcome(text: formatted, status: "failed", milliseconds: ms, wasCold: wasCold, reason: verdict.reason ?? "rejected")
