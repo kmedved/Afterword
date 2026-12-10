@@ -1262,6 +1262,8 @@ enum KeyboardFoundationCleanup {
         return Outcome(text: styled.isEmpty ? formatted : styled, status: "applied", milliseconds: ms, wasCold: wasCold, reason: nil)
     }
 
+    typealias DeadlineGate = DictationCleanupDeadlineGate
+
     #if canImport(FoundationModels)
     @available(iOS 26.0, *)
     private static func race(
@@ -1269,30 +1271,11 @@ enum KeyboardFoundationCleanup {
         prompt: String,
         deadline: Duration
     ) async -> DeadlineGate.RaceResult {
-        let gate = DeadlineGate()
-        let token = DeadlineGate.registerActive(gate)
-        defer { DeadlineGate.unregisterActive(token) }
-        let work = Task {
-            do {
-                let session = LanguageModelSession(instructions: instructions)
-                let response = try await session.respond(to: prompt, options: GenerationOptions(temperature: 0.1))
-                gate.deliver(.value(.success(response.content)))
-            } catch {
-                gate.deliver(.value(.failure(error)))
-            }
+        await DeadlineGate.race(deadline: deadline) {
+            let session = LanguageModelSession(instructions: instructions)
+            let response = try await session.respond(to: prompt, options: GenerationOptions(temperature: 0.1))
+            return response.content
         }
-        let timer = Task {
-            try? await Task.sleep(for: deadline)
-            gate.deliver(.deadline)
-        }
-        let result = await withTaskCancellationHandler {
-            await gate.value()
-        } onCancel: {
-            gate.deliver(.deadline)
-        }
-        work.cancel()
-        timer.cancel()
-        return result
     }
     #endif
 
@@ -1309,65 +1292,6 @@ enum KeyboardFoundationCleanup {
             text = text.replacingOccurrences(of: tag, with: "")
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    final class DeadlineGate: Sendable {
-        enum RaceResult: Sendable {
-            case value(Result<String, any Error>)
-            case deadline
-            case hidden
-        }
-
-        private struct State {
-            var continuation: CheckedContinuation<RaceResult, Never>?
-            var decided = false
-            var value: RaceResult = .deadline
-        }
-
-        private static let activeGates = OSAllocatedUnfairLock(initialState: [UUID: DeadlineGate]())
-
-        static func registerActive(_ gate: DeadlineGate) -> UUID {
-            let id = UUID()
-            activeGates.withLockUnchecked { $0[id] = gate }
-            return id
-        }
-
-        static func unregisterActive(_ id: UUID) {
-            activeGates.withLockUnchecked { _ = $0.removeValue(forKey: id) }
-        }
-
-        /// Immediately aborts every in-flight cleanup deadline so `keyboardWillHide()` can settle
-        /// transcribed text into `KeyboardHeldDictation` without waiting for network or XPC timeout.
-        static func abortActiveForHide() {
-            let gates = activeGates.withLockUnchecked { Array($0.values) }
-            for gate in gates {
-                gate.deliver(.hidden)
-            }
-        }
-
-        private let state = OSAllocatedUnfairLock(initialState: State())
-
-        func deliver(_ value: RaceResult) {
-            let continuation: CheckedContinuation<RaceResult, Never>? = state.withLockUnchecked { state in
-                guard !state.decided else { return nil }
-                state.decided = true
-                state.value = value
-                defer { state.continuation = nil }
-                return state.continuation
-            }
-            continuation?.resume(returning: value)
-        }
-
-        func value() async -> RaceResult {
-            await withCheckedContinuation { continuation in
-                let decided: (Bool, RaceResult) = state.withLockUnchecked { state in
-                    if state.decided { return (true, state.value) }
-                    state.continuation = continuation
-                    return (false, .deadline)
-                }
-                if decided.0 { continuation.resume(returning: decided.1) }
-            }
-        }
     }
 }
 
@@ -1491,29 +1415,9 @@ enum KeyboardCloudCleanup {
         config: DictationCloudCleanupConfig,
         deadline: Duration
     ) async -> KeyboardFoundationCleanup.DeadlineGate.RaceResult {
-        let gate = KeyboardFoundationCleanup.DeadlineGate()
-        let token = KeyboardFoundationCleanup.DeadlineGate.registerActive(gate)
-        defer { KeyboardFoundationCleanup.DeadlineGate.unregisterActive(token) }
-        let work = Task {
-            do {
-                let text = try await client.cleanup(prompt: prompt, apiKey: apiKey, config: config)
-                gate.deliver(.value(.success(text)))
-            } catch {
-                gate.deliver(.value(.failure(error)))
-            }
+        await KeyboardFoundationCleanup.DeadlineGate.race(deadline: deadline) {
+            try await client.cleanup(prompt: prompt, apiKey: apiKey, config: config)
         }
-        let timer = Task {
-            try? await Task.sleep(for: deadline)
-            gate.deliver(.deadline)
-        }
-        let result = await withTaskCancellationHandler {
-            await gate.value()
-        } onCancel: {
-            gate.deliver(.deadline)
-        }
-        work.cancel()
-        timer.cancel()
-        return result
     }
 }
 

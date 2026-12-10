@@ -641,4 +641,61 @@ struct Phase4CleanupTests {
         #expect(DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.anthropic, .google]) == .opus55)
         #expect(DictationCloudCleanupConfig.reconciledModel(current: .gemini35FlashLite, configuredProviders: []) == .gemini35FlashLite)
     }
+
+    @Test("DictationCleanupDeadlineGate aborts immediately on keyboard hide and settles normal/deadline outcomes once")
+    func deadlineGateHideAbortAndOutcomes() async throws {
+        let registry = DictationCleanupDeadlineGate.Registry()
+
+        // 1. abortActiveForHide wakes an in-flight slow cleanup immediately instead of waiting for the 5 s deadline.
+        let started = ContinuousClock.now
+        let hideTask = Task {
+            try? await Task.sleep(for: .milliseconds(30))
+            registry.abortActiveForHide()
+        }
+        let hideResult = await DictationCleanupDeadlineGate.race(deadline: .seconds(5), registry: registry) {
+            try await Task.sleep(for: .seconds(10))
+            return "too late"
+        }
+        let elapsed = started.duration(to: .now)
+        await hideTask.value
+        if case .hidden = hideResult {
+            // expected
+        } else {
+            Issue.record("Expected .hidden on keyboard hide abort, got \(hideResult)")
+        }
+        #expect(elapsed < .milliseconds(1_000), "Hide abort should wake immediately instead of waiting for 5 s deadline; took \(elapsed)")
+
+        // 2. Fast completion wins before deadline and unregisters cleanly.
+        let successResult = await DictationCleanupDeadlineGate.race(deadline: .seconds(2), registry: registry) {
+            "Cleaned text."
+        }
+        if case .value(.success(let text)) = successResult {
+            #expect(text == "Cleaned text.")
+        } else {
+            Issue.record("Expected .value(.success), got \(successResult)")
+        }
+
+        // 3. Slow operation hits deadline when hide is not triggered.
+        let deadlineResult = await DictationCleanupDeadlineGate.race(deadline: .milliseconds(40), registry: registry) {
+            try await Task.sleep(for: .seconds(5))
+            return "never"
+        }
+        if case .deadline = deadlineResult {
+            // expected
+        } else {
+            Issue.record("Expected .deadline, got \(deadlineResult)")
+        }
+
+        // 4. First delivery wins even if deliver() is called repeatedly.
+        let gate = DictationCleanupDeadlineGate()
+        gate.deliver(.value(.success("first")))
+        gate.deliver(.hidden)
+        gate.deliver(.deadline)
+        let first = await gate.value()
+        if case .value(.success(let text)) = first {
+            #expect(text == "first")
+        } else {
+            Issue.record("Expected first delivered value to win, got \(first)")
+        }
+    }
 }

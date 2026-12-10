@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import statistics
@@ -163,11 +164,15 @@ def build_for_device(output):
     run_xcode(output, log, "-destination", "generic/platform=iOS", "-quiet", "build-for-testing")
 
 
-def run_xcode(output, log_path, *args):
+def run_xcode(output, log_path, *args, extra_env=None):
+    env = None
+    if extra_env:
+        env = dict(os.environ)
+        env.update(extra_env)
     with log_path.open("w") as log:
         run("xcodebuild", "-project", TARGET + ".xcodeproj", "-scheme", TARGET, "-configuration", "Release",
             "-derivedDataPath", str(output / "DerivedData"), "-jobs", "6", *args,
-            cwd=output, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            cwd=output, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             start_new_session=True, timeout=420)
 
 
@@ -305,11 +310,97 @@ def verify_keyboard_fast_local(before, after, output):
           f"{typing[1] if typing else '?'}; peak keyboard footprint {peak} of {limit}.", flush=True)
 
 
+def verify_keyboard_fast_local_live_preview(before, after, output):
+    fresh = fresh_keyboard_logs(before, after)
+    preview_lines = [line.split("preview: ", 1)[1] for line in fresh if "preview: " in line]
+    results = [line.split("dictation: ", 1)[1] for line in fresh if "dictation: engine=" in line]
+    loads = [line.split("cleanup model: ", 1)[1] for line in fresh if "cleanup model: " in line]
+    inserted = [line.split("inserted: ", 1)[1] for line in fresh if "inserted: " in line]
+    (output / "keyboard-fast-local-live-preview.txt").write_text(
+        "\n".join(preview_lines + loads + results + inserted) + "\n"
+    )
+    if not preview_lines:
+        raise SystemExit("Expected live preview diagnostics in keyboard.log, found none.")
+    if len(results) != 5:
+        raise SystemExit(f"Expected five dictations, found {len(results)}. See keyboard-fast-local-live-preview.txt.")
+    last = results[-1]
+    if not last.startswith("engine=cohere-nano result=text "):
+        raise SystemExit(f"The Fast Local + Live Preview clip did not run on Cohere Nano. {last}")
+    if "cleanupEngine=fast-local" not in last or "cleanup=applied" not in last:
+        raise SystemExit(f"Fast Local did not clean the last dictation with Live Preview active. {last}")
+    footprints = [float(value) for line in fresh for value in re.findall(r"\bfootprint(?: |MB=)(\d+(?:\.\d+)?)", line)]
+    limits = [float(value) for line in fresh for value in re.findall(r"\blimitMB=(\d+(?:\.\d+)?)", line)]
+    peak = f"{max(footprints):.1f} MB" if footprints else "unknown"
+    limit = f"{max(limits):.1f} MB" if limits else "unknown"
+    cleanup_ms = re.search(r"\bcleanupMs=(\d+)", last)
+    typing = re.search(r"\btypingReady=(true|false)", last)
+    print(f"Live preview events: {len(preview_lines)} lines", flush=True)
+    if loads:
+        print("Fast Local model loads:\n" + "\n".join(loads), flush=True)
+    print("Dictations:\n" + "\n".join(results), flush=True)
+    print("Insertions:\n" + "\n".join(inserted), flush=True)
+    print(f"Fast Local + Live Preview concurrent peak: {peak} of {limit}; "
+          f"cleanup={cleanup_ms[1] if cleanup_ms else '?'} ms; typingReady={typing[1] if typing else '?'}.", flush=True)
+
+
+def verify_keyboard_cloud_gemini(before, after, output):
+    fresh = fresh_keyboard_logs(before, after)
+    results = [line.split("dictation: ", 1)[1] for line in fresh if "dictation: engine=" in line]
+    inserted = [line.split("inserted: ", 1)[1] for line in fresh if "inserted: " in line]
+    (output / "keyboard-cloud-gemini.txt").write_text("\n".join(results + inserted) + "\n")
+    if len(results) < 2:
+        raise SystemExit(f"Expected at least two dictations, found {len(results)}. See keyboard-cloud-gemini.txt.")
+    last = results[-1]
+    if not last.startswith("engine=cohere-nano result=text "):
+        raise SystemExit(f"The Cloud Gemini clip did not run on Cohere Nano. {last}")
+    if "cleanupEngine=gemini-3.5-flash-lite" not in last or "cleanup=applied" not in last:
+        raise SystemExit(f"Live BYOK Gemini 3.5 Flash-Lite did not apply in the keyboard. {last}")
+    footprints = [float(value) for line in fresh for value in re.findall(r"\bfootprint(?: |MB=)(\d+(?:\.\d+)?)", line)]
+    limits = [float(value) for line in fresh for value in re.findall(r"\blimitMB=(\d+(?:\.\d+)?)", line)]
+    peak = f"{max(footprints):.1f} MB" if footprints else "unknown"
+    limit = f"{max(limits):.1f} MB" if limits else "unknown"
+    cleanup_ms = re.search(r"\bcleanupMs=(\d+)", last)
+    print("Dictations:\n" + "\n".join(results), flush=True)
+    print("Insertions:\n" + "\n".join(inserted), flush=True)
+    print(f"In-keyboard BYOK Gemini 3.5 Flash-Lite: cleanup=applied in {cleanup_ms[1] if cleanup_ms else '?'} ms; "
+          f"peak keyboard footprint {peak} of {limit}.", flush=True)
+
+
+def verify_keyboard_apple_fm(before, after, output):
+    fresh = fresh_keyboard_logs(before, after)
+    results = [line.split("dictation: ", 1)[1] for line in fresh if "dictation: engine=" in line]
+    inserted = [line.split("inserted: ", 1)[1] for line in fresh if "inserted: " in line]
+    (output / "keyboard-apple-fm.txt").write_text("\n".join(results + inserted) + "\n")
+    if len(results) < 2:
+        raise SystemExit(f"Expected at least two dictations, found {len(results)}. See keyboard-apple-fm.txt.")
+    last = results[-1]
+    if "cleanupEngine=apple-fm" not in last:
+        raise SystemExit(f"Expected cleanupEngine=apple-fm in keyboard diagnostics. {last}")
+    footprints = [float(value) for line in fresh for value in re.findall(r"\bfootprint(?: |MB=)(\d+(?:\.\d+)?)", line)]
+    limits = [float(value) for line in fresh for value in re.findall(r"\blimitMB=(\d+(?:\.\d+)?)", line)]
+    peak = f"{max(footprints):.1f} MB" if footprints else "unknown"
+    limit = f"{max(limits):.1f} MB" if limits else "unknown"
+    status = re.search(r"\bcleanup=(\w+)", last)
+    cleanup_ms = re.search(r"\bcleanupMs=(\d+)", last)
+    reason = re.search(r'\bcleanupReason=("[^"]+"|\S+)', last)
+    print("Dictations:\n" + "\n".join(results), flush=True)
+    print("Insertions:\n" + "\n".join(inserted), flush=True)
+    print(f"In-keyboard Apple Foundation Models XPC: cleanup={status[1] if status else '?'} "
+          f"({cleanup_ms[1] if cleanup_ms else '?'} ms, reason={reason[1] if reason else 'none'}); "
+          f"peak keyboard footprint {peak} of {limit}.", flush=True)
+
+
 def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_ready, silence=False, live_preview=False,
-                  fast_local=False):
+                  fast_local=False, fast_local_live_preview=False, cloud_gemini=False, apple_fm=False):
     result = output / f"Keyboard-{uuid.uuid4().hex[:8]}.xcresult"
-    log_name = "live-preview.log" if live_preview else "silence.log" if silence else "fast-local.log" if fast_local \
-        else "automatic.log" if automatic else "keyboard.log"
+    log_name = ("fast-local-live-preview.log" if fast_local_live_preview
+                else "cloud-gemini.log" if cloud_gemini
+                else "apple-fm.log" if apple_fm
+                else "live-preview.log" if live_preview
+                else "silence.log" if silence
+                else "fast-local.log" if fast_local
+                else "automatic.log" if automatic
+                else "keyboard.log")
     log = output / log_name
     method = "testAutomaticFromIdle" if automatic else "testDictateIntoAnotherApp"
     if silence:
@@ -318,6 +409,22 @@ def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_rea
         method = "testLivePreviewInKeyboard"
     elif fast_local:
         method = "testFastLocalInKeyboard"
+    elif fast_local_live_preview:
+        method = "testFastLocalWithLivePreviewInKeyboard"
+    elif cloud_gemini:
+        method = "testCloudGeminiInKeyboard"
+    elif apple_fm:
+        method = "testAppleFMInKeyboard"
+    extra_env = None
+    if cloud_gemini:
+        extra_env = {}
+        key = os.environ.get("AFTERWORD_TEST_GEMINI_KEY", "").strip()
+        if key:
+            extra_env["TEST_RUNNER_AFTERWORD_TEST_GEMINI_KEY"] = key
+        if os.environ.get("AFTERWORD_TEST_REMOVE_KEY_AFTER") == "1":
+            extra_env["TEST_RUNNER_AFTERWORD_TEST_REMOVE_KEY_AFTER"] = "1"
+        if not extra_env:
+            extra_env = None
     print("Waiting for the Duo to be ready for the UI test.", flush=True)
     await_test_device(device, wait_for_unlock, open_settings=automatic)
     suffix = result.stem
@@ -327,7 +434,8 @@ def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_rea
         run_xcode(output, log, "-destination", f"platform=iOS,id={device}", "-resultBundlePath", str(result),
                   "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
                   f"-only-testing:{TESTS}/KeyboardTests/{method}",
-                  "-default-test-execution-time-allowance", "180", "test-without-building")
+                  "-default-test-execution-time-allowance", "180", "test-without-building",
+                  extra_env=extra_env)
     finally:
         if automatic:
             xcode_failed = sys.exc_info()[0] is not None
@@ -335,6 +443,12 @@ def keyboard_test(device, output, automatic, wait_for_unlock, require_typing_rea
                 after = keyboard_logs(device, output, "after-" + suffix)
                 if silence:
                     verify_keyboard_silence(before, after, output)
+                elif fast_local_live_preview:
+                    verify_keyboard_fast_local_live_preview(before, after, output)
+                elif cloud_gemini:
+                    verify_keyboard_cloud_gemini(before, after, output)
+                elif apple_fm:
+                    verify_keyboard_apple_fm(before, after, output)
                 elif fast_local:
                     verify_keyboard_fast_local(before, after, output)
                 elif live_preview:
@@ -441,8 +555,11 @@ def main():
     parser.add_argument("--profile", default="iPhone Duo Development Wildcard")
     parser.add_argument("--output", type=Path, help="Run directory, defaults to a fresh temporary directory.")
     parser.add_argument("--team", help="Development team, defaults to App/Config/Signing.local.xcconfig.")
-    parser.add_argument("--lane", choices=("all", "models", "keyboard", "automatic", "silence", "live-preview", "fast-local"), default="all",
-                        help="Compare recognizers and test the configured route (all), run the in-keyboard Nano suite (automatic), test silent capture (silence), test opt-in live word preview (live-preview), or test Fast Local cleanup in the keyboard (fast-local).")
+    parser.add_argument("--lane", choices=(
+        "all", "models", "keyboard", "automatic", "silence", "live-preview", "fast-local",
+        "fast-local-live-preview", "cloud-gemini", "apple-fm",
+    ), default="all",
+                        help="Compare recognizers and test the configured route (all), run the in-keyboard Nano suite (automatic), test silent capture (silence), test opt-in live word preview (live-preview), test Fast Local cleanup in the keyboard (fast-local), test Fast Local + Live Preview concurrently (fast-local-live-preview), test live BYOK Gemini 3.5 Flash-Lite via shared Keychain (cloud-gemini), or test Apple Foundation Models XPC in the keyboard (apple-fm).")
     parser.add_argument("--wait-for-unlock", type=int, default=240, help="Seconds to wait for the Duo's UI to become available.")
     parser.add_argument("--build-only", action="store_true", help="Sign the harness without installing or launching anything.")
     parser.add_argument("--require-typing-ready", action="store_true", help="Require the typing model to be loaded for the final Nano clip.")
@@ -457,8 +574,12 @@ def main():
     silence = args.lane == "silence"
     live_preview = args.lane == "live-preview"
     fast_local = args.lane == "fast-local"
+    fast_local_live_preview = args.lane == "fast-local-live-preview"
+    cloud_gemini = args.lane == "cloud-gemini"
+    apple_fm = args.lane == "apple-fm"
+    needs_correction_fixtures = fast_local or fast_local_live_preview or cloud_gemini or apple_fm
     fixtures = make_fixtures(output / "Fixtures", automatic=args.lane == "automatic", include_models=include_models,
-                             silence=silence, fast_local=fast_local)
+                             silence=silence, fast_local=needs_correction_fixtures)
     generate_project(output, team, args.profile, include_models=include_models)
     build_for_device(output)
     if args.build_only:
@@ -470,12 +591,22 @@ def main():
         except (subprocess.SubprocessError, SystemExit) as error:
             print(f"Recognizer benchmark did not complete. {error}", file=sys.stderr, flush=True)
             passed = False
-    if args.lane in ("keyboard", "automatic", "silence", "live-preview", "fast-local", "all"):
+    keyboard_lanes = (
+        "keyboard", "automatic", "silence", "live-preview", "fast-local",
+        "fast-local-live-preview", "cloud-gemini", "apple-fm", "all",
+    )
+    if args.lane in keyboard_lanes:
         try:
-            keyboard_test(device, output, automatic=args.lane in ("automatic", "silence", "live-preview", "fast-local"),
+            keyboard_test(device, output,
+                          automatic=args.lane in (
+                              "automatic", "silence", "live-preview", "fast-local",
+                              "fast-local-live-preview", "cloud-gemini", "apple-fm",
+                          ),
                           wait_for_unlock=args.wait_for_unlock,
                           require_typing_ready=args.require_typing_ready,
-                          silence=silence, live_preview=live_preview, fast_local=fast_local)
+                          silence=silence, live_preview=live_preview, fast_local=fast_local,
+                          fast_local_live_preview=fast_local_live_preview,
+                          cloud_gemini=cloud_gemini, apple_fm=apple_fm)
         except (subprocess.SubprocessError, SystemExit) as error:
             print(f"Keyboard test did not pass. {error}", file=sys.stderr, flush=True)
             passed = False

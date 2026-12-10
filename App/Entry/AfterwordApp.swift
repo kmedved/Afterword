@@ -1480,6 +1480,32 @@ private enum MacEngineVerifier {
         // 2b. Fast Local (Hex's CleanupTaggerV3.1): routing, then the real model end to end.
         try await verifyFastLocalCleanup()
 
+        // 2c. Automatic + opt-in BYOK Cloud allowlist & legacy model reconciliation.
+        var autoCloudPrefs = MacDictationPreferences()
+        autoCloudPrefs.cleanupTier = .automatic
+        autoCloudPrefs.cloudCleanup.useCloudInAutomatic = true
+        for (bundleID, title, expected) in [
+            ("net.whatsapp.WhatsApp", nil, DictationCleanupTier.anthropicCloud),
+            ("com.apple.Notes", nil, DictationCleanupTier.anthropicCloud),
+            ("com.apple.Terminal", nil, DictationCleanupTier.rulesOnly),
+            ("com.t3tools.t3code", nil, DictationCleanupTier.rulesOnly),
+            ("com.kmedved.darko-display.viewer", nil, DictationCleanupTier.rulesOnly),
+            ("com.google.Chrome", "M5 - Chrome Remote Desktop", DictationCleanupTier.rulesOnly),
+        ] as [(String, String?, DictationCleanupTier)] {
+            let resolved = autoCloudPrefs.resolvedCleanupTier(
+                forBundleID: bundleID,
+                windowTitle: title,
+                hasConfiguredCloudKey: true
+            )
+            guard resolved == expected else {
+                throw VerificationError("Automatic+BYOK routing wrong for \(bundleID): got \(resolved), expected \(expected)")
+            }
+        }
+        guard DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.google]) == .gemini35FlashLite else {
+            throw VerificationError("Legacy opus55 -> gemini35FlashLite reconciliation failed")
+        }
+        print("[OK] Automatic+BYOK routing (chat/notes -> Cloud; Terminal/T3 Code/Darko Viewer/CRD -> Rules Only) and legacy model reconciliation verified")
+
         // 3. On-device Apple Foundation Models real inference (when Apple Intelligence is available on this Mac).
         if availability.available {
             let fmStage = FoundationModelsCleanupStage()
@@ -1525,6 +1551,43 @@ private enum MacEngineVerifier {
             }
         } else {
             print("[INFO] Skipping live Foundation Models inference on this Mac (\(availability.label))")
+        }
+
+        // 4. Optional live BYOK Gemini 3.5 Flash-Lite cleanup check when AFTERWORD_VERIFY_GEMINI_KEY is supplied.
+        if let rawKey = ProcessInfo.processInfo.environment["AFTERWORD_VERIFY_GEMINI_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawKey.isEmpty {
+            let liveStage = CloudCleanupStage(
+                config: DictationCloudCleanupConfig(model: .gemini35FlashLite, useCloudInAutomatic: true),
+                extraDeniedBundleIDs: [],
+                apiKeyProvider: { provider in provider == .google ? rawKey : nil }
+            )
+            var livePrefs = MacDictationPreferences()
+            livePrefs.cleanupTier = .automatic
+            livePrefs.cloudCleanup = DictationCloudCleanupConfig(model: .gemini35FlashLite, useCloudInAutomatic: true)
+            livePrefs.vocabulary = DictationVocabulary(terms: ["Afterword", "CloudKit"])
+
+            let tCloud = ContinuousClock.now
+            let cloudOut = await DictationPipeline.process(
+                DictationPipeline.Input(
+                    rawText: "um let's ship Afterword on Tuesday, actually make that Wednesday and double check their coming too",
+                    appBundleID: "com.apple.Notes",
+                    textBefore: nil,
+                    textAfter: nil,
+                    preferences: livePrefs
+                ),
+                cleanup: liveStage,
+                cleanupDeadline: .seconds(6)
+            )
+            let cloudMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - tCloud)
+            print("[OK] Live BYOK Gemini 3.5 Flash-Lite (\(cloudMs) ms, outcome=\(cloudOut.cleanup.rawValue)): \"\(cloudOut.insertionText)\"")
+            guard cloudOut.cleanup == .applied else {
+                throw VerificationError("Live BYOK Gemini 3.5 Flash-Lite cleanup did not apply (outcome=\(cloudOut.cleanup))")
+            }
+            guard cloudOut.insertionText.contains("Wednesday"), cloudOut.insertionText.contains("Afterword") else {
+                throw VerificationError("Live BYOK Gemini output missed expected content: \"\(cloudOut.insertionText)\"")
+            }
+        } else {
+            print("[INFO] Skipping live BYOK Gemini check (set AFTERWORD_VERIFY_GEMINI_KEY to run)")
         }
     }
 

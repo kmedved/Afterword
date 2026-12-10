@@ -60,6 +60,150 @@ final class KeyboardTests: XCTestCase {
         ])
     }
 
+    /// Fast Local + Live Word Preview concurrently in the keyboard: proves both features coexist
+    /// with Cohere Nano and TypingLM inside the 177 MB extension limit without Jetsam.
+    @MainActor
+    func testFastLocalWithLivePreviewInKeyboard() {
+        guard prepareAutomatic() else { return }
+        guard setLivePreview(enabled: true) else { return }
+        defer { _ = setLivePreview(enabled: false) }
+        let fastLocal = "Fast Local (On-Device · ~3 ms)"
+        guard let found = setCleanupTier(fastLocal) else { return }
+        let previous = found == fastLocal ? "Rules Only (Fastest)" : found
+        defer { _ = setCleanupTier(previous) }
+        let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
+        let ready = settings.descendants(matching: .any).matching(NSPredicate(
+            format: "label CONTAINS 'Ready (On-Device)'"
+        )).firstMatch
+        guard ready.waitForExistence(timeout: 240) else {
+            XCTFail("The Fast Local model did not become ready in the app.")
+            return
+        }
+        runDictation(requireInKeyboard: true, sequence: [
+            "quick-message", "quick-message", "quick-message", "quick-message", "fast-local-correction",
+        ])
+    }
+
+    /// Live BYOK Gemini 3.5 Flash-Lite directly inside the keyboard extension via shared Keychain.
+    /// Reads the temporary key from `AFTERWORD_TEST_GEMINI_KEY` (never logged or attached) and
+    /// removes it in `defer` if this test saved it.
+    @MainActor
+    func testCloudGeminiInKeyboard() {
+        guard prepareAutomatic() else { return }
+        let cloudTier = "Cloud AI (Text-Only BYOK)"
+        guard let found = setCleanupTier(cloudTier) else { return }
+        let previous = found == cloudTier ? "Rules Only (Fastest)" : found
+        defer { _ = setCleanupTier(previous) }
+
+        let modelName = "Gemini 3.5 Flash-Lite (Fastest · Recommended)"
+        guard setCloudModel(modelName) else { return }
+
+        let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
+        let savedBadge = settings.descendants(matching: .any).matching(NSPredicate(
+            format: "label CONTAINS 'Google Gemini key saved in Keychain'"
+        )).firstMatch
+        var shouldRemoveKey = ProcessInfo.processInfo.environment["AFTERWORD_TEST_REMOVE_KEY_AFTER"] == "1"
+        defer {
+            if shouldRemoveKey {
+                removeSavedCloudKey()
+            }
+        }
+        if !savedBadge.waitForExistence(timeout: 2) {
+            guard let key = ProcessInfo.processInfo.environment["AFTERWORD_TEST_GEMINI_KEY"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !key.isEmpty else {
+                XCTFail("No Google Gemini key saved in Keychain and AFTERWORD_TEST_GEMINI_KEY is unset.")
+                return
+            }
+            let field = settings.secureTextFields.firstMatch
+            for _ in 0..<4 where !field.isHittable { settings.swipeUp() }
+            guard field.waitForExistence(timeout: 4), field.isHittable else {
+                XCTFail("The Google Gemini key SecureField did not appear.")
+                return
+            }
+            field.tap()
+            field.typeText(key)
+            let saveButton = settings.buttons["Save"].firstMatch
+            guard saveButton.waitForExistence(timeout: 4) else {
+                XCTFail("The Save button for the Google Gemini key did not appear.")
+                return
+            }
+            saveButton.tap()
+            guard savedBadge.waitForExistence(timeout: 6) else {
+                XCTFail("The Google Gemini key did not report saved in Keychain.")
+                return
+            }
+            shouldRemoveKey = true
+        }
+        runDictation(
+            requireInKeyboard: true,
+            sequence: ["quick-message", "fast-local-correction"],
+            grading: .semanticCleanup
+        )
+    }
+
+    /// Live Apple Foundation Models XPC directly inside the keyboard extension.
+    /// Captures the real on-device outcome (applied, unavailable, failed, or timedOut) cleanly
+    /// without crashing and restores the previous cleanup tier afterward.
+    @MainActor
+    func testAppleFMInKeyboard() {
+        guard prepareAutomatic() else { return }
+        let fmTier = "Apple Foundation Models (On-Device)"
+        guard let found = setCleanupTier(fmTier) else { return }
+        let previous = found == fmTier ? "Rules Only (Fastest)" : found
+        defer { _ = setCleanupTier(previous) }
+
+        let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
+        let statusRow = settings.descendants(matching: .any).matching(NSPredicate(
+            format: "label BEGINSWITH 'Apple Intelligence'"
+        )).firstMatch
+        if statusRow.waitForExistence(timeout: 3) {
+            let attachment = XCTAttachment(string: "Host App Apple Intelligence row: \(statusRow.label)")
+            attachment.name = "Apple Intelligence status"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        runDictation(
+            requireInKeyboard: true,
+            sequence: ["quick-message", "fast-local-correction"],
+            grading: .observeCleanup
+        )
+    }
+
+    @MainActor
+    private func setCloudModel(_ option: String) -> Bool {
+        let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
+        let picker = settings.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Cloud Model'")).firstMatch
+        for _ in 0..<4 where !picker.isHittable { settings.swipeUp() }
+        guard picker.waitForExistence(timeout: 4), picker.isHittable else {
+            XCTFail("The Cloud Model picker did not appear.")
+            return false
+        }
+        let current = picker.label.components(separatedBy: ", ").dropFirst().joined(separator: ", ")
+        if current == option { return true }
+        picker.tap()
+        let choice = settings.buttons[option].firstMatch
+        guard choice.waitForExistence(timeout: 4) else {
+            XCTFail("Cloud Model has no option \(option).")
+            return false
+        }
+        choice.tap()
+        return true
+    }
+
+    @MainActor
+    private func removeSavedCloudKey() {
+        let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
+        settings.activate()
+        guard settings.navigationBars["Keyboard"].waitForExistence(timeout: 5) else { return }
+        let remove = settings.buttons["Remove"].firstMatch
+        for _ in 0..<2 where !remove.isHittable { settings.swipeDown() }
+        for _ in 0..<6 where !remove.isHittable { settings.swipeUp() }
+        guard remove.waitForExistence(timeout: 4), remove.isHittable else { return }
+        remove.tap()
+        _ = remove.waitForNonExistence(timeout: 5)
+    }
+
     /// Picks `option` in Text Cleanup; returns the option it replaced, or nil after a failure.
     @MainActor
     private func setCleanupTier(_ option: String) -> String? {
@@ -184,8 +328,23 @@ final class KeyboardTests: XCTestCase {
         )
     }
 
+    private enum GradingMode {
+        /// Exact word equality (or <= 3% WER on `keyboard-long`).
+        case exact
+        /// Semantic verification for live LLM cleanup (allows minor contraction/wording polish while
+        /// proving self-correction actually resolved).
+        case semanticCleanup
+        /// Observation mode (verifies non-empty insertion, 0 background transitions, no crash;
+        /// `keyboard.log` carries the exact cleanup engine verdict).
+        case observeCleanup
+    }
+
     @MainActor
-    private func runDictation(requireInKeyboard: Bool, sequence: [String]) {
+    private func runDictation(
+        requireInKeyboard: Bool,
+        sequence: [String],
+        grading: GradingMode = .exact
+    ) {
         let app = XCUIApplication()
         app.launch()
         let field = app.textFields["fixture-input"]
@@ -239,14 +398,14 @@ final class KeyboardTests: XCTestCase {
                     return fail("Typing did not reach the fixture field.", in: app)
                 }
             }
-            guard record(fixture, index: index + 1, requireInKeyboard: requireInKeyboard,
+            guard record(fixture, index: index + 1, requireInKeyboard: requireInKeyboard, grading: grading,
                          app: app, field: field, dictate: dictate, cancel: cancel) else { return }
         }
     }
 
     @MainActor
     private func record(
-        _ fixture: Fixture, index: Int, requireInKeyboard: Bool, app: XCUIApplication,
+        _ fixture: Fixture, index: Int, requireInKeyboard: Bool, grading: GradingMode, app: XCUIApplication,
         field: XCUIElement, dictate: XCUIElement, cancel: XCUIElement
     ) -> Bool {
         let prefix = text(in: field)
@@ -340,6 +499,21 @@ final class KeyboardTests: XCTestCase {
             )
             XCTAssertGreaterThan(actualWords.count, expectedWords.count * 8 / 10)
             XCTAssertLessThan(actualWords.count, expectedWords.count * 12 / 10)
+        } else if grading == .semanticCleanup {
+            if fixture.id == "fast-local-correction" {
+                XCTAssertTrue(actualWords.contains("maya"), "Expected 'maya' in cleaned output: \(output)")
+                XCTAssertTrue(actualWords.contains("wednesday"), "Expected 'wednesday' in cleaned output: \(output)")
+                XCTAssertTrue(actualWords.contains("blue") && actualWords.contains("folder"), "Expected 'blue folder' in cleaned output: \(output)")
+                XCTAssertFalse(actualWords.contains("tuesday"), "Self-correction did not remove 'tuesday': \(output)")
+                XCTAssertFalse(actualWords.contains("actually"), "Self-correction did not remove 'actually': \(output)")
+            } else {
+                XCTAssertLessThanOrEqual(
+                    wer, 0.25,
+                    "Cloud cleanup prose WER \(String(format: "%.2f%%", wer * 100)) exceeded 25% (\(output))"
+                )
+            }
+        } else if grading == .observeCleanup {
+            XCTAssertFalse(actualWords.isEmpty, "Expected non-empty insertion for \(fixture.id)")
         } else {
             XCTAssertEqual(actualWords, expectedWords)
         }
