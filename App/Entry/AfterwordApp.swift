@@ -2109,13 +2109,14 @@ extension MacEngineVerifier {
 }
 
 /// `--verify-asr-bench <manifest.jsonl> --bench-engine cohere-nano|cohere-2b|whisperkit --json-out <rows.jsonl>
-///   [--bench-repeats N] [--whisperkit-model-folder DIR] [--whisperkit-prompt-file FILE]`
+///   [--bench-repeats N] [--bench-wake] [--whisperkit-model-folder DIR] [--whisperkit-prompt-file FILE]`
 ///
 /// Transcribes each `{"id", "wav"}` clip from 16 kHz samples already in memory, English, after one warm-up,
 /// and writes `{"id", "hyp", "dur", "proc_s", "times_s", "distinct_hyps", "path"}` per clip plus
 /// `<rows.jsonl>.meta.json` (load time, footprint). `proc_s` is wall clock around one transcription, the same
 /// measure as upstream cohere-metal's `eval`. With `--bench-repeats N`, each clip runs N times back to back and
-/// `distinct_hyps` counts how many different texts came out (1 = deterministic). Cohere clips up to 30 s take the
+/// `distinct_hyps` counts how many different texts came out (1 = deterministic). `--bench-wake` fires Cohere's
+/// push-to-talk GPU clock wake before each (untimed), as key-down does in real dictation. Cohere clips up to 30 s take the
 /// dictation path (one window, no word timing); longer clips take the recording path (pause-aware windows + timing).
 extension MacEngineVerifier {
     private struct ASRBenchClip: Decodable {
@@ -2183,6 +2184,7 @@ extension MacEngineVerifier {
             throw VerificationError("--verify-asr-bench needs --json-out <rows.jsonl>.")
         }
         let repeats = max(1, Int(try argumentValue(for: "--bench-repeats", in: args) ?? "1") ?? 1)
+        let wake = args.contains("--bench-wake")
         let clips = try String(contentsOf: manifestURL, encoding: .utf8)
             .split(separator: "\n")
             .map { try JSONDecoder().decode(ASRBenchClip.self, from: Data($0.utf8)) }
@@ -2247,6 +2249,9 @@ extension MacEngineVerifier {
             var texts: [String] = []
             var path = ""
             for _ in 0..<repeats {
+                if wake, case .cohere(let store, let variant) = engine {
+                    await store.wakeDictationGPU(variant: variant)
+                }
                 let start = ContinuousClock.now
                 let out = try await benchTranscribe(engine, samples: item.samples, url: url)
                 times.append(benchSeconds(ContinuousClock.now - start))
@@ -2273,6 +2278,7 @@ extension MacEngineVerifier {
         let footprint = benchFootprintMB()
         meta["clips"] = loaded.count
         meta["repeats"] = repeats
+        meta["wake"] = wake
         meta["nondeterministic_clips"] = nondeterministic
         meta["load_s"] = loadSeconds
         meta["audio_s"] = audioSeconds

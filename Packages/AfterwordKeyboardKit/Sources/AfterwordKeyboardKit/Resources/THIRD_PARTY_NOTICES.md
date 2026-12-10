@@ -327,7 +327,9 @@ Afterword's native macOS 26+ Metal 4 GPU shaders (`App/Shared/CohereMetal/Cohere
 and GPU execution runner (`App/Shared/CohereMetal/CohereMetalEngine.swift`) are adapted from
 `cohere-metal` (<https://github.com/BradleyFarquharson/cohere-metal>), extended by Afterword for
 Cohere Transcribe 2.0 (2B), all 14 languages, pure-Swift safetensors conversion, and GPU word
-alignment heads:
+alignment heads. The repetition-loop recovery and silence gate
+(`Packages/AfterwordCore/Sources/AfterwordCore/Transcription/CohereLoopGuard.swift`) are adapted
+from the same project:
 
 ```
 MIT License
