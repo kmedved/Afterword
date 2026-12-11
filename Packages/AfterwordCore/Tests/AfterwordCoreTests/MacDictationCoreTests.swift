@@ -148,6 +148,33 @@ struct MacDictationPreferencesTests {
             preferredParakeetVariant: fsp,
             supportsAppleSpeech: true
         ).engine == .parakeet)
+
+        // Resolved Cohere live dictation config must use activeEngine (20 s for 2B, 15 s for Nano),
+        // including when `.automatic` resolves to `.cohere2B`.
+        let auto2B = MacDictationEngineChoice.automatic.resolved(
+            installedCohereVariants: [twoB, nano],
+            installedParakeetVariants: [fsp],
+            preferredParakeetVariant: fsp,
+            supportsAppleSpeech: true
+        )
+        #expect(auto2B.engine.cohereLiveDictationConfiguration == .cohere2BDictation)
+        #expect(auto2B.engine.cohereLiveDictationConfiguration?.maxSegmentSeconds == 20.0)
+        #expect(auto2B.engine.cohereLiveDictationConfiguration?.emitTimingsOnFinalCommit == false)
+
+        let autoNano = MacDictationEngineChoice.automatic.resolved(
+            installedCohereVariants: [nano],
+            installedParakeetVariants: [fsp],
+            preferredParakeetVariant: fsp,
+            supportsAppleSpeech: true
+        )
+        #expect(autoNano.engine.cohereLiveDictationConfiguration == .cohereNanoDictation)
+        #expect(autoNano.engine.cohereLiveDictationConfiguration?.maxSegmentSeconds == 15.0)
+
+        #expect(MacDictationEngineChoice.cohere2B.cohereLiveDictationConfiguration == .cohere2BDictation)
+        #expect(MacDictationEngineChoice.cohereNano.cohereLiveDictationConfiguration == .cohereNanoDictation)
+        #expect(MacDictationEngineChoice.automatic.cohereLiveDictationConfiguration == nil)
+        #expect(MacDictationEngineChoice.parakeet.cohereLiveDictationConfiguration == nil)
+        #expect(MacDictationEngineChoice.appleSpeech.cohereLiveDictationConfiguration == nil)
     }
 
     @Test("App profiles decode tolerantly: unknown style is nil, a broken override is dropped")

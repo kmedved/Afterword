@@ -43,6 +43,16 @@ public enum MacDictationEngineChoice: String, Codable, CaseIterable, Sendable, I
         }
     }
 
+    /// Live streaming configuration for a **resolved** Cohere dictation engine (`20.0 s` cap for
+    /// Cohere 2.0 2B, `15.0 s` cap for Cohere 2.0 Nano; `nil` for non-Cohere or unresolved `.automatic`).
+    public var cohereLiveDictationConfiguration: LiveTranscriptionSession.Configuration? {
+        switch self {
+        case .cohere2B: .cohere2BDictation
+        case .cohereNano: .cohereNanoDictation
+        case .automatic, .parakeet, .appleSpeech: nil
+        }
+    }
+
     /// Resolves `.automatic` to the highest-quality local engine already installed on this Mac.
     /// Explicit choices are returned verbatim (Invariant #5: no silent fallback on explicit requests).
     public func resolved(

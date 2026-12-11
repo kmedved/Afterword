@@ -224,7 +224,7 @@ private struct MacTranscriptionSettings: View {
                     .foregroundStyle(.secondary)
 
                 Toggle("Live transcription while recording", isOn: $settings.liveTranscriptionWhileRecording)
-                Text("Shows live text on screen while recording on this Mac using Cohere Nano or Parakeet.")
+                Text("Shows live text on screen while recording on this Mac using Cohere 2.0, Cohere Nano, or Parakeet.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

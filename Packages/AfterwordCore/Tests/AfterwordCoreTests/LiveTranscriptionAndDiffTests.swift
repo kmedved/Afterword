@@ -173,6 +173,116 @@ struct LiveTranscriptionSessionTests {
         #expect(LiveTranscriptionSession.joinSegments(["今日は", "いい天気です。"]) == "今日はいい天気です。")
         #expect(LiveTranscriptionSession.joinSegments(["Hello", "world."]) == "Hello world.")
     }
+
+    @Test("MacLiveRecordingModel supports Metal 4 Cohere 2B, guards against Core ML 2B, and respects preferences and locale")
+    func macLiveRecordingModelSelection() {
+        let twoB = CohereModelCatalog.cohere2BID
+        let nano = CohereModelCatalog.cohereNanoID
+        let fsp = ParakeetModelCatalog.fluidSpeechProID
+        let v3 = "parakeet-tdt-v3"
+
+        // Fresh Mac: only Metal 4 Cohere 2B installed -> selects Cohere 2.0 (Live) with 20 s general config.
+        let freshMac = MacLiveRecordingModel.select(
+            preferredEngineID: CohereModelCatalog.engineID,
+            parakeetVariant: fsp,
+            locale: nil,
+            cohereBackends: [twoB: .metal4],
+            parakeetInstalled: false
+        )
+        #expect(freshMac == .cohere2B)
+        #expect(freshMac?.engineID == CohereModelCatalog.engineID)
+        #expect(freshMac?.modelVariant == twoB)
+        #expect(freshMac?.engineLabel == "Cohere 2.0 (Live)")
+        #expect(freshMac?.sessionConfiguration == .general)
+        #expect(freshMac?.sessionConfiguration.maxSegmentSeconds == 20.0)
+        #expect(freshMac?.sessionConfiguration.emitTimingsOnFinalCommit == true)
+        // Model-quality rank matches batch Cohere 2B so hub does not redundantly re-transcribe.
+        #expect(TranscriptModelQuality.rank(engine: CohereModelCatalog.engineID, model: freshMac?.modelVariant) == 2)
+        #expect(!TranscriptModelQuality.isLower(freshMac?.modelVariant, than: twoB, engine: CohereModelCatalog.engineID))
+
+        // Explicit Cohere Nano preference when both Metal 4 2B and Nano are installed.
+        let explicitNano = MacLiveRecordingModel.select(
+            preferredEngineID: CohereModelCatalog.engineID,
+            preferredCohereVariant: nano,
+            parakeetVariant: fsp,
+            locale: nil,
+            cohereBackends: [twoB: .metal4, nano: .metal4],
+            parakeetInstalled: true
+        )
+        #expect(explicitNano == .cohereNano)
+        #expect(explicitNano?.engineLabel == "Cohere 2.0 Nano (Live)")
+        #expect(explicitNano?.sessionConfiguration == .cohereNano)
+        #expect(explicitNano?.sessionConfiguration.maxSegmentSeconds == 15.0)
+
+        // Core ML 2B fallback must never be routed into 0.3 s live partials: falls through to Nano, Parakeet, or nil.
+        let coreML2BWithNano = MacLiveRecordingModel.select(
+            preferredEngineID: CohereModelCatalog.engineID,
+            parakeetVariant: fsp,
+            locale: nil,
+            cohereBackends: [twoB: .coreML, nano: .coreML],
+            parakeetInstalled: true
+        )
+        #expect(coreML2BWithNano == .cohereNano)
+
+        let coreML2BWithParakeet = MacLiveRecordingModel.select(
+            preferredEngineID: CohereModelCatalog.engineID,
+            parakeetVariant: fsp,
+            locale: nil,
+            cohereBackends: [twoB: .coreML],
+            parakeetInstalled: true
+        )
+        #expect(coreML2BWithParakeet == .parakeet(variant: fsp))
+        #expect(coreML2BWithParakeet?.sessionConfiguration == .general)
+
+        let coreML2BOnly = MacLiveRecordingModel.select(
+            preferredEngineID: CohereModelCatalog.engineID,
+            parakeetVariant: fsp,
+            locale: nil,
+            cohereBackends: [twoB: .coreML],
+            parakeetInstalled: false
+        )
+        #expect(coreML2BOnly == nil)
+
+        // Explicit Parakeet preference wins over Metal 4 2B when Parakeet supports the locale.
+        let explicitParakeet = MacLiveRecordingModel.select(
+            preferredEngineID: ParakeetModelCatalog.engineID,
+            parakeetVariant: fsp,
+            locale: Locale(identifier: "en_US"),
+            cohereBackends: [twoB: .metal4, nano: .metal4],
+            parakeetInstalled: true
+        )
+        #expect(explicitParakeet == .parakeet(variant: fsp))
+
+        // Non-live default engine (Whisper) falls back to best fast installed model: Metal 4 2B first.
+        let whisperFallback = MacLiveRecordingModel.select(
+            preferredEngineID: WhisperModelCatalog.engineID,
+            parakeetVariant: fsp,
+            locale: nil,
+            cohereBackends: [twoB: .metal4],
+            parakeetInstalled: true
+        )
+        #expect(whisperFallback == .cohere2B)
+
+        // Locale gating: Swedish (not in Cohere's 14 languages) falls back to Parakeet v3;
+        // Japanese (not in Parakeet) falls back to Metal 4 Cohere 2B.
+        let swedish = MacLiveRecordingModel.select(
+            preferredEngineID: CohereModelCatalog.engineID,
+            parakeetVariant: v3,
+            locale: Locale(identifier: "sv_SE"),
+            cohereBackends: [twoB: .metal4, nano: .metal4],
+            parakeetInstalled: true
+        )
+        #expect(swedish == .parakeet(variant: v3))
+
+        let japanese = MacLiveRecordingModel.select(
+            preferredEngineID: ParakeetModelCatalog.engineID,
+            parakeetVariant: fsp,
+            locale: Locale(identifier: "ja_JP"),
+            cohereBackends: [twoB: .metal4],
+            parakeetInstalled: true
+        )
+        #expect(japanese == .cohere2B)
+    }
 }
 
 @Suite("Word-Level Multi-Engine Transcript Diff")

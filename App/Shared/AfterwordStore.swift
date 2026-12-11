@@ -754,6 +754,7 @@ final class AfterwordStore: ObservableObject {
         if settings.liveTranscriptionWhileRecording, let liveTranscriber = liveRecordingTranscriber {
             capture.livePCMObserver = liveTranscriber.startIfAvailable(
                 preferredEngineID: resolvedDefaultEngineID,
+                cohereVariant: settings.effectiveCohereModelVariant,
                 parakeetVariant: settings.effectiveParakeetModelVariant,
                 locale: settings.effectiveLocale
             )

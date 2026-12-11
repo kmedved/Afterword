@@ -299,9 +299,7 @@ actor MacDictationTranscriber {
                     }
                 }
             }
-            let liveConfig: LiveTranscriptionSession.Configuration = (engine == .cohere2B)
-                ? .cohere2BDictation
-                : .cohereNanoDictation
+            let liveConfig = activeEngine.cohereLiveDictationConfiguration ?? .cohereNanoDictation
             return MacLiveCohereDictationSession(
                 variant: variant,
                 configuration: liveConfig,

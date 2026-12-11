@@ -6,11 +6,11 @@ import os
 /// Opt-in live transcription while recording on Mac.
 ///
 /// Runs `LiveTranscriptionSession` in parallel with `AudioCaptureService`'s crash-safe ADTS `.aac`
-/// writer (never touching the archive). Prefers `Cohere 2.0 Nano` (with its `15.0 s` live window
-/// cap keeping every pass inside the fast 5 s / 15 s ANE shapes) when installed and selected, or
-/// falls back to the selected installed Parakeet ANE model (`20.0 s` cap). If neither is installed
-/// on disk, stays idle with a non-blocking status notice and lets normal post-recording
-/// transcription run.
+/// writer (never touching the archive). Supports Metal 4 `Cohere 2.0 (2B)` (`20.0 s` cap),
+/// `Cohere 2.0 Nano` (`15.0 s` cap keeping Core ML inside its fast 5 s / 15 s ANE shapes), and
+/// installed Parakeet ANE models (`20.0 s` cap), while skipping slow 8-bit Core ML 2B fallback for
+/// live `0.3 s` partials. If no fast local live model is installed on disk, stays idle with a
+/// non-blocking status notice and lets normal post-recording transcription run.
 @MainActor
 final class MacLiveRecordingTranscriber: ObservableObject {
     @Published private(set) var isActive = false
@@ -45,25 +45,35 @@ final class MacLiveRecordingTranscriber: ObservableObject {
     /// `AudioCaptureService.livePCMObserver`, or `nil` if no fast local live model is installed.
     func startIfAvailable(
         preferredEngineID: String,
+        cohereVariant: String = CohereModelCatalog.recommendedMacDefault,
         parakeetVariant: String,
         locale: Locale?
     ) -> (@Sendable ([Float]) -> Void)? {
         cancel()
 
-        // Pick an installed fast ANE model without downloading mid-recording.
-        let useCohereNano: Bool
-        if preferredEngineID == CohereModelCatalog.engineID,
-           cohereStore.isInstalled(variant: CohereModelCatalog.cohereNanoID),
-           CohereModelCatalog.supportsLocale(locale) {
-            useCohereNano = true
-        } else if parakeetStore.isInstalledForDictation(variant: parakeetVariant),
-                  ParakeetModelCatalog.supportsLocale(locale, for: parakeetVariant) {
-            useCohereNano = false
-        } else if cohereStore.isInstalled(variant: CohereModelCatalog.cohereNanoID),
-                  CohereModelCatalog.supportsLocale(locale) {
-            useCohereNano = true
-        } else {
-            statusNote = "Download Cohere 2.0 Nano or a Parakeet model in Settings → Transcription for live preview."
+        // Pick an installed fast local model without downloading mid-recording.
+        var cohereBackends: [String: CohereRuntimeBackend] = [:]
+        if let twoBBackend = cohereStore.installedBackend(for: CohereModelCatalog.cohere2BID) {
+            cohereBackends[CohereModelCatalog.cohere2BID] = twoBBackend
+        }
+        if let nanoBackend = cohereStore.installedBackend(for: CohereModelCatalog.cohereNanoID) {
+            cohereBackends[CohereModelCatalog.cohereNanoID] = nanoBackend
+        }
+        let parakeetInstalled = parakeetStore.isInstalledForDictation(variant: parakeetVariant)
+
+        guard let selected = MacLiveRecordingModel.select(
+            preferredEngineID: preferredEngineID,
+            preferredCohereVariant: cohereVariant,
+            parakeetVariant: parakeetVariant,
+            locale: locale,
+            cohereBackends: cohereBackends,
+            parakeetInstalled: parakeetInstalled
+        ) else {
+            if cohereBackends[CohereModelCatalog.cohere2BID] == .coreML {
+                statusNote = "Live preview requires Cohere 2.0 (Metal 4), Cohere 2.0 Nano, or a Parakeet model in Settings → Transcription."
+            } else {
+                statusNote = "Download Cohere 2.0, Cohere 2.0 Nano, or a Parakeet model in Settings → Transcription for live preview."
+            }
             return nil
         }
 
@@ -72,17 +82,17 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         committedText = ""
         partialText = ""
         activeLocale = locale
+        activeEngineID = selected.engineID
+        activeModelVariant = selected.modelVariant
+        engineLabel = selected.engineLabel
 
-        let config: LiveTranscriptionSession.Configuration
+        let config = selected.sessionConfiguration
         let decoder: LiveTranscriptionSession.Decoder
 
-        if useCohereNano {
+        switch selected {
+        case .cohere2B, .cohereNano:
             let store = cohereStore
-            let variant = CohereModelCatalog.cohereNanoID
-            activeEngineID = CohereModelCatalog.engineID
-            activeModelVariant = variant
-            engineLabel = "Cohere 2.0 Nano (Live)"
-            config = .cohereNano
+            let variant = selected.modelVariant
             decoder = { samples, includeTiming in
                 let result = try await store.transcribeDictationWindow(
                     samples: samples,
@@ -92,13 +102,8 @@ final class MacLiveRecordingTranscriber: ObservableObject {
                 )
                 return LiveTranscriptionDecodeResult(text: result.text, words: result.words)
             }
-        } else {
+        case .parakeet(let variant):
             let store = parakeetStore
-            let variant = parakeetVariant
-            activeEngineID = ParakeetModelCatalog.engineID
-            activeModelVariant = variant
-            engineLabel = "\(ParakeetModelCatalog.shortName(for: variant)) (Live)"
-            config = .general
             decoder = { samples, includeTiming in
                 if includeTiming {
                     let decoded = try await store.transcribeDictationSamplesWithTimings(

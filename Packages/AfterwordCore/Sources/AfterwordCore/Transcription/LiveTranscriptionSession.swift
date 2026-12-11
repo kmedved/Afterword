@@ -99,7 +99,7 @@ public actor LiveTranscriptionSession {
         public static let cohereNanoDictation = Configuration(maxSegmentSeconds: 15.0, emitTimingsOnFinalCommit: false)
         /// Tuned for Cohere Transcribe 2 (2B) push-to-talk dictation on Metal 4 GPU.
         public static let cohere2BDictation = Configuration(maxSegmentSeconds: 20.0, emitTimingsOnFinalCommit: false)
-        /// Tuned for Fluid Speech Pro / Parakeet and general engines.
+        /// Tuned for Fluid Speech Pro / Parakeet, Metal 4 Cohere Transcribe 2 (2B), and general engines.
         public static let general = Configuration(maxSegmentSeconds: 20.0, emitTimingsOnFinalCommit: true)
     }
 
@@ -476,6 +476,89 @@ public actor LiveTranscriptionSession {
             return true
         default:
             return false
+        }
+    }
+}
+
+/// Pure model-selection decision for Mac live recording transcription.
+///
+/// Picks an already-installed fast local engine without downloading mid-recording:
+/// Metal 4 `Cohere 2.0 (2B)` (`20.0 s` cap), `Cohere 2.0 Nano` (`15.0 s` cap), or Parakeet
+/// (`20.0 s` cap). Slow 8-bit Core ML 2B fallback is intentionally skipped for `0.3 s` live partials.
+public enum MacLiveRecordingModel: Equatable, Sendable {
+    case cohere2B
+    case cohereNano
+    case parakeet(variant: String)
+
+    public var engineID: String {
+        switch self {
+        case .cohere2B, .cohereNano: CohereModelCatalog.engineID
+        case .parakeet: ParakeetModelCatalog.engineID
+        }
+    }
+
+    public var modelVariant: String {
+        switch self {
+        case .cohere2B: CohereModelCatalog.cohere2BID
+        case .cohereNano: CohereModelCatalog.cohereNanoID
+        case .parakeet(let variant): variant
+        }
+    }
+
+    public var engineLabel: String {
+        switch self {
+        case .cohere2B: "Cohere 2.0 (Live)"
+        case .cohereNano: "Cohere 2.0 Nano (Live)"
+        case .parakeet(let variant): "\(ParakeetModelCatalog.shortName(for: variant)) (Live)"
+        }
+    }
+
+    public var sessionConfiguration: LiveTranscriptionSession.Configuration {
+        switch self {
+        case .cohere2B, .parakeet: .general
+        case .cohereNano: .cohereNano
+        }
+    }
+
+    /// Selects the best already-installed fast local model for Mac live recording, or `nil` when
+    /// none is installed for the requested locale.
+    public static func select(
+        preferredEngineID: String,
+        preferredCohereVariant: String = CohereModelCatalog.recommendedMacDefault,
+        parakeetVariant: String,
+        locale: Locale?,
+        cohereBackends: [String: CohereRuntimeBackend],
+        parakeetInstalled: Bool
+    ) -> MacLiveRecordingModel? {
+        let cohereLocaleOK = CohereModelCatalog.supportsLocale(locale)
+        let canUseCohere2B = cohereLocaleOK && cohereBackends[CohereModelCatalog.cohere2BID] == .metal4
+        let canUseCohereNano = cohereLocaleOK && cohereBackends[CohereModelCatalog.cohereNanoID] != nil
+        let canUseParakeet = parakeetInstalled && ParakeetModelCatalog.supportsLocale(locale, for: parakeetVariant)
+
+        let preferredCohere: MacLiveRecordingModel? = {
+            if preferredCohereVariant == CohereModelCatalog.cohereNanoID {
+                if canUseCohereNano { return .cohereNano }
+                if canUseCohere2B { return .cohere2B }
+                return nil
+            } else {
+                if canUseCohere2B { return .cohere2B }
+                if canUseCohereNano { return .cohereNano }
+                return nil
+            }
+        }()
+
+        switch preferredEngineID {
+        case CohereModelCatalog.engineID:
+            if let preferredCohere { return preferredCohere }
+            if canUseParakeet { return .parakeet(variant: parakeetVariant) }
+            return nil
+        case ParakeetModelCatalog.engineID:
+            if canUseParakeet { return .parakeet(variant: parakeetVariant) }
+            return preferredCohere
+        default:
+            if let preferredCohere { return preferredCohere }
+            if canUseParakeet { return .parakeet(variant: parakeetVariant) }
+            return nil
         }
     }
 }
