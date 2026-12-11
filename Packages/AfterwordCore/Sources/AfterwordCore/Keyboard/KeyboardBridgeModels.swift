@@ -437,20 +437,21 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public var autoCapitalization: Bool
     public var formatting: DictationFormatter.Options
     public var vocabulary: DictationVocabulary
-    /// Optional cleanup tier for keyboard dictation. On iOS 26+, `.foundationModels` and
-    /// `.automatic` run out-of-process Apple Foundation Models directly in the keyboard extension
-    /// (zero weights in-process) and in the warm session; `.anthropicCloud` runs opt-in text-only
-    /// BYOK cloud cleanup (`hostCloudModel`, defaulting to `gemini-3.5-flash-lite`) directly in
-    /// both the keyboard (when Full Access is enabled) and the warm session via the shared
-    /// Keychain access group, falling back deterministically to Rules Only if offline or unkeyed.
-    /// Unknown or missing values decode as `.rulesOnly`.
+    /// Optional cleanup tier for keyboard dictation. Defaults to `.localTagger` (Fast Local, ~21 ms
+    /// on 8 GB+ iPhones, zero network, falling back to Rules Only until downloaded or on <8 GB iPhones).
+    /// On iOS 26+, `.foundationModels` and `.automatic` run out-of-process Apple Foundation Models
+    /// directly in the keyboard extension (zero weights in-process) and in the warm session;
+    /// `.anthropicCloud` runs opt-in text-only BYOK cloud cleanup (`hostCloudModel`, defaulting to
+    /// `gemini-3.5-flash-lite`) directly in both the keyboard (when Full Access is enabled) and the
+    /// warm session via the shared Keychain access group, falling back deterministically to Rules
+    /// Only if offline or unkeyed. Unknown or missing values decode as `.localTagger`.
     public var hostCleanupTier: DictationCleanupTier
     /// Selected BYOK cloud model for keyboard & warm-session cleanup when `hostCleanupTier == .anthropicCloud`.
     /// Unknown or missing values decode as `.gemini35FlashLite`.
     public var hostCloudModel: DictationCloudModel
 
     public init(
-        style: DictationStyle = .polished,
+        style: DictationStyle = .clean,
         captureMode: KeyboardCaptureMode = .automatic,
         warmDuration: WarmSessionDuration = .fifteenMinutes,
         warmEngine: WarmSessionEngine = CohereNanoKeyboardPolicy.recommendedEngine(),
@@ -461,7 +462,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         autoCapitalization: Bool = true,
         formatting: DictationFormatter.Options = .standard,
         vocabulary: DictationVocabulary = DictationVocabulary(),
-        hostCleanupTier: DictationCleanupTier = .rulesOnly,
+        hostCleanupTier: DictationCleanupTier = .localTagger,
         hostCloudModel: DictationCloudModel = .gemini35FlashLite
     ) {
         self.style = style

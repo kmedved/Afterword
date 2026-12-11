@@ -31,7 +31,7 @@ public struct ParakeetModelPreset: Codable, Sendable, Equatable, Hashable, Ident
 public enum ParakeetModelCatalog {
     public static let engineID = "parakeet"
     public static let fluidSpeechProID = "fluid-speech-pro"
-    public static let recommendedMacDefault = "parakeet-tdt-v3"
+    public static let recommendedMacDefault = fluidSpeechProID
     public static let recommendedCompactDefault = "parakeet-redux"
     /// The iPhone keyboard's model: English-only V2, which upstream measured inside a keyboard
     /// extension on a physical iPhone 17 Pro (anomalyco/hex).
@@ -50,7 +50,7 @@ public enum ParakeetModelCatalog {
             shortName: "Fluid Pro",
             approximateSize: "~650 MB",
             isMultilingual: true,
-            summary: "Highest-accuracy open model under 1B (CC BY 4.0) — 25 European languages on the Neural Engine."
+            summary: "Recommended on Mac — highest-accuracy open model under 1B (CC BY 4.0) across 25 European languages on the Neural Engine."
         ),
         ParakeetModelPreset(
             id: "parakeet-tdt-v3",
@@ -58,7 +58,7 @@ public enum ParakeetModelCatalog {
             shortName: "TDT v3",
             approximateSize: "~650 MB",
             isMultilingual: true,
-            summary: "Recommended on Mac — blazing Apple Neural Engine speed across 25 European languages."
+            summary: "Blazing Apple Neural Engine speed across 25 European languages."
         ),
         ParakeetModelPreset(
             id: "parakeet-ultra",

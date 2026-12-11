@@ -146,8 +146,9 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     public var pinnedProjectPaths: [String] = []
     /// Run FluidAudio CTC vocabulary boosting on Parakeet dictation when the CTC model is installed.
     public var vocabularyBoostingEnabled: Bool = false
-    /// Cleanup tier between the deterministic formatter and insertion (default: rules-only on-device).
-    public var cleanupTier: DictationCleanupTier = .rulesOnly
+    /// Cleanup tier between the deterministic formatter and insertion (default: Fast Local on-device
+    /// tagger in chat/mail/notes only, falling back gracefully to Rules Only until downloaded).
+    public var cleanupTier: DictationCleanupTier = .localTagger
     /// Cloud / local-LLM cleanup settings (API key stays in macOS Keychain, never here).
     public var cloudCleanup: DictationCloudCleanupConfig = DictationCloudCleanupConfig()
     /// User-defined reusable dictation modes.

@@ -604,7 +604,7 @@ final class DictationStyleMenuView: UIView {
     enum Page { case styles }
 
     var palette = FullKeyboardPalette(isDark: false) { didSet { rebuild() } }
-    var style: DictationStyle = .polished { didSet { rebuild() } }
+    var style: DictationStyle = .clean { didSet { rebuild() } }
     var onStyle: ((DictationStyle) -> Void)?
     /// The last row, Open Afterword: shown while set.
     var onOpenApp: (() -> Void)? { didSet { if (onOpenApp == nil) != (oldValue == nil) { rebuild() } } }

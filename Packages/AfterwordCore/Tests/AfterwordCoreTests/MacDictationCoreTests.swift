@@ -245,7 +245,12 @@ struct MacDictationPreferencesTests {
         #expect(claude.options.endsWithPeriod == false)
         #expect(!claude.flattensNewlines)
 
-        #expect(preferences.resolvedProfile(forBundleID: "com.apple.mail").style == .polished)
+        for mailBundle in [
+            "com.apple.mail", "com.microsoft.Outlook",
+            "com.readdle.SparkDesktop", "com.superhuman.Superhuman", "com.mimestream.Mimestream",
+        ] {
+            #expect(preferences.resolvedProfile(forBundleID: mailBundle).style == .polished, "\(mailBundle)")
+        }
 
         let unknown = preferences.resolvedProfile(forBundleID: "com.example.unknown")
         #expect(unknown == .init(style: .notes, options: preferences.formatterOptions, flattensNewlines: false))

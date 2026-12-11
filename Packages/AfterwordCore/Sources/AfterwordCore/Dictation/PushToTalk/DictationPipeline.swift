@@ -128,6 +128,9 @@ public struct DictationAppProfiles: Codable, Equatable, Sendable {
         // Mail
         "com.apple.mail": .mail,
         "com.microsoft.Outlook": .mail,
+        "com.readdle.SparkDesktop": .mail,
+        "com.superhuman.Superhuman": .mail,
+        "com.mimestream.Mimestream": .mail,
     ]
 
     /// Known remote-desktop viewer apps whose remote window content is opaque (could be T3 Code

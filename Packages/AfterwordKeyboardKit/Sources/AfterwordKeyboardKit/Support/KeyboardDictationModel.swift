@@ -56,7 +56,7 @@ public final class KeyboardDictationModel: ObservableObject {
     @Published public var hasFullAccess = true
     @Published public var needsGlobeKey = true
     @Published public var stagePhase: StagePhase = .idle
-    @Published public var style: DictationStyle = .polished
+    @Published public var style: DictationStyle = .clean
     /// A warm session in Afterword is live: the Dictate key shows its teal core.
     @Published public var isWarmAvailable = false
     /// In-keyboard dictation can take a tap now (iOS 26+, Automatic capture mode).

@@ -1,13 +1,28 @@
+import AfterwordCore
 import Foundation
 
-/// Settings › Keyboard › Live preview while dictating: off by default. Stored in the App Group,
-/// where the keyboard reads it as each dictation starts.
+/// Settings › Keyboard › Live preview while dictating: on by default on 8 GB+ iPhones (where
+/// `KeyboardLivePreviewPolicy` still gates on Apple Speech being installed and >= 96 MB free
+/// headroom), off on 6 GB iPhones. Stored in the App Group, where the keyboard reads it as each
+/// dictation starts.
 @MainActor
 public enum KeyboardLivePreviewSetting {
     public static let key = "dictation.livePreview"
 
+    public static func defaultValue(
+        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Bool {
+        CohereNanoKeyboardPolicy.isEligible(physicalMemory: physicalMemory)
+    }
+
     public static var isEnabled: Bool {
-        get { KeyboardKitStorage.defaults?.bool(forKey: key) ?? false }
+        get {
+            guard let defaults = KeyboardKitStorage.defaults,
+                  defaults.object(forKey: key) != nil else {
+                return defaultValue()
+            }
+            return defaults.bool(forKey: key)
+        }
         set { KeyboardKitStorage.defaults?.set(newValue, forKey: key) }
     }
 }

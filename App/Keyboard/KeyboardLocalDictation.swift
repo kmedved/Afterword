@@ -94,7 +94,7 @@ final class KeyboardLocalDictation {
     private var capture: KeyboardWebCapture?
     private var pcm: KeyboardPCMFile?
     private var isCommitted = false
-    private var style: DictationStyle = .polished
+    private var style: DictationStyle = .clean
     private var isSearchOrURLField = false
     private var fieldTraits: String?
     private var stopFallback: DispatchWorkItem?

@@ -133,7 +133,8 @@ struct TranscriptionEngineTests {
     @Test("ParakeetModelCatalog exposes recommended Mac and compact iPhone presets and validates language support")
     func parakeetCatalogHelpers() {
         #expect(ParakeetModelCatalog.engineID == "parakeet")
-        #expect(ParakeetModelCatalog.preset(for: ParakeetModelCatalog.recommendedMacDefault)?.displayName == "Parakeet TDT v3 (Multilingual)")
+        #expect(ParakeetModelCatalog.recommendedMacDefault == ParakeetModelCatalog.fluidSpeechProID)
+        #expect(ParakeetModelCatalog.preset(for: ParakeetModelCatalog.recommendedMacDefault)?.displayName == "Fluid Speech Pro (Multilingual)")
         #expect(ParakeetModelCatalog.preset(for: ParakeetModelCatalog.recommendedCompactDefault)?.displayName == "Parakeet Redux (Compact)")
         #expect(ParakeetModelCatalog.shortName(for: "parakeet-redux") == "Redux")
         #expect(ParakeetModelCatalog.presets.count == 5)

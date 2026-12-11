@@ -176,10 +176,10 @@ struct Phase4CleanupTests {
         #expect(resolved.options.codeSymbols == true)
         #expect(resolved.options.endsWithPeriod == false)
 
-        // Unknown cleanupTier in persisted JSON falls back safely to .rulesOnly without losing other keys.
+        // Unknown cleanupTier in persisted JSON falls back safely to the default (.localTagger) without losing other keys.
         let badJSON = #"{"cleanupTier":"future_tier","editModeEnabled":false}"#.data(using: .utf8)!
         let decoded = try JSONDecoder().decode(MacDictationPreferences.self, from: badJSON)
-        #expect(decoded.cleanupTier == .rulesOnly)
+        #expect(decoded.cleanupTier == .localTagger)
         #expect(decoded.editModeEnabled == false)
     }
 
@@ -287,7 +287,7 @@ struct Phase4CleanupTests {
         let decoded = try JSONDecoder().decode(MacDictationPreferences.self, from: JSONEncoder().encode(saved))
         #expect(decoded.cleanupTier == .localTagger)
         let future = try JSONDecoder().decode(MacDictationPreferences.self, from: Data(#"{"cleanupTier":"someFutureTier"}"#.utf8))
-        #expect(future.cleanupTier == .rulesOnly)
+        #expect(future.cleanupTier == .localTagger)
         let keyboard = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"hostCleanupTier":"localTagger"}"#.utf8))
         #expect(keyboard.hostCleanupTier == .localTagger)
         #expect(DictationCleanupTier.localTagger.usesLocalTagger)

@@ -351,6 +351,12 @@ final class AfterwordTypingFixesTests: XCTestCase {
             "Ready · Open keyboard to load"
         )
     }
+
+    func testOutOfBoxKeyboardLivePreviewAndStyleDefaults() {
+        XCTAssertEqual(KeyboardDictationModel().style, .clean)
+        XCTAssertTrue(KeyboardLivePreviewSetting.defaultValue(physicalMemory: 8_000_000_000))
+        XCTAssertFalse(KeyboardLivePreviewSetting.defaultValue(physicalMemory: 6_000_000_000))
+    }
 }
 
 @MainActor

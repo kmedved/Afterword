@@ -1193,10 +1193,10 @@ enum PhoneDictationCleanup {
     static var tier: DictationCleanupTier {
         get {
             let stored = UserDefaults.standard.string(forKey: tierKey).flatMap(DictationCleanupTier.init(rawValue:))
-            return stored.flatMap { supportedTiers.contains($0) ? $0 : nil } ?? .rulesOnly
+            return stored.flatMap { supportedTiers.contains($0) ? $0 : nil } ?? .localTagger
         }
         set {
-            UserDefaults.standard.set(supportedTiers.contains(newValue) ? newValue.rawValue : DictationCleanupTier.rulesOnly.rawValue, forKey: tierKey)
+            UserDefaults.standard.set(supportedTiers.contains(newValue) ? newValue.rawValue : DictationCleanupTier.localTagger.rawValue, forKey: tierKey)
         }
     }
 

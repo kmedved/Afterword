@@ -2,10 +2,11 @@ import Foundation
 
 /// Which cleanup tier runs between the deterministic formatter and insertion.
 ///
-/// Always defaults to `.rulesOnly` (zero latency overhead). On-device tiers never touch the network.
-/// `.anthropicCloud` is strictly opt-in, sends **text only** (audio NEVER leaves the device), honors
-/// the password-manager deny-list, and falls back gracefully to the on-device formatter on timeout,
-/// network error, or refusal.
+/// Defaults to `.localTagger` (Fast Local on-device ~3 ms tagger in chat/mail/notes only, falling
+/// back seamlessly to `.rulesOnly` until downloaded or in coding/terminal/literal fields). On-device
+/// tiers never touch the network. `.anthropicCloud` is strictly opt-in, sends **text only** (audio
+/// NEVER leaves the device), honors the password-manager deny-list, and falls back gracefully to
+/// the on-device formatter on timeout, network error, or refusal.
 public enum DictationCleanupTier: String, Codable, CaseIterable, Sendable, Identifiable {
     case rulesOnly
     /// Hex's on-device `CleanupTaggerV3.1` (`CleanupTagger`): fillers, stutters and simple

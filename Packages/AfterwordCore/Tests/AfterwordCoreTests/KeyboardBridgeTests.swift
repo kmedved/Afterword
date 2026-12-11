@@ -907,10 +907,11 @@ struct KeyboardBridgeHardeningTests {
         #expect(bridge.lastDictationStatus == nil)
     }
 
-    @Test("Host cleanup tier defaults to rules-only, round-trips, and decodes tolerantly")
+    @Test("Host cleanup tier defaults to Fast Local, style defaults to Clean, and decodes tolerantly")
     func hostCleanupTier() throws {
-        #expect(KeyboardPreferences().hostCleanupTier == .rulesOnly)
-        #expect(KeyboardPreferences.default.hostCleanupTier == .rulesOnly)
+        #expect(KeyboardPreferences().style == .clean)
+        #expect(KeyboardPreferences().hostCleanupTier == .localTagger)
+        #expect(KeyboardPreferences.default.hostCleanupTier == .localTagger)
         var preferences = KeyboardPreferences(style: .casual, hostCleanupTier: .foundationModels)
         #expect(preferences.hostCleanupTier == .foundationModels)
         preferences.hostCleanupTier = .anthropicCloud
@@ -918,13 +919,14 @@ struct KeyboardBridgeHardeningTests {
         #expect(decoded == preferences)
 
         let missing = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"style":"casual"}"#.utf8))
-        #expect(missing.hostCleanupTier == .rulesOnly)
+        #expect(missing.hostCleanupTier == .localTagger)
         let unknown = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"hostCleanupTier":"future_tier","haptics":false}"#.utf8))
-        #expect(unknown.hostCleanupTier == .rulesOnly)
+        #expect(unknown.hostCleanupTier == .localTagger)
         #expect(unknown.haptics == false)
 
         let object = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(KeyboardPreferences())) as? [String: Any])
-        #expect(object["hostCleanupTier"] as? String == "rulesOnly")
+        #expect(object["hostCleanupTier"] as? String == "localTagger")
+        #expect(object["style"] as? String == "clean")
 
         // Bridge updates keep it.
         let (bridge, directory) = try makeBridge()

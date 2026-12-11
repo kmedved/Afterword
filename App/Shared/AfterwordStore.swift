@@ -1,8 +1,10 @@
 import AfterwordCore
 import Combine
 import Foundation
-#if os(iOS)
+#if !os(watchOS)
 import Network
+#endif
+#if os(iOS)
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -80,6 +82,9 @@ final class AfterwordStore: ObservableObject {
     #if os(iOS)
     /// Keyboard models this launch already tried to download on its own (`ensureKeyboardModel`).
     private var keyboardModelAutoDownloads: Set<String> = []
+    #elseif os(macOS)
+    /// Default Mac models this launch already tried to download on its own (`ensureMacDefaultModels`).
+    private var macModelAutoDownloads: Set<String> = []
     #endif
     #if !os(watchOS)
     /// One download per recording; later callers await the same task instead of being dropped.
@@ -570,7 +575,9 @@ final class AfterwordStore: ObservableObject {
             }
             #endif
         }
-        #if os(iOS)
+        #if os(macOS)
+        await ensureMacDefaultModels()
+        #elseif os(iOS)
         await ingestSharedInboxIfNeeded()
         await enforcePhoneAudioCacheLimit()
         await refreshLibrary()
@@ -610,37 +617,97 @@ final class AfterwordStore: ObservableObject {
         #endif
         #if os(iOS)
         await ensureKeyboardModel()
+        #elseif os(macOS)
+        await ensureMacDefaultModels()
         #endif
     }
 
+    #if os(macOS)
+    /// On a fresh Mac with an unmetered connection, automatically fetches:
+    /// 1. Fast Local (`CleanupTaggerV3.1`, ~30 MB) when `cleanupTier == .localTagger` and missing.
+    /// 2. `Cohere 2.0 (2B)` when no local speech model is installed yet, automatic engine selection
+    ///    is active, and at least 10 GB of disk space is available—so day-1 Mac dictation gets
+    ///    Cohere 2B instead of silently staying on Apple Speech.
+    /// Runs at most once per launch per model and never in demo mode or CLI verifiers.
+    func ensureMacDefaultModels() async {
+        guard !Self.isDemoMode, let coordinator = transcription else { return }
+        let wantsTagger = dictation?.preferences.cleanupTier == .localTagger
+            && MacCleanupTaggerService.shared.status == .notInstalled
+            && !macModelAutoDownloads.contains("cleanup-tagger")
+        let noLocalASRInstalled = coordinator.installedCohereVariants.isEmpty
+            && coordinator.installedParakeetVariants.isEmpty
+            && coordinator.installedWhisperVariants.isEmpty
+        let usesAutomaticEngine = (dictation?.preferences.engine == .automatic)
+            || settings.defaultEngineID == AfterwordSettings.automaticEngineID
+        let wantsCohere2B = noLocalASRInstalled
+            && usesAutomaticEngine
+            && !macModelAutoDownloads.contains(CohereModelCatalog.cohere2BID)
+            && Self.hasFreeDiskSpace(atLeastBytes: 10_000_000_000, at: rootURL)
+        guard wantsTagger || wantsCohere2B else { return }
+        guard await NetworkConditions.isUnmetered() else { return }
+        if wantsTagger {
+            macModelAutoDownloads.insert("cleanup-tagger")
+            log.info("Downloading Fast Local cleanup model on an unmetered network")
+            MacCleanupTaggerService.shared.install()
+        }
+        if wantsCohere2B {
+            macModelAutoDownloads.insert(CohereModelCatalog.cohere2BID)
+            log.info("Downloading default Cohere 2.0 (2B) model for fresh Mac on an unmetered network")
+            await coordinator.downloadCohereModel(variant: CohereModelCatalog.cohere2BID)
+        }
+    }
+
+    private static func hasFreeDiskSpace(atLeastBytes minimum: Int64, at url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+              let available = values.volumeAvailableCapacityForImportantUsage else {
+            return false
+        }
+        return available >= minimum
+    }
+    #endif
+
     #if os(iOS)
-    /// Downloads the model keyboard dictation's engine needs (the keyboard's Parakeet model, or
-    /// Cohere Nano on an iPhone that offers it) when it's missing and the network is Wi-Fi or
-    /// another unmetered connection, once per launch per model, so the keyboard dictates with it
-    /// without anyone tapping Download. Never on cellular or Low Data Mode; Settings › Keyboard
-    /// still has the button.
+    /// Downloads the models keyboard dictation needs (Cohere Nano / Parakeet V2, plus the 30 MB
+    /// Fast Local cleanup tagger when selected) when missing and the network is Wi-Fi or another
+    /// unmetered connection, once per launch per model, so the keyboard dictates with them without
+    /// anyone tapping Download. Never on cellular or Low Data Mode; Settings › Keyboard still has
+    /// the buttons.
     func ensureKeyboardModel() async {
         guard !Self.isDemoMode, let coordinator = transcription,
               let preferences = (dictationSession?.bridge ?? KeyboardBridge.shared())?.preferences else { return }
-        let model: String
+        var speechModel: String?
         switch preferences.warmEngine {
         case .appleSpeech:
-            return
+            break
         case .parakeet:
-            model = preferences.parakeetVariant
-            guard !coordinator.installedParakeetVariants.contains(model) else { return }
+            let variant = preferences.parakeetVariant
+            if !coordinator.installedParakeetVariants.contains(variant), !keyboardModelAutoDownloads.contains(variant) {
+                speechModel = variant
+            }
         case .cohereNano:
-            model = WarmSessionEngine.cohereNano.rawValue
-            guard CohereNanoKeyboardPolicy.isEligible(),
-                  !CohereNanoModelStore.isInstalled() else { return }
+            let id = WarmSessionEngine.cohereNano.rawValue
+            if CohereNanoKeyboardPolicy.isEligible(), !CohereNanoModelStore.isInstalled(), !keyboardModelAutoDownloads.contains(id) {
+                speechModel = id
+            }
         }
-        guard !keyboardModelAutoDownloads.contains(model), await NetworkConditions.isUnmetered() else { return }
-        keyboardModelAutoDownloads.insert(model)
-        log.info("Downloading the keyboard's \(model) model on an unmetered network")
-        if preferences.warmEngine == .cohereNano {
-            await coordinator.downloadCohereNanoModel()
-        } else {
-            await coordinator.downloadParakeetModel(variant: model)
+        let wantsTagger = preferences.hostCleanupTier == .localTagger
+            && PhoneCleanupTaggerInstaller.shared.status == .notInstalled
+            && !keyboardModelAutoDownloads.contains("cleanup-tagger")
+        guard speechModel != nil || wantsTagger else { return }
+        guard await NetworkConditions.isUnmetered() else { return }
+        if wantsTagger {
+            keyboardModelAutoDownloads.insert("cleanup-tagger")
+            log.info("Downloading Fast Local cleanup model on an unmetered network")
+            PhoneCleanupTaggerInstaller.shared.install()
+        }
+        if let model = speechModel {
+            keyboardModelAutoDownloads.insert(model)
+            log.info("Downloading the keyboard's \(model) model on an unmetered network")
+            if preferences.warmEngine == .cohereNano {
+                await coordinator.downloadCohereNanoModel()
+            } else {
+                await coordinator.downloadParakeetModel(variant: model)
+            }
         }
     }
     #endif
@@ -1433,7 +1500,7 @@ final class AfterwordStore: ObservableObject {
     }
 }
 
-#if os(iOS)
+#if !os(watchOS)
 /// Whether the current network is one to download large models on.
 private enum NetworkConditions {
     /// Satisfied, not expensive (cellular or a personal hotspot), and not constrained (Low Data
