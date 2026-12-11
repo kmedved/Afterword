@@ -1,36 +1,43 @@
 # Afterword
 
-Personal self-contained audio recorder and local on-device transcription suite for Apple Watch, iPhone, and Mac — built with native **Apple Speech (`SpeechTranscriber`)**, embedded Apple Neural Engine **NVIDIA Parakeet TDT (`FluidAudio`)**, embedded CoreML **Whisper (`WhisperKit`)**, built-in **Background Noise Cleaner (`LocalVQE`)**, and built-in **On-Device Speaker Identification (`OfflineDiarizerManager`)**, with zero external app dependencies.
+Personal self-contained audio recorder, local on-device transcription suite, and system-wide dictation app for Apple Watch, iPhone, and Mac — built with native **Apple Speech (`SpeechTranscriber`)**, native Metal 4 GPU **Cohere Transcribe 2 (2B) & 2.0 Nano**, embedded Apple Neural Engine **NVIDIA Parakeet TDT / Fluid Speech Pro (`FluidAudio`)**, embedded CoreML **Whisper (`WhisperKit`)**, built-in **Background Noise Cleaner (`LocalVQE`)**, built-in **On-Device Speaker Identification (`OfflineDiarizerManager`)**, system-wide **Mac push-to-talk dictation**, and the everyday iPhone **Afterword Keyboard**, with zero external app dependencies.
 
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — Quick-start handoff for fresh coding sessions (current status, hardware verification checklist, non-negotiable invariants)
-- [SPEC.md](SPEC.md) — Consensus product and technical specification (capture, WatchConnectivity, two-zone CloudKit, built-in Apple Speech + Parakeet + WhisperKit + LocalVQE denoiser + Pyannote/WeSpeaker diarizer on Mac & iPhone, thin Apple Watch client)
-- [docs/DECISIONS.md](docs/DECISIONS.md) — Architecture decision record, empirical crash-test evidence, rejected alternatives, and hardware fallback gates
-- [docs/V2_DICTATION_ROADMAP.md](docs/V2_DICTATION_ROADMAP.md) — Planned v2 roadmap to replace Hex, Superwhisper, and Aqua Voice: Mac push-to-talk dictation, cleanup modes (on-device by default, opt-in text-only cloud), personal dictionary, and iOS 26+ in-keyboard dictation
+- [SPEC.md](SPEC.md) — Consensus v1 product and technical specification (capture, WatchConnectivity, two-zone CloudKit, built-in local transcription engines, thin Apple Watch client)
+- [docs/DECISIONS.md](docs/DECISIONS.md) — Architecture decision record, empirical crash-test & benchmark evidence, rejected alternatives, and hardware fallback gates
+- [docs/V2_DICTATION_ROADMAP.md](docs/V2_DICTATION_ROADMAP.md) — v2 system-wide dictation architecture & status (Mac push-to-talk, cleanup tiers, CloudKit-synced personal dictionary, and iOS 26+ everyday `Afterword-Keyboard`)
+- [docs/MAC_DICTATION.md](docs/MAC_DICTATION.md) — Mac push-to-talk architecture, invariants, phases, and Mac Studio verification results
+- [docs/RELEASE_PIPELINE.md](docs/RELEASE_PIPELINE.md) — App Store (iOS + Watch) and notarized Developer ID (Mac) release & CloudKit Production schema pipeline
 
 ## Layout
 
-- `Afterword.xcodeproj` — Multi-target Xcode project (`Afterword-Mac`, `Afterword-iPhone`, embedded `Afterword-Watch`, and embedded `Afterword-Share` iOS Share Extension) linked to `Packages/AfterwordCore`, `FluidInference/FluidAudio` (Parakeet, LocalVQE denoiser, offline diarizer), and `argmaxinc/argmax-oss-swift` (WhisperKit) on Mac & iPhone only so Watch and the Share Extension stay lightweight
+- `Afterword.xcodeproj` — Multi-target Xcode project (`Afterword-Mac`, `Afterword-iPhone`, embedded `Afterword-Watch`, embedded `Afterword-Share` iOS Share Extension, and embedded `Afterword-Keyboard` iOS Keyboard Extension) linked to `Packages/AfterwordCore`, `Packages/AfterwordKeyboardKit`, `FluidInference/FluidAudio` (Parakeet, LocalVQE denoiser, offline diarizer), and `argmaxinc/argmax-oss-swift` (WhisperKit) on Mac & iPhone only so Watch and the Share Extension stay lightweight
 - `App/` — Platform layer and native SwiftUI apps:
-  - `App/Config/` — Signing template (`Signing.xcconfig`; put your local `DEVELOPMENT_TEAM` in gitignored `Signing.local.xcconfig`), Info.plists, and entitlements (including `group.com.kmedved.afterword` App Group for iPhone ↔ Share Extension)
-  - `App/Shared/` — Crash-safe audio capture (`ADTS .aac` / CBR `.caf` / `AVAudioEngine`), audio & video-to-audio import (`AudioImportService` with `AVAssetReader` track extraction & stereo downmix), App Group `SharedInboxService`, playback with click-to-seek, hardened `WCSession` Watch↔iPhone bridge, two-zone `CKSyncEngine` (`Library` + `Audio`) with on-demand iPhone audio fetch and LRU cache, built-in `AudioDenoiseService` (`LocalVQE` 85/15 speech-preserving streaming denoiser with peak-safe normalization), built-in `SpeakerDiarizationService` (disk-backed Pyannote + WeSpeaker VBx), built-in `ParakeetTranscriptionEngine` (with word-level speaker turn alignment), built-in `WhisperKitTranscriptionEngine`, shared `TranscriptionCoordinator` (with iOS single-model memory discipline), and `AfterwordStore`
+  - `App/Config/` — Signing template (`Signing.xcconfig`; put your local `DEVELOPMENT_TEAM` in gitignored `Signing.local.xcconfig`), `Distribution.xcconfig`, `CloudKitSchema.ckdb`, Info.plists, `PrivacyInfo.xcprivacy`, and entitlements (including `group.com.kmedved.afterword` App Group for iPhone ↔ Share & Keyboard Extensions)
+  - `App/Shared/` — Crash-safe audio capture (`ADTS .aac` / CBR `.caf` / `AVAudioEngine`), audio & video-to-audio import (`AudioImportService`), App Group `SharedInboxService`, playback with click-to-seek, hardened `WCSession` Watch↔iPhone bridge, two-zone `CKSyncEngine` (`Library` + `Audio`) with on-demand iPhone audio fetch and LRU cache, built-in `AudioDenoiseService` (`LocalVQE`), built-in `SpeakerDiarizationService`, built-in `CohereTranscriptionEngine` (native Metal 4 GPU Q8/Q4 + 8-bit Core ML fallback), `ParakeetTranscriptionEngine`, `WhisperKitTranscriptionEngine`, shared `TranscriptionCoordinator`, and `AfterwordStore`
   - `App/ShareExtension/` — Lightweight iOS Share Extension (`Afterword-Share`) accepting audio and video clips from Voice Memos, WhatsApp, Photos, Files, and Screen Recordings into the shared App Group inbox
-  - `App/Mac/` — Launch at Login, library window (with Copy/Export Plain Text, Timestamped, SRT, WebVTT, Markdown, and versioned JSON; Import Audio or Video; clickable speaker badges with inline renaming; one-tap *Clean Noise & Transcribe* and *Identify Speakers*), menu bar extra, and Settings (with Parakeet, Whisper, Noise Cleaner, and Speaker Identification model managers)
-  - `App/iPhone/` & `App/Watch/` — Native iOS library/player/local transcription/Files & Photos video import/Share Sheet export (`.txt`, `.srt`, `.vtt`, `.md`, `.json`)/speaker pills/Settings and ultra-simple "just press record" watchOS recorder/outbox UI
-- `Packages/AfterwordCore` — Shared Swift 6 package (models, speaker names & deterministic alignment, SHA-256 digests, local recording repository & tombstones, Watch outbox/inbox/ledger sync, persisted transcription queue with crash-loop guard, Apple Speech engine, built-in Parakeet & Whisper model catalogs, and Plain Text / Timestamped / SRT / WebVTT / Markdown / versioned JSON export & parsers)
+  - `App/KeyboardExtension/` — Everyday iOS QWERTY + in-keyboard dictation extension (`Afterword-Keyboard`) backed by `Packages/AfterwordKeyboardKit` (Cohere Nano / Parakeet V2 / Apple Speech in-keyboard dictation + permanent warm-session fallback, `HexTypingLM-38M` Smart autocorrect, Fast Local / Foundation Models / BYOK cloud cleanup)
+  - `App/Mac/` — Launch at Login, system-wide push-to-talk dictation (`App/Mac/Dictation/`), library window (Copy/Export Plain Text, Timestamped, SRT, WebVTT, Markdown, and versioned JSON; inline multi-engine transcript diff; Import Audio or Video; clickable speaker badges with inline renaming; live recording transcription), menu bar extra, and Settings
+  - `App/iPhone/` & `App/Watch/` — Native iOS library/player/local transcription/Files & Photos video import/Share Sheet export/speaker pills/Dictation & Keyboard Settings and ultra-simple "just press record" watchOS recorder/outbox UI
+- `Packages/AfterwordCore` — Shared Swift 6 package (models, word-level diff, speaker names & alignment, SHA-256 digests, local recording repository & tombstones, Watch outbox/inbox/ledger sync, persisted transcription queue, Apple Speech / Cohere / Parakeet / Whisper catalogs & Metal safetensors converter, streaming live-transcription state machine, dictation pipeline/formatter/cleanup/dictionary/sync, export/parsers, and read-only `afterword` CLI)
+- `Packages/AfterwordKeyboardKit` — iOS everyday QWERTY typing engine, `HexTypingLM-38M` Smart context autocorrect, literal-field policy, and in-keyboard dictation capture/delivery bridge
 
 ## Building & Testing
 
 ```bash
-# Run core unit tests (37 tests across 6 suites)
-cd Packages/AfterwordCore
-swift test
+# Full local verification gate (notices parity, PrivacyInfo, CloudKit schema parity,
+# Core + KeyboardKit tests, and Mac / iPhone / Watch / Bench builds)
+./scripts/verify-all.sh
+
+# Run core unit tests (303 Swift Testing + 16 XCTest)
+cd Packages/AfterwordCore && swift test
 
 # Build Mac app (unsigned CLI check)
 xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'platform=macOS,arch=arm64' CODE_SIGNING_ALLOWED=NO build
 
-# Build iPhone + embedded Watch + embedded Share Extension for Simulator
+# Build iPhone + embedded Watch + Share + Keyboard Extensions for Simulator
 xcodebuild -project Afterword.xcodeproj -scheme Afterword-iPhone -destination 'generic/platform=iOS Simulator' build
 ```
 

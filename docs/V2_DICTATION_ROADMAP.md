@@ -1,14 +1,14 @@
 # Afterword v2 Roadmap — System-Wide Dictation (Replacing Hex, Superwhisper, and Aqua Voice)
 
-**Status:** In progress. Decisions below locked on 2026-12-01 (updated 2026-12-02).
+**Status:** Shipped & hardware-verified across Mac Studio, M5 Hub, iPhone Duo, and iPhone 17 Pro Max (`main` `c02dc88`, 2026-12-11). Core decisions below were locked on 2026-12-01.
 
 **Progress:**
 - v1 prerequisite (model-quality ranking so smaller iPhone models never overwrite stronger Mac transcripts): **Done.**
-- **Fluid Speech Pro (CC BY 4.0)** Core ML model preset in `ParakeetModelCatalog` / `ParakeetModelStore`: **Built.**
-- **`afterword` CLI** (`list`, `show`, `search`, `status` over local synced transcripts for terminal and agent workflows): **Built.**
-- **v2.3 (`Afterword-Keyboard`):** Core dictation formatter/bridge, `AfterwordKeyboardKit` everyday QWERTY + dictation keyboard, `Afterword-Keyboard.appex`, and iPhone warm session + Sandbox are **built and unit/Simulator verified**; awaiting physical iPhone iOS 27.2 hardware pass; the keyboard is synced with Hex's Dec 8 autocorrect (typing policy H1 that leaves code tokens alone, and **Smart context autocorrect**: the on-device HexTypingLM-38M model, downloaded once over Wi-Fi by the app; see [`Packages/AfterwordKeyboardKit/UPSTREAM.md`](../Packages/AfterwordKeyboardKit/UPSTREAM.md)).
-- **v2.1 (Mac push-to-talk):** In progress — see [MAC_DICTATION.md](MAC_DICTATION.md) for the architecture, the phase plan, and gate G1.
-- **v2.2 (modes, dictionary, context, Edit Mode, cloud cleanup):** Planned as Phases 2–4 in [MAC_DICTATION.md](MAC_DICTATION.md).
+- **Fluid Speech Pro (CC BY 4.0)** Core ML model preset in `ParakeetModelCatalog` / `ParakeetModelStore`: **Done.**
+- **`afterword` CLI** (`list`, `show`, `search`, `status`, `dictation last`, `--engine cohere` over local synced transcripts for terminal and agent workflows): **Done.**
+- **v2.1 (Mac push-to-talk):** **Done & hardware-verified** on Mac Studio (`Mac17,14`) and M5 Hub (`Mac17,7`) — Right Option push-to-talk, Hold Space to Mute, HUD pill, Paste Last (`⌃⌥⌘V`), Metal 4 GPU **Cohere 2.0 (2B)** Q8/Q4 default (with unmetered fresh-Mac auto-download) + Cohere 2.0 Nano + Parakeet / Fluid Speech Pro + Apple Speech, Gate G1 idle latency `85–111 ms` p95, and 9-app insertion matrix including `Darko Viewer` remote sync; see [MAC_DICTATION.md](MAC_DICTATION.md) and [DECISIONS.md §9 & §14](DECISIONS.md).
+- **v2.2 (modes, dictionary, cleanup, Edit Mode, live transcription):** **Done & hardware-verified (Phases 2, 4, & 5)** — Personal Dictionary + `SoundAlikeSpelling` + `.gitignore`-aware project symbol sync via CloudKit `Library` zone (40-prompt G2 WER `17.57% → 8.11%`, `0/8` prose false rewrites), **Fast Local** (`CleanupTaggerV3.1`) default cleanup + Apple Foundation Models + loopback Local LLM + opt-in BYOK cloud cleanup (Google Gemini, Anthropic Claude, OpenAI) with fail-closed privacy deny-list, opt-in Select-to-Rewrite Edit Mode (off by default & Terminal-blocked), live preview & live Mac recording transcription, and inline multi-engine transcript diff view. *(Phase 3 opt-in on-screen cursor-context reading remains optional/deferred.)*
+- **v2.3 (`Afterword-Keyboard`):** **Done & hardware-verified** on physical iPhone Duo & iPhone 17 Pro Max — everyday QWERTY + in-keyboard dictation (`Cohere Nano` on 8 GB+ iPhones / `Parakeet V2` / `Apple Speech` fallback, `0.19 s` warm Stop→Field, `0.3 s` overnight OS cache reload, `0` Jetsam) + permanent warm-session fallback, synced to Hex `dev` `25604a4d` + Duo `#3764` + split/typo fallbacks + `HexTypingLM-38M` Smart context autocorrect, **Fast Local** default cleanup + Apple Foundation Models XPC + BYOK Gemini 3.5 Flash-Lite, `.clean` style & Live Word Preview ON by default on 8 GB+ iPhones, and opt-in local diagnostics; see [`Packages/AfterwordKeyboardKit/UPSTREAM.md`](../Packages/AfterwordKeyboardKit/UPSTREAM.md) and [DECISIONS.md §10–13 & §15](DECISIONS.md).
 
 ---
 

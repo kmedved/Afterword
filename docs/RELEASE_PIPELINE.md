@@ -34,7 +34,7 @@ Entitlements are parameterized via `App/Config/Signing.xcconfig` (daily default)
 
 ```bash
 # 1. Full local verification gate (notices parity, PrivacyInfo.xcprivacy, CloudKitSchema.ckdb parity,
-#    271 Core tests, 42+ KeyboardKit Simulator tests, Mac + iOS/Watch/Share/Keyboard + Bench builds,
+#    Core + KeyboardKit Simulator tests, Mac + iOS/Watch/Share/Keyboard + Bench builds,
 #    and verification that unused FluidAudio_LuxTtsG2pResources.bundle is stripped).
 ./scripts/verify-all.sh
 

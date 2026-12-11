@@ -1,5 +1,7 @@
 # Mac Dictation (v2.1 Push-to-Talk) — Architecture, Phases, and Gates
 
+**Status:** Phases 1, 2, 4, and 5 are shipped and hardware-verified on Mac Studio (`Mac17,14`) and M5 Hub (`Mac17,7`); see [Mac Studio Hardware Verification](#mac-studio-hardware-verification-2026-12-08) below.
+
 System-wide push-to-talk on the Mac: hold **Right Option** (default) in any text field, speak,
 release, and the text is inserted where the cursor is. It is the Mac half of replacing Aqua Voice,
 Hex, and Superwhisper ([V2_DICTATION_ROADMAP.md](V2_DICTATION_ROADMAP.md)).
@@ -37,7 +39,7 @@ Right Option down ─► PushToTalkMachine ─► startCapture
 Right Option up ───► finishCapture
                       ├─ adaptive tail (0–250 ms), mic stops (engine stops unless Keep Warm)
                       ├─ session.finish()          (Parakeet: decode only the open phrase, join)
-                      ├─ DictationPipeline.process  (per-app profile → DictationFormatter → cleanup slot (no-op in v2.1) → newline flattening → insertionText)
+                      ├─ DictationPipeline.process  (per-app profile → DictationFormatter → cleanup tier (Fast Local / FM / Local LLM / BYOK cloud) → newline flattening → insertionText)
                       ├─ focus re-check             (same app + same AX element as at release, not secure)
                       └─ MacTextInserter.insert     (verified AX insertion, else pasteboard → ⌘V → restore)
                     ─► history (text only) + DictationStageTimings + rolling p50/p95
@@ -91,7 +93,7 @@ logged as a one-line summary (never the text).
 
 ## Phases and Gates
 
-### Phase 1 — v2.1 push-to-talk (this build). Done when **G1** passes; every line must be rerunnable.
+### Phase 1 — v2.1 push-to-talk (shipped & G1-verified). Every line remains rerunnable.
 
 - **Latency.** Fixture bench (`--verify-dictation`, DEBUG; *component* latency: release → adaptive
   tail → recognition → pipeline → paste payload written and ⌘V built, transcripts never logged,

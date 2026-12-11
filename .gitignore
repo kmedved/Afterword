@@ -37,3 +37,7 @@ Packages/*/Package.resolved
 *.m4a
 *.wav
 .diagnostics/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
