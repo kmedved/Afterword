@@ -105,6 +105,7 @@ extension FullKeyboardView {
             if engine.journal !== journal {
                 engine.journal = journal
             }
+            syncDiagnosticLogging()
             let adaptive = AdaptiveTouch.sharedIfEnabled(persistent: hostController?.hasFullAccess == true)
             if engine.adaptiveTouch !== adaptive {
                 engine.adaptiveTouch = adaptive
@@ -183,6 +184,18 @@ extension FullKeyboardView {
             plane.swipe = model.map { SwipeTyping(engine: engine, model: $0) }
         } else {
             plane.swipe?.syncWords()
+        }
+    }
+
+    func syncDiagnosticLogging() {
+        let enabled = KeyboardDiagnosticCapture.shared.isActive
+            && KeyboardDiagnosticCapture.allowsTypingCapture(field: engine.field, target: engine.target)
+        let desired: TypingLogger? = enabled ? .shared : nil
+        if engine.typingLog !== desired {
+            engine.typingLog = desired
+            if desired != nil {
+                engine.logState("field")
+            }
         }
     }
 

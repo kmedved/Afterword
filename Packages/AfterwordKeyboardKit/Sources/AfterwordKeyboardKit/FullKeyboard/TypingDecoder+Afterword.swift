@@ -1,0 +1,213 @@
+import CoreGraphics
+import Foundation
+
+/// Afterword's surgical, isolated extensions to Hex's `TypingDecoder`:
+/// 1. Guarded exact 2-word missed-space recovery (`applyAfterwordExactTwoWordSplit`) for everyday
+///    adjacent English word pairs whose combined LM cost sits between Hex's strict 16.67-nat
+///    threshold and 20.0 nats (auto-split) / 24.0 nats (strip-only), while preserving technical,
+///    brand, and compound literal tokens.
+/// 2. Bounded diagonal-neighbor retry (`applyAfterwordDiagonalRetry`) when the standard 48-beam,
+///    9.0-nat spatial search returns zero readings on an unknown 4–12 letter word (recovering
+///    row-staggered diagonal slips like `bepow` → `below` without loosening global thresholds).
+extension TypingDecoder {
+    /// Compound, developer, slang, and brand tokens that are not in `en.hextm` / `en.valid` /
+    /// `UITextChecker` and must never be split into two words by exact 2-word recovery.
+    static let afterwordCompoundAllowlist: Set<String> = [
+        // Hex false-correction-traps & common dev/CLI compounds
+        "backpressure", "checksum", "checksums", "cronjob", "cronjobs", "lockfile", "lockfiles",
+        "spinlock", "spinlocks", "subagent", "subagents", "webhook", "webhooks", "worktree", "worktrees",
+        "dockerfile", "staticlib", "tsconfig", "duckdb", "oxlint", "vitest", "nextest", "rustup",
+        "xcodegen", "workerd", "lowkey", "afterword", "makefile", "keychain", "codebase", "hotfix",
+        "rollback", "failover", "backfill", "deadlock", "livelock", "bitmask", "bytecodes", "sidecar",
+        "monorepo", "turborepo", "webpack", "esbuild", "sqlite", "postgres", "supabase", "tailscale",
+        "wireguard", "homebrew", "cloudkit", "swiftui", "coreml", "whisperkit", "testflight", "appstore",
+        "macbook", "airpods", "imessage", "facetime", "watchos", "macos", "ipados", "visionos", "carplay",
+        "livekit", "langchain", "openai", "anthropic", "deepseek", "perplexity", "midjourney", "huggingface",
+        "posthog", "datadog", "sentry", "cloudflare", "vercel", "netlify", "github", "gitlab", "bitbucket",
+        "whatsapp", "youtube", "linkedin", "substack", "tiktok", "chatgpt", "doordash", "instacart",
+        "grubhub", "airbnb", "stubhub", "ticketmaster", "blackrock", "jpmorgan", "citibank", "coinbase",
+        "paypal", "cashapp", "shopify", "snowflake", "palantir", "crowdstrike",
+        // Everyday product/app/UI/dev compounds
+        "onedrive", "icloud", "lightroom", "robinhood", "todos", "dotfiles", "gitignore", "gitconfig",
+        "precommit", "postcommit", "changelog", "roadmap", "benchmark", "benchmarks", "flamegraph",
+        "heapdump", "coredump", "stacktrace", "backtrace", "segfault", "nullptr", "typecheck", "typechecker",
+        "hotreload", "autosave", "autofill", "autocorrect", "autosuggest", "autocomplete", "autoscroll",
+        "autoplay", "autoscale", "quickstart", "walkthrough", "dropdown", "tooltip", "checkbox", "textbox",
+        "sidebar", "toolbar", "navbar", "topbar", "bottombar", "statusbar", "scrollbar", "titlebar",
+        "menubar", "searchbar", "trackpad", "touchpad", "touchbar", "touchscreen", "screenshot", "screenshots",
+        "screencast", "livestream", "webcast", "newsletter", "whitepaper", "datasheet", "timesheet",
+        "spreadsheet", "worksheet", "playbook", "runbook", "handbook", "notebook", "cookbook", "storybook",
+        "yearbook", "textbook", "serviceworker", "stylesheet", "keyframes", "placeholder", "timestamp",
+        "timestamps", "namespace", "namespaces", "filename", "filenames", "filepath", "filepaths",
+        "hostname", "hostnames", "username", "usernames", "password", "passwords", "passkey", "passkeys",
+        "endpoint", "endpoints", "callback", "callbacks", "middleware", "plaintext", "ciphertext",
+        "metadata", "subcommand", "subcommands", "docstring", "docstrings", "codepoint", "codepoints",
+        "bitfield", "bitfields", "symlink", "symlinks", "hardlink", "hardlinks", "ramdisk", "swapfile",
+        "workday", "weekday", "weekend", "payday", "birthday", "deadline", "timeline", "baseline",
+        "pipeline", "guideline", "headline", "byline", "sideline", "lifeline", "skyline", "outline",
+        "inline", "offline", "online", "uptime", "downtime", "runtime", "compiletime", "buildtime",
+        "realtime", "overtime", "parttime", "fulltime", "sometime", "anytime", "lifetime", "daytime",
+        "nighttime", "meantime", "bedtime", "lunchtime", "showtime", "halftime", "primetime", "longtime",
+        "firsttime", "onetime", "someday", "everyday", "midnight", "midday", "daylight", "sunlight",
+        "moonlight", "starlight", "spotlight", "highlight", "backlight", "headlight", "taillight",
+        "flashlight", "nightlight", "skylight", "twilight", "limelight", "stoplight", "greenlight",
+        "redlight", "gaslight", "lowlight", "playgrounds", "microbench", "microbenchmarks",
+    ]
+
+    /// Guarded exact 2-word missed-space recovery on unknown English tokens (`len >= 6`).
+    ///
+    /// Hex's default `splitReadings` only auto-splits pairs with `lm1 + lm2 <= 16.67` nats, which
+    /// leaves ~52% of everyday English pairs unsplit (`typingerrors`, `applekeyboard`, `missedspace`,
+    /// `lunchtomorrow`, `quickquestion`). This helper rescues exact 2-word splits up to `20.0` nats
+    /// (auto) / `24.0` nats (strip-only) while enforcing strict compound/frequency/margin guardrails.
+    func applyAfterwordExactTwoWordSplit(
+        typed: String,
+        costs: [[Double]],
+        letters: [UInt8],
+        prev: Int?,
+        replacement: inout String?,
+        readings: inout [Reading]
+    ) {
+        let lower = typed.lowercased()
+        let n = letters.count
+        guard n >= 6, !Self.afterwordCompoundAllowlist.contains(lower) else { return }
+
+        struct Candidate {
+            let left: Int
+            let right: Int
+            let text: String
+            let lmSum: Double
+            let totalCost: Double
+        }
+
+        var spatial = 0.0
+        for i in 0..<n { spatial += costs[i][Int(letters[i])] }
+
+        var candidates: [Candidate] = []
+        for k in 2...(n - 2) {
+            guard let left = model.index(ofCodes: Array(letters[0..<k])),
+                  let right = model.index(ofCodes: Array(letters[k..<n])),
+                  canStandAlone(left), canStandAlone(right),
+                  !neverSuggest.words.contains(left), !neverSuggest.words.contains(right),
+                  !neverSuggest.follows(left, after: prev),
+                  !neverSuggest.follows(right, after: left) else { continue }
+            let lmSum = lmCost(left, after: prev) + lmCost(right, after: left)
+            guard lmSum <= 24.5 else { continue }
+            let totalCost = spatial + parameters.lmWeight * lmSum + parameters.spaceOmissionCost
+            let text = model.word(left) + " " + model.word(right)
+            candidates.append(Candidate(left: left, right: right, text: text, lmSum: lmSum, totalCost: totalCost))
+        }
+        guard !candidates.isEmpty else { return }
+        candidates.sort { $0.totalCost < $1.totalCost }
+        let best = candidates[0]
+        let reading = Reading(text: best.text, cost: best.totalCost)
+
+        // Never override a strictly cheaper different single-word reading that only missed auto-margin.
+        if let existingBest = readings.first,
+           existingBest.text.lowercased() != best.text.lowercased(),
+           existingBest.cost + 1.5 < best.totalCost {
+            return
+        }
+
+        let attestedPair = model.bigramCost(best.left, best.right) != nil
+        let u1 = model.unigramCost(best.left)
+        let u2 = model.unigramCost(best.right)
+        let frequencyOK = attestedPair || (u1 <= 11.5 && u2 <= 11.5 && min(u1, u2) <= 10.5)
+        let leadOK = candidates.count == 1 || (candidates[1].totalCost - best.totalCost) >= 1.5
+
+        // Note: `lmCost` includes 0.92 stupid-backoff per unattested word (+1.84 for two words),
+        // so `lmSum <= 22.0` corresponds to `u1 + u2 <= ~20.1` for unattested everyday word pairs.
+        if best.lmSum <= 22.0 && frequencyOK && leadOK {
+            replacement = best.text
+            readings.removeAll { $0.text.lowercased() == best.text.lowercased() }
+            readings.insert(reading, at: 0)
+        } else if !readings.contains(where: { $0.text.lowercased() == best.text.lowercased() }) {
+            // Strip-only offer when the pair is plausible (lmSum <= 24.5) but not clear enough for auto-split.
+            readings.insert(reading, at: 0)
+        }
+    }
+
+    /// Bounded diagonal-neighbor retry when standard beam=48, maxTapCost=9.0 search finds zero
+    /// readings on an unknown 4–12 letter English word.
+    ///
+    /// On iPhone QWERTY, row-staggered diagonals like `p↔l`, `o↔k`, `i↔j`, and `e↔s` sit at
+    /// ~8.88 nats dead-center, so any tap slightly upper-right on `p` crosses 9.0 nats and gets
+    /// pruned (`bepow` → `below`). Restricting the retry strictly to physical neighbors
+    /// (`<= 1.28` key-pitch Euclidean distance) and same-length substitutions (`maxEdits: 0`)
+    /// preserves original Gaussian scoring and avoids polluting distant-letter words.
+    func applyAfterwordDiagonalRetry(
+        typed: String,
+        costs: [[Double]],
+        letters: [UInt8],
+        keys: Keys,
+        prev: Int?,
+        literalIndex: Int?,
+        literalCost: Double,
+        frame: NeuralFrame?,
+        replacement: inout String?,
+        readings: inout [Reading]
+    ) {
+        let pitchW = Double(keys.pitch.width)
+        let pitchH = Double(keys.pitch.height)
+        guard pitchW > 0, pitchH > 0 else { return }
+
+        var codeCentre = [CGPoint?](repeating: nil, count: model.characters.count)
+        for (ch, pt) in keys.centres {
+            if let code = model.codes[ch] { codeCentre[Int(code)] = pt }
+        }
+
+        let maxNeighborPitch = 1.28
+        let allowedPerTap: [Set<Int>] = letters.map { typedCode in
+            let code = Int(typedCode)
+            var allowed: Set<Int> = [code]
+            guard let origin = codeCentre[code] else { return allowed }
+            for other in 1..<codeCentre.count {
+                guard let pt = codeCentre[other] else { continue }
+                let dx = (Double(pt.x) - Double(origin.x)) / pitchW
+                let dy = (Double(pt.y) - Double(origin.y)) / pitchH
+                if dx * dx + dy * dy <= maxNeighborPitch * maxNeighborPitch {
+                    allowed.insert(other)
+                }
+            }
+            return allowed
+        }
+
+        let hits = search(
+            model,
+            costs,
+            range: 0..<costs.count,
+            limit: parameters.candidates,
+            maxEdits: 0,
+            skipping: neverSuggest.words,
+            beam: 96,
+            maxTapCostOverride: 10.5,
+            allowedCodesPerTap: allowedPerTap
+        )
+
+        var candidates: [Reading] = []
+        for (word, spatial) in hits where word != literalIndex && !neverSuggest.follows(word, after: prev) {
+            let text = model.word(word)
+            guard text.lowercased() != typed else { continue }
+            let lm = neuralLM(lmCost(word, after: prev), word: text, frame: frame)
+            let cost = spatial + parameters.lmWeight * lm + properNounCost(for: text)
+            if cost < literalCost {
+                candidates.append(Reading(text: text, cost: cost))
+            }
+        }
+        guard !candidates.isEmpty else { return }
+        candidates.sort { $0.cost < $1.cost }
+
+        var seen = Set<String>()
+        let unique = candidates.filter { seen.insert($0.text.lowercased()).inserted }
+        guard let best = unique.first else { return }
+        readings = Array(unique.prefix(3))
+
+        let margin = max(parameters.autoMargin, 4.0)
+        let leadOK = unique.count == 1 || (unique[1].cost - best.cost) >= 2.0
+        if literalCost - best.cost >= margin,
+           leadOK,
+           neuralAllows(best.text, accentOnly: false, frame: frame) {
+            replacement = best.text
+        }
+    }
+}

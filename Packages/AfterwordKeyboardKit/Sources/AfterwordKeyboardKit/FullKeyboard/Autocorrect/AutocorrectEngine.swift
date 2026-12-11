@@ -1154,6 +1154,12 @@ final class AutocorrectEngine {
             if decision.readings.isEmpty, let spelled = spellingFix(for: token) {
                 return withoutAddedCapitals(spelled, typed: token)
             }
+            // Afterword: guarded same-length UITextChecker fallback for unresolved 4–12 letter
+            // words (`pelow` -> `below`, `grammer` -> `grammar`) when spatial readings are empty.
+            if decision.readings.isEmpty,
+               let fallback = afterwordShortWordSpellFallback(for: token) {
+                return withoutAddedCapitals(fallback, typed: token)
+            }
             // A word the model knows lowercase that the dictionary knows only capitalised
             // (a name, day or place), or that German's `de.capitals` calls a noun, typed in
             // lowercase, is capitalised as the dictionary path does ("mary" -> "Mary",

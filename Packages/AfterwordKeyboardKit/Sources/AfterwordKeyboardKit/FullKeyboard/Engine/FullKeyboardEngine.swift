@@ -1187,6 +1187,18 @@ final class FullKeyboardEngine {
         let fix = sureOnly
             ? autocorrect.replacementBeforeSlash(beforeInput: before, field: field, autocorrectionType: target.autocorrectionType)
             : autocorrect.replacementOnSpace(beforeInput: before, field: field, autocorrectionType: target.autocorrectionType)
+        if let typingLog {
+            let decision = autocorrect.decoderDecision(for: token)
+            typingLog.wordDecision(
+                typed: token,
+                previous: AutocorrectEngine.previousWord(before, token: token),
+                taps: currentTokenTaps,
+                decision: decision,
+                replacement: fix?.replacement,
+                source: sureOnly ? "slash" : (ending == " " ? "space" : "punct"),
+                typingLMState: KeyboardNeuralLM.shared.status.logName
+            )
+        }
         let fixLanguage = autocorrect.lastFixLanguage
         let word = fix?.replacement ?? token
         if !sureOnly, let finished = finishedWord,

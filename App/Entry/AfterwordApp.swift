@@ -2165,6 +2165,8 @@ extension MacEngineVerifier {
     private enum ASRBenchEngine {
         case cohere(CohereModelStore, variant: String)
         case whisperKit(WhisperKitBenchRunner)
+        case parakeet(ParakeetTranscriptionEngine)
+        case appleSpeech(any TranscriptionEngine)
     }
 
     private static func benchSeconds(_ duration: Duration) -> Double {
@@ -2212,6 +2214,16 @@ extension MacEngineVerifier {
             return (transcript.plainText.trimmingCharacters(in: .whitespacesAndNewlines), "recording", nil)
         case .whisperKit(let runner):
             return (try await runner.transcribe(samples), "whisperkit", nil)
+        case .parakeet(let engine):
+            let transcript = try await engine.transcribe(
+                recordingId: UUID(), audioURL: url, locale: Locale(identifier: "en_US")
+            )
+            return (transcript.plainText.trimmingCharacters(in: .whitespacesAndNewlines), "parakeet", nil)
+        case .appleSpeech(let engine):
+            let transcript = try await engine.transcribe(
+                recordingId: UUID(), audioURL: url, locale: Locale(identifier: "en_US")
+            )
+            return (transcript.plainText.trimmingCharacters(in: .whitespacesAndNewlines), "apple-speech", nil)
         }
     }
 
@@ -2274,8 +2286,24 @@ extension MacEngineVerifier {
             meta["model_folder"] = folder
             meta["prompt_tokens"] = runner.promptTokenCount
             engine = .whisperKit(runner)
+        case "parakeet":
+            let variant = try argumentValue(for: "--parakeet-variant", in: args) ?? ParakeetModelCatalog.recommendedMacDefault
+            let parakeet = ParakeetTranscriptionEngine(
+                modelVariant: variant,
+                modelStore: ParakeetModelStore(
+                    modelsRootURL: modelsRoot.appendingPathComponent("Parakeet", isDirectory: true),
+                    log: log
+                )
+            )
+            meta["variant"] = variant
+            engine = .parakeet(parakeet)
+        case "apple-speech":
+            guard #available(macOS 26.0, *) else {
+                throw VerificationError("--bench-engine apple-speech requires macOS 26+.")
+            }
+            engine = .appleSpeech(AppleSpeechTranscriptionEngine(automaticallyDownloadsModel: true))
         default:
-            throw VerificationError("Unknown --bench-engine '\(engineArg)' (cohere-nano, cohere-2b, whisperkit).")
+            throw VerificationError("Unknown --bench-engine '\(engineArg)' (cohere-nano, cohere-2b, whisperkit, parakeet, apple-speech).")
         }
         let loadSeconds = benchSeconds(ContinuousClock.now - loadStart)
         let footprintLoaded = benchFootprintMB().current

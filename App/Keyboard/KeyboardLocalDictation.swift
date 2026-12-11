@@ -584,7 +584,56 @@ final class KeyboardLocalDictation {
             } else {
                 delivery = .none(keep: finished.keep)
             }
-            let settlement = KeyboardPendingRecordingStore.settle(record, delivery: delivery, bridge: bridge)
+            let settlement: KeyboardPendingRecordingStore.Settlement
+            var retainedWAV: String?
+            settlement = KeyboardPendingRecordingStore.settle(
+                record,
+                delivery: delivery,
+                bridge: bridge,
+                discard: { wavURL in
+                    retainedWAV = KeyboardDiagnosticCapture.shared.retainCompletedWAV(
+                        from: wavURL,
+                        id: record.id,
+                        isLiteralOrSensitiveField: context.isSearchOrURLField
+                    )
+                }
+            )
+            if KeyboardDiagnosticCapture.shared.isActive, !context.isSearchOrURLField {
+                let deliveryName: String = switch settlement {
+                case .typed: "typed"
+                case .held: "held"
+                case .holdFailed: "hold_failed"
+                case .kept: "kept"
+                case .discarded: "discarded"
+                }
+                KeyboardDiagnosticCapture.shared.recordDictation(
+                    DictationDiagnosticRecord(
+                        id: record.id,
+                        source: "ios-keyboard",
+                        selectedEngine: finished.selectedLabel ?? Self.selectedEngineLabel(preferences),
+                        actualEngine: finished.engineID,
+                        fallbackReason: finished.fallback,
+                        promptMode: finished.promptMode,
+                        style: record.style.rawValue,
+                        audioSeconds: record.seconds,
+                        levels: finished.levels,
+                        chunks: ledger.received,
+                        droppedChunks: ledger.droppedChunks,
+                        rawText: finished.rawText,
+                        formattedText: finished.formattedText,
+                        cleanedText: finished.cleanedText,
+                        cleanupTier: finished.cleanupTier,
+                        cleanupEngine: finished.cleanupEngine,
+                        cleanupStatus: finished.cleanupStatus,
+                        cleanupMs: finished.cleanupMs,
+                        cleanupReason: finished.cleanupReason,
+                        delivery: deliveryName,
+                        typingModelState: context.typingState,
+                        totalMs: finished.totalMs,
+                        wavFile: retainedWAV
+                    )
+                )
+            }
             switch settlement {
             case .held:
                 self?.onHeld?()
@@ -623,6 +672,17 @@ final class KeyboardLocalDictation {
         var engineLabel = "No engine"
         var selectedLabel: String?
         var fallback: String?
+        var promptMode: String?
+        var rawText = ""
+        var formattedText = ""
+        var cleanedText = ""
+        var levels: DictationAudioLevels?
+        var cleanupTier: String?
+        var cleanupEngine: String?
+        var cleanupStatus: String?
+        var cleanupMs: Int?
+        var cleanupReason: String?
+        var totalMs: Int?
 
         /// Settings' "Last dictation" for it.
         func telemetry(
@@ -711,9 +771,20 @@ final class KeyboardLocalDictation {
     ) async -> Finished? {
         let started = ContinuousClock.now
         var trace = Trace(selected: preferences.warmEngine)
+        let shouldCaptureDiagnostics = KeyboardDiagnosticCapture.shared.isActive && !context.isSearchOrURLField
+        var capturedLevels: DictationAudioLevels?
+        var rawCaptured = ""
+        var formattedCaptured = ""
+        var cleanedCaptured = ""
         var finished: Finished
         do {
-            let raw = try await recognize(url, audioSeconds: record.seconds, preferences: preferences, trace: &trace)
+            if shouldCaptureDiagnostics {
+                capturedLevels = await Task.detached(priority: .utility) {
+                    DictationAudioLevels.measure(audioURL: url)
+                }.value
+            }
+            let raw = try await recognize(url, audioSeconds: record.seconds, style: record.style, preferences: preferences, trace: &trace)
+            rawCaptured = raw
             // Formatting is pure string work: off the main actor, so typing never stalls.
             let formatted = await Task.detached(priority: .userInitiated) {
                 DictationFormatter.format(
@@ -724,6 +795,7 @@ final class KeyboardLocalDictation {
                     isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
                 )
             }.value
+            formattedCaptured = formatted
             var finalText = formatted
             let cleanupTier = preferences.hostCleanupTier
             let wantsInKeyboardCleanup = cleanupTier.usesFoundationModels || cleanupTier == .anthropicCloud
@@ -778,6 +850,7 @@ final class KeyboardLocalDictation {
                     trace.cleanupReason = cleaned.reason
                 }
             }
+            cleanedCaptured = finalText
             trace.result = finalText.isEmpty ? "empty" : "text"
             finished = Finished(outcome: finalText.isEmpty ? .nothingHeard : .text(finalText, style: record.style), keep: false)
         } catch is CancellationError {
@@ -795,10 +868,22 @@ final class KeyboardLocalDictation {
             trace.reason = "failed"
             finished = Finished(outcome: .failed("Couldn't transcribe yet. Kept to try again"), keep: true)
         }
+        let totalElapsedSec = Self.seconds(started.duration(to: .now))
         finished.engineID = trace.engine ?? "none"
         finished.engineLabel = engineLabel(trace.engine)
         finished.selectedLabel = selectedEngineLabel(preferences)
         finished.fallback = trace.fallback ?? (trace.engine == nil ? trace.reason : nil)
+        finished.promptMode = trace.engine == KeyboardCohereNano.engineID ? (record.style == .verbatim ? "verbatim" : "clean") : nil
+        finished.rawText = rawCaptured
+        finished.formattedText = formattedCaptured
+        finished.cleanedText = cleanedCaptured
+        finished.levels = capturedLevels
+        finished.cleanupTier = preferences.hostCleanupTier.rawValue
+        finished.cleanupEngine = trace.cleanupEngine
+        finished.cleanupStatus = trace.cleanup
+        finished.cleanupMs = trace.cleanupMs
+        finished.cleanupReason = trace.cleanupReason
+        finished.totalMs = Int((totalElapsedSec * 1000).rounded())
         var fields: [(String, String?)] = [
             ("engine", trace.engine ?? "none"),
             ("result", trace.result),
@@ -841,7 +926,7 @@ final class KeyboardLocalDictation {
     /// model's load) and Apple Speech's model isn't installed, it waits for the load rather than
     /// lose the recording.
     @available(iOS 26.0, *)
-    static func recognize(_ url: URL, audioSeconds: Double, preferences: KeyboardPreferences, trace: inout Trace) async throws -> String {
+    static func recognize(_ url: URL, audioSeconds: Double, style: DictationStyle = .polished, preferences: KeyboardPreferences, trace: inout Trace) async throws -> String {
         switch preferences.warmEngine {
         case .parakeet:
             let variant = preferences.parakeetVariant
@@ -863,13 +948,14 @@ final class KeyboardLocalDictation {
             }
         case .cohereNano:
             let nano = KeyboardCohereNano.shared
-            var result = await nano.transcribe(url, audioSeconds: audioSeconds)
+            let verbatim = style == .verbatim
+            var result = await nano.transcribe(url, audioSeconds: audioSeconds, verbatim: verbatim)
             if case .failure(let unavailable) = result, unavailable.reason == KeyboardCohereNano.Unavailable.stillLoading,
                await !KeyboardSpeechEngine.isInstalledNow() {
                 let waitStarted = ContinuousClock.now
                 let ready = try await nano.waitForLoad(timeout: loadPatience)
                 trace.waited = waitStarted.duration(to: .now)
-                if ready { result = await nano.transcribe(url, audioSeconds: audioSeconds) }
+                if ready { result = await nano.transcribe(url, audioSeconds: audioSeconds, verbatim: verbatim) }
             }
             switch result {
             case .success(let transcript):

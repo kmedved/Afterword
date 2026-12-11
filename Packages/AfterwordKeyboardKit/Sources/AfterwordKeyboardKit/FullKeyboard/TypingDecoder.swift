@@ -623,7 +623,7 @@ struct TypingDecoder: Sendable {
         self.parameters = parameters ?? Parameters.tuned(for: model.language)
     }
 
-    private func properNounCost(for word: String) -> Double {
+    func properNounCost(for word: String) -> Double {
         guard parameters.properNounPenalty > 0, let properNouns else { return 0 }
         let lower = word.lowercased()
         if let codes = model.encode(lower), userWords.index(of: codes) != nil { return 0 }
@@ -681,7 +681,8 @@ struct TypingDecoder: Sendable {
                 readings.append(Reading(text: userWords.texts[word], cost: spatial + parameters.lmWeight * parameters.userWordCost))
             }
         }
-        if parameters.splits, letters.count >= 3 {
+        if parameters.splits, letters.count >= 3,
+           !(model.language == "en" && Self.afterwordCompoundAllowlist.contains(typed)) {
             readings += splitReadings(costs, taps: taps, letters: letters, keys: keys, prev: prev)
         }
         func ranked(_ list: [Reading]) -> [Reading] {
@@ -728,6 +729,7 @@ struct TypingDecoder: Sendable {
         // lowercase and its nouns take their capital in the single-word path.
         if replacement == nil, literalIndex == nil, !literalIsValid, !literalIsYours,
            model.language != "de", parameters.splits, letters.count >= 5,
+           !(model.language == "en" && Self.afterwordCompoundAllowlist.contains(typed)),
            let fallback = missedSpaceReading(costs: costs, letters: letters, prev: prev, literalCost: literalCost) {
             let best = readings.first
             if best == nil || fallback.cost <= best!.cost
@@ -736,6 +738,22 @@ struct TypingDecoder: Sendable {
                 readings.removeAll { $0.text.lowercased() == fallback.text.lowercased() }
                 readings.insert(fallback, at: 0)
             }
+        }
+        // Afterword: guarded exact 2-word missed-space recovery (TypingDecoder+Afterword.swift).
+        if replacement == nil, !isKnownWord, model.language == "en", parameters.splits, letters.count >= 6 {
+            applyAfterwordExactTwoWordSplit(
+                typed: typed, costs: costs, letters: letters, prev: prev,
+                replacement: &replacement, readings: &readings
+            )
+        }
+        // Afterword: bounded diagonal-neighbor retry when beam search leaves an unknown short word empty.
+        if replacement == nil, readings.isEmpty, !isKnownWord, model.language == "en",
+           letters.count >= 4, letters.count <= 12 {
+            applyAfterwordDiagonalRetry(
+                typed: typed, costs: costs, letters: letters, keys: keys, prev: prev,
+                literalIndex: literalIndex, literalCost: literalCost, frame: frame,
+                replacement: &replacement, readings: &readings
+            )
         }
         let diagnostic: NeuralDiagnostic?
         if recordsNeuralDiagnostic, let neural {
@@ -796,7 +814,7 @@ struct TypingDecoder: Sendable {
     }
 
     /// -ln P(word | previous) with stupid backoff (0.4) to the unigram.
-    private func lmCost(_ word: Int, after prev: Int?) -> Double {
+    func lmCost(_ word: Int, after prev: Int?) -> Double {
         let backoff = 0.92 + model.unigramCost(word)
         guard let prev, let bigram = model.bigramCost(prev, word) else { return backoff }
         return min(bigram, backoff)
@@ -894,9 +912,9 @@ struct TypingDecoder: Sendable {
 
     /// The best words of `words` for `costs[range]`, as (word index, spatial cost incl. edits),
     /// leaving out `skipping` (searched through, never found).
-    private func search<Words: TypingDecoderWords>(
+    func search<Words: TypingDecoderWords>(
         _ words: Words, _ costs: [[Double]], range: Range<Int>, limit: Int, maxEdits: Int, skipping: Set<Int> = [],
-        beam: Int? = nil
+        beam: Int? = nil, maxTapCostOverride: Double? = nil, allowedCodesPerTap: [Set<Int>]? = nil
     ) -> [(Int, Double)] {
         let n = range.count
         let maxDepth = n + maxEdits + 2
@@ -906,9 +924,13 @@ struct TypingDecoder: Sendable {
         // Zero-edit (same-length substitution) readings tracked separately so one-edit
         // insertions/deletions cannot crowd them out of the `limit` candidate slots.
         var sameLength: [Int: Double] = [:]
-        let letterChoices: [[(Int, Double)]] = range.map { i in
-            costs[i].enumerated().filter { $0.offset > 0 && $0.element <= parameters.maxTapCost }
-                .sorted { $0.element < $1.element }.map { ($0.offset, $0.element) }
+        let tapLimit = maxTapCostOverride ?? parameters.maxTapCost
+        let letterChoices: [[(Int, Double)]] = range.enumerated().map { (offset, i) in
+            let allowed = allowedCodesPerTap?[offset]
+            return costs[i].enumerated().filter { entry in
+                entry.offset > 0 && entry.element <= tapLimit && (allowed == nil || allowed!.contains(entry.offset))
+            }
+            .sorted { $0.element < $1.element }.map { ($0.offset, $0.element) }
         }
         // Dropping a clearly aimed, distinct tap needs more evidence than dropping an
         // accidental repeat or a tap between keys. Accents share their physical key.
@@ -1039,7 +1061,9 @@ struct TypingDecoder: Sendable {
             if taps[k].y > keys.bottomRowY {
                 pair(left: 0..<k, right: (k + 1)..<n, extra: parameters.spaceOmissionCost)
             } else if let extra = spaceCost(of: taps[k], keys: keys) {
-                pair(left: 0..<k, right: (k + 1)..<n, extra: extra, exact: true)
+                // Afterword: keep 1–2 letter halves exact (protects names like "rima"), while allowing
+                // a slip when both halves are 3+ letters ("goingbto" / "belpwbthe").
+                pair(left: 0..<k, right: (k + 1)..<n, extra: extra, exact: k < 3 || (n - k - 1) < 3)
             }
         }
         return out
@@ -1118,7 +1142,7 @@ struct TypingDecoder: Sendable {
 
     /// A word that may stand alone in a split: two or more letters, or a common one-letter
     /// word ("a" and "i" in English; "y", "a", "o" in Spanish).
-    private func canStandAlone(_ i: Int) -> Bool {
+    func canStandAlone(_ i: Int) -> Bool {
         model.length(i) >= 2 || model.unigramCost(i) < parameters.oneLetterWordCost
     }
 

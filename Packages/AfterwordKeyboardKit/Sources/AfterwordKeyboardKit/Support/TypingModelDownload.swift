@@ -638,8 +638,9 @@ public struct SmartContextAutocorrectSection: View {
     private var status: some View {
         let installed = download.isEligible && download.isInstalled
         let bytes = installed ? download.installedBytes : 0
+        let runtime = installed ? TypingModelRuntimeTelemetry.read() : nil
         VStack(alignment: .leading, spacing: 6) {
-            Text(Self.line(eligible: download.isEligible, state: download.state, installed: installed, downloadBytes: download.downloadBytes))
+            Text(Self.line(eligible: download.isEligible, state: download.state, installed: installed, downloadBytes: download.downloadBytes, runtime: runtime))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("smart-context-status")
@@ -663,13 +664,24 @@ public struct SmartContextAutocorrectSection: View {
         }
     }
 
-    static func line(eligible: Bool, state: TypingModelDownload.State, installed: Bool, downloadBytes: Int64) -> String {
+    static func line(
+        eligible: Bool,
+        state: TypingModelDownload.State,
+        installed: Bool,
+        downloadBytes: Int64,
+        runtime: TypingModelRuntimeSnapshot? = nil
+    ) -> String {
         guard eligible else { return "Needs an iPhone with 6 GB of memory or more." }
         switch state {
         case .downloading: return "Downloading…"
         case .preparing: return "Preparing model…"
         case .failed(let message): return message
-        case .idle: return installed ? "Ready" : "Not downloaded · \(megabytes(downloadBytes))"
+        case .idle:
+            guard installed else { return "Not downloaded · \(megabytes(downloadBytes))" }
+            if let runtime {
+                return "Ready · \(runtime.displayDetail)"
+            }
+            return "Ready · Open keyboard to load"
         }
     }
 

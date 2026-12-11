@@ -563,8 +563,10 @@ final class FullKeyboardView: UIView {
         if engine.didSwitchField {
             plane.cancelAllTouches()
             engine.configureForField()
+            syncDiagnosticLogging()
             refreshEmojiKey()
         } else {
+            syncDiagnosticLogging()
             engine.textDidChange()
         }
         // Another field, or somewhere it can't take the dictation back from: no Undo there.
@@ -589,6 +591,7 @@ final class FullKeyboardView: UIView {
         plane.cancelAllTouches()
         trackpadHaptics.tearDown()
         engine.configureForField()
+        syncDiagnosticLogging()
         refreshReturnKey()
         applyAppearance()
         refreshStrip()

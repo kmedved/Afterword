@@ -23,6 +23,7 @@ struct MacDictationSettingsView: View {
     @State private var showsAllHistory = false
     @State private var showsAdvanced = false
     @State private var confirmsClearHistory = false
+    @State private var confirmsPurgeDiagnostics = false
     @State private var appInfo: [String: MacDictationAppInfo] = [:]
 
     private static let compactHistoryLimit = 5
@@ -66,6 +67,7 @@ struct MacDictationSettingsView: View {
         .formStyle(.grouped)
         .onAppear {
             controller.refreshPermissions()
+            controller.refreshDiagnosticsSummary()
             if !preferences.customModes.isEmpty { showsCustomModes = true }
         }
         // Coming back from System Settings after granting a permission.
@@ -78,6 +80,12 @@ struct MacDictationSettingsView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Every saved dictation on this Mac is deleted. This can't be undone.")
+        }
+        .confirmationDialog("Delete Local Diagnostics?", isPresented: $confirmsPurgeDiagnostics, titleVisibility: .visible) {
+            Button("Delete All Diagnostics", role: .destructive) { controller.purgeDiagnostics() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Deletes all locally captured Mac dictation diagnostic logs and audio clips.")
         }
     }
 
@@ -1191,6 +1199,49 @@ struct MacDictationSettingsView: View {
                             .multilineTextAlignment(.trailing)
                             .textSelection(.enabled)
                     }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(
+                        "Record Local Diagnostics (7 Days)",
+                        isOn: Binding(
+                            get: { controller.diagnosticSummary.isEnabled },
+                            set: { controller.setDiagnosticsEnabled($0) }
+                        )
+                    )
+                    if controller.diagnosticSummary.isEnabled {
+                        Toggle(
+                            "Include Dictation Audio Clips (Up to 30 WAVs)",
+                            isOn: Binding(
+                                get: { controller.diagnosticSummary.saveAudio },
+                                set: { controller.setDiagnosticsSaveAudio($0) }
+                            )
+                        )
+                    }
+                    if controller.diagnosticSummary.totalBytes > 0 || controller.diagnosticSummary.isEnabled {
+                        HStack(spacing: 8) {
+                            let s = controller.diagnosticSummary
+                            let logKB = Int((Double(s.logBytes) / 1_024.0).rounded())
+                            let audioMB = Double(s.audioBytes) / 1_048_576.0
+                            Text(
+                                s.audioFileCount > 0
+                                    ? String(format: "%d KB logs · %d clips (%.1f MB)", logKB, s.audioFileCount, audioMB)
+                                    : "\(logKB) KB logs"
+                            )
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            Spacer()
+                            if s.totalBytes > 0 {
+                                Button("Reveal in Finder") { controller.revealDiagnosticsInFinder() }
+                                    .controlSize(.small)
+                                Button("Delete All", role: .destructive) { confirmsPurgeDiagnostics = true }
+                                    .controlSize(.small)
+                            }
+                        }
+                    }
+                    caption("Off by default and auto-turns off after 7 days. Captures raw/cleaned transcripts, audio levels, and optional 16 kHz WAV clips locally in Application Support (never synced, never logged to system logs, and never recorded in password managers or secure fields).")
                 }
             } label: {
                 HStack {

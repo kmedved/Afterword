@@ -141,9 +141,18 @@ extension KeyboardLayout {
         if commaPeriodKeys { Self.addSplitCommaPeriodKeys(to: &drawn, keyWidth: G.keyWidth, gap: G.gap) }
 
         // Touch targets: each half tiles from its side to half a gap past its inner key; the
-        // middle between the halves is no key's.
+        // middle between the halves is no key's. As on the unsplit portrait keyboard
+        // (`KeyboardLayout.swift`), the gap above each half's space bar belongs to that space bar
+        // so slightly high thumb taps on the unfolded Duo type Space rather than row-2 letters.
         let top = m.stripArea - max(m.stripBottom, stripTouchBand)
         var keys: [KeyboardKey] = []
+        var spaceKeycaps: [Bool: CGRect] = [:]
+        for half in [false, true] {
+            if let space = drawn.first(where: { $0.kind == .space && $0.row == 3 && $0.rightHalf == half }) {
+                spaceKeycaps[half] = space.frame
+            }
+        }
+        var spaceBands: [Bool: (CGFloat, CGFloat)] = [:]
         for row in (numberRow ? [numberRowIndex] : []) + Array(0..<4) {
             let y0 = row == numberRowIndex || (row == 0 && !numberRow) ? top : rowY(row) - m.rowGap / 2
             let y1 = row == 3 ? m.totalHeight : rowY(row == numberRowIndex ? 0 : row + 1) - m.rowGap / 2
@@ -152,14 +161,25 @@ extension KeyboardLayout {
                 for (i, item) in items.enumerated() {
                     let x0 = i == 0 ? (half ? item.frame.minX - G.gap / 2 : 0) : (items[i - 1].frame.maxX + item.frame.minX) / 2
                     let x1 = i == items.count - 1 ? (half ? width : item.frame.maxX + G.gap / 2) : (item.frame.maxX + items[i + 1].frame.minX) / 2
-                    keys.append(KeyboardKey(
+                    var hit = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+                    if row == 2, let space = spaceKeycaps[half],
+                       item.frame.midX > space.minX, item.frame.midX < space.maxX {
+                        hit.size.height = item.frame.maxY - y0
+                        let prev = spaceBands[half]
+                        spaceBands[half] = (min(prev?.0 ?? x0, x0), max(prev?.1 ?? x1, x1))
+                    }
+                    var key = KeyboardKey(
                         kind: item.kind,
                         row: row,
                         frame: item.frame,
-                        hitFrame: CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0),
+                        hitFrame: hit,
                         label: item.label,
                         shifted: item.shifted
-                    ))
+                    )
+                    if item.kind == .space, row == 3, let band = spaceBands[half] {
+                        key.gapHitFrame = CGRect(x: band.0, y: rowY(3) - m.rowGap, width: band.1 - band.0, height: m.rowGap / 2)
+                    }
+                    keys.append(key)
                 }
             }
         }

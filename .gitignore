@@ -36,3 +36,4 @@ Packages/*/Package.resolved
 *.caf
 *.m4a
 *.wav
+.diagnostics/

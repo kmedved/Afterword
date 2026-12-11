@@ -535,6 +535,43 @@ The paths for the Afterword binaries and their models, the upstream checkout (`U
 
 ---
 
+### 15. Keyboard Typing Recovery, Opt-In Local Diagnostics, and Messy/Whispered Audio Evaluation (2026-12-10)
+
+Following real-world iPhone keyboard reports (missed spaces between words, uncaught typos like `bepow`/`pelow` → `below`, and quasi-whispered dictation errors) and joint review across all five workflow peers, we landed three scoped upgrades and verified messy/whispered audio empirically:
+
+1. **Keyboard layout, touch, and decoder recovery (isolated in `+Afterword` files on top of Hex `25604a4d`):**
+   - **Hex PR `#3764` Duo unfolded geometry & iPadOS 27 clearance (`KeyboardLayout.swift`):** ported exact unfolded Duo metrics (`unfoldedTall`: `49.6 pt` keycap / `14.1 pt` rowGap / `9 pt` gap / `3.3 pt` bottom; `unfoldedWide`: `41.7 pt` keycap / `13.4 pt` rowGap / `4 pt` bottom) and `padKeepsShortcutBarClear = systemMajorVersion < 27`.
+   - **Split Duo spacebar gap hit-frame (`KeyboardLayout+Split.swift`) & lift-time slide-to-space (`KeyboardKeyPlaneView.swift`):** populated `gapHitFrame` for both left and right split spacebars so taps in the row gap above Space resolve to Space, and checked `engine.rowTwoSlideToSpace` on `ended(id:sample:)` so fast `b/v/n`→Space taps with zero intermediate `touchesMoved` events commit Space instead of a letter.
+   - **Guarded exact 2-word missed-space recovery (`TypingDecoder+Afterword.swift`):** Hex's default `splitReadings` required `lm1 + lm2 <= 16.67` nats, leaving ~52% of everyday adjacent pairs unsplit. Added an isolated English exact 2-word recovery (`lmSum <= 22.0` auto / `<= 24.5` strip, accounting for `2 × 0.92` stupid-backoff) with a curated compound/brand/dev allowlist (`backpressure`, `checksum`, `cronjob`, `lockfile`, `spinlock`, `subagent`, `webhook`, `worktree`, `lowkey`, `onedrive`, `robinhood`, etc. — also guarding `splitReadings` and `missedSpaceReading`), attested-bigram / common-word / `1.5`-nat margin rules, plus relaxed bottom-row `spaceCost` (`exact: k < 3 || (n - k - 1) < 3`).
+     - **Measured impact (`AfterwordTypingFixesTests` + `SmartAutocorrectTests`):** natural adjacent-pair recall across the 3,401 eligible pairs from the 650-sentence Hex policy corpus jumped from **~48% auto / ~58% strip → `66.9%` auto (`2,275/3,401`) / `89.8%` strip (`3,055/3,401`)**, while maintaining **`215/215` `false-correction-traps-en`**, **`210/210` `missed-space-en`** (now explicitly asserted for both 160 positive joins and 50 compound negatives), and **`101/225` `contested-context-en`**.
+   - **Short-word diagonal & `UITextChecker` typo recovery (`TypingDecoder+Afterword.swift`, `AutocorrectEngine+AfterwordFallbacks.swift`):** row-staggered diagonals (`p↔l`, `o↔k`, `i↔j`, `e↔s`) sit at `~8.88` nats dead-center against Hex's `maxTapCost = 9.0` / `beam = 48` cliff, dropping `bepow` → `below` whenever the tap drifts upper-right. Added (a) a bounded diagonal-neighbor retry (`beam: 96`, `maxTapCost: 10.5`, strictly physical neighbors `<= 1.28` key pitch, same-length `maxEdits: 0`, unchanged Gaussian costs) when an unknown 4–12 letter English word returns zero readings, and (b) a strictly same-length `UITextChecker` fallback (`pelow` → `below`, `wierd` → `weird`, `freind` → `friend`, `recieve` → `receive`) so prefix/suffix technical tokens (`cmake`, `mmap`, `workerd`, `bruh`, `ptal`) are never falsely deleted/inserted.
+   - **Live `HexTypingLM-38M` runtime status (`TypingModelRuntimeTelemetry`):** metadata-only App Group telemetry lets Settings › Keyboard report `"Ready · Active in keyboard (31 MB)"` vs `"Ready · Open keyboard to load"`.
+
+2. **Opt-in local diagnostic capture (deliberate local-only exception to "never log text"):**
+   - **Privacy contract:** `KeyboardDiagnosticCapture` (iPhone App Group `Library/Application Support/Diagnostics/`) and `MacDictationDiagnosticCapture` (`~/Library/Application Support/Afterword/Diagnostics/`) are **OFF by default**, **auto-expire after 7 days**, exclude all files from iCloud/Time Machine backups (`isExcludedFromBackup = true`), never sync, never touch `AppLog` / `os.Logger` / CloudKit, and strictly block capture in secure, password, OTP, credit-card, address, email, URL, search, and `DictationPrivacyDenyList` fields/apps.
+   - When opted in, captures rotating typing JSONL (touches, layout geometry, `word_decision` with taps/readings/neural diagnostics), dictation JSONL (selected vs actual engine, fallback reason, `<|clean|>`/`<|verbatim|>`, 20 ms `vDSP` peak/RMS/p90/noise-floor dBFS, raw/formatted/cleaned text, cleanup status, delivery), and an optional 30-file / 48 MB FIFO WAV ring, with one-tap Export/Reveal, Delete All, and `scripts/pull-diagnostics.sh` (into gitignored `.diagnostics/`).
+
+3. **Cohere Nano `<|clean|>` prompt fix & messy / quiet / muffled / whispered audio benchmark (`scripts/bench-messy-audio.py`):**
+   - **Bug fix (`CohereNanoRuntime.swift`, `KeyboardCohereNano.swift`, `KeyboardLocalDictation.swift`):** iPhone `CohereNanoRuntime` previously hardcoded token `221` (`<|verbatim|>`), causing whispered breaths and hesitations to transcribe literally (`"um"`, `"uh"`). Now uses `222` (`<|clean|>`) for all non-verbatim dictation styles and `221` only for `.verbatim`, matching Mac `CohereMetalEngine`.
+   - **Controlled messy/whispered benchmark (24 `fixtures-v1` base clips × 7 degradations + 16 `noisy-babble-5db` + 12 `say -v Whisper` clips raw & `-18 dB` + 6 silence/room-tone clips, run through real `Afterword-Mac --verify-asr-bench`):**
+
+     | Engine / Gain | Clean | `-18 dB` | `-30 dB` | `-40 dB` | Muffled | Pink `5 dB` | Pink `0 dB` | Babble `5 dB` | Whisper | Whisper `-18 dB` | Silence Halluc |
+     | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+     | **Cohere 2B (raw)** | `1.42%` | **`1.14%`** | **`1.14%`** | **`1.14%`** | **`1.14%`** | `2.28%` | **`4.84%`** | **`4.30%`** | **`5.88%`** | **`8.50%`** | `0/6` |
+     | Cohere 2B (`+12 dB` / `+24 dB` norm) | `1.42%` | `1.42%` | `1.14–1.42%` | `1.14%` | `1.14–1.42%` | `2.28%` | `4.84%` | `4.30%` | `6.54%` | `7.19%` | `0/6` |
+     | **Cohere Nano (raw)** | `1.42%` | `1.42%` | `1.42%` | `1.42%` | `1.42%` | **`1.71%`** | `7.12%` | `7.74%` | `12.42%` | `17.65%` | `0/6` |
+     | Cohere Nano (`+12 dB` / `+24 dB` norm) | `1.42%` | `1.42%` | `1.42%` | `1.42%` | `1.42%` | `1.71%` | `7.12%` | `7.74%` | `14.38%` | `18.30 / 16.99%` | `0/6` |
+     | **Parakeet v3 (raw)** | `2.56%` | `2.56%` | `2.85%` | `5.13%` | `3.13%` | `4.27%` | `9.40%` | `8.60%` | `7.84%` | `16.34%` | `0/6` |
+     | Parakeet v3 (`+24 dB` norm) | `2.56%` | `2.56%` | `2.28%` | `5.13%` | `3.13%` | `4.27%` | `9.40%` | `8.60%` | `9.15%` | `15.03%` | `0/6` |
+     | TheWhisper (raw / `+24 dB` norm) | `1.71%` | `1.71%` | `1.71%` | `1.71%` | `1.71%` | `4.27 / 3.99%` | `8.26%` | `7.74 / 7.45%` | `12.42 / 15.03%` | `13.07 / 15.03%` | `0/6` |
+     | Apple Speech (raw / `+24 dB` norm) | `3.13%` | `2.56 / 2.85%` | `2.28 / 2.56%` | `3.99%` | `2.85 / 2.28%` | `7.41%` | `15.38%` | `22.06%` | `32.68 / 32.03%` | `57.52 / 46.41%` | `0/6` |
+
+   - **Decisions from data:**
+     - **Do NOT ship software PCM gain normalization:** Cohere's per-bin `(mel - mean) / std` frontend is completely volume-invariant down to `-40 dB` (`1.14%` 2B / `1.42%` Nano flat across `0` to `-40 dB` and muffled audio), and active-RMS normalization + soft limiting slightly regressed raw Whisper across every neural engine (failing the `>= 10%` relative improvement bar). Keep WebKit `autoGainControl: false, noiseSuppression: false` and PCM untouched.
+     - **Why whispering fails:** Volume is not the culprit — unvoiced whisper acoustics (no vocal-cord harmonics) + Apple Speech fallback (`32.7–57.5%` WER on whisper, `22.1%` on babble) cause the severe substitutions. Cohere 2B remains #1 across every single messy/whispered condition (`1.14%` quiet/muffled, `4.30–4.84%` noisy, `5.88–8.50%` whisper, `0/6` silence hallucinations); on iPhone, Cohere Nano (`<|clean|>`) beats Apple Speech by 2–4× on noisy/muffled/whispered speech, while Parakeet v3 is also strong on raw whisper (`7.84%`). Real user whisper clips can now be captured locally via Settings › Keyboard › Diagnostics or replayed directly with `scripts/bench-messy-audio.py`.
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

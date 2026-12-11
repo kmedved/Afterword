@@ -109,6 +109,9 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var syncCloudKeysInICloud = PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
     @State private var showsSetupDetails = false
     @State private var showsAdvanced = false
+    @State private var diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
+    @State private var diagnosticExportURL: URL?
+    @State private var confirmsPurgeDiagnostics = false
     @State private var now = Date()
     private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -135,6 +138,7 @@ struct iPhoneKeyboardSettingsView: View {
             replacementsSection
             typingSection
             SmartContextAutocorrectSection()
+            diagnosticsSection
             advancedSection
         }
         .navigationTitle("Keyboard")
@@ -142,9 +146,20 @@ struct iPhoneKeyboardSettingsView: View {
         .tint(keyboardTint)
         .onAppear {
             model.reload()
+            diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
             if model.preferences.captureMode == .warmSessionOnly || store.dictationSession?.isWarm == true {
                 showsAdvanced = true
             }
+        }
+        .confirmationDialog("Delete Local Diagnostics?", isPresented: $confirmsPurgeDiagnostics, titleVisibility: .visible) {
+            Button("Delete All Diagnostics", role: .destructive) {
+                KeyboardDiagnosticCapture.shared.purgeAll()
+                diagnosticExportURL = nil
+                diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Deletes all locally captured typing logs, dictation logs, and diagnostic audio clips on this iPhone.")
         }
         .onReceive(clock) {
             now = $0
@@ -152,6 +167,7 @@ struct iPhoneKeyboardSettingsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             model.reload()
+            diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
             microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
         }
     }
@@ -671,6 +687,81 @@ struct iPhoneKeyboardSettingsView: View {
             Toggle("Haptics", isOn: model.binding(\.haptics))
             Toggle("Auto-Capitalization", isOn: model.binding(\.autoCapitalization))
         }
+    }
+
+    // MARK: - Local Diagnostics (Opt-In)
+
+    private var diagnosticsSection: some View {
+        Section {
+            Toggle(
+                "Record Local Diagnostics (7 Days)",
+                isOn: Binding(
+                    get: { diagnosticSummary.isEnabled },
+                    set: { enabled in
+                        KeyboardDiagnosticCapture.shared.setEnabled(enabled)
+                        KeyboardBridgeSignal.preferences.post()
+                        diagnosticExportURL = nil
+                        diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
+                    }
+                )
+            )
+            if diagnosticSummary.isEnabled {
+                Toggle(
+                    "Include Dictation Audio Clips",
+                    isOn: Binding(
+                        get: { diagnosticSummary.saveAudio },
+                        set: { save in
+                            KeyboardDiagnosticCapture.shared.setSaveAudio(save)
+                            KeyboardBridgeSignal.preferences.post()
+                            diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
+                        }
+                    )
+                )
+                if let expires = diagnosticSummary.expiresAt {
+                    LabeledContent("Auto-off") {
+                        Text(expires.formatted(date: .abbreviated, time: .shortened))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if diagnosticSummary.totalBytes > 0 || diagnosticSummary.isEnabled {
+                LabeledContent("Stored locally") {
+                    Text(Self.formatDiagnosticStorage(diagnosticSummary))
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if diagnosticSummary.totalBytes > 0 {
+                if let exportURL = diagnosticExportURL {
+                    ShareLink(item: exportURL) {
+                        Label("Share Diagnostics Archive", systemImage: "square.and.arrow.up")
+                    }
+                } else {
+                    Button {
+                        diagnosticExportURL = KeyboardDiagnosticCapture.shared.exportZipURL()
+                    } label: {
+                        Label("Prepare Diagnostics Export", systemImage: "archivebox")
+                    }
+                }
+                Button("Delete All Diagnostics", role: .destructive) {
+                    confirmsPurgeDiagnostics = true
+                }
+            }
+        } header: {
+            Text("Diagnostics")
+        } footer: {
+            Text("Off by default and auto-turns off after 7 days. Captures touch coordinates, autocorrect decisions, dictation transcripts, audio levels, and up to 30 recent WAV clips locally inside the App Group (excluded from iCloud backups and never synced or written to system logs). Password, OTP, credit-card, address, email, URL, and search fields are never recorded.")
+        }
+    }
+
+    private static func formatDiagnosticStorage(_ s: KeyboardDiagnosticCapture.Summary) -> String {
+        let logKB = Int((Double(s.typingBytes + s.dictationBytes) / 1_024.0).rounded())
+        if s.audioFileCount > 0 {
+            let audioMB = Double(s.audioBytes) / 1_048_576.0
+            return String(format: "%d KB logs · %d clips (%.1f MB)", logKB, s.audioFileCount, audioMB)
+        }
+        return "\(logKB) KB logs"
     }
 }
 

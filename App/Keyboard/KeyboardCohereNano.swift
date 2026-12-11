@@ -252,7 +252,7 @@ final class KeyboardCohereNano {
     /// Transcribes `url` with the loaded model, or returns the reason it can't, for Apple Speech
     /// to take the dictation: not loaded yet, another transcription running, longer than one
     /// window, or without the room it needs. Silence gives empty text.
-    func transcribe(_ url: URL, audioSeconds: Double) async -> Result<Transcript, Unavailable> {
+    func transcribe(_ url: URL, audioSeconds: Double, verbatim: Bool = false) async -> Result<Transcript, Unavailable> {
         let before = Self.memory()
         guard let loaded else {
             return .failure(Unavailable(reason: loadStatus.unavailableReason ?? "not loaded"))
@@ -282,7 +282,7 @@ final class KeyboardCohereNano {
         let started = Date()
         do {
             let text = try await Task.detached(priority: .userInitiated) {
-                try runtime.transcribe(audioURL: url)
+                try runtime.transcribe(audioURL: url, verbatim: verbatim)
             }.value
             let after = Self.memory()
             KeyboardDiagnostics.log.info(String(

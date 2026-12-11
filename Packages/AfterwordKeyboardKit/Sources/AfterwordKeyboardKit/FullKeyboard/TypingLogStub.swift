@@ -1,11 +1,10 @@
 import UIKit
+import AfterwordCore
 
-// Afterword records no typing logs. Hex's keyboard, which this package is adapted from, records
-// them for its own research when a tester turns on Settings › Privacy › Advanced › Record typing
-// logs. These do-nothing stand-ins keep Hex's call sites compiling unchanged, so later syncs with
-// Hex stay mechanical. `FullKeyboardEngine.typingLog` and `FullKeyboardView.typingLog` are always
-// nil and `TypingLogger` cannot be created, so no call through them ever runs, and Swift's
-// optional chaining skips building their arguments too.
+// Afterword local opt-in diagnostic logger implementing Hex's exact `TypingLogger` API so all
+// upstream call sites compile unchanged. When opt-in `KeyboardDiagnosticCapture` is OFF — or
+// inside any secure, credential, OTP, card, address, or literal field — `engine.typingLog` is
+// `nil`, so Swift optional chaining skips building all arguments with zero CPU/RAM overhead.
 
 indirect enum TypingLogValue: Equatable, Sendable {
     case int(Int)
@@ -23,6 +22,24 @@ indirect enum TypingLogValue: Equatable, Sendable {
     }
     static func text(_ value: String?) -> TypingLogValue { value.map(TypingLogValue.string) ?? .null }
     static func strings(_ values: [String]) -> TypingLogValue { .array(values.map(TypingLogValue.string)) }
+
+    var jsonObject: Any {
+        switch self {
+        case .int(let v): return v
+        case .number(let v, let places):
+            guard v.isFinite else { return NSNull() }
+            let scale = pow(10.0, Double(places))
+            return (v * scale).rounded() / scale
+        case .string(let s): return s
+        case .bool(let b): return b
+        case .null: return NSNull()
+        case .array(let arr): return arr.map(\.jsonObject)
+        case .object(let fields):
+            var dict: [String: Any] = [:]
+            for f in fields { dict[f.key] = f.value.jsonObject }
+            return dict
+        }
+    }
 }
 
 struct TypingLogField: Equatable, Sendable {
@@ -41,45 +58,242 @@ enum TypingLogTouchPhase: String, Sendable {
 
 @MainActor
 final class TypingLogger {
-    private init() {}
+    static let shared = TypingLogger(store: .shared)
 
-    func keyboardState(layout: KeyboardLayout, shift: ShiftStateMachine, cause: String) {}
-    func viewGeometry(size: CGSize, safeArea: UIEdgeInsets) {}
-    func commitGeometry() {}
-    func touch(_ phase: TypingLogTouchPhase, id: Int, sample: KeyTouchSample, key: KeyboardKey?, under: KeyboardKey? = nil) {}
-    func edit(_ op: String, _ fields: [TypingLogField] = []) {}
-    func ui(_ action: String, _ fields: [TypingLogField] = []) {}
-    func suggestionsChanged(_ suggestions: [KeyboardSuggestion]) {}
-    func context(_ why: String, force: Bool = false) {}
+    private let store: KeyboardDiagnosticCapture
+    private var lastGeometryKey: String?
+    private var lastLayoutKey: String?
+    private var pendingGeometry: (size: CGSize, safeArea: UIEdgeInsets)?
 
-    static func candidates(_ suggestions: [KeyboardSuggestion]) -> TypingLogValue { .null }
-    nonisolated static func keyID(_ kind: KeyKind) -> String { "" }
+    init(store: KeyboardDiagnosticCapture) {
+        self.store = store
+    }
+
+    func keyboardState(layout: KeyboardLayout, shift: ShiftStateMachine, cause: String) {
+        let key = "\(layout.width)x\(layout.totalHeight)-\(layout.posture)-\(layout.isSplit)-\(layout.layer)-\(layout.orientation)"
+        guard key != lastLayoutKey || cause == "field" else { return }
+        lastLayoutKey = key
+        let keyMap: [[String: Any]] = layout.keys.compactMap { k -> [String: Any]? in
+            let id = Self.keyID(k.kind)
+            guard !id.isEmpty else { return nil }
+            var item: [String: Any] = [
+                "k": id,
+                "r": k.row,
+                "f": Self.roundRect(k.frame),
+                "h": Self.roundRect(k.hitFrame),
+            ]
+            if let gap = k.gapHitFrame { item["g"] = Self.roundRect(gap) }
+            return item
+        }
+        store.appendTypingEvent([
+            "kind": "layout",
+            "cause": cause,
+            "width": Self.round2(layout.width),
+            "height": Self.round2(layout.totalHeight),
+            "posture": "\(layout.posture)",
+            "orientation": "\(layout.orientation)",
+            "split": layout.isSplit,
+            "layer": "\(layout.layer)",
+            "rowGap": Self.round2(layout.metrics.rowGap),
+            "keyHeight": Self.round2(layout.metrics.keyHeight),
+            "shift": "\(shift.state)",
+            "keys": keyMap,
+        ])
+    }
+
+    func viewGeometry(size: CGSize, safeArea: UIEdgeInsets) {
+        pendingGeometry = (size, safeArea)
+    }
+
+    func commitGeometry() {
+        guard let g = pendingGeometry else { return }
+        pendingGeometry = nil
+        let key = "\(Self.round2(g.size.width))x\(Self.round2(g.size.height))-\(Self.round2(g.safeArea.bottom))"
+        guard key != lastGeometryKey else { return }
+        lastGeometryKey = key
+        store.appendTypingEvent([
+            "kind": "geometry",
+            "w": Self.round2(g.size.width),
+            "h": Self.round2(g.size.height),
+            "safe": [Self.round2(g.safeArea.top), Self.round2(g.safeArea.left), Self.round2(g.safeArea.bottom), Self.round2(g.safeArea.right)],
+        ])
+    }
+
+    func touch(_ phase: TypingLogTouchPhase, id: Int, sample: KeyTouchSample, key: KeyboardKey?, under: KeyboardKey? = nil) {
+        var event: [String: Any] = [
+            "kind": "touch",
+            "phase": phase.rawValue,
+            "id": id,
+            "t": Self.round3(sample.timestamp),
+            "x": Self.round2(sample.point.x),
+            "y": Self.round2(sample.point.y),
+        ]
+        if sample.majorRadius > 0 { event["rad"] = Self.round2(sample.majorRadius) }
+        if let key {
+            event["key"] = Self.keyID(key.kind)
+            event["row"] = key.row
+            event["dx"] = Self.round2(sample.point.x - key.frame.midX)
+            event["dy"] = Self.round2(sample.point.y - key.frame.midY)
+        }
+        if let under {
+            let underID = Self.keyID(under.kind)
+            if underID != key.map({ Self.keyID($0.kind) }) {
+                event["under"] = underID
+            }
+        }
+        store.appendTypingEvent(event)
+    }
+
+    func edit(_ op: String, _ fields: [TypingLogField] = []) {
+        var event: [String: Any] = ["kind": "edit", "op": op]
+        for f in fields { event[f.key] = f.value.jsonObject }
+        store.appendTypingEvent(event, flushNow: op == "autocorrect" || op == "autocorrect_undo")
+    }
+
+    func ui(_ action: String, _ fields: [TypingLogField] = []) {
+        var event: [String: Any] = ["kind": "ui", "action": action]
+        for f in fields { event[f.key] = f.value.jsonObject }
+        store.appendTypingEvent(event)
+    }
+
+    func suggestionsChanged(_ suggestions: [KeyboardSuggestion]) {
+        guard !suggestions.isEmpty else { return }
+        store.appendTypingEvent([
+            "kind": "suggestions",
+            "items": Self.candidates(suggestions).jsonObject,
+        ])
+    }
+
+    func context(_ why: String, force: Bool = false) {
+        store.appendTypingEvent(["kind": "context", "why": why], flushNow: force)
+    }
+
+    func wordDecision(
+        typed: String,
+        previous: String?,
+        taps: [CGPoint]?,
+        decision: TypingDecoder.Decision?,
+        replacement: String?,
+        source: String,
+        typingLMState: String
+    ) {
+        var event: [String: Any] = [
+            "kind": "word_decision",
+            "typed": typed,
+            "src": source,
+            "typingLM": typingLMState,
+        ]
+        if let previous { event["prev"] = previous }
+        if let replacement { event["replacement"] = replacement }
+        if let taps {
+            event["taps"] = taps.map { [Self.round2($0.x), Self.round2($0.y)] }
+        }
+        if let decision {
+            event["literalCost"] = Self.round2(decision.literalCost)
+            event["readings"] = decision.readings.prefix(3).map {
+                ["text": $0.text, "cost": Self.round2($0.cost)] as [String: Any]
+            }
+            if !decision.nearMisses.isEmpty {
+                event["nearMisses"] = decision.nearMisses.prefix(2).map {
+                    ["text": $0.text, "cost": Self.round2($0.cost)] as [String: Any]
+                }
+            }
+            if let diag = decision.neuralDiagnostic {
+                event["neuralScored"] = diag.scored
+                if let delta = diag.deltaLogProb { event["neuralDelta"] = Self.round2(delta) }
+                if let bigram = diag.bigramPick { event["bigramPick"] = bigram }
+            }
+        }
+        store.appendTypingEvent(event, flushNow: true)
+    }
+
+    static func candidates(_ suggestions: [KeyboardSuggestion]) -> TypingLogValue {
+        .array(suggestions.prefix(3).map { s in
+            .object([
+                TypingLogField("text", .string(s.replacement)),
+                TypingLogField("auto", .bool(s.willAutoReplace)),
+            ])
+        })
+    }
+
+    nonisolated static func keyID(_ kind: KeyKind) -> String {
+        switch kind {
+        case .character(let c): return c
+        case .shift: return "shift"
+        case .layerSwitch(let layer): return "layer:\(layer)"
+        case .delete: return "delete"
+        case .space: return "space"
+        case .returnKey: return "return"
+        case .dictate: return "dictate"
+        case .globe: return "globe"
+        case .emoji: return "emoji"
+        case .dismiss: return "dismiss"
+        }
+    }
+
+    private static func round2(_ v: CGFloat) -> Double { (Double(v) * 100).rounded() / 100 }
+    private static func round2(_ v: Double) -> Double { v.isFinite ? (v * 100).rounded() / 100 : 0 }
+    private static func round3(_ v: Double) -> Double { v.isFinite ? (v * 1_000).rounded() / 1_000 : 0 }
+    private static func roundRect(_ r: CGRect) -> [Double] {
+        [round2(r.minX), round2(r.minY), round2(r.width), round2(r.height)]
+    }
 }
 
 extension FullKeyboardEngine {
-    /// Hex's typing-log features for a correction (`FullKeyboardEngine+LogFeatures`, not ported).
-    func correctionFeatures(from original: String, to corrected: String) -> [TypingLogField] { [] }
+    /// Basic diagnostic features for an applied autocorrection (active only when `typingLog != nil`).
+    func correctionFeatures(from original: String, to corrected: String) -> [TypingLogField] {
+        [
+            TypingLogField("split", .bool(corrected.contains(" ") && !original.contains(" "))),
+            TypingLogField("lenDiff", .int(corrected.count - original.count)),
+            TypingLogField("isSplitLayout", .bool(layout.isSplit)),
+            TypingLogField("posture", .string("\(layout.posture)")),
+        ]
+    }
 
-    /// Hex's typing-log record of the neural model's view of a forward correction (not ported).
-    func forwardLMFields(before: String?, replacement: String, sureOnly: Bool) -> [TypingLogField] { [] }
+    /// Neural LM diagnostic fields for a forward correction (active only when `typingLog != nil`).
+    func forwardLMFields(before: String?, replacement: String, sureOnly: Bool) -> [TypingLogField] {
+        guard !sureOnly, let diag = autocorrect.lastFixNeuralDiagnostic else { return [] }
+        var fields: [TypingLogField] = [
+            TypingLogField("lmScored", .bool(diag.scored)),
+        ]
+        if let delta = diag.deltaLogProb {
+            fields.append(TypingLogField("lmDelta", .number(delta, places: 2)))
+        }
+        if let bigram = diag.bigramPick {
+            fields.append(TypingLogField("bigramPick", .string(bigram)))
+        }
+        if let ms = diag.prefetchMS {
+            fields.append(TypingLogField("lmPrefetchMs", .ms(ms)))
+        }
+        return fields
+    }
 }
 
 extension FullKeyboardEngine {
-    /// Hex's typing-log record of a sentence-aware swipe pick (not ported).
+    /// Neural LM diagnostic fields for a swipe pick (active only when `typingLog != nil`).
     func swipeLMFields(
         leftContext: String,
         chosen: String,
         bigramPick: String?,
         diagnostic: SwipeNeuralBlend.Diagnostic?
-    ) -> [TypingLogField] { [] }
+    ) -> [TypingLogField] {
+        guard let diagnostic else { return [] }
+        var fields: [TypingLogField] = [
+            TypingLogField("lmScored", .bool(diagnostic.scored)),
+        ]
+        if let bigramPick {
+            fields.append(TypingLogField("bigramPick", .string(bigramPick)))
+        }
+        return fields
+    }
 }
 
 extension FullKeyboardView {
-    /// Always nil: Afterword records no typing logs.
-    var typingLog: TypingLogger? { nil }
+    /// Delegates to `engine.typingLog` (nil whenever opt-in capture is off or the field is blocked).
+    var typingLog: TypingLogger? { engine.typingLog }
 }
 
 extension KeyboardKeyPlaneView {
-    /// Always nil: Afterword records no typing logs.
-    var typingLog: TypingLogger? { nil }
+    /// Delegates to `engine.typingLog` (nil whenever opt-in capture is off or the field is blocked).
+    var typingLog: TypingLogger? { engine.typingLog }
 }

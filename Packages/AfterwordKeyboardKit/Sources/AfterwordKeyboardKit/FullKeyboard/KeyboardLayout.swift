@@ -183,6 +183,8 @@ enum KeyboardPosture: Equatable, Sendable {
         // Duo (its keycaps start 54.5 px in at 2.95 px per point), so the platter's own inset and
         // the keys' margin add up to it.
         case .cover: 18.5
+        // Unfolded: 86 pt in on the 951 pt split screen, 19 pt joined (Hex #3683/#3764, measured
+        // beside Apple's keyboard on a Duo, iOS 27.3).
         case .unfoldedWide: 86
         case .unfoldedTall: 19
         }
@@ -345,7 +347,7 @@ struct KeyboardMetrics: Equatable, Sendable {
         ) -> KeyboardMetrics {
             KeyboardMetrics(
                 side: side, gap: gap, rowGap: rowGap, keyHeight: keyHeight,
-                stripTop: padClearance, stripHeight: insetStripHeight, stripBottom: stripBottom,
+                stripTop: padKeepsShortcutBarClear ? padClearance : 0, stripHeight: insetStripHeight, stripBottom: stripBottom,
                 keysTop: 0, keysBottom: keysBottom, cornerRadius: keyCornerRadius, pad: placement,
                 accentCellWidth: accentCell
             )
@@ -384,6 +386,10 @@ struct KeyboardMetrics: Equatable, Sendable {
 
     /// The room a docked iPad keyboard keeps clear above its strip, for iPadOS's shortcut bar.
     static let padClearance: CGFloat = 44
+
+    /// Whether iPadOS draws its shortcut bar over a docked keyboard's top instead of above it
+    /// (iPadOS 26 only; iPadOS 27 draws it above the keyboard, Hex #3744/#3764).
+    static var padKeepsShortcutBarClear: Bool { KeyboardLanguage.systemMajorVersion < 27 }
 
     /// `windowInset` is how far iOS set the keyboard in from each side of the screen (the Duo).
     /// `pad` is the iPad keyboard to draw, nil on an iPhone. `numberRow` adds Settings ›
@@ -457,18 +463,21 @@ struct KeyboardMetrics: Equatable, Sendable {
             return Self.appleBarIsMeasured ? base.withAppleBar(turned: orientation == .landscape) : base
         }
 
-        // The Duo: Apple's row pitch for each screen (56 pt folded, 59.7 pt unfolded and turned,
-        // 51.7 pt unfolded upright), keycaps starting where Apple's do, and no gap under the strip.
+        // The Duo: Apple's row pitch for each screen (56 pt folded, 63.7 pt unfolded upright,
+        // 55.1 pt unfolded and turned; Hex #3683/#3764, measured beside Apple's keyboard on Duo
+        // iOS 27.3), keycaps starting where Apple's do, and no gap under the strip.
         var keyHeight = base.keyHeight
         var rowGap = base.rowGap
+        var gap = base.gap
         if orientation == .portrait {
             switch posture {
             case .unfoldedTall:
-                keyHeight = 46
-                rowGap = 13.7
+                keyHeight = 49.6
+                rowGap = 14.1
+                gap = 9
             case .unfoldedWide:
-                keyHeight = 39
-                rowGap = 12.7
+                keyHeight = 41.7
+                rowGap = 13.4
             case .cover:
                 keyHeight = 45
                 rowGap = 11
@@ -492,16 +501,21 @@ struct KeyboardMetrics: Equatable, Sendable {
         // Measured folded and upright only; unfolded, and folded in landscape, the strip is still
         // Apple's whole bar right on the keys. Folded and upright (iOS 27.2 simulator, beside
         // Apple's keyboard) Apple's row 4 ends 7 pt above the keyboard's bottom and its keycaps
-        // round 9.8 pt; Afterword drew 5 pt and 7.9 pt, its rows 2 pt low. Unfolded keeps the 5 pt
-        // under row 4 it was measured with.
+        // round 9.8 pt. Unfolded, Apple's row 4 ends 3.3 pt (upright) and 4 pt (turned) above
+        // where iOS ends the view (Hex #3683/#3764, iOS 27.3).
         let coverPortrait = posture == .cover && orientation == .portrait
+        let keysBottom: CGFloat = coverPortrait
+            ? 7
+            : orientation == .portrait && posture != .phone
+                ? (posture == .unfoldedTall ? 3.3 : 4)
+                : orientation == .portrait ? 5 : base.keysBottom
         return KeyboardMetrics(
-            side: side, gap: base.gap, rowGap: rowGap, keyHeight: keyHeight,
+            side: side, gap: gap, rowGap: rowGap, keyHeight: keyHeight,
             stripTop: base.stripTop,
             stripHeight: coverPortrait ? coverStripHeight : insetStripHeight,
             stripBottom: coverPortrait ? stripGap : 0,
             keysTop: base.keysTop,
-            keysBottom: coverPortrait ? 7 : orientation == .portrait ? 5 : base.keysBottom,
+            keysBottom: keysBottom,
             cornerRadius: coverPortrait ? 9.8 : base.cornerRadius,
             bottomRowReturnColumn: coverPortrait ? 8.5 : base.bottomRowReturnColumn,
             bottomRowLeadColumn: coverPortrait ? 1.5 : base.bottomRowLeadColumn,
@@ -735,6 +749,7 @@ struct KeyboardLayout: Equatable, Sendable {
                 language: language,
                 letters: letters,
                 dictatePlacement: dictatePlacement,
+                posture: posture,
                 joinedUnfoldedWide: joinsUnfoldedKeyboard && posture == .unfoldedWide && orientation == .portrait,
                 dvorakPunctuation: self.dvorakPunctuation,
                 commaPeriodKeys: self.commaPeriodKeys
@@ -989,6 +1004,7 @@ struct KeyboardLayout: Equatable, Sendable {
         language: KeyboardLanguage,
         letters: KeyboardLetterLayout,
         dictatePlacement placement: DictateKeyPlacement,
+        posture: KeyboardPosture,
         joinedUnfoldedWide: Bool,
         dvorakPunctuation: Bool,
         commaPeriodKeys: Bool
@@ -1102,6 +1118,11 @@ struct KeyboardLayout: Equatable, Sendable {
         // With Dvorak punctuation on row 1, web search needs no `.` beside space and takes the
         // plain text bottom row; URL and email keep `/` and `@` without a second `.`.
         let layoutField: KeyboardFieldKind = field.isNumberPad || (punctuation && field == .webSearch) ? .text : field
+        // Apple's portrait bottom row stands on row 3's letter columns: an iPhone's, the Duo
+        // unfolded upright's, and the joined one's. The Duo unfolded and turned is 41.7 pt tall
+        // but keeps its emoji key's whole keycap (`emojiTakesTheMiddle`, Hex #3764).
+        let portraitRow = joinedUnfoldedWide || (m.keyHeight >= 40 && posture != .unfoldedWide)
+        let emojiTakesTheMiddle = m.keyHeight >= 40 && posture != .unfoldedWide
         let isCompactBottomRow = showsGlobe || showsEmoji || layoutField != .text
         // Docked on an iPad, the email and web rows' function keys are one letter wide, as Apple's
         // are there, so the hide-keyboard key fits beside them.
@@ -1160,7 +1181,7 @@ struct KeyboardLayout: Equatable, Sendable {
             add(.space, row: 3, x: spaceStart, w: max(lw, spaceEnd - spaceStart), label: "space")
             add(.returnKey, row: 3, x: returnStart, w: right - returnStart, label: "return")
         } else if layoutField == .text || layoutField == .webSearch && m.bottomRowReturnColumn == nil,
-                  m.keyHeight >= 40 || m.pad == .floating || joinedUnfoldedWide {
+                  portraitRow || m.pad == .floating {
             // Apple's portrait bottom row stands on row 3's letter columns: 123 (and emoji, or
             // the globe on a Home-button iPhone) share the width from the edge to z's right edge,
             // the space bar runs from x to n, and return from m to the edge. With no emoji key
@@ -1266,7 +1287,7 @@ struct KeyboardLayout: Equatable, Sendable {
                     // Apple's emoji key takes only the middle of its keycap, leaving a 9 pt strip
                     // beside the space bar that types nothing. Space takes half of it, keeping a
                     // 4.5 pt dead buffer beside emoji so a thumb aimed at it doesn't type space.
-                    let emojiHitMaxX = rowKeys[i - 1].frame.maxX - (m.keyHeight >= 40 ? 6 : 0)
+                    let emojiHitMaxX = rowKeys[i - 1].frame.maxX - (emojiTakesTheMiddle ? 6 : 0)
                     if hit.minX - emojiHitMaxX > 4.5 {
                         hit.origin.x -= 4.5
                         hit.size.width += 4.5
@@ -1276,7 +1297,7 @@ struct KeyboardLayout: Equatable, Sendable {
                     hit.size.height = item.frame.maxY - y0
                     spaceBand = (min(spaceBand?.0 ?? x0, x0), max(spaceBand?.1 ?? x1, x1))
                 }
-                if item.kind == .emoji, row == 3, m.keyHeight >= 40 {
+                if item.kind == .emoji, row == 3, emojiTakesTheMiddle {
                     // Apple's emoji key takes taps only well inside its keycap, 6 pt in from each
                     // side and 7.5 pt below its top, and the margins around it type nothing:
                     // a finger aimed at 123 or space that lands near it doesn't switch keyboards.

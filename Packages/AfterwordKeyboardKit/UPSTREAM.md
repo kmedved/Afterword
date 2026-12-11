@@ -92,6 +92,28 @@ Keep these when merging Hex again (they are small edits inside upstream files):
   recording panel's `metrics`, `horizontalInset`, `sideKeyWidth`, and split `column` before the
   initial `layoutIfNeeded()` and `beginReveal`, and clears the reveal mask once open so a
   mid-recording Duo fold/unfold never clips the waveform.
+- **Unfolded iPhone Duo geometry & iPadOS 27 clearance (Hex PR #3764 selective port):**
+  `KeyboardLayout.swift` ports Hex PR `#3764` (`unfoldedTall` 49.6 pt keycap / 14.1 pt rowGap /
+  9 pt gap / 3.3 pt bottom; `unfoldedWide` 41.7 pt keycap / 13.4 pt rowGap / 4 pt bottom;
+  `padKeepsShortcutBarClear = systemMajorVersion < 27`).
+- **Split Duo spacebar gap hit-frame & lift-time slide-to-space:** `KeyboardLayout+Split.swift`
+  populates `gapHitFrame` for both left and right split spacebars (matching portrait
+  `KeyboardLayout.swift`), and `KeyboardKeyPlaneView.ended(id:sample:)` checks
+  `engine.rowTwoSlideToSpace(touch, at: sample.point)` at lift so fast `b/v/n`→Space taps with no
+  intermediate `touchesMoved` event still commit Space.
+- **Guarded exact 2-word missed-space & short-word typo recovery (`TypingDecoder+Afterword.swift`,
+  `AutocorrectEngine+AfterwordFallbacks.swift`):** 1-line hooks in `TypingDecoder.swift` and
+  `AutocorrectEngine.swift` add: (a) exact 2-word missed-space recovery (`s <= 20.0` auto / `<= 24.0`
+  strip with a compound/brand/dev allowlist and bigram/frequency/margin guardrails), (b) relaxed
+  bottom-row `spaceCost` split (`exact: k < 3 || (n - k - 1) < 3`), (c) bounded diagonal-neighbor
+  retry (`beam: 96`, `maxTapCost: 10.5`, physical neighbors `<= 1.28` pitch) when an unknown 4–12
+  letter word returns zero readings (`bepow` → `below`), and (d) guarded same-length `UITextChecker`
+  fallback (`pelow` → `below`, `grammer` → `grammar`).
+- **Opt-in local diagnostic capture & runtime typing-model telemetry (`Support/KeyboardDiagnosticCapture.swift`,
+  `TypingLogStub.swift`):** OFF by default, 7-day auto-expiry, App Group local-only JSONL + FIFO WAV
+  ring (excluded from backups, never written to `AppLog`/CloudKit, blocked in secure/credential/card/
+  address/literal fields), plus always-on metadata-only `TypingModelRuntimeTelemetry` surfaced in
+  Settings › Keyboard.
 
 ## Syncing again
 
@@ -127,6 +149,7 @@ it; merge upstream changes by hand.
 | `HEXShared/ParakeetLoadGuard.swift` | `KeyboardModelLoadGuard` in AfterwordCore |
 
 Left out on purpose: the Labs switch and keyboard-state notes, the 13 other languages and
-auto-detection (Afterword dictates English, prompt token `<|en|>` 62), CJK chunk joining, the
-Wi-Fi-only automatic download and its mobile-data prompt, Remove, the app's compile record and
-load guard, and the debug URL and folder overrides.
+auto-detection (Afterword dictates English, prompt token `<|en|>` 62, with `<|clean|>` 222 for
+non-verbatim styles and `<|verbatim|>` 221 only when `.verbatim` is selected, matching Mac
+`CohereMetalEngine`), CJK chunk joining, the Wi-Fi-only automatic download and its mobile-data
+prompt, Remove, the app's compile record and load guard, and the debug URL and folder overrides.

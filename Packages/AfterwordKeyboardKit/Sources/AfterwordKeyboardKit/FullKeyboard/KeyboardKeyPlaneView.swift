@@ -703,6 +703,9 @@ final class KeyboardKeyPlaneView: UIView {
             }
             if case .character = kind { armAccentTimer(for: id) }
             if kind == .space { armTrackpadHold(for: id) }
+            typingLog?.touch(.began, id: id, sample: sample, key: active.key, under: engine.layout.hitTest(sample.point))
+        } else {
+            typingLog?.touch(.began, id: id, sample: sample, key: nil, under: engine.layout.hitTest(sample.point))
         }
         swipe?.began(id: id, at: sample.point, time: sample.timestamp)
     }
@@ -749,6 +752,15 @@ final class KeyboardKeyPlaneView: UIView {
             return
         }
         swipe?.forget(id)
+        // Afterword: apply the row-2-to-space slide rescue once on lift for fast taps where
+        // UIKit delivered began → ended with no intermediate move event.
+        if let touch = engine.touches[id],
+           let space = engine.rowTwoSlideToSpace(touch, at: sample.point) {
+            engine.touches[id] = space
+            engine.onChange?()
+        }
+        let endingKey = engine.touches[id]?.key
+        typingLog?.touch(.ended, id: id, sample: sample, key: endingKey, under: engine.layout.hitTest(sample.point))
         let lingering = lingerKind(forEnding: id)
         if engine.touches[id]?.key.kind == .delete { stopDeleteRepeat() }
         finishDeleteSwipe(for: id)
@@ -865,6 +877,7 @@ final class KeyboardKeyPlaneView: UIView {
 
     func cancelled(id: Int, sample: KeyTouchSample) {
         cancelAccentTimer(for: id)
+        typingLog?.touch(.cancelled, id: id, sample: sample, key: engine.touches[id]?.key, under: engine.layout.hitTest(sample.point))
         if let swipe, swipe.owns(id) {
             swipe.cancelled(id: id)
             return

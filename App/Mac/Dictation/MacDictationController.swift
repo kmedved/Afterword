@@ -1,4 +1,5 @@
 #if os(macOS)
+import Accelerate
 import AfterwordCore
 import AppKit
 #if DEBUG
@@ -107,6 +108,7 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var isEditModeActive = false
     @Published private(set) var configuredCloudProviders: Set<DictationCloudProvider> = []
     @Published private(set) var foundationModelsStatus: String = "Checking…"
+    @Published private(set) var diagnosticSummary = MacDictationDiagnosticCapture.Summary.empty
 
     var hasSelectedCloudAPIKey: Bool {
         configuredCloudProviders.contains(preferences.cloudCleanup.model.provider)
@@ -138,6 +140,7 @@ final class MacDictationController: ObservableObject {
     private let latencyURL: URL
     private let syncedProjectSymbolsURL: URL
     private let lockURL: URL
+    private let diagnostics: MacDictationDiagnosticCapture
     private let audio: MacDictationAudioCapture
     private let vocabularyBooster: MacVocabularyBooster
     private let transcriber: MacDictationTranscriber
@@ -195,6 +198,10 @@ final class MacDictationController: ObservableObject {
         self.latencyURL = directory.appendingPathComponent("Latency.json")
         self.syncedProjectSymbolsURL = directory.appendingPathComponent("synced-project-symbols.json")
         self.lockURL = directory.appendingPathComponent("hotkey.lock")
+        self.diagnostics = MacDictationDiagnosticCapture(
+            rootDirectory: rootURL.appendingPathComponent("Diagnostics", isDirectory: true),
+            defaults: defaults
+        )
         let preferences = MacDictationPreferences.load(from: defaults)
         self.preferences = preferences
         self.machine = PushToTalkMachine(configuration: preferences.machineConfiguration)
@@ -231,6 +238,33 @@ final class MacDictationController: ObservableObject {
             preferences: preferences,
             configuredProviders: configuredCloudProviders
         )
+        self.diagnosticSummary = diagnostics.summary()
+    }
+
+    // MARK: - Opt-In Local Diagnostics
+
+    func refreshDiagnosticsSummary() {
+        diagnosticSummary = diagnostics.summary()
+    }
+
+    func setDiagnosticsEnabled(_ enabled: Bool) {
+        diagnostics.setEnabled(enabled)
+        diagnosticSummary = diagnostics.summary()
+    }
+
+    func setDiagnosticsSaveAudio(_ save: Bool) {
+        diagnostics.setSaveAudio(save)
+        diagnosticSummary = diagnostics.summary()
+    }
+
+    func revealDiagnosticsInFinder() {
+        diagnostics.ensureDirectoryIfNeeded()
+        NSWorkspace.shared.activateFileViewerSelecting([diagnostics.rootDirectory])
+    }
+
+    func purgeDiagnostics() {
+        diagnostics.purgeAll()
+        diagnosticSummary = diagnostics.summary()
     }
 
     static func cloudCleanupCanRun(
@@ -1012,7 +1046,13 @@ final class MacDictationController: ObservableObject {
         }
 
         generation &+= 1
-        let dictation = Dictation(generation: generation, epoch: ownershipEpoch, preferences: preferences)
+        let captureDiagSamples = diagnostics.isActive
+        let dictation = Dictation(
+            generation: generation,
+            epoch: ownershipEpoch,
+            preferences: preferences,
+            captureDiagnosticSamples: captureDiagSamples
+        )
         dictation.timings.keyDown = keyDownAt
         capturing = dictation
         if finishingCount > 0 {
@@ -1433,6 +1473,44 @@ final class MacDictationController: ObservableObject {
             timings: timings
         )
         record(entry, transcription: transcription, historyAllowed: dictation.preferences.historyEnabled)
+        let diagSamples = dictation.sink.takeDiagnosticSamples()
+        let isPrivacyBlocked = releaseTarget.isSecure
+            || (keyDownTarget.isSecure && sameTarget)
+            || DictationPrivacyDenyList.isDenied(bundleID: targetBundleID, extraDenied: prefs.deniedCloudBundleIDs)
+        if diagnostics.isActive, !isPrivacyBlocked {
+            let diagnosticsStore = diagnostics
+            let recordID = UUID().uuidString
+            let selectedChoice = prefs.engine.rawValue
+            let actualEngine = transcription.engineID
+            let modelName = transcription.model
+            let styleName = output.style.rawValue
+            let bundleID = releaseTarget.appBundleID
+            let audioMs = transcription.audioDurationMs
+            let formattedText = output.formattedText
+            let finalText = entry.text
+            let cleanupStatus = output.cleanup.rawValue
+            let insertionName = insertion.rawValue
+            let timingText = timings.summary
+            Task.detached(priority: .utility) { [weak self] in
+                diagnosticsStore.recordDictation(
+                    id: recordID,
+                    selectedEngine: selectedChoice,
+                    actualEngine: actualEngine,
+                    model: modelName,
+                    style: styleName,
+                    appBundleID: bundleID,
+                    audioDurationMs: audioMs,
+                    samples: diagSamples,
+                    rawText: raw,
+                    formattedText: formattedText,
+                    cleanedText: finalText,
+                    cleanupStatus: cleanupStatus,
+                    insertion: insertionName,
+                    timingSummary: timingText
+                )
+                await MainActor.run { self?.refreshDiagnosticsSummary() }
+            }
+        }
         log.info("Dictation \(insertion.rawValue) into \(releaseTarget.appBundleID ?? "unknown app"): \(text.count) chars, audio \(transcription.audioDurationMs) ms, \(timings.summary), cleanup \(output.cleanup.rawValue)")
         signposter.emitEvent("Dictation done", "\(timings.summary, privacy: .public)")
         lastResult = LastResult(
@@ -2171,7 +2249,7 @@ private final class Dictation {
     let preferences: MacDictationPreferences
     /// The frontmost app's process at the release instant.
     var releaseProcessID: pid_t?
-    let sink = DictationForwardingSink()
+    let sink: DictationForwardingSink
     var timings = DictationStageTimings()
     var isMuted = false
     var isFinishing = false
@@ -2181,10 +2259,16 @@ private final class Dictation {
     var session: Task<Result<any MacDictationRecognitionSession, SessionFailure>, Never>?
     var keyDownTarget: Task<MacDictationTarget, Never>?
 
-    init(generation: UInt64, epoch: UInt64, preferences: MacDictationPreferences) {
+    init(
+        generation: UInt64,
+        epoch: UInt64,
+        preferences: MacDictationPreferences,
+        captureDiagnosticSamples: Bool = false
+    ) {
         self.generation = generation
         self.epoch = epoch
         self.preferences = preferences
+        self.sink = DictationForwardingSink(captureDiagnosticSamples: captureDiagnosticSamples)
     }
 }
 
@@ -2193,17 +2277,26 @@ private final class Dictation {
 final class DictationForwardingSink: MacDictationSampleSink, @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock()
     private var pending: [Float] = []
+    private var diagnosticSamples: [Float] = []
+    private let captureDiagnosticSamples: Bool
     private var target: (any MacDictationRecognitionSession)?
     private var isClosed = false
     /// The pre-attach buffer holds up to a whole dictation (the session normally attaches within
     /// milliseconds, but a cold model load must not silently drop audio).
     private let maxPendingSamples = Int(DictationSampleBuffer.sampleRate * MacDictationPreferences.maxUtteranceSeconds)
 
+    init(captureDiagnosticSamples: Bool = false) {
+        self.captureDiagnosticSamples = captureDiagnosticSamples
+    }
+
     func append(_ samples: [Float]) {
         lock.lock()
         if isClosed {
             lock.unlock()
             return
+        }
+        if captureDiagnosticSamples, diagnosticSamples.count + samples.count <= maxPendingSamples {
+            diagnosticSamples.append(contentsOf: samples)
         }
         if let target {
             lock.unlock()
@@ -2214,6 +2307,15 @@ final class DictationForwardingSink: MacDictationSampleSink, @unchecked Sendable
             pending.append(contentsOf: samples)
         }
         lock.unlock()
+    }
+
+    /// Returns and clears captured 16 kHz samples when opt-in diagnostics were enabled for this dictation.
+    func takeDiagnosticSamples() -> [Float] {
+        lock.lock()
+        defer { lock.unlock() }
+        let out = diagnosticSamples
+        diagnosticSamples = []
+        return out
     }
 
     /// Flushes the buffered samples into `session` (in order) and forwards from then on.
@@ -2235,6 +2337,330 @@ final class DictationForwardingSink: MacDictationSampleSink, @unchecked Sendable
         pending = []
         target = nil
         lock.unlock()
+    }
+}
+
+// MARK: - Opt-In Local Mac Dictation Diagnostics
+
+/// Off-by-default, 7-day-expiring, local-only diagnostic capture for Mac push-to-talk dictation.
+/// Never syncs, never writes to `AppLog`, and never captures secure inputs or privacy-denied apps.
+final class MacDictationDiagnosticCapture: @unchecked Sendable {
+    struct Summary: Equatable, Sendable {
+        var isEnabled: Bool
+        var saveAudio: Bool
+        var expiresAt: Date?
+        var logBytes: Int64
+        var audioFileCount: Int
+        var audioBytes: Int64
+
+        var totalBytes: Int64 { logBytes + audioBytes }
+
+        static let empty = Summary(
+            isEnabled: false, saveAudio: true, expiresAt: nil,
+            logBytes: 0, audioFileCount: 0, audioBytes: 0
+        )
+    }
+
+    private struct AudioLevels: Codable {
+        var peakDBFS: Double
+        var rmsDBFS: Double
+        var activeP90DBFS: Double
+        var noiseFloorDBFS: Double
+    }
+
+    private struct Record: Codable {
+        var version: Int = 1
+        var id: String
+        var timestamp: TimeInterval
+        var source: String = "mac-ptt"
+        var selectedEngine: String
+        var actualEngine: String
+        var model: String?
+        var style: String
+        var appBundleID: String?
+        var audioDurationMs: Int
+        var levels: AudioLevels?
+        var rawText: String
+        var formattedText: String
+        var cleanedText: String
+        var cleanupStatus: String
+        var insertion: String
+        var timingSummary: String
+        var wavFile: String?
+    }
+
+    static let defaultDuration: TimeInterval = 7 * 24 * 60 * 60
+    static let maxLogBytes: Int64 = 2_000_000
+    static let maxAudioFiles: Int = 30
+    static let maxAudioBytes: Int64 = 48_000_000
+
+    private enum Key {
+        static let enabled = "macDictation.diagnostics.enabled"
+        static let expiresAt = "macDictation.diagnostics.expiresAt"
+        static let saveAudio = "macDictation.diagnostics.saveAudio"
+    }
+
+    let rootDirectory: URL
+    private let defaults: UserDefaults
+    private let queue = DispatchQueue(label: "com.kmedved.afterword.mac.diagnostics", qos: .utility)
+
+    init(rootDirectory: URL, defaults: UserDefaults) {
+        self.rootDirectory = rootDirectory
+        self.defaults = defaults
+    }
+
+    var isActive: Bool {
+        guard defaults.bool(forKey: Key.enabled) else { return false }
+        let expires = defaults.double(forKey: Key.expiresAt)
+        if expires > 0, Date().timeIntervalSince1970 > expires {
+            defaults.set(false, forKey: Key.enabled)
+            return false
+        }
+        return true
+    }
+
+    var savesAudio: Bool {
+        guard isActive else { return false }
+        if defaults.object(forKey: Key.saveAudio) == nil { return true }
+        return defaults.bool(forKey: Key.saveAudio)
+    }
+
+    var expiresAt: Date? {
+        guard isActive else { return nil }
+        let raw = defaults.double(forKey: Key.expiresAt)
+        return raw > 0 ? Date(timeIntervalSince1970: raw) : nil
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: Key.enabled)
+        if enabled {
+            defaults.set(Date().addingTimeInterval(Self.defaultDuration).timeIntervalSince1970, forKey: Key.expiresAt)
+            if defaults.object(forKey: Key.saveAudio) == nil {
+                defaults.set(true, forKey: Key.saveAudio)
+            }
+            ensureDirectoryIfNeeded()
+        }
+    }
+
+    func setSaveAudio(_ save: Bool) {
+        defaults.set(save, forKey: Key.saveAudio)
+    }
+
+    func ensureDirectoryIfNeeded() {
+        queue.sync {
+            try? FileManager.default.createDirectory(at: self.rootDirectory, withIntermediateDirectories: true)
+            Self.excludeFromBackup(self.rootDirectory)
+        }
+    }
+
+    func recordDictation(
+        id: String,
+        selectedEngine: String,
+        actualEngine: String,
+        model: String?,
+        style: String,
+        appBundleID: String?,
+        audioDurationMs: Int,
+        samples: [Float],
+        rawText: String,
+        formattedText: String,
+        cleanedText: String,
+        cleanupStatus: String,
+        insertion: String,
+        timingSummary: String
+    ) {
+        guard isActive else { return }
+        let levels = Self.measureLevels(samples)
+        let shouldSaveWAV = savesAudio && !samples.isEmpty
+        queue.sync {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: self.rootDirectory, withIntermediateDirectories: true)
+            Self.excludeFromBackup(self.rootDirectory)
+            var wavName: String?
+            if shouldSaveWAV {
+                let audioDir = self.rootDirectory.appendingPathComponent("audio", isDirectory: true)
+                try? fm.createDirectory(at: audioDir, withIntermediateDirectories: true)
+                Self.excludeFromBackup(audioDir)
+                let fileName = "\(id).wav"
+                let wavURL = audioDir.appendingPathComponent(fileName)
+                if Self.writeInt16WAV(samples: samples, sampleRate: 16_000, to: wavURL) {
+                    Self.excludeFromBackup(wavURL)
+                    wavName = fileName
+                    Self.pruneAudioRing(in: audioDir)
+                }
+            }
+            let record = Record(
+                id: id,
+                timestamp: Date().timeIntervalSince1970,
+                selectedEngine: selectedEngine,
+                actualEngine: actualEngine,
+                model: model,
+                style: style,
+                appBundleID: appBundleID,
+                audioDurationMs: audioDurationMs,
+                levels: levels,
+                rawText: rawText,
+                formattedText: formattedText,
+                cleanedText: cleanedText,
+                cleanupStatus: cleanupStatus,
+                insertion: insertion,
+                timingSummary: timingSummary,
+                wavFile: wavName
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            guard var data = try? encoder.encode(record) else { return }
+            data.append(0x0A)
+            let active = self.rootDirectory.appendingPathComponent("dictations-0.jsonl")
+            let rotated = self.rootDirectory.appendingPathComponent("dictations-1.jsonl")
+            if Self.fileSize(active, fm: fm) + Int64(data.count) > Self.maxLogBytes {
+                try? fm.removeItem(at: rotated)
+                if fm.fileExists(atPath: active.path) { try? fm.moveItem(at: active, to: rotated) }
+            }
+            if !fm.fileExists(atPath: active.path) {
+                fm.createFile(atPath: active.path, contents: nil, attributes: [.posixPermissions: 0o600])
+                Self.excludeFromBackup(active)
+            }
+            if let handle = try? FileHandle(forWritingTo: active) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+            }
+        }
+    }
+
+    func summary() -> Summary {
+        var logBytes: Int64 = 0
+        var audioCount = 0
+        var audioBytes: Int64 = 0
+        queue.sync {
+            let fm = FileManager.default
+            for name in ["dictations-0.jsonl", "dictations-1.jsonl"] {
+                logBytes += Self.fileSize(self.rootDirectory.appendingPathComponent(name), fm: fm)
+            }
+            let audioDir = self.rootDirectory.appendingPathComponent("audio", isDirectory: true)
+            if let urls = try? fm.contentsOfDirectory(at: audioDir, includingPropertiesForKeys: [.fileSizeKey], options: .skipsHiddenFiles) {
+                for url in urls where url.pathExtension.lowercased() == "wav" {
+                    audioCount += 1
+                    audioBytes += Self.fileSize(url, fm: fm)
+                }
+            }
+        }
+        return Summary(
+            isEnabled: isActive,
+            saveAudio: savesAudio,
+            expiresAt: expiresAt,
+            logBytes: logBytes,
+            audioFileCount: audioCount,
+            audioBytes: audioBytes
+        )
+    }
+
+    func purgeAll() {
+        queue.sync {
+            try? FileManager.default.removeItem(at: self.rootDirectory)
+        }
+    }
+
+    private static func measureLevels(_ samples: [Float]) -> AudioLevels? {
+        guard !samples.isEmpty else { return nil }
+        var peak: Float = 0
+        var rms: Float = 0
+        samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_maxmgv(base, 1, &peak, vDSP_Length(buf.count))
+            vDSP_rmsqv(base, 1, &rms, vDSP_Length(buf.count))
+        }
+        let frameSize = 320 // 20 ms at 16 kHz
+        var frameDBs: [Double] = []
+        frameDBs.reserveCapacity(samples.count / frameSize + 1)
+        samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            var offset = 0
+            while offset + frameSize <= buf.count {
+                var frameRMS: Float = 0
+                vDSP_rmsqv(base.advanced(by: offset), 1, &frameRMS, vDSP_Length(frameSize))
+                frameDBs.append(dBFS(Double(frameRMS)))
+                offset += frameSize
+            }
+        }
+        frameDBs.sort()
+        let floorIdx = frameDBs.isEmpty ? 0 : min(frameDBs.count - 1, Int(Double(frameDBs.count) * 0.10))
+        let activeIdx = frameDBs.isEmpty ? 0 : min(frameDBs.count - 1, Int(Double(frameDBs.count) * 0.90))
+        return AudioLevels(
+            peakDBFS: round2(dBFS(Double(peak))),
+            rmsDBFS: round2(dBFS(Double(rms))),
+            activeP90DBFS: frameDBs.isEmpty ? round2(dBFS(Double(rms))) : round2(frameDBs[activeIdx]),
+            noiseFloorDBFS: frameDBs.isEmpty ? -120 : round2(frameDBs[floorIdx])
+        )
+    }
+
+    private static func dBFS(_ amplitude: Double) -> Double {
+        guard amplitude.isFinite, amplitude > 1e-6 else { return -120 }
+        return max(-120, 20 * log10(amplitude))
+    }
+
+    private static func round2(_ v: Double) -> Double { (v * 100).rounded() / 100 }
+
+    private static func writeInt16WAV(samples: [Float], sampleRate: Int, to url: URL) -> Bool {
+        let dataBytes = UInt32(samples.count * 2)
+        var data = Data(capacity: 44 + Int(dataBytes))
+        func appendLE<T: FixedWidthInteger>(_ v: T) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        data.append(contentsOf: "RIFF".utf8)
+        appendLE(UInt32(36) &+ dataBytes)
+        data.append(contentsOf: "WAVE".utf8)
+        data.append(contentsOf: "fmt ".utf8)
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))
+        appendLE(UInt16(1))
+        appendLE(UInt32(sampleRate))
+        appendLE(UInt32(sampleRate * 2))
+        appendLE(UInt16(2))
+        appendLE(UInt16(16))
+        data.append(contentsOf: "data".utf8)
+        appendLE(dataBytes)
+        for sample in samples {
+            let clamped = max(-1.0, min(1.0, sample))
+            appendLE(Int16((clamped * 32_767.0).rounded()))
+        }
+        return (try? data.write(to: url, options: [.atomic])) != nil
+    }
+
+    private static func pruneAudioRing(in audioDir: URL) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: audioDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: .skipsHiddenFiles
+        ) else { return }
+        var wavs: [(url: URL, date: Date, size: Int64)] = urls.compactMap { url in
+            guard url.pathExtension.lowercased() == "wav" else { return nil }
+            let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            return (url, vals?.contentModificationDate ?? .distantPast, Int64(vals?.fileSize ?? 0))
+        }
+        wavs.sort { $0.date < $1.date }
+        var total = wavs.reduce(Int64(0)) { $0 + $1.size }
+        while wavs.count > maxAudioFiles || total > maxAudioBytes, let oldest = wavs.first {
+            try? fm.removeItem(at: oldest.url)
+            total -= oldest.size
+            wavs.removeFirst()
+        }
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var mutable = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutable.setResourceValues(values)
+    }
+
+    private static func fileSize(_ url: URL, fm: FileManager) -> Int64 {
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let number = attrs[.size] as? NSNumber else { return 0 }
+        return number.int64Value
     }
 }
 

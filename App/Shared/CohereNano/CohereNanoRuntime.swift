@@ -42,8 +42,15 @@ final class CohereNanoRuntime: @unchecked Sendable {
     static let headDim = 128
     static let maxDecodeTokens = 256
     static let eosTokenID = 3
-    /// `[▁, <|startofcontext|>, <|startoftranscript|>, <|pnc|>, <|verbatim|>]`, then the language.
-    static let promptPrefix: [Int32] = [13764, 7, 4, 5, 221]
+    /// `[▁, <|startofcontext|>, <|startoftranscript|>, <|pnc|>, <|clean| or <|verbatim|>]`,
+    /// then the language. Matches Mac Metal 4 Cohere (`222` `<|clean|>` by default; `221`
+    /// `<|verbatim|>` only when the user chose Verbatim style so whispered breath noises don't
+    /// decode as "uh" / "um").
+    static let verbatimModeTokenID: Int32 = 221
+    static let cleanModeTokenID: Int32 = 222
+    static func promptPrefix(verbatim: Bool = false) -> [Int32] {
+        [13764, 7, 4, 5, verbatim ? verbatimModeTokenID : cleanModeTokenID]
+    }
     /// `<|en|>`: the decoder's prompt token for English.
     static let englishTokenID: Int32 = 62
     /// A chunk stops if greedy decoding emits the same token more than 16 times in a row.
@@ -85,27 +92,27 @@ final class CohereNanoRuntime: @unchecked Sendable {
     }
 
     /// Transcribes any recording `AVAudioFile` reads, split at quiet points into 35 s windows.
-    func transcribe(audioURL: URL, languageTokenID: Int32 = englishTokenID) throws -> String {
+    func transcribe(audioURL: URL, languageTokenID: Int32 = englishTokenID, verbatim: Bool = false) throws -> String {
         let samples = try CohereNanoFrontend.loadAudio16kMono(from: audioURL)
-        return try transcribe(samples: samples, languageTokenID: languageTokenID)
+        return try transcribe(samples: samples, languageTokenID: languageTokenID, verbatim: verbatim)
     }
 
     /// Transcribes 16 kHz mono samples; silence (and silent chunks) give "".
-    func transcribe(samples: [Float], languageTokenID: Int32 = englishTokenID) throws -> String {
+    func transcribe(samples: [Float], languageTokenID: Int32 = englishTokenID, verbatim: Bool = false) throws -> String {
         guard !CohereNanoFrontend.isSilent(samples[...]) else { return "" }
         var parts: [String] = []
         for chunk in CohereNanoFrontend.splitChunks(samples) {
             try Task.checkCancellation()
             guard !CohereNanoFrontend.isSilent(chunk) else { continue }
             let text = try autoreleasepool {
-                try transcribeChunk(chunk, languageTokenID: languageTokenID)
+                try transcribeChunk(chunk, languageTokenID: languageTokenID, verbatim: verbatim)
             }
             if !text.isEmpty { parts.append(text) }
         }
         return CohereNanoFrontend.joinTranscripts(parts)
     }
 
-    private func transcribeChunk(_ samples: ArraySlice<Float>, languageTokenID: Int32) throws -> String {
+    private func transcribeChunk(_ samples: ArraySlice<Float>, languageTokenID: Int32, verbatim: Bool) throws -> String {
         let (melF32, validMel) = CohereNanoFrontend.extractMel(samples: samples, melFiltersTransposed: melFiltersTransposed)
         guard validMel > 0 else { return "" }
 
@@ -212,7 +219,7 @@ final class CohereNanoRuntime: @unchecked Sendable {
             return logits
         }
 
-        let prompt = Self.promptPrefix + [languageTokenID]
+        let prompt = Self.promptPrefix(verbatim: verbatim) + [languageTokenID]
         var lastLogits: MLMultiArray?
         for (step, tokenID) in prompt.enumerated() {
             lastLogits = try runStep(tokenID: Int(tokenID), step: step)

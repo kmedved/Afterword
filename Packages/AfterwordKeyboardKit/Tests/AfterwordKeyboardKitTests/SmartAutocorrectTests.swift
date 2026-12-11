@@ -95,9 +95,16 @@ final class SmartAutocorrectTests: XCTestCase {
                 if item.focus_expected == item.focus_typed {
                     literalTraps += 1
                     XCTAssertEqual(actual.lowercased(), item.focus_typed.lowercased(), "literal trap \(item.id) (\(item.category))")
+                } else if suite == "missed-space-en" {
+                    XCTAssertEqual(actual.lowercased(), item.focus_expected.lowercased(), "missed space \(item.id) (\(item.category))")
                 }
             }
             print("AFTERWORD-TYPING-POLICY \(suite): \(correct)/\(total)")
+            if suite == "false-correction-traps-en" {
+                XCTAssertEqual(correct, total, "All false-correction literal traps must stay untouched")
+            } else if suite == "missed-space-en" {
+                XCTAssertEqual(correct, total, "All missed-space positive joins must split and all compound negatives must stay untouched")
+            }
         }
         XCTAssertGreaterThan(literalTraps, 200)
     }
