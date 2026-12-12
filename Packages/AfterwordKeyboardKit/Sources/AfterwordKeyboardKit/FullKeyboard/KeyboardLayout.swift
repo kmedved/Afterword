@@ -183,8 +183,8 @@ enum KeyboardPosture: Equatable, Sendable {
         // Duo (its keycaps start 54.5 px in at 2.95 px per point), so the platter's own inset and
         // the keys' margin add up to it.
         case .cover: 18.5
-        // Unfolded: 86 pt in on the 951 pt split screen, 19 pt joined (Hex #3683/#3764, measured
-        // beside Apple's keyboard on a Duo, iOS 27.3).
+        // Unfolded: 86 pt in on the 951 pt split screen, 19 pt joined (#3683's screenshots beside
+        // Apple's keyboard on a Duo, iOS 27.3: its q starts 18 pt in, a point outside Afterword's).
         case .unfoldedWide: 86
         case .unfoldedTall: 19
         }
@@ -335,12 +335,11 @@ struct KeyboardMetrics: Equatable, Sendable {
     /// Apple's key heights, row pitch, gaps and side insets put its four rows exactly on Apple's
     /// bottom four (letters and the bottom row; the 13-inch's number row has none in Afterword yet),
     /// counted up from the screen's bottom: iPadOS leaves 20 pt empty under a third-party
-    /// keyboard's view and 3 pt under Apple's. Above the rows, the strip (Apple's 44 pt bar, the
-    /// words centred in it) and, above that, 44 pt kept clear: some apps draw iPadOS's shortcut
-    /// bar over a custom keyboard's top instead of above it (Notes on an iPad mini, iPadOS 26.6),
-    /// as the dictation bar keeps clear too (`barTopInset`). Floating, iPadOS draws no bar above
-    /// the keyboard and its own band below, and Afterword is Apple's floating keyboard: the strip as
-    /// its 44 pt bar, then the same rows and the same 271 pt.
+    /// keyboard's view and 3 pt under Apple's. Above the rows the strip is Apple's 44 pt bar with
+    /// the words centred; above that, `padClearance` decides whether Afterword keeps the shortcut bar's
+    /// room clear (`padKeepsShortcutBarClear`). Floating, iPadOS draws no bar above the keyboard
+    /// and its own band below, and Afterword is Apple's floating keyboard: the strip as its 44 pt bar,
+    /// then the same rows and the same 271 pt.
     static func pad(_ placement: KeyboardPadPlacement, orientation: KeyboardOrientation) -> KeyboardMetrics {
         func docked(
             side: CGFloat, gap: CGFloat, keyHeight: CGFloat, rowGap: CGFloat, stripBottom: CGFloat, keysBottom: CGFloat, accentCell: CGFloat
@@ -387,8 +386,14 @@ struct KeyboardMetrics: Equatable, Sendable {
     /// The room a docked iPad keyboard keeps clear above its strip, for iPadOS's shortcut bar.
     static let padClearance: CGFloat = 44
 
-    /// Whether iPadOS draws its shortcut bar over a docked keyboard's top instead of above it
-    /// (iPadOS 26 only; iPadOS 27 draws it above the keyboard, Hex #3744/#3764).
+    /// Whether iPadOS draws its own shortcut bar (undo, redo, paste, and the app's buttons) over a
+    /// docked keyboard's top instead of above it. It did in some apps on iPadOS 26 (Notes on an
+    /// iPad mini, iPadOS 26.6, TestFlight: its buttons reached about 40 pt down and covered the
+    /// strip), so Afterword kept the bar's room clear there. On iPadOS 27 it draws the bar above the
+    /// keyboard — Safari on an 11-inch iPad Pro, iPadOS 27.2.1 (#3744), puts it in the platter's
+    /// own band and Afterword's 44 pt sat empty, a third of the space the reporter called wasted — so
+    /// only iPadOS 26 needs the room. Only this band changes: the rows are counted up from the
+    /// view's bottom, so every key stays exactly where it was.
     static var padKeepsShortcutBarClear: Bool { KeyboardLanguage.systemMajorVersion < 27 }
 
     /// `windowInset` is how far iOS set the keyboard in from each side of the screen (the Duo).
@@ -464,8 +469,13 @@ struct KeyboardMetrics: Equatable, Sendable {
         }
 
         // The Duo: Apple's row pitch for each screen (56 pt folded, 63.7 pt unfolded upright,
-        // 55.1 pt unfolded and turned; Hex #3683/#3764, measured beside Apple's keyboard on Duo
-        // iOS 27.3), keycaps starting where Apple's do, and no gap under the strip.
+        // 55.1 pt unfolded and turned), keycaps starting where Apple's do, and no gap under the
+        // strip. The unfolded pitches were measured off #3683's screenshots beside Apple's
+        // keyboard in the same field (iOS 27.3: rows at 637, 701, 764.7 and 828.3 pt on the
+        // 951 pt-tall screen, 49.3 pt keycaps; 441.3, 496.7, 551.7 and 606.7 on the 669 pt-tall
+        // one, 41.4 pt keycaps). The 4 pt a row Afterword drew short there left its keys above Apple's
+        // and its keyboard 17 pt shorter, the issue's "shorter, and the rows spaced slightly
+        // closer together".
         var keyHeight = base.keyHeight
         var rowGap = base.rowGap
         var gap = base.gap
@@ -501,10 +511,11 @@ struct KeyboardMetrics: Equatable, Sendable {
         // Measured folded and upright only; unfolded, and folded in landscape, the strip is still
         // Apple's whole bar right on the keys. Folded and upright (iOS 27.2 simulator, beside
         // Apple's keyboard) Apple's row 4 ends 7 pt above the keyboard's bottom and its keycaps
-        // round 9.8 pt. Unfolded, Apple's row 4 ends 3.3 pt (upright) and 4 pt (turned) above
-        // where iOS ends the view (Hex #3683/#3764, iOS 27.3).
+        // round 9.8 pt; Afterword drew 5 pt and 7.9 pt, its rows 2 pt low. Unfolded, Apple's row 4 ends
+        // 3.3 pt (upright) and 4 pt (turned) above where iOS ends Afterword's view (#3683's screenshots,
+        // iOS 27.3), so the rows land on Apple's rather than a point and a half above them.
         let coverPortrait = posture == .cover && orientation == .portrait
-        let keysBottom: CGFloat = coverPortrait
+        let keysBottom = coverPortrait
             ? 7
             : orientation == .portrait && posture != .phone
                 ? (posture == .unfoldedTall ? 3.3 : 4)
@@ -636,6 +647,10 @@ struct KeyboardLayout: Equatable, Sendable {
     /// even where the space bar has no room and they are skipped, so a bar too narrow is key for
     /// key the same either way.
     let commaPeriodKeys: Bool
+    /// Settings › Labs › No comma key: the comma is left off everywhere Afterword draws one of its own
+    /// (the keys beside space above, and the 123 and #+= pages' punctuation row), and the period
+    /// stays. A docked iPad's Apple rows keep the keys Apple draws.
+    let noCommaKey: Bool
     /// Where the Dictate key sits: Settings › Keyboard › Dictate key picks the strip's trailing
     /// (Right) or leading (Left) end.
     let dictatePlacement: DictateKeyPlacement
@@ -666,6 +681,7 @@ struct KeyboardLayout: Equatable, Sendable {
         joinsUnfoldedKeyboard: Bool = false,
         dvorakPunctuation: Bool = false,
         commaPeriodKeys: Bool = false,
+        noCommaKey: Bool = false,
         availableHeight: CGFloat? = nil
     ) {
         self.width = width
@@ -691,6 +707,7 @@ struct KeyboardLayout: Equatable, Sendable {
         // and not where Dvorak punctuation already puts comma and period on row 1.
         self.commaPeriodKeys = commaPeriodKeys && pad == nil && layer == .letters && field == .text
             && !self.dvorakPunctuation
+        self.noCommaKey = noCommaKey
         let innerWidth = width - 2 * self.horizontalInset
         var metrics = KeyboardMetrics.for(
             orientation, innerWidth: innerWidth, posture: posture, windowInset: windowInset, phoneSize: phoneSize, pad: pad,
@@ -733,12 +750,13 @@ struct KeyboardLayout: Equatable, Sendable {
                 letters: letters,
                 dictatePlacement: dictatePlacement,
                 dvorakPunctuation: self.dvorakPunctuation,
-                commaPeriodKeys: self.commaPeriodKeys
+                commaPeriodKeys: self.commaPeriodKeys,
+                noCommaKey: self.noCommaKey
             )
             self.keys = built.keys
             self.split = built.split
         } else {
-            self.keys = Self.buildKeys(
+            var built = Self.buildKeys(
                 width: width,
                 metrics: metrics,
                 layer: layer,
@@ -752,13 +770,29 @@ struct KeyboardLayout: Equatable, Sendable {
                 posture: posture,
                 joinedUnfoldedWide: joinsUnfoldedKeyboard && posture == .unfoldedWide && orientation == .portrait,
                 dvorakPunctuation: self.dvorakPunctuation,
-                commaPeriodKeys: self.commaPeriodKeys
+                commaPeriodKeys: self.commaPeriodKeys,
+                noCommaKey: self.noCommaKey
             )
+            // Settings › Labs › Numbers on row 1: an iPhone's top-row letters flick 1 to 0 (a
+            // docked iPad's flicks come from its own rows, `KeyboardPadRows`).
+            if posture == .phone, metrics.pad == nil, orientation == .portrait, KeyboardFlicks.onPhone {
+                KeyboardFlicks.addPhoneDigits(to: &built, layer: layer)
+            }
+            self.keys = built
             self.split = nil
         }
     }
 
     var isSplit: Bool { split != nil }
+
+    /// Whether this layout's keys carry key flicks and a pull down types them: a docked iPad
+    /// with Settings › Keyboard › Key flicks on, or an upright iPhone with Settings › Labs ›
+    /// Numbers on row 1 on (`KeyboardFlicks.onPhone`). Turned, the phone's 32 pt keys leave no
+    /// room for a label and its digit. Every other layout never starts a flick.
+    var flicksHere: Bool {
+        if metrics.pad?.isDocked == true { return KeyboardFlicks.isEnabled }
+        return KeyboardFlicks.onPhone && metrics.pad == nil && posture == .phone && orientation == .portrait
+    }
 
     /// Whether this layout draws the experiment's row: joined Dvorak letters in any text,
     /// search, URL or email field, or split Dvorak letters in a plain text field (the split
@@ -959,17 +993,22 @@ struct KeyboardLayout: Equatable, Sendable {
         max(10, rows.prefix(2).map(\.count).max() ?? 10)
     }
 
+    /// `noComma: true` is Settings › Labs › No comma key: the punctuation row keeps its head, the
+    /// period, and loses its comma, the four keys left spreading over the row's width.
     static func characterRows(
         for layer: KeyboardLayer,
         language: KeyboardLanguage = .english,
-        letters: KeyboardLetterLayout? = nil
+        letters: KeyboardLetterLayout? = nil,
+        noComma: Bool = false
     ) -> [[String]] {
         // Greek's pages, as the system Greek keyboard shows them: ; is its question mark, so it
         // takes ?'s key on both, the ano teleia · takes ;'s key on 123, and ? takes |'s on #+=.
         let greek = language == .greek
         // Ukrainian's apostrophe key on both pages is ʼ (U+02BC), as on the system Ukrainian
         // keyboard (iOS 26.2 to 27.2 simulators), holding ʼ's options (`letterHolds`).
-        let punctuation = [".", ",", greek ? ";" : "?", "!", language == .ukrainian ? "\u{02BC}" : "'"]
+        let punctuation = (noComma
+            ? [".", greek ? ";" : "?", "!", language == .ukrainian ? "\u{02BC}" : "'"]
+            : [".", ",", greek ? ";" : "?", "!", language == .ukrainian ? "\u{02BC}" : "'"])
         switch layer {
         case .letters:
             return language.letterRows(language.offered(letters))
@@ -1007,10 +1046,11 @@ struct KeyboardLayout: Equatable, Sendable {
         posture: KeyboardPosture,
         joinedUnfoldedWide: Bool,
         dvorakPunctuation: Bool,
-        commaPeriodKeys: Bool
+        commaPeriodKeys: Bool,
+        noCommaKey: Bool = false
     ) -> [KeyboardKey] {
         let innerWidth = width - 2 * inset
-        let rows = characterRows(for: layer, language: language, letters: letters)
+        let rows = characterRows(for: layer, language: language, letters: letters, noComma: noCommaKey)
         let dvorak = layer == .letters && letters == .dvorak
         // Settings › Labs › Dvorak punctuation: on the joined keyboard, row 1 keeps `,` and `.`
         // across plain text, web search, URL and email fields so `.` never jumps between row 1
@@ -1119,8 +1159,9 @@ struct KeyboardLayout: Equatable, Sendable {
         // plain text bottom row; URL and email keep `/` and `@` without a second `.`.
         let layoutField: KeyboardFieldKind = field.isNumberPad || (punctuation && field == .webSearch) ? .text : field
         // Apple's portrait bottom row stands on row 3's letter columns: an iPhone's, the Duo
-        // unfolded upright's, and the joined one's. The Duo unfolded and turned is 41.7 pt tall
-        // but keeps its emoji key's whole keycap (`emojiTakesTheMiddle`, Hex #3764).
+        // unfolded upright's, and the joined one's. On a 40 pt-tall one the emoji key takes only
+        // the middle of its keycap, as Apple's does; the Duo unfolded and turned is 41.7 pt tall
+        // but keeps its emoji key's whole keycap (`emojiTakesTheMiddle`).
         let portraitRow = joinedUnfoldedWide || (m.keyHeight >= 40 && posture != .unfoldedWide)
         let emojiTakesTheMiddle = m.keyHeight >= 40 && posture != .unfoldedWide
         let isCompactBottomRow = showsGlobe || showsEmoji || layoutField != .text
@@ -1264,7 +1305,9 @@ struct KeyboardLayout: Equatable, Sendable {
         // Settings › Labs › Comma and period keys: a comma just left of the space bar and
         // a period just right of it, taking their width from it, where the bar still holds a
         // letter-wide key and a space besides both.
-        if commaPeriodKeys { Self.addCommaPeriodKeys(to: &drawn, keyWidth: referenceW, gap: m.gap) }
+        if commaPeriodKeys {
+            Self.addCommaPeriodKeys(to: &drawn, keyWidth: referenceW, gap: m.gap, comma: !noCommaKey)
+        }
 
         // Touch targets: split every gap down the middle; outer keys reach the edges, and row 1
         // the gap under the strip (or the strip's bottom band).

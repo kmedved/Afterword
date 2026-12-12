@@ -182,10 +182,17 @@ Hex's English resources carry these sources, which Afterword passes on unchanged
 
 The keyboard's literal-field check (`KeyboardFieldPolicy`, in
 `Packages/AfterwordKeyboardKit/Sources/AfterwordKeyboardKit/Support/KeyboardFieldPolicy.swift`),
-which keeps username, email, URL, password, code and card fields exactly as typed, and the
+which keeps username, email, URL, password, code and card fields exactly as typed, the
 Passwords chip in email fields (`KeyboardClipboardTracker.expectsLogin` and `offer`, in
-`FullKeyboard/KeyboardClipboard.swift`) are adapted from Jex (<https://github.com/joelhooks/jex>),
-a fork of Hex released under Hex's MIT License, reproduced above.
+`FullKeyboard/KeyboardClipboard.swift`), the vocabulary index and the forward-autocorrect
+learning-cache fix (`AutocorrectEngine.VocabularyIndex` in
+`FullKeyboard/Autocorrect/AutocorrectEngine+Vocabulary.swift`, `TypingJournal.record` in
+`FullKeyboard/TypingJournal.swift`, and `TypingLearning.derive` in
+`FullKeyboard/TypingJournalLearning.swift`), and Pull down to undo autocorrect
+(`FullKeyboard/StripPullUndo.swift`, the strip's pull in `FullKeyboard/KeyboardStripView.swift`,
+and `undoCorrectionFromPull` in `FullKeyboard/Engine/FullKeyboardEngine+Revert.swift`) are
+adapted from Jex (<https://github.com/joelhooks/jex>), a fork of Hex released under Hex's MIT
+License, reproduced above.
 
 ## HexTypingLM-38M (Smart context autocorrect)
 

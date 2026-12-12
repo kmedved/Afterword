@@ -108,6 +108,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         /// The page sent everything it held: its last chunk's number, and how many it dropped
         /// over its cap (`KeyboardCaptureChunkQueue`).
         case stopped(lastSequence: Int?, dropped: Int?)
+        /// What the page found WebKit able to do, as it loads (Hex #3765): Lockdown Mode leaves
+        /// the keyboard with no microphone at all (`KeyboardCaptureAvailability`).
+        case capability(KeyboardWebCaptureCapability)
         case failed(String)
         case processTerminated
     }
@@ -202,6 +205,11 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
             onEvent?(.samples(data, peak: Float((body["peak"] as? Double) ?? 0), sequence: sequence))
         case "stopped":
             onEvent?(.stopped(lastSequence: body["last"] as? Int, dropped: body["dropped"] as? Int))
+        case "capability":
+            onEvent?(.capability(KeyboardWebCaptureCapability(
+                hasGetUserMedia: (body["mic"] as? Bool) ?? false,
+                hasAudioContext: (body["audio"] as? Bool) ?? false
+            )))
         case "error":
             onEvent?(.failed((body["message"] as? String) ?? "unknown"))
         default:
@@ -216,6 +224,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     let flushed = null, stopping = null;
     let constraints = null, mutedAt = 0, reopening = false, nextReopen = 0, backoff = 1000;
     const post = (m) => webkit.messageHandlers.afterword.postMessage(m);
+    // Lockdown Mode leaves WebKit without getUserMedia and the Web Audio API, which no keyboard
+    // API reports: the page says so once as it loads (Hex #3765), before any start.
+    post({ type: "capability", mic: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia), audio: typeof AudioContext !== "undefined" });
     \(KeyboardCaptureChunkQueue.script)
     // PCM chunks posted but not acknowledged by the keyboard (at most \(maxUnackedChunks)), and
     // those waiting for room (at most \(maxPendingChunks), about 87 s; past that each one dropped

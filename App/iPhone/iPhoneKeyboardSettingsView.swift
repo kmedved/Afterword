@@ -141,6 +141,7 @@ struct iPhoneKeyboardSettingsView: View {
             replacementsSection
             typingSection
             SmartContextAutocorrectSection()
+            KeyboardLabsSection()
             diagnosticsSection
             advancedSection
         }

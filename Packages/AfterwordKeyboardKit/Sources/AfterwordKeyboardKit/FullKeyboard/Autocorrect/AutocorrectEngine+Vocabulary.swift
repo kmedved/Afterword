@@ -7,20 +7,29 @@ import AfterwordCore
 /// Swipe typing.
 @MainActor
 extension AutocorrectEngine {
-    /// The words your vocabulary adds to your own: each term, and each word of a phrase.
-    static func vocabularyWords(_ terms: [String]) -> [String] {
-        var words: [String] = []
-        for term in terms {
-            words.append(term)
-            if term.contains(" ") { words += term.split(separator: " ").map(String.init) }
+    /// The words your vocabulary adds to your own: each term, and each word of a phrase,
+    /// expanded once per vocabulary edit (from Jex, github.com/joelhooks/jex, MIT) rather than on
+    /// every suggestion refresh. `words` keeps the input order for case-insensitive matches;
+    /// `spellings` is the exact-spelling set the suggestion worker reads.
+    struct VocabularyIndex {
+        let words: [String]
+        let spellings: Set<String>
+
+        init(_ terms: [String]) {
+            var expanded: [String] = []
+            for term in terms {
+                expanded.append(term)
+                if term.contains(" ") { expanded += term.split(separator: " ").map(String.init) }
+            }
+            words = expanded
+            spellings = Set(expanded)
         }
-        return words
     }
 
     /// The vocabulary or learned-dictation word `token` spells, whatever its capitals; nil when it isn't one.
     func vocabularyTerm(for token: String) -> String? {
         if !vocabulary.isEmpty,
-           let term = Self.vocabularyWords(vocabulary).first(where: { $0.caseInsensitiveCompare(token) == .orderedSame }) {
+           let term = vocabularyIndex.words.first(where: { $0.caseInsensitiveCompare(token) == .orderedSame }) {
             return term
         }
         return learning.dictationWords.first { mayOffer($0) && $0.caseInsensitiveCompare(token) == .orderedSame }
@@ -29,7 +38,7 @@ extension AutocorrectEngine {
     /// Whether `word` is in your vocabulary (or learned dictation fixes) spelled exactly so,
     /// capitals and all: it keeps them anywhere in a sentence, as you added it.
     func isVocabularySpelling(_ word: String) -> Bool {
-        if !vocabulary.isEmpty, Self.vocabularyWords(vocabulary).contains(word) { return true }
+        if !vocabulary.isEmpty, vocabularyIndex.spellings.contains(word) { return true }
         return learning.dictationWords.contains(word) && mayOffer(word)
     }
 

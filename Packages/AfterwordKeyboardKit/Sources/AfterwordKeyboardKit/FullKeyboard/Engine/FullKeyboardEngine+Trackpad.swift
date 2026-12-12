@@ -35,10 +35,21 @@ extension FullKeyboardEngine {
 
     /// The space bar held `trackpadHoldDelay` without sliding: the trackpad starts where the
     /// finger is, as Apple's does, so letting go types no space (a press held to move the
-    /// cursor used to type one beside the space already there).
+    /// cursor used to type one beside the space already there). With Settings › Labs › Hold
+    /// space to dictate the hold starts a dictation instead (`onHoldSpaceDictate`), and letting
+    /// go types no space either; while a dictation is already under way
+    /// (`mayHoldSpaceDictate`) it stays the trackpad.
     func holdSpace(forTouch id: Int) {
         guard var touch = touches[id], touch.key.kind == .space, !touch.committed, !touch.isTrackpad, !touch.isLanguageSwipe,
+              !touch.heldToDictate,
               hypot(touch.point.x - touch.startPoint.x, touch.point.y - touch.startPoint.y) <= Self.trackpadActivationDistance else { return }
+        if holdSpaceDictates, mayHoldSpaceDictate?() ?? true {
+            touch.heldToDictate = true
+            touches[id] = touch
+            typingLog?.ui("space_hold_dictate", [TypingLogField("id", .int(id))])
+            onHoldSpaceDictate?()
+            return
+        }
         startTrackpad(&touch, id: id, hold: true, time: nil)
     }
 

@@ -51,6 +51,15 @@ enum SharedSpeechModels {
             .map { KeyboardModelLoadGuard(model: "keyboardParakeet.\(variant)", defaults: $0) }
     }
 
+    /// The keyboard's crash-loop guard for transcribing with Parakeet `variant` (Hex #3708). Kept
+    /// apart from the load guard: a load that finishes clears its own record, so sharing one would
+    /// let each reload wipe out the transcription that ended the keyboard before it.
+    static func parakeetTranscriptionGuard(variant: String) -> KeyboardModelLoadGuard? {
+        KeyboardBridge.appGroupIdentifier()
+            .flatMap { UserDefaults(suiteName: $0) }
+            .map { KeyboardModelLoadGuard(model: "keyboardParakeet.\(variant).transcription", defaults: $0) }
+    }
+
     // MARK: - Narrow Shared-Speech App Group (T3 Tabs Compatibility)
 
     /// Container for the narrow `group.com.kmedved.afterword.shared-speech` App Group (separate

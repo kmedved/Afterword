@@ -14,6 +14,7 @@ final class EmojiUsageStore {
     private enum Key {
         static let usage = "emoji.usage"
         static let tones = "emoji.tones"
+        static let pins = "emoji.pins"
     }
 
     private let defaults: UserDefaults?
@@ -22,12 +23,32 @@ final class EmojiUsageStore {
     private var usage: [String: [Double]]
     /// Base emoji to the skin tone picked for it: 1 (light) to 5 (dark).
     private var tones: [String: Int]
+    /// Settings › Labs › Emoji favourites: the emoji pinned to the top of the panel, in the order
+    /// they were pinned. Nothing about the person but the emoji they chose to keep.
+    private(set) var pins: [String]
 
     init(defaults: UserDefaults? = KeyboardKitStorage.defaults, now: @escaping () -> Date = Date.init) {
         self.defaults = defaults
         self.now = now
         usage = defaults?.dictionary(forKey: Key.usage) as? [String: [Double]] ?? [:]
         tones = defaults?.dictionary(forKey: Key.tones) as? [String: Int] ?? [:]
+        pins = defaults?.stringArray(forKey: Key.pins) ?? []
+    }
+
+    /// Whether `base` (the emoji without a skin tone) is pinned to the panel's Favourites.
+    func isPinned(_ base: String) -> Bool { pins.contains(base) }
+
+    /// Pins `base`, or unpins it where it was: returns whether it is pinned now. A pinned
+    /// emoji keeps the place it was given, after the ones pinned before it.
+    @discardableResult
+    func togglePin(_ base: String) -> Bool {
+        if let i = pins.firstIndex(of: base) {
+            pins.remove(at: i)
+        } else {
+            pins.append(base)
+        }
+        defaults?.set(pins, forKey: Key.pins)
+        return isPinned(base)
     }
 
     /// You picked `base` (the emoji without a skin tone).
@@ -67,13 +88,15 @@ final class EmojiUsageStore {
         defaults?.set(tones, forKey: Key.tones)
     }
 
-    var isEmpty: Bool { usage.isEmpty && tones.isEmpty }
+    var isEmpty: Bool { usage.isEmpty && tones.isEmpty && pins.isEmpty }
 
     func clear() {
         usage = [:]
         tones = [:]
+        pins = []
         defaults?.removeObject(forKey: Key.usage)
         defaults?.removeObject(forKey: Key.tones)
+        defaults?.removeObject(forKey: Key.pins)
     }
 }
 

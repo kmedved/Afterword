@@ -14,8 +14,8 @@ import Foundation
 /// the keyboard's memory can't hold it (`KeyboardParakeetBudget`), `transcribe` says why and the
 /// dictation goes to Apple Speech, which the diagnostics log and the dictation's engine name show.
 /// Loading it unloads Cohere Nano first (`KeyboardCohereNano`): the keyboard never holds both. Two
-/// loads of a variant in a row that ended the keyboard set it aside for a day
-/// (`KeyboardModelLoadGuard`), so a keyboard that can't hold it doesn't end on every open.
+/// loads or transcriptions of a variant in a row that ended the keyboard set it aside for a day
+/// (`KeyboardModelLoadGuard`, Hex #3708), so a keyboard that can't hold it doesn't end on every open.
 @MainActor
 final class KeyboardParakeet {
     static let shared = KeyboardParakeet()
@@ -109,7 +109,11 @@ final class KeyboardParakeet {
         guard let store else { return note("parakeet: no App Group") }
         if loadedVariant == variant || state == .loading(variant: variant) { return }
         let loads = SharedSpeechModels.parakeetLoadGuard(variant: variant)
-        if notedLaunch.insert(variant).inserted { loads?.noteLaunch() }
+        let runs = SharedSpeechModels.parakeetTranscriptionGuard(variant: variant)
+        if notedLaunch.insert(variant).inserted {
+            loads?.noteLaunch()
+            runs?.noteLaunch()
+        }
         guard !setAside.contains(variant) else { return }
         guard store.isMarkedComplete(variant: variant) else {
             state = .unavailable(variant: variant, reason: "not downloaded")
@@ -118,6 +122,10 @@ final class KeyboardParakeet {
         if loads?.isSetAside == true {
             state = .unavailable(variant: variant, reason: "set aside after the keyboard closed while loading")
             return note("parakeet: \(variant) set aside after two loads ended the keyboard")
+        }
+        if runs?.isSetAside == true {
+            state = .unavailable(variant: variant, reason: "set aside after the keyboard closed while transcribing")
+            return note("parakeet: \(variant) set aside after two transcriptions ended the keyboard")
         }
         if memoryWarned || memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
             state = .unavailable(variant: variant, reason: "memory warning")
@@ -191,7 +199,14 @@ final class KeyboardParakeet {
             return .failure(Unavailable(reason: "short of memory for \(Int(audioSeconds.rounded())) s"))
         }
         isTranscribing = true
+        // Marked as running like a load (Hex #3708), in a guard of its own so the reload between
+        // two of them can't clear the count: a transcription that ends the keyboard stays marked,
+        // the next keyboard counts it, and two in a row set this variant aside for a day.
+        let runs = SharedSpeechModels.parakeetTranscriptionGuard(variant: variant)
+        runs?.begin()
+        var ranOK = false
         defer {
+            runs?.end(loaded: ranOK)
             isTranscribing = false
             if let reason = releaseAfterTranscription {
                 releaseAfterTranscription = nil
@@ -209,6 +224,7 @@ final class KeyboardParakeet {
                     samples, locale: Locale(identifier: "en-US"), variant: variant, compute: .neuralEngine
                 )
             }.value
+            ranOK = true
             let after = Self.memory()
             KeyboardDiagnostics.log.info(String(
                 format: "parakeet: dictation engine=%@ transcribe=%.2f s audio=%.1f s before %@ after %@",
