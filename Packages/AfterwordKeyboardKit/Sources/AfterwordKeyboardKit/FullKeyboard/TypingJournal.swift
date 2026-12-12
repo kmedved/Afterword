@@ -182,7 +182,7 @@ final class TypingJournal {
     private var learning: (revision: Int, disabled: Set<String>, value: TypingLearning)?
     /// `typingLearning(for:)`, one language at a time, for Learn each language separately.
     private var languageLearning: [String: (revision: Int, disabled: Set<String>, value: TypingLearning)] = [:]
-    /// Bumped whenever corrections or dictation fixes change.
+    /// Bumped when corrections or dictation fixes can change what the keyboard learns.
     private(set) var revision = 0
     /// Bumped whenever per-key tap offsets (`snapshot.keys` or `pendingKeys`) change.
     private(set) var keysRevision = 0
@@ -362,10 +362,16 @@ final class TypingJournal {
                 kind: kind, typed: typed, final: final, at: Date().timeIntervalSince1970, language: language
             )
         )
+        // Forward autocorrections never teach the keys (`TypingLearning.derive` skips them), so
+        // they leave the learning cache alone unless a full journal evicts a fix that did
+        // (from Jex, github.com/joelhooks/jex, MIT).
+        var affectsLearning = kind != .autocorrected
         if snapshot.corrections.count > TypingJournalSnapshot.correctionLimit {
-            snapshot.corrections.removeFirst(snapshot.corrections.count - TypingJournalSnapshot.correctionLimit)
+            let overflow = snapshot.corrections.count - TypingJournalSnapshot.correctionLimit
+            affectsLearning = affectsLearning || snapshot.corrections.prefix(overflow).contains { $0.kind != .autocorrected }
+            snapshot.corrections.removeFirst(overflow)
         }
-        revision += 1
+        if affectsLearning { revision += 1 }
         scheduleSave()
     }
 

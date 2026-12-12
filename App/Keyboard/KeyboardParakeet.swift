@@ -14,8 +14,8 @@ import Foundation
 /// the keyboard's memory can't hold it (`KeyboardParakeetBudget`), `transcribe` says why and the
 /// dictation goes to Apple Speech, which the diagnostics log and the dictation's engine name show.
 /// Loading it unloads Cohere Nano first (`KeyboardCohereNano`): the keyboard never holds both. Two
-/// loads of a variant in a row that ended the keyboard set it aside for a day
-/// (`KeyboardModelLoadGuard`), so a keyboard that can't hold it doesn't end on every open.
+/// loads or transcriptions of a variant in a row that ended the keyboard set it aside for a day
+/// (`KeyboardModelLoadGuard`, Hex #3708), so a keyboard that can't hold it doesn't end on every open.
 @MainActor
 final class KeyboardParakeet {
     static let shared = KeyboardParakeet()
@@ -191,7 +191,13 @@ final class KeyboardParakeet {
             return .failure(Unavailable(reason: "short of memory for \(Int(audioSeconds.rounded())) s"))
         }
         isTranscribing = true
+        // Marked as running like a load (Hex #3708): a transcription that ends the keyboard stays
+        // marked, the next keyboard counts it, and two in a row set this variant aside for a day.
+        let runs = SharedSpeechModels.parakeetLoadGuard(variant: variant)
+        runs?.begin()
+        var ranOK = false
         defer {
+            runs?.end(loaded: ranOK)
             isTranscribing = false
             if let reason = releaseAfterTranscription {
                 releaseAfterTranscription = nil
@@ -209,6 +215,7 @@ final class KeyboardParakeet {
                     samples, locale: Locale(identifier: "en-US"), variant: variant, compute: .neuralEngine
                 )
             }.value
+            ranOK = true
             let after = Self.memory()
             KeyboardDiagnostics.log.info(String(
                 format: "parakeet: dictation engine=%@ transcribe=%.2f s audio=%.1f s before %@ after %@",

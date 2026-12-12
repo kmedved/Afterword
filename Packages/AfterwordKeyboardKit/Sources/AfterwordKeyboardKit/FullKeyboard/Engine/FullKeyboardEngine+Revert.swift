@@ -38,6 +38,26 @@ extension FullKeyboardEngine {
         return suggestions
     }
 
+    /// Settings › Labs › Pull down to undo autocorrect (from Jex, github.com/joelhooks/jex, MIT):
+    /// a pull right after the correcting space puts back what you typed and keeps the space; a
+    /// pull while the strip offers the revert (after Delete took the space) takes the revert.
+    /// The host's text is checked before anything changes, even if the engine's shadow lags,
+    /// and nothing happens in a field that takes text as typed (`needsLiteralText`).
+    @discardableResult
+    func undoCorrectionFromPull() -> Bool {
+        guard !needsLiteralText, !isSwiping, (target.selectedText ?? "").isEmpty,
+              let before = textBefore, before == typingContext else { return false }
+        if let revert = suggestions.first, revert.kind == .revert {
+            acceptSuggestion(revert)
+            return typingContext != before
+        }
+        guard !spacePending, before.last == " ", activeRetroactiveUndo == nil else { return false }
+        let anchor = String(before.dropLast())
+        guard let correction = autocorrect.revertibleCorrection(before: anchor) else { return false }
+        restore(correction, before: anchor, ending: " ")
+        return true
+    }
+
     /// The strip's revert: what you typed back in place of the latest autocorrection, without
     /// the space or mark delete took, as Apple's bubble puts it back; space then keeps it.
     /// For a live retroactive `t-1` repair, restores `w_{t-1}` while keeping `w_t` intact.
@@ -49,6 +69,11 @@ extension FullKeyboardEngine {
         guard let correction = autocorrect.revertibleCorrection(before: before) else {
             return refreshSuggestions()
         }
+        restore(correction, before: before, ending: "")
+    }
+
+    /// Puts back what `correction` replaced, then `ending` (the space a pull keeps).
+    private func restore(_ correction: AutocorrectEngine.AppliedCorrection, before: String?, ending: String) {
         retroactiveRepair.clearTransient()
         autocorrect.forgetCorrection()
         typingLog?.edit("autocorrect_undo", [
@@ -57,13 +82,13 @@ extension FullKeyboardEngine {
             TypingLogField("src", .string("strip")),
         ])
         let prefix = before.map { String($0.dropLast(correction.corrected.count)) }
-        let rendered = smartened(correction.original, after: .some(prefix?.last))
+        let rendered = smartened(correction.original, after: .some(prefix?.last)) + ending
         rememberTypingContext(before: prefix, inserted: rendered)
         tokenTaps.removeAll()
         finishedWord = nil
         adaptiveLearning?.undone(original: correction.original)
         withOwnEdit {
-            for _ in 0..<correction.corrected.count {
+            for _ in 0..<(correction.corrected.count + ending.count) {
                 target.deleteBackward()
             }
             target.insertText(rendered)

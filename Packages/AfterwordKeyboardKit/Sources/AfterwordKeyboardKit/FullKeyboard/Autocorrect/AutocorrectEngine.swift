@@ -85,6 +85,7 @@ final class AutocorrectEngine {
     private(set) var lexiconTerms: [String] = []
     private var systemLexiconTerms: [String] = []
     private(set) var vocabulary: [String] = []
+    private(set) var vocabularyIndex = VocabularyIndex([])
     private(set) var suppressedInSession: Set<String> = []
     /// Learn how I type: typos you fixed the same way twice, words you explicitly turned down, and
     /// single-word dictation fixes.
@@ -242,7 +243,7 @@ final class AutocorrectEngine {
         }
         lexiconShortcuts = shortcuts
         systemLexiconTerms = terms
-        lexiconTerms = terms + Self.vocabularyWords(vocabulary)
+        lexiconTerms = terms + vocabularyIndex.words
         userWordsRevision += 1
         partner?.loadLexiconEntries(entries)
     }
@@ -251,7 +252,8 @@ final class AutocorrectEngine {
     func setVocabulary(_ terms: [String]) {
         guard terms != vocabulary else { return }
         vocabulary = terms
-        lexiconTerms = systemLexiconTerms + Self.vocabularyWords(terms)
+        vocabularyIndex = VocabularyIndex(terms)
+        lexiconTerms = systemLexiconTerms + vocabularyIndex.words
         userWordsRevision += 1
         decoderCache = nil
         partner?.setVocabulary(terms)
@@ -434,6 +436,7 @@ final class AutocorrectEngine {
         engine.lexiconShortcuts = lexiconShortcuts
         engine.systemLexiconTerms = systemLexiconTerms
         engine.vocabulary = vocabulary
+        engine.vocabularyIndex = vocabularyIndex
         engine.lexiconTerms = lexiconTerms
         if !learnsPerLanguage { engine.learning = learning }
         engine.allowsSwearing = allowsSwearing
@@ -491,7 +494,9 @@ final class AutocorrectEngine {
         let lower = word.lowercased()
         suppressedInSession.insert(lower)
         let isKnown = lower.count == 2 && isKnownTwoLetterForKeep(lower)
-        if learnedWords.recordExplicitKeep(word, isKnown: isKnown) {
+        // "its" kept over "it's" stays for this session; for good it only leans the choice
+        // (`TypingLearning.apostropheLean`), since you mean "it's" in other sentences.
+        if TypingLearning.apostropheKey(lower) == nil, learnedWords.recordExplicitKeep(word, isKnown: isKnown) {
             userWordsRevision += 1
             partner?.userWordsRevision += 1
         }
@@ -1125,6 +1130,8 @@ final class AutocorrectEngine {
             return addsCapitals ? nounCapitalised(for: token, typed: token) : nil
         }
 
+        // German ä/ö/ü typed as ae/oe/ue, the umlaut form a word (`umlautDigraphFix`).
+        if let umlauts = umlautDigraphFix(for: token) { return umlauts }
         // Spatial autocorrect, when on, decides alone: your taps, the word before, and a margin.
         if let decision = decoderDecision(for: token) {
             if let replacement = decision.replacement, mayOffer(replacement, replacing: token) {
@@ -1304,13 +1311,13 @@ final class AutocorrectEngine {
             token: token, previous: Self.previousWord(before ?? "", token: token),
             valid: known || preciseUnknownTwoLetter,
             needsPartnerDecision: workingPartner?.knowsAsTyped(token) == true,
-            vocabularySpellings: Set(Self.vocabularyWords(vocabulary) + learning.dictationWords.filter { mayOffer($0) }),
+            vocabularySpellings: vocabularyIndex.spellings.union(learning.dictationWords.lazy.filter { self.mayOffer($0) }),
             model: predictionModel?.language == language.rawValue ? predictionModel : nil,
             neural: neuralSnapshot(before: before, token: token),
             offensive: offensiveWords, swearing: allowsSwearing,
             ownTerms: lexiconTerms + Array(lexiconShortcuts.values)
         )
-        search.decoder?.neural = neuralSnapshot(before: before, token: token)
+        search.decoder?.neural = search.neural
         search.decoder?.recordsNeuralDiagnostic = recordsNeuralDiagnostic
         if preciseUnknownTwoLetter, let validMargin = search.decoder?.parameters.validMargin {
             search.decoder?.parameters.validMargin = max(validMargin, 8.0)
