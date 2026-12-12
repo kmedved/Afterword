@@ -36,6 +36,8 @@ public struct TrainingFixture: Codable, Equatable, Identifiable, Sendable {
     public var source: String
     public var style: String?
     public var rawText: String
+    /// What the pipeline produced from it (formatted and cleaned), when promoted from a dictation.
+    public var producedText: String?
     public var expectedText: String
     public var note: String?
 
@@ -45,6 +47,7 @@ public struct TrainingFixture: Codable, Equatable, Identifiable, Sendable {
         source: String,
         style: String? = nil,
         rawText: String,
+        producedText: String? = nil,
         expectedText: String,
         note: String? = nil
     ) {
@@ -53,6 +56,7 @@ public struct TrainingFixture: Codable, Equatable, Identifiable, Sendable {
         self.source = source
         self.style = style
         self.rawText = rawText
+        self.producedText = producedText
         self.expectedText = expectedText
         self.note = note
     }
@@ -80,6 +84,9 @@ public final class TrainingVault: @unchecked Sendable {
     public static let stagingFolderName = ".staging"
     /// Held by the pull tool for a whole pull; sweeps and Delete Everything wait for it.
     static let lockFileName = ".lock"
+    /// Held briefly around every change to the test cases (here and by `training-pull.py`), never
+    /// for a whole pull, so Settings can change them while a pull runs.
+    static let fixturesLockFileName = ".fixtures.lock"
 
     public struct DeviceSummary: Equatable, Sendable, Identifiable {
         public var id: String { deviceID }
@@ -118,8 +125,10 @@ public final class TrainingVault: @unchecked Sendable {
     /// re-caps the test cases when the cap shrinks.
     @discardableResult
     public func updateSettings(now: Date = Date(), _ change: (inout TrainingVaultSettings) -> Void) -> TrainingVaultSettings {
-        lock.lock()
-        defer { lock.unlock() }
+        withFixturesLock { updateSettingsLocked(now: now, change) }
+    }
+
+    private func updateSettingsLocked(now: Date, _ change: (inout TrainingVaultSettings) -> Void) -> TrainingVaultSettings {
         var settings = settings()
         change(&settings)
         settings.retentionDays = TrainingCapture.clampedRetentionDays(settings.retentionDays)
@@ -155,19 +164,17 @@ public final class TrainingVault: @unchecked Sendable {
     /// Adds an approved test case; past the cap, the oldest go. With a cap of 0 nothing is kept.
     @discardableResult
     public func addFixture(_ fixture: TrainingFixture) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        let cap = settings().fixtureCap
-        guard cap > 0 else { return false }
-        let fixtures = Self.capped(loadFixtures().filter { $0.id != fixture.id } + [fixture], cap: cap)
-        saveFixtures(fixtures)
-        return fixtures.contains { $0.id == fixture.id }
+        withFixturesLock {
+            let cap = settings().fixtureCap
+            guard cap > 0 else { return false }
+            let fixtures = Self.capped(loadFixtures().filter { $0.id != fixture.id } + [fixture], cap: cap)
+            saveFixtures(fixtures)
+            return fixtures.contains { $0.id == fixture.id }
+        }
     }
 
     public func removeFixture(id: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        saveFixtures(loadFixtures().filter { $0.id != id })
+        withFixturesLock { saveFixtures(loadFixtures().filter { $0.id != id }) }
     }
 
     /// The newest `cap` test cases.
@@ -223,18 +230,12 @@ public final class TrainingVault: @unchecked Sendable {
                 reclaimsCollectedAudio: false
             )
         }
-        let cutoff = TrainingCapture.cutoff(now: now, retentionDays: settings.retentionDays)
-        let reports = root.appendingPathComponent(Self.reportsFolderName, isDirectory: true)
-        for name in (try? fileManager.contentsOfDirectory(atPath: reports.path)) ?? [] {
-            let url = reports.appendingPathComponent(name)
-            let modified = (try? fileManager.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-            if let modified, modified < cutoff { try? fileManager.removeItem(at: url) }
+        sweepReports(now: now, settings: settings)
+        withFixturesLock {
+            let fixtures = loadFixtures()
+            let capped = Self.capped(fixtures, cap: self.settings().fixtureCap)
+            if capped.count != fixtures.count { saveFixtures(capped) }
         }
-        lock.lock()
-        defer { lock.unlock() }
-        let fixtures = loadFixtures()
-        let capped = Self.capped(fixtures, cap: settings.fixtureCap)
-        if capped.count != fixtures.count { saveFixtures(capped) }
     }
 
     /// Deletes every device's capture, the test cases, the reports and any pull's leftover copy,
@@ -268,14 +269,28 @@ public final class TrainingVault: @unchecked Sendable {
 
     /// Runs `body` holding the vault's `flock`, the one `scripts/training-pull.py` holds for a
     /// whole pull. Without a vault yet, runs it unlocked.
-    private func withVaultLock(_ body: () -> Void) {
+    func withVaultLock<T>(_ body: () -> T) -> T {
         guard fileManager.fileExists(atPath: root.path) else { return body() }
         let descriptor = open(root.appendingPathComponent(Self.lockFileName).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { return body() }
         defer { close(descriptor) }
         while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
         defer { _ = flock(descriptor, LOCK_UN) }
-        body()
+        return body()
+    }
+
+    /// Runs `body` holding the in-process lock and `.fixtures.lock` (the pull tool's `promote` and
+    /// sweep take it inside the vault's lock; nothing takes the vault's lock while holding it).
+    private func withFixturesLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        ensureRoot()
+        let descriptor = open(root.appendingPathComponent(Self.fixturesLockFileName).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { return body() }
+        defer { close(descriptor) }
+        while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
+        defer { _ = flock(descriptor, LOCK_UN) }
+        return body()
     }
 
     private func ensureRoot() {

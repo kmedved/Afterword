@@ -27,6 +27,8 @@ final class MacTrainingCapture: ObservableObject {
     @Published private(set) var device: TrainingDeviceInfo?
     @Published private(set) var devices: [TrainingVault.DeviceSummary] = []
     @Published private(set) var fixtures: [TrainingFixture] = []
+    /// The newest nightly report (`scripts/training-pull.py nightly`), if one is still kept.
+    @Published private(set) var latestReport: TrainingReport?
     private var sweepTimer: Timer?
     private let queue = DispatchQueue(label: "com.kmedved.afterword.mac.training", qos: .utility)
 
@@ -63,6 +65,14 @@ final class MacTrainingCapture: ObservableObject {
         device = settings.localDeviceID.flatMap { vault.store(deviceID: $0).device() }
         devices = vault.deviceSummaries()
         fixtures = vault.fixtures()
+        latestReport = vault.reports().first
+    }
+
+    func openLatestReport() {
+        guard let report = latestReport else { return }
+        let url = vault.root.appendingPathComponent(TrainingVault.reportsFolderName, isDirectory: true)
+            .appendingPathComponent("\(report.fileStem).md")
+        if FileManager.default.fileExists(atPath: url.path) { NSWorkspace.shared.open(url) }
     }
 
     // MARK: Settings
@@ -160,6 +170,7 @@ struct MacTrainingSettingsSection: View {
     @State private var showsConsent = false
     @State private var confirmsDelete = false
     @State private var showsFixtures = false
+    @State private var showsProposals = false
 
     var body: some View {
         Section {
@@ -191,12 +202,35 @@ struct MacTrainingSettingsSection: View {
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(fixture.expectedText).font(.callout).lineLimit(2)
-                                Text(fixture.rawText).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                Text(fixture.producedText ?? fixture.rawText).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
                             Button(role: .destructive) { training.removeFixture(fixture.id) } label: { Image(systemName: "trash") }
                                 .buttonStyle(.borderless)
                                 .help("Delete this test case")
+                        }
+                    }
+                }
+            }
+            if let report = training.latestReport {
+                LabeledContent("Latest Report") {
+                    HStack {
+                        Text("\(report.kind.capitalized), \(Date(timeIntervalSince1970: report.generatedAt).formatted(.relative(presentation: .named)))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Open") { training.openLatestReport() }
+                            .controlSize(.small)
+                    }
+                }
+                if !report.candidates.isEmpty {
+                    DisclosureGroup("Proposals (\(report.candidates.count), nothing applied)", isExpanded: $showsProposals) {
+                        ForEach(report.candidates) { candidate in
+                            LabeledContent(candidate.title) {
+                                Text("fixes \(candidate.fixes) / breaks \(candidate.breaks)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(candidate.breaks > 0 ? .orange : .secondary)
+                            }
+                            .font(.callout)
                         }
                     }
                 }

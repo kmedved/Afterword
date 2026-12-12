@@ -1,10 +1,12 @@
 # Training Capture (Personal Builds Only)
 
 Afterword can keep the user's own dictations for a rolling window so a Mac Studio can measure
-and tune cleanup, keyboard typing, and engine routing. This is **Phase 1** of the loop the
-design panel agreed on (CBT-01, approved as DEC-08): capture, outcomes, a single privacy check,
-hard expiry, Settings, and a `devicectl` pull. Phase 2 (nightly attribution and the Sunday
-report) builds on the files described here.
+and tune cleanup, keyboard typing, and engine routing. **Phase 1** of the loop the design panel
+agreed on (CBT-01, approved as DEC-08) is capture, outcomes, a single privacy check, hard expiry,
+Settings, and a `devicectl` pull. **Phase 2** is the Studio's nightly analysis: re-transcription
+with the Studio's engines, attribution of every miss to a pipeline stage, daily and weekly
+reports, and proposed fixes scored "fixes N / breaks M". Nothing it proposes is applied
+automatically ([Nightly analysis](#nightly-analysis-phase-2)).
 
 ## Who gets it
 
@@ -63,9 +65,9 @@ unless the keyboard saw it still in place.
   vault's copy is the one kept; the Mac's sweep never reclaims it).
 - A dictation is kept only if it passes `KeyboardCapturePolicy` when it starts **and** when it
   finishes (same field, same allowed traits); the opt-in diagnostics follow the same rule.
-- **Approved text-only test cases** (Phase 2 review) may outlive the window. Their cap is
-  configurable on the Mac: 0 (off), 100, 250, 500, 1,000 or 2,000. **Default: 500.** Audio is never
-  kept past the window.
+- **Approved text-only test cases** (`training-pull.py promote`) may outlive the window. Their cap
+  is configurable on the Mac: 0 (off), 100, 250, 500, 1,000 or 2,000. **Default: 500.** Audio is
+  never promoted and never kept past the window.
 - Everything is excluded from iCloud backup and Time Machine (the pull tool adds the vault's
   exclusion with `tmutil addexclusion` before it copies anything), and the iPhone's files use
   `completeUntilFirstUserAuthentication` protection.
@@ -79,7 +81,8 @@ unless the keyboard saw it still in place.
   keep this one out (it turns into an empty tray). Settings › Forget Last Dictation removes one
   already kept.
 - **Mac · Settings › Dictation › Training:** Keep Push-to-Talk Dictations (consent on first use),
-  Pause, Keep For, Approved Test Cases cap, vault size per device, last pull per device, Reveal in
+  Pause, Keep For, Approved Test Cases cap (and the list, each deletable), vault size per device,
+  last pull per device, the latest report (Open) and its proposals with their scores, Reveal in
   Finder, Delete Everything.
 
 Forget Last and Delete Everything write a content-free tombstone first (if it can't be written,
@@ -208,8 +211,14 @@ TrainingVault/
   settings.json             retentionDays, fixtureCap (written by the Mac app)
   ledger.jsonl              hash-only ingest ledger: deviceID, id, sha256, capturedAt, ingestedAt, purgedAt
   pulls.jsonl               one line per pull attempt (spike evidence)
-  devices/<deviceID>/       device.json + the same day folders as the phone
+  nightly.jsonl             one line per nightly run: counts and errors, no text
+  devices/<deviceID>/       device.json + the same day folders as the phone, plus per day:
+    <day>/derived/<id>.asr.json    the Studio's transcripts of that clip (Phase 2)
+    <day>/derived/<id>.attr.json   its attribution (Phase 2)
   fixtures/fixtures.json    approved text-only test cases (capped)
+  reports/<daily|weekly>-<UTC day>.json + .md   reports (quote dictations; expire with them)
+  reports/trends.jsonl      one line of counts per UTC capture day (no text)
+  bin/, logs/               the installed agents' copy of this tool and the G2 corpus; their logs
 ```
 
 - `settings.json`: `{"schema":"afterword.training.vault-settings","v":1,"retentionDays":21,
@@ -220,16 +229,25 @@ TrainingVault/
   already ingested or purged, so a stale copy on the phone can't bring it back. Lines are dropped
   once their capture time is past the retention window (an expired record is refused anyway).
 - `fixtures/fixtures.json`: `{"schema":"afterword.training.fixtures","v":1,"fixtures":[{"id",
-  "approvedAt","source","style","rawText","expectedText","note"}]}`, newest kept when over the cap.
-- Anything derived from a capture (Phase 2 re-transcriptions, attribution rows, excerpts) is
-  written inside that capture's day folder (`devices/<id>/<day>/derived/<id>.*`), so it expires,
-  and is forgotten, with it. `reports/` holds **aggregates only** (counts, rates, WER): never
-  captured text or audio, so nothing in it can outlive its source. Reports are deleted once older
-  than the window.
+  "approvedAt","source","style","rawText","producedText","expectedText","note"}]}`, newest kept when
+  over the cap. `id` is the dictation's id; `producedText` is what went into the field.
+- Anything derived from one capture (re-transcriptions, attribution rows) is written inside that
+  capture's day folder (`devices/<id>/<day>/derived/<id>.*`), only while the dictation is still kept
+  and inside its window (checked under the device's lock as it is written), so it expires, and is
+  forgotten, with it; a derived file whose dictation is gone is deleted by every sweep.
+- A report quotes dictations, so it carries a manifest (`<stem>.json`: `expiresAt`, the earliest
+  expiry of anything it quotes, and `sources`, every dictation or typing record it quotes). Every
+  sweep (hourly in the Mac app, before and after every pull) deletes a report (both files) once it
+  has expired, once **any** of its sources is forgotten, purged or expired, once it is older than
+  the window, or when its manifest is missing or unreadable. A report is written only while all its
+  sources are kept (checked again after writing). `trends.jsonl` holds counts only (no text) and
+  is the one thing that may outlive the window (kept two years, deleted by Delete Everything).
 - Every store root (the phone's `Training/`, each `devices/<id>/`) has a `.lock` taken with
   `flock(2)` by whoever writes it: the keyboard, the app, the Mac app, or the pull tool. The vault
-  itself has a `.lock` the pull tool holds for a whole pull; the Mac's hourly sweep and Delete
-  Everything wait for it.
+  itself has a `.lock` the pull tool holds for a whole pull; the Mac's hourly sweep, Delete
+  Everything and the nightly run's derived and report writes wait for it. `.fixtures.lock` is
+  held only briefly around test-case changes (always taken after `.lock`, never before), so
+  Settings can change them while a pull runs.
 - **Delete Everything on the Mac** first sets `purgeBefore` to now, then deletes every device
   folder, the fixtures, the reports and any pull's leftover `.staging` copy: pulls refuse anything
   captured before it, and each phone's next receipt tells it to delete the same.
@@ -297,4 +315,107 @@ qualifying pull) or INCOMPLETE for each, then the best of them. Every attempt is
 `TrainingVault/pulls.jsonl`, and the agent's output is in `TrainingVault/logs/agent.log`.
 
 If it fails, the approved fallback is an isolated private CloudKit `TrainingSpool` zone (compile
-gated, with its own tombstones and expiry). It is not built in Phase 1.
+gated, with its own tombstones and expiry). It is not built: `devicectl` stays Plan A.
+
+## Nightly analysis (Phase 2)
+
+Once a night the Studio pulls each phone, then the Afterword Mac app (a personal build) runs
+headless over the vault. The code is `AfterwordCore/Training/` (`TrainingNightly`,
+`TrainingAttributor`, `TrainingCandidates`, `TrainingReportBuilder`) and
+`App/Mac/Dictation/MacTrainingNightly.swift`; distribution builds compile all of it out.
+
+### Set up and use
+
+```bash
+# On the Mac Studio, once: the hourly pull plus the nightly pull + analysis at 03:30 local time
+python3 scripts/training-pull.py install-agent --device <identifier> [--nightly-at 03:30] [--app /Applications/Afterword.app]
+
+# By hand, any time (add --device to pull first; --weekly for the weekly report, written on Sundays)
+python3 scripts/training-pull.py nightly [--device <identifier>] [--weekly] [--max-clips N] [--no-retranscribe]
+
+# Read the newest daily (or weekly) report
+python3 scripts/training-pull.py report [--weekly]
+
+# Approve test cases: list candidates, promote one (text only), list or remove approved ones
+python3 scripts/training-pull.py cases [--days 7] [--all]
+python3 scripts/training-pull.py promote --id <dictation id> [--expected "what it should have been"] [--note …]
+python3 scripts/training-pull.py fixtures [--remove <id>]
+```
+
+`nightly` runs `Afterword.app/Contents/MacOS/Afterword-Mac --training-nightly --vault <vault>
+[--weekly] [--g2-corpus scripts/dictation-g2-corpus.tsv]`, which starts no window, menu bar item,
+hotkey or sync, prints one JSON line and exits. Only a personal build has the flag; the app must be
+one built from this branch or later. Each run appends a line of counts to `nightly.jsonl`; the
+agent's output goes to `TrainingVault/logs/nightly.log`. Mac Settings shows the latest report and
+its proposals.
+
+### What a run does
+
+1. **Sweep** the vault (expiry, purges, generations, orphaned derived files, reports).
+2. **Re-transcribe** every kept clip that has no Studio transcript yet (newest first across every
+   device, at most `--max-clips` a run) with **Cohere 2.0 (2B)** on Metal 4 and **Parakeet** (the
+   installed Mac default) as a second reference. Only installed models are used: never a download,
+   a model upgrade or a Core ML fallback, at any clip length. Each clip is re-checked as kept and
+   inside its window right before each engine. The result is written only if it still is, under
+   the vault's lock, so Delete Everything can't run in between: an expired or forgotten clip is
+   never processed. An engine that can't load is reported once in the report's notes, not retried
+   per clip. A named `--parakeet-variant` that isn't installed fails the run at start, even when
+   every clip already has a Parakeet transcript; it is never swapped for another. Studio
+   transcripts are kept per engine, so switching the variant applies to clips not yet transcribed.
+3. **Attribute** each dictation against its outcome and the Studio's transcripts
+   (`derived/<id>.attr.json`):
+   - **edited**: every change from what went in to what the user left is put in one bucket:
+     - **ASR miss**: the engine misheard (a Studio engine heard it right, or nothing else explains it);
+     - **formatting**: only case or punctuation changed, or formatting changed words the engine had right;
+     - **sound-alike**: a name or term heard as something that sounds like it (a dictionary entry would fix it);
+     - **cleanup over-edit**: cleanup removed words the user put back;
+     - **cleanup under-edit**: the user deleted hesitations (um, uh…) or a stutter;
+     - **reworded**: the user changed what they said. It is listed but excluded from error rates.
+   - **unchanged**: no mistakes (counts toward the reviewed words).
+   - **undone / re-dictated / unknown** (every Mac dictation): no edit to go by. Only the Studio
+     engines *independent* of the one that made the text count; Cohere 2B doesn't check Cohere 2B.
+     It is reported separately as **probably misheard**, never mixed into the error rates, when:
+     - with two or more, they agree with each other (within 15 %) and miss what went in by 20 % or more;
+     - with only one (a Mac dictation made by Cohere 2B has only Parakeet), it misses what went in by a third or more.
+
+     Its evidence says which (`references-agree` or `reference:<engine>`). Probable misses never
+     feed proposals.
+4. **Propose** fixes from the window's misses and typing, each scored **fixes N / breaks M**: the
+   number of cases it moves closer to, and further from, what was wanted, on
+   - your edits (what you changed them to),
+   - the dictations you kept as typed (must not change),
+   - the approved test cases,
+   - the G2 bench's 40 reference sentences (`scripts/dictation-g2-corpus.tsv`; must not change),
+   - and, for typing, the autocorrections you undid against the ones you kept.
+
+   Proposal kinds:
+   - dictionary replacements (`DictationReplacement`), applied through `DictationVocabulary`;
+   - dictionary terms, applied through `SoundAlikeSpelling`;
+   - cleanup filler rules;
+   - "leave this cleanup engine's text as formatted" (its rules or prompt over-edit);
+   - typing "stop correcting X to Y" (decoder allowlist);
+   - engine comparisons per source.
+
+   A ⚠ marks a replacement made only of ordinary words. **Nothing is applied**: try a proposal in
+   Settings (dictionary, cleanup) or code (typing), then watch the next reports.
+5. **Report**: trends updated for days wholly inside the window (`reports/trends.jsonl`; a day's
+   counts are only ever raised, so a device's shorter window or a forgotten dictation never
+   erases them), and
+   the daily report (captures from the last 24 hours) plus, on Sundays, the weekly one (7 days).
+   Each has a summary by source (iPhone keyboard, Mac push-to-talk), error words by bucket, the
+   no-outcome and probably-misheard counts, how far each engine's text is from the Studio's
+   transcripts, typing corrections and the autocorrect undo rate, the trend lines, the worst
+   misses (quoted, each with its `promote` command), and the proposals.
+
+### Expiry
+
+The window from capture applies to everything a run makes: re-transcriptions and attributions sit
+beside their dictation and go with it; reports carry their sources and go when the first of them
+does (see the vault format above). Mac Settings and `report` check a report's sources again when
+reading it, so a report whose dictation was just forgotten is hidden even before the next sweep
+deletes it. Only the counts in `trends.jsonl` outlive the window. Test cases are text only and
+leave the window only by explicit `promote`. `promote` checks the window once it holds the vault's
+lock. Every change to the test cases, from the Mac or the pull tool, holds `.fixtures.lock`: a
+removal or a lower cap is never undone by a promotion running at the same moment.
+
+A run whose report can't be written exits non-zero, and `nightly.jsonl` records it as a failure.

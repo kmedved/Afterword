@@ -7,8 +7,9 @@ set -euo pipefail
 #
 #   1. Packaging: THIRD_PARTY_NOTICES.md matches AfterwordKeyboardKit's bundled copy byte for byte,
 #      every PrivacyInfo.xcprivacy passes `plutil -lint` with the required keys, personal builds
-#      compile Training Capture while Distribution.xcconfig compiles it out, and the Mac Studio's
-#      scripts/training-pull.py passes its self-test.
+#      compile Training Capture while Distribution.xcconfig compiles it out (AfterwordCore's
+#      stores and nightly analysis included), and the Mac Studio's scripts/training-pull.py passes
+#      its self-test.
 #   2. AfterwordCore unit tests (`swift test`).
 #   3. AfterwordKeyboardKit tests on an iOS Simulator (iPhone 17, or any available iPhone).
 #   4. Unsigned Mac build; the app carries its privacy manifest and notices.
@@ -26,7 +27,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-bench) SKIP_BENCH=1; shift ;;
     --derived-data) DERIVED_DATA="${2:?--derived-data needs a directory}"; shift 2 ;;
-    -h|--help) sed -n '4,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '4,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -159,6 +160,27 @@ check_build_condition distribution
 /usr/bin/python3 -I "$REPO_ROOT/scripts/training-pull.py" self-test > "$LOGS/training-pull-self-test.log" 2>&1 \
   || { tail -20 "$LOGS/training-pull-self-test.log" >&2; fail "scripts/training-pull.py self-test"; }
 echo "[OK] scripts/training-pull.py self-test: $(tail -1 "$LOGS/training-pull-self-test.log")"
+
+# The stores and the nightly analysis live in AfterwordCore. The `afterword` CLI links all of it:
+# build it both ways and check the Training Capture code is in the personal build only.
+TRAINING_MARKERS='afterword\.training\.|TrainingStore|TrainingNightly|TrainingAttributor|TrainingCandidates'
+for mode in personal distribution; do
+  flags=()
+  [[ "$mode" == distribution ]] && flags=(-Xswiftc -DAFTERWORD_DISTRIBUTION)
+  scratch="$DERIVED_DATA/Core-$mode"
+  run_logged "$LOGS/core-$mode-build.log" swift build --package-path "$REPO_ROOT/Packages/AfterwordCore" \
+    --product afterword --scratch-path "$scratch" ${flags[@]+"${flags[@]}"}
+  cli="$(swift build --package-path "$REPO_ROOT/Packages/AfterwordCore" --scratch-path "$scratch" \
+    ${flags[@]+"${flags[@]}"} --show-bin-path)/afterword"
+  [[ -x "$cli" ]] || fail "no afterword CLI at $cli"
+  found="$(strings -a "$cli" | grep -cE "$TRAINING_MARKERS" || true)"
+  if [[ "$mode" == personal && "$found" == 0 ]]; then
+    fail "the Training Capture marker check finds nothing in a personal build of AfterwordCore"
+  elif [[ "$mode" == distribution && "$found" != 0 ]]; then
+    fail "AfterwordCore built with AFTERWORD_DISTRIBUTION still contains Training Capture code ($found markers)"
+  fi
+done
+echo "[OK] AfterwordCore: Training Capture (capture, nightly analysis) compiled in personal builds, out of distribution builds"
 done_step
 
 # ---------------------------------------------------------------------------------------------
