@@ -62,6 +62,9 @@ struct MacDictationSettingsView: View {
             cleanupAndModesSection
             dictionarySection
             historySection
+            #if AFTERWORD_OWNER_BUILD
+            MacTrainingSettingsSection()
+            #endif
             advancedSection
         }
         .formStyle(.grouped)

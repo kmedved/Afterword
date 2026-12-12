@@ -95,6 +95,22 @@ verify_no_luxtts() {
   echo "[OK] No FluidAudio_LuxTtsG2pResources.bundle in archive"
 }
 
+# Training Capture is personal-build only (docs/TRAINING_CAPTURE.md): an archive built with
+# Distribution.xcconfig must not carry any of its code. Checks every Mach-O in the bundle.
+verify_no_training_capture() {
+  local app_path="$1" binary hits=0
+  local markers='afterword\.training\.|afterword\.keyboard\.training|mac\.training|TrainingStore|KeyboardTrainingHooks|TypingTrainingFilter|DictationOutcomeTracker'
+  while IFS= read -r binary; do
+    file -b "$binary" | grep -q 'Mach-O' || continue
+    if strings -a "$binary" | grep -qE "$markers"; then
+      echo "[FAIL] ${binary#"$app_path"/} carries Training Capture code" >&2
+      hits=1
+    fi
+  done < <(find "$app_path" -type f \( -perm -u+x -o -name '*.dylib' \))
+  [[ "$hits" == 0 ]] || exit 1
+  echo "[OK] No Training Capture code in $(basename "$app_path")"
+}
+
 verify_production_entitlements() {
   local target_name="$1"
   local app_path="$2"
@@ -147,6 +163,7 @@ if [[ "$CHANNEL" == "ios" ]]; then
   [[ -n "$WATCH_APP" && -f "$WATCH_APP/PrivacyInfo.xcprivacy" ]] || { echo "[FAIL] Missing Watch PrivacyInfo.xcprivacy" >&2; exit 1; }
   echo "[OK] All 4 archived iOS/Watch/Extension bundles carry PrivacyInfo.xcprivacy"
   verify_no_luxtts "$APP_PATH"
+  verify_no_training_capture "$APP_PATH"
   verify_production_entitlements "Afterword-iPhone" "$APP_PATH"
 
   if [[ "$DO_EXPORT" == 1 && "$DRY_RUN" == 0 ]]; then
@@ -201,6 +218,7 @@ else
   [[ -f "$APP_PATH/Contents/Resources/THIRD_PARTY_NOTICES.md" ]] || { echo "[FAIL] Missing Mac THIRD_PARTY_NOTICES.md" >&2; exit 1; }
   echo "[OK] Archived Afterword-Mac.app carries PrivacyInfo.xcprivacy and THIRD_PARTY_NOTICES.md"
   verify_no_luxtts "$APP_PATH"
+  verify_no_training_capture "$APP_PATH"
   verify_production_entitlements "Afterword-Mac" "$APP_PATH"
 
   if [[ "$DO_EXPORT" == 1 && "$DRY_RUN" == 0 ]]; then

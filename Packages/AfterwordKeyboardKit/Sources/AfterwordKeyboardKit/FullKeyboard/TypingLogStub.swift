@@ -61,6 +61,13 @@ final class TypingLogger {
     static let shared = TypingLogger(store: .shared)
 
     private let store: KeyboardDiagnosticCapture
+    /// Whether events go to the opt-in diagnostics files (set per field by `syncDiagnosticLogging`).
+    var writesDiagnostics = true
+    #if !AFTERWORD_DISTRIBUTION
+    /// Personal builds' Training Capture: word decisions and corrections only, filtered
+    /// (`TypingTrainingFilter`). Set per field by `syncDiagnosticLogging`.
+    var training: TypingTrainingFilter?
+    #endif
     private var lastGeometryKey: String?
     private var lastLayoutKey: String?
     private var pendingGeometry: (size: CGSize, safeArea: UIEdgeInsets)?
@@ -73,6 +80,7 @@ final class TypingLogger {
         let key = "\(layout.width)x\(layout.totalHeight)-\(layout.posture)-\(layout.isSplit)-\(layout.layer)-\(layout.orientation)"
         guard key != lastLayoutKey || cause == "field" else { return }
         lastLayoutKey = key
+        guard writesDiagnostics else { return }
         let keyMap: [[String: Any]] = layout.keys.compactMap { k -> [String: Any]? in
             let id = Self.keyID(k.kind)
             guard !id.isEmpty else { return nil }
@@ -106,6 +114,7 @@ final class TypingLogger {
     }
 
     func commitGeometry() {
+        guard writesDiagnostics else { return }
         guard let g = pendingGeometry else { return }
         pendingGeometry = nil
         let key = "\(Self.round2(g.size.width))x\(Self.round2(g.size.height))-\(Self.round2(g.safeArea.bottom))"
@@ -120,6 +129,7 @@ final class TypingLogger {
     }
 
     func touch(_ phase: TypingLogTouchPhase, id: Int, sample: KeyTouchSample, key: KeyboardKey?, under: KeyboardKey? = nil) {
+        guard writesDiagnostics else { return }
         var event: [String: Any] = [
             "kind": "touch",
             "phase": phase.rawValue,
@@ -145,18 +155,24 @@ final class TypingLogger {
     }
 
     func edit(_ op: String, _ fields: [TypingLogField] = []) {
+        #if !AFTERWORD_DISTRIBUTION
+        training?.edit(op, fields, layout: lastLayoutKey)
+        #endif
+        guard writesDiagnostics else { return }
         var event: [String: Any] = ["kind": "edit", "op": op]
         for f in fields { event[f.key] = f.value.jsonObject }
         store.appendTypingEvent(event, flushNow: op == "autocorrect" || op == "autocorrect_undo")
     }
 
     func ui(_ action: String, _ fields: [TypingLogField] = []) {
+        guard writesDiagnostics else { return }
         var event: [String: Any] = ["kind": "ui", "action": action]
         for f in fields { event[f.key] = f.value.jsonObject }
         store.appendTypingEvent(event)
     }
 
     func suggestionsChanged(_ suggestions: [KeyboardSuggestion]) {
+        guard writesDiagnostics else { return }
         guard !suggestions.isEmpty else { return }
         store.appendTypingEvent([
             "kind": "suggestions",
@@ -165,6 +181,7 @@ final class TypingLogger {
     }
 
     func context(_ why: String, force: Bool = false) {
+        guard writesDiagnostics else { return }
         store.appendTypingEvent(["kind": "context", "why": why], flushNow: force)
     }
 
@@ -177,6 +194,13 @@ final class TypingLogger {
         source: String,
         typingLMState: String
     ) {
+        #if !AFTERWORD_DISTRIBUTION
+        training?.wordDecision(
+            typed: typed, taps: taps, decision: decision, replacement: replacement,
+            source: source, typingLMState: typingLMState, layout: lastLayoutKey
+        )
+        #endif
+        guard writesDiagnostics else { return }
         var event: [String: Any] = [
             "kind": "word_decision",
             "typed": typed,
@@ -236,6 +260,25 @@ final class TypingLogger {
     private static func round3(_ v: Double) -> Double { v.isFinite ? (v * 1_000).rounded() / 1_000 : 0 }
     private static func roundRect(_ r: CGRect) -> [Double] {
         [round2(r.minX), round2(r.minY), round2(r.width), round2(r.height)]
+    }
+}
+
+extension TypingLogger {
+    /// Points the logger at the field the keys type in now: the opt-in diagnostics files when
+    /// they're on, and in personal builds Training Capture's typing filter when it's on. Returns
+    /// the logger when either wants this field (`KeyboardCapturePolicy`), else nil.
+    func configured(forAllowedField allowed: Bool) -> TypingLogger? {
+        writesDiagnostics = allowed && KeyboardDiagnosticCapture.shared.isActive
+        #if !AFTERWORD_DISTRIBUTION
+        if allowed, KeyboardTrainingHooks.isTypingCaptureOn(), let keep = KeyboardTrainingHooks.keepTyping {
+            training = TypingTrainingFilter(keep: keep)
+        } else {
+            training = nil
+        }
+        return writesDiagnostics || training != nil ? self : nil
+        #else
+        return writesDiagnostics ? self : nil
+        #endif
     }
 }
 

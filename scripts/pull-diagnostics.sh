@@ -38,11 +38,22 @@ if [[ -z "${DEVICE}" ]]; then
     exit 1
 fi
 
-echo "Pulling App Group diagnostics from device ${DEVICE} into ${OUT_DIR}/ios-diagnostics ..."
+# The App Group follows the bundle ID (App/Config/Signing.xcconfig, overridden by the gitignored
+# Signing.local.xcconfig): group.$(AFTERWORD_BUNDLE_ID). AFTERWORD_APP_GROUP overrides both.
+read_bundle_id() {
+    local file="$1"
+    [[ -f "${file}" ]] || return 1
+    sed -nE 's/^[[:space:]]*AFTERWORD_BUNDLE_ID[[:space:]]*=[[:space:]]*([^[:space:]]+).*/\1/p' "${file}" | tail -1
+}
+BUNDLE_ID="$(read_bundle_id "${REPO_ROOT}/App/Config/Signing.local.xcconfig" || true)"
+[[ -n "${BUNDLE_ID}" ]] || BUNDLE_ID="$(read_bundle_id "${REPO_ROOT}/App/Config/Signing.xcconfig" || true)"
+APP_GROUP="${AFTERWORD_APP_GROUP:-group.${BUNDLE_ID:-com.kmedved.afterword}}"
+
+echo "Pulling App Group (${APP_GROUP}) diagnostics from device ${DEVICE} into ${OUT_DIR}/ios-diagnostics ..."
 xcrun devicectl device copy from \
     --device "${DEVICE}" \
     --domain-type appGroupDataContainer \
-    --domain-identifier group.com.afterword.app \
+    --domain-identifier "${APP_GROUP}" \
     --source "Library/Application Support/Diagnostics" \
     --destination "${OUT_DIR}/ios-diagnostics"
 

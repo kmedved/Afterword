@@ -7,9 +7,9 @@
 	<key>CFBundleDisplayName</key>
 	<string>Afterword</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>The Afterword keyboard uses your microphone to dictate. The audio is transcribed on your iPhone and discarded right after; it never leaves the device.</string>
+	<string>$(AFTERWORD_KEYBOARD_MIC_USAGE)</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>The Afterword keyboard transcribes your dictation with Apple's on-device speech recognition. The audio stays on your iPhone and is discarded after transcription.</string>
+	<string>$(AFTERWORD_KEYBOARD_SPEECH_USAGE)</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionAttributes</key>

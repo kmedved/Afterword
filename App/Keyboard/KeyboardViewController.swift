@@ -74,6 +74,12 @@ final class KeyboardViewController: UIInputViewController {
 
     private var currentDocument: UUID? { textDocumentProxy.safeDocumentIdentifier }
 
+    #if AFTERWORD_OWNER_BUILD
+    /// The field an in-keyboard dictation started in, for Training Capture's second privacy check
+    /// as it goes in.
+    private var trainingStart: (traits: KeyboardFieldTraits, document: UUID?)?
+    #endif
+
     // MARK: - Lifecycle
 
     override func loadView() {
@@ -114,6 +120,9 @@ final class KeyboardViewController: UIInputViewController {
         // The typing model's loads and releases (memory and times, never typed text) go to the
         // diagnostics log beside the speech model's.
         host.setTypingModelLog { KeyboardDiagnostics.log.info($0) }
+        #if AFTERWORD_OWNER_BUILD
+        host.onDictationOutcome = { record in KeyboardTrainingCapture.shared?.keepOutcome(record) }
+        #endif
         self.host = host
         let keys = host.view
         keys.translatesAutoresizingMaskIntoConstraints = false
@@ -135,6 +144,16 @@ final class KeyboardViewController: UIInputViewController {
         inKeyboardUnavailable = false
         reportFullAccess(force: true)
         reloadPreferences()
+        // Opt-in diagnostics past their 7 days are deleted, whether or not they're still on.
+        if hasFullAccess { KeyboardDiagnosticCapture.shared.enforceExpiry() }
+        #if AFTERWORD_OWNER_BUILD
+        if hasFullAccess {
+            KeyboardTrainingCapture.shared?.keyboardWillAppear { [weak self] in
+                guard let self else { return false }
+                return KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(self.textDocumentProxy))
+            }
+        }
+        #endif
         model.style = effectiveStyleForCurrentField()
         host?.prepareForField()
         checkSpeechAssets()
@@ -265,6 +284,9 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardParakeet.shared.cancelQueuedLoad()
         KeyboardCohereNano.shared.cancelQueuedLoad()
         host?.keyboardWillDisappear()
+        #if AFTERWORD_OWNER_BUILD
+        KeyboardTrainingCapture.shared?.keyboardWillDisappear()
+        #endif
         // A dictation under way finishes without the keyboard; its text is held for the next one.
         localDictation?.keyboardWillHide()
         pollTimer?.invalidate()
@@ -515,6 +537,11 @@ final class KeyboardViewController: UIInputViewController {
         dictation.onLivePreview = { [weak self] text in self?.model.livePreviewText = text }
         dictation.heldDictationBridge = { [weak self] in self?.bridge }
         dictation.onCaptureUnavailable = { [weak self] in self?.inKeyboardUnavailable = true }
+        #if AFTERWORD_OWNER_BUILD
+        dictation.onTrainingKept = { [weak self] record in
+            self?.host?.trackDictationOutcome(id: record.id, capturedAt: record.capturedAt)
+        }
+        #endif
         localDictation = dictation
         return dictation
     }
@@ -733,9 +760,15 @@ final class KeyboardViewController: UIInputViewController {
             localJobDocument = currentDocument
             let local = makeLocalDictation()
             local.jobDocument = localJobDocument
+            let traits = KeyboardFieldTraits(textDocumentProxy)
+            #if AFTERWORD_OWNER_BUILD
+            trainingStart = (traits, localJobDocument)
+            KeyboardTrainingHooks.skipsCurrentDictation = false
+            #endif
             if !local.begin(
                 style: model.style,
                 isSearchOrURLField: isSearchOrURLTarget,
+                blocksCapture: !KeyboardCapturePolicy.allowsCapture(traits),
                 fieldTraits: nonPIIFieldTraitsSummary
             ) {
                 model.dictationBlock = .memory
@@ -877,8 +910,22 @@ final class KeyboardViewController: UIInputViewController {
         switch outcome {
         case .text(let text, let style):
             typed = KeyboardDocument.autoInserts(isShown: isShown, started: localJobDocument, current: currentDocument)
-            if typed {
-                host?.insertDictation(text, style: style)
+            if typed, let host {
+                let inserted = host.insertDictation(text, style: style)
+                #if AFTERWORD_OWNER_BUILD
+                // Kept only if it went into the field it started in, which still passes the
+                // privacy check, and the recording panel's tray wasn't tapped.
+                if !inserted.isEmpty, !KeyboardTrainingHooks.skipsCurrentDictation, let start = trainingStart,
+                   KeyboardCapturePolicy.allowsFinishedCapture(
+                       started: start.traits, startedIn: start.document,
+                       finished: KeyboardFieldTraits(textDocumentProxy), finishedIn: currentDocument
+                   ) {
+                    localDictation?.trainingInsertion = inserted
+                }
+                trainingStart = nil
+                #else
+                _ = inserted
+                #endif
             }
             // Otherwise (hidden, or now in another or an unnamed field) it's held and offered as
             // Paste dictation rather than typed into a field it wasn't meant for.

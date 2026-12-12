@@ -6,7 +6,9 @@ set -euo pipefail
 # Usage: scripts/verify-all.sh [--skip-bench] [--derived-data DIR]
 #
 #   1. Packaging: THIRD_PARTY_NOTICES.md matches AfterwordKeyboardKit's bundled copy byte for byte,
-#      and every PrivacyInfo.xcprivacy passes `plutil -lint` with the required keys.
+#      every PrivacyInfo.xcprivacy passes `plutil -lint` with the required keys, personal builds
+#      compile Training Capture while Distribution.xcconfig compiles it out, and the Mac Studio's
+#      scripts/training-pull.py passes its self-test.
 #   2. AfterwordCore unit tests (`swift test`).
 #   3. AfterwordKeyboardKit tests on an iOS Simulator (iPhone 17, or any available iPhone).
 #   4. Unsigned Mac build; the app carries its privacy manifest and notices.
@@ -24,7 +26,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-bench) SKIP_BENCH=1; shift ;;
     --derived-data) DERIVED_DATA="${2:?--derived-data needs a directory}"; shift 2 ;;
-    -h|--help) sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '4,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -115,6 +117,48 @@ if missing_fields:
     sys.exit(f"CloudKitSchema.ckdb is missing fields written in Swift: {missing_fields}")
 print(f"[OK] CloudKitSchema.ckdb declares all {len(expected_types)} record types and {len(written_fields)} written fields")
 PY
+
+# Training Capture is personal-build only (docs/TRAINING_CAPTURE.md): personal builds of every app
+# target compile AFTERWORD_OWNER_BUILD and say so in their mic prompts; Distribution.xcconfig must
+# swap in AFTERWORD_DISTRIBUTION and the plain prompts. scripts/release-archive.sh checks the binaries.
+check_build_condition() {
+  local mode="$1" extra=()
+  [[ "$mode" == distribution ]] && extra=(-xcconfig "$REPO_ROOT/App/Config/Distribution.xcconfig")
+  xcodebuild -project "$REPO_ROOT/Afterword.xcodeproj" -alltargets -configuration Release ${extra[@]+"${extra[@]}"} \
+    -showBuildSettings 2>/dev/null | /usr/bin/python3 -I -c '
+import re, sys
+mode = sys.argv[1]
+targets, current = {}, None
+for line in sys.stdin:
+    m = re.match(r"Build settings for action \w+ and target \"?([^\":]+)\"?:", line)
+    if m:
+        current = targets.setdefault(m.group(1), {})
+        continue
+    m = re.match(r"\s+(\w+) = (.*)", line)
+    if m and current is not None:
+        current[m.group(1)] = m.group(2)
+apps = {t: v for t, v in targets.items() if t.startswith("Afterword-")}
+required = {"Afterword-Mac", "Afterword-iPhone", "Afterword-Watch", "Afterword-Share", "Afterword-Keyboard"}
+if not required <= apps.keys():
+    sys.exit(f"xcodebuild -showBuildSettings is missing targets {sorted(required - apps.keys())}")
+for target, settings in sorted(apps.items()):
+    conditions = settings.get("SWIFT_ACTIVE_COMPILATION_CONDITIONS", "").split()
+    flags = ("AFTERWORD_OWNER_BUILD" in conditions, "AFTERWORD_DISTRIBUTION" in conditions)
+    if flags != ((True, False) if mode == "personal" else (False, True)):
+        sys.exit(f"{target} {mode} build compiles {conditions}")
+    for key in ("AFTERWORD_KEYBOARD_MIC_USAGE", "AFTERWORD_MAC_MIC_USAGE"):
+        if ("personal build" in settings.get(key, "")) != (mode == "personal"):
+            sys.exit(f"{target} {mode} build resolves {key} = {settings.get(key)!r}")
+kind = "AFTERWORD_OWNER_BUILD" if mode == "personal" else "AFTERWORD_DISTRIBUTION, no owner code"
+names = " ".join(sorted(apps))
+print(f"[OK] {mode} builds: {len(apps)} app targets ({names}) compile {kind}")
+' "$mode" || fail "Training Capture build gating ($mode builds)"
+}
+check_build_condition personal
+check_build_condition distribution
+/usr/bin/python3 -I "$REPO_ROOT/scripts/training-pull.py" self-test > "$LOGS/training-pull-self-test.log" 2>&1 \
+  || { tail -20 "$LOGS/training-pull-self-test.log" >&2; fail "scripts/training-pull.py self-test"; }
+echo "[OK] scripts/training-pull.py self-test: $(tail -1 "$LOGS/training-pull-self-test.log")"
 done_step
 
 # ---------------------------------------------------------------------------------------------

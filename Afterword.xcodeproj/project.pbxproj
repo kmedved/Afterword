@@ -42,6 +42,8 @@
 		AF000000000000000000020A /* DemoSeedService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000A /* DemoSeedService.swift */; };
 		AF000000000000000000020B /* FormattingHelpers.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000B /* FormattingHelpers.swift */; };
 		AF000000000000000000020C /* AfterwordStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000C /* AfterwordStore.swift */; };
+		AF00000000000000000007B2 /* TrainingCaptureLaunch.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007A2 /* TrainingCaptureLaunch.swift */; };
+		AF00000000000000000007B3 /* TrainingCaptureLaunch.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007A2 /* TrainingCaptureLaunch.swift */; };
 		AF000000000000000000020D /* iPhoneRootView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000D /* iPhoneRootView.swift */; };
 		AF000000000000000000020E /* TranscriptionCoordinator.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000010 /* TranscriptionCoordinator.swift */; };
 		AF000000000000000000020F /* WhisperKitTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */; };
@@ -52,6 +54,7 @@
 		AF0000000000000000000214 /* SharedInboxService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000019 /* SharedInboxService.swift */; };
 		AF0000000000000000000215 /* PhoneDictationSessionService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000031 /* PhoneDictationSessionService.swift */; };
 		AF0000000000000000000216 /* iPhoneKeyboardSettingsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */; };
+		AF00000000000000000007B4 /* iPhoneTrainingCaptureView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007A3 /* iPhoneTrainingCaptureView.swift */; };
 
 		/* Watch Sources */
 		AF0000000000000000000221 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
@@ -88,6 +91,7 @@
 		AF0000000000000000000287 /* MacDictationPermissions.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000047 /* MacDictationPermissions.swift */; };
 		AF0000000000000000000288 /* MacGlobalShortcut.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000048 /* MacGlobalShortcut.swift */; };
 		AF0000000000000000000289 /* MacVocabularyBooster.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000049 /* MacVocabularyBooster.swift */; };
+		AF00000000000000000007B1 /* MacTrainingCapture.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007A1 /* MacTrainingCapture.swift */; };
 		AF000000000000000000028A /* CohereTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004A /* CohereTranscriptionEngine.swift */; };
 		AF000000000000000000028B /* MacLiveRecordingTranscriber.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004B /* MacLiveRecordingTranscriber.swift */; };
 		AF000000000000000000028C /* MacKeychainStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004C /* MacKeychainStore.swift */; };
@@ -111,6 +115,7 @@
 		AF0000000000000000000274 /* KeyboardWebCapture.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002B /* KeyboardWebCapture.swift */; };
 		AF0000000000000000000275 /* KeyboardSpeechEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002C /* KeyboardSpeechEngine.swift */; };
 		AF0000000000000000000276 /* KeyboardLocalDictation.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002D /* KeyboardLocalDictation.swift */; };
+		AF00000000000000000007B0 /* KeyboardTrainingCapture.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007A0 /* KeyboardTrainingCapture.swift */; };
 		AF0000000000000000000C16 /* KeyboardBench.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C03 /* KeyboardBench.swift */; };
 		AF0000000000000000000C11 /* KeyboardParakeet.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C01 /* KeyboardParakeet.swift */; };
 		AF0000000000000000000C12 /* SharedSpeechModels.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C02 /* SharedSpeechModels.swift */; };
@@ -190,6 +195,7 @@
 		AF000000000000000000000A /* DemoSeedService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DemoSeedService.swift"; sourceTree = "<group>"; };
 		AF000000000000000000000B /* FormattingHelpers.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FormattingHelpers.swift"; sourceTree = "<group>"; };
 		AF000000000000000000000C /* AfterwordStore.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AfterwordStore.swift"; sourceTree = "<group>"; };
+		AF00000000000000000007A2 /* TrainingCaptureLaunch.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TrainingCaptureLaunch.swift"; sourceTree = "<group>"; };
 		AF000000000000000000000D /* iPhoneRootView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "iPhoneRootView.swift"; sourceTree = "<group>"; };
 		AF000000000000000000000E /* WatchRootView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WatchRootView.swift"; sourceTree = "<group>"; };
 		AF000000000000000000000F /* LoginItemService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LoginItemService.swift"; sourceTree = "<group>"; };
@@ -207,6 +213,7 @@
 		AF0000000000000000000047 /* MacDictationPermissions.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationPermissions.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000048 /* MacGlobalShortcut.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacGlobalShortcut.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000049 /* MacVocabularyBooster.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacVocabularyBooster.swift"; sourceTree = "<group>"; };
+		AF00000000000000000007A1 /* MacTrainingCapture.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacTrainingCapture.swift"; sourceTree = "<group>"; };
 		AF000000000000000000004C /* MacKeychainStore.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacKeychainStore.swift"; sourceTree = "<group>"; };
 		AF000000000000000000004D /* MacDictationCleanupService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationCleanupService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000013 /* MacSettingsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacSettingsView.swift"; sourceTree = "<group>"; };
@@ -226,6 +233,7 @@
 		AF000000000000000000002B /* KeyboardWebCapture.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardWebCapture.swift"; sourceTree = "<group>"; };
 		AF000000000000000000002C /* KeyboardSpeechEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardSpeechEngine.swift"; sourceTree = "<group>"; };
 		AF000000000000000000002D /* KeyboardLocalDictation.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardLocalDictation.swift"; sourceTree = "<group>"; };
+		AF00000000000000000007A0 /* KeyboardTrainingCapture.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardTrainingCapture.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000C03 /* KeyboardBench.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardBench.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000C01 /* KeyboardParakeet.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardParakeet.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000C04 /* KeyboardBenchHost.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardBenchHost.swift"; sourceTree = "<group>"; };
@@ -237,6 +245,7 @@
 		AF0000000000000000000D05 /* KeyboardCohereNano.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardCohereNano.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000031 /* PhoneDictationSessionService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PhoneDictationSessionService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "iPhoneKeyboardSettingsView.swift"; sourceTree = "<group>"; };
+		AF00000000000000000007A3 /* iPhoneTrainingCaptureView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "iPhoneTrainingCaptureView.swift"; sourceTree = "<group>"; };
 
 		AF000000000000000000001A /* Signing.xcconfig */ = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Signing.xcconfig"; sourceTree = "<group>"; };
 		AF000000000000000000001B /* iPhone-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "iPhone-Info.plist"; sourceTree = "<group>"; };
@@ -347,6 +356,7 @@
 				AF000000000000000000000A /* DemoSeedService.swift */,
 				AF000000000000000000000B /* FormattingHelpers.swift */,
 				AF000000000000000000000C /* AfterwordStore.swift */,
+				AF00000000000000000007A2 /* TrainingCaptureLaunch.swift */,
 				AF0000000000000000000010 /* TranscriptionCoordinator.swift */,
 				AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */,
 				AF0000000000000000000015 /* AudioImportService.swift */,
@@ -406,6 +416,7 @@
 				AF0000000000000000000047 /* MacDictationPermissions.swift */,
 				AF0000000000000000000048 /* MacGlobalShortcut.swift */,
 				AF0000000000000000000049 /* MacVocabularyBooster.swift */,
+				AF00000000000000000007A1 /* MacTrainingCapture.swift */,
 				AF000000000000000000004C /* MacKeychainStore.swift */,
 				AF000000000000000000004D /* MacDictationCleanupService.swift */,
 			);
@@ -418,6 +429,7 @@
 				AF000000000000000000000D /* iPhoneRootView.swift */,
 				AF0000000000000000000031 /* PhoneDictationSessionService.swift */,
 				AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */,
+				AF00000000000000000007A3 /* iPhoneTrainingCaptureView.swift */,
 				AF0000000000000000000C04 /* KeyboardBenchHost.swift */,
 				AF0000000000000000000D04 /* CohereNanoInstaller.swift */,
 			);
@@ -449,6 +461,7 @@
 				AF000000000000000000002B /* KeyboardWebCapture.swift */,
 				AF000000000000000000002C /* KeyboardSpeechEngine.swift */,
 				AF000000000000000000002D /* KeyboardLocalDictation.swift */,
+				AF00000000000000000007A0 /* KeyboardTrainingCapture.swift */,
 				AF0000000000000000000C01 /* KeyboardParakeet.swift */,
 				AF0000000000000000000C03 /* KeyboardBench.swift */,
 				AF0000000000000000000D05 /* KeyboardCohereNano.swift */,
@@ -754,6 +767,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AF00000000000000000007B4 /* iPhoneTrainingCaptureView.swift in Sources */,
+				AF00000000000000000007B2 /* TrainingCaptureLaunch.swift in Sources */,
 				AF0000000000000000000C15 /* SharedSpeechModels.swift in Sources */,
 				AF0000000000000000000C17 /* KeyboardBenchHost.swift in Sources */,
 				AF0000000000000000000D11 /* CohereNanoModelStore.swift in Sources */,
@@ -804,6 +819,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AF00000000000000000007B3 /* TrainingCaptureLaunch.swift in Sources */,
+				AF00000000000000000007B1 /* MacTrainingCapture.swift in Sources */,
 				AF0000000000000000000241 /* AfterwordApp.swift in Sources */,
 				AF0000000000000000000242 /* AppLog.swift in Sources */,
 				AF0000000000000000000243 /* AppSettings.swift in Sources */,
@@ -854,6 +871,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AF00000000000000000007B0 /* KeyboardTrainingCapture.swift in Sources */,
 				AF0000000000000000000271 /* KeyboardViewController.swift in Sources */,
 				AF0000000000000000000272 /* KeyboardInputView.swift in Sources */,
 				AF0000000000000000000273 /* ContainingAppOpener.swift in Sources */,
@@ -1000,7 +1018,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).mac";
 				CODE_SIGN_ENTITLEMENTS = App/Config/Mac.entitlements;
 				INFOPLIST_FILE = "App/Config/Mac-Info.plist";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Afterword uses your microphone to record voice notes and for push-to-talk dictation. Everything is transcribed locally on this Mac; dictation audio is never saved.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "$(AFTERWORD_MAC_MIC_USAGE)";
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 			};
@@ -1016,7 +1034,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).mac";
 				CODE_SIGN_ENTITLEMENTS = App/Config/Mac.entitlements;
 				INFOPLIST_FILE = "App/Config/Mac-Info.plist";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Afterword uses your microphone to record voice notes and for push-to-talk dictation. Everything is transcribed locally on this Mac; dictation audio is never saved.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "$(AFTERWORD_MAC_MIC_USAGE)";
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 			};
@@ -1064,8 +1082,8 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).keyboard";
 				CODE_SIGN_ENTITLEMENTS = App/Config/Keyboard.entitlements;
 				INFOPLIST_FILE = "App/Config/Keyboard-Info.plist";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "The Afterword keyboard uses your microphone to dictate. The audio is transcribed on your iPhone and discarded right after; it never leaves the device.";
-				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "The Afterword keyboard transcribes your dictation with Apple's on-device speech recognition. The audio stays on your iPhone and is discarded after transcription.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "$(AFTERWORD_KEYBOARD_MIC_USAGE)";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "$(AFTERWORD_KEYBOARD_SPEECH_USAGE)";
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				SKIP_INSTALL = YES;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
@@ -1082,8 +1100,8 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).keyboard";
 				CODE_SIGN_ENTITLEMENTS = App/Config/Keyboard.entitlements;
 				INFOPLIST_FILE = "App/Config/Keyboard-Info.plist";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "The Afterword keyboard uses your microphone to dictate. The audio is transcribed on your iPhone and discarded right after; it never leaves the device.";
-				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "The Afterword keyboard transcribes your dictation with Apple's on-device speech recognition. The audio stays on your iPhone and is discarded after transcription.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "$(AFTERWORD_KEYBOARD_MIC_USAGE)";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "$(AFTERWORD_KEYBOARD_SPEECH_USAGE)";
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				SKIP_INSTALL = YES;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";

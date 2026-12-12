@@ -240,9 +240,11 @@ public struct DictationDiagnosticRecord: Codable, Equatable, Sendable {
 /// containing app via the App Group container.
 ///
 /// Privacy invariants:
-/// - **OFF by default**, auto-expires after 7 days (`defaultDuration`).
+/// - **OFF by default**, auto-expires after 7 days (`defaultDuration`), and then deletes
+///   everything it kept (`enforceExpiry`).
 /// - **Never** writes to `AppLog`, `os.Logger`, CloudKit, or the network.
-/// - **Never** captures in secure, password, OTP, card, address, or literal fields.
+/// - **Never** captures in secure, password, OTP, card, address, literal, or search fields
+///   (`KeyboardCapturePolicy`).
 /// - Files live under `<AppGroup>/Library/Application Support/Diagnostics/` with
 ///   `.completeUntilFirstUserAuthentication` protection and `isExcludedFromBackup = true`.
 public final class KeyboardDiagnosticCapture: @unchecked Sendable {
@@ -291,15 +293,30 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
 
     // MARK: - Opt-In Controls
 
-    /// True only while opt-in capture is enabled and within its 7-day expiry window.
+    /// True only while opt-in capture is enabled and within its 7-day expiry window. Past it,
+    /// capture turns off and everything it kept is deleted (`enforceExpiry`).
     public var isActive: Bool {
         guard let defaults, defaults.bool(forKey: Key.enabled) else { return false }
-        let expires = defaults.double(forKey: Key.expiresAt)
-        if expires > 0, Date().timeIntervalSince1970 > expires {
-            defaults.set(false, forKey: Key.enabled)
-            return false
-        }
+        if enforceExpiry() { return false }
         return rootDirectory != nil
+    }
+
+    /// Past the 7-day expiry (whether or not capture is still on), turns capture off and deletes
+    /// every file it kept. The keyboard and the app call this as they open, so a capture left
+    /// off before it expired is deleted on time too. Returns whether it expired.
+    @discardableResult
+    public func enforceExpiry(now: Date = Date()) -> Bool {
+        guard let defaults else { return false }
+        let expires = defaults.double(forKey: Key.expiresAt)
+        guard expires > 0, now.timeIntervalSince1970 > expires else { return false }
+        defaults.set(false, forKey: Key.enabled)
+        defaults.removeObject(forKey: Key.expiresAt)
+        _ = drainPendingTyping()
+        queue.async { [rootDirectory] in
+            guard let rootDirectory else { return }
+            try? FileManager.default.removeItem(at: rootDirectory)
+        }
+        return true
     }
 
     /// True when completed dictation WAV clips should also be moved into the local FIFO ring.
@@ -334,10 +351,11 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
         defaults?.set(save, forKey: Key.saveAudio)
     }
 
-    /// Privacy firewall: returns false for secure, credential, OTP, card, address, or literal fields.
+    /// Privacy firewall: only ordinary text fields (`KeyboardCapturePolicy`), never secure,
+    /// credential, OTP, card, address, literal or search fields.
     @MainActor
     static func allowsTypingCapture(field: KeyboardFieldKind, target: KeyboardTextTarget) -> Bool {
-        guard target.isSecureTextEntry != true else { return false }
+        guard field == .text else { return false }
         let traits = KeyboardFieldTraits(
             keyboardType: target.keyboardType,
             textContentType: target.textContentType,
@@ -346,11 +364,7 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
             autocapitalizationType: target.autocapitalizationType,
             returnKeyType: target.returnKeyType
         )
-        if KeyboardFieldPolicy.keepsTextLiteral(traits) { return false }
-        if let content = target.textContentType, TypingJournal.blockedContentTypes.contains(content) {
-            return false
-        }
-        return field == .text || field == .webSearch
+        return KeyboardCapturePolicy.allowsCapture(traits)
     }
 
     // MARK: - Typing JSONL (Buffered, Rotating 4 MB × 2)

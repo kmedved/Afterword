@@ -138,6 +138,13 @@ struct iPhoneKeyboardSettingsView: View {
             replacementsSection
             typingSection
             SmartContextAutocorrectSection()
+            #if AFTERWORD_OWNER_BUILD
+            Section {
+                NavigationLink("Training Capture") { iPhoneTrainingCaptureView() }
+            } footer: {
+                Text("Personal build: keep your own dictations for a few weeks so your Mac can tune Afterword.")
+            }
+            #endif
             diagnosticsSection
             advancedSection
         }
@@ -751,7 +758,7 @@ struct iPhoneKeyboardSettingsView: View {
         } header: {
             Text("Diagnostics")
         } footer: {
-            Text("Off by default and auto-turns off after 7 days. Captures touch coordinates, autocorrect decisions, dictation transcripts, audio levels, and up to 30 recent WAV clips locally inside the App Group (excluded from iCloud backups and never synced or written to system logs). Password, OTP, credit-card, address, email, URL, and search fields are never recorded.")
+            Text("Off by default. After 7 days it turns off and deletes everything it recorded. Captures touch coordinates, autocorrect decisions, dictation transcripts, audio levels, and up to 30 recent WAV clips locally inside the App Group (excluded from iCloud backups and never synced or written to system logs). Password, OTP, credit-card, address, email, phone, URL, and search fields are never recorded.")
         }
     }
 
