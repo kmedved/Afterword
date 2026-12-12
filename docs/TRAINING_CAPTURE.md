@@ -52,16 +52,22 @@ unless the keyboard saw it still in place.
 - The clock starts at **capture** and covers every copy and everything derived from it: the
   phone's files, the Studio's vault, re-transcriptions, attribution rows and report excerpts.
   Only numeric trends outlive it.
-- The Studio applies the shorter of its own setting and the phone's (`device.json`).
+- The Studio applies the shorter of its own setting and the phone's (`device.json`). Shortening
+  **Keep For on the Mac** is final for what it deletes: it also sets `purgeBefore` to the new
+  cutoff, so widening the window later brings nothing back from a phone that hadn't swept yet.
 - Expired items are barred from transfer and processing at once; they are physically deleted the
   next time anything runs: every keyboard open and app launch on the iPhone, hourly and before
   every pull on the Mac.
 - iPhone storage is capped at **500 MB** (oldest audio first, then oldest days).
-- The iPhone deletes a clip's audio as soon as the Studio's receipt says it was collected.
+- The iPhone deletes a clip's audio as soon as the Studio's receipt says it was collected (the
+  vault's copy is the one kept; the Mac's sweep never reclaims it).
+- A dictation is kept only if it passes `KeyboardCapturePolicy` when it starts **and** when it
+  finishes (same field, same allowed traits); the opt-in diagnostics follow the same rule.
 - **Approved text-only test cases** (Phase 2 review) may outlive the window. Their cap is
   configurable on the Mac: 0 (off), 100, 250, 500, 1,000 or 2,000. **Default: 500.** Audio is never
   kept past the window.
-- Everything is excluded from iCloud backup and Time Machine, and the iPhone's files use
+- Everything is excluded from iCloud backup and Time Machine (the pull tool adds the vault's
+  exclusion with `tmutil addexclusion` before it copies anything), and the iPhone's files use
   `completeUntilFirstUserAuthentication` protection.
 
 ## Controls
@@ -76,8 +82,10 @@ unless the keyboard saw it still in place.
   Pause, Keep For, Approved Test Cases cap, vault size per device, last pull per device, Reveal in
   Finder, Delete Everything.
 
-Forget Last and Delete Everything delete locally at once and leave a content-free tombstone that
-the next pull applies to the Studio's copy.
+Forget Last and Delete Everything write a content-free tombstone first (if it can't be written,
+nothing is deleted and Settings says so), then delete locally at once; the next pull applies the
+tombstone to the Studio's copy. After Delete Everything, nothing captured at or before it is kept,
+even if it was still buffered in the keyboard (typing is written in batches) when it ran.
 
 ## On-disk format (version 1)
 
@@ -141,9 +149,14 @@ in, and the Studio drops every record from an older generation once it sees a ne
 `outcome` is one of `unchanged`, `edited`, `undone`, `redictated`, `unknown`. `finalText` is set
 only for `edited` and holds just the dictation's span as it now reads. `method` is `undo` (the
 Undo dictation chip) or `deleted` (the span was erased by the keys). `trigger` is what ended
-tracking: `next-dictation`, `return`, `document` (another field), `hide`, or `cleared` (the app
-emptied the field, as sending a message does: the last reading stands). A dictation with no outcome
-line is `unknown`; Mac dictations never have one.
+tracking: `next-dictation`, `return`, `document` (another field), `hide`, `cleared` (the app
+emptied the field, as sending a message does: the last reading stands), or `field-changed` (the
+field's traits changed and no longer pass the privacy check: reported `unknown`, nothing read). A
+dictation with no outcome line is `unknown`; Mac dictations never have one.
+
+Its reading starts as `unknown` and is set only once the field has been read with the dictation in
+it. When another dictation goes in (kept or not), the earlier one's reading is final: nothing of
+the later one can show up in it.
 
 How it's read (`DictationOutcomeClassifier`): the keyboard holds up to 24 characters either side
 of the dictation **in memory** and finds the span between them in the field's text. The span still
@@ -208,14 +221,18 @@ TrainingVault/
   once their capture time is past the retention window (an expired record is refused anyway).
 - `fixtures/fixtures.json`: `{"schema":"afterword.training.fixtures","v":1,"fixtures":[{"id",
   "approvedAt","source","style","rawText","expectedText","note"}]}`, newest kept when over the cap.
-- Anything derived from a capture (Phase 2 re-transcriptions, attribution rows) is written inside
-  that capture's day folder (`devices/<id>/<day>/derived/`), so it expires with it; report excerpts
-  under `reports/` are deleted once older than the window.
+- Anything derived from a capture (Phase 2 re-transcriptions, attribution rows, excerpts) is
+  written inside that capture's day folder (`devices/<id>/<day>/derived/<id>.*`), so it expires,
+  and is forgotten, with it. `reports/` holds **aggregates only** (counts, rates, WER): never
+  captured text or audio, so nothing in it can outlive its source. Reports are deleted once older
+  than the window.
 - Every store root (the phone's `Training/`, each `devices/<id>/`) has a `.lock` taken with
-  `flock(2)` by whoever writes it: the keyboard, the app, the Mac app, or the pull tool.
-- **Delete Everything on the Mac** deletes every device folder and the fixtures, then sets
-  `purgeBefore` to now: pulls refuse anything captured before it, and each phone's next receipt
-  tells it to delete the same.
+  `flock(2)` by whoever writes it: the keyboard, the app, the Mac app, or the pull tool. The vault
+  itself has a `.lock` the pull tool holds for a whole pull; the Mac's hourly sweep and Delete
+  Everything wait for it.
+- **Delete Everything on the Mac** first sets `purgeBefore` to now, then deletes every device
+  folder, the fixtures, the reports and any pull's leftover `.staging` copy: pulls refuse anything
+  captured before it, and each phone's next receipt tells it to delete the same.
 
 ## Mac Studio pull (`scripts/training-pull.py`)
 
@@ -246,8 +263,11 @@ Each pull:
 
 The tool runs only against development-signed installs: `devicectl` can't read the App Group of
 an App Store or TestFlight build. A phone with no `Training` folder (never enrolled) is a clean
-no-op. A WAV that still looks mid-write holds its dictation back for the next pull during its first
-hour, then the text goes in without it. A phone whose `generation` went backwards fails the pull
+no-op. A WAV that still looks mid-write, or hasn't arrived yet, holds its dictation back for the next
+pull during its first hour, then the text goes in without it. Expiry is judged after the copy
+finishes, so a long transfer can't carry a record past its window. A pull cut short between
+copying a WAV and writing its line leaves no audio behind: tombstones and sweeps delete audio with
+no dictation. A phone whose `generation` went backwards fails the pull
 rather than risk bringing back deleted records.
 
 ### Spike: is an unattended wireless pull reliable? (pass bar)
@@ -265,14 +285,16 @@ Run the LaunchAgent for **5 consecutive days**, use the phone normally (lock it,
 once, keep it off the cable), and then run `training-pull.py status`. It passes when:
 
 - every one of the 5 days has **at least one successful unattended pull** (run by the LaunchAgent,
-  not by hand);
+  not by hand) that **collected** from the phone (its folder was there and read: a phone that never
+  enrolled is a no-op, which doesn't count);
 - with **Xcode closed** and over the network (not `wired`);
 - with at least one such success while the phone was **locked** (`devicectl` lock state);
 - and at least one such success **after a reboot**, once the phone was unlocked once (seen as a
   pull that reported `unlockedSinceBoot: false`, followed by a success).
 
-`status` prints PASS, FAIL (a past day had no qualifying pull) or INCOMPLETE. Every attempt is a
-line in `TrainingVault/pulls.jsonl`, and the agent's output is in `TrainingVault/logs/agent.log`.
+`status` judges each phone (`--device`) on its own pulls and prints PASS, FAIL (a past day had no
+qualifying pull) or INCOMPLETE for each, then the best of them. Every attempt is a line in
+`TrainingVault/pulls.jsonl`, and the agent's output is in `TrainingVault/logs/agent.log`.
 
 If it fails, the approved fallback is an isolated private CloudKit `TrainingSpool` zone (compile
 gated, with its own tombstones and expiry). It is not built in Phase 1.

@@ -67,7 +67,9 @@ struct iPhoneTrainingCaptureView: View {
                 Section {
                     Button("Forget Last Dictation") {
                         let forgot = store?.forgetLastDictation()
-                        notice = forgot == nil ? "No kept dictation to forget." : "Forgot your last dictation."
+                        notice = forgot != nil ? "Forgot your last dictation."
+                            : summary.dictations == 0 ? "No kept dictation to forget."
+                            : "Couldn't forget it, so nothing was removed. Try again."
                         reload()
                     }
                     .disabled(summary.dictations == 0)
@@ -95,8 +97,9 @@ struct iPhoneTrainingCaptureView: View {
         }
         .confirmationDialog("Delete All Training Data?", isPresented: $confirmsDelete, titleVisibility: .visible) {
             Button("Delete Everything", role: .destructive) {
-                store?.deleteEverything()
-                notice = "Deleted. Your Mac deletes its copy at its next pull."
+                notice = store?.deleteEverything() == true
+                    ? "Deleted. Your Mac deletes its copy at its next pull."
+                    : "Couldn't delete, so nothing was removed. Try again."
                 reload()
             }
             Button("Cancel", role: .cancel) {}

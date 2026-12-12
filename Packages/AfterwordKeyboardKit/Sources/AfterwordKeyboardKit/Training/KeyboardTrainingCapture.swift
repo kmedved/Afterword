@@ -220,7 +220,7 @@ enum DictationOutcomeClassifier {
 
 /// Follows the dictation the keyboard just typed until the next dictation, Return, another
 /// field, or the keyboard hiding, then reports what became of it. Only text the keys can see is
-/// read; anything ambiguous is `unknown`.
+/// read; anything not read, or ambiguous, is `unknown`.
 @MainActor
 final class DictationOutcomeTracker {
     struct Tracked {
@@ -230,8 +230,12 @@ final class DictationOutcomeTracker {
         var anchors: DictationOutcomeClassifier.Anchors
         var document: UUID?
         var keyboardEdits = 0
+        /// Nil until the field has been read with the dictation in it.
         var reading: DictationOutcomeReading?
         var undone = false
+        /// Another dictation went in after it: the field is no longer read for this one, so
+        /// nothing of the next (kept or not) can show up in its outcome.
+        var frozen = false
     }
 
     /// A dictation undone or deleted this soon before the next one in the same field was re-dictated.
@@ -267,9 +271,22 @@ final class DictationOutcomeTracker {
             capturedAt: capturedAt,
             inserted: inserted,
             anchors: .init(before: before, after: after),
-            document: document,
-            reading: .unchanged
+            document: document
         )
+    }
+
+    /// Another dictation is going in: what this one reads as now is final.
+    func freeze() {
+        current?.frozen = true
+    }
+
+    /// The field stopped qualifying for capture (its traits changed): reported as `unknown`,
+    /// with nothing read from it.
+    func abandon(trigger: String) {
+        guard current != nil else { return }
+        current?.reading = nil
+        current?.undone = false
+        finish(trigger: trigger)
     }
 
     /// Stops following a dictation (it isn't kept), reporting nothing.
@@ -279,7 +296,7 @@ final class DictationOutcomeTracker {
 
     /// The keys typed, deleted or pasted something.
     func noteKeyboardEdit(before: String, after: String, selected: String?, document: UUID?) {
-        guard current != nil else { return }
+        guard current?.frozen == false else { return }
         current?.keyboardEdits += 1
         observe(before: before, after: after, selected: selected, document: document, byKeys: true)
     }
@@ -293,7 +310,7 @@ final class DictationOutcomeTracker {
     /// the app (not the keys) empties the field, as sending a message does, what it read as last
     /// stands and it is reported (`cleared`).
     func observe(before: String, after: String, selected: String?, document: UUID?, byKeys: Bool = false) {
-        guard var tracked = current, !tracked.undone, document == tracked.document else { return }
+        guard var tracked = current, !tracked.undone, !tracked.frozen, document == tracked.document else { return }
         if !byKeys, before.isEmpty, after.isEmpty, selected?.isEmpty ?? true {
             finish(trigger: "cleared")
             return

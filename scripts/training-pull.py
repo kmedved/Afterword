@@ -185,6 +185,14 @@ def ensure_dir(root, *parts):
     return path
 
 
+def exclude_from_backup(path):
+    """Keeps the vault out of Time Machine: the sticky exclusion the app's `isExcludedFromBackup` sets."""
+    if sys.platform != "darwin" or os.environ.get("AFTERWORD_TRAINING_SKIP_TMUTIL"):
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(["/usr/bin/tmutil", "addexclusion", path], capture_output=True, timeout=15, check=False)
+
+
 def remove_path(path):
     if is_dir(path):
         shutil.rmtree(path)  # never follows symlinks inside
@@ -284,14 +292,32 @@ def rewrite_records(dev_dir, decide):
                         dropped.add(o["id"])
             if changed:
                 rewrite_lines(path, keep)
-        for rid in dropped:
-            remove_path(os.path.join(day, "audio", f"{rid}.wav"))
-            derived = os.path.join(day, "derived")
-            if is_dir(derived):
-                for name in os.listdir(derived):
-                    if name.startswith(rid):
-                        remove_path(os.path.join(derived, name))
+        remove_files_for(day, dropped)
     return out
+
+
+def remove_files_for(day, ids):
+    """Removes these dictations' audio and derived files from a day folder."""
+    if not ids:
+        return
+    for rid in ids:
+        remove_path(os.path.join(day, "audio", f"{rid}.wav"))
+    derived = os.path.join(day, "derived")
+    if is_dir(derived):
+        for name in os.listdir(derived):
+            if any(name.startswith(rid) for rid in ids):
+                remove_path(os.path.join(derived, name))
+
+
+def remove_orphan_audio(day):
+    """Removes audio with no dictation line in its day (a pull cut short between the two)."""
+    audio = os.path.join(day, "audio")
+    if not is_dir(audio):
+        return
+    kept = {o.get("id") for _, o, term in jsonl(read_bytes(os.path.join(day, "dictations.jsonl"))) if term and o}
+    for name in os.listdir(audio):
+        if not (name.endswith(".wav") and name[:-4] in kept):
+            remove_path(os.path.join(audio, name))
 
 
 def store_generations(dev_dir):
@@ -439,15 +465,19 @@ def new_record(device_arg, now):
 
 def pull(vault, dev, device_arg, now=None, clock=time.time):
     started = clock()
+    # Expiry is judged when the records are read, after the copy (a long transfer can cross it),
+    # unless a fixed time is given (tests).
+    refresh = (lambda: max(now, clock())) if now is None else (lambda: now)
     now = started if now is None else now
     rec = new_record(device_arg, now)
     os.makedirs(vault.root, exist_ok=True)
+    exclude_from_backup(vault.root)
     with flocked(vault.p(".lock")):
         try:
             with contextlib.suppress(Exception):
                 rec.update(dev.probe())
             sweep_locked(vault, now)
-            pull_locked(vault, dev, now, rec)
+            pull_locked(vault, dev, now, rec, refresh)
             rec["ok"] = True
         except Exception as e:  # recorded as spike evidence, then reported by the exit code
             rec["error"] = str(e) if isinstance(e, PullError) else f"{type(e).__name__}: {e}"
@@ -457,7 +487,7 @@ def pull(vault, dev, device_arg, now=None, clock=time.time):
     return rec
 
 
-def pull_locked(vault, dev, now, rec):
+def pull_locked(vault, dev, now, rec, refresh=None):
     staging = ensure_dir(vault.root, ".staging")
     for leftover in os.listdir(staging):
         remove_path(os.path.join(staging, leftover))
@@ -469,6 +499,8 @@ def pull_locked(vault, dev, now, rec):
             return
         if not is_dir(src):
             raise PullError("the copied Training folder is not a directory")
+        if refresh is not None:
+            now = refresh()
         rec["bytesCopied"] = tree_size(src)
         raw_device = read_bytes(os.path.join(src, "device.json"))
         device = read_json(os.path.join(src, "device.json"))
@@ -518,6 +550,8 @@ def purge_device(vault, dev_dir, dev_id, gen_now, tombs, now):
     for kind, rid, why in rewrite_records(dev_dir, decide):
         if why == "purge":
             kinds.setdefault(rid, kind)
+    for _, _, day in list_days(dev_dir):  # audio copied by a pull cut short before its record
+        remove_files_for(day, tomb_ids)
     for rid in tomb_ids:
         kinds.setdefault(rid, "dictation")  # a later stale copy must be refused even if it never got here
     for rid, kind in sorted(kinds.items()):
@@ -565,7 +599,10 @@ def ingest(vault, src, dev_dir, dev_id, gen_now, tombs, floor, now, rec):
                         if o["audioFile"] != f"audio/{rid}.wav":
                             note("audioRejected")
                         elif not is_file(staged_wav):
-                            note("audioMissing")
+                            if now - at < AUDIO_PENDING_GRACE:
+                                reason = "audioPending"  # copied mid-write; retried next pull, not ledgered
+                            else:
+                                note("audioMissing")
                         else:
                             state = wav_state(staged_wav)
                             if state == "ok":
@@ -627,6 +664,7 @@ def copy_file(src, dst_dir, name):
 def sweep(vault, now=None):
     now = time.time() if now is None else now
     os.makedirs(vault.root, exist_ok=True)
+    exclude_from_backup(vault.root)
     with flocked(vault.p(".lock")):
         sweep_locked(vault, now)
 
@@ -650,6 +688,8 @@ def sweep_locked(vault, now):
                 rewrite_records(dev_dir, lambda kind, o, dropped, floor=floor: "drop" if (
                     not is_num(o.get("capturedAt")) or o["capturedAt"] <= floor
                     or (kind == "outcome" and o.get("id") in dropped)) else None)
+                for _, _, day in list_days(dev_dir):
+                    remove_orphan_audio(day)
 
     def keep_ledger(o):
         if is_num(o.get("purgedAt")):
@@ -689,8 +729,10 @@ def filter_jsonl(path, keep):
 # ---------------------------------------------------------------------------------------------- status
 
 def qualifies(p):
-    """A success that counts toward the spike: unattended (launchd), Xcode closed, over the network."""
-    return (p.get("ok") is True and p.get("unattended") is True and p.get("xcodeRunning") is False
+    """A success that counts toward the spike: a real collection (the phone's folder was there and
+    read), unattended (launchd), Xcode closed, over the network."""
+    return (p.get("ok") is True and p.get("noop") is not True and is_uuid(p.get("deviceID"))
+            and p.get("unattended") is True and p.get("xcodeRunning") is False
             and p.get("transport") not in (None, "wired"))
 
 
@@ -743,21 +785,32 @@ def spike(pulls, days, now):
 
 
 def status(vault, days, now=None, out=sys.stdout):
+    """Prints the spike for each phone pulled (by --device) and returns the best verdict."""
     now = time.time() if now is None else now
     pulls = [o for _, o, term in jsonl(read_bytes(vault.p("pulls.jsonl"))) if term and o]
-    s = spike(pulls, days, now)
+    by_device = {}
+    for p in pulls:
+        by_device.setdefault(str(p.get("device") or "?"), []).append(p)
     cols = ["attempts", "ok", "xcodeClosed", "network", "locked", "qualifying"]
-    print(f"Pulls, last {days} UTC days ({vault.root}):", file=out)
-    print("  day         " + "  ".join(f"{c:>11}" for c in cols), file=out)
-    for d in s["window"]:
-        print(f"  {d}  " + "  ".join(f"{s['rows'][d][c]:>11}" for c in cols), file=out)
-    print("  qualifying = ok + unattended (launchd) + Xcode closed + network (not wired)", file=out)
-    for e in s["reboots"]:
-        print(f"  reboot covered at {utc_iso(e['at'])} via {e['via']} ({e['from']} -> {e['to']})"
-              f"{'' if e['qualifying'] else ' [not a qualifying pull]'}", file=out)
-    if not s["reboots"]:
-        print("  no reboot seen between successful pulls", file=out)
-    print(f"Spike: {s['verdict']}" + (f" ({'; '.join(s['reasons'])})" if s["reasons"] else ""), file=out)
+    results = {}
+    for name in sorted(by_device) or ["(none)"]:
+        s = results[name] = spike(by_device.get(name, []), days, now)
+        print(f"Pulls from {name}, last {days} UTC days ({vault.root}):", file=out)
+        print("  day         " + "  ".join(f"{c:>11}" for c in cols), file=out)
+        for d in s["window"]:
+            print(f"  {d}  " + "  ".join(f"{s['rows'][d][c]:>11}" for c in cols), file=out)
+        print("  qualifying = collected (not a no-op) + unattended (launchd) + Xcode closed + network (not wired)",
+              file=out)
+        for e in s["reboots"]:
+            print(f"  reboot covered at {utc_iso(e['at'])} via {e['via']} ({e['from']} -> {e['to']})"
+                  f"{'' if e['qualifying'] else ' [not a qualifying pull]'}", file=out)
+        if not s["reboots"]:
+            print("  no reboot seen between successful pulls", file=out)
+        print(f"Spike ({name}): {s['verdict']}" + (f" ({'; '.join(s['reasons'])})" if s["reasons"] else ""),
+              file=out)
+    order = {"PASS": 0, "INCOMPLETE": 1, "FAIL": 2}
+    verdict = min((r["verdict"] for r in results.values()), key=order.get)
+    print(f"Spike: {verdict}", file=out)
     devroot = vault.p("devices")
     last = {}
     for p in pulls:
@@ -770,7 +823,7 @@ def status(vault, days, now=None, out=sys.stdout):
             size = tree_size(os.path.join(devroot, name)) / 1e6
             when = utc_iso(last[name]) if name in last else "never"
             print(f"  {name}  {str(dj.get('name') or '?'):<16} {size:9.1f} MB  last pull {when}", file=out)
-    return s
+    return {"verdict": verdict, "devices": results}
 
 
 def utc_iso(ts):
@@ -1147,7 +1200,8 @@ class TrainingPullTests(unittest.TestCase):
 
     def test_spike_verdict(self):
         base = {"ok": True, "unattended": True, "xcodeRunning": False, "transport": "localNetwork",
-                "locked": False, "unlockedSinceBoot": True, "bootedAt": None}
+                "locked": False, "unlockedSinceBoot": True, "bootedAt": None, "device": "iPhone",
+                "deviceID": DEV, "noop": False}
         good = [dict(base, at=NOW - i * DAY) for i in range(5)]
         self.assertEqual(spike(good, 5, NOW)["verdict"], "INCOMPLETE")  # no locked or reboot evidence
         good[1]["locked"] = True
@@ -1166,6 +1220,51 @@ class TrainingPullTests(unittest.TestCase):
             f.write("".join(json.dumps(p) + "\n" for p in good))
         self.assertEqual(status(self.vault, 5, NOW, out=buf)["verdict"], "PASS")
         self.assertIn("Spike: PASS", buf.getvalue())
+
+    def test_spike_needs_real_collections_from_one_phone(self):
+        base = {"ok": True, "unattended": True, "xcodeRunning": False, "transport": "localNetwork",
+                "locked": True, "unlockedSinceBoot": True, "bootedAt": None, "device": "A", "deviceID": DEV,
+                "noop": False}
+        noops = [dict(base, at=NOW - i * DAY, noop=True, deviceID=None) for i in range(5)]
+        noops.insert(3, dict(base, at=NOW - 2.5 * DAY, ok=False, unlockedSinceBoot=False))
+        self.assertEqual(spike(noops, 5, NOW)["verdict"], "FAIL")  # a missing folder collects nothing
+        a = [dict(base, at=NOW - i * DAY) for i in range(5)]
+        b = [dict(base, at=NOW - 2.5 * DAY, ok=False, unlockedSinceBoot=False, device="B", deviceID=None),
+             dict(base, at=NOW - 2.4 * DAY, device="B", deviceID=uid(77))]
+        os.makedirs(self.vault.root)
+        with open(self.vault.p("pulls.jsonl"), "w") as f:
+            f.write("".join(json.dumps(p) + "\n" for p in a + b))
+        result = status(self.vault, 5, NOW, out=io.StringIO())
+        self.assertEqual(result["devices"]["A"]["verdict"], "INCOMPLETE")  # B's reboot isn't A's
+        self.assertNotEqual(result["verdict"], "PASS")
+
+    def test_interrupted_ingest_leaves_no_audio_behind(self):
+        a = self.dictation(1, NOW - DAY)
+        day = self.vault.p("devices", DEV, utc_day(NOW - DAY))
+        os.makedirs(os.path.join(day, "audio"))
+        with open(os.path.join(day, "audio", f"{a}.wav"), "wb") as f:  # copied, then the pull died
+            f.write(make_wav())
+        self.tomb(NOW - 100, n=1)
+        self.pull()
+        self.assertFalse(is_file(os.path.join(day, "audio", f"{a}.wav")))
+        orphan = os.path.join(day, "audio", f"{uid(5)}.wav")
+        with open(orphan, "wb") as f:
+            f.write(make_wav())
+        sweep(self.vault, now=NOW)
+        self.assertFalse(is_file(orphan))
+
+    def test_fresh_dictation_waits_for_its_audio(self):
+        a = self.dictation(1, NOW - 60)
+        wav = os.path.join(self.train, utc_day(NOW - 60), "audio", f"{a}.wav")
+        held = wav + ".held"
+        os.rename(wav, held)  # copied while the keyboard was between the move and the line
+        rec = self.pull()
+        self.assertEqual(rec["reasons"].get("audioPending"), 1)
+        self.assertEqual(self.ids(), [])
+        os.rename(held, wav)
+        self.pull()
+        self.assertEqual(self.ids(), [a])
+        self.assertIn(a, self.receipt()["audioIDs"])
 
     def test_agent_plist_dry_run_and_app_group(self):
         buf, home = io.StringIO(), os.path.join(self.tmp.name, "home")
@@ -1195,6 +1294,7 @@ class TrainingPullTests(unittest.TestCase):
 
 
 def self_test():
+    os.environ["AFTERWORD_TRAINING_SKIP_TMUTIL"] = "1"  # temporary folders need no Time Machine exclusion
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TrainingPullTests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 

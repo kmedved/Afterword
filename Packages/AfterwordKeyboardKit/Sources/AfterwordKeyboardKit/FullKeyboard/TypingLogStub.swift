@@ -263,6 +263,40 @@ final class TypingLogger {
     }
 }
 
+#if !AFTERWORD_DISTRIBUTION
+extension TypingLogger {
+    /// An event for Training Capture only (the diagnostics files keep their own).
+    func trainingEdit(_ op: String, _ fields: [TypingLogField]) {
+        training?.edit(op, fields, layout: lastLayoutKey)
+    }
+}
+
+extension FullKeyboardEngine {
+    /// Afterword (personal builds): a word picked from the strip in place of the one being typed,
+    /// for Training Capture. The engine's own pick path logs no edit, so it's read around it.
+    func acceptSuggestionNotingTraining(_ suggestion: KeyboardSuggestion) {
+        let picksWord = switch suggestion.kind {
+        case .primary, .secondary: true
+        default: false
+        }
+        guard picksWord, let log = typingLog, log.training != nil else { return acceptSuggestion(suggestion) }
+        let before = textBefore
+        let token = autocorrect.textReplacement(before: before)?.typed ?? AutocorrectEngine.currentToken(in: before)
+        let slot = suggestions.firstIndex(of: suggestion)
+        let candidates = TypingLogger.candidates(suggestions)
+        acceptSuggestion(suggestion)
+        guard let token, !token.isEmpty, token != suggestion.replacement, textBefore != before else { return }
+        log.trainingEdit("suggestion", [
+            TypingLogField("slot", slot.map { .int($0) } ?? .null),
+            TypingLogField("text", .string(suggestion.replacement)),
+            TypingLogField("deleted", .string(token)),
+            TypingLogField("candidates", candidates),
+            TypingLogField("src", .string("strip")),
+        ])
+    }
+}
+#endif
+
 extension TypingLogger {
     /// Points the logger at the field the keys type in now: the opt-in diagnostics files when
     /// they're on, and in personal builds Training Capture's typing filter when it's on. Returns

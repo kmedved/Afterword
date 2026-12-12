@@ -81,12 +81,13 @@ public final class TrainingStore: @unchecked Sendable {
 
     /// Keeps one dictation: moves `audio` (never copies it) into the record's day folder, then
     /// appends the line, stamped with the current generation. When nothing is kept (not
-    /// capturing, bad id, write failure), `audio` is left for the caller to discard.
-    /// Returns the kept record.
+    /// capturing, bad id, captured before the last Delete Everything, write failure), `audio` is
+    /// left for the caller to discard. Returns the kept record.
     @discardableResult
     public func appendDictation(_ record: TrainingDictationRecord, audio: URL?) -> TrainingDictationRecord? {
         withLock(orElse: nil) {
-            guard let info = readDevice(), info.isCapturing, TrainingCapture.isValidID(record.id) else { return nil }
+            guard let info = readDevice(), info.isCapturing, TrainingCapture.isValidID(record.id),
+                  record.capturedAt > lastDeleteEverything() else { return nil }
             var record = record
             record.generation = info.generation
             record.audioFile = nil
@@ -110,12 +111,16 @@ public final class TrainingStore: @unchecked Sendable {
         }
     }
 
-    /// Records a dictation's outcome in its capture-day folder, only while that dictation is
-    /// still kept (not forgotten, not expired).
+    /// Records a dictation's outcome in its capture-day folder, only while capturing (not paused)
+    /// and while that dictation is still kept (not forgotten, deleted or expired).
     @discardableResult
-    public func appendOutcome(_ record: TrainingOutcomeRecord) -> Bool {
+    public func appendOutcome(_ record: TrainingOutcomeRecord, now: Date = Date()) -> Bool {
         withLock(orElse: false) {
-            guard let info = readDevice(), info.enrolled, TrainingCapture.isValidID(record.id) else { return false }
+            guard let info = readDevice(), info.isCapturing, TrainingCapture.isValidID(record.id) else { return false }
+            let receipt = readReceipt()
+            let days = effectiveRetentionDays(info: info, receipt: receipt, override: nil)
+            let floor = max(TrainingCapture.cutoff(now: now, retentionDays: days).timeIntervalSince1970, receipt?.purgeBefore ?? -.infinity)
+            guard record.capturedAt > floor else { return false }
             let day = dayFolder(for: record.capturedAt)
             let kept: [TrainingDictationRecord] = readLines(day.appendingPathComponent(Self.dictationsFileName))
             guard kept.contains(where: { $0.id == record.id && $0.generation == info.generation }) else { return false }
@@ -124,13 +129,15 @@ public final class TrainingStore: @unchecked Sendable {
     }
 
     /// Keeps typing records, stamped with the current generation, when typing capture is on.
+    /// Records captured before the last Delete Everything (a batch still buffered then) are dropped.
     @discardableResult
     public func appendTyping(_ records: [TrainingTypingRecord]) -> Bool {
         guard !records.isEmpty else { return true }
         return withLock(orElse: false) {
             guard let info = readDevice(), info.isCapturing, info.includeTyping else { return false }
+            let deleted = lastDeleteEverything()
             var byDay: [String: [TrainingTypingRecord]] = [:]
-            for var record in records where TrainingCapture.isValidID(record.id) {
+            for var record in records where TrainingCapture.isValidID(record.id) && record.capturedAt > deleted {
                 record.generation = info.generation
                 byDay[TrainingCapture.dayFolderName(for: Date(timeIntervalSince1970: record.capturedAt)), default: []].append(record)
             }
@@ -145,19 +152,20 @@ public final class TrainingStore: @unchecked Sendable {
 
     // MARK: Forget & Delete
 
-    /// Forgets one dictation: its line, its outcomes, its audio and anything derived from it,
-    /// leaving a content-free tombstone for the Studio. Returns whether it was found.
+    /// Forgets one dictation: its line, its outcomes, its audio and anything derived from it.
+    /// The content-free tombstone for the Studio is written first; if it can't be, nothing is
+    /// removed. Returns whether it was found and forgotten.
     @discardableResult
     public func forget(id: String, now: Date = Date()) -> Bool {
         withLock(orElse: false) {
-            guard TrainingCapture.isValidID(id), let info = readDevice() else { return false }
+            guard TrainingCapture.isValidID(id), let info = readDevice(),
+                  append([TrainingTombstone(at: now.timeIntervalSince1970, id: id, generation: info.generation)],
+                         to: root.appendingPathComponent(Self.tombstonesFileName)) else { return false }
             var found = false
             for day in dayFolders() {
                 let removed = removeRecords(in: day) { $0 == id }
                 found = found || removed > 0
             }
-            _ = append([TrainingTombstone(at: now.timeIntervalSince1970, id: id, generation: info.generation)],
-                       to: root.appendingPathComponent(Self.tombstonesFileName))
             return found
         }
     }
@@ -170,32 +178,39 @@ public final class TrainingStore: @unchecked Sendable {
     }
 
     /// Deletes everything captured on this device and moves to a new generation, so the Studio
-    /// drops every older record at its next pull. Keeps enrollment and settings.
-    public func deleteEverything(now: Date = Date()) {
-        withLock(orElse: ()) {
+    /// drops every older record at its next pull. Keeps enrollment and settings. The tombstone
+    /// and the new generation are written first (a sweep finishes a deletion cut short); if they
+    /// can't be, nothing is deleted. Returns whether it was done.
+    @discardableResult
+    public func deleteEverything(now: Date = Date()) -> Bool {
+        withLock(orElse: false) {
+            guard var info = readDevice(),
+                  append([TrainingTombstone(at: now.timeIntervalSince1970, all: true, generation: info.generation)],
+                         to: root.appendingPathComponent(Self.tombstonesFileName)) else { return false }
+            info.generation += 1
+            info.updatedAt = now.timeIntervalSince1970
+            guard writeDevice(info) else { return false }
             for day in dayFolders() {
                 try? fileManager.removeItem(at: day)
             }
-            guard var info = readDevice() else { return }
-            _ = append([TrainingTombstone(at: now.timeIntervalSince1970, all: true, generation: info.generation)],
-                       to: root.appendingPathComponent(Self.tombstonesFileName))
-            info.generation += 1
-            info.updatedAt = now.timeIntervalSince1970
-            _ = writeDevice(info)
+            return true
         }
     }
 
     // MARK: Expiry
 
     /// Physically deletes everything past the retention window (the shorter of this device's
-    /// and the Studio's), everything at or before a Studio purge, audio the Studio has
-    /// collected, and, past `storageCapBytes`, the oldest audio and then the oldest days.
+    /// and the Studio's), everything at or before a Studio purge, records of an older generation
+    /// (a Delete Everything cut short), audio with no dictation, and, past `storageCapBytes`, the
+    /// oldest audio and then the oldest days. On the phone (`reclaimsCollectedAudio`) it also
+    /// deletes audio the Studio has collected; the vault's copies of a phone are the ones kept.
     @discardableResult
     public func sweep(
         now: Date = Date(),
         retentionDays override: Int? = nil,
         purgeBefore extraPurge: Double? = nil,
-        storageCapBytes: Int64? = TrainingCapture.defaultStorageCapBytes
+        storageCapBytes: Int64? = TrainingCapture.defaultStorageCapBytes,
+        reclaimsCollectedAudio: Bool = true
     ) -> SweepResult {
         withLock(orElse: SweepResult()) {
             var result = SweepResult()
@@ -205,9 +220,11 @@ public final class TrainingStore: @unchecked Sendable {
             let cutoff = TrainingCapture.cutoff(now: now, retentionDays: days).timeIntervalSince1970
             let purge = [receipt?.purgeBefore, extraPurge].compactMap { $0 }.max()
             let collected = receipt.flatMap { receipt -> Set<String>? in
-                guard let info, receipt.deviceID == info.deviceID, receipt.generation == info.generation else { return nil }
+                guard reclaimsCollectedAudio, let info, receipt.deviceID == info.deviceID,
+                      receipt.generation == info.generation else { return nil }
                 return Set(receipt.audioIDs)
             } ?? []
+            let generation = info?.generation ?? 0
 
             for day in dayFolders() {
                 guard let start = TrainingCapture.dayStart(forFolderName: day.lastPathComponent)?.timeIntervalSince1970 else { continue }
@@ -218,10 +235,10 @@ public final class TrainingStore: @unchecked Sendable {
                     continue
                 }
                 let threshold = max(cutoff, purge.map { $0.nextUp } ?? cutoff)
-                if start < threshold {
-                    result.removedLines += removeLines(in: day) { $0 < threshold }
-                }
+                result.removedLines += removeLines(in: day, olderGenerationThan: generation) { $0 < threshold }
                 result.collectedAudio += removeAudio(in: day) { collected.contains($0) }
+                let dictations = Set((readLines(day.appendingPathComponent(Self.dictationsFileName)) as [TrainingDictationRecord]).map(\.id))
+                result.removedAudio += removeAudio(in: day) { !dictations.contains($0) }
             }
 
             if let storageCapBytes {
@@ -305,6 +322,12 @@ public final class TrainingStore: @unchecked Sendable {
         readJSON(root.appendingPathComponent(Self.receiptFileName))
     }
 
+    /// When Delete Everything last ran here: nothing captured at or before it is kept.
+    private func lastDeleteEverything() -> Double {
+        let tombstones: [TrainingTombstone] = readLines(root.appendingPathComponent(Self.tombstonesFileName))
+        return tombstones.filter { $0.all == true }.map(\.at).max() ?? -.infinity
+    }
+
     private func writeDevice(_ info: TrainingDeviceInfo) -> Bool {
         guard let data = try? Self.encoder.encode(info) else { return false }
         return write(data, to: root.appendingPathComponent(Self.deviceFileName))
@@ -350,12 +373,13 @@ public final class TrainingStore: @unchecked Sendable {
         return doomed.count
     }
 
-    /// Removes every line (and the audio of every dictation) captured before the threshold.
-    private func removeLines(in day: URL, capturedBefore expired: (Double) -> Bool) -> Int {
+    /// Removes every line (and the audio of every dictation) captured before the threshold or
+    /// stamped with a generation older than the store's.
+    private func removeLines(in day: URL, olderGenerationThan generation: Int, capturedBefore expired: (Double) -> Bool) -> Int {
         var removed = 0
         let dictationsURL = day.appendingPathComponent(Self.dictationsFileName)
         let dictations: [TrainingDictationRecord] = readLines(dictationsURL)
-        let doomed = Set(dictations.filter { expired($0.capturedAt) }.map(\.id))
+        let doomed = Set(dictations.filter { expired($0.capturedAt) || $0.generation < generation }.map(\.id))
         if !doomed.isEmpty {
             removed += doomed.count
             _ = rewrite(dictations.filter { !doomed.contains($0.id) }, to: dictationsURL)
@@ -371,7 +395,7 @@ public final class TrainingStore: @unchecked Sendable {
         }
         let typingURL = day.appendingPathComponent(Self.typingFileName)
         let typing: [TrainingTypingRecord] = readLines(typingURL)
-        let keptTyping = typing.filter { !expired($0.capturedAt) }
+        let keptTyping = typing.filter { !expired($0.capturedAt) && $0.generation >= generation }
         if keptTyping.count != typing.count {
             removed += typing.count - keptTyping.count
             _ = rewrite(keptTyping, to: typingURL)
@@ -396,13 +420,20 @@ public final class TrainingStore: @unchecked Sendable {
         }
     }
 
-    /// Deletes the oldest audio, then the oldest days, until the folder fits.
+    /// Deletes the oldest audio (by capture time), then the oldest days, until the folder fits.
     private func enforceCap(_ cap: Int64) -> Int64 {
         var total = directorySize(root)
         guard total > cap else { return 0 }
         let start = total
         for day in dayFolders() {
-            for file in audioFiles(in: day) where total > cap {
+            let captured = Dictionary(
+                (readLines(day.appendingPathComponent(Self.dictationsFileName)) as [TrainingDictationRecord]).map { ($0.id, $0.capturedAt) },
+                uniquingKeysWith: min
+            )
+            let oldestFirst = audioFiles(in: day).sorted {
+                captured[$0.deletingPathExtension().lastPathComponent, default: 0] < captured[$1.deletingPathExtension().lastPathComponent, default: 0]
+            }
+            for file in oldestFirst where total > cap {
                 let size = fileSize(file)
                 if (try? fileManager.removeItem(at: file)) != nil { total -= size }
             }

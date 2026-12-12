@@ -1495,9 +1495,10 @@ final class MacDictationController: ObservableObject {
             kept.audioSeconds = Double(transcription.audioDurationMs) / 1_000
             kept.sampleRate = 16_000
             kept.formattedText = output.formattedText
-            kept.cleanedText = entry.text
-            kept.insertedText = entry.text
+            kept.cleanedText = output.cleanedText
+            kept.insertedText = output.insertionText
             kept.cleanupStatus = output.cleanup.rawValue
+            kept.cleanupMs = output.cleanupMs
             kept.delivery = insertion.rawValue
             kept.appBundleID = releaseTarget.appBundleID
             kept.totalMs = timings.releaseToInsertMs

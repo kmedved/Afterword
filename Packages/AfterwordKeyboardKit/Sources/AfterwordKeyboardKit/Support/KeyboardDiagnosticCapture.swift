@@ -356,15 +356,7 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
     @MainActor
     static func allowsTypingCapture(field: KeyboardFieldKind, target: KeyboardTextTarget) -> Bool {
         guard field == .text else { return false }
-        let traits = KeyboardFieldTraits(
-            keyboardType: target.keyboardType,
-            textContentType: target.textContentType,
-            isSecureTextEntry: target.isSecureTextEntry,
-            autocorrectionType: target.autocorrectionType,
-            autocapitalizationType: target.autocapitalizationType,
-            returnKeyType: target.returnKeyType
-        )
-        return KeyboardCapturePolicy.allowsCapture(traits)
+        return KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(target: target))
     }
 
     // MARK: - Typing JSONL (Buffered, Rotating 4 MB × 2)

@@ -234,6 +234,7 @@ struct DictationOutcomeTrackerTests {
         let document = UUID()
         let (tracker, reported) = tracker()
         tracker.track(id: "A", capturedAt: 990, inserted: "see you soon", before: "Ok ", after: "", document: document)
+        tracker.observe(before: "Ok see you soon", after: "", selected: nil, document: document)
         tracker.finish(trigger: "return")
         tracker.track(id: "B", capturedAt: 995, inserted: "see you soon", before: "Ok ", after: "", document: document)
         tracker.noteKeyboardEdit(before: "Ok see you son", after: "", selected: nil, document: document)
@@ -251,6 +252,7 @@ struct DictationOutcomeTrackerTests {
         tracker.track(id: "A", capturedAt: 990, inserted: "wreck a nice beach", before: "", after: "", document: document)
         tracker.noteUndo()
         tracker.track(id: "B", capturedAt: 999, inserted: "recognize speech", before: "", after: "", document: document)
+        tracker.observe(before: "recognize speech", after: "", selected: nil, document: document)
         tracker.finish(trigger: "return")
         #expect(reported().map(\.outcome) == [.redictated, .unchanged])
         #expect(reported()[0].method == "undo" && reported()[0].redictatedBy == "B")
@@ -264,6 +266,7 @@ struct DictationOutcomeTrackerTests {
         tracker.noteKeyboardEdit(before: "", after: "", selected: nil, document: document)
         tracker.finish(trigger: "hide")
         tracker.track(id: "B", capturedAt: 990, inserted: "hello", before: "", after: "", document: document)
+        tracker.observe(before: "hello", after: "", selected: nil, document: document)
         tracker.observe(before: "", after: "", selected: nil, document: document)
         #expect(reported().map(\.outcome) == [.undone, .unchanged])
         #expect(reported()[0].method == "deleted")
@@ -282,5 +285,42 @@ struct DictationOutcomeTrackerTests {
         tracker.stopTracking(id: "B")
         tracker.finish(trigger: "hide")
         #expect(reported().map(\.outcome) == [.unknown])
+    }
+
+    @Test("Never read (a host that shows no text): unknown, not unchanged")
+    func neverRead() {
+        let document = UUID()
+        let (tracker, reported) = tracker()
+        tracker.track(id: "A", capturedAt: 990, inserted: "hello", before: "", after: "", document: document)
+        tracker.observe(before: "", after: "", selected: nil, document: document)
+        tracker.track(id: "B", capturedAt: 990, inserted: "hello", before: "", after: "", document: document)
+        tracker.finish(trigger: "hide")
+        #expect(reported().map(\.outcome) == [.unknown, .unknown])
+    }
+
+    @Test("A later dictation, even one not kept, never shows up in an earlier one's outcome")
+    func laterDictationStaysOut() {
+        let document = UUID()
+        let (tracker, reported) = tracker()
+        tracker.track(id: "A", capturedAt: 990, inserted: "Hello.", before: "", after: "", document: document)
+        tracker.noteKeyboardEdit(before: "Hello", after: "", selected: nil, document: document)
+        tracker.freeze()  // the next dictation (its tray tapped: not kept) goes in
+        tracker.noteKeyboardEdit(before: "Hello secret", after: "", selected: nil, document: document)
+        tracker.observe(before: "Hello secret", after: "", selected: nil, document: document)
+        tracker.finish(trigger: "hide")
+        #expect(reported().map(\.outcome) == [.edited])
+        #expect(reported()[0].finalText == "Hello")
+        #expect(reported()[0].keyboardEdits == 1)
+    }
+
+    @Test("The field's traits changing: unknown, with nothing read")
+    func abandoned() {
+        let document = UUID()
+        let (tracker, reported) = tracker()
+        tracker.track(id: "A", capturedAt: 990, inserted: "hello", before: "", after: "", document: document)
+        tracker.noteKeyboardEdit(before: "hello 123456", after: "", selected: nil, document: document)
+        tracker.abandon(trigger: "field-changed")
+        #expect(reported().map(\.outcome) == [.unknown])
+        #expect(reported()[0].finalText == nil && reported()[0].trigger == "field-changed")
     }
 }

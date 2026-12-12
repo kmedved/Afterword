@@ -99,6 +99,10 @@ final class KeyboardLocalDictation {
     /// Nothing of this dictation is kept (diagnostics, training): its field failed
     /// `KeyboardCapturePolicy` when it started.
     private var blocksCapture = true
+    /// Set by the controller as this dictation finishes: it's still in the field it started in,
+    /// whose traits still pass `KeyboardCapturePolicy`. Otherwise diagnostics and training keep
+    /// nothing of it (the field may have become a code or card field while it was spoken).
+    var finishedFieldAllowsCapture = false
     private var fieldTraits: String?
     #if AFTERWORD_OWNER_BUILD
     /// Set by the controller as it types this dictation, once its field passes the privacy check
@@ -585,13 +589,17 @@ final class KeyboardLocalDictation {
             }
             let outcome = finished.outcome
             var typed = false
+            var finishedAllowsCapture = false
             #if AFTERWORD_OWNER_BUILD
             var trainingInsertion: String?
             #endif
             if let self {
                 self.transcription = nil
                 self.finishIdle()
+                self.finishedFieldAllowsCapture = false
                 typed = self.onOutcome?(outcome) ?? false
+                finishedAllowsCapture = self.finishedFieldAllowsCapture
+                self.finishedFieldAllowsCapture = false
                 #if AFTERWORD_OWNER_BUILD
                 trainingInsertion = self.trainingInsertion
                 self.trainingInsertion = nil
@@ -607,6 +615,8 @@ final class KeyboardLocalDictation {
             }
             let settlement: KeyboardPendingRecordingStore.Settlement
             var retainedWAV: String?
+            // The privacy check at its start and again as it finished (`KeyboardCapturePolicy`).
+            let keepsNothing = context.blocksCapture || !finishedAllowsCapture
             #if AFTERWORD_OWNER_BUILD
             var keptForTraining: TrainingDictationRecord?
             #endif
@@ -617,7 +627,7 @@ final class KeyboardLocalDictation {
                 discard: { wavURL in
                     #if AFTERWORD_OWNER_BUILD
                     // Training first: the WAV is moved into its day folder, never copied.
-                    if typed, !context.blocksCapture, let trainingInsertion, let training = KeyboardTrainingCapture.shared {
+                    if typed, !keepsNothing, let trainingInsertion, let training = KeyboardTrainingCapture.shared {
                         let kept = training.keepDictation(
                             Self.trainingRecord(
                                 record: record, finished: finished, context: context, ledger: ledger,
@@ -632,14 +642,14 @@ final class KeyboardLocalDictation {
                     retainedWAV = KeyboardDiagnosticCapture.shared.retainCompletedWAV(
                         from: wavURL,
                         id: record.id,
-                        isLiteralOrSensitiveField: context.blocksCapture
+                        isLiteralOrSensitiveField: keepsNothing
                     )
                 }
             )
             #if AFTERWORD_OWNER_BUILD
             if let keptForTraining { self?.onTrainingKept?(keptForTraining) }
             #endif
-            if KeyboardDiagnosticCapture.shared.isActive, !context.blocksCapture {
+            if KeyboardDiagnosticCapture.shared.isActive, !keepsNothing {
                 let deliveryName: String = switch settlement {
                 case .typed: "typed"
                 case .held: "held"

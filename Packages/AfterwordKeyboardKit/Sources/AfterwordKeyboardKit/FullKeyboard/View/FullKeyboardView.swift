@@ -217,7 +217,11 @@ final class FullKeyboardView: UIView {
                 if self.acceptEmojiShortcode(suggestion) { return }
                 self.recordEmojiUse(suggestion.replacement)
             }
+            #if AFTERWORD_DISTRIBUTION
             self.engine.acceptSuggestion(suggestion)
+            #else
+            self.engine.acceptSuggestionNotingTraining(suggestion)
+            #endif
         }
         stripView.onHoldSuggestion = { [weak self] suggestion in self?.offerVocabulary(suggestion) }
         stripView.onUndoDictation = { [weak self] in self?.undoDictation() }
@@ -562,6 +566,8 @@ final class FullKeyboardView: UIView {
         engine.selectionTextChanged()
         if engine.didSwitchField {
             plane.cancelAllTouches()
+            // Afterword: nothing of the new field is logged before its traits are checked.
+            engine.typingLog = nil
             engine.configureForField()
             syncDiagnosticLogging()
             refreshEmojiKey()
@@ -590,6 +596,8 @@ final class FullKeyboardView: UIView {
         engine.journal?.refreshNow()
         plane.cancelAllTouches()
         trackpadHaptics.tearDown()
+        // Afterword: nothing of the new field is logged before its traits are checked.
+        engine.typingLog = nil
         engine.configureForField()
         syncDiagnosticLogging()
         refreshReturnKey()

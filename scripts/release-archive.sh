@@ -101,9 +101,12 @@ verify_no_training_capture() {
   local app_path="$1" binary hits=0
   local markers='afterword\.training\.|afterword\.keyboard\.training|mac\.training|TrainingStore|KeyboardTrainingHooks|TypingTrainingFilter|DictationOutcomeTracker'
   while IFS= read -r binary; do
-    file -b "$binary" | grep -q 'Mach-O' || continue
-    if strings -a "$binary" | grep -qE "$markers"; then
-      echo "[FAIL] ${binary#"$app_path"/} carries Training Capture code" >&2
+    [[ "$(file -b "$binary")" == *Mach-O* ]] || continue
+    # Not `strings | grep -q`: under pipefail, grep's early exit fails `strings` and hides the match.
+    local found
+    found="$(strings -a "$binary" | grep -cE "$markers" || true)"
+    if [[ "$found" != 0 ]]; then
+      echo "[FAIL] ${binary#"$app_path"/} carries Training Capture code ($found matches)" >&2
       hits=1
     fi
   done < <(find "$app_path" -type f \( -perm -u+x -o -name '*.dylib' \))

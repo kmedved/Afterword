@@ -36,3 +36,18 @@ public enum KeyboardCapturePolicy {
         return startDocument == finishDocument
     }
 }
+
+extension KeyboardFieldTraits {
+    /// The traits of the field the keys type into.
+    @MainActor
+    init(target: KeyboardTextTarget) {
+        self.init(
+            keyboardType: target.keyboardType,
+            textContentType: target.textContentType,
+            isSecureTextEntry: target.isSecureTextEntry,
+            autocorrectionType: target.autocorrectionType,
+            autocapitalizationType: target.autocapitalizationType,
+            returnKeyType: target.returnKeyType
+        )
+    }
+}

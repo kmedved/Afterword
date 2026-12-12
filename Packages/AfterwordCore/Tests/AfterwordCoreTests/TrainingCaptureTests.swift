@@ -140,11 +140,11 @@ struct TrainingStoreTests {
         store.appendDictation(dictation("B1", at: captured), audio: nil)
         var outcome = TrainingOutcomeRecord(id: "B1", capturedAt: captured, observedAt: now.timeIntervalSince1970, outcome: .edited)
         outcome.finalText = "hello their"
-        #expect(store.appendOutcome(outcome))
+        #expect(store.appendOutcome(outcome, now: now))
         #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("2025-12-10/outcomes.jsonl").path))
-        #expect(!store.appendOutcome(TrainingOutcomeRecord(id: "missing", capturedAt: captured, observedAt: 0, outcome: .unchanged)))
+        #expect(!store.appendOutcome(TrainingOutcomeRecord(id: "missing", capturedAt: captured, observedAt: 0, outcome: .unchanged), now: now))
         store.forget(id: "B1", now: now)
-        #expect(!store.appendOutcome(outcome))
+        #expect(!store.appendOutcome(outcome, now: now))
         #expect(store.summary(now: now).outcomes == 0)
     }
 
@@ -155,7 +155,7 @@ struct TrainingStoreTests {
         let wav = try makeWAV(in: root.appendingPathComponent("incoming"))
         store.appendDictation(dictation("C1", at: now.timeIntervalSince1970 - 60, text: "first"), audio: wav)
         store.appendDictation(dictation("C2", at: now.timeIntervalSince1970, text: "second secret"), audio: nil)
-        #expect(store.appendOutcome(TrainingOutcomeRecord(id: "C2", capturedAt: now.timeIntervalSince1970, observedAt: 1, outcome: .unchanged)))
+        #expect(store.appendOutcome(TrainingOutcomeRecord(id: "C2", capturedAt: now.timeIntervalSince1970, observedAt: 1, outcome: .unchanged), now: now))
         #expect(store.forgetLastDictation(now: now) == "C2")
         #expect(store.forget(id: "C1", now: now))
         #expect(!store.forget(id: "C1", now: now))
@@ -178,7 +178,8 @@ struct TrainingStoreTests {
         #expect(store.summary(now: now).dictations == 0)
         let tombstones = try String(contentsOf: root.appendingPathComponent("tombstones.jsonl"), encoding: .utf8)
         #expect(tombstones.contains(#""all":true"#) && tombstones.contains(#""generation":1"#))
-        #expect(store.appendDictation(dictation(at: now.timeIntervalSince1970), audio: nil)?.generation == 2)
+        #expect(store.appendDictation(dictation(at: now.timeIntervalSince1970), audio: nil) == nil)  // captured before it
+        #expect(store.appendDictation(dictation(at: now.timeIntervalSince1970 + 1), audio: nil)?.generation == 2)
     }
 
     @Test("Sweep deletes whole expired days and expired lines of a straddling day (default 21 days)")
@@ -195,11 +196,12 @@ struct TrainingStoreTests {
         var typing = TrainingTypingRecord(capturedAt: straddleExpired, kind: "decision")
         typing.typed = "teh"
         store.appendTyping([typing])
-        #expect(store.appendOutcome(TrainingOutcomeRecord(id: "EXP", capturedAt: straddleExpired, observedAt: 0, outcome: .unchanged)))
+        // Already past the window: its outcome is refused.
+        #expect(!store.appendOutcome(TrainingOutcomeRecord(id: "EXP", capturedAt: straddleExpired, observedAt: 0, outcome: .unchanged), now: now))
 
         let result = store.sweep(now: now)
         #expect(result.removedDays == 1)
-        #expect(result.removedLines == 3)
+        #expect(result.removedLines == 2)
         let summary = store.summary(now: now)
         #expect(summary.dictations == 1 && summary.lastDictationID == "KEEP")
         #expect(summary.audioFiles == 0 && summary.typing == 0 && summary.outcomes == 0)
@@ -274,6 +276,52 @@ struct TrainingStoreTests {
         #expect(store.summary(now: now).dictations == 0)
     }
 
+    @Test("After Delete Everything, nothing captured before it is kept, even when written later (a buffered batch)")
+    func deleteEverythingFencesLateWrites() throws {
+        let (store, root) = enrolledStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let before = now.timeIntervalSince1970 - 60
+        #expect(store.deleteEverything(now: now))
+        #expect(store.appendDictation(dictation("H1", at: before), audio: nil) == nil)
+        store.appendTyping([TrainingTypingRecord(capturedAt: before, kind: "decision")])
+        #expect(store.summary(now: now).typing == 0)
+        #expect(store.appendDictation(dictation("H2", at: now.timeIntervalSince1970 + 1), audio: nil) != nil)
+        store.appendTyping([TrainingTypingRecord(capturedAt: now.timeIntervalSince1970 + 1, kind: "decision")])
+        #expect(store.summary(now: now).typing == 1)
+    }
+
+    @Test("Outcomes are written only while capturing (not paused) and before the dictation expires")
+    func outcomesRespectPauseAndExpiry() throws {
+        let (store, root) = enrolledStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let captured = now.addingTimeInterval(-2 * day).timeIntervalSince1970
+        store.appendDictation(dictation("O1", at: captured), audio: nil)
+        let outcome = TrainingOutcomeRecord(id: "O1", capturedAt: captured, observedAt: now.timeIntervalSince1970, outcome: .unchanged)
+        store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.paused = true }, now: now)
+        #expect(!store.appendOutcome(outcome, now: now))
+        store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.paused = false }, now: now)
+        #expect(!store.appendOutcome(outcome, now: now.addingTimeInterval(20 * day)))
+        #expect(store.appendOutcome(outcome, now: now))
+    }
+
+    @Test("Sweep finishes a Delete Everything cut short and removes audio with no dictation")
+    func sweepReconciles() throws {
+        let (store, root) = enrolledStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let incoming = root.appendingPathComponent("incoming")
+        store.appendDictation(dictation("R1", at: now.timeIntervalSince1970 - 60), audio: try makeWAV(in: incoming))
+        store.appendTyping([TrainingTypingRecord(capturedAt: now.timeIntervalSince1970 - 60, kind: "decision")])
+        // The tombstone and new generation were written; the process died before the days went.
+        store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.generation += 1 }, now: now)
+        let orphan = root.appendingPathComponent("2025-12-12/audio/\(UUID().uuidString).wav")
+        try Data(repeating: 1, count: 100).write(to: orphan)
+        let result = store.sweep(now: now)
+        #expect(result.removedAudio >= 1)
+        let summary = store.summary(now: now)
+        #expect(summary.dictations == 0 && summary.typing == 0 && summary.audioFiles == 0)
+        #expect(!FileManager.default.fileExists(atPath: orphan.path))
+    }
+
     @Test("A torn last line is skipped on read and ended before the next append")
     func tornLines() throws {
         let (store, root) = enrolledStore()
@@ -334,6 +382,35 @@ struct TrainingVaultTests {
         let device = try #require(local.device())
         #expect(device.enrolled && device.generation == 2)
         #expect(vault.settings().localDeviceID == device.deviceID || vault.settings().localDeviceID != nil)
+    }
+
+    @Test("A phone's folder in the vault keeps its audio although it holds the Studio's own receipt")
+    func vaultKeepsCollectedAudio() throws {
+        let root = temporaryRoot("TrainingVault")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = TrainingVault(root: root)
+        let phone = vault.store(deviceID: UUID().uuidString)
+        phone.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.enrolled = true }, now: now)
+        phone.appendDictation(dictation("P1", at: now.timeIntervalSince1970 - 60), audio: try makeWAV(in: root.appendingPathComponent("incoming")))
+        let device = try #require(phone.device())
+        let receipt = TrainingCollectionReceipt(collectedAt: now.timeIntervalSince1970, deviceID: device.deviceID, generation: device.generation, audioIDs: ["P1"])
+        try TrainingStore.encoder.encode(receipt).write(to: phone.root.appendingPathComponent(TrainingStore.receiptFileName))
+        vault.sweep(now: now)
+        #expect(phone.summary(now: now).audioFiles == 1)
+        #expect(phone.sweep(now: now).collectedAudio == 1)  // the phone's own sweep does reclaim it
+    }
+
+    @Test("Delete Everything also removes a pull's leftover copy")
+    func deleteEverythingRemovesStaging() throws {
+        let root = temporaryRoot("TrainingVault")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = TrainingVault(root: root)
+        let staging = root.appendingPathComponent(".staging/tmp1/Training", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        try Data("audio".utf8).write(to: staging.appendingPathComponent("a.wav"))
+        vault.deleteEverything(now: now)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".staging").path))
+        #expect(vault.settings().purgeBefore == now.timeIntervalSince1970)
     }
 
     @Test("Pull log lines from the pull tool decode, and unknown fields are ignored")

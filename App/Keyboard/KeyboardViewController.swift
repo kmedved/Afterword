@@ -74,11 +74,9 @@ final class KeyboardViewController: UIInputViewController {
 
     private var currentDocument: UUID? { textDocumentProxy.safeDocumentIdentifier }
 
-    #if AFTERWORD_OWNER_BUILD
-    /// The field an in-keyboard dictation started in, for Training Capture's second privacy check
-    /// as it goes in.
-    private var trainingStart: (traits: KeyboardFieldTraits, document: UUID?)?
-    #endif
+    /// The field an in-keyboard dictation started in, for the second privacy check (diagnostics,
+    /// and Training Capture in personal builds) as it finishes.
+    private var captureStart: (traits: KeyboardFieldTraits, document: UUID?)?
 
     // MARK: - Lifecycle
 
@@ -761,8 +759,8 @@ final class KeyboardViewController: UIInputViewController {
             let local = makeLocalDictation()
             local.jobDocument = localJobDocument
             let traits = KeyboardFieldTraits(textDocumentProxy)
+            captureStart = (traits, localJobDocument)
             #if AFTERWORD_OWNER_BUILD
-            trainingStart = (traits, localJobDocument)
             KeyboardTrainingHooks.skipsCurrentDictation = false
             #endif
             if !local.begin(
@@ -907,6 +905,15 @@ final class KeyboardViewController: UIInputViewController {
     @discardableResult
     private func finishLocal(_ outcome: KeyboardLocalDictation.Outcome) -> Bool {
         var typed = false
+        // The second privacy check: still the field it started in, with the same allowed traits.
+        let finishedAllowsCapture = captureStart.map {
+            KeyboardCapturePolicy.allowsFinishedCapture(
+                started: $0.traits, startedIn: $0.document,
+                finished: KeyboardFieldTraits(textDocumentProxy), finishedIn: currentDocument
+            )
+        } ?? false
+        captureStart = nil
+        localDictation?.finishedFieldAllowsCapture = finishedAllowsCapture
         switch outcome {
         case .text(let text, let style):
             typed = KeyboardDocument.autoInserts(isShown: isShown, started: localJobDocument, current: currentDocument)
@@ -915,14 +922,9 @@ final class KeyboardViewController: UIInputViewController {
                 #if AFTERWORD_OWNER_BUILD
                 // Kept only if it went into the field it started in, which still passes the
                 // privacy check, and the recording panel's tray wasn't tapped.
-                if !inserted.isEmpty, !KeyboardTrainingHooks.skipsCurrentDictation, let start = trainingStart,
-                   KeyboardCapturePolicy.allowsFinishedCapture(
-                       started: start.traits, startedIn: start.document,
-                       finished: KeyboardFieldTraits(textDocumentProxy), finishedIn: currentDocument
-                   ) {
+                if !inserted.isEmpty, !KeyboardTrainingHooks.skipsCurrentDictation, finishedAllowsCapture {
                     localDictation?.trainingInsertion = inserted
                 }
-                trainingStart = nil
                 #else
                 _ = inserted
                 #endif

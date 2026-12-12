@@ -16,12 +16,16 @@ final class KeyboardTrainingCapture {
 
     /// At most this often, the keyboard deletes what has expired as it opens.
     static let sweepInterval: TimeInterval = 10 * 60
+    /// At most this often, a kept dictation is followed by a sweep, so the storage cap holds
+    /// through a long session.
+    static let capCheckInterval: TimeInterval = 60
     static let typingBatch = 16
 
     let store: TrainingStore
     private let queue = DispatchQueue(label: "afterword.keyboard.training", qos: .utility)
     private var device: TrainingDeviceInfo?
     private var lastSweep: Date?
+    private var lastCapCheck: Date?
     private var pendingTyping: [TrainingTypingRecord] = []
 
     init(store: TrainingStore) {
@@ -58,7 +62,13 @@ final class KeyboardTrainingCapture {
     /// (its `audioFile` nil when the audio couldn't be moved, which then stays the caller's).
     func keepDictation(_ record: TrainingDictationRecord, audio: URL?) -> TrainingDictationRecord? {
         guard isCapturing else { return nil }
-        return store.appendDictation(record, audio: audio)
+        let kept = store.appendDictation(record, audio: audio)
+        if kept?.audioFile != nil, lastCapCheck.map({ Date().timeIntervalSince($0) >= Self.capCheckInterval }) ?? true {
+            lastCapCheck = Date()
+            let store = store
+            queue.async { store.sweep() }
+        }
+        return kept
     }
 
     /// What became of a kept dictation.

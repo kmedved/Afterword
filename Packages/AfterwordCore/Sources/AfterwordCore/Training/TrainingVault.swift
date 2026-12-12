@@ -76,6 +76,10 @@ public final class TrainingVault: @unchecked Sendable {
     public static let fixturesFolderName = "fixtures"
     public static let fixturesFileName = "fixtures.json"
     public static let reportsFolderName = "reports"
+    /// The pull tool's scratch copy of a phone's folder, deleted after each pull.
+    public static let stagingFolderName = ".staging"
+    /// Held by the pull tool for a whole pull; sweeps and Delete Everything wait for it.
+    static let lockFileName = ".lock"
 
     public struct DeviceSummary: Equatable, Sendable, Identifiable {
         public var id: String { deviceID }
@@ -201,15 +205,22 @@ public final class TrainingVault: @unchecked Sendable {
 
     /// Hourly on the Mac (and at every pull): expires every device folder under the shorter of
     /// the vault's and the device's window, applies the Mac's purge, deletes reports older than
-    /// the window, and keeps the test cases under their cap.
+    /// the window, and keeps the test cases under their cap. Waits for a pull under way (call it
+    /// off the main thread).
     public func sweep(now: Date = Date()) {
+        withVaultLock { sweepLocked(now: now) }
+    }
+
+    private func sweepLocked(now: Date) {
         let settings = settings()
         for id in deviceIDs() {
+            // A phone's folder here holds the Studio's own receipt: its audio is the copy kept.
             store(deviceID: id).sweep(
                 now: now,
                 retentionDays: settings.retentionDays,
                 purgeBefore: settings.purgeBefore,
-                storageCapBytes: nil
+                storageCapBytes: nil,
+                reclaimsCollectedAudio: false
             )
         }
         let cutoff = TrainingCapture.cutoff(now: now, retentionDays: settings.retentionDays)
@@ -226,21 +237,25 @@ public final class TrainingVault: @unchecked Sendable {
         if capped.count != fixtures.count { saveFixtures(capped) }
     }
 
-    /// Deletes every device's capture, the test cases and the reports, and refuses anything
-    /// captured until now, so neither a later pull nor a phone's leftovers bring it back. This
-    /// Mac's own capture moves to a new generation and keeps its enrollment.
+    /// Deletes every device's capture, the test cases, the reports and any pull's leftover copy,
+    /// and refuses anything captured until now, so neither a later pull nor a phone's leftovers
+    /// bring it back (the refusal is written first). This Mac's own capture moves to a new
+    /// generation and keeps its enrollment. Waits for a pull under way (call it off the main thread).
     public func deleteEverything(now: Date = Date()) {
-        let local = settings().localDeviceID.map { store(deviceID: $0) }
-        local?.deleteEverything(now: now)
-        let localDevice = local?.device()
-        for id in deviceIDs() {
-            try? fileManager.removeItem(at: devicesRoot.appendingPathComponent(id, isDirectory: true))
-        }
-        try? fileManager.removeItem(at: root.appendingPathComponent(Self.fixturesFolderName, isDirectory: true))
-        try? fileManager.removeItem(at: root.appendingPathComponent(Self.reportsFolderName, isDirectory: true))
-        updateSettings(now: now) { $0.purgeBefore = now.timeIntervalSince1970 }
-        if let local, let localDevice {
-            local.updateDevice(creating: localDevice, { $0 = localDevice }, now: now)
+        withVaultLock {
+            updateSettings(now: now) { $0.purgeBefore = max($0.purgeBefore ?? 0, now.timeIntervalSince1970) }
+            let local = settings().localDeviceID.map { store(deviceID: $0) }
+            local?.deleteEverything(now: now)
+            let localDevice = local?.device()
+            for id in deviceIDs() {
+                try? fileManager.removeItem(at: devicesRoot.appendingPathComponent(id, isDirectory: true))
+            }
+            for folder in [Self.fixturesFolderName, Self.reportsFolderName, Self.stagingFolderName] {
+                try? fileManager.removeItem(at: root.appendingPathComponent(folder, isDirectory: true))
+            }
+            if let local, let localDevice {
+                local.updateDevice(creating: localDevice, { $0 = localDevice }, now: now)
+            }
         }
     }
 
@@ -249,6 +264,18 @@ public final class TrainingVault: @unchecked Sendable {
     private var devicesRoot: URL { root.appendingPathComponent(Self.devicesFolderName, isDirectory: true) }
     private var fixturesURL: URL {
         root.appendingPathComponent(Self.fixturesFolderName, isDirectory: true).appendingPathComponent(Self.fixturesFileName)
+    }
+
+    /// Runs `body` holding the vault's `flock`, the one `scripts/training-pull.py` holds for a
+    /// whole pull. Without a vault yet, runs it unlocked.
+    private func withVaultLock(_ body: () -> Void) {
+        guard fileManager.fileExists(atPath: root.path) else { return body() }
+        let descriptor = open(root.appendingPathComponent(Self.lockFileName).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { return body() }
+        defer { close(descriptor) }
+        while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
+        defer { _ = flock(descriptor, LOCK_UN) }
+        body()
     }
 
     private func ensureRoot() {

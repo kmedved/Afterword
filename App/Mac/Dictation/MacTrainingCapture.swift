@@ -81,8 +81,18 @@ final class MacTrainingCapture: ObservableObject {
         updateLocalDevice { $0.paused = paused }
     }
 
+    /// A shorter window is final for what it deletes: everything captured before the new
+    /// cutoff is purged everywhere (`purgeBefore`), so widening the window again later brings
+    /// nothing back from a phone that hadn't swept yet.
     func setRetentionDays(_ days: Int) {
-        vault.updateSettings { $0.retentionDays = days }
+        let now = Date()
+        vault.updateSettings(now: now) {
+            if days < $0.retentionDays {
+                let cutoff = TrainingCapture.cutoff(now: now, retentionDays: days).timeIntervalSince1970
+                $0.purgeBefore = max($0.purgeBefore ?? 0, cutoff)
+            }
+            $0.retentionDays = days
+        }
         if device != nil { updateLocalDevice { $0.retentionDays = days } }
         sweep()
     }
@@ -97,9 +107,13 @@ final class MacTrainingCapture: ObservableObject {
         refresh()
     }
 
+    /// Waits for a pull under way (it holds the vault's lock), so it runs off the main thread.
     func deleteEverything() {
-        vault.deleteEverything()
-        refresh()
+        let vault = vault
+        queue.async {
+            vault.deleteEverything()
+            Task { @MainActor in MacTrainingCapture.shared.refresh() }
+        }
     }
 
     func revealInFinder() {
