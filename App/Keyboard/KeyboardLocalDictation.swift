@@ -98,7 +98,21 @@ final class KeyboardLocalDictation {
     private var isCommitted = false
     private var style: DictationStyle = .clean
     private var isSearchOrURLField = false
+    /// Nothing of this dictation is kept (diagnostics, training): its field failed
+    /// `KeyboardCapturePolicy` when it started.
+    private var blocksCapture = true
+    /// Set by the controller as this dictation finishes: it's still in the field it started in,
+    /// whose traits still pass `KeyboardCapturePolicy`. Otherwise diagnostics and training keep
+    /// nothing of it (the field may have become a code or card field while it was spoken).
+    var finishedFieldAllowsCapture = false
     private var fieldTraits: String?
+    #if AFTERWORD_OWNER_BUILD
+    /// Set by the controller as it types this dictation, once its field passes the privacy check
+    /// again: what went in, for Training Capture. Nil: not kept.
+    var trainingInsertion: String?
+    /// A dictation was kept for training: the controller follows what becomes of it.
+    var onTrainingKept: ((TrainingDictationRecord) -> Void)?
+    #endif
     private var stopFallback: DispatchWorkItem?
     /// Holds this dictation alive from Stop until `finishCapture` hands its WAV to the
     /// transcription task, so a keyboard controller going away mid-flush never drops it.
@@ -187,11 +201,12 @@ final class KeyboardLocalDictation {
 
     /// The tap: the armed capture becomes a dictation (arming now if the touch-down didn't).
     @discardableResult
-    func begin(style: DictationStyle, isSearchOrURLField: Bool = false, fieldTraits: String? = nil) -> Bool {
+    func begin(style: DictationStyle, isSearchOrURLField: Bool = false, blocksCapture: Bool = true, fieldTraits: String? = nil) -> Bool {
         if phase == .idle, !arm() { return false }
         guard phase == .arming else { return phase == .starting || phase == .recording }
         self.style = style
         self.isSearchOrURLField = isSearchOrURLField
+        self.blocksCapture = blocksCapture
         self.fieldTraits = fieldTraits
         isCommitted = true
         phase = pcm == nil ? .starting : .recording
@@ -537,6 +552,7 @@ final class KeyboardLocalDictation {
         let preferences = preferences()
         let document = jobDocument
         let stoppedAt = lastStoppedAt
+        let sampleRate = captureSampleRate
         // Stop to the page's last buffer (the fallback when the page never answers).
         let flush = stoppedAt.map { Self.seconds($0.duration(to: .now)) }
         let capture = KeyboardTranscriptionContext.Capture(
@@ -551,6 +567,8 @@ final class KeyboardLocalDictation {
             flush: flush,
             capture: capture,
             isSearchOrURLField: isSearchOrURLField,
+            blocksCapture: blocksCapture,
+            measuresLevels: Self.keepsForTraining(blocksCapture: blocksCapture),
             fieldTraits: fieldTraits,
             isKeyboardShown: isKeyboardShown
         )
@@ -598,10 +616,21 @@ final class KeyboardLocalDictation {
             }
             let outcome = finished.outcome
             var typed = false
+            var finishedAllowsCapture = false
+            #if AFTERWORD_OWNER_BUILD
+            var trainingInsertion: String?
+            #endif
             if let self {
                 self.transcription = nil
                 self.finishIdle()
+                self.finishedFieldAllowsCapture = false
                 typed = self.onOutcome?(outcome) ?? false
+                finishedAllowsCapture = self.finishedFieldAllowsCapture
+                self.finishedFieldAllowsCapture = false
+                #if AFTERWORD_OWNER_BUILD
+                trainingInsertion = self.trainingInsertion
+                self.trainingInsertion = nil
+                #endif
             }
             // The text is made safe (typed, or held and read back) before the WAV goes; the
             // bridge is this task's own, so a controller gone meanwhile loses nothing.
@@ -613,19 +642,41 @@ final class KeyboardLocalDictation {
             }
             let settlement: KeyboardPendingRecordingStore.Settlement
             var retainedWAV: String?
+            // The privacy check at its start and again as it finished (`KeyboardCapturePolicy`).
+            let keepsNothing = context.blocksCapture || !finishedAllowsCapture
+            #if AFTERWORD_OWNER_BUILD
+            var keptForTraining: TrainingDictationRecord?
+            #endif
             settlement = KeyboardPendingRecordingStore.settle(
                 record,
                 delivery: delivery,
                 bridge: bridge,
                 discard: { wavURL in
+                    #if AFTERWORD_OWNER_BUILD
+                    // Training first: the WAV is moved into its day folder, never copied.
+                    if typed, !keepsNothing, let trainingInsertion, let training = KeyboardTrainingCapture.shared {
+                        let kept = training.keepDictation(
+                            Self.trainingRecord(
+                                record: record, finished: finished, context: context, ledger: ledger,
+                                sampleRate: sampleRate, inserted: trainingInsertion
+                            ),
+                            audio: wavURL
+                        )
+                        keptForTraining = kept
+                        if kept?.audioFile != nil { return }
+                    }
+                    #endif
                     retainedWAV = KeyboardDiagnosticCapture.shared.retainCompletedWAV(
                         from: wavURL,
                         id: record.id,
-                        isLiteralOrSensitiveField: context.isSearchOrURLField
+                        isLiteralOrSensitiveField: keepsNothing
                     )
                 }
             )
-            if KeyboardDiagnosticCapture.shared.isActive, !context.isSearchOrURLField {
+            #if AFTERWORD_OWNER_BUILD
+            if let keptForTraining { self?.onTrainingKept?(keptForTraining) }
+            #endif
+            if KeyboardDiagnosticCapture.shared.isActive, !keepsNothing {
                 let deliveryName: String = switch settlement {
                 case .typed: "typed"
                 case .held: "held"
@@ -681,6 +732,55 @@ final class KeyboardLocalDictation {
             )
         }
     }
+
+    /// Whether this dictation's loudness is measured for Training Capture (personal builds).
+    private static func keepsForTraining(blocksCapture: Bool) -> Bool {
+        #if AFTERWORD_OWNER_BUILD
+        return !blocksCapture && (KeyboardTrainingCapture.shared?.isCapturing ?? false)
+        #else
+        return false
+        #endif
+    }
+
+    #if AFTERWORD_OWNER_BUILD
+    /// The training record for a typed dictation (`docs/TRAINING_CAPTURE.md`).
+    private static func trainingRecord(
+        record: KeyboardPendingRecording,
+        finished: Finished,
+        context: KeyboardTranscriptionContext,
+        ledger: KeyboardCaptureChunkLedger,
+        sampleRate: Double?,
+        inserted: String
+    ) -> TrainingDictationRecord {
+        var kept = TrainingDictationRecord(id: record.id, capturedAt: record.recordedAt, source: .iosKeyboard, rawText: finished.rawText)
+        kept.selectedEngine = finished.selectedLabel
+        kept.actualEngine = finished.engineID
+        kept.fallbackReason = finished.fallback
+        kept.promptMode = finished.promptMode
+        kept.style = record.style.rawValue
+        kept.audioSeconds = record.seconds
+        kept.sampleRate = sampleRate.map { Int($0.rounded()) }
+        kept.chunks = ledger.received
+        kept.droppedChunks = ledger.droppedChunks
+        kept.captureComplete = ledger.isComplete
+        kept.levels = finished.levels.map {
+            TrainingAudioLevels(peakDBFS: $0.peakDBFS, rmsDBFS: $0.rmsDBFS, activeP90DBFS: $0.activeP90DBFS, noiseFloorDBFS: $0.noiseFloorDBFS)
+        }
+        kept.formattedText = finished.formattedText
+        kept.cleanedText = finished.cleanedText
+        kept.insertedText = inserted
+        kept.cleanupTier = finished.cleanupTier
+        kept.cleanupEngine = finished.cleanupEngine
+        kept.cleanupStatus = finished.cleanupStatus
+        kept.cleanupMs = finished.cleanupMs
+        kept.cleanupReason = finished.cleanupReason
+        kept.delivery = "typed"
+        kept.fieldTraits = context.fieldTraits
+        kept.typingModelState = context.typingState
+        kept.totalMs = finished.totalMs
+        return kept
+    }
+    #endif
 
     /// A capture that isn't transcribed: its WAV goes (with the record a checkpoint saved).
     private func drop(_ url: URL, checkpoint: KeyboardPendingRecording?, bridge: KeyboardBridge?) {
@@ -798,14 +898,14 @@ final class KeyboardLocalDictation {
     ) async -> Finished? {
         let started = ContinuousClock.now
         var trace = Trace(selected: preferences.warmEngine)
-        let shouldCaptureDiagnostics = KeyboardDiagnosticCapture.shared.isActive && !context.isSearchOrURLField
+        let shouldCaptureDiagnostics = KeyboardDiagnosticCapture.shared.isActive && !context.blocksCapture
         var capturedLevels: DictationAudioLevels?
         var rawCaptured = ""
         var formattedCaptured = ""
         var cleanedCaptured = ""
         var finished: Finished
         do {
-            if shouldCaptureDiagnostics {
+            if shouldCaptureDiagnostics || context.measuresLevels {
                 capturedLevels = await Task.detached(priority: .utility) {
                     DictationAudioLevels.measure(audioURL: url)
                 }.value
@@ -1069,6 +1169,11 @@ struct KeyboardTranscriptionContext: Sendable {
     let capture: Capture?
     /// True when the active text field is a URL, email, search, code/SSH, or numeric field.
     let isSearchOrURLField: Bool
+    /// Nothing of it may be kept (`KeyboardCapturePolicy`): true unless its field passed when it
+    /// started, so a retried recording (its field unknown) is never kept.
+    let blocksCapture: Bool
+    /// Its loudness is measured (diagnostics or training keep it).
+    let measuresLevels: Bool
     /// Non-PII UITextInputTraits summary ("kb=... ret=... content=...") for diagnostics.
     let fieldTraits: String?
     /// Checked right before LLM cleanup so a disappearing keyboard skips XPC and persists text fast.
@@ -1080,6 +1185,8 @@ struct KeyboardTranscriptionContext: Sendable {
         flush: Double? = nil,
         capture: Capture? = nil,
         isSearchOrURLField: Bool = false,
+        blocksCapture: Bool = true,
+        measuresLevels: Bool = false,
         fieldTraits: String? = nil,
         isKeyboardShown: @escaping @MainActor @Sendable () -> Bool = { true }
     ) {
@@ -1088,6 +1195,8 @@ struct KeyboardTranscriptionContext: Sendable {
         self.flush = flush
         self.capture = capture
         self.isSearchOrURLField = isSearchOrURLField
+        self.blocksCapture = blocksCapture
+        self.measuresLevels = measuresLevels
         self.fieldTraits = fieldTraits
         self.isKeyboardShown = isKeyboardShown
     }

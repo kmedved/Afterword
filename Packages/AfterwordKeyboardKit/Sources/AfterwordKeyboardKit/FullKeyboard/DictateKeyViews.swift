@@ -279,6 +279,11 @@ final class DictateRecordingPanel: UIView {
     let previewLabel = UILabel()
     private let styleButton = UIButton(type: .custom)
     private let well = UIView()
+    #if !AFTERWORD_DISTRIBUTION
+    /// Personal builds' Training Capture: a tray while this dictation will be kept; tapping it
+    /// keeps this one out (`KeyboardTrainingHooks.skipsCurrentDictation`).
+    private let keepButton = UIButton(type: .custom)
+    #endif
     private let cancelButton = PanelKeyButton()
     private let doneButton = PanelKeyButton()
     private let doneSpinner = UIActivityIndicatorView(style: .medium)
@@ -314,6 +319,11 @@ final class DictateRecordingPanel: UIView {
         previewLabel.isUserInteractionEnabled = false
         previewLabel.accessibilityLabel = String(localized: "Live preview")
         well.addSubview(previewLabel)
+        #if !AFTERWORD_DISTRIBUTION
+        keepButton.isHidden = true
+        keepButton.addTarget(self, action: #selector(toggleKeep), for: .touchUpInside)
+        well.addSubview(keepButton)
+        #endif
 
         cancelButton.symbol = "xmark"
         cancelButton.accessibilityLabel = "Cancel dictation"
@@ -379,8 +389,37 @@ final class DictateRecordingPanel: UIView {
         )
         styleButton.setTitle(style.displayName + " ", for: .normal)
         styleButton.accessibilityLabel = "Style: \(style.displayName)"
+        #if !AFTERWORD_DISTRIBUTION
+        syncKeepButton()
+        #endif
         setNeedsLayout()
     }
+
+    #if !AFTERWORD_DISTRIBUTION
+    private func syncKeepButton() {
+        let on = KeyboardTrainingHooks.isDictationCaptureOn()
+        keepButton.isHidden = !on
+        guard on else { return }
+        let keeps = !KeyboardTrainingHooks.skipsCurrentDictation
+        let config = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        keepButton.setImage(
+            UIImage(systemName: keeps ? "tray.and.arrow.down.fill" : "tray", withConfiguration: config)?
+                .withTintColor(keeps ? palette.textBase : palette.textMuted.withAlphaComponent(0.5), renderingMode: .alwaysOriginal),
+            for: .normal
+        )
+        keepButton.accessibilityLabel = keeps
+            ? String(localized: "Keeping this dictation for training")
+            : String(localized: "Not keeping this dictation")
+        keepButton.accessibilityHint = keeps
+            ? String(localized: "Keeps this one out of training")
+            : String(localized: "Keeps this one for training")
+    }
+
+    @objc private func toggleKeep() {
+        KeyboardTrainingHooks.skipsCurrentDictation.toggle()
+        syncKeepButton()
+    }
+    #endif
 
     /// Shows a live preview's words over the waveform (dimmed), or the waveform alone for nil.
     func setPreview(_ text: String?) {
@@ -462,6 +501,9 @@ final class DictateRecordingPanel: UIView {
         doneButton.palette = palette
         // On the Done key, in a key's label colour.
         doneSpinner.color = palette.keyText
+        #if !AFTERWORD_DISTRIBUTION
+        syncKeepButton()
+        #endif
     }
 
     override func layoutSubviews() {
@@ -497,6 +539,12 @@ final class DictateRecordingPanel: UIView {
         well.frame = CGRect(x: wellLeft, y: rowY, width: max(24, wellRight - wellLeft), height: rowH)
         scope.frame = well.bounds
         previewLabel.frame = well.bounds.insetBy(dx: 12, dy: 0)
+        #if !AFTERWORD_DISTRIBUTION
+        keepButton.frame = CGRect(x: 2, y: 0, width: rowH, height: rowH)
+        if !keepButton.isHidden {
+            previewLabel.frame = CGRect(x: rowH, y: 0, width: max(0, well.bounds.width - rowH - 12), height: well.bounds.height)
+        }
+        #endif
     }
 
     @objc private func done() { onDone?() }

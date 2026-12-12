@@ -33,10 +33,7 @@ public final class AfterwordKeyboardHost {
     }
 
     /// The keys typed, deleted, or pasted something.
-    public var onTextEdit: (() -> Void)? {
-        get { keyboard.onTextEdit }
-        set { keyboard.onTextEdit = newValue }
-    }
+    public var onTextEdit: (() -> Void)?
 
     /// The keyboard extension's keys, typing into `controller.textDocumentProxy`. The globe key
     /// follows `controller.needsInputModeSwitchKey` and lists input modes through
@@ -60,6 +57,17 @@ public final class AfterwordKeyboardHost {
         self.model = model
         KeyboardKitPreferences.applyTypingSettings()
         keyboard = FullKeyboardView(model: model, target: target)
+        keyboard.onTextEdit = { [weak self] in
+            guard let self else { return }
+            #if !AFTERWORD_DISTRIBUTION
+            noteOutcomeEdit()
+            #endif
+            onTextEdit?()
+        }
+        #if !AFTERWORD_DISTRIBUTION
+        keyboard.onUndoDictation = { [weak self] in self?.outcomeTracker.noteUndo() }
+        keyboard.onReturnKey = { [weak self] in self?.finishDictationOutcome(trigger: "return") }
+        #endif
     }
 
     // MARK: - Lifecycle
@@ -67,6 +75,13 @@ public final class AfterwordKeyboardHost {
     /// The keyboard is about to show for a (possibly new) field.
     public func prepareForField() {
         KeyboardKitPreferences.applyTypingSettings()
+        #if !AFTERWORD_DISTRIBUTION
+        if let tracked = outcomeTracker.current, tracked.document != keyboard.engine.target.documentIdentifier {
+            outcomeTracker.finish(trigger: "document")
+        } else {
+            _ = outcomeFieldStillQualifies()
+        }
+        #endif
         keyboard.prepareForField()
     }
 
@@ -78,6 +93,9 @@ public final class AfterwordKeyboardHost {
 
     /// The keyboard is going away: what it learned is saved, and key haptics stop.
     public func keyboardWillDisappear() {
+        #if !AFTERWORD_DISTRIBUTION
+        finishDictationOutcome(trigger: "hide")
+        #endif
         model.dismissDictationBlock()
         keyboard.engine.commitHangulComposition()
         keyboard.tearDownKeyHaptics()
@@ -96,6 +114,12 @@ public final class AfterwordKeyboardHost {
     /// The field's text, selection, or traits changed outside the keys.
     public func textDidChange() {
         keyboard.textDidChange()
+        #if !AFTERWORD_DISTRIBUTION
+        if outcomeTracker.current != nil, outcomeFieldStillQualifies() {
+            let field = outcomeField()
+            outcomeTracker.observe(before: field.before, after: field.after, selected: field.selected, document: field.document)
+        }
+        #endif
     }
 
     /// Re-reads Afterword's keyboard settings (typing switches and the personal dictionary).
@@ -224,6 +248,15 @@ public final class AfterwordKeyboardHost {
     public func insertDictation(_ formatted: String, style: DictationStyle? = nil) -> String {
         let trimmed = Self.insertableText(formatted, style: style)
         guard !trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        #if !AFTERWORD_DISTRIBUTION
+        // The dictation followed until now is read once more and then left alone, so nothing of
+        // this one (kept or not) shows up in its outcome.
+        if outcomeTracker.current != nil, outcomeFieldStillQualifies() {
+            let field = outcomeField()
+            outcomeTracker.observe(before: field.before, after: field.after, selected: field.selected, document: field.document)
+        }
+        outcomeTracker.freeze()
+        #endif
         keyboard.engine.commitHangulComposition()
         keyboard.applyPendingSelectionDictation()
         let before = keyboard.engine.target.documentContextBeforeInput ?? ""
@@ -243,6 +276,9 @@ public final class AfterwordKeyboardHost {
             isWord: isWord,
             protectedTerms: dictationProtectedTerms()
         )
+        #if !AFTERWORD_DISTRIBUTION
+        lastInsertion = (insertion, before, after, keyboard.engine.target.documentIdentifier, KeyboardFieldTraits(target: keyboard.engine.target))
+        #endif
         keyboard.engine.target.insertText(insertion)
         keyboard.didInsertDictation(insertion, before: before, after: after)
         return insertion
@@ -262,6 +298,75 @@ public final class AfterwordKeyboardHost {
     public func showFullAccessHint() {
         keyboard.showFullAccessHint()
     }
+
+    #if !AFTERWORD_DISTRIBUTION
+    // MARK: - Training Capture (personal builds)
+
+    /// What became of a kept dictation (`trackDictationOutcome`), once the next dictation,
+    /// Return, another field or the keyboard hiding ends it.
+    public var onDictationOutcome: ((TrainingOutcomeRecord) -> Void)?
+
+    private var lastInsertion: (text: String, before: String, after: String, document: UUID?, traits: KeyboardFieldTraits)?
+    /// The traits of the field the followed dictation went into.
+    private var trackedTraits: KeyboardFieldTraits?
+    private lazy var outcomeTracker = DictationOutcomeTracker { [weak self] record in
+        self?.onDictationOutcome?(record)
+    }
+
+    /// Follows the dictation `insertDictation` just typed, kept for training as `id`. The text
+    /// around it is held in memory only, to find it again; the field is read right away.
+    public func trackDictationOutcome(id: String, capturedAt: Double) {
+        guard let last = lastInsertion else { return }
+        lastInsertion = nil
+        outcomeTracker.track(
+            id: id, capturedAt: capturedAt, inserted: last.text,
+            before: last.before, after: last.after, document: last.document
+        )
+        trackedTraits = last.traits
+        if outcomeFieldStillQualifies() {
+            let field = outcomeField()
+            outcomeTracker.observe(before: field.before, after: field.after, selected: field.selected, document: field.document)
+        }
+    }
+
+    /// Stops following a dictation that is no longer kept; nothing is reported for it.
+    public func stopTrackingDictationOutcome(id: String) {
+        outcomeTracker.stopTracking(id: id)
+    }
+
+    /// Reports the dictation followed now, after reading the field once more.
+    public func finishDictationOutcome(trigger: String) {
+        guard outcomeTracker.current != nil, outcomeFieldStillQualifies() else { return }
+        let field = outcomeField()
+        outcomeTracker.observe(before: field.before, after: field.after, selected: field.selected, document: field.document)
+        outcomeTracker.finish(trigger: trigger)
+    }
+
+    private func noteOutcomeEdit() {
+        guard outcomeTracker.current != nil, outcomeFieldStillQualifies() else { return }
+        let field = outcomeField()
+        outcomeTracker.noteKeyboardEdit(before: field.before, after: field.after, selected: field.selected, document: field.document)
+    }
+
+    /// Whether the followed dictation's field still has the traits it went in with, and they still
+    /// pass `KeyboardCapturePolicy`. If not (a host turning it into a code or card field), the
+    /// dictation is reported `unknown` with nothing read, and no longer followed.
+    private func outcomeFieldStillQualifies() -> Bool {
+        guard let tracked = outcomeTracker.current else { return false }
+        let traits = KeyboardFieldTraits(target: keyboard.engine.target)
+        // Another field's traits don't matter: its text is never read (`observe` checks the document).
+        guard keyboard.engine.target.documentIdentifier == tracked.document else { return true }
+        if traits == trackedTraits, KeyboardCapturePolicy.allowsCapture(traits) { return true }
+        outcomeTracker.abandon(trigger: "field-changed")
+        return false
+    }
+
+    private func outcomeField() -> (before: String, after: String, selected: String?, document: UUID?) {
+        let target = keyboard.engine.target
+        return (target.documentContextBeforeInput ?? "", target.documentContextAfterInput ?? "",
+                target.selectedText, target.documentIdentifier)
+    }
+    #endif
 }
 
 /// Thread-safe, cached English common-word check for `SoundAlikeSpelling` on iOS.

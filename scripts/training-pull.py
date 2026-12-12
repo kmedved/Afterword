@@ -1,0 +1,1352 @@
+#!/usr/bin/env python3
+"""Afterword Training Capture: pull an iPhone's Training folder into the Mac Studio vault.
+
+The format is specified in docs/TRAINING_CAPTURE.md. Stdlib only; runs under `/usr/bin/python3 -I`.
+"""
+import argparse
+import calendar
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import io
+import json
+import math
+import os
+import plistlib
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+LABEL = "com.kmedved.afterword.training-pull"
+PHONE_DIR = "Library/Application Support/Training"
+DEFAULT_VAULT = "~/Library/Application Support/Afterword/TrainingVault"
+KINDS = (("dictation", "dictations.jsonl"), ("outcome", "outcomes.jsonl"), ("typing", "typing.jsonl"))
+UUID_RE = re.compile(r"\A[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\Z")
+DAY_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
+DAY = 86400.0
+KEEP_PURGED = KEEP_PULLS = 90 * DAY
+# A WAV whose header still disagrees with its size this long after capture is broken, not mid-write.
+AUDIO_PENDING_GRACE = 3600.0
+
+
+class PullError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------------------------- helpers
+
+def is_uuid(x):
+    return isinstance(x, str) and bool(UUID_RE.match(x))
+
+
+def is_num(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def is_int(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def clamp_days(x):
+    return max(1, min(90, int(x)))
+
+
+def utc_day(ts):
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def day_start(name):
+    return float(calendar.timegm(time.strptime(name, "%Y-%m-%d")))
+
+
+def _mode(path):
+    try:
+        return os.lstat(path).st_mode
+    except OSError:
+        return None
+
+
+def is_file(path):
+    m = _mode(path)
+    return m is not None and stat.S_ISREG(m)
+
+
+def is_dir(path):
+    m = _mode(path)
+    return m is not None and stat.S_ISDIR(m)
+
+
+def read_bytes(path):
+    if not is_file(path):
+        return b""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        return f.read()
+
+
+def read_json(path):
+    try:
+        obj = json.loads(read_bytes(path).decode("utf-8"))
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def jsonl(data):
+    """[(raw line bytes incl. its newline, dict or None, newline-terminated)]."""
+    out, parts = [], data.split(b"\n")
+    for i, part in enumerate(parts):
+        last = i == len(parts) - 1
+        if last and not part:
+            break
+        try:
+            obj = json.loads(part.decode("utf-8"))
+        except ValueError:
+            obj = None
+        out.append((part if last else part + b"\n", obj if isinstance(obj, dict) else None, not last))
+    return out
+
+
+def dump_line(obj):
+    return (json.dumps(obj, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path, data):
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    fsync_dir(d)
+
+
+def append_lines(path, lines):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as f:
+        if f.seek(0, 2):
+            f.seek(-1, 2)
+            if f.read(1) != b"\n":  # a crash left half a line behind: cut it
+                f.seek(0)
+                f.truncate(f.read().rfind(b"\n") + 1)
+        f.seek(0, 2)
+        f.write(b"".join(lines))
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def rewrite_lines(path, keep):
+    if keep:
+        atomic_write(path, b"".join(keep))
+    else:
+        os.unlink(path)
+
+
+@contextlib.contextmanager
+def flocked(path):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def ensure_dir(root, *parts):
+    """Creates root/parts..., refusing any component that is a symlink or not a directory."""
+    path = root
+    for part in parts:
+        path = os.path.join(path, part)
+        if not is_dir(path):
+            if _mode(path) is not None:
+                raise PullError(f"refusing to write through non-directory or symlink {path}")
+            os.mkdir(path, 0o700)
+    return path
+
+
+def exclude_from_backup(path):
+    """Keeps the vault out of Time Machine: the sticky exclusion the app's `isExcludedFromBackup` sets."""
+    if sys.platform != "darwin" or os.environ.get("AFTERWORD_TRAINING_SKIP_TMUTIL"):
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(["/usr/bin/tmutil", "addexclusion", path], capture_output=True, timeout=15, check=False)
+
+
+def remove_path(path):
+    if is_dir(path):
+        shutil.rmtree(path)  # never follows symlinks inside
+    elif _mode(path) is not None:
+        os.unlink(path)  # a file or a symlink itself, never its target
+
+
+def list_days(root):
+    out = []
+    if is_dir(root):
+        for name in sorted(os.listdir(root)):
+            path = os.path.join(root, name)
+            if DAY_RE.match(name) and is_dir(path):
+                with contextlib.suppress(ValueError):
+                    out.append((name, day_start(name), path))
+    return out
+
+
+def tree_size(path):
+    total = 0
+    for dirpath, _, files in os.walk(path):
+        for f in files:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(dirpath, f)).st_size
+    return total
+
+
+def wav_state(path):
+    """'ok', 'bad' (not a WAV) or 'partial' (header and size disagree: probably still being written)."""
+    size = os.lstat(path).st_size
+    with open(path, "rb") as f:
+        head = f.read(12)
+        if len(head) < 12:
+            return "partial"
+        if head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+            return "bad"
+        if struct.unpack("<I", head[4:8])[0] + 8 == size:
+            return "ok"
+        pos = 12
+        while pos + 8 <= size:
+            f.seek(pos)
+            cid, csize = struct.unpack("<4sI", f.read(8))
+            if cid == b"data":
+                return "ok" if csize > 0 and pos + 8 + csize <= size else "partial"
+            pos += 8 + csize + (csize & 1)
+    return "partial"
+
+
+def valid_record(kind, o, now):
+    return (o is not None and o.get("schema") == f"afterword.training.{kind}" and o.get("v") == 1
+            and is_uuid(o.get("id")) and is_num(o.get("capturedAt")) and 0 < o["capturedAt"] <= now + DAY
+            and (kind == "outcome" or (is_int(o.get("generation")) and o["generation"] >= 0)))
+
+
+def generation_dropped(gen, at, current, alls):
+    # An `all` tombstone forgets its generation and older. A same-generation record survives only if it was
+    # captured after the tombstone, which is right whichever generation the phone stamps on the tombstone.
+    if gen < current:
+        return True
+    return any(gen < t["generation"] or (gen == t["generation"] and not (is_num(at) and at > t["at"]))
+               for t in alls)
+
+
+def parse_tombstones(data):
+    out = []
+    for _, o, term in jsonl(data):
+        if (term and o and o.get("schema") == "afterword.training.tombstone" and o.get("v") == 1
+                and is_int(o.get("generation")) and is_num(o.get("at"))):
+            if o.get("all") is True:
+                out.append({"all": True, "generation": o["generation"], "at": float(o["at"])})
+            elif is_uuid(o.get("id")):
+                out.append({"id": o["id"], "generation": o["generation"], "at": float(o["at"])})
+    return out
+
+
+def rewrite_records(dev_dir, decide):
+    """Rewrites a store's day files. decide(kind, obj, dropped dictation ids) -> None (keep), 'purge' or
+    'drop'. Junk and unterminated lines are dropped too. Removes dropped dictations' audio and derived files.
+    Returns [(kind, id, why)] for records with an id."""
+    out = []
+    for _, _, day in list_days(dev_dir):
+        dropped = set()
+        for kind, fname in KINDS:
+            path = os.path.join(day, fname)
+            if not is_file(path):
+                continue
+            keep, changed = [], False
+            for raw, o, term in jsonl(read_bytes(path)):
+                why = "drop" if o is None or not term else decide(kind, o, dropped)
+                if why is None:
+                    keep.append(raw)
+                    continue
+                changed = True
+                if o is not None and is_uuid(o.get("id")):
+                    out.append((kind, o["id"], why))
+                    if kind == "dictation":
+                        dropped.add(o["id"])
+            if changed:
+                rewrite_lines(path, keep)
+        remove_files_for(day, dropped)
+    return out
+
+
+def remove_files_for(day, ids):
+    """Removes these dictations' audio and derived files from a day folder."""
+    if not ids:
+        return
+    for rid in ids:
+        remove_path(os.path.join(day, "audio", f"{rid}.wav"))
+    derived = os.path.join(day, "derived")
+    if is_dir(derived):
+        for name in os.listdir(derived):
+            if any(name.startswith(rid) for rid in ids):
+                remove_path(os.path.join(derived, name))
+
+
+def remove_orphan_audio(day):
+    """Removes audio with no dictation line in its day (a pull cut short between the two)."""
+    audio = os.path.join(day, "audio")
+    if not is_dir(audio):
+        return
+    kept = {o.get("id") for _, o, term in jsonl(read_bytes(os.path.join(day, "dictations.jsonl"))) if term and o}
+    for name in os.listdir(audio):
+        if not (name.endswith(".wav") and name[:-4] in kept):
+            remove_path(os.path.join(audio, name))
+
+
+def store_generations(dev_dir):
+    gens = {}
+    for _, _, day in list_days(dev_dir):
+        for _, o, term in jsonl(read_bytes(os.path.join(day, "dictations.jsonl"))):
+            if term and o and is_uuid(o.get("id")) and is_int(o.get("generation")):
+                gens[o["id"]] = o["generation"]
+    return gens
+
+
+# ---------------------------------------------------------------------------------------------- vault
+
+class Vault:
+    def __init__(self, root):
+        self.root = os.path.abspath(os.path.expanduser(root))
+
+    def p(self, *parts):
+        return os.path.join(self.root, *parts)
+
+    def settings(self):
+        s = read_json(self.p("settings.json")) or {}
+        ret = clamp_days(s["retentionDays"]) if is_num(s.get("retentionDays")) else 21
+        cap = int(s["fixtureCap"]) if is_num(s.get("fixtureCap")) and s["fixtureCap"] >= 0 else 500
+        pb = float(s["purgeBefore"]) if is_num(s.get("purgeBefore")) else None
+        return ret, cap, pb
+
+    def floor(self, now, device_retention=None):
+        """(threshold, days): every record captured at or before the threshold is refused and deleted."""
+        ret, _, pb = self.settings()
+        if is_num(device_retention) and device_retention > 0:
+            ret = clamp_days(min(ret, device_retention))
+        return max(now - ret * DAY, pb if pb is not None else -math.inf), ret
+
+    def ledger(self):
+        ingested, purged = set(), set()
+        for _, o, term in jsonl(read_bytes(self.p("ledger.jsonl"))):
+            if not (term and o):
+                continue
+            dev, kind, rid = o.get("deviceID"), o.get("kind"), o.get("id")
+            if "purgedAt" in o:
+                purged.add((dev, rid))
+            elif "sha256" in o:
+                ingested.update({(dev, kind, rid), (dev, kind, rid, o["sha256"])})
+        return ingested, purged
+
+
+# ---------------------------------------------------------------------------------------------- devicectl
+
+class Devicectl:
+    def __init__(self, device, group, transfer_timeout=600):
+        self.device, self.group, self.transfer_timeout = device, group, transfer_timeout
+
+    def _run(self, args, timeout):
+        try:
+            return subprocess.run(["xcrun", "devicectl", *args], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise PullError(f"devicectl {' '.join(args[:3])} timed out after {timeout}s")
+
+    def _json(self, args, timeout=45):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "out.json")
+            r = self._run([*args, "--json-output", out], timeout)
+            obj = read_json(out) if r.returncode == 0 else None
+            return obj.get("result") if obj else None
+
+    def _domain(self):
+        return ["--device", self.device, "--domain-type", "appGroupDataContainer", "--domain-identifier", self.group]
+
+    def copy_from(self, rel, dest):
+        """Copies a phone folder to dest. False when the folder doesn't exist (confirmed by a listing)."""
+        t = self.transfer_timeout
+        r = self._run(["device", "copy", "from", *self._domain(), "--source", rel, "--destination", dest,
+                       "--timeout", str(t), "--quiet"], t + 60)
+        if r.returncode == 0 and is_dir(dest):
+            return True
+        parent, name = rel.rsplit("/", 1)
+        listing = self._json(["device", "info", "files", *self._domain(), "--subdirectory", parent,
+                              "--no-recurse", "--timeout", "30"])
+        if listing is not None and isinstance(listing.get("files"), list):
+            if all(f.get("name") != name for f in listing["files"]):
+                return False
+        raise PullError(f"devicectl copy from failed: {(r.stderr or r.stdout).strip()[-600:]}")
+
+    def copy_to(self, src, rel):
+        r = self._run(["device", "copy", "to", *self._domain(), "--source", src, "--destination", rel,
+                       "--timeout", "120", "--quiet"], 180)
+        if r.returncode != 0:
+            raise PullError(f"devicectl copy to failed: {(r.stderr or r.stdout).strip()[-600:]}")
+
+    def probe(self):
+        info = {"xcodeRunning": None, "transport": None, "locked": None, "unlockedSinceBoot": None,
+                "bootedAt": None, "unattended": os.environ.get("XPC_SERVICE_NAME") == LABEL}
+        with contextlib.suppress(Exception):
+            rc = subprocess.run(["pgrep", "-x", "Xcode"], capture_output=True, timeout=10).returncode
+            info["xcodeRunning"] = {0: True, 1: False}.get(rc)
+        with contextlib.suppress(Exception):
+            want = self.device.lower()
+            for d in (self._json(["list", "devices"]) or {}).get("devices", []):
+                conn = d.get("connectionProperties") or {}
+                names = [d.get("identifier"), (d.get("hardwareProperties") or {}).get("udid"),
+                         (d.get("deviceProperties") or {}).get("name"), *conn.get("potentialHostnames", [])]
+                if want in [str(n).lower() for n in names if n] and conn.get("transportType"):
+                    info["transport"] = conn["transportType"]
+                    break
+        with contextlib.suppress(Exception):
+            ls = self._json(["device", "info", "lockState", "--device", self.device, "--timeout", "20"]) or {}
+            if isinstance(ls.get("passcodeRequired"), bool):
+                info["locked"] = ls["passcodeRequired"]
+            if isinstance(ls.get("unlockedSinceBoot"), bool):
+                info["unlockedSinceBoot"] = ls["unlockedSinceBoot"]
+        with contextlib.suppress(Exception):
+            details = self._json(["device", "info", "details", "--device", self.device, "--timeout", "20"]) or {}
+            info["transport"] = info["transport"] or (details.get("connectionProperties") or {}).get("transportType")
+            info["bootedAt"] = find_boot_id(details)
+        return info
+
+
+def find_boot_id(obj):
+    """A boot time or boot session id anywhere in `devicectl device info details` (none as of Xcode 27)."""
+    skip = {"bootstate", "bootedfromsnapshot", "bootedsnapshotname"}
+    stack = [obj]
+    while stack:
+        o = stack.pop()
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+                elif "boot" in k.lower() and k.lower() not in skip and v not in (None, ""):
+                    return v
+        elif isinstance(o, list):
+            stack.extend(o)
+    return None
+
+
+# ---------------------------------------------------------------------------------------------- pull
+
+def new_record(device_arg, now):
+    return {"at": now, "ok": False, "error": None, "durationSec": None, "device": device_arg, "deviceID": None,
+            "noop": False, "ingested": {"dictation": 0, "outcome": 0, "typing": 0, "audio": 0},
+            "skipped": {"dictation": 0, "outcome": 0, "typing": 0}, "reasons": {}, "bytesCopied": 0,
+            "xcodeRunning": None, "transport": None, "locked": None, "unlockedSinceBoot": None,
+            "bootedAt": None, "unattended": False}
+
+
+def pull(vault, dev, device_arg, now=None, clock=time.time):
+    started = clock()
+    # Expiry is judged when the records are read, after the copy (a long transfer can cross it),
+    # unless a fixed time is given (tests).
+    refresh = (lambda: max(now, clock())) if now is None else (lambda: now)
+    now = started if now is None else now
+    rec = new_record(device_arg, now)
+    os.makedirs(vault.root, exist_ok=True)
+    exclude_from_backup(vault.root)
+    with flocked(vault.p(".lock")):
+        try:
+            with contextlib.suppress(Exception):
+                rec.update(dev.probe())
+            sweep_locked(vault, now)
+            pull_locked(vault, dev, now, rec, refresh)
+            rec["ok"] = True
+        except Exception as e:  # recorded as spike evidence, then reported by the exit code
+            rec["error"] = str(e) if isinstance(e, PullError) else f"{type(e).__name__}: {e}"
+        finally:
+            rec["durationSec"] = round(clock() - started, 3)
+            append_lines(vault.p("pulls.jsonl"), [dump_line(rec)])
+    return rec
+
+
+def pull_locked(vault, dev, now, rec, refresh=None):
+    staging = ensure_dir(vault.root, ".staging")
+    for leftover in os.listdir(staging):
+        remove_path(os.path.join(staging, leftover))
+    stage = tempfile.mkdtemp(dir=staging)
+    try:
+        src = os.path.join(stage, "Training")
+        if not dev.copy_from(PHONE_DIR, src):
+            rec["noop"] = True
+            return
+        if not is_dir(src):
+            raise PullError("the copied Training folder is not a directory")
+        if refresh is not None:
+            now = refresh()
+        rec["bytesCopied"] = tree_size(src)
+        raw_device = read_bytes(os.path.join(src, "device.json"))
+        device = read_json(os.path.join(src, "device.json"))
+        if not (device and device.get("schema") == "afterword.training.device" and is_uuid(device.get("deviceID"))
+                and is_int(device.get("generation")) and device["generation"] >= 0):
+            raise PullError("the phone's device.json is missing or invalid")
+        dev_id, gen_now = device["deviceID"], device["generation"]
+        rec["deviceID"] = dev_id
+        floor, _ = vault.floor(now, device.get("retentionDays"))
+        tombs = parse_tombstones(read_bytes(os.path.join(src, "tombstones.jsonl")))
+        dev_dir = ensure_dir(vault.root, "devices", dev_id)
+        with flocked(os.path.join(dev_dir, ".lock")):
+            known = (read_json(os.path.join(dev_dir, "device.json")) or {}).get("generation")
+            if is_int(known) and known > gen_now:  # fail closed: older-generation records could come back
+                raise PullError(f"the phone's generation went backwards ({known} -> {gen_now}); not ingesting")
+            purge_device(vault, dev_dir, dev_id, gen_now, tombs, now)
+            audio_ids = ingest(vault, src, dev_dir, dev_id, gen_now, tombs, floor, now, rec)
+            atomic_write(os.path.join(dev_dir, "device.json"), raw_device)
+            ret, _, pb = vault.settings()
+            receipt = {"schema": "afterword.training.receipt", "v": 1, "collectedAt": now, "deviceID": dev_id,
+                       "generation": gen_now, "audioIDs": audio_ids, "studioRetentionDays": ret,
+                       "purgeBefore": pb}
+            receipt_path = os.path.join(dev_dir, "collected.json")
+            atomic_write(receipt_path, json.dumps(receipt, sort_keys=True).encode("utf-8"))
+        dev.copy_to(receipt_path, PHONE_DIR + "/collected.json")
+        sweep_locked(vault, now)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def purge_device(vault, dev_dir, dev_id, gen_now, tombs, now):
+    tomb_ids = {t["id"] for t in tombs if "id" in t}
+    alls = [t for t in tombs if t.get("all")]
+    gens = store_generations(dev_dir)
+
+    def decide(kind, o, dropped):
+        rid = o.get("id")
+        if rid in tomb_ids or (kind == "outcome" and rid in dropped):
+            return "purge"
+        gen = gens.get(rid) if kind == "outcome" else o.get("generation")
+        if not is_int(gen):
+            return "drop"
+        return "purge" if generation_dropped(gen, o.get("capturedAt"), gen_now, alls) else None
+
+    _, purged = vault.ledger()
+    lines, kinds = [], {}
+    for kind, rid, why in rewrite_records(dev_dir, decide):
+        if why == "purge":
+            kinds.setdefault(rid, kind)
+    for _, _, day in list_days(dev_dir):  # audio copied by a pull cut short before its record
+        remove_files_for(day, tomb_ids)
+    for rid in tomb_ids:
+        kinds.setdefault(rid, "dictation")  # a later stale copy must be refused even if it never got here
+    for rid, kind in sorted(kinds.items()):
+        if (dev_id, rid) not in purged:
+            lines.append(dump_line({"deviceID": dev_id, "kind": kind, "id": rid, "purgedAt": now}))
+    if lines:
+        append_lines(vault.p("ledger.jsonl"), lines)
+
+
+def ingest(vault, src, dev_dir, dev_id, gen_now, tombs, floor, now, rec):
+    ingested, purged = vault.ledger()
+    tomb_ids = {t["id"] for t in tombs if "id" in t}
+    alls = [t for t in tombs if t.get("all")]
+    gens = store_generations(dev_dir)
+    seen, appends, ledger_lines, candidates = {}, {}, [], []
+
+    def note(reason):
+        rec["reasons"][reason] = rec["reasons"].get(reason, 0) + 1
+
+    for kind, fname in KINDS:
+        for _, _, day in list_days(src):
+            for raw, o, term in jsonl(read_bytes(os.path.join(day, fname))):
+                reason = "unterminated" if not term else None if valid_record(kind, o, now) else "invalid"
+                if reason is None:
+                    rid, at = o["id"], float(o["capturedAt"])
+                    staged_wav = os.path.join(day, "audio", f"{rid}.wav")
+                    if kind == "dictation" and is_file(staged_wav):
+                        candidates.append((rid, at, staged_wav))
+                    sha = hashlib.sha256(raw).hexdigest()
+                    # A dictation can gain a newer outcome line, so outcomes dedupe by content.
+                    key = (dev_id, kind, rid, sha) if kind == "outcome" else (dev_id, kind, rid)
+                    gen = gens.get(rid) if kind == "outcome" else o["generation"]
+                    if at <= floor:
+                        reason = "expired"
+                    elif rid in tomb_ids or (dev_id, rid) in purged:
+                        reason = "purged"
+                    elif gen is None:
+                        reason = "orphan"  # its dictation isn't in the vault (yet)
+                    elif generation_dropped(gen, at, gen_now, alls):
+                        reason = "generation"
+                    elif key in ingested:
+                        reason = "duplicate"
+                    audio = None
+                    if reason is None and kind == "dictation" and o.get("audioFile") is not None:
+                        if o["audioFile"] != f"audio/{rid}.wav":
+                            note("audioRejected")
+                        elif not is_file(staged_wav):
+                            if now - at < AUDIO_PENDING_GRACE:
+                                reason = "audioPending"  # copied mid-write; retried next pull, not ledgered
+                            else:
+                                note("audioMissing")
+                        else:
+                            state = wav_state(staged_wav)
+                            if state == "ok":
+                                audio = staged_wav
+                            elif state == "partial" and now - at < AUDIO_PENDING_GRACE:
+                                reason = "audioPending"  # retried next pull; not ledgered
+                            else:
+                                note("audioBad")
+                if reason:
+                    note(reason)
+                    if kind in rec["skipped"]:
+                        rec["skipped"][kind] += 1
+                    continue
+                vday = ensure_dir(dev_dir, utc_day(at))
+                if audio:
+                    copy_file(audio, ensure_dir(vday, "audio"), f"{rid}.wav")
+                    rec["ingested"]["audio"] += 1
+                path = os.path.join(vday, fname)
+                if path not in seen:
+                    seen[path] = {r for r, _, t in jsonl(read_bytes(path)) if t}
+                if raw not in seen[path]:  # already there after a crash between data and ledger writes
+                    appends.setdefault(path, []).append(raw)
+                    seen[path].add(raw)
+                ingested.add(key)
+                if kind == "dictation":
+                    gens[rid] = gen
+                ledger_lines.append(dump_line({"deviceID": dev_id, "kind": kind, "id": rid, "sha256": sha,
+                                               "capturedAt": at, "ingestedAt": now}))
+                rec["ingested"][kind] += 1
+    for path, lines in appends.items():
+        append_lines(path, lines)
+    if ledger_lines:
+        append_lines(vault.p("ledger.jsonl"), ledger_lines)
+    safe = set()
+    for rid, at, staged in candidates:
+        kept = os.path.join(dev_dir, utc_day(at), "audio", f"{rid}.wav")
+        if gens.get(rid) == gen_now and is_file(kept) and os.lstat(kept).st_size == os.lstat(staged).st_size:
+            safe.add(rid)
+    return sorted(safe)
+
+
+def copy_file(src, dst_dir, name):
+    fd, tmp = tempfile.mkstemp(dir=dst_dir, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+            shutil.copyfileobj(inp, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, os.path.join(dst_dir, name))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    fsync_dir(dst_dir)
+
+
+# ---------------------------------------------------------------------------------------------- sweep
+
+def sweep(vault, now=None):
+    now = time.time() if now is None else now
+    os.makedirs(vault.root, exist_ok=True)
+    exclude_from_backup(vault.root)
+    with flocked(vault.p(".lock")):
+        sweep_locked(vault, now)
+
+
+def sweep_locked(vault, now):
+    _, cap, _ = vault.settings()
+    vault_floor, _ = vault.floor(now)
+    floors = {}
+    devroot = vault.p("devices")
+    if is_dir(devroot):
+        for name in sorted(os.listdir(devroot)):
+            dev_dir = os.path.join(devroot, name)
+            if not (is_uuid(name) and is_dir(dev_dir)):
+                continue
+            floor, _ = vault.floor(now, (read_json(os.path.join(dev_dir, "device.json")) or {}).get("retentionDays"))
+            floors[name] = floor
+            with flocked(os.path.join(dev_dir, ".lock")):
+                for _, start, path in list_days(dev_dir):
+                    if start + DAY <= floor:
+                        shutil.rmtree(path)
+                rewrite_records(dev_dir, lambda kind, o, dropped, floor=floor: "drop" if (
+                    not is_num(o.get("capturedAt")) or o["capturedAt"] <= floor
+                    or (kind == "outcome" and o.get("id") in dropped)) else None)
+                for _, _, day in list_days(dev_dir):
+                    remove_orphan_audio(day)
+
+    def keep_ledger(o):
+        if is_num(o.get("purgedAt")):
+            return o["purgedAt"] > now - KEEP_PURGED
+        return is_num(o.get("capturedAt")) and o["capturedAt"] > floors.get(o.get("deviceID"), vault_floor)
+
+    filter_jsonl(vault.p("ledger.jsonl"), keep_ledger)
+    filter_jsonl(vault.p("pulls.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
+
+    reports = vault.p("reports")
+    if is_dir(reports):
+        for dirpath, dirs, files in os.walk(reports):
+            for f in files + [d for d in dirs if not is_dir(os.path.join(dirpath, d))]:
+                path = os.path.join(dirpath, f)
+                with contextlib.suppress(OSError):
+                    if os.lstat(path).st_mtime <= vault_floor:
+                        os.unlink(path)
+
+    fixtures_path = vault.p("fixtures", "fixtures.json")
+    fx = read_json(fixtures_path)
+    if fx is not None and isinstance(fx.get("fixtures"), list) and len(fx["fixtures"]) > cap:
+        items = [f for f in fx["fixtures"] if isinstance(f, dict)]
+        items.sort(key=lambda f: f.get("approvedAt") if is_num(f.get("approvedAt")) else -math.inf, reverse=True)
+        fx["fixtures"] = items[:cap]
+        atomic_write(fixtures_path, json.dumps(fx, sort_keys=True).encode("utf-8"))
+
+
+def filter_jsonl(path, keep):
+    if not is_file(path):
+        return
+    lines = jsonl(read_bytes(path))
+    kept = [raw for raw, o, term in lines if term and o and keep(o)]
+    if len(kept) != len(lines):
+        rewrite_lines(path, kept)
+
+
+# ---------------------------------------------------------------------------------------------- status
+
+def qualifies(p):
+    """A success that counts toward the spike: a real collection (the phone's folder was there and
+    read), unattended (launchd), Xcode closed, over the network."""
+    return (p.get("ok") is True and p.get("noop") is not True and is_uuid(p.get("deviceID"))
+            and p.get("unattended") is True and p.get("xcodeRunning") is False
+            and p.get("transport") not in (None, "wired"))
+
+
+def spike(pulls, days, now):
+    pulls = sorted((p for p in pulls if is_num(p.get("at"))), key=lambda p: p["at"])
+    window = [utc_day(now - i * DAY) for i in range(days - 1, -1, -1)]
+    rows = {d: {"attempts": 0, "ok": 0, "xcodeClosed": 0, "network": 0, "locked": 0, "qualifying": 0}
+            for d in window}
+    reboots, last_boot, pre_unlock = [], None, False
+    for p in pulls:
+        d, ok = utc_day(p["at"]), p.get("ok") is True
+        r = rows.get(d)
+        if r:
+            r["attempts"] += 1
+            if ok:
+                r["ok"] += 1
+                r["xcodeClosed"] += p.get("xcodeRunning") is False
+                r["network"] += p.get("transport") not in (None, "wired")
+                r["locked"] += p.get("locked") is True
+                r["qualifying"] += qualifies(p)
+        if p.get("unlockedSinceBoot") is False:
+            pre_unlock = True  # seen before its first unlock: the phone rebooted
+            continue
+        if ok:
+            boot = p.get("bootedAt")
+            changed = boot is not None and last_boot is not None and boot != last_boot
+            if changed or pre_unlock:
+                reboots.append({"at": p["at"], "from": last_boot, "to": boot, "inWindow": d in rows,
+                                "qualifying": qualifies(p), "via": "bootedAt" if changed else "unlockedSinceBoot"})
+            last_boot = boot if boot is not None else last_boot
+            pre_unlock = False
+    missing = [d for d in window if rows[d]["qualifying"] == 0]
+    locked_ok = any(qualifies(p) and p.get("locked") is True and utc_day(p["at"]) in rows for p in pulls)
+    reboot_ok = any(e["inWindow"] and e["qualifying"] for e in reboots)
+    first = utc_day(pulls[0]["at"]) if pulls else None
+    failed_days = [d for d in missing if first is not None and first <= d < window[-1]]
+    reasons = []
+    if failed_days:
+        reasons.append("no qualifying pull on " + ", ".join(failed_days))
+    if first is None or first > window[0]:
+        reasons.append(f"fewer than {days} days of pulls")
+    elif missing and not failed_days:
+        reasons.append("no qualifying pull yet today")
+    if not locked_ok:
+        reasons.append("no qualifying pull while locked")
+    if not reboot_ok:
+        reasons.append("no qualifying pull after a reboot")
+    verdict = "PASS" if not reasons else "FAIL" if failed_days else "INCOMPLETE"
+    return {"window": window, "rows": rows, "reboots": reboots, "verdict": verdict, "reasons": reasons}
+
+
+def status(vault, days, now=None, out=sys.stdout):
+    """Prints the spike for each phone pulled (by --device) and returns the best verdict."""
+    now = time.time() if now is None else now
+    pulls = [o for _, o, term in jsonl(read_bytes(vault.p("pulls.jsonl"))) if term and o]
+    by_device = {}
+    for p in pulls:
+        by_device.setdefault(str(p.get("device") or "?"), []).append(p)
+    cols = ["attempts", "ok", "xcodeClosed", "network", "locked", "qualifying"]
+    results = {}
+    for name in sorted(by_device) or ["(none)"]:
+        s = results[name] = spike(by_device.get(name, []), days, now)
+        print(f"Pulls from {name}, last {days} UTC days ({vault.root}):", file=out)
+        print("  day         " + "  ".join(f"{c:>11}" for c in cols), file=out)
+        for d in s["window"]:
+            print(f"  {d}  " + "  ".join(f"{s['rows'][d][c]:>11}" for c in cols), file=out)
+        print("  qualifying = collected (not a no-op) + unattended (launchd) + Xcode closed + network (not wired)",
+              file=out)
+        for e in s["reboots"]:
+            print(f"  reboot covered at {utc_iso(e['at'])} via {e['via']} ({e['from']} -> {e['to']})"
+                  f"{'' if e['qualifying'] else ' [not a qualifying pull]'}", file=out)
+        if not s["reboots"]:
+            print("  no reboot seen between successful pulls", file=out)
+        print(f"Spike ({name}): {s['verdict']}" + (f" ({'; '.join(s['reasons'])})" if s["reasons"] else ""),
+              file=out)
+    order = {"PASS": 0, "INCOMPLETE": 1, "FAIL": 2}
+    verdict = min((r["verdict"] for r in results.values()), key=order.get)
+    print(f"Spike: {verdict}", file=out)
+    devroot = vault.p("devices")
+    last = {}
+    for p in pulls:
+        if p.get("ok") is True and p.get("deviceID") and is_num(p.get("at")):
+            last[p["deviceID"]] = max(last.get(p["deviceID"], 0), p["at"])
+    print("Devices:", file=out)
+    for name in sorted(os.listdir(devroot)) if is_dir(devroot) else []:
+        if is_uuid(name) and is_dir(os.path.join(devroot, name)):
+            dj = read_json(os.path.join(devroot, name, "device.json")) or {}
+            size = tree_size(os.path.join(devroot, name)) / 1e6
+            when = utc_iso(last[name]) if name in last else "never"
+            print(f"  {name}  {str(dj.get('name') or '?'):<16} {size:9.1f} MB  last pull {when}", file=out)
+    return {"verdict": verdict, "devices": results}
+
+
+def utc_iso(ts):
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------------------------- agent & config
+
+def resolve_app_group(arg, repo=None):
+    if arg:
+        return arg
+    if os.environ.get("AFTERWORD_APP_GROUP"):
+        return os.environ["AFTERWORD_APP_GROUP"]
+    repo = repo or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    conf = {}
+    for name in ("Signing.xcconfig", "Signing.local.xcconfig"):
+        path = os.path.join(repo, "App", "Config", name)
+        for line in read_bytes(path).decode("utf-8", "replace").splitlines():
+            m = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line.split("//", 1)[0])
+            if m:
+                conf[m.group(1)] = m.group(2)
+    value = conf.get("AFTERWORD_APP_GROUP", "")
+    for _ in range(10):
+        value = re.sub(r"\$[({]([A-Za-z_][A-Za-z0-9_]*)[)}]", lambda m: conf.get(m.group(1), m.group(0)), value)
+    if not value or "$" in value:
+        raise SystemExit("Couldn't work out the App Group: pass --app-group or set AFTERWORD_APP_GROUP "
+                         f"(no usable App/Config/Signing.xcconfig under {repo}).")
+    return value
+
+
+def agent_plan(vault, device, group, interval, home=None):
+    home = home or os.path.expanduser("~")
+    script = vault.p("bin", "training-pull.py")
+    log = vault.p("logs", "agent.log")
+    plist = {"Label": LABEL, "ProgramArguments": ["/usr/bin/python3", "-I", script, "pull", "--device", device,
+                                                  "--app-group", group, "--vault", vault.root],
+             "StartInterval": int(interval), "RunAtLoad": True, "ProcessType": "Background",
+             "StandardOutPath": log, "StandardErrorPath": log}
+    plist_path = os.path.join(home, "Library", "LaunchAgents", f"{LABEL}.plist")
+    domain = f"gui/{os.getuid()}"
+    return {"script": script, "plist": plist, "plist_path": plist_path,
+            "bootout": ["launchctl", "bootout", f"{domain}/{LABEL}"],
+            "bootstrap": ["launchctl", "bootstrap", domain, plist_path]}
+
+
+def install_agent(vault, device, group, interval, dry_run, out=sys.stdout, home=None):
+    plan = agent_plan(vault, device, group, interval, home)
+    data = plistlib.dumps(plan["plist"])
+    if dry_run:
+        print(f"# would copy {os.path.abspath(__file__)} -> {plan['script']}", file=out)
+        print(f"# would write {plan['plist_path']}:\n{data.decode()}", file=out)
+        print("# would run: " + " ".join(plan["bootout"]) + " (failure ignored)", file=out)
+        print("# would run: " + " ".join(plan["bootstrap"]), file=out)
+        return plan
+    os.makedirs(vault.root, exist_ok=True)
+    bindir = ensure_dir(vault.root, "bin")
+    ensure_dir(vault.root, "logs")
+    if os.path.realpath(os.path.abspath(__file__)) != os.path.realpath(plan["script"]):
+        copy_file(os.path.abspath(__file__), bindir, "training-pull.py")
+        os.chmod(plan["script"], 0o755)
+    os.makedirs(os.path.dirname(plan["plist_path"]), exist_ok=True)
+    atomic_write(plan["plist_path"], data)
+    subprocess.run(plan["bootout"], capture_output=True)
+    r = subprocess.run(plan["bootstrap"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"launchctl bootstrap failed: {(r.stderr or r.stdout).strip()}")
+    print(f"Installed {LABEL}: pulls {device} every {interval}s; log {plan['plist']['StandardOutPath']}", file=out)
+    return plan
+
+
+def uninstall_agent(dry_run, out=sys.stdout, home=None):
+    plan = agent_plan(Vault(DEFAULT_VAULT), "-", "-", 3600, home)
+    if dry_run:
+        print("# would run: " + " ".join(plan["bootout"]) + f"\n# would remove {plan['plist_path']}", file=out)
+        return
+    subprocess.run(plan["bootout"], capture_output=True)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(plan["plist_path"])
+    print(f"Removed {LABEL} (the vault is untouched).", file=out)
+
+
+# ---------------------------------------------------------------------------------------------- self-test
+
+NOW = 1765560000.0  # 2025-12-12 17:20 UTC
+DEV = "11111111-2222-3333-4444-555555555555"
+
+
+def uid(n):
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+def make_wav(n=64):
+    data = bytes(n)
+    return b"RIFF" + struct.pack("<I", 36 + n) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 16000,
+                                                                           32000, 2, 16) + b"data" + struct.pack("<I", n) + data
+
+
+class FakeDevice:
+    def __init__(self, phone, info=None):
+        self.phone, self.info, self.fail = phone, info or {}, None
+
+    def copy_from(self, rel, dest):
+        if self.fail:
+            raise PullError(self.fail)
+        src = os.path.join(self.phone, rel)
+        if not os.path.isdir(src):
+            return False
+        shutil.copytree(src, dest)
+        return True
+
+    def copy_to(self, src, rel):
+        shutil.copyfile(src, os.path.join(self.phone, rel))
+
+    def probe(self):
+        return dict(self.info)
+
+
+class TrainingPullTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.vault = Vault(os.path.join(self.tmp.name, "vault"))
+        self.phone = os.path.join(self.tmp.name, "phone")
+        self.train = os.path.join(self.phone, PHONE_DIR)
+        os.makedirs(self.train)
+        self.dev = FakeDevice(self.phone)
+        self.device(generation=1)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    # phone fixtures
+    def device(self, generation=1, retention=21):
+        with open(os.path.join(self.train, "device.json"), "w") as f:
+            json.dump({"schema": "afterword.training.device", "v": 1, "deviceID": DEV, "platform": "ios",
+                       "generation": generation, "retentionDays": retention}, f)
+
+    def put(self, fname, obj, at, newline=True, day=None):
+        d = os.path.join(self.train, day or utc_day(at))
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, fname), "ab") as f:
+            f.write(json.dumps(obj).encode() + (b"\n" if newline else b""))
+
+    def dictation(self, n, at, gen=1, wav=b"ok", audio_file=None, newline=True):
+        rid = uid(n)
+        af = audio_file or (f"audio/{rid}.wav" if wav is not None else None)
+        self.put("dictations.jsonl", {"schema": "afterword.training.dictation", "v": 1, "id": rid,
+                                      "capturedAt": at, "generation": gen, "rawText": f"secret {n}",
+                                      "audioFile": af}, at, newline)
+        if wav is not None:
+            os.makedirs(os.path.join(self.train, utc_day(at), "audio"), exist_ok=True)
+            with open(os.path.join(self.train, utc_day(at), "audio", f"{rid}.wav"), "wb") as f:
+                f.write(make_wav() if wav == b"ok" else wav)
+        return rid
+
+    def outcome(self, n, at):
+        self.put("outcomes.jsonl", {"schema": "afterword.training.outcome", "v": 1, "id": uid(n),
+                                    "capturedAt": at, "outcome": "unchanged"}, at)
+
+    def typing(self, n, at, gen=1):
+        self.put("typing.jsonl", {"schema": "afterword.training.typing", "v": 1, "id": uid(n),
+                                  "capturedAt": at, "generation": gen, "kind": "decision"}, at)
+
+    def tomb(self, at, gen=1, n=None):
+        body = {"id": uid(n)} if n is not None else {"all": True}
+        with open(os.path.join(self.train, "tombstones.jsonl"), "a") as f:
+            f.write(json.dumps({"schema": "afterword.training.tombstone", "v": 1, "at": at,
+                                "generation": gen, **body}) + "\n")
+
+    def settings(self, **kw):
+        os.makedirs(self.vault.root, exist_ok=True)
+        with open(self.vault.p("settings.json"), "w") as f:
+            json.dump({"schema": "afterword.training.vault-settings", "v": 1, **kw}, f)
+
+    def pull(self, now=NOW):
+        rec = pull(self.vault, self.dev, "fake", now=now)
+        self.assertTrue(rec["ok"], rec["error"])
+        return rec
+
+    def ids(self, fname="dictations.jsonl"):
+        out = []
+        for _, _, day in list_days(self.vault.p("devices", DEV)):
+            out += [o["id"] for _, o, _ in jsonl(read_bytes(os.path.join(day, fname)))]
+        return sorted(out)
+
+    def receipt(self):
+        return read_json(os.path.join(self.train, "collected.json"))
+
+    # tests
+    def test_retention_cutoff_and_min_of_studio_and_device(self):
+        a, b = self.dictation(1, NOW - DAY), self.dictation(2, NOW - 25 * DAY)
+        self.pull()
+        self.assertEqual(self.ids(), [a])
+        self.device(retention=7)
+        c = self.dictation(3, NOW - 10 * DAY)
+        rec = self.pull()
+        self.assertNotIn(c, self.ids())
+        self.assertGreaterEqual(rec["reasons"]["expired"], 2)
+        self.device(retention=21)
+        self.settings(retentionDays=7)
+        self.pull()
+        self.assertEqual(self.ids(), [a])
+        self.assertEqual(self.receipt()["studioRetentionDays"], 7)
+        self.assertNotIn(b, self.ids())
+
+    def test_purge_before(self):
+        self.settings(purgeBefore=NOW - DAY)
+        old, new = self.dictation(1, NOW - 2 * DAY), self.dictation(2, NOW - 0.5 * DAY)
+        self.pull()
+        self.assertEqual(self.ids(), [new])
+        self.assertEqual(self.receipt()["purgeBefore"], NOW - DAY)
+        self.assertNotIn(old, self.receipt()["audioIDs"])
+
+    def test_tombstone_by_id_and_no_resurrection(self):
+        a, b = self.dictation(1, NOW - DAY), self.dictation(2, NOW - DAY)
+        self.outcome(1, NOW - DAY)
+        self.pull()
+        day = self.vault.p("devices", DEV, utc_day(NOW - DAY))
+        self.assertTrue(is_file(os.path.join(day, "audio", f"{a}.wav")))
+        self.tomb(NOW - 100, n=1)
+        self.pull()
+        self.assertEqual(self.ids(), [b])
+        self.assertEqual(self.ids("outcomes.jsonl"), [])
+        self.assertFalse(is_file(os.path.join(day, "audio", f"{a}.wav")))
+        ledger = read_bytes(self.vault.p("ledger.jsonl"))
+        self.assertIn(b"purgedAt", ledger)
+        self.assertNotIn(b"secret", ledger)
+        os.unlink(os.path.join(self.train, "tombstones.jsonl"))  # the phone's stale copy is still there
+        self.pull()
+        self.assertEqual(self.ids(), [b])
+
+    def test_generation_bump_and_all_tombstone(self):
+        a = self.dictation(1, NOW - 2 * DAY, gen=1)
+        self.outcome(1, NOW - 2 * DAY)
+        self.typing(2, NOW - 2 * DAY, gen=1)
+        self.pull()
+        self.assertEqual(self.ids(), [a])
+        self.device(generation=2)
+        self.tomb(NOW - DAY, gen=2)
+        b = self.dictation(3, NOW - 1.5 * DAY, gen=2)  # same generation, before the tombstone: forgotten
+        c = self.dictation(4, NOW - 0.5 * DAY, gen=2)
+        self.pull()
+        self.assertEqual(self.ids(), [c])
+        self.assertEqual(self.ids("outcomes.jsonl"), [])
+        self.assertEqual(self.ids("typing.jsonl"), [])
+        self.assertNotIn(b, self.receipt()["audioIDs"])
+        self.assertEqual(self.receipt()["generation"], 2)
+        self.device(generation=1)
+        self.assertIn("backwards", pull(self.vault, self.dev, "fake", now=NOW)["error"])
+        self.assertEqual(self.ids(), [c])
+
+    def test_ledger_dedupe_across_pulls(self):
+        self.dictation(1, NOW - DAY)
+        self.outcome(1, NOW - DAY)
+        self.typing(2, NOW - DAY)
+        first = self.pull()
+        second = self.pull()
+        self.assertEqual(first["ingested"], {"dictation": 1, "outcome": 1, "typing": 1, "audio": 1})
+        self.assertEqual(second["ingested"]["dictation"] + second["ingested"]["typing"], 0)
+        self.assertEqual(second["reasons"]["duplicate"], 3)
+        self.assertEqual(len(self.ids()), 1)
+
+    def test_truncated_wav_and_unterminated_lines(self):
+        fresh = self.dictation(1, NOW - 60, wav=make_wav()[:30])
+        stale = self.dictation(2, NOW - 2 * DAY, wav=make_wav()[:30])
+        self.typing(3, NOW - 60)
+        self.put("typing.jsonl", {"schema": "afterword.training.typing", "v": 1, "id": uid(4),
+                                  "capturedAt": NOW - 60, "generation": 1}, NOW - 60, newline=False)
+        rec = self.pull()
+        self.assertEqual(self.ids(), [stale])
+        self.assertEqual(self.ids("typing.jsonl"), [uid(3)])
+        self.assertEqual(rec["reasons"]["audioPending"], 1)
+        self.assertEqual(rec["reasons"]["unterminated"], 1)
+        self.assertEqual(self.receipt()["audioIDs"], [])
+        with open(os.path.join(self.train, utc_day(NOW - 60), "audio", f"{fresh}.wav"), "wb") as f:
+            f.write(make_wav())
+        with open(os.path.join(self.train, utc_day(NOW - 60), "typing.jsonl"), "ab") as f:
+            f.write(b"\n")
+        self.pull()
+        self.assertEqual(self.ids(), sorted([fresh, stale]))
+        self.assertEqual(self.receipt()["audioIDs"], [fresh])
+        self.assertEqual(len(self.ids("typing.jsonl")), 2)
+
+    def test_path_traversal_and_bad_ids(self):
+        rid = self.dictation(1, NOW - DAY, audio_file="../../../../evil.wav")
+        self.put("dictations.jsonl", {"schema": "afterword.training.dictation", "v": 1, "id": "../x",
+                                      "capturedAt": NOW - DAY, "generation": 1}, NOW - DAY)
+        rec = self.pull()
+        self.assertEqual(self.ids(), [rid])
+        self.assertEqual(rec["reasons"]["audioRejected"], 1)
+        self.assertEqual(rec["reasons"]["invalid"], 1)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "evil.wav")))
+        self.assertEqual(self.receipt()["audioIDs"], [])
+
+    def test_receipt_contents(self):
+        a = self.dictation(1, NOW - DAY)
+        self.dictation(2, NOW - DAY, wav=None)
+        self.pull()
+        r = self.receipt()
+        self.assertEqual({k: r[k] for k in ("schema", "v", "deviceID", "generation", "audioIDs",
+                                            "studioRetentionDays", "purgeBefore", "collectedAt")},
+                         {"schema": "afterword.training.receipt", "v": 1, "deviceID": DEV, "generation": 1,
+                          "audioIDs": [a], "studioRetentionDays": 21, "purgeBefore": None, "collectedAt": NOW})
+        self.assertTrue(is_file(self.vault.p("devices", DEV, "device.json")))
+        self.assertEqual(os.listdir(self.vault.p(".staging")), [])
+
+    def test_missing_folder_and_failure_are_logged(self):
+        shutil.rmtree(self.train)
+        rec = self.pull()
+        self.assertTrue(rec["noop"])
+        self.dev.fail = "boom"
+        rec = pull(self.vault, self.dev, "fake", now=NOW)
+        self.assertFalse(rec["ok"])
+        lines = [o for _, o, _ in jsonl(read_bytes(self.vault.p("pulls.jsonl")))]
+        self.assertEqual([p["ok"] for p in lines], [True, False])
+        self.assertEqual(lines[1]["error"], "boom")
+
+    def test_sweep_days_straddling_ledger_reports_pulls(self):
+        mac = uid(999)
+        os.makedirs(self.vault.root)
+        root = ensure_dir(self.vault.root, "devices", mac)
+        old_day = ensure_dir(root, utc_day(NOW - 30 * DAY))
+        with open(os.path.join(old_day, "dictations.jsonl"), "w") as f:
+            f.write("{}\n")
+        floor = NOW - 21 * DAY
+        straddle = ensure_dir(root, utc_day(floor))
+        expired, kept = floor - 1, floor + 1  # NOW is 17:20 UTC, so both fall on the floor's day
+        lines = [{"id": uid(1), "capturedAt": expired, "generation": 0},
+                 {"id": uid(2), "capturedAt": kept, "generation": 0}]
+        with open(os.path.join(straddle, "dictations.jsonl"), "w") as f:
+            f.write("".join(json.dumps(o) + "\n" for o in lines))
+        with open(os.path.join(straddle, "outcomes.jsonl"), "w") as f:
+            f.write(json.dumps({"id": uid(1), "capturedAt": expired}) + "\n")
+        for sub, name in (("audio", f"{uid(1)}.wav"), ("audio", f"{uid(2)}.wav"), ("derived", f"{uid(1)}.json")):
+            ensure_dir(straddle, sub)
+            open(os.path.join(straddle, sub, name), "wb").close()
+        with open(self.vault.p("ledger.jsonl"), "w") as f:
+            for o in ({"deviceID": mac, "kind": "dictation", "id": uid(1), "sha256": "x", "capturedAt": expired},
+                      {"deviceID": mac, "kind": "dictation", "id": uid(2), "sha256": "y", "capturedAt": kept},
+                      {"deviceID": mac, "kind": "dictation", "id": uid(3), "purgedAt": NOW - 100 * DAY},
+                      {"deviceID": mac, "kind": "dictation", "id": uid(4), "purgedAt": NOW - 10 * DAY}):
+                f.write(json.dumps(o) + "\n")
+        with open(self.vault.p("pulls.jsonl"), "w") as f:
+            f.write(json.dumps({"at": NOW - 100 * DAY}) + "\n" + json.dumps({"at": NOW - DAY}) + "\n")
+        report = os.path.join(ensure_dir(self.vault.root, "reports"), "week.md")
+        open(report, "w").close()
+        os.utime(report, (NOW - 30 * DAY, NOW - 30 * DAY))
+        sweep(self.vault, now=NOW)
+        self.assertFalse(os.path.exists(old_day))
+        left = [o["id"] for _, o, _ in jsonl(read_bytes(os.path.join(straddle, "dictations.jsonl")))]
+        self.assertEqual(left, [uid(2)])
+        self.assertFalse(os.path.exists(os.path.join(straddle, "outcomes.jsonl")))
+        self.assertEqual(sorted(os.listdir(os.path.join(straddle, "audio"))), [f"{uid(2)}.wav"])
+        self.assertEqual(os.listdir(os.path.join(straddle, "derived")), [])
+        ledger = [o["id"] for _, o, _ in jsonl(read_bytes(self.vault.p("ledger.jsonl")))]
+        self.assertEqual(ledger, [uid(2), uid(4)])
+        self.assertEqual(len(jsonl(read_bytes(self.vault.p("pulls.jsonl")))), 1)
+        self.assertFalse(os.path.exists(report))
+
+    def test_fixture_cap(self):
+        os.makedirs(self.vault.root)
+        path = os.path.join(ensure_dir(self.vault.root, "fixtures"), "fixtures.json")
+        for cap, expect in ((None, 500), (0, 0)):
+            fixtures = [{"id": uid(i), "approvedAt": NOW - i, "expectedText": "x"} for i in range(600)]
+            with open(path, "w") as f:
+                json.dump({"schema": "afterword.training.fixtures", "v": 1, "fixtures": fixtures}, f)
+            if cap is not None:
+                self.settings(fixtureCap=cap)
+            sweep(self.vault, now=NOW)
+            kept = read_json(path)["fixtures"]
+            self.assertEqual(len(kept), expect)
+            if kept:
+                self.assertEqual(kept[0]["id"], uid(0))
+                self.assertEqual(kept[-1]["id"], uid(499))
+
+    def test_spike_verdict(self):
+        base = {"ok": True, "unattended": True, "xcodeRunning": False, "transport": "localNetwork",
+                "locked": False, "unlockedSinceBoot": True, "bootedAt": None, "device": "iPhone",
+                "deviceID": DEV, "noop": False}
+        good = [dict(base, at=NOW - i * DAY) for i in range(5)]
+        self.assertEqual(spike(good, 5, NOW)["verdict"], "INCOMPLETE")  # no locked or reboot evidence
+        good[1]["locked"] = True
+        good.insert(3, dict(base, at=NOW - 2.5 * DAY, ok=False, unlockedSinceBoot=False))
+        s = spike(good, 5, NOW)
+        self.assertEqual(s["verdict"], "PASS", s["reasons"])
+        self.assertEqual(s["reboots"][0]["via"], "unlockedSinceBoot")
+        wired = [dict(p, transport="wired") if abs(p["at"] - (NOW - 3 * DAY)) < 1 else p for p in good]
+        self.assertEqual(spike(wired, 5, NOW)["verdict"], "FAIL")
+        self.assertEqual(spike(good[:2], 5, NOW)["verdict"], "INCOMPLETE")
+        boots = [dict(base, at=NOW - 1000, bootedAt="a"), dict(base, at=NOW - 10, bootedAt="b")]
+        self.assertEqual(spike(boots, 5, NOW)["reboots"][0]["via"], "bootedAt")
+        buf = io.StringIO()
+        os.makedirs(self.vault.root)
+        with open(self.vault.p("pulls.jsonl"), "w") as f:
+            f.write("".join(json.dumps(p) + "\n" for p in good))
+        self.assertEqual(status(self.vault, 5, NOW, out=buf)["verdict"], "PASS")
+        self.assertIn("Spike: PASS", buf.getvalue())
+
+    def test_spike_needs_real_collections_from_one_phone(self):
+        base = {"ok": True, "unattended": True, "xcodeRunning": False, "transport": "localNetwork",
+                "locked": True, "unlockedSinceBoot": True, "bootedAt": None, "device": "A", "deviceID": DEV,
+                "noop": False}
+        noops = [dict(base, at=NOW - i * DAY, noop=True, deviceID=None) for i in range(5)]
+        noops.insert(3, dict(base, at=NOW - 2.5 * DAY, ok=False, unlockedSinceBoot=False))
+        self.assertEqual(spike(noops, 5, NOW)["verdict"], "FAIL")  # a missing folder collects nothing
+        a = [dict(base, at=NOW - i * DAY) for i in range(5)]
+        b = [dict(base, at=NOW - 2.5 * DAY, ok=False, unlockedSinceBoot=False, device="B", deviceID=None),
+             dict(base, at=NOW - 2.4 * DAY, device="B", deviceID=uid(77))]
+        os.makedirs(self.vault.root)
+        with open(self.vault.p("pulls.jsonl"), "w") as f:
+            f.write("".join(json.dumps(p) + "\n" for p in a + b))
+        result = status(self.vault, 5, NOW, out=io.StringIO())
+        self.assertEqual(result["devices"]["A"]["verdict"], "INCOMPLETE")  # B's reboot isn't A's
+        self.assertNotEqual(result["verdict"], "PASS")
+
+    def test_interrupted_ingest_leaves_no_audio_behind(self):
+        a = self.dictation(1, NOW - DAY)
+        day = self.vault.p("devices", DEV, utc_day(NOW - DAY))
+        os.makedirs(os.path.join(day, "audio"))
+        with open(os.path.join(day, "audio", f"{a}.wav"), "wb") as f:  # copied, then the pull died
+            f.write(make_wav())
+        self.tomb(NOW - 100, n=1)
+        self.pull()
+        self.assertFalse(is_file(os.path.join(day, "audio", f"{a}.wav")))
+        orphan = os.path.join(day, "audio", f"{uid(5)}.wav")
+        with open(orphan, "wb") as f:
+            f.write(make_wav())
+        sweep(self.vault, now=NOW)
+        self.assertFalse(is_file(orphan))
+
+    def test_fresh_dictation_waits_for_its_audio(self):
+        a = self.dictation(1, NOW - 60)
+        wav = os.path.join(self.train, utc_day(NOW - 60), "audio", f"{a}.wav")
+        held = wav + ".held"
+        os.rename(wav, held)  # copied while the keyboard was between the move and the line
+        rec = self.pull()
+        self.assertEqual(rec["reasons"].get("audioPending"), 1)
+        self.assertEqual(self.ids(), [])
+        os.rename(held, wav)
+        self.pull()
+        self.assertEqual(self.ids(), [a])
+        self.assertIn(a, self.receipt()["audioIDs"])
+
+    def test_agent_plist_dry_run_and_app_group(self):
+        buf, home = io.StringIO(), os.path.join(self.tmp.name, "home")
+        plan = install_agent(self.vault, "iPhone", "group.x", 3600, dry_run=True, out=buf, home=home)
+        self.assertEqual(plan["plist"]["ProgramArguments"],
+                         ["/usr/bin/python3", "-I", self.vault.p("bin", "training-pull.py"), "pull", "--device",
+                          "iPhone", "--app-group", "group.x", "--vault", self.vault.root])
+        self.assertEqual(plan["plist"]["StandardOutPath"], self.vault.p("logs", "agent.log"))
+        self.assertTrue(plan["plist"]["RunAtLoad"])
+        self.assertIn("<key>StartInterval</key>", buf.getvalue())
+        self.assertFalse(os.path.exists(home) or os.path.exists(self.vault.root))
+        repo = os.path.join(self.tmp.name, "repo")
+        os.makedirs(os.path.join(repo, "App", "Config"))
+        with open(os.path.join(repo, "App", "Config", "Signing.xcconfig"), "w") as f:
+            f.write("AFTERWORD_BUNDLE_ID = com.a.b\nAFTERWORD_APP_GROUP = group.$(AFTERWORD_BUNDLE_ID)\n")
+        old = os.environ.pop("AFTERWORD_APP_GROUP", None)
+        try:
+            self.assertEqual(resolve_app_group(None, repo), "group.com.a.b")
+            with open(os.path.join(repo, "App", "Config", "Signing.local.xcconfig"), "w") as f:
+                f.write("AFTERWORD_BUNDLE_ID = com.me.c // mine\n")
+            self.assertEqual(resolve_app_group(None, repo), "group.com.me.c")
+            with self.assertRaises(SystemExit):
+                resolve_app_group(None, os.path.join(self.tmp.name, "nowhere"))
+        finally:
+            if old is not None:
+                os.environ["AFTERWORD_APP_GROUP"] = old
+
+
+def self_test():
+    os.environ["AFTERWORD_TRAINING_SKIP_TMUTIL"] = "1"  # temporary folders need no Time Machine exclusion
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TrainingPullTests)
+    return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+
+
+# ---------------------------------------------------------------------------------------------- CLI
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="training-pull.py", description="Pull Afterword Training Capture data "
+                                 "from an iPhone into the Mac Studio vault (docs/TRAINING_CAPTURE.md).")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--vault", help=f"vault folder (default: $AFTERWORD_TRAINING_VAULT or {DEFAULT_VAULT})")
+    sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
+    sub.required = True
+    p = sub.add_parser("pull", parents=[common], help="copy the phone's Training folder into the vault")
+    p.add_argument("--device", required=True, help="devicectl identifier, UDID or name")
+    p.add_argument("--app-group", help="App Group (default: $AFTERWORD_APP_GROUP, then the repo's xcconfigs)")
+    p.add_argument("--transfer-timeout", type=int, default=600, help="devicectl copy timeout in seconds")
+    sub.add_parser("sweep", parents=[common], help="delete everything past retention now")
+    s = sub.add_parser("status", parents=[common], help="show pulls, spike verdict and vault size")
+    s.add_argument("--days", type=int, default=5, help="spike window in UTC days (default 5)")
+    i = sub.add_parser("install-agent", parents=[common], help="install the hourly LaunchAgent")
+    i.add_argument("--device", required=True, help="devicectl identifier, UDID or name")
+    i.add_argument("--interval", type=int, default=3600, help="seconds between pulls (default 3600)")
+    i.add_argument("--app-group", help="App Group (default: $AFTERWORD_APP_GROUP, then the repo's xcconfigs)")
+    i.add_argument("--dry-run", action="store_true", help="print the plist and commands; change nothing")
+    u = sub.add_parser("uninstall-agent", help="remove the LaunchAgent (keeps the vault)")
+    u.add_argument("--dry-run", action="store_true", help="print the commands; change nothing")
+    sub.add_parser("self-test", help="run the offline unit tests")
+    args = ap.parse_args(argv)
+
+    if args.cmd == "self-test":
+        return self_test()
+    if args.cmd == "uninstall-agent":
+        uninstall_agent(args.dry_run)
+        return 0
+    vault = Vault(args.vault or os.environ.get("AFTERWORD_TRAINING_VAULT") or DEFAULT_VAULT)
+    if args.cmd == "pull":
+        dev = Devicectl(args.device, resolve_app_group(args.app_group), args.transfer_timeout)
+        rec = pull(vault, dev, args.device)
+        print(json.dumps(rec, sort_keys=True), flush=True)
+        return 0 if rec["ok"] else 1
+    if args.cmd == "sweep":
+        sweep(vault)
+        return 0
+    if args.cmd == "status":
+        status(vault, max(1, args.days))
+        return 0
+    if args.interval < 60:
+        raise SystemExit("--interval must be at least 60 seconds")
+    install_agent(vault, args.device, resolve_app_group(args.app_group), args.interval, args.dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

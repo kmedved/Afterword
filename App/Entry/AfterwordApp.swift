@@ -105,6 +105,7 @@ final class AfterwordAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         AfterwordStore.shared.startServices()
+        TrainingCaptureLaunch.run()
         if !DemoSeedService.shouldSeedOnLaunch {
             application.registerForRemoteNotifications()
         }
@@ -134,6 +135,7 @@ final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         AfterwordStore.shared.startServices()
+        TrainingCaptureLaunch.run()
         if !DemoSeedService.shouldSeedOnLaunch {
             NSApplication.shared.registerForRemoteNotifications()
         }

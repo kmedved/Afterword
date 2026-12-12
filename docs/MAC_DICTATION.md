@@ -10,6 +10,10 @@ Hex, and Superwhisper ([V2_DICTATION_ROADMAP.md](V2_DICTATION_ROADMAP.md)).
 
 - **Dictation audio is ephemeral.** It lives in memory only: never written to disk, never in the
   recordings library, never in CloudKit. The history is local, text-only, and pruned.
+  *Personal-build exception:* with Settings › Dictation › Training turned on (owner builds only,
+  compiled out of every distributed build), push-to-talk dictations are kept in the local
+  `TrainingVault` for the chosen window (default 21 days) and then deleted
+  ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)).
 - **No silent engine fallback.** An explicitly chosen engine whose model isn't installed is an
   error in the HUD, never a different engine. The dictation model store never downloads and never
   deletes; Settings → Transcription manages models, and Remove unloads dictation's copy first.

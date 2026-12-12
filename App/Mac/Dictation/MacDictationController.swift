@@ -240,6 +240,8 @@ final class MacDictationController: ObservableObject {
             preferences: preferences,
             configuredProviders: configuredCloudProviders
         )
+        // Opt-in diagnostics past their 7 days are deleted at launch, whether or not they're still on.
+        diagnostics.enforceExpiry()
         self.diagnosticSummary = diagnostics.summary()
         mirrorSharedSpeechVocabulary()
     }
@@ -1061,7 +1063,11 @@ final class MacDictationController: ObservableObject {
         }
 
         generation &+= 1
-        let captureDiagSamples = diagnostics.isActive
+        var captureDiagSamples = diagnostics.isActive
+        #if AFTERWORD_OWNER_BUILD
+        // Training Capture keeps the samples too (its privacy checks run at the end).
+        captureDiagSamples = captureDiagSamples || MacTrainingCapture.shared.isCapturing
+        #endif
         let dictation = Dictation(
             generation: generation,
             epoch: ownershipEpoch,
@@ -1492,6 +1498,29 @@ final class MacDictationController: ObservableObject {
         let isPrivacyBlocked = releaseTarget.isSecure
             || (keyDownTarget.isSecure && sameTarget)
             || DictationPrivacyDenyList.isDenied(bundleID: targetBundleID, extraDenied: prefs.deniedCloudBundleIDs)
+        #if AFTERWORD_OWNER_BUILD
+        // Training Capture: only a dictation that went in, into the same non-secure target it
+        // started in, outside the privacy deny list.
+        if MacTrainingCapture.shared.isCapturing, !isPrivacyBlocked, sameTarget, !keyDownTarget.isSecure,
+           insertion != .notInserted {
+            var kept = TrainingDictationRecord(capturedAt: entry.createdAt.timeIntervalSince1970, source: .macPushToTalk, rawText: raw)
+            kept.selectedEngine = prefs.engine.rawValue
+            kept.actualEngine = transcription.engineID
+            kept.style = output.style.rawValue
+            kept.audioSeconds = Double(transcription.audioDurationMs) / 1_000
+            kept.sampleRate = 16_000
+            kept.formattedText = output.formattedText
+            kept.cleanedText = output.cleanedText
+            kept.insertedText = output.insertionText
+            kept.cleanupStatus = output.cleanup.rawValue
+            kept.cleanupMs = output.cleanupMs
+            kept.delivery = insertion.rawValue
+            kept.appBundleID = releaseTarget.appBundleID
+            kept.totalMs = timings.releaseToInsertMs
+            kept.levels = MacDictationDiagnosticCapture.trainingLevels(diagSamples)
+            MacTrainingCapture.shared.keep(kept, samples: diagSamples)
+        }
+        #endif
         if diagnostics.isActive, !isPrivacyBlocked {
             let diagnosticsStore = diagnostics
             let recordID = UUID().uuidString
@@ -2429,10 +2458,19 @@ final class MacDictationDiagnosticCapture: @unchecked Sendable {
 
     var isActive: Bool {
         guard defaults.bool(forKey: Key.enabled) else { return false }
+        return !enforceExpiry()
+    }
+
+    /// Past the 7-day expiry (whether or not capture is still on), turns capture off and deletes
+    /// every file it kept. Called at launch and whenever capture is checked. Returns whether it expired.
+    @discardableResult
+    func enforceExpiry(now: Date = Date()) -> Bool {
         let expires = defaults.double(forKey: Key.expiresAt)
-        if expires > 0, Date().timeIntervalSince1970 > expires {
-            defaults.set(false, forKey: Key.enabled)
-            return false
+        guard expires > 0, now.timeIntervalSince1970 > expires else { return false }
+        defaults.set(false, forKey: Key.enabled)
+        defaults.removeObject(forKey: Key.expiresAt)
+        queue.async { [rootDirectory] in
+            try? FileManager.default.removeItem(at: rootDirectory)
         }
         return true
     }
@@ -2613,6 +2651,15 @@ final class MacDictationDiagnosticCapture: @unchecked Sendable {
         )
     }
 
+    #if AFTERWORD_OWNER_BUILD
+    /// Training Capture's loudness for a kept dictation.
+    static func trainingLevels(_ samples: [Float]) -> TrainingAudioLevels? {
+        measureLevels(samples).map {
+            TrainingAudioLevels(peakDBFS: $0.peakDBFS, rmsDBFS: $0.rmsDBFS, activeP90DBFS: $0.activeP90DBFS, noiseFloorDBFS: $0.noiseFloorDBFS)
+        }
+    }
+    #endif
+
     private static func dBFS(_ amplitude: Double) -> Double {
         guard amplitude.isFinite, amplitude > 1e-6 else { return -120 }
         return max(-120, 20 * log10(amplitude))
@@ -2620,7 +2667,7 @@ final class MacDictationDiagnosticCapture: @unchecked Sendable {
 
     private static func round2(_ v: Double) -> Double { (v * 100).rounded() / 100 }
 
-    private static func writeInt16WAV(samples: [Float], sampleRate: Int, to url: URL) -> Bool {
+    static func writeInt16WAV(samples: [Float], sampleRate: Int, to url: URL) -> Bool {
         let dataBytes = UInt32(samples.count * 2)
         var data = Data(capacity: 44 + Int(dataBytes))
         func appendLE<T: FixedWidthInteger>(_ v: T) {

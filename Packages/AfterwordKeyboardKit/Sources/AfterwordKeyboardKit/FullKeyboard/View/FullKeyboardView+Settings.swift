@@ -218,9 +218,8 @@ extension FullKeyboardView {
     }
 
     func syncDiagnosticLogging() {
-        let enabled = KeyboardDiagnosticCapture.shared.isActive
-            && KeyboardDiagnosticCapture.allowsTypingCapture(field: engine.field, target: engine.target)
-        let desired: TypingLogger? = enabled ? .shared : nil
+        let allowed = KeyboardDiagnosticCapture.allowsTypingCapture(field: engine.field, target: engine.target)
+        let desired = TypingLogger.shared.configured(forAllowedField: allowed)
         if engine.typingLog !== desired {
             engine.typingLog = desired
             if desired != nil {

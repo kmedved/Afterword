@@ -115,8 +115,8 @@
 
 ## Invariants for v2
 
-- **Dictation is ephemeral:** dictation audio is never written to disk, never enters the recordings library, and never uploads to CloudKit. Local text history is text-only and local unless the user opts in to syncing it.
-- **Audio never leaves the device**, including when cloud cleanup is on.
+- **Dictation is ephemeral:** dictation audio is never written to disk, never enters the recordings library, and never uploads to CloudKit. Local text history is text-only and local unless the user opts in to syncing it. *Personal-build exception:* owner builds can opt in to Training Capture, which keeps the owner's own dictations for a configurable window (default 21 days) for the Mac Studio to collect over `devicectl`; it is compiled out of every distributed build ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)).
+- **Audio never leaves the device**, including when cloud cleanup is on (the personal-build Training Capture pull to the owner's own Mac is the one exception).
 - **Small metadata only** in CloudKit (dictionary, modes, optional history); nothing that triggers iPhone audio downloads (Invariant #3).
 - **No silent engine fallback** (Invariant #5) applies to speech engines. Cleanup is different by design: if the cloud tier fails, the on-device result is inserted and the HUD says so.
 - **Watch stays thin:** no dictation or heavy ML dependencies on watchOS.
