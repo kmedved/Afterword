@@ -600,6 +600,15 @@ The owner asked to pull training data daily and use it ("This is high value to i
 - **Expiry covers derived data:** re-transcriptions and attributions are written beside their dictation under its store lock only while it is kept and inside its window; reports carry their sources and are deleted when the first expires or is forgotten; only per-day counts (`trends.jsonl`) outlive the window. Test cases leave it only through an explicit, text-only `promote`.
 - **Distribution isolation, checked automatically:** `verify-all.sh` now also builds `AfterwordCore` with and without `AFTERWORD_DISTRIBUTION` and requires the Training Capture symbols in one and none in the other; `release-archive.sh`'s marker list adds the Phase 2 types and the `--training-nightly` flag.
 
+### 18. Training Capture On by Default in Personal Builds (DEC-13, 2026-12-12)
+
+The owner asked to drop the opt-in step: "just default these to on". This replaces §16's per-device one-time consent sheet. It applies only to personal (`AFTERWORD_OWNER_BUILD`) builds, which only the owner's own devices run.
+
+- **Enrolled when never set:** `TrainingStore.enrollByDefault` enrols a device that has no `device.json` (enrolled, not paused, typing included, `consentedAt` = that moment). The default window (21 days) and test-case cap (500) are unchanged. It runs at iPhone app launch, when the keyboard opens before the app ever has, and at Mac app launch for the Mac's own push-to-talk capture. The headless `--training-nightly` run never enrols.
+- **The owner's choice sticks:** a `device.json` that exists is never changed, whether enrolled, turned off or paused, and even if unreadable. Delete Everything and Forget already keep enrollment, so turning capture off or pausing it survives them and every later launch. Per-dictation "leave this one out" (the keyboard's tray) and the privacy checks are unchanged.
+- **No consent sheet:** both Settings toggles now turn capture on and off directly, and both footers say it is on by default.
+- **Unchanged:** distribution builds compile none of it and still wipe leftovers at launch (checked by `verify-all.sh` and `release-archive.sh`). The keyboard's Labs switches stay off by default.
+
 ---
 
 ## Spike 0 Decision Gates & Fallbacks

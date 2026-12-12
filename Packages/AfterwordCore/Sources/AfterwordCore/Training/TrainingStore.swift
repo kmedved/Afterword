@@ -72,6 +72,26 @@ public final class TrainingStore: @unchecked Sendable {
         }
     }
 
+    /// Personal builds capture by default (`docs/DECISIONS.md` §18): a device that has never had a
+    /// `device.json` is enrolled, capturing, with `initial`'s settings. One that has, enrolled or
+    /// not, paused or not, even unreadable, is left exactly as the owner set it, so turning capture
+    /// off or pausing it sticks. Returns the device as it now stands (nil if unreadable or unwritable).
+    @discardableResult
+    public func enrollByDefault(_ initial: @autoclosure () -> TrainingDeviceInfo, now: Date = Date()) -> TrainingDeviceInfo? {
+        withLock(orElse: nil, creating: true) {
+            guard !fileManager.fileExists(atPath: root.appendingPathComponent(Self.deviceFileName).path) else {
+                return readDevice()
+            }
+            var info = initial()
+            info.enrolled = true
+            info.paused = false
+            info.consentedAt = info.consentedAt ?? now.timeIntervalSince1970
+            info.retentionDays = TrainingCapture.clampedRetentionDays(info.retentionDays)
+            info.updatedAt = now.timeIntervalSince1970
+            return writeDevice(info) ? info : nil
+        }
+    }
+
     /// Studio's receipt, if it has collected from this device.
     public func receipt() -> TrainingCollectionReceipt? {
         withLock(orElse: nil) { readReceipt() }

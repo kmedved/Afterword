@@ -43,6 +43,7 @@ final class MacTrainingCapture: ObservableObject {
     /// At launch: expires the vault now, then every hour.
     func start() {
         guard sweepTimer == nil else { return }
+        enrollByDefault()
         sweep()
         let timer = Timer(timeInterval: Self.sweepInterval, repeats: true) { _ in
             MainActor.assumeIsolated { MacTrainingCapture.shared.sweep() }
@@ -85,6 +86,19 @@ final class MacTrainingCapture: ObservableObject {
                 $0.consentedAt = $0.consentedAt ?? Date().timeIntervalSince1970
             }
         }
+    }
+
+    /// On by default in personal builds, for a Mac that has never had it set; never over the
+    /// owner's off or pause (`docs/DECISIONS.md` §18).
+    private func enrollByDefault() {
+        let vault = vault
+        let store = vault.localStore()
+        store.enrollByDefault(TrainingDeviceInfo(
+            platform: "macos",
+            name: Host.current().localizedName ?? "Mac",
+            retentionDays: vault.settings().retentionDays
+        ))
+        refresh()
     }
 
     func setPaused(_ paused: Bool) {
@@ -167,7 +181,6 @@ final class MacTrainingCapture: ObservableObject {
 /// Settings › Dictation › Training (personal builds).
 struct MacTrainingSettingsSection: View {
     @ObservedObject private var training = MacTrainingCapture.shared
-    @State private var showsConsent = false
     @State private var confirmsDelete = false
     @State private var showsFixtures = false
     @State private var showsProposals = false
@@ -176,9 +189,7 @@ struct MacTrainingSettingsSection: View {
         Section {
             Toggle("Keep Push-to-Talk Dictations for Training", isOn: Binding(
                 get: { training.device?.enrolled ?? false },
-                set: { on in
-                    if on, training.device?.consentedAt == nil { showsConsent = true } else { training.setEnrolled(on) }
-                }
+                set: { training.setEnrolled($0) }
             ))
             if training.device?.enrolled == true {
                 Toggle("Pause", isOn: Binding(get: { training.device?.paused ?? false }, set: { training.setPaused($0) }))
@@ -244,17 +255,11 @@ struct MacTrainingSettingsSection: View {
         } header: {
             Text("Training (Personal Build)")
         } footer: {
-            Text("Keeps your own dictations (audio and text) and what your iPhones collect for tuning Afterword on this Mac. Everything is deleted \(training.settings.retentionDays) days after it's captured, checked every hour; approved text-only test cases are kept until you delete them, up to the cap. Never from password fields, a target that changed, or apps on the privacy deny list. Excluded from Time Machine.")
+            Text("On by default in this personal build: keeps your own dictations (audio and text) and what your iPhones collect for tuning Afterword on this Mac; nothing leaves it. Turning it off or pausing it stays that way. Everything is deleted \(training.settings.retentionDays) days after it's captured, checked every hour; approved text-only test cases are kept until you delete them, up to the cap. Never from password fields, a target that changed, or apps on the privacy deny list. Excluded from Time Machine.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
         .onAppear { training.refresh() }
-        .alert("Keep Your Dictations for Training?", isPresented: $showsConsent) {
-            Button("Keep My Dictations") { training.setEnrolled(true) }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This personal build will keep the audio and text of your push-to-talk dictations on this Mac for \(training.settings.retentionDays) days, to measure and tune Afterword. Nothing leaves this Mac. You can pause, change how long, or delete everything at any time.")
-        }
         .confirmationDialog("Delete All Training Data?", isPresented: $confirmsDelete, titleVisibility: .visible) {
             Button("Delete Everything", role: .destructive) { training.deleteEverything() }
             Button("Cancel", role: .cancel) {}

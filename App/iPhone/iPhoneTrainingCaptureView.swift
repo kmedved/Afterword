@@ -13,7 +13,6 @@ struct iPhoneTrainingCaptureView: View {
 
     @State private var device: TrainingDeviceInfo?
     @State private var summary = TrainingStore.Summary()
-    @State private var showsConsent = false
     @State private var confirmsDelete = false
     @State private var notice: String?
 
@@ -32,7 +31,13 @@ struct iPhoneTrainingCaptureView: View {
                 Toggle("Keep Dictations for Training", isOn: Binding(
                     get: { enrolled },
                     set: { on in
-                        if on, device?.consentedAt == nil { showsConsent = true } else { update { $0.enrolled = on; if on { $0.paused = false } } }
+                        update {
+                            $0.enrolled = on
+                            if on {
+                                $0.paused = false
+                                $0.consentedAt = $0.consentedAt ?? Date().timeIntervalSince1970
+                            }
+                        }
                     }
                 ))
                 .disabled(store == nil)
@@ -48,7 +53,7 @@ struct iPhoneTrainingCaptureView: View {
                 }
                 .disabled(device == nil)
             } footer: {
-                Text("This personal build keeps your own keyboard dictations (audio and text), whether you kept, edited or undid them, and a sample of typing corrections on this iPhone, for your Mac Studio to collect and tune Afterword. Everything is deleted \(days) days after it's captured, here and on the Mac. Never in password, code, email, phone, address, card, or search fields. Tap the tray while dictating to leave one out.")
+                Text("On by default in this personal build: it keeps your own keyboard dictations (audio and text), whether you kept, edited or undid them, and a sample of typing corrections on this iPhone, for your Mac Studio to collect over your network and tune Afterword. Nothing goes anywhere else. Everything is deleted \(days) days after it's captured, here and on the Mac. Never in password, code, email, phone, address, card, or search fields. Tap the tray while dictating to leave one out; turning this off or pausing it stays that way.")
             }
 
             if device != nil {
@@ -83,18 +88,6 @@ struct iPhoneTrainingCaptureView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear(perform: reload)
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in reload() }
-        .alert("Keep Your Dictations for Training?", isPresented: $showsConsent) {
-            Button("Keep My Dictations") {
-                update {
-                    $0.enrolled = true
-                    $0.paused = false
-                    $0.consentedAt = Date().timeIntervalSince1970
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This personal build will keep the audio and text of what you dictate with the Afterword keyboard, and some typing corrections, for \(days) days. Your Mac Studio collects them over your network to tune Afterword; nothing goes anywhere else. You can pause, change how long, forget a dictation, or delete everything at any time.")
-        }
         .confirmationDialog("Delete All Training Data?", isPresented: $confirmsDelete, titleVisibility: .visible) {
             Button("Delete Everything", role: .destructive) {
                 notice = store?.deleteEverything() == true
