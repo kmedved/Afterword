@@ -4,6 +4,8 @@
 <dict>
 	<key>AfterwordAppGroup</key>
 	<string>$(AFTERWORD_APP_GROUP)</string>
+	<key>AfterwordSharedSpeechAppGroup</key>
+	<string>$(AFTERWORD_SHARED_SPEECH_APP_GROUP)</string>
 	<key>AfterwordCloudKitContainer</key>
 	<string>$(AFTERWORD_CLOUDKIT_CONTAINER)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
