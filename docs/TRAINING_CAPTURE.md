@@ -27,7 +27,9 @@ automatically ([Nightly analysis](#nightly-analysis-phase-2)).
   consent sheet. The owner's choice is never overridden. Turning **Keep Dictations for Training**
   off, Pause, Forget Last Dictation and Delete Everything all keep `device.json` and stick, and an
   unreadable `device.json` is never replaced. Distribution builds have none of this code and
-  still delete any leftovers at launch.
+  still delete any leftovers at launch, settings included: a distribution build installed over a
+  personal one is a full reset, and a personal build installed afterwards starts again from the
+  default (on).
 
 ## What is kept
 
@@ -252,9 +254,11 @@ TrainingVault/
   Everything and the nightly run's derived and report writes wait for it. `.fixtures.lock` is
   held only briefly around test-case changes (always taken after `.lock`, never before), so
   Settings can change them while a pull runs.
-- **Delete Everything on the Mac** first sets `purgeBefore` to now, then deletes every device
-  folder, the fixtures, the reports and any pull's leftover `.staging` copy: pulls refuse anything
-  captured before it, and each phone's next receipt tells it to delete the same.
+- **Delete Everything on the Mac** first sets `purgeBefore` to now, then deletes every phone's
+  device folder, the fixtures, the reports and any pull's leftover `.staging` copy: pulls refuse
+  anything captured before it, and each phone's next receipt tells it to delete the same. The
+  Mac's own capture is deleted in place (every day folder, a new generation) and keeps its
+  `device.json`, so its on, off or pause setting is never missing, even if the deletion is cut short.
 
 ## Mac Studio pull (`scripts/training-pull.py`)
 

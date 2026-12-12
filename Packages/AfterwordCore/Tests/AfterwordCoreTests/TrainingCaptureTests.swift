@@ -411,10 +411,16 @@ struct TrainingVaultTests {
         #expect(device.enrolled && device.generation == 2)
         #expect(vault.settings().localDeviceID == device.deviceID || vault.settings().localDeviceID != nil)
 
-        // The Mac's own capture, turned off, stays off through Delete Everything and the next launch's default.
-        local.updateDevice(creating: TrainingDeviceInfo(platform: "macos", name: "Mac"), { $0.enrolled = false }, now: now)
+        // The Mac's own capture, paused, is deleted in place: its device.json is never removed, so
+        // the pause survives Delete Everything and the next launch's default.
+        local.updateDevice(creating: TrainingDeviceInfo(platform: "macos", name: "Mac"), { $0.paused = true }, now: now)
+        let phone = vault.store(deviceID: UUID().uuidString)
+        phone.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.enrolled = true }, now: now)
         vault.deleteEverything(now: now.addingTimeInterval(60))
-        #expect(local.enrollByDefault(TrainingDeviceInfo(platform: "macos", name: "Mac"), now: now)?.enrolled == false)
+        #expect(!FileManager.default.fileExists(atPath: phone.root.path))
+        let paused = try #require(local.enrollByDefault(TrainingDeviceInfo(platform: "macos", name: "Mac"), now: now))
+        #expect(paused.enrolled && paused.paused && paused.generation == 3)
+        #expect(local.summary(now: now).dictations == 0)
     }
 
     @Test("A phone's folder in the vault keeps its audio although it holds the Studio's own receipt")
