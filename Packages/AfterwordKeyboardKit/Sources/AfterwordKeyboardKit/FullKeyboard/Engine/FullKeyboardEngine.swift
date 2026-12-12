@@ -246,6 +246,10 @@ final class FullKeyboardEngine {
     /// Called when a hold on the space bar should dictate (`holdSpaceDictates`), as the Dictate key's
     /// own hold does.
     var onHoldSpaceDictate: (() -> Void)?
+    /// Whether a hold on the space bar may dictate now (Afterword: not while a dictation is
+    /// starting, recording or transcribing, when it would start a second one over it); false
+    /// leaves the hold to the trackpad. Unset, it may.
+    var mayHoldSpaceDictate: (() -> Bool)?
     private(set) var layout = KeyboardLayout(width: 375)
     private(set) var layoutRevision = 0
     private var batchDepth = 0

@@ -109,7 +109,11 @@ final class KeyboardParakeet {
         guard let store else { return note("parakeet: no App Group") }
         if loadedVariant == variant || state == .loading(variant: variant) { return }
         let loads = SharedSpeechModels.parakeetLoadGuard(variant: variant)
-        if notedLaunch.insert(variant).inserted { loads?.noteLaunch() }
+        let runs = SharedSpeechModels.parakeetTranscriptionGuard(variant: variant)
+        if notedLaunch.insert(variant).inserted {
+            loads?.noteLaunch()
+            runs?.noteLaunch()
+        }
         guard !setAside.contains(variant) else { return }
         guard store.isMarkedComplete(variant: variant) else {
             state = .unavailable(variant: variant, reason: "not downloaded")
@@ -118,6 +122,10 @@ final class KeyboardParakeet {
         if loads?.isSetAside == true {
             state = .unavailable(variant: variant, reason: "set aside after the keyboard closed while loading")
             return note("parakeet: \(variant) set aside after two loads ended the keyboard")
+        }
+        if runs?.isSetAside == true {
+            state = .unavailable(variant: variant, reason: "set aside after the keyboard closed while transcribing")
+            return note("parakeet: \(variant) set aside after two transcriptions ended the keyboard")
         }
         if memoryWarned || memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
             state = .unavailable(variant: variant, reason: "memory warning")
@@ -191,9 +199,10 @@ final class KeyboardParakeet {
             return .failure(Unavailable(reason: "short of memory for \(Int(audioSeconds.rounded())) s"))
         }
         isTranscribing = true
-        // Marked as running like a load (Hex #3708): a transcription that ends the keyboard stays
-        // marked, the next keyboard counts it, and two in a row set this variant aside for a day.
-        let runs = SharedSpeechModels.parakeetLoadGuard(variant: variant)
+        // Marked as running like a load (Hex #3708), in a guard of its own so the reload between
+        // two of them can't clear the count: a transcription that ends the keyboard stays marked,
+        // the next keyboard counts it, and two in a row set this variant aside for a day.
+        let runs = SharedSpeechModels.parakeetTranscriptionGuard(variant: variant)
         runs?.begin()
         var ranOK = false
         defer {

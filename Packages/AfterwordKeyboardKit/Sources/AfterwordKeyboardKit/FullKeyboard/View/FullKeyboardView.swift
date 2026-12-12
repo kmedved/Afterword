@@ -322,6 +322,12 @@ final class FullKeyboardView: UIView {
         engine.onDismissKey = { [weak self] in self?.hostController?.dismissKeyboard() }
         engine.onLanguageSwipe = { [weak self] step in self?.switchLanguage(by: step) }
         engine.onHoldSpaceDictate = { [weak self] in self?.dictateKeyHeld(from: "space_hold") }
+        // A dictation under way keeps its job: the hold is the trackpad then, so it can't start a
+        // second dictation whose Done would stop the wrong one.
+        engine.mayHoldSpaceDictate = { [weak self] in
+            guard let self, !self.showsRecording, self.recordingPanel == nil else { return false }
+            return self.model.stagePhase == .idle || self.model.stagePhase == .failed
+        }
         routedTarget.onSearchReturn = { [weak self] in self?.endEmojiSearch() }
 
         model.objectWillChange

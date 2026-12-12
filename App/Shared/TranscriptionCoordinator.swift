@@ -598,8 +598,9 @@ final class TranscriptionCoordinator: ObservableObject {
             }
             installedParakeetVariants = await parakeetStore.installedVariants()
             #if os(iOS)
-            // The keyboard may try a load it set aside, with this copy.
+            // The keyboard may try a load or transcription it set aside, with this copy.
             SharedSpeechModels.parakeetLoadGuard(variant: variant)?.forget()
+            SharedSpeechModels.parakeetTranscriptionGuard(variant: variant)?.forget()
             #endif
         } catch {
             parakeetDownloadError = "Download failed: \(error.localizedDescription)"

@@ -51,6 +51,15 @@ enum SharedSpeechModels {
             .map { KeyboardModelLoadGuard(model: "keyboardParakeet.\(variant)", defaults: $0) }
     }
 
+    /// The keyboard's crash-loop guard for transcribing with Parakeet `variant` (Hex #3708). Kept
+    /// apart from the load guard: a load that finishes clears its own record, so sharing one would
+    /// let each reload wipe out the transcription that ended the keyboard before it.
+    static func parakeetTranscriptionGuard(variant: String) -> KeyboardModelLoadGuard? {
+        KeyboardBridge.appGroupIdentifier()
+            .flatMap { UserDefaults(suiteName: $0) }
+            .map { KeyboardModelLoadGuard(model: "keyboardParakeet.\(variant).transcription", defaults: $0) }
+    }
+
     /// Moves each model folder from the app's old `legacyRoot` into `sharedRoot`, unless one is
     /// already there; a folder that can't move stays where it was (the app downloads it again into
     /// the shared folder when it's next needed). Returns how many folders moved.

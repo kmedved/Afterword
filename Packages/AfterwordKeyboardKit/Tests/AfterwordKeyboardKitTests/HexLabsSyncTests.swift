@@ -82,6 +82,14 @@ final class HexLabsSyncTests: XCTestCase {
         engine.holdSpaceDictates = true
         try tap(.space, id: 3)
         XCTAssertEqual(field.text, "helo ", "a tap still types a space")
+
+        // A dictation already under way: the hold is the trackpad, not a second dictation.
+        engine.mayHoldSpaceDictate = { false }
+        engine.touchBegan(id: 4, at: space)
+        engine.holdSpace(forTouch: 4)
+        XCTAssertEqual(dictated, 1, "no second dictation over the one under way")
+        XCTAssertTrue(engine.isTrackpadActive)
+        engine.touchEnded(id: 4, at: space)
     }
 
     /// With Comma and period keys on, the letters page's held period offers `?` and `!` only

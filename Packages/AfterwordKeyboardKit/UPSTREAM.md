@@ -18,7 +18,8 @@ The 2026-12-12 sync (`25604a4d` → `88f6e3bb`) brought in:
   before), German `ae`/`oe`/`ue` → `ä`/`ö`/`ü` (#3713), and the engine's touch bookkeeping moved to
   `Engine/FullKeyboardEngine+Touches.swift` (#3792).
 - **Outside this package, ported by hand:** a Parakeet transcription that ends the keyboard counts
-  like a load that does (#3708; `App/Keyboard/KeyboardParakeet.swift` with `KeyboardModelLoadGuard`),
+  like a load that does (#3708; `App/Keyboard/KeyboardParakeet.swift`, in a `KeyboardModelLoadGuard`
+  of its own so the reload between two of them can't clear the count),
   and Lockdown Mode (#3765): the capture page probes `getUserMedia` and Web Audio as it loads, the
   verdict is kept per iOS version (`KeyboardCaptureAvailability` in AfterwordCore), and a Dictate tap
   says "Lockdown Mode blocks dictation in the keyboard" with Open Afterword instead of failing in the
@@ -143,6 +144,9 @@ Keep these when merging Hex again (they are small edits inside upstream files):
   dictation, why dictation can't start), Undo dictation, a status line, the clipboard chips, or while
   the recording panel and its Live Word Preview cover the strip (`holdsStill`); the view also checks
   `showsRecording`, and the engine refuses under `needsLiteralText`.
+- **Hold space to dictate waits its turn:** `mayHoldSpaceDictate` (`FullKeyboardEngine.swift`, set in
+  `FullKeyboardView.swift`) leaves the hold to the trackpad while a dictation is starting, recording
+  or transcribing, so a second dictation never replaces the warm job the first one's Done stops.
 - **Opt-in local diagnostic capture & runtime typing-model telemetry (`Support/KeyboardDiagnosticCapture.swift`,
   `TypingLogStub.swift`):** OFF by default, 7-day auto-expiry, App Group local-only JSONL + FIFO WAV
   ring (excluded from backups, never written to `AppLog`/CloudKit, blocked in secure/credential/card/

@@ -116,28 +116,35 @@ struct KeyboardModelLoadGuardTests {
 
 @Suite("Keyboard Parakeet Transcription Guard")
 struct KeyboardParakeetTranscriptionGuardTests {
-    /// Hex #3708: a transcription that ends the keyboard counts like a load that does, so a
-    /// load then a transcription (or two transcriptions) that each ended it set the variant aside.
-    @Test("Loads and transcriptions that ended the keyboard count toward the same set-aside")
+    /// Hex #3708: two transcriptions in a row that ended the keyboard set the variant aside, even
+    /// with a load that finished between them (each keyboard reloads the model before it
+    /// transcribes, and a finished load clears only its own record).
+    @Test("Transcriptions that ended the keyboard set the variant aside across reloads")
     func transcriptionsCount() {
         let suite = "KeyboardParakeetTranscriptionGuardTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let variant = KeyboardModelLoadGuard(model: "keyboardParakeet.v2", defaults: defaults, build: "1")
+        let loads = KeyboardModelLoadGuard(model: "keyboardParakeet.v2", defaults: defaults, build: "1")
+        let runs = KeyboardModelLoadGuard(model: "keyboardParakeet.v2.transcription", defaults: defaults, build: "1")
+        func launch() {
+            loads.noteLaunch()
+            runs.noteLaunch()
+        }
 
-        variant.noteLaunch()
-        variant.begin()  // the load ends the keyboard
-        variant.noteLaunch()
-        variant.begin()
-        variant.end(loaded: true)  // the next load finishes: the slate is clean
-        variant.begin()  // a transcription ends the keyboard
-        variant.noteLaunch()
-        #expect(!variant.isSetAside)
-        variant.begin()
-        variant.end(loaded: false)  // one that failed but returned is no interruption
-        variant.begin()  // the next transcription ends the keyboard again
-        variant.noteLaunch()
-        #expect(variant.isSetAside)
+        launch()
+        loads.begin()
+        loads.end(loaded: true)
+        runs.begin()  // the first transcription ends the keyboard
+        launch()
+        #expect(!runs.isSetAside)
+        loads.begin()
+        loads.end(loaded: true)  // the reload finishes: it must not clear the count
+        runs.begin()
+        runs.end(loaded: false)  // one that failed but returned is no interruption
+        runs.begin()  // the next transcription ends the keyboard again
+        launch()
+        #expect(runs.isSetAside)
+        #expect(!loads.isSetAside)
     }
 }
 

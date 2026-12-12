@@ -693,6 +693,9 @@ final class KeyboardViewController: UIInputViewController {
     /// A tap: the route table in `KeyboardDictationRoute` decides.
     private func dictateTapped() {
         model.dismissDictationBlock()
+        // A check skipped at appearance (memory was tight) runs now, so turning Lockdown Mode
+        // off reaches the Dictate key by the next press.
+        reprobeCaptureIfBlocked()
         // A tap before the model check finished waits for it (it's quick), so a dictation that
         // couldn't be transcribed here goes to Afterword before anything records.
         if #available(iOS 26.0, *), hasFullAccess, preferences.captureMode == .automatic,
