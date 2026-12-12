@@ -589,6 +589,17 @@ The owner asked to keep their own keyboard dictations and typing for a couple of
 - **Phase 0 fixes shipped alongside:** `scripts/pull-diagnostics.sh` read the wrong App Group (`group.com.afterword.app`; now derived from `Signing.xcconfig`); dictation diagnostics now use the same policy (address/card name/expiry were missing); the 7-day diagnostics expiry now deletes the files (it only turned capture off before), on both iPhone and Mac; typing diagnostics no longer run in `.webSearch` fields.
 - **Not built (approved fallback):** an isolated private CloudKit `TrainingSpool` zone, only if the 5-day unattended `devicectl` spike fails.
 
+### 17. Training Capture, Phase 2: Nightly Analysis and Refinement Loop (2026-12-12)
+
+The owner asked to pull training data daily and use it ("This is high value to improve for me"). Phase 2 runs on the Mac Studio every night after the pull; the workflow is in [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md#nightly-analysis-phase-2).
+
+- **`devicectl` stays Plan A**; the CloudKit `TrainingSpool` is still not built. A second LaunchAgent (`training-pull.py install-agent --nightly-at 03:30`) pulls, then analyses.
+- **Engines run in the app, headless:** `Afterword-Mac --training-nightly` (personal builds only) exits from `AfterwordApp.init` before any scene, service, hotkey or sync starts, and reuses the app's own loaders: Cohere 2.0 (2B) on Metal 4 and the installed Parakeet, from installed models only (`quantizedUpgrade: .off`, never a download). The analysis itself is pure `AfterwordCore` (unit-tested with a fake transcriber). A separate command-line tool was rejected: it would duplicate the Metal and FluidAudio engine plumbing in a new target.
+- **Attribution is by stage, with context:** each edit hunk (with up to two unchanged neighbours either side) is looked up in the raw, formatted and cleaned text and in each Studio transcript, so the stage that last had what the user wanted is the one blamed. Sound-alike misses of names and terms (via `SoundAlikeSpelling`'s keys and `/usr/share/dict/words`) are separated from ordinary misheard words; large rewrites are "reworded" and excluded. Dictations without an edit (every Mac dictation) are only ever "probably misheard", when the Studio's *independent* engines agree with each other and not with the text, and are reported apart from the error rates.
+- **Proposals are scored, never applied:** every proposal (dictionary replacement or term, filler rule, skip a cleanup engine, stop an autocorrection, engine comparison) reports fixes N / breaks M across your edits, your accepted dictations (must not change), the approved test cases, and the G2 bench's 40 references (moved to `scripts/dictation-g2-corpus.tsv`, which the bench now reads too).
+- **Expiry covers derived data:** re-transcriptions and attributions are written beside their dictation under its store lock only while it is kept and inside its window; reports carry their sources and are deleted when the first expires or is forgotten; only per-day counts (`trends.jsonl`) outlive the window. Test cases leave it only through an explicit, text-only `promote`.
+- **Distribution isolation, checked automatically:** `verify-all.sh` now also builds `AfterwordCore` with and without `AFTERWORD_DISTRIBUTION` and requires the Training Capture symbols in one and none in the other; `release-archive.sh`'s marker list adds the Phase 2 types and the `--training-nightly` flag.
+
 ---
 
 ## Spike 0 Decision Gates & Fallbacks

@@ -239,6 +239,7 @@ public final class TrainingStore: @unchecked Sendable {
                 result.collectedAudio += removeAudio(in: day) { collected.contains($0) }
                 let dictations = Set((readLines(day.appendingPathComponent(Self.dictationsFileName)) as [TrainingDictationRecord]).map(\.id))
                 result.removedAudio += removeAudio(in: day) { !dictations.contains($0) }
+                removeDerived(in: day) { !dictations.contains($0) }
             }
 
             if let storageCapBytes {
@@ -253,6 +254,125 @@ public final class TrainingStore: @unchecked Sendable {
             }
             return result
         }
+    }
+
+    // MARK: Analysis (the Studio)
+
+    /// A kept dictation inside the window, with its latest outcome.
+    public struct LiveDictation: Sendable {
+        public var record: TrainingDictationRecord
+        public var outcome: TrainingOutcomeRecord?
+        /// The clip, when it was kept.
+        public var audioURL: URL?
+        /// When it expires (the window from capture).
+        public var expiresAt: Double
+    }
+
+    /// The device's window in days under the vault's setting (`override`), as `sweep` applies it.
+    public func retentionDays(override: Int? = nil) -> Int {
+        withLock(orElse: TrainingCapture.clampedRetentionDays(override ?? TrainingCapture.defaultRetentionDays)) {
+            effectiveRetentionDays(info: readDevice(), receipt: readReceipt(), override: override)
+        }
+    }
+
+    /// Every kept dictation of the current generation captured after the window's start and any
+    /// purge, oldest first.
+    public func liveDictations(now: Date = Date(), retentionDays override: Int? = nil, purgeBefore extraPurge: Double? = nil) -> [LiveDictation] {
+        withLock(orElse: []) {
+            let (floor, days) = windowFloor(now: now, override: override, extraPurge: extraPurge)
+            let generation = readDevice()?.generation
+            var out: [LiveDictation] = []
+            for day in dayFolders() {
+                let records: [TrainingDictationRecord] = readLines(day.appendingPathComponent(Self.dictationsFileName))
+                let outcomes: [TrainingOutcomeRecord] = readLines(day.appendingPathComponent(Self.outcomesFileName))
+                var latest: [String: TrainingOutcomeRecord] = [:]
+                for outcome in outcomes where outcome.capturedAt > floor {
+                    if latest[outcome.id].map({ outcome.observedAt >= $0.observedAt }) ?? true { latest[outcome.id] = outcome }
+                }
+                for record in records where record.capturedAt > floor && TrainingCapture.isValidID(record.id)
+                    && (generation.map { record.generation == $0 } ?? true) {
+                    let audio = record.audioFile.flatMap { _ -> URL? in
+                        let url = day.appendingPathComponent(Self.audioFolderName, isDirectory: true).appendingPathComponent("\(record.id).wav")
+                        return fileManager.fileExists(atPath: url.path) ? url : nil
+                    }
+                    out.append(LiveDictation(
+                        record: record,
+                        outcome: latest[record.id],
+                        audioURL: audio,
+                        expiresAt: record.capturedAt + Double(days) * 86_400
+                    ))
+                }
+            }
+            return out.sorted { $0.record.capturedAt < $1.record.capturedAt }
+        }
+    }
+
+    /// Every typing record of the current generation inside the window.
+    public func liveTyping(now: Date = Date(), retentionDays override: Int? = nil, purgeBefore extraPurge: Double? = nil) -> [TrainingTypingRecord] {
+        withLock(orElse: []) {
+            let (floor, _) = windowFloor(now: now, override: override, extraPurge: extraPurge)
+            let generation = readDevice()?.generation
+            return dayFolders().flatMap { day -> [TrainingTypingRecord] in
+                let records: [TrainingTypingRecord] = readLines(day.appendingPathComponent(Self.typingFileName))
+                return records.filter { record in record.capturedAt > floor && (generation.map { record.generation == $0 } ?? true) }
+            }
+        }
+    }
+
+    /// `derived/<id>.<suffix>` of a kept dictation, if written.
+    public func readDerived<T: Decodable>(_ type: T.Type, id: String, capturedAt: Double, suffix: String) -> T? {
+        guard TrainingCapture.isValidID(id) else { return nil }
+        return withLock(orElse: nil) {
+            readJSON(dayFolder(for: capturedAt)
+                .appendingPathComponent(Self.derivedFolderName, isDirectory: true)
+                .appendingPathComponent("\(id).\(suffix)"))
+        }
+    }
+
+    /// Writes `derived/<id>.<suffix>` next to a dictation, only while that dictation is still kept
+    /// (same generation, not forgotten) and inside the window at `now`: a re-transcription or an
+    /// attribution can never outlive, or bring back, what it was made from.
+    @discardableResult
+    public func writeDerived<T: Encodable>(
+        _ value: T,
+        id: String,
+        capturedAt: Double,
+        generation: Int,
+        suffix: String,
+        now: Date = Date(),
+        retentionDays override: Int? = nil,
+        purgeBefore extraPurge: Double? = nil
+    ) -> Bool {
+        guard TrainingCapture.isValidID(id), !suffix.contains("/"), let data = try? Self.encoder.encode(value) else { return false }
+        return withLock(orElse: false) {
+            guard isKeptLocked(id: id, capturedAt: capturedAt, generation: generation, now: now, override: override, extraPurge: extraPurge) else {
+                return false
+            }
+            let dir = dayFolder(for: capturedAt).appendingPathComponent(Self.derivedFolderName, isDirectory: true)
+            return ensureDirectory(dir) && write(data, to: dir.appendingPathComponent("\(id).\(suffix)"))
+        }
+    }
+
+    /// Whether a dictation is still kept (same generation, not forgotten) and inside the window.
+    public func isKept(
+        id: String,
+        capturedAt: Double,
+        generation: Int,
+        now: Date = Date(),
+        retentionDays override: Int? = nil,
+        purgeBefore extraPurge: Double? = nil
+    ) -> Bool {
+        guard TrainingCapture.isValidID(id) else { return false }
+        return withLock(orElse: false) {
+            isKeptLocked(id: id, capturedAt: capturedAt, generation: generation, now: now, override: override, extraPurge: extraPurge)
+        }
+    }
+
+    private func isKeptLocked(id: String, capturedAt: Double, generation: Int, now: Date, override: Int?, extraPurge: Double?) -> Bool {
+        let (floor, _) = windowFloor(now: now, override: override, extraPurge: extraPurge)
+        guard capturedAt > floor, readDevice().map({ $0.generation == generation }) ?? true else { return false }
+        let kept: [TrainingDictationRecord] = readLines(dayFolder(for: capturedAt).appendingPathComponent(Self.dictationsFileName))
+        return kept.contains { $0.id == id && $0.generation == generation && $0.capturedAt > floor }
     }
 
     // MARK: Summary
@@ -307,6 +427,15 @@ public final class TrainingStore: @unchecked Sendable {
         while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
         defer { _ = flock(descriptor, LOCK_UN) }
         return body()
+    }
+
+    /// Anything captured at or before the returned moment is outside the window (or purged).
+    private func windowFloor(now: Date, override: Int?, extraPurge: Double?) -> (floor: Double, days: Int) {
+        let receipt = readReceipt()
+        let days = effectiveRetentionDays(info: readDevice(), receipt: receipt, override: override)
+        let floor = [TrainingCapture.cutoff(now: now, retentionDays: days).timeIntervalSince1970, receipt?.purgeBefore, extraPurge]
+            .compactMap { $0 }.max() ?? -.infinity
+        return (floor, days)
     }
 
     private func effectiveRetentionDays(info: TrainingDeviceInfo?, receipt: TrainingCollectionReceipt?, override: Int?) -> Int {
@@ -413,10 +542,15 @@ public final class TrainingStore: @unchecked Sendable {
 
     private func removeDerived(in day: URL, ids: Set<String>) {
         guard !ids.isEmpty else { return }
+        removeDerived(in: day) { ids.contains($0) }
+    }
+
+    /// Removes `derived/<id>.*` files whose id matches (and any file that isn't named for one).
+    private func removeDerived(in day: URL, ids: (String) -> Bool) {
         let dir = day.appendingPathComponent(Self.derivedFolderName, isDirectory: true)
         for name in (try? fileManager.contentsOfDirectory(atPath: dir.path)) ?? [] {
             let stem = name.split(separator: ".").first.map(String.init) ?? name
-            if ids.contains(stem) { try? fileManager.removeItem(at: dir.appendingPathComponent(name)) }
+            if !TrainingCapture.isValidID(stem) || ids(stem) { try? fileManager.removeItem(at: dir.appendingPathComponent(name)) }
         }
     }
 

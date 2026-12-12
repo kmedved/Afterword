@@ -92,6 +92,7 @@
 		AF0000000000000000000288 /* MacGlobalShortcut.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000048 /* MacGlobalShortcut.swift */; };
 		AF0000000000000000000289 /* MacVocabularyBooster.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000049 /* MacVocabularyBooster.swift */; };
 		AF00000000000000000007B1 /* MacTrainingCapture.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007A1 /* MacTrainingCapture.swift */; };
+		AF00000000000000000007C2 /* MacTrainingNightly.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007C1 /* MacTrainingNightly.swift */; };
 		AF000000000000000000028A /* CohereTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004A /* CohereTranscriptionEngine.swift */; };
 		AF000000000000000000028B /* MacLiveRecordingTranscriber.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004B /* MacLiveRecordingTranscriber.swift */; };
 		AF000000000000000000028C /* MacKeychainStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000004C /* MacKeychainStore.swift */; };
@@ -214,6 +215,7 @@
 		AF0000000000000000000048 /* MacGlobalShortcut.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacGlobalShortcut.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000049 /* MacVocabularyBooster.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacVocabularyBooster.swift"; sourceTree = "<group>"; };
 		AF00000000000000000007A1 /* MacTrainingCapture.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacTrainingCapture.swift"; sourceTree = "<group>"; };
+		AF00000000000000000007C1 /* MacTrainingNightly.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacTrainingNightly.swift"; sourceTree = "<group>"; };
 		AF000000000000000000004C /* MacKeychainStore.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacKeychainStore.swift"; sourceTree = "<group>"; };
 		AF000000000000000000004D /* MacDictationCleanupService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationCleanupService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000013 /* MacSettingsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacSettingsView.swift"; sourceTree = "<group>"; };
@@ -417,6 +419,7 @@
 				AF0000000000000000000048 /* MacGlobalShortcut.swift */,
 				AF0000000000000000000049 /* MacVocabularyBooster.swift */,
 				AF00000000000000000007A1 /* MacTrainingCapture.swift */,
+				AF00000000000000000007C1 /* MacTrainingNightly.swift */,
 				AF000000000000000000004C /* MacKeychainStore.swift */,
 				AF000000000000000000004D /* MacDictationCleanupService.swift */,
 			);
@@ -821,6 +824,7 @@
 			files = (
 				AF00000000000000000007B3 /* TrainingCaptureLaunch.swift in Sources */,
 				AF00000000000000000007B1 /* MacTrainingCapture.swift in Sources */,
+				AF00000000000000000007C2 /* MacTrainingNightly.swift in Sources */,
 				AF0000000000000000000241 /* AfterwordApp.swift in Sources */,
 				AF0000000000000000000242 /* AppLog.swift in Sources */,
 				AF0000000000000000000243 /* AppSettings.swift in Sources */,

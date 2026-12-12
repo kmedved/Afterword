@@ -36,6 +36,8 @@ public struct TrainingFixture: Codable, Equatable, Identifiable, Sendable {
     public var source: String
     public var style: String?
     public var rawText: String
+    /// What the pipeline produced from it (formatted and cleaned), when promoted from a dictation.
+    public var producedText: String?
     public var expectedText: String
     public var note: String?
 
@@ -45,6 +47,7 @@ public struct TrainingFixture: Codable, Equatable, Identifiable, Sendable {
         source: String,
         style: String? = nil,
         rawText: String,
+        producedText: String? = nil,
         expectedText: String,
         note: String? = nil
     ) {
@@ -53,6 +56,7 @@ public struct TrainingFixture: Codable, Equatable, Identifiable, Sendable {
         self.source = source
         self.style = style
         self.rawText = rawText
+        self.producedText = producedText
         self.expectedText = expectedText
         self.note = note
     }
@@ -223,13 +227,7 @@ public final class TrainingVault: @unchecked Sendable {
                 reclaimsCollectedAudio: false
             )
         }
-        let cutoff = TrainingCapture.cutoff(now: now, retentionDays: settings.retentionDays)
-        let reports = root.appendingPathComponent(Self.reportsFolderName, isDirectory: true)
-        for name in (try? fileManager.contentsOfDirectory(atPath: reports.path)) ?? [] {
-            let url = reports.appendingPathComponent(name)
-            let modified = (try? fileManager.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-            if let modified, modified < cutoff { try? fileManager.removeItem(at: url) }
-        }
+        sweepReports(now: now, settings: settings)
         lock.lock()
         defer { lock.unlock() }
         let fixtures = loadFixtures()
@@ -268,7 +266,7 @@ public final class TrainingVault: @unchecked Sendable {
 
     /// Runs `body` holding the vault's `flock`, the one `scripts/training-pull.py` holds for a
     /// whole pull. Without a vault yet, runs it unlocked.
-    private func withVaultLock(_ body: () -> Void) {
+    func withVaultLock(_ body: () -> Void) {
         guard fileManager.fileExists(atPath: root.path) else { return body() }
         let descriptor = open(root.appendingPathComponent(Self.lockFileName).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { return body() }

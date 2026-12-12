@@ -26,6 +26,13 @@ struct AfterwordApp: App {
     @NSApplicationDelegateAdaptor(AfterwordAppDelegate.self) private var delegate
     #endif
 
+    #if os(macOS) && AFTERWORD_OWNER_BUILD
+    init() {
+        // `--training-nightly` runs headless and exits before any scene, service or hotkey starts.
+        MacTrainingNightly.runIfRequested()
+    }
+    #endif
+
     var body: some Scene {
         #if os(macOS)
         // A single library window: "Open Afterword" brings it forward instead of opening duplicates.

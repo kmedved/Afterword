@@ -99,7 +99,7 @@ verify_no_luxtts() {
 # Distribution.xcconfig must not carry any of its code. Checks every Mach-O in the bundle.
 verify_no_training_capture() {
   local app_path="$1" binary hits=0
-  local markers='afterword\.training\.|afterword\.keyboard\.training|mac\.training|TrainingStore|KeyboardTrainingHooks|TypingTrainingFilter|DictationOutcomeTracker'
+  local markers='afterword\.training\.|afterword\.keyboard\.training|mac\.training|training-nightly|TrainingStore|TrainingNightly|TrainingAttributor|KeyboardTrainingHooks|TypingTrainingFilter|DictationOutcomeTracker'
   while IFS= read -r binary; do
     [[ "$(file -b "$binary")" == *Mach-O* ]] || continue
     # Not `strings | grep -q`: under pipefail, grep's early exit fails `strings` and hides the match.
