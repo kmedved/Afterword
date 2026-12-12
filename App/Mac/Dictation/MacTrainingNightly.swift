@@ -14,7 +14,8 @@ import Foundation
 ///   [--g2-corpus <tsv>]             reference sentences proposals must leave unchanged
 ///   [--max-clips <n>] [--parakeet-variant <id>] [--models-root <dir>]
 /// ```
-/// Prints one JSON line (`TrainingNightly.Result` plus `ok`) and exits 0, or 1 on a bad argument.
+/// Prints one JSON line (`TrainingNightly.Result` plus `ok`) and exits 0, or 1 on a bad argument, a
+/// Parakeet variant asked for by name that isn't installed, or a report it couldn't write.
 enum MacTrainingNightly {
     static let flag = "--training-nightly"
 
@@ -76,10 +77,19 @@ enum MacTrainingNightly {
             maxClips: maxClips,
             isCommonWord: TrainingCommonWords.load()
         )
-        let runner = MacTrainingEngines(
-            modelsRoot: modelsRoot,
-            parakeetVariant: value("--parakeet-variant", in: args)
-        )
+        let parakeetVariant = value("--parakeet-variant", in: args)
+        if let parakeetVariant, engines.contains("parakeet"), options.retranscribe {
+            // Asked for by name: checked now, even when every clip already has a Parakeet transcript.
+            let installed = ParakeetModelStore(
+                modelsRootURL: modelsRoot.appendingPathComponent("Parakeet", isDirectory: true),
+                log: AppLog(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("AfterwordTraining", isDirectory: true))
+            ).installedVariantsForDictation()
+            guard installed.contains(parakeetVariant) else {
+                fputs("[training] Parakeet \(parakeetVariant) isn't installed\n", stderr)
+                return 1
+            }
+        }
+        let runner = MacTrainingEngines(modelsRoot: modelsRoot, parakeetVariant: parakeetVariant)
         let result = await TrainingNightly.run(
             vault: TrainingVault(root: vaultURL),
             options: options,
@@ -88,11 +98,12 @@ enum MacTrainingNightly {
         )
         await runner.unload()
         var object = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(result))) as? [String: Any] ?? [:]
-        object["ok"] = true
+        object["ok"] = result.errors.isEmpty
         if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) {
             print(String(decoding: data, as: UTF8.self))
         }
-        return 0
+        for error in result.errors { fputs("[training] \(error)\n", stderr) }
+        return result.errors.isEmpty ? 0 : 1
     }
 }
 
@@ -117,16 +128,14 @@ private actor MacTrainingEngines {
         case "cohere-2b":
             let store = try await cohereStore()
             let samples = try MacDictationAudioFile.read16kMono(audio)
-            if samples.count <= 30 * 16_000 {
-                let out = try await store.transcribeDictationWindow(
-                    samples: samples, locale: Self.english, variant: CohereModelCatalog.cohere2BID, includeTiming: false
+            do {
+                // Any length, on the Metal 4 runner loaded above: never a download, never Core ML.
+                return try await store.transcribeInstalledClip(
+                    samples: samples, locale: Self.english, variant: CohereModelCatalog.cohere2BID, backend: .metal4
                 )
-                return out.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            } catch TranscriptionError.engineUnavailable(let reason) {
+                throw TrainingEngineUnavailable(reason)
             }
-            let transcript = try await store.transcribe(
-                recordingId: UUID(), audioURL: audio, locale: Self.english, variant: CohereModelCatalog.cohere2BID
-            )
-            return transcript.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
         case "parakeet":
             let (store, variant) = try await parakeetStore()
             var samples = try MacDictationAudioFile.read16kMono(audio)

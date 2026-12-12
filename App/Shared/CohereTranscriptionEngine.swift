@@ -1549,6 +1549,45 @@ actor CohereModelStore {
         )
     }
 
+    /// A clip of any length on the warm dictation runner, from installed weights only (never downloads): one guarded
+    /// window up to 30 s, longer clips chunked like `transcribe`. Throws `engineUnavailable` unless the runner is on
+    /// `backend`, so an explicit Metal 4 request can never quietly run on Core ML.
+    func transcribeInstalledClip(
+        samples: [Float],
+        locale: Locale?,
+        variant: String,
+        backend: CohereRuntimeBackend
+    ) throws -> String {
+        activeDictationCount += 1
+        defer { activeDictationCount -= 1 }
+        guard isInstalled(variant: variant) else {
+            throw TranscriptionError.engineUnavailable(
+                reason: "Cohere '\(CohereModelCatalog.displayName(for: variant))' is not downloaded."
+            )
+        }
+        let runner = try ensureDictationRunner(variant: variant)
+        guard runner.backend == backend else {
+            throw TranscriptionError.engineUnavailable(
+                reason: "Cohere '\(CohereModelCatalog.displayName(for: variant))' is on \(runner.backend.displayName), not \(backend.displayName)."
+            )
+        }
+        let langKey = CohereModelCatalog.languageKey(for: locale)
+        if samples.count <= 30 * CohereLoopGuard.sampleRate {
+            return try Self.transcribeGuardedWindow(
+                runner: runner, audio: samples[...], langKey: langKey, offsetMs: 0, includeTiming: false
+            ).text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let words = try decodeBatchWithHoldback(samples: samples, runner: runner, langKey: langKey)
+        return Transcript(
+            recordingId: UUID(),
+            engine: CohereModelCatalog.engineID,
+            model: variant,
+            localeIdentifier: locale?.identifier ?? "auto",
+            completedAt: Date(),
+            segments: TranscriptSegmentBuilder.buildSegments(from: words)
+        ).plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// One window with repetition-loop recovery and silence gating (`CohereLoopGuard`): a silent window skips the
     /// model; a window that hits the token cap or loops on a phrase is split at its quietest point near the middle
     /// and both halves are transcribed again, keeping word times absolute through `offsetMs`.

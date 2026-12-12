@@ -160,10 +160,15 @@ public enum TrainingText {
     }
 
     /// Whether `needle` occurs as a contiguous run in `haystack`.
-    public static func contains(_ haystack: [String], _ needle: [String]) -> Bool {
+    /// Whether `needle` appears contiguously in `haystack`; with `atStart` / `atEnd`, only
+    /// right at its start / end.
+    public static func contains(_ haystack: [String], _ needle: [String], atStart: Bool = false, atEnd: Bool = false) -> Bool {
         guard !needle.isEmpty else { return false }
         guard needle.count <= haystack.count else { return false }
-        for start in 0...(haystack.count - needle.count) where haystack[start] == needle[0] {
+        let last = haystack.count - needle.count
+        for start in 0...last where haystack[start] == needle[0] {
+            if atStart, start != 0 { break }
+            if atEnd, start != last { continue }
             if Array(haystack[start..<(start + needle.count)]) == needle { return true }
         }
         return false
@@ -377,16 +382,21 @@ public enum TrainingAttributor {
             }
 
             // Which stage still had what the user wanted (with its neighbours, so a common
-            // word isn't found just anywhere)?
+            // word isn't found just anywhere)? A side with no neighbouring words is the text's
+            // start or end, so the pattern must sit there: "call me" is not what "call me after
+            // the meeting" became when the user cut the end.
             let pattern = TrainingText.words((hunk.before + hunk.added + hunk.after).joined(separator: " "))
+            let atStart = TrainingText.words(hunk.before.joined(separator: " ")).isEmpty
+            let atEnd = TrainingText.words(hunk.after.joined(separator: " ")).isEmpty
+            func has(_ stage: [String]) -> Bool { TrainingText.contains(stage, pattern, atStart: atStart, atEnd: atEnd) }
             if pattern.count >= 2 || (!added.isEmpty && pattern.count >= 1) {
-                let inRaw = TrainingText.contains(raw, pattern)
-                let inFormatted = TrainingText.contains(formatted, pattern)
-                let inCleaned = TrainingText.contains(cleaned, pattern)
+                let inRaw = has(raw)
+                let inFormatted = has(formatted)
+                let inCleaned = has(cleaned)
                 if cleanupRan, inFormatted, !inCleaned { return span(.cleanupOverEdit, "formatted") }
                 if formattingChangedWords, inRaw, !inFormatted { return span(.formatting, "raw") }
                 if inCleaned { return span(.formatting, "cleaned") }
-                if !inRaw, let hit = refWords.first(where: { TrainingText.contains($0.1, pattern) }) {
+                if !inRaw, let hit = refWords.first(where: { has($0.1) }) {
                     return span(.asrMiss, "reference:\(hit.0)")
                 }
             }

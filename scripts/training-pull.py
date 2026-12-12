@@ -30,6 +30,7 @@ NIGHTLY_LABEL = "com.kmedved.afterword.training-nightly"
 DEFAULT_APP = "/Applications/Afterword.app"
 G2_CORPUS = "dictation-g2-corpus.tsv"
 TRENDS = "trends.jsonl"
+FIXTURES_LOCK = ".fixtures.lock"  # held briefly around test-case changes (the Mac takes it too; see TrainingVault)
 REPORT_SCHEMA = "afterword.training.report"
 # The nightly run's own time limit (re-transcribing a long backlog can take a while).
 NIGHTLY_TIMEOUT = 3 * 3600
@@ -674,6 +675,18 @@ def copy_file(src, dst_dir, name):
 
 # ---------------------------------------------------------------------------------------------- sweep
 
+def device_floor(vault, dev_dir, now):
+    """(threshold, device.json) for a device folder, as the Mac's TrainingStore applies it: the shortest of the vault's
+    window, the device's, and the one the Studio last told the phone (collected.json), and the latest purge."""
+    device = read_json(os.path.join(dev_dir, "device.json")) or {}
+    receipt = read_json(os.path.join(dev_dir, "collected.json")) or {}
+    days = [d for d in (device.get("retentionDays"), receipt.get("studioRetentionDays")) if is_num(d) and d > 0]
+    floor, _ = vault.floor(now, min(days) if days else None)
+    if is_num(receipt.get("purgeBefore")):
+        floor = max(floor, receipt["purgeBefore"])
+    return floor, device
+
+
 def sweep(vault, now=None):
     now = time.time() if now is None else now
     os.makedirs(vault.root, exist_ok=True)
@@ -692,7 +705,7 @@ def sweep_locked(vault, now):
             dev_dir = os.path.join(devroot, name)
             if not (is_uuid(name) and is_dir(dev_dir)):
                 continue
-            floor, _ = vault.floor(now, (read_json(os.path.join(dev_dir, "device.json")) or {}).get("retentionDays"))
+            floor, _ = device_floor(vault, dev_dir, now)
             floors[name] = floor
             with flocked(os.path.join(dev_dir, ".lock")):
                 for _, start, path in list_days(dev_dir):
@@ -715,12 +728,13 @@ def sweep_locked(vault, now):
     sweep_reports(vault, now, vault_floor)
 
     fixtures_path = vault.p("fixtures", "fixtures.json")
-    fx = read_json(fixtures_path)
-    if fx is not None and isinstance(fx.get("fixtures"), list) and len(fx["fixtures"]) > cap:
-        items = [f for f in fx["fixtures"] if isinstance(f, dict)]
-        items.sort(key=lambda f: f.get("approvedAt") if is_num(f.get("approvedAt")) else -math.inf, reverse=True)
-        fx["fixtures"] = items[:cap]
-        atomic_write(fixtures_path, json.dumps(fx, sort_keys=True).encode("utf-8"))
+    with flocked(vault.p(FIXTURES_LOCK)):
+        fx = read_json(fixtures_path)
+        if fx is not None and isinstance(fx.get("fixtures"), list) and len(fx["fixtures"]) > cap:
+            items = [f for f in fx["fixtures"] if isinstance(f, dict)]
+            items.sort(key=lambda f: f.get("approvedAt") if is_num(f.get("approvedAt")) else -math.inf, reverse=True)
+            fx["fixtures"] = items[:cap]
+            atomic_write(fixtures_path, json.dumps(fx, sort_keys=True).encode("utf-8"))
 
 
 def live_source_keys(vault, now):
@@ -732,8 +746,7 @@ def live_source_keys(vault, now):
         dev_dir = os.path.join(devroot, name)
         if not (is_uuid(name) and is_dir(dev_dir)):
             continue
-        device = read_json(os.path.join(dev_dir, "device.json")) or {}
-        floor, _ = vault.floor(now, device.get("retentionDays"))
+        floor, device = device_floor(vault, dev_dir, now)
         gen = device.get("generation") if is_int(device.get("generation")) else None
         for _, _, day in list_days(dev_dir):
             for kind, fname in (("dictation", "dictations.jsonl"), ("typing", "typing.jsonl")):
@@ -764,16 +777,24 @@ def sweep_reports(vault, now, floor):
             continue
         m = read_json(os.path.join(reports, stem + ".json"))
         keep = False
-        if (m and m.get("schema") == REPORT_SCHEMA and is_num(m.get("generatedAt"))
-                and isinstance(m.get("sources"), list)):
+        if well_formed_report(m):
             if live is None:
                 live = live_source_keys(vault, now)
-            expires = m.get("expiresAt")
-            keep = ((expires is None or (is_num(expires) and expires > now)) and m["generatedAt"] > floor
-                    and all(isinstance(r, dict) and f"{r.get('kind', 'dictation')}/{r.get('deviceID')}/{r.get('id')}"
-                            in live for r in m["sources"]))
+            keep = report_live(m, now, floor, live)
         if not keep:
             remove_path(path)
+
+
+def well_formed_report(m):
+    return bool(m and m.get("schema") == REPORT_SCHEMA and is_num(m.get("generatedAt")) and isinstance(m.get("sources"), list))
+
+
+def report_live(m, now, floor, live):
+    """Whether a report manifest may still be read: not expired, inside the window, quoting only what is kept."""
+    expires = m.get("expiresAt")
+    return ((expires is None or (is_num(expires) and expires > now)) and m["generatedAt"] > floor
+            and all(isinstance(r, dict) and f"{r.get('kind', 'dictation')}/{r.get('deviceID')}/{r.get('id')}"
+                    in live for r in m["sources"]))
 
 
 def filter_jsonl(path, keep):
@@ -860,10 +881,23 @@ def nightly(vault, devices, group, app=None, weekly=None, retranscribe=True, max
     return rec
 
 
-def latest_report(vault, kind="daily"):
+def latest_report(vault, kind="daily", now=None):
+    """The newest report of `kind` that may still be read (checked against what is kept now, whether or not a
+    sweep has run since), or None."""
+    now = time.time() if now is None else now
     reports = vault.p("reports")
     names = sorted(n for n in os.listdir(reports) if n.startswith(kind + "-") and n.endswith(".md")) if is_dir(reports) else []
-    return os.path.join(reports, names[-1]) if names else None
+    floor, live = None, None
+    for name in reversed(names):
+        m = read_json(os.path.join(reports, name[:-3] + ".json"))
+        if not well_formed_report(m):
+            continue
+        if live is None:
+            floor, _ = vault.floor(now)
+            live = live_source_keys(vault, now)
+        if report_live(m, now, floor, live):
+            return os.path.join(reports, name)
+    return None
 
 
 def kept_dictations(vault, now):
@@ -874,8 +908,7 @@ def kept_dictations(vault, now):
         dev_dir = os.path.join(devroot, name)
         if not (is_uuid(name) and is_dir(dev_dir)):
             continue
-        device = read_json(os.path.join(dev_dir, "device.json")) or {}
-        floor, _ = vault.floor(now, device.get("retentionDays"))
+        floor, device = device_floor(vault, dev_dir, now)
         gen = device.get("generation") if is_int(device.get("generation")) else None
         for _, _, day in list_days(dev_dir):
             outcomes = {}
@@ -947,11 +980,11 @@ def promote(vault, rid, expected=None, note=None, now=None):
     """Approves one kept dictation as a text-only test case (never its audio): what went in and what it should
     have been (`expected`, else your edit, else the text you kept). Keeps the newest under the cap. Returns the
     fixture."""
-    now = time.time() if now is None else now
     if not is_uuid(rid):
         raise PullError(f"not a dictation id: {rid}")
     os.makedirs(vault.root, exist_ok=True)
     with flocked(vault.p(".lock")):
+        now = time.time() if now is None else now  # read once the lock is held: a wait can't outlast an expiry
         _, cap, _ = vault.settings()
         if cap <= 0:
             raise PullError("Approved Test Cases is set to 0 in the Mac's Settings › Dictation › Training")
@@ -968,15 +1001,19 @@ def promote(vault, rid, expected=None, note=None, now=None):
             fixture["style"] = o["style"]
         if note:
             fixture["note"] = note
-        items = [f for f in load_fixtures(vault) if f["id"] != fixture["id"]] + [fixture]
-        items.sort(key=lambda f: f.get("approvedAt") if is_num(f.get("approvedAt")) else -math.inf, reverse=True)
-        save_fixtures(vault, items[:cap])
+        with flocked(vault.p(FIXTURES_LOCK)):
+            _, cap, _ = vault.settings()
+            if cap <= 0:
+                raise PullError("Approved Test Cases is set to 0 in the Mac's Settings › Dictation › Training")
+            items = [f for f in load_fixtures(vault) if f["id"] != fixture["id"]] + [fixture]
+            items.sort(key=lambda f: f.get("approvedAt") if is_num(f.get("approvedAt")) else -math.inf, reverse=True)
+            save_fixtures(vault, items[:cap])
     return fixture
 
 
 def remove_fixture(vault, fid):
     os.makedirs(vault.root, exist_ok=True)
-    with flocked(vault.p(".lock")):
+    with flocked(vault.p(".lock")), flocked(vault.p(FIXTURES_LOCK)):
         items = load_fixtures(vault)
         kept = [f for f in items if f["id"].upper() != fid.upper()]
         save_fixtures(vault, kept)
@@ -1156,6 +1193,9 @@ def install_agent(vault, device, group, interval, dry_run, out=sys.stdout, home=
         print(f"# would copy {os.path.abspath(__file__)} -> {plan['script']}", file=out)
         if corpus:
             print(f"# would copy {corpus} -> {plan['corpus']}", file=out)
+        if not plan["nightly"]:
+            print(f"# would run: launchctl bootout gui/{os.getuid()}/{NIGHTLY_LABEL} and remove its plist, if installed",
+                  file=out)
         for agent in agents:
             print(f"# would write {agent['plist_path']}:\n{plistlib.dumps(agent['plist']).decode()}", file=out)
             print("# would run: " + " ".join(agent["bootout"]) + " (failure ignored)", file=out)
@@ -1170,6 +1210,12 @@ def install_agent(vault, device, group, interval, dry_run, out=sys.stdout, home=
     if corpus and os.path.realpath(corpus) != os.path.realpath(plan["corpus"]):
         copy_file(corpus, bindir, G2_CORPUS)
     os.makedirs(os.path.dirname(plan["plist_path"]), exist_ok=True)
+    stale_nightly = None if plan["nightly"] else os.path.join(os.path.dirname(plan["plist_path"]), f"{NIGHTLY_LABEL}.plist")
+    if stale_nightly and os.path.lexists(stale_nightly):  # installed before, without --no-nightly
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{NIGHTLY_LABEL}"], capture_output=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(stale_nightly)
+        print(f"Removed {NIGHTLY_LABEL} (--no-nightly).", file=out)
     for agent in agents:
         atomic_write(agent["plist_path"], plistlib.dumps(agent["plist"]))
         subprocess.run(agent["bootout"], capture_output=True)
@@ -1718,6 +1764,37 @@ class TrainingPullTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             agent_plan(self.vault, "x", "g", 3600, home, nightly_at="25:00")
         self.assertIsNone(agent_plan(self.vault, "x", "g", 3600, home)["nightly"])
+        buf = io.StringIO()  # --no-nightly takes down a nightly agent installed earlier
+        install_agent(self.vault, "iPhone", "group.x", 3600, dry_run=True, out=buf, home=home)
+        self.assertIn(f"bootout gui/{os.getuid()}/{NIGHTLY_LABEL}", buf.getvalue())
+
+    def test_report_command_rechecks_sources_without_a_sweep(self):
+        a = self.vault_dictation(1, NOW - 300, "edited", "Afterword rocks")
+        b = self.vault_dictation(2, NOW - 200)
+        reports = self.vault.p("reports")
+        os.makedirs(reports)
+        for stem, src in (("daily-2025-12-11", b), ("daily-2025-12-12", a)):
+            with open(os.path.join(reports, stem + ".json"), "w") as f:
+                json.dump({"schema": REPORT_SCHEMA, "generatedAt": NOW - 60, "expiresAt": NOW + DAY,
+                           "sources": [{"kind": "dictation", "deviceID": DEV, "id": src, "capturedAt": NOW - 300}]}, f)
+            with open(os.path.join(reports, stem + ".md"), "w") as f:
+                f.write("a quote")
+        self.assertTrue(latest_report(self.vault, now=NOW).endswith("daily-2025-12-12.md"))
+        # Dropped from the vault (a tombstone) with no sweep since: its report can't be read.
+        path = os.path.join(self.vault.p("devices", DEV), utc_day(NOW - 300), "dictations.jsonl")
+        filter_jsonl(path, lambda o: o.get("id") != a)
+        self.assertTrue(latest_report(self.vault, now=NOW).endswith("daily-2025-12-11.md"))
+        self.assertIsNone(latest_report(self.vault, now=NOW + 22 * DAY))
+
+    def test_window_the_studio_last_told_the_phone_applies_like_the_mac(self):
+        old = self.vault_dictation(1, NOW - 8 * DAY, "edited", "Afterword rocks")
+        fresh = self.vault_dictation(2, NOW - 100, "edited", "Afterword rocks")
+        with open(os.path.join(self.vault.p("devices", DEV), "collected.json"), "w") as f:
+            json.dump({"schema": "afterword.training.receipt", "v": 1, "deviceID": DEV, "generation": 1,
+                       "studioRetentionDays": 7, "collectedAt": NOW - 9 * DAY}, f)
+        self.assertEqual([o["id"] for _, o, _ in kept_dictations(self.vault, NOW)], [fresh])
+        with self.assertRaises(PullError):
+            promote(self.vault, old, now=NOW)
 
 
 def self_test():

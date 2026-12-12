@@ -62,6 +62,8 @@ public enum TrainingNightly {
         public var candidates = 0
         public var reports: [String] = []
         public var notes: [String] = []
+        /// What went wrong badly enough that the run didn't do its job (a report it couldn't write).
+        public var errors: [String] = []
 
         public init() {}
     }
@@ -85,8 +87,10 @@ public enum TrainingNightly {
         for attempt in 0..<2 {
             var pass = result
             pass.reports = []
-            if analyze(vault: vault, options: options, now: clock(), result: &pass, log: log) || attempt == 1 {
+            let failed = analyze(vault: vault, options: options, clock: clock, result: &pass, log: log)
+            if failed.isEmpty || attempt == 1 {
                 result = pass
+                result.errors += failed.map { "Couldn't write the \($0) report." }
                 break
             }
         }
@@ -106,8 +110,8 @@ public enum TrainingNightly {
         let settings = vault.settings()
         var unavailable: [String: String] = [:]
         var processed = 0
-        // Newest first, so a backlog never starves today's clips.
-        for entry in vault.liveDictations(now: clock()).reversed() {
+        // Newest first across every device, so a backlog never starves today's clips.
+        for entry in vault.liveDictations(now: clock()).sorted(by: { $0.item.record.capturedAt > $1.item.record.capturedAt }) {
             guard let audio = entry.item.audioURL else { continue }
             let record = entry.item.record
             var refs = entry.store.readDerived(
@@ -153,11 +157,15 @@ public enum TrainingNightly {
             }
             guard changed else { continue }
             refs.at = clock().timeIntervalSince1970
-            if !entry.store.writeDerived(
-                refs, id: record.id, capturedAt: record.capturedAt, generation: record.generation,
-                suffix: TrainingReferenceTranscripts.fileSuffix, now: clock(),
-                retentionDays: settings.retentionDays, purgeBefore: settings.purgeBefore
-            ) {
+            // Under the vault's lock, so Delete Everything can't run between the check and the write.
+            let written = vault.withVaultLock {
+                entry.store.writeDerived(
+                    refs, id: record.id, capturedAt: record.capturedAt, generation: record.generation,
+                    suffix: TrainingReferenceTranscripts.fileSuffix, now: clock(),
+                    retentionDays: settings.retentionDays, purgeBefore: settings.purgeBefore
+                )
+            }
+            if !written {
                 result.skipped += 1
             }
         }
@@ -171,14 +179,16 @@ public enum TrainingNightly {
 
     // MARK: Analysis
 
-    /// Returns false when a report couldn't be written because something it quotes went away.
+    /// Returns the kinds of report that couldn't be written (something they quote went away, or
+    /// the folder can't be written).
     private static func analyze(
         vault: TrainingVault,
         options: Options,
-        now: Date,
+        clock: @Sendable () -> Date,
         result: inout Result,
         log: @Sendable (String) -> Void
-    ) -> Bool {
+    ) -> [String] {
+        let now = clock()
         let settings = vault.settings()
         var analyzed: [TrainingAnalyzedDictation] = []
         for entry in vault.liveDictations(now: now) {
@@ -189,12 +199,16 @@ public enum TrainingNightly {
             let attribution = TrainingAttributor.attribute(
                 record, deviceID: entry.deviceID, outcome: entry.item.outcome, references: refs, isCommonWord: options.isCommonWord
             )
-            // Written beside the dictation, so it expires and is forgotten with it.
-            guard entry.store.writeDerived(
-                attribution, id: record.id, capturedAt: record.capturedAt, generation: record.generation,
-                suffix: TrainingAttribution.fileSuffix, now: now,
-                retentionDays: settings.retentionDays, purgeBefore: settings.purgeBefore
-            ) else { continue }
+            // Written beside the dictation, so it expires and is forgotten with it; checked at the
+            // moment of writing, under the vault's lock (Delete Everything holds it).
+            let written = vault.withVaultLock {
+                entry.store.writeDerived(
+                    attribution, id: record.id, capturedAt: record.capturedAt, generation: record.generation,
+                    suffix: TrainingAttribution.fileSuffix, now: clock(),
+                    retentionDays: settings.retentionDays, purgeBefore: settings.purgeBefore
+                )
+            }
+            guard written else { continue }
             analyzed.append(TrainingAnalyzedDictation(
                 deviceID: entry.deviceID, record: record, outcome: entry.item.outcome, references: refs, attribution: attribution
             ))
@@ -216,7 +230,7 @@ public enum TrainingNightly {
         vault.updateTrends(TrainingReportBuilder.trendPoints(dictations: analyzed, typing: typing, now: now), fromDay: firstFullDay, now: now)
         let trend = vault.trends()
 
-        var ok = true
+        var failed: [String] = []
         for (kind, days, enabled) in [("daily", 1.0, options.daily), ("weekly", 7.0, options.weekly)] where enabled {
             let report = TrainingReportBuilder.build(
                 kind: kind,
@@ -229,14 +243,14 @@ public enum TrainingNightly {
                 expiry: { vault.expiry(of: $0) },
                 notes: result.notes
             )
-            if let url = vault.writeReport(report, markdown: TrainingReportBuilder.markdown(report), now: now) {
+            if let url = vault.writeReport(report, markdown: TrainingReportBuilder.markdown(report), now: clock()) {
                 result.reports.append(url.path)
                 log("[training] wrote \(url.path)")
             } else {
-                ok = false
+                failed.append(kind)
             }
         }
-        return ok
+        return failed
     }
 }
 

@@ -244,8 +244,10 @@ TrainingVault/
   is the one thing that may outlive the window (kept two years, deleted by Delete Everything).
 - Every store root (the phone's `Training/`, each `devices/<id>/`) has a `.lock` taken with
   `flock(2)` by whoever writes it: the keyboard, the app, the Mac app, or the pull tool. The vault
-  itself has a `.lock` the pull tool holds for a whole pull; the Mac's hourly sweep and Delete
-  Everything wait for it.
+  itself has a `.lock` the pull tool holds for a whole pull; the Mac's hourly sweep, Delete
+  Everything and the nightly run's derived and report writes wait for it. `.fixtures.lock` is
+  held only briefly around test-case changes (always taken after `.lock`, never before), so
+  Settings can change them while a pull runs.
 - **Delete Everything on the Mac** first sets `purgeBefore` to now, then deletes every device
   folder, the fixtures, the reports and any pull's leftover `.staging` copy: pulls refuse anything
   captured before it, and each phone's next receipt tells it to delete the same.
@@ -350,13 +352,16 @@ its proposals.
 ### What a run does
 
 1. **Sweep** the vault (expiry, purges, generations, orphaned derived files, reports).
-2. **Re-transcribe** every kept clip that has no Studio transcript yet (newest first, at most
-   `--max-clips` a run) with **Cohere 2.0 (2B)** on Metal 4 and **Parakeet** (the installed Mac
-   default) as a second reference, from installed models only (never a download or a model
-   upgrade). Each clip is re-checked as kept and inside its window right before each engine, and
-   the result is written only if it still is: an expired or forgotten clip is never processed. An
-   engine that can't load is reported once in the report's notes, not retried per clip; a named
-   `--parakeet-variant` that isn't installed is reported, never swapped for another.
+2. **Re-transcribe** every kept clip that has no Studio transcript yet (newest first across every
+   device, at most `--max-clips` a run) with **Cohere 2.0 (2B)** on Metal 4 and **Parakeet** (the
+   installed Mac default) as a second reference. Only installed models are used: never a download,
+   a model upgrade or a Core ML fallback, at any clip length. Each clip is re-checked as kept and
+   inside its window right before each engine. The result is written only if it still is, under
+   the vault's lock, so Delete Everything can't run in between: an expired or forgotten clip is
+   never processed. An engine that can't load is reported once in the report's notes, not retried
+   per clip. A named `--parakeet-variant` that isn't installed fails the run at start, even when
+   every clip already has a Parakeet transcript; it is never swapped for another. Studio
+   transcripts are kept per engine, so switching the variant applies to clips not yet transcribed.
 3. **Attribute** each dictation against its outcome and the Studio's transcripts
    (`derived/<id>.attr.json`):
    - **edited**: every change from what went in to what the user left is put in one bucket:
@@ -367,9 +372,14 @@ its proposals.
      - **cleanup under-edit**: the user deleted hesitations (um, uh…) or a stutter;
      - **reworded**: the user changed what they said. It is listed but excluded from error rates.
    - **unchanged**: no mistakes (counts toward the reviewed words).
-   - **undone / re-dictated / unknown** (every Mac dictation): no edit to go by. When the Studio's
-     independent engines agree with each other and not with what went in, it is reported
-     separately as **probably misheard**, never mixed into the error rates.
+   - **undone / re-dictated / unknown** (every Mac dictation): no edit to go by. Only the Studio
+     engines *independent* of the one that made the text count; Cohere 2B doesn't check Cohere 2B.
+     It is reported separately as **probably misheard**, never mixed into the error rates, when:
+     - with two or more, they agree with each other (within 15 %) and miss what went in by 20 % or more;
+     - with only one (a Mac dictation made by Cohere 2B has only Parakeet), it misses what went in by a third or more.
+
+     Its evidence says which (`references-agree` or `reference:<engine>`). Probable misses never
+     feed proposals.
 4. **Propose** fixes from the window's misses and typing, each scored **fixes N / breaks M**: the
    number of cases it moves closer to, and further from, what was wanted, on
    - your edits (what you changed them to),
@@ -388,7 +398,9 @@ its proposals.
 
    A ⚠ marks a replacement made only of ordinary words. **Nothing is applied**: try a proposal in
    Settings (dictionary, cleanup) or code (typing), then watch the next reports.
-5. **Report**: trends rewritten for days wholly inside the window (`reports/trends.jsonl`), and
+5. **Report**: trends updated for days wholly inside the window (`reports/trends.jsonl`; a day's
+   counts are only ever raised, so a device's shorter window or a forgotten dictation never
+   erases them), and
    the daily report (captures from the last 24 hours) plus, on Sundays, the weekly one (7 days).
    Each has a summary by source (iPhone keyboard, Mac push-to-talk), error words by bucket, the
    no-outcome and probably-misheard counts, how far each engine's text is from the Studio's
@@ -399,5 +411,11 @@ its proposals.
 
 The window from capture applies to everything a run makes: re-transcriptions and attributions sit
 beside their dictation and go with it; reports carry their sources and go when the first of them
-does (see the vault format above). Only the counts in `trends.jsonl` outlive the window. Test cases
-are text only and leave the window only by explicit `promote`.
+does (see the vault format above). Mac Settings and `report` check a report's sources again when
+reading it, so a report whose dictation was just forgotten is hidden even before the next sweep
+deletes it. Only the counts in `trends.jsonl` outlive the window. Test cases are text only and
+leave the window only by explicit `promote`. `promote` checks the window once it holds the vault's
+lock. Every change to the test cases, from the Mac or the pull tool, holds `.fixtures.lock`: a
+removal or a lower cap is never undone by a promotion running at the same moment.
+
+A run whose report can't be written exits non-zero, and `nightly.jsonl` records it as a failure.

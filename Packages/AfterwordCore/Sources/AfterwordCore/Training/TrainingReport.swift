@@ -44,7 +44,9 @@ public struct TrainingReportGroup: Codable, Equatable, Sendable {
         }
         switch attribution.outcome {
         case .edited, .unchanged:
-            reviewedWords += attribution.words
+            // Reworded words count neither as mistakes nor toward the words reviewed.
+            let reworded = attribution.spans.filter { $0.bucket == .rewording }.reduce(0) { $0 + $1.words }
+            reviewedWords += max(attribution.words - reworded, 0)
             errorWords += attribution.errorWords
             for span in attribution.spans {
                 bucketWords[span.bucket.rawValue, default: 0] += span.words
@@ -92,6 +94,12 @@ public struct TrainingTrendPoint: Codable, Equatable, Sendable {
         self.updatedAt = updatedAt
         self.sources = sources
         self.typing = typing
+    }
+
+    /// Dictations and typing records counted.
+    public var recordCount: Int {
+        sources.values.reduce(0) { $0 + $1.dictations }
+            + typing.decisions.values.reduce(0, +) + typing.corrections.values.reduce(0, +)
     }
 }
 
@@ -415,19 +423,26 @@ extension TrainingVault {
         return ref.capturedAt + Double(days) * 86_400
     }
 
-    /// Writes a report and its Markdown, only if everything it quotes is still kept (checked
-    /// again after writing). Returns the Markdown file, or nil when a source went away.
+    /// Writes a report and its Markdown, only if it hasn't expired and everything it quotes is
+    /// still kept (checked again after writing). Returns the Markdown file, or nil when a source
+    /// went away or the files couldn't be written.
     @discardableResult
     public func writeReport(_ report: TrainingReport, markdown: String, now: Date = Date()) -> URL? {
         var written: URL?
         withVaultLock {
-            guard sourcesLive(report.sources, now: now) else { return }
+            guard report.expiresAt.map({ $0 > now.timeIntervalSince1970 }) ?? true,
+                  sourcesLive(report.sources, now: now) else { return }
             let folder = root.appendingPathComponent(Self.reportsFolderName, isDirectory: true)
             guard (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)) != nil,
                   let json = try? TrainingStore.encoder.encode(report) else { return }
             let jsonURL = folder.appendingPathComponent("\(report.fileStem).json")
             let mdURL = folder.appendingPathComponent("\(report.fileStem).md")
-            // The manifest goes first: a Markdown file without one is deleted by the next sweep.
+            // An earlier run's Markdown goes before the new manifest (cut short in between, the
+            // old quotes would sit under a manifest that doesn't list them); then the manifest
+            // first: a Markdown file without one is deleted by the next sweep.
+            if FileManager.default.fileExists(atPath: mdURL.path) {
+                guard (try? FileManager.default.removeItem(at: mdURL)) != nil else { return }
+            }
             guard (try? json.write(to: jsonURL, options: .atomic)) != nil,
                   (try? Data(markdown.utf8).write(to: mdURL, options: .atomic)) != nil else {
                 try? FileManager.default.removeItem(at: jsonURL)
@@ -443,12 +458,24 @@ extension TrainingVault {
         return written
     }
 
-    /// Reports on disk, newest first.
-    public func reports() -> [TrainingReport] {
+    /// Reports that may still be read, newest first: not expired, inside the window, and quoting
+    /// only what is still kept (whether or not a sweep has run since).
+    public func reports(now: Date = Date()) -> [TrainingReport] {
         let folder = root.appendingPathComponent(Self.reportsFolderName, isDirectory: true)
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        return names.filter { $0.hasSuffix(".json") }.compactMap { name in
+        let reports = names.filter { $0.hasSuffix(".json") }.compactMap { name in
             (try? Data(contentsOf: folder.appendingPathComponent(name))).flatMap { try? JSONDecoder().decode(TrainingReport.self, from: $0) }
+        }
+        guard !reports.isEmpty else { return [] }
+        let settings = settings()
+        let cutoff = TrainingCapture.cutoff(now: now, retentionDays: settings.retentionDays).timeIntervalSince1970
+        let live = liveSourceKeys(now: now)
+        return reports.filter { report in
+            report.schema == TrainingReport.schemaName
+                && report.expiresAt.map { $0 > now.timeIntervalSince1970 } ?? true
+                && report.generatedAt > cutoff
+                && report.generatedAt > (settings.purgeBefore ?? -.infinity)
+                && report.sources.allSatisfy { live.contains(Self.sourceKey($0)) }
         }.sorted { $0.generatedAt > $1.generatedAt }
     }
 
@@ -460,17 +487,19 @@ extension TrainingVault {
             .sorted { $0.day < $1.day }
     }
 
-    /// Replaces the trend lines of every day from `firstDay` on (days still fully inside the
-    /// window) with `points`, keeps earlier days as last written, and drops days past
-    /// `trendRetentionDays`.
+    /// Updates the trend line of each day from `firstDay` on (days still fully inside the vault's
+    /// window) with `points`, but only where a point counts at least as much as the day's line
+    /// already does: counts outlive their sources, so a device's shorter window or a forgotten
+    /// dictation never erases a day. Drops days past `trendRetentionDays`.
     public func updateTrends(_ points: [TrainingTrendPoint], fromDay firstDay: String, now: Date = Date()) {
         withVaultLock {
             let folder = root.appendingPathComponent(Self.reportsFolderName, isDirectory: true)
             guard (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)) != nil else { return }
             let oldest = TrainingCapture.dayFolderName(for: now.addingTimeInterval(-Double(Self.trendRetentionDays) * 86_400))
             var byDay = Dictionary(trends().map { ($0.day, $0) }, uniquingKeysWith: { _, last in last })
-            for day in byDay.keys where day >= firstDay { byDay[day] = nil }
-            for point in points where point.day >= firstDay { byDay[point.day] = point }
+            for point in points where point.day >= firstDay {
+                if byDay[point.day].map({ point.recordCount >= $0.recordCount }) ?? true { byDay[point.day] = point }
+            }
             let lines = byDay.values.filter { $0.day >= oldest }.sorted { $0.day < $1.day }
                 .compactMap { try? TrainingStore.encoder.encode($0) }
             var data = Data()

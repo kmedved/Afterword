@@ -104,11 +104,31 @@ struct TrainingAttributionTests {
         #expect(homophone.attribution.spans.map(\.bucket) == [.asrMiss])
     }
 
-    @Test("Rewording is kept apart and isn't counted as a mistake")
+    @Test("Rewording is kept apart and isn't counted as a mistake or toward the words reviewed")
     func rewording() {
         let item = analyzed(record("please call me later"), .edited, final: "please send the quarterly numbers before lunch")
         #expect(item.attribution.spans.map(\.bucket) == [.rewording])
         #expect(item.attribution.errorWords == 0)
+        var group = TrainingReportGroup()
+        group.add(item)
+        group.add(analyzed(record("meet at the kafe"), .edited, final: "meet at the cafe"))
+        #expect(group.errorWords == 1 && group.reviewedWords == 5)
+    }
+
+    @Test("Cutting the end (or start) of a dictation is rewording, not formatting")
+    func cutEnds() {
+        let end = analyzed(record("please call me after the meeting"), .edited, final: "please call me")
+        #expect(end.attribution.spans.map(\.bucket) == [.rewording])
+        #expect(end.attribution.errorWords == 0)
+        let endWithPeriod = analyzed(record("please call me after the meeting", formatted: "Please call me after the meeting."), .edited, final: "Please call me.")
+        #expect(endWithPeriod.attribution.spans.map(\.bucket) == [.rewording])
+        let start = analyzed(record("so anyway as I said please call me"), .edited, final: "please call me")
+        #expect(start.attribution.spans.map(\.bucket) == [.rewording])
+        #expect(TrainingText.contains(["a", "b", "c"], ["b", "c"], atEnd: true))
+        #expect(!TrainingText.contains(["a", "b", "c"], ["a", "b"], atEnd: true))
+        #expect(TrainingText.contains(["a", "b", "a"], ["a"]))
+        #expect(TrainingText.contains(["a", "b", "a"], ["a"], atEnd: true))
+        #expect(!TrainingText.contains(["b", "a"], ["a"], atStart: true))
     }
 
     @Test("Without an edit, a miss is inferred only when the Studio's independent engines agree with each other and not with it")
@@ -276,7 +296,7 @@ struct TrainingNightlyTests {
         )
         #expect(attribution?.spans.map(\.bucket) == [.asrMiss])
         #expect(result.reports.count == 2)
-        let reports = vault.reports()
+        let reports = vault.reports(now: now)
         #expect(Set(reports.map(\.kind)) == ["daily", "weekly"])
         let daily = try #require(reports.first { $0.kind == "daily" })
         #expect(daily.misses.first?.ref.id == edited.id)
@@ -303,7 +323,7 @@ struct TrainingNightlyTests {
         })
         #expect(expired.dictations == 0 && expired.transcribed == 0)
         #expect(derived(root, edited).isEmpty)
-        #expect(vault.reports().allSatisfy { $0.sources.isEmpty })
+        #expect(vault.reports(now: later).allSatisfy { $0.sources.isEmpty })
         #expect(vault.trends().contains { $0.sources["ios-keyboard"]?.dictations == 2 })
     }
 
@@ -352,7 +372,7 @@ struct TrainingNightlyTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let kept = try keep(vault, record("meet at the kafe"), outcome: .edited, final: "meet at the cafe")
         _ = await TrainingNightly.run(vault: vault, options: .init(retranscribe: false), clock: { now }, transcribe: nil)
-        #expect(vault.reports().count == 1)
+        #expect(vault.reports(now: now).count == 1)
         let reports = root.appendingPathComponent("reports")
         try Data("stray quote".utf8).write(to: reports.appendingPathComponent("stray.md"))
         // A derived file with no dictation is removed by the sweep.
@@ -361,12 +381,14 @@ struct TrainingNightlyTests {
         vault.sweep(now: now)
         #expect(!FileManager.default.fileExists(atPath: reports.appendingPathComponent("stray.md").path))
         #expect(!FileManager.default.fileExists(atPath: orphan.path))
-        #expect(vault.reports().count == 1)
+        #expect(vault.reports(now: now).count == 1)
 
         #expect(vault.store(deviceID: deviceID).forget(id: kept.id, now: now))
         #expect(derived(root, kept).isEmpty)
+        // Unreadable at once, before any sweep deletes it.
+        #expect(vault.reports(now: now).isEmpty)
         vault.sweep(now: now)
-        #expect(vault.reports().isEmpty)
+        #expect(vault.reports(now: now).isEmpty)
         #expect(((try? FileManager.default.contentsOfDirectory(atPath: reports.path)) ?? []) == [TrainingVault.trendsFileName])
     }
 
@@ -390,6 +412,11 @@ struct TrainingNightlyTests {
         #expect(vault.writeReport(report([ref]), markdown: "ok", now: now) != nil)
         #expect(vault.writeReport(report([ref, gone]), markdown: "no", now: now) == nil)
         #expect(report([ref]).expiresAt == kept.capturedAt + 21 * day)
+        // Never written once it has expired.
+        #expect(vault.writeReport(report([]), markdown: "late", now: now) != nil)
+        var expired = report([])
+        expired.expiresAt = now.timeIntervalSince1970 - 1
+        #expect(vault.writeReport(expired, markdown: "late", now: now) == nil)
     }
 
     @Test("Approved test cases keep what the pipeline produced, and Delete Everything removes reports and trends")
@@ -403,6 +430,55 @@ struct TrainingNightlyTests {
         _ = await TrainingNightly.run(vault: vault, options: .init(retranscribe: false), clock: { now }, transcribe: nil)
         #expect(!vault.trends().isEmpty)
         vault.deleteEverything(now: now)
-        #expect(vault.trends().isEmpty && vault.reports().isEmpty && vault.fixtures().isEmpty)
+        #expect(vault.trends().isEmpty && vault.reports(now: now).isEmpty && vault.fixtures().isEmpty)
+    }
+
+    @Test("maxClips picks the newest clip across every device, not per device")
+    func newestAcrossDevices() async throws {
+        let (vault, root) = vault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let newest = try keep(vault, record("new one", at: now.timeIntervalSince1970 - 60))
+        let otherID = "22222222-3333-4444-5555-666666666666"
+        let other = vault.store(deviceID: otherID)
+        other.updateDevice(creating: TrainingDeviceInfo(deviceID: otherID, platform: "ios", name: "iPhone 2"), { $0.enrolled = true }, now: now)
+        let wav = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).wav")
+        try Data(repeating: 1, count: 64).write(to: wav)
+        _ = try #require(other.appendDictation(record("old one", at: now.timeIntervalSince1970 - 7_200), audio: wav))
+        let result = await TrainingNightly.run(
+            vault: vault, options: .init(engines: ["parakeet"], maxClips: 1), clock: { now },
+            transcribe: { _, audio in
+                #expect(audio.lastPathComponent.hasPrefix(newest.id))
+                return "new one"
+            }
+        )
+        #expect(result.transcribed == 1 && result.waiting == 1)
+    }
+
+    @Test("A day's trend counts outlive its dictations when a device's window is shorter than the vault's")
+    func trendsOutliveSources() async throws {
+        let (vault, root) = vault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        vault.store(deviceID: deviceID).updateDevice(creating: TrainingDeviceInfo(deviceID: deviceID, platform: "ios", name: "iPhone"), {
+            $0.retentionDays = 7
+        }, now: now)
+        let old = try keep(vault, record("meet at the kafe", at: now.timeIntervalSince1970 - 3 * day), outcome: .edited, final: "meet at the cafe")
+        _ = await TrainingNightly.run(vault: vault, options: .init(retranscribe: false), clock: { now }, transcribe: nil)
+        let dayName = TrainingCapture.dayFolderName(for: Date(timeIntervalSince1970: old.capturedAt))
+        #expect(vault.trends().first { $0.day == dayName }?.sources["ios-keyboard"]?.dictations == 1)
+        let later = now.addingTimeInterval(5 * day)
+        let result = await TrainingNightly.run(vault: vault, options: .init(retranscribe: false), clock: { later }, transcribe: nil)
+        #expect(result.dictations == 0)
+        #expect(vault.trends().first { $0.day == dayName }?.sources["ios-keyboard"]?.dictations == 1)
+    }
+
+    @Test("A report that can't be written makes the run fail")
+    func reportWriteFailure() async throws {
+        let (vault, root) = vault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try keep(vault, record("meet at the kafe"), outcome: .edited, final: "meet at the cafe")
+        try Data("not a folder".utf8).write(to: root.appendingPathComponent(TrainingVault.reportsFolderName))
+        let result = await TrainingNightly.run(vault: vault, options: .init(retranscribe: false), clock: { now }, transcribe: nil)
+        #expect(result.reports.isEmpty)
+        #expect(result.errors == ["Couldn't write the daily report."])
     }
 }
