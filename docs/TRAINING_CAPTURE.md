@@ -14,15 +14,22 @@ automatically ([Nightly analysis](#nightly-analysis-phase-2)).
   `AFTERWORD_OWNER_BUILD` to every app target (Debug and the daily Release builds signed with
   Apple Development). `App/Config/Distribution.xcconfig`, which every TestFlight, App Store and
   Developer ID archive passes on the command line, swaps it for `AFTERWORD_DISTRIBUTION`.
-  - Every call site that captures, the enrollment screen, the Settings rows, and the keyboard
+  - Every call site that captures, the default enrollment, the Settings rows, and the keyboard
     hooks are inside `#if AFTERWORD_OWNER_BUILD`.
   - The shared storage (`AfterwordCore/Training/`) is inside `#if !AFTERWORD_DISTRIBUTION`, which
     `Distribution.xcconfig` also reaches because command-line build settings apply to Swift
     package targets.
   - Distribution builds delete any leftover `Training/` folder (iPhone) or `TrainingVault/`
     (Mac) at launch. Personal builds never wipe at launch: they only delete what has expired.
-- **Explicit enrollment.** Nothing is kept until the user turns on **Keep Dictations for Training**
-  and accepts a one-time consent sheet (per device). It stays on until turned off or paused.
+- **On by default in personal builds** (DEC-13, [DECISIONS.md §18](DECISIONS.md)). A device that
+  has never had Training Capture set (no `device.json`) is enrolled the first time the app
+  launches, or the keyboard opens, with the default window and typing included; there is no
+  consent sheet. The owner's choice is never overridden. Turning **Keep Dictations for Training**
+  off, Pause, Forget Last Dictation and Delete Everything all keep `device.json` and stick, and an
+  unreadable `device.json` is never replaced. Distribution builds have none of this code and
+  still delete any leftovers at launch, settings included: a distribution build installed over a
+  personal one is a full reset, and a personal build installed afterwards starts again from the
+  default (on).
 
 ## What is kept
 
@@ -74,14 +81,13 @@ unless the keyboard saw it still in place.
 
 ## Controls
 
-- **iPhone · Settings › Keyboard › Training Capture:** Keep Dictations for Training (consent on
-  first use), Pause, Keep For, Include Typing Corrections, counts and size, oldest capture and the
+- **iPhone · Settings › Keyboard › Training Capture:** Keep Dictations for Training (on by
+  default), Pause, Keep For, Include Typing Corrections, counts and size, oldest capture and the
   next deletion, "Collected by Mac Studio …", Forget Last Dictation, Delete Everything.
 - **Keyboard:** a tray in the recording panel while this dictation will be kept; **tap it** to
   keep this one out (it turns into an empty tray). Settings › Forget Last Dictation removes one
   already kept.
-- **Mac · Settings › Dictation › Training:** Keep Push-to-Talk Dictations (consent on first use),
-  Pause, Keep For, Approved Test Cases cap (and the list, each deletable), vault size per device,
+- **Mac · Settings › Dictation › Training:** Keep Push-to-Talk Dictations (on by default), Pause, Keep For, Approved Test Cases cap (and the list, each deletable), vault size per device,
   last pull per device, the latest report (Open) and its proposals with their scores, Reveal in
   Finder, Delete Everything.
 
@@ -248,9 +254,11 @@ TrainingVault/
   Everything and the nightly run's derived and report writes wait for it. `.fixtures.lock` is
   held only briefly around test-case changes (always taken after `.lock`, never before), so
   Settings can change them while a pull runs.
-- **Delete Everything on the Mac** first sets `purgeBefore` to now, then deletes every device
-  folder, the fixtures, the reports and any pull's leftover `.staging` copy: pulls refuse anything
-  captured before it, and each phone's next receipt tells it to delete the same.
+- **Delete Everything on the Mac** first sets `purgeBefore` to now, then deletes every phone's
+  device folder, the fixtures, the reports and any pull's leftover `.staging` copy: pulls refuse
+  anything captured before it, and each phone's next receipt tells it to delete the same. The
+  Mac's own capture is deleted in place (every day folder, a new generation) and keeps its
+  `device.json`, so its on, off or pause setting is never missing, even if the deletion is cut short.
 
 ## Mac Studio pull (`scripts/training-pull.py`)
 
@@ -280,8 +288,8 @@ Each pull:
 5. sweeps the vault and appends one line to `pulls.jsonl`.
 
 The tool runs only against development-signed installs: `devicectl` can't read the App Group of
-an App Store or TestFlight build. A phone with no `Training` folder (never enrolled) is a clean
-no-op. A WAV that still looks mid-write, or hasn't arrived yet, holds its dictation back for the next
+an App Store or TestFlight build. A phone with no `Training` folder (a personal build not yet
+launched, or a distribution build) is a clean no-op. A WAV that still looks mid-write, or hasn't arrived yet, holds its dictation back for the next
 pull during its first hour, then the text goes in without it. Expiry is judged after the copy
 finishes, so a long transfer can't carry a record past its window. A pull cut short between
 copying a WAV and writing its line leaves no audio behind: tombstones and sweeps delete audio with
@@ -291,8 +299,8 @@ rather than risk bringing back deleted records.
 ### Spike: is an unattended wireless pull reliable? (pass bar)
 
 Setup on the Mac Studio: pair the iPhone once in Xcode (Devices and Simulators, "Connect via
-network"), install a personal Debug or Release build on it, enroll in Settings › Keyboard › Training
-Capture, dictate a few times, then:
+network"), install a personal Debug or Release build on it, open the app or the keyboard once (capture is on
+by default; check Settings › Keyboard › Training Capture), dictate a few times, then:
 
 ```bash
 python3 scripts/training-pull.py pull --device <name or identifier>   # once by hand: expect ingested > 0

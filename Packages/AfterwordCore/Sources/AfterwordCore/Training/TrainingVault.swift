@@ -240,22 +240,22 @@ public final class TrainingVault: @unchecked Sendable {
 
     /// Deletes every device's capture, the test cases, the reports and any pull's leftover copy,
     /// and refuses anything captured until now, so neither a later pull nor a phone's leftovers
-    /// bring it back (the refusal is written first). This Mac's own capture moves to a new
-    /// generation and keeps its enrollment. Waits for a pull under way (call it off the main thread).
+    /// bring it back (the refusal is written first). This Mac's own capture is deleted in place:
+    /// it moves to a new generation and its `device.json` (on, off or paused) is never removed,
+    /// so no moment exists, even cut short, where a launch would take it for never set. Waits for
+    /// a pull under way (call it off the main thread).
     public func deleteEverything(now: Date = Date()) {
         withVaultLock {
             updateSettings(now: now) { $0.purgeBefore = max($0.purgeBefore ?? 0, now.timeIntervalSince1970) }
-            let local = settings().localDeviceID.map { store(deviceID: $0) }
-            local?.deleteEverything(now: now)
-            let localDevice = local?.device()
-            for id in deviceIDs() {
+            let localID = settings().localDeviceID
+            // Its own Delete Everything deletes every day folder (derived files included); if it
+            // can't run (never set, or its tombstone can't be written), the folder goes instead.
+            let keptLocal = localID.map { store(deviceID: $0).deleteEverything(now: now) } ?? false
+            for id in deviceIDs() where !(keptLocal && id == localID) {
                 try? fileManager.removeItem(at: devicesRoot.appendingPathComponent(id, isDirectory: true))
             }
             for folder in [Self.fixturesFolderName, Self.reportsFolderName, Self.stagingFolderName] {
                 try? fileManager.removeItem(at: root.appendingPathComponent(folder, isDirectory: true))
-            }
-            if let local, let localDevice {
-                local.updateDevice(creating: localDevice, { $0 = localDevice }, now: now)
             }
         }
     }

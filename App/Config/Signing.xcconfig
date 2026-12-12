@@ -16,8 +16,8 @@ AFTERWORD_APS_ENVIRONMENT = development
 // AFTERWORD_DISTRIBUTION, which removes it from the apps and the packages alike.
 AFTERWORD_BUILD_CONDITION = AFTERWORD_OWNER_BUILD
 SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) $(AFTERWORD_BUILD_CONDITION)
-AFTERWORD_KEYBOARD_MIC_USAGE = The Afterword keyboard uses your microphone to dictate. The audio is transcribed on your iPhone. In this personal build you can choose to keep your own dictations for a few weeks to tune Afterword on your Mac; otherwise the audio is discarded right after and never leaves the device.
-AFTERWORD_KEYBOARD_SPEECH_USAGE = The Afterword keyboard transcribes your dictation with Apple's on-device speech recognition. The audio stays on your iPhone and is discarded after transcription unless you choose to keep your dictations for training.
-AFTERWORD_MAC_MIC_USAGE = Afterword uses your microphone to record voice notes and for push-to-talk dictation. Everything is transcribed locally on this Mac; dictation audio is never saved unless you choose to keep your dictations for training in this personal build.
+AFTERWORD_KEYBOARD_MIC_USAGE = The Afterword keyboard uses your microphone to dictate. The audio is transcribed on your iPhone. This personal build keeps your own dictations for a few weeks by default, for your Mac to collect and tune Afterword; turn that off in Settings › Keyboard › Training Capture and the audio is discarded right after and never leaves your devices.
+AFTERWORD_KEYBOARD_SPEECH_USAGE = The Afterword keyboard transcribes your dictation with Apple's on-device speech recognition. The audio stays on your iPhone; this personal build keeps your own dictations for training by default unless you turn that off.
+AFTERWORD_MAC_MIC_USAGE = Afterword uses your microphone to record voice notes and for push-to-talk dictation. Everything is transcribed locally on this Mac; this personal build keeps your own push-to-talk dictations on this Mac for training by default unless you turn that off.
 
 #include? "Signing.local.xcconfig"

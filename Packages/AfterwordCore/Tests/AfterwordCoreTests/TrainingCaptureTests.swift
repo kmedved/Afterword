@@ -108,6 +108,34 @@ struct TrainingStoreTests {
         #expect(store.summary(now: now).dictations == 1)
     }
 
+    @Test("Personal builds enroll a new device by default; turning it off, pausing or Delete Everything is never overridden")
+    func enrollByDefault() throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TrainingStore(root: root)
+        func initial() -> TrainingDeviceInfo { TrainingDeviceInfo(platform: "ios", name: "iPhone", retentionDays: 14) }
+        let device = try #require(store.enrollByDefault(initial(), now: now))
+        #expect(device.isCapturing && device.includeTyping && device.retentionDays == 14)
+        #expect(device.consentedAt == now.timeIntervalSince1970)
+        #expect(store.appendDictation(dictation(at: now.timeIntervalSince1970), audio: nil) != nil)
+        #expect(store.enrollByDefault(initial(), now: now.addingTimeInterval(60)) == device)
+
+        // Turned off: it stays off, and nothing is kept.
+        store.updateDevice(creating: initial(), { $0.enrolled = false }, now: now)
+        #expect(store.enrollByDefault(initial(), now: now)?.enrolled == false)
+        #expect(store.appendDictation(dictation(at: now.timeIntervalSince1970), audio: nil) == nil)
+        // Paused: it stays paused, through Delete Everything too.
+        store.updateDevice(creating: initial(), { $0.enrolled = true; $0.paused = true }, now: now)
+        #expect(store.deleteEverything(now: now))
+        let after = try #require(store.enrollByDefault(initial(), now: now))
+        #expect(after.enrolled && after.paused && !after.isCapturing && after.generation == 2)
+        // An unreadable device.json is never replaced by a default.
+        let file = root.appendingPathComponent(TrainingStore.deviceFileName)
+        try Data("{".utf8).write(to: file)
+        #expect(store.enrollByDefault(initial(), now: now) == nil)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "{")
+    }
+
     @Test("A kept dictation's WAV is moved (not copied) into its UTC day folder and stamped with the generation")
     func adoptsAudio() throws {
         let (store, root) = enrolledStore()
@@ -382,6 +410,17 @@ struct TrainingVaultTests {
         let device = try #require(local.device())
         #expect(device.enrolled && device.generation == 2)
         #expect(vault.settings().localDeviceID == device.deviceID || vault.settings().localDeviceID != nil)
+
+        // The Mac's own capture, paused, is deleted in place: its device.json is never removed, so
+        // the pause survives Delete Everything and the next launch's default.
+        local.updateDevice(creating: TrainingDeviceInfo(platform: "macos", name: "Mac"), { $0.paused = true }, now: now)
+        let phone = vault.store(deviceID: UUID().uuidString)
+        phone.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.enrolled = true }, now: now)
+        vault.deleteEverything(now: now.addingTimeInterval(60))
+        #expect(!FileManager.default.fileExists(atPath: phone.root.path))
+        let paused = try #require(local.enrollByDefault(TrainingDeviceInfo(platform: "macos", name: "Mac"), now: now))
+        #expect(paused.enrolled && paused.paused && paused.generation == 3)
+        #expect(local.summary(now: now).dictations == 0)
     }
 
     @Test("A phone's folder in the vault keeps its audio although it holds the Studio's own receipt")

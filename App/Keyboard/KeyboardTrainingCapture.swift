@@ -2,11 +2,13 @@
 import AfterwordCore
 import AfterwordKeyboardKit
 import Foundation
+import UIKit
 
 /// Personal builds only (`docs/TRAINING_CAPTURE.md`): keeps the owner's own keyboard dictations
 /// (the WAV moved, never copied), what became of them, and filtered typing in the App Group's
-/// `Training/` folder for the Mac Studio's pull. Nothing is kept until the owner enrolls in the
-/// app (Settings › Keyboard › Training Capture), and everything expires on its own.
+/// `Training/` folder for the Mac Studio's pull. On by default for a device that has never had it
+/// set (the owner can turn it off or pause it in Settings › Keyboard › Training Capture, and that
+/// sticks), and everything expires on its own.
 /// Distribution builds don't compile this file.
 @MainActor
 final class KeyboardTrainingCapture {
@@ -39,6 +41,10 @@ final class KeyboardTrainingCapture {
     /// what has expired is deleted (off the main thread, at most every ten minutes).
     func keyboardWillAppear(fieldAllowsCapture: @escaping @MainActor () -> Bool) {
         device = store.device()
+        if device == nil {
+            // Opened before the app ever ran: capture starts on, as the app would set it.
+            device = store.enrollByDefault(TrainingDeviceInfo(platform: "ios", name: UIDevice.current.name))
+        }
         KeyboardTrainingHooks.isTypingCaptureOn = { [weak self] in
             guard let device = self?.device else { return false }
             return device.isCapturing && device.includeTyping
