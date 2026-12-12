@@ -396,12 +396,19 @@ final class AfterwordStore: ObservableObject {
                 .filter { $0 }
                 .sink { [weak self] _ in self?.dictationSession?.yieldToRecording() }
                 .store(in: &cancellables)
-            // Sync iPhone keyboard dictionary changes up to CloudKit's `Library` zone.
+            // Mirror existing personal vocabulary into the narrow shared-speech App Group on launch (offline-safe).
+            if let bridge = session.bridge ?? KeyboardBridge.shared() {
+                SharedSpeechModels.mirrorVocabulary(bridge.preferences.vocabulary, log: log)
+            }
+            // Sync iPhone keyboard dictionary changes to the narrow shared-speech group (offline-safe)
+            // and up to CloudKit's `Library` zone.
             keyboardPrefsObserver = KeyboardBridgeSignalObserver(.preferences) { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, !self.isApplyingCloudDictationToKeyboard,
                           let bridge = self.dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
-                    await self.cloudSync?.syncLocalDictation(vocabulary: bridge.preferences.vocabulary, appProfiles: nil)
+                    let vocabulary = bridge.preferences.vocabulary
+                    SharedSpeechModels.mirrorVocabulary(vocabulary, log: self.log)
+                    await self.cloudSync?.syncLocalDictation(vocabulary: vocabulary, appProfiles: nil)
                 }
             }
         }
@@ -506,9 +513,16 @@ final class AfterwordStore: ObservableObject {
         guard !isDemoMode, let shared = SharedSpeechModels.parakeetRoot else { return appRoot }
         excludeFromBackup(shared)
         SharedSpeechModels.moveLegacyParakeetModels(from: appRoot, to: shared, log: log)
-        // Folders downloaded before the keyboard could load them get its completion marker.
+        // Folders downloaded before the keyboard could load them get its completion marker, then
+        // complete Parakeet bundles are mirrored to the narrow shared-speech App Group.
+        let allowedFolders = ParakeetModelStore.knownFolderNames
         Task.detached(priority: .utility) {
             await ParakeetModelStore(modelsRootURL: shared, log: log).markInstalledVariantsComplete()
+            await SharedSpeechModels.parakeetMirror.syncAll(
+                from: shared,
+                allowedFolderNames: allowedFolders,
+                log: log
+            )
         }
         return shared
         #else
@@ -864,6 +878,7 @@ final class AfterwordStore: ObservableObject {
             ledger.applyVocabulary(to: &prefs)
         }
         if updated.vocabulary != before {
+            SharedSpeechModels.mirrorVocabulary(updated.vocabulary, log: log)
             KeyboardBridgeSignal.preferences.post()
             log.info("Synced CloudKit dictation dictionary into iPhone keyboard (\(updated.vocabulary.cleanedTerms.count) terms)")
         }

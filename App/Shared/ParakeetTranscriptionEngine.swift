@@ -38,6 +38,7 @@ actor ParakeetModelStore {
     let modelsRootURL: URL
     private let log: AppLog
     private let asrConfig: ASRConfig
+    private let mirrorToSharedSpeech: Bool
     private var loadedVariant: String?
     private var loadedManager: AsrManager?
     private var loadedDecoderLayers: Int = 2
@@ -48,10 +49,16 @@ actor ParakeetModelStore {
 
     /// `asrConfig`: the keyboard decodes one chunk at a time (`parallelChunkConcurrency: 1`), so a
     /// long dictation never holds several chunks' buffers inside its memory limit.
-    init(modelsRootURL: URL, log: AppLog, asrConfig: ASRConfig = .default) {
+    init(
+        modelsRootURL: URL,
+        log: AppLog,
+        asrConfig: ASRConfig = .default,
+        mirrorToSharedSpeech: Bool = false
+    ) {
         self.modelsRootURL = modelsRootURL
         self.log = log
         self.asrConfig = asrConfig
+        self.mirrorToSharedSpeech = mirrorToSharedSpeech
         // Keep FluidAudio internal debug logs (which may contain transcript tokens) quiet.
         AppLogger.minimumLevel = .warning
         AppLogger.mirrorsToConsole = false
@@ -155,6 +162,14 @@ actor ParakeetModelStore {
         return modelsRootURL.appendingPathComponent(folderName, isDirectory: true)
     }
 
+    /// Allowlisted on-disk folder names for every Parakeet preset in `ParakeetModelCatalog`.
+    static var knownFolderNames: Set<String> {
+        let placeholderRoot = URL(fileURLWithPath: "/", isDirectory: true)
+        return Set(ParakeetModelCatalog.presets.compactMap { preset in
+            (try? directory(for: preset.id, in: placeholderRoot))?.lastPathComponent
+        })
+    }
+
     private func isVariantInstalled(_ variant: String) -> Bool {
         guard let dir = try? modelDirectory(for: variant) else { return false }
         if Self.isFluidSpeechPro(variant) {
@@ -206,6 +221,16 @@ actor ParakeetModelStore {
             log.info("Downloading Fluid Speech Pro CoreML model into \(targetDir.lastPathComponent)")
             try await Self.downloadFluidSpeechPro(to: targetDir, progressHandler: progressHandler)
             markComplete(variant: variant)
+            #if os(iOS)
+            if mirrorToSharedSpeech {
+                await SharedSpeechModels.parakeetMirror.mirrorVariant(
+                    folderName: targetDir.lastPathComponent,
+                    from: modelsRootURL,
+                    forceRefresh: true,
+                    log: log
+                )
+            }
+            #endif
             progressHandler(1.0)
             log.info("Downloaded Fluid Speech Pro CoreML model at \(targetDir.lastPathComponent)")
             return targetDir
@@ -223,7 +248,19 @@ actor ParakeetModelStore {
                 progressHandler(overall)
             }
         )
-        if isVariantInstalled(variant) { markComplete(variant: variant) }
+        if isVariantInstalled(variant) {
+            markComplete(variant: variant)
+            #if os(iOS)
+            if mirrorToSharedSpeech {
+                await SharedSpeechModels.parakeetMirror.mirrorVariant(
+                    folderName: downloaded.lastPathComponent,
+                    from: modelsRootURL,
+                    forceRefresh: true,
+                    log: log
+                )
+            }
+            #endif
+        }
         progressHandler(1.0)
         log.info("Downloaded Parakeet model '\(variant)' at \(downloaded.lastPathComponent)")
         return downloaded
@@ -254,6 +291,11 @@ actor ParakeetModelStore {
             try FileManager.default.removeItem(at: dir)
             log.info("Removed downloaded Parakeet model '\(variant)'")
         }
+        #if os(iOS)
+        if mirrorToSharedSpeech {
+            await SharedSpeechModels.parakeetMirror.removeVariant(folderName: dir.lastPathComponent, log: log)
+        }
+        #endif
     }
 
     func unloadCachedManager() async {
