@@ -3,7 +3,28 @@
 `Sources/AfterwordKeyboardKit/FullKeyboard/` is adapted from MIT-licensed
 [anomalyco/hex](https://github.com/anomalyco/hex) (`ios/HEXShared/FullKeyboard`).
 
-**Last synced:** Hex `dev` at `25604a4d` (2026-12-09). Use this as `<base-commit>` next time.
+**Last synced:** Hex `dev` at `88f6e3bb` (2026-12-12). Use this as `<base-commit>` next time.
+
+The 2026-12-12 sync (`25604a4d` → `88f6e3bb`) brought in:
+
+- **Your own its/it's fixes lean autocorrect (#3854):** a fix, undo or keep between "its" and
+  "it's" leans the choice instead of blocking the word, and one undo no longer blocks it.
+- **Labs, off by default:** Hold space to dictate (#3775; the hold starts the Dictate key's own
+  dictation instead of the trackpad), Punctuation on the period key (#3805; a held period offers
+  `?` and `!`), No comma key (#3774), Emoji favourites (#3777) and Numbers on row 1 (#3727).
+  Settings › Keyboard › Labs offers the first two (`Support/KeyboardLabsSection.swift`); the
+  other three stay in `FullKeyboardSettings` without a switch, like Comma and period keys.
+- **The unfolded Duo's rows on Apple's lines (#3764)** in full (Afterword had ported its numbers
+  before), German `ae`/`oe`/`ue` → `ä`/`ö`/`ü` (#3713), and the engine's touch bookkeeping moved to
+  `Engine/FullKeyboardEngine+Touches.swift` (#3792).
+- **Outside this package, ported by hand:** a Parakeet transcription that ends the keyboard counts
+  like a load that does (#3708; `App/Keyboard/KeyboardParakeet.swift`, in a `KeyboardModelLoadGuard`
+  of its own so the reload between two of them can't clear the count),
+  and Lockdown Mode (#3765): the capture page probes `getUserMedia` and Web Audio as it loads, the
+  verdict is kept per iOS version (`KeyboardCaptureAvailability` in AfterwordCore), and a Dictate tap
+  says "Lockdown Mode blocks dictation in the keyboard" with Open Afterword instead of failing in the
+  capture. A keyboard holding that verdict loads the page alone after its first frame
+  (`probeCaptureAvailability`), so turning Lockdown Mode off lets it dictate again.
 
 The 2026-12-09 sync (`0bc0d8db` → `25604a4d`) brought in:
 
@@ -109,6 +130,23 @@ Keep these when merging Hex again (they are small edits inside upstream files):
   retry (`beam: 96`, `maxTapCost: 10.5`, physical neighbors `<= 1.28` pitch) when an unknown 4–12
   letter word returns zero readings (`bepow` → `below`), and (d) guarded same-length `UITextChecker`
   fallback (`pelow` → `below`, `grammer` → `grammar`).
+- **Vocabulary index & no relearning on forward autocorrects (from Jex `9a614b3b`, MIT):**
+  `AutocorrectEngine.VocabularyIndex` (`Autocorrect/AutocorrectEngine+Vocabulary.swift`) expands
+  vocabulary phrases once per edit instead of on every suggestion refresh, and the suggestion
+  search reuses its neural snapshot. `TypingJournal.record` bumps `revision` (which re-derives the
+  2,000-entry learning cache) only when the correction can teach, or a full journal evicts one
+  that did; `TypingLearning.derive` checks the cheap apostrophe pair before `teaches`.
+- **Pull down to undo autocorrect (from Jex `c91ba9d3`, MIT; off by default in Settings ›
+  Keyboard › Labs):** `StripPullUndo.swift`, the strip's pan in `KeyboardStripView.swift`
+  (`canPullUndo`), and `undoCorrectionFromPull` in `Engine/FullKeyboardEngine+Revert.swift`. A pull
+  right after the correcting space restores the word and keeps the space; while the revert shows it
+  takes the revert. Afterword-only guards: no pull over dictation's notices (Retry, Paste
+  dictation, why dictation can't start), Undo dictation, a status line, the clipboard chips, or while
+  the recording panel and its Live Word Preview cover the strip (`holdsStill`); the view also checks
+  `showsRecording`, and the engine refuses under `needsLiteralText`.
+- **Hold space to dictate waits its turn:** `mayHoldSpaceDictate` (`FullKeyboardEngine.swift`, set in
+  `FullKeyboardView.swift`) leaves the hold to the trackpad while a dictation is starting, recording
+  or transcribing, so a second dictation never replaces the warm job the first one's Done stops.
 - **Opt-in local diagnostic capture & runtime typing-model telemetry (`Support/KeyboardDiagnosticCapture.swift`,
   `TypingLogStub.swift`):** OFF by default, 7-day auto-expiry, App Group local-only JSONL + FIFO WAV
   ring (excluded from backups, never written to `AppLog`/CloudKit, blocked in secure/credential/card/

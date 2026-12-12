@@ -224,6 +224,12 @@ final class FullKeyboardView: UIView {
             #endif
         }
         stripView.onHoldSuggestion = { [weak self] suggestion in self?.offerVocabulary(suggestion) }
+        stripView.onPullUndo = { [weak self] in
+            // Never while dictation owns the bar (the recording panel and its Live Word Preview).
+            guard let self, !self.showsRecording, self.recordingPanel == nil,
+                  self.engine.undoCorrectionFromPull() else { return }
+            self.keyFeedback()
+        }
         stripView.onUndoDictation = { [weak self] in self?.undoDictation() }
         stripView.onPaste = { [weak self] in self?.pasteFromClipboard() }
         stripView.onHoldPaste = { [weak self] in self?.openClipboardPanelFromHold() }
@@ -319,6 +325,13 @@ final class FullKeyboardView: UIView {
         engine.onEmojiKey = { [weak self] in self?.emojiKeyTapped() }
         engine.onDismissKey = { [weak self] in self?.hostController?.dismissKeyboard() }
         engine.onLanguageSwipe = { [weak self] step in self?.switchLanguage(by: step) }
+        engine.onHoldSpaceDictate = { [weak self] in self?.dictateKeyHeld(from: "space_hold") }
+        // A dictation under way keeps its job: the hold is the trackpad then, so it can't start a
+        // second dictation whose Done would stop the wrong one.
+        engine.mayHoldSpaceDictate = { [weak self] in
+            guard let self, !self.showsRecording, self.recordingPanel == nil else { return false }
+            return self.model.stagePhase == .idle || self.model.stagePhase == .failed
+        }
         routedTarget.onSearchReturn = { [weak self] in self?.endEmojiSearch() }
 
         model.objectWillChange
@@ -348,6 +361,9 @@ final class FullKeyboardView: UIView {
             usesCoreHapticsKeyTicks = initialSettings.coreHapticsKeyTicks
             engine.deletesSwipedWordsLetterByLetter = initialSettings.deletesSwipedWordsLetterByLetter
             engine.quickAccentsEnabled = initialSettings.quickAccents
+            stripView.pullUndoEnabled = initialSettings.pullDownToUndoAutocorrect
+            engine.periodPunctuation = initialSettings.periodPunctuation
+            engine.holdSpaceDictates = initialSettings.holdSpaceDictates
             syncEmojiShortcodes()
             hidesWordSuggestions = initialSettings.hideWordSuggestions
             syncDictatePlacement()
@@ -355,6 +371,7 @@ final class FullKeyboardView: UIView {
             syncJoinsUnfoldedKeyboard()
             syncDvorakPunctuation()
             syncCommaPeriodKeys()
+            syncNoCommaKey()
             refreshEmojiKey()
             refreshLanguageSignals()
             syncLanguage()

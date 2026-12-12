@@ -51,6 +51,95 @@ enum SharedSpeechModels {
             .map { KeyboardModelLoadGuard(model: "keyboardParakeet.\(variant)", defaults: $0) }
     }
 
+    /// The keyboard's crash-loop guard for transcribing with Parakeet `variant` (Hex #3708). Kept
+    /// apart from the load guard: a load that finishes clears its own record, so sharing one would
+    /// let each reload wipe out the transcription that ended the keyboard before it.
+    static func parakeetTranscriptionGuard(variant: String) -> KeyboardModelLoadGuard? {
+        KeyboardBridge.appGroupIdentifier()
+            .flatMap { UserDefaults(suiteName: $0) }
+            .map { KeyboardModelLoadGuard(model: "keyboardParakeet.\(variant).transcription", defaults: $0) }
+    }
+
+    // MARK: - Narrow Shared-Speech App Group (T3 Tabs Compatibility)
+
+    /// Container for the narrow `group.com.kmedved.afterword.shared-speech` App Group (separate
+    /// from Afterword's private keyboard group). Returns `nil` when unprovisioned/unavailable so
+    /// standalone builds and Simulator runs degrade cleanly to a no-op.
+    static var sharedSpeechContainer: URL? {
+        SharedSpeechExport.containerURL()
+    }
+
+    static var sharedSpeechParakeetRoot: URL? {
+        sharedSpeechContainer.map { SharedSpeechExport.parakeetModelsDirectory(in: $0) }
+    }
+
+    static var sharedSpeechVocabularyURL: URL? {
+        sharedSpeechContainer.map { SharedSpeechExport.vocabularyFileURL(in: $0) }
+    }
+
+    /// Mirrors personal `DictationVocabulary` into the narrow shared-speech App Group (`vocabulary.json`).
+    static func mirrorVocabulary(_ vocabulary: DictationVocabulary, log: AppLog? = nil) {
+        guard let url = sharedSpeechVocabularyURL else { return }
+        do {
+            _ = try SharedSpeechExport.writeVocabulary(vocabulary, to: url)
+        } catch {
+            log?.warning("Couldn't mirror vocabulary to shared-speech App Group: \(error.localizedDescription)")
+        }
+    }
+
+    /// Serializes startup sweeps, download mirrors, and explicit removals into
+    /// `group.com.kmedved.afterword.shared-speech` so staging directories never collide and a
+    /// concurrent mirror can never resurrect a deleted model.
+    actor ParakeetMirrorCoordinator {
+        func syncAll(
+            from sourceRoot: URL,
+            allowedFolderNames: Set<String>,
+            log: AppLog
+        ) {
+            guard let destRoot = SharedSpeechModels.sharedSpeechParakeetRoot else { return }
+            let mirrored = SharedSpeechExport.syncAllCompleteParakeetBundles(
+                from: sourceRoot,
+                to: destRoot,
+                allowedFolderNames: allowedFolderNames
+            )
+            if mirrored > 0 {
+                log.info("Mirrored \(mirrored) complete Parakeet bundle(s) to shared-speech App Group")
+            }
+        }
+
+        func mirrorVariant(
+            folderName: String,
+            from sourceRoot: URL,
+            forceRefresh: Bool,
+            log: AppLog
+        ) {
+            guard let destRoot = SharedSpeechModels.sharedSpeechParakeetRoot else { return }
+            do {
+                if try SharedSpeechExport.mirrorParakeetBundle(
+                    named: folderName,
+                    from: sourceRoot,
+                    to: destRoot,
+                    forceRefresh: forceRefresh
+                ) {
+                    log.info("Mirrored Parakeet bundle '\(folderName)' to shared-speech App Group")
+                }
+            } catch {
+                log.warning("Couldn't mirror Parakeet bundle '\(folderName)' to shared-speech App Group: \(error.localizedDescription)")
+            }
+        }
+
+        func removeVariant(folderName: String, log: AppLog) {
+            guard let destRoot = SharedSpeechModels.sharedSpeechParakeetRoot else { return }
+            do {
+                try SharedSpeechExport.removeMirroredParakeetBundle(named: folderName, in: destRoot)
+            } catch {
+                log.warning("Couldn't remove mirrored Parakeet bundle '\(folderName)': \(error.localizedDescription)")
+            }
+        }
+    }
+
+    static let parakeetMirror = ParakeetMirrorCoordinator()
+
     /// Moves each model folder from the app's old `legacyRoot` into `sharedRoot`, unless one is
     /// already there; a folder that can't move stays where it was (the app downloads it again into
     /// the shared folder when it's next needed). Returns how many folders moved.

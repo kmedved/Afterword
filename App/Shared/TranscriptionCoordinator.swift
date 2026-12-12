@@ -201,7 +201,16 @@ final class TranscriptionCoordinator: ObservableObject {
         self.repository = repository
         self.queue = try TranscriptionQueuePlanner(stateFileURL: stateFileURL)
         self.modelStore = WhisperKitModelStore(modelsRootURL: modelsRootURL, log: log)
+        #if os(iOS)
+        let shouldMirrorSharedSpeech = SharedSpeechModels.parakeetRoot?.standardizedFileURL == parakeetModelsRootURL.standardizedFileURL
+        self.parakeetStore = ParakeetModelStore(
+            modelsRootURL: parakeetModelsRootURL,
+            log: log,
+            mirrorToSharedSpeech: shouldMirrorSharedSpeech
+        )
+        #else
         self.parakeetStore = ParakeetModelStore(modelsRootURL: parakeetModelsRootURL, log: log)
+        #endif
         #if os(macOS)
         let resolvedCohereRoot = cohereModelsRootURL
             ?? modelsRootURL.deletingLastPathComponent().appendingPathComponent("Cohere", isDirectory: true)
@@ -598,8 +607,9 @@ final class TranscriptionCoordinator: ObservableObject {
             }
             installedParakeetVariants = await parakeetStore.installedVariants()
             #if os(iOS)
-            // The keyboard may try a load it set aside, with this copy.
+            // The keyboard may try a load or transcription it set aside, with this copy.
             SharedSpeechModels.parakeetLoadGuard(variant: variant)?.forget()
+            SharedSpeechModels.parakeetTranscriptionGuard(variant: variant)?.forget()
             #endif
         } catch {
             parakeetDownloadError = "Download failed: \(error.localizedDescription)"

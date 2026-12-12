@@ -956,7 +956,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				TARGETED_DEVICE_FAMILY = 1;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID)";
-				CODE_SIGN_ENTITLEMENTS = App/Config/iPhone.entitlements;
+				CODE_SIGN_ENTITLEMENTS = "$(AFTERWORD_IPHONE_ENTITLEMENTS)";
 				INFOPLIST_FILE = "App/Config/iPhone-Info.plist";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -972,7 +972,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				TARGETED_DEVICE_FAMILY = 1;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID)";
-				CODE_SIGN_ENTITLEMENTS = App/Config/iPhone.entitlements;
+				CODE_SIGN_ENTITLEMENTS = "$(AFTERWORD_IPHONE_ENTITLEMENTS)";
 				INFOPLIST_FILE = "App/Config/iPhone-Info.plist";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;

@@ -65,6 +65,17 @@ final class KeyboardViewController: UIInputViewController {
         if #available(iOS 26.0, *) { true } else { false }
     }
 
+    /// The capture page last found WebKit without a microphone on this iOS version (Lockdown Mode,
+    /// Hex #3765): in-keyboard dictation can't record, so a tap says why and goes to Afterword.
+    private var captureBlockedHere: Bool {
+        KeyboardLocalDictation.captureAvailability.isUnavailable
+    }
+
+    /// In-keyboard capture is out for now: it failed in this keyboard, or Lockdown Mode blocks it.
+    private var inKeyboardBlocked: Bool {
+        inKeyboardUnavailable || captureBlockedHere
+    }
+
     /// The App Group bridge: only with Full Access (the shared container is closed without it).
     private var bridge: KeyboardBridge? {
         guard hasFullAccess else { return nil }
@@ -228,6 +239,7 @@ final class KeyboardViewController: UIInputViewController {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isShown else { return }
             self.syncGlobeKey()
+            self.reprobeCaptureIfBlocked()
         }
         #if AFTERWORD_BENCH
         KeyboardBench.runIfRequested { [weak self] marker in self?.textDocumentProxy.insertText(marker) }
@@ -535,6 +547,7 @@ final class KeyboardViewController: UIInputViewController {
         dictation.onLivePreview = { [weak self] text in self?.model.livePreviewText = text }
         dictation.heldDictationBridge = { [weak self] in self?.bridge }
         dictation.onCaptureUnavailable = { [weak self] in self?.inKeyboardUnavailable = true }
+        dictation.onCaptureAvailabilityChange = { [weak self] in self?.syncDictation() }
         #if AFTERWORD_OWNER_BUILD
         dictation.onTrainingKept = { [weak self] record in
             self?.host?.trackDictationOutcome(id: record.id, capturedAt: record.capturedAt)
@@ -580,7 +593,7 @@ final class KeyboardViewController: UIInputViewController {
         let snapshot = bridge.snapshot().normalized(at: now)
         let warm = snapshot.isAvailable(at: now)
         if model.isWarmAvailable != warm { model.isWarmAvailable = warm }
-        let inKeyboard = preferences.captureMode == .automatic && supportsInKeyboardCapture && !inKeyboardUnavailable
+        let inKeyboard = preferences.captureMode == .automatic && supportsInKeyboardCapture && !inKeyboardBlocked
         if model.canDictateInKeyboard != inKeyboard { model.canDictateInKeyboard = inKeyboard }
 
         adoptWarmJobIfNeeded(snapshot: snapshot, now: now)
@@ -693,13 +706,25 @@ final class KeyboardViewController: UIInputViewController {
         _ = makeLocalDictation().arm()
     }
 
+    /// With Lockdown Mode's verdict kept, the microphone never arms here, so the capture page
+    /// loads alone after the first frame to check whether WebKit has it again; a changed verdict
+    /// re-routes the Dictate key (`onCaptureAvailabilityChange`).
+    private func reprobeCaptureIfBlocked() {
+        guard captureBlockedHere, hasFullAccess, preferences.captureMode == .automatic, supportsInKeyboardCapture,
+              localDictation?.isVisible != true else { return }
+        makeLocalDictation().probeCaptureAvailability()
+    }
+
     /// A tap: the route table in `KeyboardDictationRoute` decides.
     private func dictateTapped() {
         model.dismissDictationBlock()
+        // A check skipped at appearance (memory was tight) runs now, so turning Lockdown Mode
+        // off reaches the Dictate key by the next press.
+        reprobeCaptureIfBlocked()
         // A tap before the model check finished waits for it (it's quick), so a dictation that
         // couldn't be transcribed here goes to Afterword before anything records.
         if #available(iOS 26.0, *), hasFullAccess, preferences.captureMode == .automatic,
-           !inKeyboardUnavailable, !model.isWarmAvailable, speechAssets != .ready {
+           !inKeyboardBlocked, !model.isWarmAvailable, speechAssets != .ready {
             if speechAssets == .unavailable {
                 inKeyboardUnavailable = true
             } else {
@@ -716,7 +741,7 @@ final class KeyboardViewController: UIInputViewController {
             hasFullAccess: hasFullAccess,
             captureMode: preferences.captureMode,
             supportsInKeyboardCapture: supportsInKeyboardCapture,
-            inKeyboardUnavailable: inKeyboardUnavailable,
+            inKeyboardUnavailable: inKeyboardBlocked,
             isWarmSessionAvailable: model.isWarmAvailable,
             memory: .allowed
         ) == .inKeyboard
@@ -732,7 +757,7 @@ final class KeyboardViewController: UIInputViewController {
             hasFullAccess: hasFullAccess,
             captureMode: preferences.captureMode,
             supportsInKeyboardCapture: supportsInKeyboardCapture,
-            inKeyboardUnavailable: inKeyboardUnavailable,
+            inKeyboardUnavailable: inKeyboardBlocked,
             isWarmSessionAvailable: model.isWarmAvailable,
             memory: memory
         )
@@ -744,6 +769,7 @@ final class KeyboardViewController: UIInputViewController {
             ("mode", preferences.captureMode.rawValue),
             ("engine", preferences.warmEngine.rawValue),
             ("unavailable", "\(inKeyboardUnavailable)"),
+            ("lockdown", "\(captureBlockedHere)"),
             ("assets", "\(speechAssets)"),
             ("warm", "\(model.isWarmAvailable)"),
             ("typing", typing),
@@ -773,6 +799,9 @@ final class KeyboardViewController: UIInputViewController {
             }
         case .insufficientMemory:
             model.dictationBlock = .memory
+        case .openAppForWarmSession where captureBlockedHere && hasFullAccess && preferences.captureMode == .automatic:
+            // Lockdown Mode: say why, with Open Afterword (which records there) and ✕.
+            model.dictationBlock = .captureUnavailable(KeyboardCaptureAvailability.lockdownLine)
         case .openAppForWarmSession:
             openAppToRecord()
         }

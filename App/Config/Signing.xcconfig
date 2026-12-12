@@ -3,6 +3,11 @@ CODE_SIGN_IDENTITY = Apple Development
 AFTERWORD_BUNDLE_ID = com.kmedved.afterword
 AFTERWORD_CLOUDKIT_CONTAINER = iCloud.$(AFTERWORD_BUNDLE_ID)
 AFTERWORD_APP_GROUP = group.$(AFTERWORD_BUNDLE_ID)
+AFTERWORD_SHARED_SPEECH_APP_GROUP = group.$(AFTERWORD_BUNDLE_ID).shared-speech
+// Default keeps existing physical-device provisioning profiles working untouched.
+// Opt in once `group.com.kmedved.afterword.shared-speech` is provisioned on Team KBUDR4AV98 by setting
+// `AFTERWORD_IPHONE_ENTITLEMENTS = App/Config/iPhone-SharedSpeech.entitlements` in Signing.local.xcconfig.
+AFTERWORD_IPHONE_ENTITLEMENTS = App/Config/iPhone.entitlements
 AFTERWORD_CLOUDKIT_ENVIRONMENT = Development
 AFTERWORD_APS_ENVIRONMENT = development
 

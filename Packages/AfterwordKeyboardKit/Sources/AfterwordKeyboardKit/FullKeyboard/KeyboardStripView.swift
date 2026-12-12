@@ -78,6 +78,11 @@ final class KeyboardStripView: UIView {
     var onOpenNotice: (() -> Void)?
     /// The notice's ✕ was tapped (a `dismissible` notice).
     var onDismissNotice: (() -> Void)?
+    /// The strip was pulled down (Settings › Labs › Pull down to undo autocorrect, from Jex, MIT).
+    /// The engine verifies the correction at release (`undoCorrectionFromPull`).
+    var onPullUndo: (() -> Void)?
+    /// Whether that Lab is on. Off (the default), the pull recognizer never begins.
+    var pullUndoEnabled = false { didSet { pullUndoGesture.isEnabled = pullUndoEnabled } }
 
     private let statusLabel = UILabel()
     private let undoChip = UIButton(type: .custom)
@@ -124,6 +129,14 @@ final class KeyboardStripView: UIView {
         let recognizer = UILongPressGestureRecognizer(target: self, action: #selector(handlePasteHold(_:)))
         recognizer.minimumPressDuration = 0.35
         recognizer.cancelsTouchesInView = true
+        recognizer.isEnabled = false
+        return recognizer
+    }()
+    /// Begins only for a steep downward pan on the strip, so taps and holds on the
+    /// words, and every other chip, keep their own touches (`gestureRecognizerShouldBegin`).
+    private lazy var pullUndoGesture: UIPanGestureRecognizer = {
+        let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePullUndo(_:)))
+        recognizer.maximumNumberOfTouches = 1
         recognizer.isEnabled = false
         return recognizer
     }()
@@ -218,6 +231,7 @@ final class KeyboardStripView: UIView {
             button.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(handleSlotHold(_:))))
             addSubview(button)
         }
+        addGestureRecognizer(pullUndoGesture)
         applyPalette()
     }
 
@@ -637,6 +651,32 @@ final class KeyboardStripView: UIView {
     @objc private func handleSlotTap(_ sender: SlotButton) {
         guard let item = Self.slots(for: currentSuggestions).firstIndex(of: sender.tag) else { return }
         onSelectSuggestion?(currentSuggestions[item])
+    }
+
+    /// Whether a pull may undo now: the Lab is on and the strip shows only words
+    /// (`StripPullUndo.allows`). `holdsStill` is true exactly while the recording panel, with
+    /// its Live Word Preview, covers the strip or hands it back.
+    var canPullUndo: Bool {
+        StripPullUndo.allows(
+            enabled: pullUndoEnabled,
+            showsUndoDictation: showsUndo,
+            showsStatus: statusText != nil,
+            showsClipboardChips: showsClipboard || showsClipboardHistoryChip,
+            showsFullAccessHint: showsFullAccessHint,
+            showsNotice: notice != nil,
+            coveredByRecording: holdsStill || isHidden
+        )
+    }
+
+    override func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+        guard recognizer === pullUndoGesture else { return super.gestureRecognizerShouldBegin(recognizer) }
+        return canPullUndo && StripPullUndo.mayBegin(translation: pullUndoGesture.translation(in: self))
+    }
+
+    @objc private func handlePullUndo(_ recognizer: UIPanGestureRecognizer) {
+        guard recognizer.state == .ended, canPullUndo,
+              StripPullUndo.isPull(translation: recognizer.translation(in: self)) else { return }
+        onPullUndo?()
     }
 
     @objc private func handleSlotHold(_ recognizer: UILongPressGestureRecognizer) {

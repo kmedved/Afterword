@@ -113,3 +113,81 @@ struct KeyboardModelLoadGuardTests {
         #expect(!loads.isSetAside)
     }
 }
+
+@Suite("Keyboard Parakeet Transcription Guard")
+struct KeyboardParakeetTranscriptionGuardTests {
+    /// Hex #3708: two transcriptions in a row that ended the keyboard set the variant aside, even
+    /// with a load that finished between them (each keyboard reloads the model before it
+    /// transcribes, and a finished load clears only its own record).
+    @Test("Transcriptions that ended the keyboard set the variant aside across reloads")
+    func transcriptionsCount() {
+        let suite = "KeyboardParakeetTranscriptionGuardTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let loads = KeyboardModelLoadGuard(model: "keyboardParakeet.v2", defaults: defaults, build: "1")
+        let runs = KeyboardModelLoadGuard(model: "keyboardParakeet.v2.transcription", defaults: defaults, build: "1")
+        func launch() {
+            loads.noteLaunch()
+            runs.noteLaunch()
+        }
+
+        launch()
+        loads.begin()
+        loads.end(loaded: true)
+        runs.begin()  // the first transcription ends the keyboard
+        launch()
+        #expect(!runs.isSetAside)
+        loads.begin()
+        loads.end(loaded: true)  // the reload finishes: it must not clear the count
+        runs.begin()
+        runs.end(loaded: false)  // one that failed but returned is no interruption
+        runs.begin()  // the next transcription ends the keyboard again
+        launch()
+        #expect(runs.isSetAside)
+        #expect(!loads.isSetAside)
+    }
+}
+
+@Suite("Keyboard Capture Availability (Lockdown Mode)")
+struct KeyboardCaptureAvailabilityTests {
+    private func makeDefaults() -> (UserDefaults, String) {
+        let suite = "KeyboardCaptureAvailabilityTests-\(UUID().uuidString)"
+        return (UserDefaults(suiteName: suite)!, suite)
+    }
+
+    @Test("A capture that reports either WebKit API missing is unavailable")
+    func capability() {
+        #expect(KeyboardWebCaptureCapability(hasGetUserMedia: false, hasAudioContext: false).isUnavailable)
+        #expect(KeyboardWebCaptureCapability(hasGetUserMedia: false, hasAudioContext: true).isUnavailable)
+        #expect(KeyboardWebCaptureCapability(hasGetUserMedia: true, hasAudioContext: false).isUnavailable)
+        #expect(!KeyboardWebCaptureCapability.available.isUnavailable)
+    }
+
+    @Test("The verdict is kept in the App Group for this iOS version only, and reports when it flips")
+    func verdict() {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = KeyboardCaptureAvailability(defaults: defaults)
+        #expect(!store.isUnavailable, "nothing recorded yet: unknown, so the keyboard tries")
+
+        let lockdown = KeyboardWebCaptureCapability(hasGetUserMedia: false, hasAudioContext: false)
+        #expect(store.record(lockdown), "known available → blocked is a change")
+        #expect(KeyboardCaptureAvailability(defaults: defaults).isUnavailable)
+        #expect(defaults.object(forKey: KeyboardCaptureAvailability.availableKey) as? Bool == false)
+        #expect(defaults.string(forKey: KeyboardCaptureAvailability.checkedOnKey) == KeyboardCaptureAvailability.osVersion)
+        #expect(!store.record(lockdown), "the same verdict again changes nothing")
+
+        #expect(store.record(.available), "a page that finds the microphone again lifts it")
+        #expect(!KeyboardCaptureAvailability(defaults: defaults).isUnavailable)
+        #expect(!store.record(.available))
+
+        store.record(lockdown, osVersion: "25.0")
+        #expect(!KeyboardCaptureAvailability(defaults: defaults).isUnavailable, "another iOS version's verdict is stale")
+
+        store.record(lockdown)
+        store.forget()
+        #expect(!KeyboardCaptureAvailability(defaults: defaults).isUnavailable)
+        #expect(!KeyboardCaptureAvailability(defaults: nil).isUnavailable, "no App Group: never assume Lockdown Mode")
+        #expect(!KeyboardCaptureAvailability(defaults: nil).record(lockdown))
+    }
+}

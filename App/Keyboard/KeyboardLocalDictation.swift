@@ -78,6 +78,8 @@ final class KeyboardLocalDictation {
     var jobDocument: UUID?
     /// The microphone couldn't open in the keyboard (permission, or the page failed).
     var onCaptureUnavailable: (() -> Void)?
+    /// The page's probe changed the kept Lockdown Mode verdict (`captureAvailability`).
+    var onCaptureAvailabilityChange: (() -> Void)?
     /// The style and vocabulary a finished dictation is formatted with, read as it finishes.
     var preferences: () -> KeyboardPreferences = { .default }
     /// The typing model's state as the diagnostics log names it ("loaded", "off", ...).
@@ -322,8 +324,30 @@ final class KeyboardLocalDictation {
         return capture
     }
 
+    /// Whether WebKit can open the microphone here, as the capture page last found it, kept in the
+    /// App Group between keyboards (Hex #3765): Lockdown Mode turns it off.
+    static let captureAvailability = KeyboardCaptureAvailability(
+        defaults: KeyboardBridge.appGroupIdentifier().flatMap { UserDefaults(suiteName: $0) }
+    )
+
+    /// A keyboard that kept Lockdown Mode's verdict never arms the microphone, so it would never
+    /// learn that the microphone came back: this loads the capture page alone (nothing starts),
+    /// and its probe records what WebKit can do now.
+    func probeCaptureAvailability() {
+        guard capture == nil, phase == .idle, captureMemory.isAllowed, let hostView else { return }
+        _ = makeCapture(in: hostView)
+    }
+
     private func handle(_ event: KeyboardWebCapture.Event) {
         switch event {
+        case .capability(let capability):
+            guard Self.captureAvailability.record(capability) else { return }
+            KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("capture:", [
+                "getUserMedia": "\(capability.hasGetUserMedia)",
+                "audioContext": "\(capability.hasAudioContext)",
+                "result": capability.isUnavailable ? "unavailable" : "available",
+            ]))
+            onCaptureAvailabilityChange?()
         case .started(let sampleRate):
             guard phase == .arming || phase == .starting || phase == .recording else { return }
             if pcm == nil {
@@ -361,7 +385,10 @@ final class KeyboardLocalDictation {
             if phase == .transcribing { finishCapture(stop: "page") }
         case .failed(let message):
             Logger.keyboard.error("in-keyboard capture failed: \(message, privacy: .public)")
-            fail(.blocked(.captureUnavailable("The microphone isn't available in the keyboard")))
+            let line = Self.captureAvailability.isUnavailable
+                ? KeyboardCaptureAvailability.lockdownLine
+                : "The microphone isn't available in the keyboard"
+            fail(.blocked(.captureUnavailable(line)))
         case .processTerminated:
             releaseCapture()
             if phase == .transcribing {

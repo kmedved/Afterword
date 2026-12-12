@@ -139,6 +139,7 @@ final class MacDictationController: ObservableObject {
     private let historyURL: URL
     private let latencyURL: URL
     private let syncedProjectSymbolsURL: URL
+    private let sharedSpeechVocabularyURL: URL
     private let lockURL: URL
     private let diagnostics: MacDictationDiagnosticCapture
     private let audio: MacDictationAudioCapture
@@ -197,6 +198,7 @@ final class MacDictationController: ObservableObject {
         self.historyURL = directory.appendingPathComponent("History.json")
         self.latencyURL = directory.appendingPathComponent("Latency.json")
         self.syncedProjectSymbolsURL = directory.appendingPathComponent("synced-project-symbols.json")
+        self.sharedSpeechVocabularyURL = SharedSpeechExport.macVocabularyFileURL(appSupportRoot: rootURL)
         self.lockURL = directory.appendingPathComponent("hotkey.lock")
         self.diagnostics = MacDictationDiagnosticCapture(
             rootDirectory: rootURL.appendingPathComponent("Diagnostics", isDirectory: true),
@@ -241,6 +243,19 @@ final class MacDictationController: ObservableObject {
         // Opt-in diagnostics past their 7 days are deleted at launch, whether or not they're still on.
         diagnostics.enforceExpiry()
         self.diagnosticSummary = diagnostics.summary()
+        mirrorSharedSpeechVocabulary()
+    }
+
+    private func mirrorSharedSpeechVocabulary() {
+        do {
+            _ = try SharedSpeechExport.writeVocabulary(
+                preferences.vocabulary,
+                to: sharedSpeechVocabularyURL,
+                restrictPermissions: true
+            )
+        } catch {
+            log.warning("Couldn't mirror Mac dictation vocabulary for shared-speech: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Opt-In Local Diagnostics
@@ -1943,6 +1958,9 @@ final class MacDictationController: ObservableObject {
     private func preferencesDidChange(from oldValue: MacDictationPreferences) {
         guard preferences != oldValue else { return }
         preferences.save(to: defaults)
+        if preferences.vocabulary != oldValue.vocabulary {
+            mirrorSharedSpeechVocabulary()
+        }
         if !isApplyingSyncedLedger,
            preferences.vocabulary != oldValue.vocabulary || preferences.appProfiles != oldValue.appProfiles {
             onSyncedPreferencesChanged?(preferences.vocabulary, preferences.appProfiles)

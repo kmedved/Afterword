@@ -86,6 +86,9 @@ final class KeyboardSettingsModel: ObservableObject {
         }
         let stored = bridge.updatePreferences(change)
         KeyboardKitPreferences.applyTypingSettings(stored)
+        if stored.vocabulary != preferences.vocabulary {
+            SharedSpeechModels.mirrorVocabulary(stored.vocabulary)
+        }
         if stored != preferences { preferences = stored }
         KeyboardBridgeSignal.preferences.post()
     }
@@ -138,6 +141,7 @@ struct iPhoneKeyboardSettingsView: View {
             replacementsSection
             typingSection
             SmartContextAutocorrectSection()
+            KeyboardLabsSection()
             #if AFTERWORD_OWNER_BUILD
             Section {
                 NavigationLink("Training Capture") { iPhoneTrainingCaptureView() }
