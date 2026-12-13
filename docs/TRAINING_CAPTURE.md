@@ -6,7 +6,11 @@ agreed on (CBT-01, approved as DEC-08) is capture, outcomes, a single privacy ch
 Settings, and a `devicectl` pull. **Phase 2** is the Studio's nightly analysis: re-transcription
 with the Studio's engines, attribution of every miss to a pipeline stage, daily and weekly
 reports, and proposed fixes scored "fixes N / breaks M". Nothing it proposes is applied
-automatically ([Nightly analysis](#nightly-analysis-phase-2)).
+automatically ([Nightly analysis](#nightly-analysis-phase-2)). **DEC-15** makes one Mac the
+**hub** for every device: it pulls the iPhones over `devicectl` as before, and every other Mac
+hands its own push-to-talk dictations to it over a restricted SSH key
+([Macs hand off to the hub](#macs-hand-off-to-the-hub-dec-15)). The hub is whichever Mac runs
+`training-pull.py`'s agents (today M5 Hub); this document still calls it the Studio in places.
 
 ## Who gets it
 
@@ -61,15 +65,19 @@ unless the keyboard saw it still in place.
 - The clock starts at **capture** and covers every copy and everything derived from it: the
   phone's files, the Studio's vault, re-transcriptions, attribution rows and report excerpts.
   Only numeric trends outlive it.
-- The Studio applies the shorter of its own setting and the phone's (`device.json`). Shortening
+- **One setting on the hub caps every device.** The hub applies the shorter of its own setting
+  and the device's (`device.json`), and every receipt carries the hub's (`studioRetentionDays`),
+  which each phone and each Mac that hands off applies to its own copy when it is shorter
+  (`min(hub, device)`, counted from capture, across every copy). Shortening
   **Keep For on the Mac** is final for what it deletes: it also sets `purgeBefore` to the new
   cutoff, so widening the window later brings nothing back from a phone that hadn't swept yet.
 - Expired items are barred from transfer and processing at once; they are physically deleted the
   next time anything runs: every keyboard open and app launch on the iPhone, hourly and before
   every pull on the Mac.
 - iPhone storage is capped at **500 MB** (oldest audio first, then oldest days).
-- The iPhone deletes a clip's audio as soon as the Studio's receipt says it was collected (the
-  vault's copy is the one kept; the Mac's sweep never reclaims it).
+- The iPhone, and a Mac that hands off, delete a clip's audio as soon as the hub's receipt says it
+  was collected (same device and generation; the hub's copy is the one kept). The hub's sweep
+  never reclaims the copies it collected, and never its own capture.
 - A dictation is kept only if it passes `KeyboardCapturePolicy` when it starts **and** when it
   finishes (same field, same allowed traits); the opt-in diagnostics follow the same rule.
 - **Approved text-only test cases** (`training-pull.py promote`) may outlive the window. Their cap
@@ -87,14 +95,23 @@ unless the keyboard saw it still in place.
 - **Keyboard:** a tray in the recording panel while this dictation will be kept; **tap it** to
   keep this one out (it turns into an empty tray). Settings › Forget Last Dictation removes one
   already kept.
-- **Mac · Settings › Dictation › Training:** Keep Push-to-Talk Dictations (on by default), Pause, Keep For, Approved Test Cases cap (and the list, each deletable), vault size per device,
-  last pull per device, the latest report (Open) and its proposals with their scores, Reveal in
-  Finder, Delete Everything.
+- **Mac · Settings › Dictation › Training:** Keep Push-to-Talk Dictations (on by default), Pause,
+  Keep For, vault size and "collected …" per device, the latest report (Open) and its proposals
+  with their scores, Reveal in Finder, Forget Last Dictation, and **Delete…**:
+  - **On the hub** (no hub set): Hand Off To Hub (a host field and Connect), the Approved Test
+    Cases cap and list, **Delete This Mac's Dictations…** (its own push-to-talk capture only) and
+    **Delete Everything on This Mac…** (every device's copies, the reports and the test cases).
+  - **On a Mac that hands off:** "Collected by M5 Hub · 2 hours ago" (orange once it is more than
+    48 hours old), the last error, Hand Off Now, **Hub Report…** (the hub's devices, daily and
+    weekly reports with proposals, and test cases to approve, read live over SSH and never saved
+    on this Mac; Approve runs on the hub), Disconnect, **Delete This Mac's Dictations…** (here at
+    once, on the hub at the next handoff) and **Delete Everything on the Hub…** (fleet-wide).
 
 Forget Last and Delete Everything write a content-free tombstone first (if it can't be written,
 nothing is deleted and Settings says so), then delete locally at once; the next pull applies the
-tombstone to the Studio's copy. After Delete Everything, nothing captured at or before it is kept,
-even if it was still buffered in the keyboard (typing is written in batches) when it ran.
+tombstone to the Studio's copy (a Mac that hands off does so a few seconds later). After Delete
+Everything, nothing captured at or before it is kept, even if it was still buffered in the
+keyboard (typing is written in batches) when it ran.
 
 ## On-disk format (version 1)
 
@@ -198,15 +215,19 @@ close in length; a selection, or a bracket not found exactly once, is `unknown`.
 `all: true` forgets every record of that generation and older. Tombstones carry no content and are
 kept for 90 days.
 
-#### `collected.json` (Studio → iPhone)
+#### `collected.json` (hub → iPhone or Mac)
 
 ```json
 {"schema":"afterword.training.receipt","v":1,"collectedAt":1765561000.0,"deviceID":"<uuid>",
- "generation":3,"audioIDs":["<dictation id>"],"studioRetentionDays":21,"purgeBefore":null}
+ "generation":3,"audioIDs":["<dictation id>"],"studioRetentionDays":21,"purgeBefore":null,
+ "collectorID":"<the hub's own device id>","collectorName":"M5 Hub"}
 ```
 
-The phone deletes the listed clips' audio (same generation only) on its next sweep and shows
-"Collected by Mac Studio …". It also applies `studioRetentionDays` if it is shorter than its own
+Written only by the hub: `devicectl` copies it onto a phone after each pull, and a Mac that
+hands off saves the one the hub answers with (refused unless `deviceID` is its own).
+`collectorID` and `collectorName` are new in DEC-15 and optional (older receipts lack them). The
+phone deletes the listed clips' audio (same generation only) on its next sweep and shows
+"Collected by Mac Studio …"; a Mac shows "Collected by <collectorName> …". It also applies `studioRetentionDays` if it is shorter than its own
 setting, and deletes every record captured at or before `purgeBefore` (set by Delete Everything on
 the Mac), so a deletion on the Studio reaches the phone.
 
@@ -214,7 +235,7 @@ the Mac), so a deletion on the Studio reaches the phone.
 
 ```
 TrainingVault/
-  settings.json             retentionDays, fixtureCap (written by the Mac app)
+  settings.json             retentionDays, fixtureCap, localDeviceID, hubHost (written by the Mac app)
   ledger.jsonl              hash-only ingest ledger: deviceID, id, sha256, capturedAt, ingestedAt, purgedAt
   pulls.jsonl               one line per pull attempt (spike evidence)
   nightly.jsonl             one line per nightly run: counts and errors, no text
@@ -225,10 +246,19 @@ TrainingVault/
   reports/<daily|weekly>-<UTC day>.json + .md   reports (quote dictations; expire with them)
   reports/trends.jsonl      one line of counts per UTC capture day (no text)
   bin/, logs/               the installed agents' copy of this tool and the G2 corpus; their logs
+  .staging/, .handoff/      a pull's scratch copy; a handoff being received (or, on a Mac that
+                            hands off, its outgoing snapshot); swept once stale
+  hub/id_ed25519(.pub)      on a Mac that hands off: its restricted training key
 ```
 
+On every Mac the vault's `devices/` also holds the Mac's own push-to-talk folder, named for the
+`deviceID` in its `device.json` (the folder the hub files it under). Builds before DEC-15 could
+name it differently; the app renames it at launch (`TrainingVault.alignLocalStore`), unless a
+pull holds the vault's lock at that moment (then at a later launch: launch never waits for one).
+
 - `settings.json`: `{"schema":"afterword.training.vault-settings","v":1,"retentionDays":21,
-  "fixtureCap":500,"purgeBefore":null,"updatedAt":…}`. A missing file means the defaults.
+  "fixtureCap":500,"purgeBefore":null,"localDeviceID":"<uuid>","hubHost":null,"updatedAt":…}`.
+  A missing file means the defaults. `hubHost` is set only on a Mac that hands off.
 - `ledger.jsonl`: `{"deviceID","kind":"dictation|outcome|typing","id","sha256","capturedAt",
   "ingestedAt"}` plus `{"deviceID","kind","id","purgedAt"}` lines for tombstoned records. It never
   holds text or audio: `sha256` hashes the record's JSONL line. It lets a pull refuse a record it
@@ -324,6 +354,108 @@ qualifying pull) or INCOMPLETE for each, then the best of them. Every attempt is
 
 If it fails, the approved fallback is an isolated private CloudKit `TrainingSpool` zone (compile
 gated, with its own tombstones and expiry). It is not built: `devicectl` stays Plan A.
+
+## Macs hand off to the hub (DEC-15)
+
+The owner's input happens on the iPhone, the Mac Studio and the MacBook Air; everything else is
+back-end compute. One Mac, the **hub** (today M5 Hub), keeps every device's captures and runs the
+nightly analysis. iPhones are pulled over `devicectl` as before. Every other Mac **hands off**
+its own push-to-talk dictations to the hub over SSH (Tailscale, so it works away from home), and
+then deletes the audio the hub's receipt lists. The hub's own push-to-talk dictations stay in its
+vault where they are. Client Macs keep no reports, proposals or test cases: they read them live
+from the hub.
+
+### Setup
+
+On the hub, once (and again after updating the repo, so the agents and the SSH key run the new
+tool): `python3 scripts/training-pull.py install-agent --device <iPhone identifier> --nightly-at 03:30`.
+It copies the tool to `TrainingVault/bin/training-pull.py`.
+
+On each other Mac, with a personal build installed: **Settings › Dictation › Training › Hand Off
+To Hub**, type the hub's SSH host (an `~/.ssh/config` alias such as `m5max`, or its Tailscale
+name) and press **Connect**. The Mac:
+
+1. makes its own key, `TrainingVault/hub/id_ed25519`, with the comment
+   `afterword-training:<this Mac's device id>`;
+2. sends the public key over the owner's **normal** SSH login (non-interactive: an SSH key or
+   agent that already works with `ssh -o BatchMode=yes <host>`) to
+   `training-pull.py authorize-mac` on the hub, which adds one line to `~/.ssh/authorized_keys`:
+
+   ```
+   command="/usr/bin/python3 -I '<vault>/bin/training-pull.py' serve --vault '<vault>' --device <id>",restrict ssh-ed25519 <key> afterword-training:<id>
+   ```
+
+   `restrict` turns off forwarding, PTYs and user rc files; the forced command pins the vault and
+   the device id. Connecting again replaces that Mac's line and leaves every other line byte for
+   byte. `authorize-mac` refuses a symlinked `authorized_keys`, and `--dry-run` prints the line
+   without writing (to add it by hand);
+3. checks the key with `status`, then saves the host as `hubHost`.
+
+**Disconnect** deletes the key, the host and the hub's last receipt (so the hub's window and
+purge stop applying here); the hub keeps what it collected until it expires.
+Remove the Mac's line from the hub's `authorized_keys` to revoke the key.
+
+### What the key can do
+
+`training-pull.py serve` reads `SSH_ORIGINAL_COMMAND` and answers one JSON line:
+
+| Request | Does | Reply |
+| --- | --- | --- |
+| `handoff` (a tar on stdin) | receives the Mac's store, files it with the same `pull` as a phone | `{"ok","receipt","ingested","reasons"}` |
+| `status` | read-only: the hub's settings, every device's counts and last collection, the latest daily and weekly reports (with proposals), up to 50 test cases to approve, up to 50 approved ones | `{"ok","hub","devices","daily","weekly","cases","fixtures"}` |
+| `promote <dictation id>` | approves one test case (text only), like `training-pull.py promote` | `{"ok","fixture"}` |
+| `delete-hub` | Delete Everything on the hub (below) | `{"ok","purgeBefore"}` |
+
+Anything else exits 2. Errors never carry a record's text or a file path.
+
+A handoff is received **before** the vault's lock is taken, into `TrainingVault/.handoff/`, under
+limits (2 minutes idle, 30 minutes in all, 2 GB, 512 MB per file, 100,000 entries). The tar is
+read entry by entry and never extracted with `tarfile.extract`: only regular files and folders
+are accepted, and only the store's own paths (`device.json`, `tombstones.jsonl`, `<UTC
+day>/<dictations|outcomes|typing>.jsonl` and `<UTC day>/audio/<id>.wav`); absolute paths, `..`,
+links, devices and anything else are refused, and files are created with `O_EXCL | O_NOFOLLOW`. An
+upload that stops before the archive's end marker (a connection dropped between two entries) is
+refused whole. The upload's `device.json` must name the key's device id exactly (the ledger keys
+records by it) and must not be the hub's own. It is then
+filed by `pull` under the vault's lock: tombstones and generations first, the hash-only ledger,
+the hub's window and `purgeBefore`, a receipt naming the hub (`collectorID`, `collectorName`).
+`pulls.jsonl` records it as `mac:<device id>` (the spike counts phone pulls only). The temporary
+folder is always removed; a sweep removes one left more than an hour.
+
+### When a Mac hands off
+
+At launch (after 20 s), on wake (30 s), when the network comes back (15 s), a minute after each
+kept dictation, a few seconds after Forget Last Dictation or Delete This Mac's Dictations, every
+hour, and on **Hand Off Now**. One runs at a time; another request while it runs queues exactly
+one more. Each handoff:
+
+1. sweeps (the last receipt's window and purge apply first, so nothing already expired is sent),
+   then copies (APFS clone) the store under its lock into `TrainingVault/.handoff/<uuid>/` — the
+   device file, tombstones, each day's JSONL and audio; never `derived/`, the receipt or the lock;
+2. tars it (`COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata`) and sends it on stdin to
+   `ssh -i hub/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes <host> handoff`;
+3. saves the receipt the hub answers with, then sweeps: the audio the receipt lists is deleted
+   here (same device and generation), and the hub's window and `purgeBefore` apply here too.
+
+If the hub can't be reached nothing is deleted and Settings shows why; the next trigger tries
+again. "Collected by …" turns orange after **48 hours** without a successful handoff, and the
+hub's reports list every device with its last collection, flagging any older than 48 hours.
+
+### Deleting
+
+- **Forget Last Dictation / Delete This Mac's Dictations** (on a Mac that hands off): deleted
+  here at once (a content-free tombstone or a new generation first), then at the next handoff
+  the hub applies the same to its copy. If the tombstone can't be written, nothing is deleted or
+  handed off, and Settings says so. A record whose tombstone arrives first is never filed.
+  A device whose `generation` goes backwards is refused, so an old copy can't bring back
+  anything deleted.
+- **Delete Everything on the Hub** (from a Mac that hands off, `serve delete-hub`) or **Delete
+  Everything on This Mac** (on the hub): sets the hub's `purgeBefore` to now first (if it can't,
+  nothing is deleted), then deletes every device's copies, the reports and the test cases; the
+  hub's own capture is deleted in place and keeps its setting (if even its tombstone can't be
+  written, everything in its folder but `device.json` goes). Every later receipt carries
+  `purgeBefore`, so each iPhone and Mac deletes everything captured before it the next time it
+  is collected.
 
 ## Nightly analysis (Phase 2)
 

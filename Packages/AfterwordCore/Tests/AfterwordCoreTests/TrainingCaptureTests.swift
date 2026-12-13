@@ -469,3 +469,233 @@ struct TrainingVaultTests {
         #expect(pulls[1].error == "locked")
     }
 }
+
+@Suite("Training Capture: handing a Mac's dictations to the hub")
+struct TrainingHandoffTests {
+    /// A Mac's vault whose own folder is named for its device id, as `MacTrainingCapture` makes it.
+    private func macVault() -> (TrainingVault, TrainingStore, URL) {
+        let root = temporaryRoot("TrainingHandoff")
+        let vault = TrainingVault(root: root)
+        let local = vault.localStore()
+        local.updateDevice(
+            creating: TrainingDeviceInfo(deviceID: local.root.lastPathComponent, platform: "macos", name: "Mac Studio"),
+            { $0.enrolled = true },
+            now: now
+        )
+        return (vault, local, root)
+    }
+
+    private func macDictation(_ id: String, at time: TimeInterval) -> TrainingDictationRecord {
+        TrainingDictationRecord(id: id, capturedAt: time, source: .macPushToTalk, rawText: "hand off \(id)")
+    }
+
+    @Test("The snapshot holds the records, tombstones and audio the hub collects, never derived files, the receipt or the lock")
+    func snapshot() throws {
+        let (_, local, root) = macVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let at = now.timeIntervalSince1970 - 60
+        local.appendDictation(macDictation("A1", at: at), audio: try makeWAV(in: root.appendingPathComponent("incoming")))
+        local.appendDictation(macDictation("A2", at: at), audio: nil)
+        local.forget(id: "A2", now: now)
+        let device = try #require(local.device())
+        #expect(local.writeDerived(["x": 1], id: "A1", capturedAt: at, generation: device.generation, suffix: "asr.json", now: now))
+        #expect(local.saveReceipt(TrainingCollectionReceipt(collectedAt: at, deviceID: device.deviceID, generation: 1, audioIDs: [])))
+
+        let snapshot = root.appendingPathComponent("out/Training", isDirectory: true)
+        try FileManager.default.createDirectory(at: snapshot.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #expect(local.exportSnapshot(to: snapshot))
+        let day = TrainingCapture.dayFolderName(for: Date(timeIntervalSince1970: at))
+        let files = try #require(FileManager.default.subpaths(atPath: snapshot.path)).sorted()
+        #expect(files == [
+            day, "\(day)/audio", "\(day)/audio/A1.wav", "\(day)/dictations.jsonl",
+            TrainingStore.deviceFileName, TrainingStore.tombstonesFileName,
+        ].sorted())
+        #expect(!local.exportSnapshot(to: snapshot))  // never over an existing folder
+    }
+
+    @Test("A Mac deletes its audio only once the hub's receipt lists it (same device and generation, not its own vault)")
+    func receiptGatesAudioDeletion() throws {
+        let (vault, local, root) = macVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let at = now.timeIntervalSince1970 - 60
+        for id in ["A1", "A2"] {
+            local.appendDictation(macDictation(id, at: at), audio: try makeWAV(in: root.appendingPathComponent("incoming")))
+        }
+        let device = try #require(local.device())
+        vault.sweep(now: now)
+        #expect(local.summary(now: now).audioFiles == 2)  // no receipt yet: everything stays
+
+        // Another device's receipt is refused outright.
+        #expect(!local.saveReceipt(TrainingCollectionReceipt(collectedAt: now.timeIntervalSince1970, deviceID: UUID().uuidString, generation: 1, audioIDs: ["A1", "A2"])))
+        // A receipt naming this vault itself as the collector never deletes audio.
+        #expect(local.saveReceipt(TrainingCollectionReceipt(
+            collectedAt: now.timeIntervalSince1970, deviceID: device.deviceID, generation: device.generation,
+            audioIDs: ["A1", "A2"], collectorID: device.deviceID, collectorName: "Mac Studio"
+        )))
+        vault.sweep(now: now)
+        #expect(local.summary(now: now).audioFiles == 2)
+        // A receipt from an older generation (a Delete Everything since) deletes nothing either.
+        #expect(local.saveReceipt(TrainingCollectionReceipt(
+            collectedAt: now.timeIntervalSince1970, deviceID: device.deviceID, generation: device.generation - 1,
+            audioIDs: ["A1"], collectorID: UUID().uuidString, collectorName: "M5 Hub"
+        )))
+        vault.sweep(now: now)
+        #expect(local.summary(now: now).audioFiles == 2)
+        // The hub's receipt for A1: A1's audio goes, A2's stays, and both texts stay until they expire.
+        #expect(local.saveReceipt(TrainingCollectionReceipt(
+            collectedAt: now.timeIntervalSince1970, deviceID: device.deviceID.lowercased(), generation: device.generation,
+            audioIDs: ["A1"], studioRetentionDays: 7, collectorID: UUID().uuidString, collectorName: "M5 Hub"
+        )))
+        vault.sweep(now: now)
+        let summary = local.summary(now: now)
+        #expect(summary.audioFiles == 1 && summary.dictations == 2)
+        #expect(local.receipt()?.collectorName == "M5 Hub")
+        #expect(local.retentionDays(override: vault.settings().retentionDays) == 7)  // the hub's shorter window applies here
+    }
+
+    @Test("A hub's purge in the receipt deletes everything captured before it on the Mac")
+    func receiptPurge() throws {
+        let (vault, local, root) = macVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        local.appendDictation(macDictation("OLD", at: now.timeIntervalSince1970 - 3_600), audio: nil)
+        local.appendDictation(macDictation("NEW", at: now.timeIntervalSince1970 - 60), audio: nil)
+        let device = try #require(local.device())
+        #expect(local.saveReceipt(TrainingCollectionReceipt(
+            collectedAt: now.timeIntervalSince1970, deviceID: device.deviceID, generation: device.generation,
+            audioIDs: [], purgeBefore: now.timeIntervalSince1970 - 600, collectorID: UUID().uuidString
+        )))
+        vault.sweep(now: now)
+        #expect(local.liveDictations(now: now).map(\.record.id) == ["NEW"])
+    }
+
+    @Test("An older build's Mac folder is renamed to its device id, once, and only when that name is free")
+    func alignsLocalFolder() throws {
+        let root = temporaryRoot("TrainingHandoff")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = TrainingVault(root: root)
+        let local = vault.localStore()
+        let folderID = local.root.lastPathComponent
+        local.updateDevice(creating: TrainingDeviceInfo(platform: "macos", name: "Mac"), { $0.enrolled = true }, now: now)
+        local.appendDictation(macDictation("K1", at: now.timeIntervalSince1970 - 60), audio: nil)
+        let deviceID = try #require(local.device()?.deviceID)
+        #expect(deviceID != folderID)
+
+        // Never waits for a pull holding the vault's lock (the app aligns on the main thread).
+        let held = open(root.appendingPathComponent(".lock").path, O_CREAT | O_RDWR, 0o600)
+        #expect(flock(held, LOCK_EX) == 0)
+        #expect(!vault.alignLocalStore())
+        #expect(vault.settings().localDeviceID == folderID)
+        flock(held, LOCK_UN)
+        close(held)
+
+        #expect(vault.alignLocalStore())
+        #expect(vault.settings().localDeviceID == deviceID)
+        #expect(vault.deviceIDs() == [deviceID])
+        #expect(vault.localStore().summary(now: now).dictations == 1)
+        #expect(!vault.alignLocalStore())  // already aligned
+    }
+
+    @Test("Sweep empties a pull's leftover copy and handoffs cut short over an hour ago, never one under way")
+    func sweepCleansLandingFolders() throws {
+        let (vault, _, root) = macVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let staging = root.appendingPathComponent(".staging/tmp1", isDirectory: true)
+        let stale = root.appendingPathComponent(".handoff/old", isDirectory: true)
+        let fresh = root.appendingPathComponent(".handoff/new", isDirectory: true)
+        for folder in [staging, stale, fresh] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("audio".utf8).write(to: folder.appendingPathComponent("a.wav"))
+        }
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-2 * 3_600)], ofItemAtPath: stale.path)
+        vault.sweep()
+        #expect(!FileManager.default.fileExists(atPath: staging.path))
+        #expect(!FileManager.default.fileExists(atPath: stale.path))
+        #expect(FileManager.default.fileExists(atPath: fresh.path))
+        vault.deleteEverything()
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".handoff").path))
+
+        // A `.staging` that is a symlink is never followed.
+        let outside = temporaryRoot("TrainingOutside")
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: outside.appendingPathComponent("file"))
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(".staging"), withDestinationURL: outside)
+        vault.sweep()
+        #expect(FileManager.default.fileExists(atPath: outside.appendingPathComponent("file").path))
+    }
+
+    @Test("Delete Everything that can't write its tombstone still deletes, and keeps the owner's setting")
+    func deleteEverythingFallbackKeepsSetting() throws {
+        let (vault, local, root) = macVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        local.updateDevice(creating: TrainingDeviceInfo(platform: "macos", name: "Mac"), { $0.paused = true }, now: now)
+        let tombstones = local.root.appendingPathComponent("tombstones.jsonl")
+        try? FileManager.default.removeItem(at: tombstones)
+        try FileManager.default.createDirectory(at: tombstones, withIntermediateDirectories: true)
+        let day = local.root.appendingPathComponent("2026-12-12/audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        vault.deleteEverything()
+        let left = try FileManager.default.contentsOfDirectory(atPath: local.root.path).filter { $0 != ".lock" }
+        #expect(left == ["device.json"])
+        #expect(local.device()?.paused == true)
+    }
+
+    @Test("Disconnecting drops the hub's receipt, so its window stops applying")
+    func removeReceipt() throws {
+        let (_, local, root) = macVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let deviceID = try #require(local.device()?.deviceID)
+        #expect(local.saveReceipt(TrainingCollectionReceipt(collectedAt: now.timeIntervalSince1970, deviceID: deviceID, generation: 0,
+                                                            audioIDs: [], studioRetentionDays: 7)))
+        #expect(local.receipt() != nil)
+        #expect(local.removeReceipt())
+        #expect(local.receipt() == nil)
+        #expect(local.removeReceipt())  // nothing left is fine
+    }
+
+    @Test("Receipts decode with or without the collector, and the hub setting round-trips")
+    func formats() throws {
+        let old = #"{"schema":"afterword.training.receipt","v":1,"collectedAt":5,"deviceID":"D","generation":1,"audioIDs":["A"]}"#
+        let decoded = try JSONDecoder().decode(TrainingCollectionReceipt.self, from: Data(old.utf8))
+        #expect(decoded.collectorID == nil && decoded.collectorName == nil)
+        let new = #"{"schema":"afterword.training.receipt","v":1,"collectedAt":5,"deviceID":"D","generation":1,"audioIDs":[],"collectorID":"H","collectorName":"M5 Hub","purgeBefore":null,"studioRetentionDays":21}"#
+        #expect(try JSONDecoder().decode(TrainingCollectionReceipt.self, from: Data(new.utf8)).collectorName == "M5 Hub")
+
+        let root = temporaryRoot("TrainingHandoff")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = TrainingVault(root: root)
+        #expect(vault.settings().hubHost == nil)
+        vault.updateSettings { $0.hubHost = "m5max" }
+        #expect(TrainingVault(root: root).settings().hubHost == "m5max")
+        let legacy = #"{"schema":"afterword.training.vault-settings","v":1,"retentionDays":14,"fixtureCap":500,"updatedAt":1}"#
+        try Data(legacy.utf8).write(to: root.appendingPathComponent(TrainingVault.settingsFileName))
+        #expect(vault.settings().retentionDays == 14 && vault.settings().hubHost == nil)
+    }
+
+    @Test("Reports list every device and flag one the hub hasn't collected for two days")
+    func reportDevices() {
+        let generated = now.timeIntervalSince1970
+        let report = TrainingReportBuilder.build(
+            kind: "daily", now: now, period: (generated - day)...generated,
+            dictations: [], typing: [], candidates: [], trend: [], expiry: { _ in nil }, notes: [],
+            devices: [
+                TrainingReportDevice(deviceID: "H", name: "M5 Hub", platform: "macos", isLocal: true, lastCollectedAt: nil),
+                TrainingReportDevice(deviceID: "S", name: "Mac Studio", platform: "macos", isLocal: false, lastCollectedAt: generated - 3_600),
+                TrainingReportDevice(deviceID: "A", name: "MacBook Air", platform: "macos", isLocal: false, lastCollectedAt: generated - 3 * day),
+                TrainingReportDevice(deviceID: "P", name: "iPhone", platform: "ios", isLocal: false, lastCollectedAt: nil),
+            ]
+        )
+        let markdown = TrainingReportBuilder.markdown(report)
+        #expect(markdown.contains("## Devices"))
+        #expect(markdown.contains("- M5 Hub (macos): this hub's own dictations"))
+        #expect(markdown.contains("- Mac Studio (macos): last collected") && !markdown.contains("Mac Studio (macos): last collected 2025-12-12 16:20 (**"))
+        #expect(markdown.contains("(**not collected for 72 hours**)"))
+        #expect(markdown.contains("- iPhone (ios): **never collected**"))
+        #expect(report.devices?.count == 4)
+        let empty = TrainingReportBuilder.build(
+            kind: "daily", now: now, period: (generated - day)...generated,
+            dictations: [], typing: [], candidates: [], trend: [], expiry: { _ in nil }, notes: []
+        )
+        #expect(empty.devices == nil && !TrainingReportBuilder.markdown(empty).contains("## Devices"))
+    }
+}

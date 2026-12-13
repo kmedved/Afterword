@@ -163,7 +163,7 @@ echo "[OK] scripts/training-pull.py self-test: $(tail -1 "$LOGS/training-pull-se
 
 # The stores and the nightly analysis live in AfterwordCore. The `afterword` CLI links all of it:
 # build it both ways and check the Training Capture code is in the personal build only.
-TRAINING_MARKERS='afterword\.training\.|TrainingStore|TrainingNightly|TrainingAttributor|TrainingCandidates'
+TRAINING_MARKERS='afterword\.training\.|TrainingStore|TrainingNightly|TrainingAttributor|TrainingCandidates|collectorName|hubHost'
 for mode in personal distribution; do
   flags=()
   [[ "$mode" == distribution ]] && flags=(-Xswiftc -DAFTERWORD_DISTRIBUTION)

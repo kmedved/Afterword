@@ -13,6 +13,8 @@ public enum TrainingCapture {
     /// The iPhone's storage cap: oldest audio goes first, then oldest days.
     public static let defaultStorageCapBytes: Int64 = 500 * 1_024 * 1_024
     public static let tombstoneRetentionDays = 90
+    /// A device the hub hasn't collected for longer than this is flagged (Settings, reports).
+    public static let staleCollectionSeconds: Double = 48 * 3_600
     /// Share of ordinary typed words kept as a sample (no surrounding words).
     public static let typingSampleRate = 0.05
 
@@ -279,7 +281,8 @@ public struct TrainingTombstone: Codable, Equatable, Sendable {
     }
 }
 
-/// `collected.json`: written only by the Mac Studio's pull; read-only on the phone.
+/// `collected.json`: written only by the hub's pull or handoff (`scripts/training-pull.py`);
+/// read-only on the phone and on a Mac that hands off.
 public struct TrainingCollectionReceipt: Codable, Equatable, Sendable {
     public var schema = "afterword.training.receipt"
     public var v = 1
@@ -289,6 +292,9 @@ public struct TrainingCollectionReceipt: Codable, Equatable, Sendable {
     public var audioIDs: [String]
     public var studioRetentionDays: Int?
     public var purgeBefore: Double?
+    /// The hub that collected it: its own device id (its vault's `localDeviceID`) and name.
+    public var collectorID: String?
+    public var collectorName: String?
 
     public init(
         collectedAt: Double,
@@ -296,7 +302,9 @@ public struct TrainingCollectionReceipt: Codable, Equatable, Sendable {
         generation: Int,
         audioIDs: [String],
         studioRetentionDays: Int? = nil,
-        purgeBefore: Double? = nil
+        purgeBefore: Double? = nil,
+        collectorID: String? = nil,
+        collectorName: String? = nil
     ) {
         self.collectedAt = collectedAt
         self.deviceID = deviceID
@@ -304,6 +312,8 @@ public struct TrainingCollectionReceipt: Codable, Equatable, Sendable {
         self.audioIDs = audioIDs
         self.studioRetentionDays = studioRetentionDays
         self.purgeBefore = purgeBefore
+        self.collectorID = collectorID
+        self.collectorName = collectorName
     }
 }
 #endif
