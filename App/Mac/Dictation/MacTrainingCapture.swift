@@ -35,6 +35,8 @@ final class MacTrainingCapture: ObservableObject {
     @Published private(set) var localReceipt: TrainingCollectionReceipt?
     /// This Mac's own kept dictations.
     @Published private(set) var localDictations = 0
+    /// Why the last Forget or Delete didn't happen (nothing was deleted or handed off).
+    @Published private(set) var deletionError: String?
     private var sweepTimer: Timer?
     private let queue = DispatchQueue(label: "com.kmedved.afterword.mac.training", qos: .utility)
 
@@ -160,10 +162,9 @@ final class MacTrainingCapture: ObservableObject {
     func deleteLocal() {
         let vault = vault
         queue.async {
-            vault.localStore().deleteEverything()
+            let deleted = vault.localStore().deleteEverything()
             Task { @MainActor in
-                MacTrainingCapture.shared.refresh()
-                MacTrainingHub.shared.schedule(after: MacTrainingHub.afterDeletion)
+                MacTrainingCapture.shared.finishDeletion(deleted, failure: "Couldn't delete this Mac's dictations (nothing was deleted).")
             }
         }
     }
@@ -172,16 +173,27 @@ final class MacTrainingCapture: ObservableObject {
     func forgetLastDictation() {
         let vault = vault
         queue.async {
-            vault.localStore().forgetLastDictation()
+            let forgotten = vault.localStore().forgetLastDictation() != nil
             Task { @MainActor in
-                MacTrainingCapture.shared.refresh()
-                MacTrainingHub.shared.schedule(after: MacTrainingHub.afterDeletion)
+                MacTrainingCapture.shared.finishDeletion(forgotten, failure: "Couldn't forget the last dictation (nothing was deleted).")
             }
         }
     }
 
+    /// Hands a deletion to the hub shortly, or, when it couldn't be done here (its tombstone
+    /// couldn't be written), says so and sends nothing.
+    private func finishDeletion(_ done: Bool, failure: String) {
+        deletionError = done ? nil : failure
+        refresh()
+        if done { MacTrainingHub.shared.schedule(after: MacTrainingHub.afterDeletion) }
+    }
+
     func setHubHost(_ host: String?) {
         vault.updateSettings { $0.hubHost = host }
+        if host == nil {
+            // The hub's window and purge stop applying here once it no longer collects.
+            vault.localStore().removeReceipt()
+        }
         refresh()
     }
 
@@ -315,6 +327,9 @@ struct MacTrainingSettingsSection: View {
                 .fixedSize()
             }
             .controlSize(.small)
+            if let error = training.deletionError {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
         } header: {
             Text("Training (Personal Build)")
         } footer: {
@@ -638,6 +653,9 @@ enum MacTrainingHubClient {
         guard FileManager.default.fileExists(atPath: key.path) else { return "This Mac's hub key is missing: disconnect and connect again." }
         let store = vault.localStore()
         guard let device = store.device() else { return nil }  // never enrolled: nothing to hand off
+        // Applies the last receipt's window and purge first, so nothing already expired here
+        // (say, after days asleep) is sent.
+        vault.sweep()
         // In the vault's `.handoff` folder, which the hourly sweep empties of anything older than
         // an hour, so a copy left by a crash can't outlive its window.
         let outbox = vault.root.appendingPathComponent(TrainingVault.handoffFolderName, isDirectory: true)
@@ -724,8 +742,11 @@ enum MacTrainingHubClient {
         "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "RequestTTY=no",
     ]
 
+    /// The restricted key, on a connection of its own: a shared `ControlMaster` connection left
+    /// by your own login (Connect's authorize step) would run the request as an ordinary shell
+    /// command, outside the hub's forced command.
     private static func keyOptions(_ key: URL) -> [String] {
-        baseOptions + ["-i", key.path, "-o", "IdentitiesOnly=yes"]
+        baseOptions + ["-i", key.path, "-o", "IdentitiesOnly=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none"]
     }
 
     private static func call(host: String, key: URL, _ arguments: [String], input: MacProcess.Input = .none, timeout: TimeInterval) -> Result<[String: Any], Failure> {

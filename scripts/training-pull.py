@@ -1281,6 +1281,13 @@ def receive_upload(stream, dest, limits=None):
                         raise PullError("the upload was cut short")
                     out.flush()
                     os.fsync(out.fileno())
+            # tarfile ends quietly at end of input, even mid-archive (a dropped connection between two entries, or
+            # inside a header). A whole archive has its end marker (two zero blocks) after the last entry.
+            end = tf.offset
+            while reader.read(1 << 16):
+                pass
+            if reader.total < end + 2 * tarfile.BLOCKSIZE:
+                raise PullError("the upload was cut short")
     except tarfile.TarError:
         raise PullError("the upload is not a readable archive")
 
@@ -1315,7 +1322,9 @@ def handoff(vault, stream, device=None, now=None, clock=time.time, limits=None):
         if not (dj and dj.get("schema") == "afterword.training.device" and is_uuid(dj.get("deviceID"))):
             raise PullError("the upload's device.json is missing or invalid")
         dev_id = dj["deviceID"]
-        if device is not None and dev_id.lower() != device.lower():
+        # Exactly, not case-insensitively: the ledger keys records by this string, so another spelling of the same
+        # id would get past the hub's record of what it already ingested or purged.
+        if device is not None and dev_id != device:
             raise PullError("this key belongs to another Mac")
         local = vault.local_device_id()
         if local is not None and dev_id.lower() == local.lower():
@@ -1444,10 +1453,16 @@ def delete_hub(vault, now=None):
                 s["updatedAt"] = now
             atomic_write(vault.p("settings.json"), json.dumps(s, sort_keys=True).encode("utf-8"))
         local = s.get("localDeviceID") if is_uuid(s.get("localDeviceID")) else None
-        kept = local is not None and delete_store_in_place(vault.p("devices", local), now)
+        local_dir = vault.p("devices", local) if local else None
+        if local_dir and not delete_store_in_place(local_dir, now) and is_dir(local_dir):
+            # Couldn't do it in place (no tombstone could be written): everything but device.json goes, so the
+            # owner's on, off or pause setting survives. Nothing uploads this store, and purgeBefore refuses it all.
+            for name in os.listdir(local_dir):
+                if name not in ("device.json", ".lock"):
+                    remove_path(os.path.join(local_dir, name))
         devroot = vault.p("devices")
         for name in os.listdir(devroot) if is_dir(devroot) else []:
-            if not (kept and name == local):
+            if name != local:
                 remove_path(os.path.join(devroot, name))
         with flocked(vault.p(FIXTURES_LOCK)):
             remove_path(vault.p("fixtures"))
@@ -2352,6 +2367,31 @@ class TrainingPullTests(unittest.TestCase):
         code, r = self.ask(["handoff"], self.mac_tar())
         self.assertIn("hub's own", r["error"])
         self.assertFalse(os.path.exists(self.vault.p("devices", DEV)))
+        self.settings()
+        lettered = "aaaaaaaa-2222-4333-8444-bbbbbbbbbbbb"
+        with open(os.path.join(self.train, "device.json"), "w") as f:
+            json.dump({"schema": "afterword.training.device", "v": 1, "deviceID": lettered, "platform": "macos",
+                       "generation": 1}, f)
+        code, r = self.ask(["handoff"], self.mac_tar(), device=lettered.upper())  # the ledger keys by the exact id
+        self.assertEqual((code, r["error"]), (1, "this key belongs to another Mac"))
+        self.assertEqual(self.ask(["handoff"], self.mac_tar(), device=lettered)[0], 0)
+
+    def test_handoff_cut_short_is_refused(self):
+        a = self.dictation(1, NOW - DAY)
+        whole = self.mac_tar()
+        with tarfile.open(fileobj=io.BytesIO(whole), mode="r:") as tf:
+            members = tf.getmembers()
+            wav = next(m for m in members if m.name.endswith(".wav"))
+            last = max(members, key=lambda m: m.offset_data)
+            end = last.offset_data + -(-last.size // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE
+        for cut in (wav.offset, wav.offset + 100, end, end + tarfile.BLOCKSIZE):  # between, inside a header, no marker
+            code, r = self.ask(["handoff"], whole[:cut])
+            self.assertEqual((code, r.get("error")), (1, "the upload was cut short"), cut)
+            self.assertEqual(self.ids(), [])
+            self.assertEqual(os.listdir(self.vault.p(HANDOFF_DIR)), [])
+        code, r = self.ask(["handoff"], whole)
+        self.assertEqual(code, 0, r)
+        self.assertEqual((self.ids(), r["receipt"]["audioIDs"]), ([a], [a]))
 
     def test_handoff_generation_going_backwards_is_refused(self):
         self.device(generation=2)
@@ -2410,9 +2450,18 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(self.ids(), [])
         self.assertGreaterEqual(r["reasons"].get("expired", 0), 1)
         self.assertEqual((r["receipt"]["purgeBefore"], r["receipt"]["collectorID"]), (NOW, hub))
-        os.unlink(os.path.join(own, "device.json"))  # unreadable: the whole folder goes instead
+        # No tombstone can be written: everything but device.json goes, so its setting (paused) survives.
+        remove_path(os.path.join(own, "tombstones.jsonl"))
+        os.mkdir(os.path.join(own, "tombstones.jsonl"))
+        ensure_dir(own, utc_day(NOW), "audio")
+        self.assertEqual(self.ask(["delete-hub"], now=NOW + 15)[1]["purgeBefore"], NOW + 15)
+        self.assertEqual(sorted(n for n in os.listdir(own) if n != ".lock"), ["device.json"])
+        self.assertEqual(read_json(os.path.join(own, "device.json"))["paused"], True)
+        os.unlink(os.path.join(own, "device.json"))  # never set: nothing to keep
+        open(os.path.join(own, "tombstones.jsonl"), "w").close()
         self.assertEqual(self.ask(["delete-hub"], now=NOW + 20)[1]["purgeBefore"], NOW + 20)
-        self.assertEqual(os.listdir(self.vault.p("devices")), [])
+        self.assertEqual(os.listdir(self.vault.p("devices")), [hub])
+        self.assertEqual([n for n in os.listdir(own) if n != ".lock"], [])
         os.unlink(self.vault.p("settings.json"))
         self.ask(["delete-hub"], now=NOW + 30)
         self.assertEqual({k: v for k, v in read_json(self.vault.p("settings.json")).items()},

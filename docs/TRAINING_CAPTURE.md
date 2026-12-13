@@ -253,7 +253,8 @@ TrainingVault/
 
 On every Mac the vault's `devices/` also holds the Mac's own push-to-talk folder, named for the
 `deviceID` in its `device.json` (the folder the hub files it under). Builds before DEC-15 could
-name it differently; the app renames it at launch (`TrainingVault.alignLocalStore`).
+name it differently; the app renames it at launch (`TrainingVault.alignLocalStore`), unless a
+pull holds the vault's lock at that moment (then at a later launch: launch never waits for one).
 
 - `settings.json`: `{"schema":"afterword.training.vault-settings","v":1,"retentionDays":21,
   "fixtureCap":500,"purgeBefore":null,"localDeviceID":"<uuid>","hubHost":null,"updatedAt":…}`.
@@ -390,7 +391,8 @@ name) and press **Connect**. The Mac:
    without writing (to add it by hand);
 3. checks the key with `status`, then saves the host as `hubHost`.
 
-**Disconnect** deletes the key and the host; the hub keeps what it collected until it expires.
+**Disconnect** deletes the key, the host and the hub's last receipt (so the hub's window and
+purge stop applying here); the hub keeps what it collected until it expires.
 Remove the Mac's line from the hub's `authorized_keys` to revoke the key.
 
 ### What the key can do
@@ -411,8 +413,10 @@ limits (2 minutes idle, 30 minutes in all, 2 GB, 512 MB per file, 100,000 entrie
 read entry by entry and never extracted with `tarfile.extract`: only regular files and folders
 are accepted, and only the store's own paths (`device.json`, `tombstones.jsonl`, `<UTC
 day>/<dictations|outcomes|typing>.jsonl` and `<UTC day>/audio/<id>.wav`); absolute paths, `..`,
-links, devices and anything else are refused, and files are created with `O_EXCL | O_NOFOLLOW`. The
-upload's `device.json` must name the key's device id and must not be the hub's own. It is then
+links, devices and anything else are refused, and files are created with `O_EXCL | O_NOFOLLOW`. An
+upload that stops before the archive's end marker (a connection dropped between two entries) is
+refused whole. The upload's `device.json` must name the key's device id exactly (the ledger keys
+records by it) and must not be the hub's own. It is then
 filed by `pull` under the vault's lock: tombstones and generations first, the hash-only ledger,
 the hub's window and `purgeBefore`, a receipt naming the hub (`collectorID`, `collectorName`).
 `pulls.jsonl` records it as `mac:<device id>` (the spike counts phone pulls only). The temporary
@@ -425,7 +429,8 @@ kept dictation, a few seconds after Forget Last Dictation or Delete This Mac's D
 hour, and on **Hand Off Now**. One runs at a time; another request while it runs queues exactly
 one more. Each handoff:
 
-1. copies (APFS clone) the store under its lock into `TrainingVault/.handoff/<uuid>/` — the
+1. sweeps (the last receipt's window and purge apply first, so nothing already expired is sent),
+   then copies (APFS clone) the store under its lock into `TrainingVault/.handoff/<uuid>/` — the
    device file, tombstones, each day's JSONL and audio; never `derived/`, the receipt or the lock;
 2. tars it (`COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata`) and sends it on stdin to
    `ssh -i hub/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes <host> handoff`;
@@ -440,13 +445,15 @@ hub's reports list every device with its last collection, flagging any older tha
 
 - **Forget Last Dictation / Delete This Mac's Dictations** (on a Mac that hands off): deleted
   here at once (a content-free tombstone or a new generation first), then at the next handoff
-  the hub applies the same to its copy. A record whose tombstone arrives first is never filed.
+  the hub applies the same to its copy. If the tombstone can't be written, nothing is deleted or
+  handed off, and Settings says so. A record whose tombstone arrives first is never filed.
   A device whose `generation` goes backwards is refused, so an old copy can't bring back
   anything deleted.
 - **Delete Everything on the Hub** (from a Mac that hands off, `serve delete-hub`) or **Delete
   Everything on This Mac** (on the hub): sets the hub's `purgeBefore` to now first (if it can't,
   nothing is deleted), then deletes every device's copies, the reports and the test cases; the
-  hub's own capture is deleted in place and keeps its setting. Every later receipt carries
+  hub's own capture is deleted in place and keeps its setting (if even its tombstone can't be
+  written, everything in its folder but `device.json` goes). Every later receipt carries
   `purgeBefore`, so each iPhone and Mac deletes everything captured before it the next time it
   is collected.
 

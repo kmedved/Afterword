@@ -169,21 +169,35 @@ public final class TrainingVault: @unchecked Sendable {
     /// Names this Mac's own folder for the device id in its `device.json`, the id the hub files
     /// it under, when an earlier build named the folder differently (`localDeviceID` was made
     /// before `device.json`). Nothing moves if the folder is missing, unreadable, already
-    /// aligned, or the target name is taken. Waits for a pull under way.
+    /// aligned, or the target name is taken, and never while a pull holds the vault's lock (it
+    /// is tried again at the next launch): the app calls this on the main thread at launch.
+    /// If the new name can't be saved in the settings, the folder is moved back.
     @discardableResult
     public func alignLocalStore() -> Bool {
-        withVaultLock {
-            guard let folderID = settings().localDeviceID,
-                  let deviceID = store(deviceID: folderID).device()?.deviceID,
-                  deviceID != folderID, TrainingCapture.isValidID(deviceID) else { return false }
+        // Checked without the lock first: once aligned, no launch waits for anything.
+        guard misalignedLocalStore() != nil else { return false }
+        return withVaultLockIfFree {
+            guard let (folderID, deviceID) = misalignedLocalStore() else { return false }
+            let source = devicesRoot.appendingPathComponent(folderID, isDirectory: true)
             let target = devicesRoot.appendingPathComponent(deviceID, isDirectory: true)
             guard !fileManager.fileExists(atPath: target.path),
-                  (try? fileManager.moveItem(at: devicesRoot.appendingPathComponent(folderID, isDirectory: true), to: target)) != nil else {
+                  (try? fileManager.moveItem(at: source, to: target)) != nil else { return false }
+            updateSettings { $0.localDeviceID = deviceID }
+            if settings().localDeviceID != deviceID {
+                // The settings still name the old folder: put it back rather than leave them
+                // pointing at nothing (the next launch would enroll a new, default-on store).
+                try? fileManager.moveItem(at: target, to: source)
                 return false
             }
-            updateSettings { $0.localDeviceID = deviceID }
             return true
-        }
+        } ?? false
+    }
+
+    private func misalignedLocalStore() -> (folderID: String, deviceID: String)? {
+        guard let folderID = settings().localDeviceID,
+              let deviceID = store(deviceID: folderID).device()?.deviceID,
+              deviceID != folderID, TrainingCapture.isValidID(deviceID) else { return nil }
+        return (folderID, deviceID)
     }
 
     // MARK: Test Cases
@@ -291,9 +305,14 @@ public final class TrainingVault: @unchecked Sendable {
             updateSettings(now: now) { $0.purgeBefore = max($0.purgeBefore ?? 0, now.timeIntervalSince1970) }
             let localID = settings().localDeviceID
             // Its own Delete Everything deletes every day folder (derived files included); if it
-            // can't run (never set, or its tombstone can't be written), the folder goes instead.
-            let keptLocal = localID.map { store(deviceID: $0).deleteEverything(now: now) } ?? false
-            for id in deviceIDs() where !(keptLocal && id == localID) {
+            // can't run (its tombstone can't be written), everything but `device.json` goes
+            // instead, so the owner's on, off or pause setting survives (nothing uploads this
+            // store, and `purgeBefore` already refuses all of it).
+            if let localID, !store(deviceID: localID).deleteEverything(now: now) {
+                removeContents(of: devicesRoot.appendingPathComponent(localID, isDirectory: true),
+                               keeping: [TrainingStore.deviceFileName, TrainingStore.lockFileName]) { _ in true }
+            }
+            for id in deviceIDs() where id != localID {
                 try? fileManager.removeItem(at: devicesRoot.appendingPathComponent(id, isDirectory: true))
             }
             for folder in [Self.fixturesFolderName, Self.reportsFolderName, Self.stagingFolderName, Self.handoffFolderName] {
@@ -321,6 +340,19 @@ public final class TrainingVault: @unchecked Sendable {
         return body()
     }
 
+    /// `withVaultLock`, or nil without running `body` when another process (a pull) holds it.
+    private func withVaultLockIfFree<T>(_ body: () -> T) -> T? {
+        guard fileManager.fileExists(atPath: root.path) else { return body() }
+        let descriptor = open(root.appendingPathComponent(Self.lockFileName).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { return nil }
+        defer { close(descriptor) }
+        var locked: Int32
+        repeat { locked = flock(descriptor, LOCK_EX | LOCK_NB) } while locked != 0 && errno == EINTR
+        guard locked == 0 else { return nil }
+        defer { _ = flock(descriptor, LOCK_UN) }
+        return body()
+    }
+
     /// Runs `body` holding the in-process lock and `.fixtures.lock` (the pull tool's `promote` and
     /// sweep take it inside the vault's lock; nothing takes the vault's lock while holding it).
     private func withFixturesLock<T>(_ body: () -> T) -> T {
@@ -335,9 +367,11 @@ public final class TrainingVault: @unchecked Sendable {
         return body()
     }
 
-    /// Removes the entries of `folder` (never following a symlink) whose modification date passes.
-    private func removeContents(of folder: URL, where passes: (Date?) -> Bool) {
-        for name in (try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? [] {
+    /// Removes the entries of `folder` (never following a symlink, the folder's own included)
+    /// whose modification date passes, except those named in `keeping`.
+    private func removeContents(of folder: URL, keeping: Set<String> = [], where passes: (Date?) -> Bool) {
+        guard (try? fileManager.attributesOfItem(atPath: folder.path))?[.type] as? FileAttributeType == .typeDirectory else { return }
+        for name in (try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? [] where !keeping.contains(name) {
             let url = folder.appendingPathComponent(name)
             let modified = (try? fileManager.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
             if passes(modified) { try? fileManager.removeItem(at: url) }

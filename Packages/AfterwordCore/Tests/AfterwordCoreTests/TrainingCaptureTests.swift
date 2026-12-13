@@ -580,6 +580,14 @@ struct TrainingHandoffTests {
         let deviceID = try #require(local.device()?.deviceID)
         #expect(deviceID != folderID)
 
+        // Never waits for a pull holding the vault's lock (the app aligns on the main thread).
+        let held = open(root.appendingPathComponent(".lock").path, O_CREAT | O_RDWR, 0o600)
+        #expect(flock(held, LOCK_EX) == 0)
+        #expect(!vault.alignLocalStore())
+        #expect(vault.settings().localDeviceID == folderID)
+        flock(held, LOCK_UN)
+        close(held)
+
         #expect(vault.alignLocalStore())
         #expect(vault.settings().localDeviceID == deviceID)
         #expect(vault.deviceIDs() == [deviceID])
@@ -605,6 +613,44 @@ struct TrainingHandoffTests {
         #expect(FileManager.default.fileExists(atPath: fresh.path))
         vault.deleteEverything()
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".handoff").path))
+
+        // A `.staging` that is a symlink is never followed.
+        let outside = temporaryRoot("TrainingOutside")
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: outside.appendingPathComponent("file"))
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(".staging"), withDestinationURL: outside)
+        vault.sweep()
+        #expect(FileManager.default.fileExists(atPath: outside.appendingPathComponent("file").path))
+    }
+
+    @Test("Delete Everything that can't write its tombstone still deletes, and keeps the owner's setting")
+    func deleteEverythingFallbackKeepsSetting() throws {
+        let (vault, local, root) = macVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        local.updateDevice(creating: TrainingDeviceInfo(platform: "macos", name: "Mac"), { $0.paused = true }, now: now)
+        let tombstones = local.root.appendingPathComponent("tombstones.jsonl")
+        try? FileManager.default.removeItem(at: tombstones)
+        try FileManager.default.createDirectory(at: tombstones, withIntermediateDirectories: true)
+        let day = local.root.appendingPathComponent("2026-12-12/audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        vault.deleteEverything()
+        let left = try FileManager.default.contentsOfDirectory(atPath: local.root.path).filter { $0 != ".lock" }
+        #expect(left == ["device.json"])
+        #expect(local.device()?.paused == true)
+    }
+
+    @Test("Disconnecting drops the hub's receipt, so its window stops applying")
+    func removeReceipt() throws {
+        let (_, local, root) = macVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let deviceID = try #require(local.device()?.deviceID)
+        #expect(local.saveReceipt(TrainingCollectionReceipt(collectedAt: now.timeIntervalSince1970, deviceID: deviceID, generation: 0,
+                                                            audioIDs: [], studioRetentionDays: 7)))
+        #expect(local.receipt() != nil)
+        #expect(local.removeReceipt())
+        #expect(local.receipt() == nil)
+        #expect(local.removeReceipt())  // nothing left is fine
     }
 
     @Test("Receipts decode with or without the collector, and the hub setting round-trips")

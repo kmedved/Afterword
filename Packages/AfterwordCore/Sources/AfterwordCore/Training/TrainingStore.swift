@@ -145,6 +145,16 @@ public final class TrainingStore: @unchecked Sendable {
         }
     }
 
+    /// Drops the hub's receipt (a Mac that stops handing off): its window and purge no longer
+    /// apply here, and nothing more is reclaimed. Returns whether no receipt is left.
+    @discardableResult
+    public func removeReceipt() -> Bool {
+        withLock(orElse: false) {
+            let url = root.appendingPathComponent(Self.receiptFileName)
+            return (try? fileManager.removeItem(at: url)) != nil || !fileManager.fileExists(atPath: url.path)
+        }
+    }
+
     // MARK: Capture
 
     /// Keeps one dictation: moves `audio` (never copies it) into the record's day folder, then
