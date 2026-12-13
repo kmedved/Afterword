@@ -92,9 +92,57 @@ public final class TrainingStore: @unchecked Sendable {
         }
     }
 
-    /// Studio's receipt, if it has collected from this device.
+    /// The hub's receipt, if it has collected from this device.
     public func receipt() -> TrainingCollectionReceipt? {
         withLock(orElse: nil) { readReceipt() }
+    }
+
+    // MARK: Handoff (a Mac's own store)
+
+    /// Copies what the hub collects (`device.json`, `tombstones.jsonl` and each day's records
+    /// and audio; never `derived/`, the receipt or the lock) into `destination`, a folder that
+    /// must not exist yet, under the lock so no capture or forget is half-copied. On APFS the
+    /// audio is cloned, not duplicated. Returns false (and leaves nothing) on any failure.
+    public func exportSnapshot(to destination: URL) -> Bool {
+        withLock(orElse: false) {
+            guard readDevice() != nil, !fileManager.fileExists(atPath: destination.path),
+                  (try? fileManager.createDirectory(at: destination, withIntermediateDirectories: false)) != nil else { return false }
+            do {
+                for name in [Self.deviceFileName, Self.tombstonesFileName] {
+                    let source = root.appendingPathComponent(name)
+                    if isRegularFile(source) { try fileManager.copyItem(at: source, to: destination.appendingPathComponent(name)) }
+                }
+                for day in dayFolders() {
+                    let copy = destination.appendingPathComponent(day.lastPathComponent, isDirectory: true)
+                    try fileManager.createDirectory(at: copy, withIntermediateDirectories: false)
+                    for name in [Self.dictationsFileName, Self.outcomesFileName, Self.typingFileName] {
+                        let source = day.appendingPathComponent(name)
+                        if isRegularFile(source) { try fileManager.copyItem(at: source, to: copy.appendingPathComponent(name)) }
+                    }
+                    let audio = audioFiles(in: day).filter(isRegularFile)
+                    if !audio.isEmpty {
+                        let audioCopy = copy.appendingPathComponent(Self.audioFolderName, isDirectory: true)
+                        try fileManager.createDirectory(at: audioCopy, withIntermediateDirectories: false)
+                        for file in audio { try fileManager.copyItem(at: file, to: audioCopy.appendingPathComponent(file.lastPathComponent)) }
+                    }
+                }
+                return true
+            } catch {
+                try? fileManager.removeItem(at: destination)
+                return false
+            }
+        }
+    }
+
+    /// Keeps the hub's receipt for this device (`collected.json`): from then on `sweep` deletes
+    /// the audio it lists and applies its window and purge. Refused for another device's receipt.
+    @discardableResult
+    public func saveReceipt(_ receipt: TrainingCollectionReceipt) -> Bool {
+        withLock(orElse: false) {
+            guard let info = readDevice(), receipt.deviceID.caseInsensitiveCompare(info.deviceID) == .orderedSame,
+                  let data = try? Self.encoder.encode(receipt) else { return false }
+            return write(data, to: root.appendingPathComponent(Self.receiptFileName))
+        }
     }
 
     // MARK: Capture
@@ -222,8 +270,9 @@ public final class TrainingStore: @unchecked Sendable {
     /// Physically deletes everything past the retention window (the shorter of this device's
     /// and the Studio's), everything at or before a Studio purge, records of an older generation
     /// (a Delete Everything cut short), audio with no dictation, and, past `storageCapBytes`, the
-    /// oldest audio and then the oldest days. On the phone (`reclaimsCollectedAudio`) it also
-    /// deletes audio the Studio has collected; the vault's copies of a phone are the ones kept.
+    /// oldest audio and then the oldest days. On the phone and on a Mac that hands off to the hub
+    /// (`reclaimsCollectedAudio`) it also deletes audio the hub's receipt lists (same device and
+    /// generation); the hub's copies are the ones kept.
     @discardableResult
     public func sweep(
         now: Date = Date(),
@@ -240,7 +289,7 @@ public final class TrainingStore: @unchecked Sendable {
             let cutoff = TrainingCapture.cutoff(now: now, retentionDays: days).timeIntervalSince1970
             let purge = [receipt?.purgeBefore, extraPurge].compactMap { $0 }.max()
             let collected = receipt.flatMap { receipt -> Set<String>? in
-                guard reclaimsCollectedAudio, let info, receipt.deviceID == info.deviceID,
+                guard reclaimsCollectedAudio, let info, receipt.deviceID.caseInsensitiveCompare(info.deviceID) == .orderedSame,
                       receipt.generation == info.generation else { return nil }
                 return Set(receipt.audioIDs)
             } ?? []
@@ -495,6 +544,11 @@ public final class TrainingStore: @unchecked Sendable {
             let type = (try? fileManager.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
             return type == .typeDirectory ? url : nil
         }
+    }
+
+    /// A regular file itself (not a symlink, not a folder).
+    private func isRegularFile(_ url: URL) -> Bool {
+        (try? fileManager.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType == .typeRegular
     }
 
     private func audioFiles(in day: URL) -> [URL] {

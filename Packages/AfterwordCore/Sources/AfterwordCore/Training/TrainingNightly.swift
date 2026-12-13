@@ -231,6 +231,7 @@ public enum TrainingNightly {
         let trend = vault.trends()
 
         var failed: [String] = []
+        let devices = vault.reportDevices(now: now)
         for (kind, days, enabled) in [("daily", 1.0, options.daily), ("weekly", 7.0, options.weekly)] where enabled {
             let report = TrainingReportBuilder.build(
                 kind: kind,
@@ -241,7 +242,8 @@ public enum TrainingNightly {
                 candidates: candidates,
                 trend: Array(trend.suffix(kind == "weekly" ? 56 : 28)),
                 expiry: { vault.expiry(of: $0) },
-                notes: result.notes
+                notes: result.notes,
+                devices: devices
             )
             if let url = vault.writeReport(report, markdown: TrainingReportBuilder.markdown(report), now: clock()) {
                 result.reports.append(url.path)

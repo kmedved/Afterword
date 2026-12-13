@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Afterword Training Capture: pull an iPhone's Training folder into the Mac Studio vault, run the
-nightly analysis (through the Afterword Mac app), read the reports, and approve text-only test cases.
+"""Afterword Training Capture on the hub (M5 Hub, the collector): collect iPhones' Training folders by
+`devicectl` and the Macs' push-to-talk captures by SSH handoff (`serve`, a restricted key's forced command set up
+by `authorize-mac`) into the vault, run the nightly analysis (through the Afterword Mac app), read the reports,
+and approve text-only test cases.
 
 The format is specified in docs/TRAINING_CAPTURE.md. Stdlib only; runs under `/usr/bin/python3 -I`.
 """
 import argparse
+import base64
 import calendar
 import contextlib
 import datetime
@@ -16,11 +19,15 @@ import math
 import os
 import plistlib
 import re
+import select
+import shlex
 import shutil
+import socket
 import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -43,6 +50,18 @@ DAY = 86400.0
 KEEP_PURGED = KEEP_PULLS = 90 * DAY
 # A WAV whose header still disagrees with its size this long after capture is broken, not mid-write.
 AUDIO_PENDING_GRACE = 3600.0
+# A Mac's handoff over SSH: received into `.handoff/` before the vault lock is taken, then filed like a phone pull.
+HANDOFF_DIR = ".handoff"
+STAGING_DIR = ".staging"
+HANDOFF_LIMITS = {"idle": 120.0, "deadline": 30 * 60.0, "max_bytes": 2 << 30, "max_file": 512 << 20,
+                  "max_members": 100000}
+HANDOFF_STALE = 3600.0  # a `.handoff` entry this old is no upload in progress (one gives up after 30 min)
+STORE_FILES = ("device.json", "tombstones.jsonl")
+DAY_FILES = tuple(fname for _, fname in KINDS)
+TRAINING_KEY_COMMENT = "afterword-training:"
+PUBKEY_RE = re.compile(r"\A[A-Za-z0-9+/]+={0,2}\Z")
+# The last `<key type> <base64> [comment]` on an authorized_keys line (options, if any, come first).
+AUTH_KEY_RE = re.compile(r"\A.*(?:\A|\s)((?:ssh|ecdsa|sk)-\S+)\s+([A-Za-z0-9+/]+={0,2})(?:[ \t]+(.*?))?\s*\Z")
 
 
 class PullError(Exception):
@@ -192,6 +211,23 @@ def ensure_dir(root, *parts):
                 raise PullError(f"refusing to write through non-directory or symlink {path}")
             os.mkdir(path, 0o700)
     return path
+
+
+_HUB_NAME = None
+
+
+def hub_name():
+    """This Mac's name as the collector: $AFTERWORD_TRAINING_HUB_NAME, else its ComputerName, else the host name."""
+    global _HUB_NAME
+    if _HUB_NAME is None:
+        name = os.environ.get("AFTERWORD_TRAINING_HUB_NAME", "").strip()
+        if not name and sys.platform == "darwin":
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                r = subprocess.run(["/usr/sbin/scutil", "--get", "ComputerName"], capture_output=True, text=True,
+                                   timeout=5, check=False)
+                name = r.stdout.strip() if r.returncode == 0 else ""
+        _HUB_NAME = name or socket.gethostname()
+    return _HUB_NAME
 
 
 def exclude_from_backup(path):
@@ -359,6 +395,11 @@ class Vault:
         pb = float(s["purgeBefore"]) if is_num(s.get("purgeBefore")) else None
         return ret, cap, pb
 
+    def local_device_id(self):
+        """The hub's own capture (settings.json `localDeviceID`, written by its Mac app), or None."""
+        s = read_json(self.p("settings.json")) or {}
+        return s["localDeviceID"] if is_uuid(s.get("localDeviceID")) else None
+
     def floor(self, now, device_retention=None):
         """(threshold, days): every record captured at or before the threshold is refused and deleted."""
         ret, _, pb = self.settings()
@@ -502,7 +543,7 @@ def pull(vault, dev, device_arg, now=None, clock=time.time):
 
 
 def pull_locked(vault, dev, now, rec, refresh=None):
-    staging = ensure_dir(vault.root, ".staging")
+    staging = ensure_dir(vault.root, STAGING_DIR)
     for leftover in os.listdir(staging):
         remove_path(os.path.join(staging, leftover))
     stage = tempfile.mkdtemp(dir=staging)
@@ -536,7 +577,7 @@ def pull_locked(vault, dev, now, rec, refresh=None):
             ret, _, pb = vault.settings()
             receipt = {"schema": "afterword.training.receipt", "v": 1, "collectedAt": now, "deviceID": dev_id,
                        "generation": gen_now, "audioIDs": audio_ids, "studioRetentionDays": ret,
-                       "purgeBefore": pb}
+                       "purgeBefore": pb, "collectorName": hub_name(), "collectorID": vault.local_device_id()}
             receipt_path = os.path.join(dev_dir, "collected.json")
             atomic_write(receipt_path, json.dumps(receipt, sort_keys=True).encode("utf-8"))
         dev.copy_to(receipt_path, PHONE_DIR + "/collected.json")
@@ -697,6 +738,16 @@ def sweep(vault, now=None):
 
 def sweep_locked(vault, now):
     _, cap, _ = vault.settings()
+    # No pull is running (the vault lock is held), so anything in `.staging` is a leftover. A handoff receives into
+    # `.handoff` without the lock, so only entries older than any upload can take go.
+    staging, handoff = vault.p(STAGING_DIR), vault.p(HANDOFF_DIR)
+    for name in os.listdir(staging) if is_dir(staging) else []:
+        remove_path(os.path.join(staging, name))
+    for name in os.listdir(handoff) if is_dir(handoff) else []:
+        path = os.path.join(handoff, name)
+        with contextlib.suppress(OSError):
+            if now - os.lstat(path).st_mtime > HANDOFF_STALE:
+                remove_path(path)
     vault_floor, _ = vault.floor(now)
     floors = {}
     devroot = vault.p("devices")
@@ -1079,12 +1130,14 @@ def spike(pulls, days, now):
 
 
 def status(vault, days, now=None, out=sys.stdout):
-    """Prints the spike for each phone pulled (by --device) and returns the best verdict."""
+    """Prints the spike for each phone pulled (by --device; Mac handoffs aren't the spike) and returns the best
+    verdict."""
     now = time.time() if now is None else now
     pulls = [o for _, o, term in jsonl(read_bytes(vault.p("pulls.jsonl"))) if term and o]
     by_device = {}
     for p in pulls:
-        by_device.setdefault(str(p.get("device") or "?"), []).append(p)
+        if not str(p.get("device") or "").startswith("mac:"):
+            by_device.setdefault(str(p.get("device") or "?"), []).append(p)
     cols = ["attempts", "ok", "xcodeClosed", "network", "locked", "qualifying"]
     results = {}
     for name in sorted(by_device) or ["(none)"]:
@@ -1106,22 +1159,406 @@ def status(vault, days, now=None, out=sys.stdout):
     verdict = min((r["verdict"] for r in results.values()), key=order.get)
     print(f"Spike: {verdict}", file=out)
     devroot = vault.p("devices")
-    last = {}
-    for p in pulls:
-        if p.get("ok") is True and p.get("deviceID") and is_num(p.get("at")):
-            last[p["deviceID"]] = max(last.get(p["deviceID"], 0), p["at"])
+    local = vault.local_device_id()
     print("Devices:", file=out)
     for name in sorted(os.listdir(devroot)) if is_dir(devroot) else []:
         if is_uuid(name) and is_dir(os.path.join(devroot, name)):
             dj = read_json(os.path.join(devroot, name, "device.json")) or {}
             size = tree_size(os.path.join(devroot, name)) / 1e6
-            when = utc_iso(last[name]) if name in last else "never"
-            print(f"  {name}  {str(dj.get('name') or '?'):<16} {size:9.1f} MB  last pull {when}", file=out)
+            receipt = read_json(os.path.join(devroot, name, "collected.json")) or {}
+            when = ("this Mac" if name == local else "last collected " + (
+                utc_iso(receipt["collectedAt"]) if is_num(receipt.get("collectedAt")) else "never"))
+            print(f"  {name}  {str(dj.get('name') or '?'):<16} {size:9.1f} MB  {when}", file=out)
     return {"verdict": verdict, "devices": results}
 
 
 def utc_iso(ts):
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------------------------- hub: Mac handoffs
+
+class TimedReader:
+    """A read-only file object over a byte stream that fails when no byte comes for `idle` seconds, past a total
+    `deadline`, or past `max_bytes`. A stream with no file descriptor (tests) is read directly."""
+
+    def __init__(self, stream, idle, deadline, max_bytes, clock=time.monotonic):
+        try:
+            self.fd = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            self.fd = None
+        self.stream, self.idle, self.max_bytes, self.clock = stream, idle, max_bytes, clock
+        self.end, self.total = clock() + deadline, 0
+
+    def read(self, n=-1):
+        out = bytearray()
+        while n is None or n < 0 or len(out) < n:
+            want = 1 << 20 if n is None or n < 0 else min(n - len(out), 1 << 20)
+            if self.fd is None:
+                chunk = self.stream.read(want)
+            else:
+                left = self.end - self.clock()
+                if left <= 0:
+                    raise PullError("the upload took too long")
+                if not select.select([self.fd], [], [], min(self.idle, left))[0]:
+                    raise PullError("the upload took too long" if left <= self.idle else "the upload stalled")
+                chunk = os.read(self.fd, want)
+            if not chunk:
+                break
+            self.total += len(chunk)
+            if self.total > self.max_bytes:
+                raise PullError("the upload is too large")
+            out += chunk
+        return bytes(out)
+
+
+def archive_parts(name):
+    """A tar member's path components without `.`; refuses anything that could land outside the folder."""
+    if not isinstance(name, str) or not name or "\0" in name or "\\" in name or name.startswith("/"):
+        raise PullError("unsafe archive entry")
+    parts = [p for p in name.split("/") if p not in ("", ".")]
+    if ".." in parts or len(parts) > 3:
+        raise PullError("unsafe archive entry")
+    return parts
+
+
+def allowed_entry(parts):
+    """'file' or 'dir' for the store layout's names (device.json, tombstones.jsonl, <day>/{records,audio/<id>.wav});
+    None for anything else, which is skipped (collected.json, derived/, .lock, .DS_Store, ...)."""
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return "file" if parts[0] in STORE_FILES else "dir" if DAY_RE.match(parts[0]) else None
+    if not DAY_RE.match(parts[0]):
+        return None
+    if len(parts) == 2:
+        return "file" if parts[1] in DAY_FILES else "dir" if parts[1] == "audio" else None
+    return "file" if parts[1] == "audio" and parts[2].endswith(".wav") and is_uuid(parts[2][:-4]) else None
+
+
+def receive_upload(stream, dest, limits=None):
+    """Writes the store layout from an uncompressed tar stream (`bsdtar -c -f - -C <store> .`) into `dest`, an
+    empty folder. Any unsafe member (absolute, `..`, NUL or backslash, deeper than 3, a link, device or fifo)
+    refuses the whole upload. Never uses tarfile's extraction."""
+    lim = dict(HANDOFF_LIMITS, **(limits or {}))
+    reader = TimedReader(stream, lim["idle"], lim["deadline"], lim["max_bytes"])
+    count = 0
+    try:
+        with tarfile.open(fileobj=reader, mode="r|") as tf:
+            for m in tf:
+                count += 1
+                if count > lim["max_members"]:
+                    raise PullError("the upload has too many entries")
+                parts = archive_parts(m.name)
+                if m.isdir():
+                    kind = "dir"
+                elif m.isreg() and not m.issparse():
+                    kind = "file"
+                else:
+                    raise PullError("unsafe archive entry")
+                if allowed_entry(parts) != kind:
+                    continue
+                if kind == "dir":
+                    ensure_dir(dest, *parts)
+                    continue
+                if m.size > lim["max_file"]:
+                    raise PullError("a file in the upload is too large")
+                parent = ensure_dir(dest, *parts[:-1])
+                try:
+                    fd = os.open(os.path.join(parent, parts[-1]), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600)
+                except FileExistsError:
+                    raise PullError("duplicate archive entry")
+                with os.fdopen(fd, "wb") as out:
+                    src, copied = tf.extractfile(m), 0
+                    while True:
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        copied += len(chunk)
+                        out.write(chunk)
+                    if copied != m.size:
+                        raise PullError("the upload was cut short")
+                    out.flush()
+                    os.fsync(out.fileno())
+    except tarfile.TarError:
+        raise PullError("the upload is not a readable archive")
+
+
+class Upload:
+    """The transport for a Mac's handoff: its store, already received over SSH, filed by the same `pull` as a phone."""
+
+    def __init__(self, folder):
+        self.folder, self.receipt = folder, None
+
+    def copy_from(self, rel, dest):
+        os.rename(self.folder, dest)  # .handoff and .staging are both in the vault: one file system
+        return True
+
+    def copy_to(self, src, rel):
+        self.receipt = read_bytes(src)  # answered in the same SSH connection; the Mac saves it
+
+    def probe(self):
+        return {"transport": "ssh", "unattended": False, "xcodeRunning": None}
+
+
+def handoff(vault, stream, device=None, now=None, clock=time.time, limits=None):
+    """Receives a Mac's store from `stream` (outside the vault lock), then files it with `pull`. (exit code, reply)."""
+    os.makedirs(vault.root, exist_ok=True)
+    exclude_from_backup(vault.root)
+    tmp = tempfile.mkdtemp(dir=ensure_dir(vault.root, HANDOFF_DIR))
+    try:
+        src = os.path.join(tmp, "Training")
+        os.mkdir(src, 0o700)
+        receive_upload(stream, src, limits)
+        dj = read_json(os.path.join(src, "device.json"))
+        if not (dj and dj.get("schema") == "afterword.training.device" and is_uuid(dj.get("deviceID"))):
+            raise PullError("the upload's device.json is missing or invalid")
+        dev_id = dj["deviceID"]
+        if device is not None and dev_id.lower() != device.lower():
+            raise PullError("this key belongs to another Mac")
+        local = vault.local_device_id()
+        if local is not None and dev_id.lower() == local.lower():
+            raise PullError("this is the hub's own capture; it is kept in place")
+        upload = Upload(src)
+        rec = pull(vault, upload, f"mac:{dev_id}", now=now, clock=clock)
+        if not rec["ok"]:
+            return 1, {"ok": False, "error": rec["error"]}
+        receipt = None
+        with contextlib.suppress(ValueError):
+            receipt = json.loads((upload.receipt or b"").decode("utf-8"))
+        if not isinstance(receipt, dict):
+            raise PullError("no receipt was written")
+        return 0, {"ok": True, "receipt": receipt, "ingested": rec["ingested"], "reasons": rec["reasons"]}
+    except PullError as e:
+        return 1, {"ok": False, "error": str(e)}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def device_summary(vault, name, now, local):
+    dev_dir = vault.p("devices", name)
+    floor, dj = device_floor(vault, dev_dir, now)
+    gen = dj.get("generation") if is_int(dj.get("generation")) else None
+    counts = {"dictations": 0, "typing": 0, "audio": 0}
+    for _, _, day in list_days(dev_dir):
+        for kind, fname, key in (("dictation", "dictations.jsonl", "dictations"), ("typing", "typing.jsonl", "typing")):
+            for _, o, term in jsonl(read_bytes(os.path.join(day, fname))):
+                if (term and valid_record(kind, o, now) and o["capturedAt"] > floor
+                        and (gen is None or o.get("generation") == gen)):
+                    counts[key] += 1
+                    if kind == "dictation" and is_file(os.path.join(day, "audio", f"{o['id']}.wav")):
+                        counts["audio"] += 1
+    is_local = local is not None and name.lower() == local.lower()
+    receipt = None if is_local else read_json(os.path.join(dev_dir, "collected.json"))
+    text = lambda v: v if isinstance(v, str) else None
+    return {"deviceID": name, "name": text(dj.get("name")), "platform": text(dj.get("platform")),
+            "generation": gen, "isLocal": is_local,
+            "lastCollectedAt": receipt["collectedAt"] if receipt and is_num(receipt.get("collectedAt")) else None,
+            **counts}
+
+
+def report_payload(vault, kind, now):
+    with contextlib.suppress(OSError):
+        path = latest_report(vault, kind, now)
+        m = read_json(path[:-3] + ".json") if path else None
+        if m is not None:
+            return {"report": m, "markdown": read_bytes(path).decode("utf-8", "replace")}
+    return None
+
+
+def hub_status(vault, now=None, hub=None):
+    """What a Mac's Settings shows of the hub: read-only (no lock, no writes), no file paths and no audio."""
+    now = time.time() if now is None else now
+    ret, cap, pb = vault.settings()
+    local = vault.local_device_id()
+    devices, devroot = [], vault.p("devices")
+    for name in sorted(os.listdir(devroot)) if is_dir(devroot) else []:
+        if is_uuid(name) and is_dir(os.path.join(devroot, name)):
+            with contextlib.suppress(OSError):  # a folder deleted or half-written under us is skipped
+                devices.append(device_summary(vault, name, now, local))
+    found = []
+    with contextlib.suppress(OSError):
+        for dev, o, outcome in kept_dictations(vault, now):
+            expected = expected_text(o, outcome)
+            if expected is not None:
+                found.append({"id": o["id"], "deviceID": dev, "capturedAt": o["capturedAt"],
+                              "source": str(o.get("source") or "?"), "outcome": (outcome or {}).get("outcome"),
+                              "produced": produced(o), "expected": expected})
+                if len(found) == 50:
+                    break
+    fixtures = []
+    with contextlib.suppress(OSError):
+        fixtures = load_fixtures(vault)
+    fixtures.sort(key=lambda f: f.get("approvedAt") if is_num(f.get("approvedAt")) else -math.inf, reverse=True)
+    shown = []
+    for f in fixtures[:50]:
+        item = {k: f.get(k) for k in ("id", "approvedAt", "source", "producedText", "expectedText")}
+        if isinstance(f.get("note"), str):
+            item["note"] = f["note"]
+        shown.append(item)
+    return {"ok": True,
+            "hub": {"name": hub or hub_name(), "retentionDays": ret, "fixtureCap": cap, "purgeBefore": pb,
+                    "fixtures": len(fixtures)},
+            "devices": devices, "daily": report_payload(vault, "daily", now),
+            "weekly": report_payload(vault, "weekly", now), "cases": found, "fixtures": shown}
+
+
+def delete_store_in_place(dev_dir, now):
+    """The hub's own capture, deleted like the Mac app's TrainingStore.deleteEverything: an `all` tombstone and a new
+    generation first, then every day folder; device.json (on, off or paused) stays. False if it couldn't be done."""
+    if not is_dir(dev_dir):
+        return False
+    with flocked(os.path.join(dev_dir, ".lock")):
+        dj = read_json(os.path.join(dev_dir, "device.json"))
+        if not (dj and is_int(dj.get("generation")) and dj["generation"] >= 0):
+            return False
+        try:
+            append_lines(os.path.join(dev_dir, "tombstones.jsonl"), [dump_line(
+                {"schema": "afterword.training.tombstone", "v": 1, "at": now, "all": True,
+                 "generation": dj["generation"]})])
+            dj["generation"] += 1
+            dj["updatedAt"] = now
+            atomic_write(os.path.join(dev_dir, "device.json"), json.dumps(dj, sort_keys=True).encode("utf-8"))
+        except OSError:
+            return False
+        for _, _, day in list_days(dev_dir):
+            remove_path(day)
+    return True
+
+
+def delete_hub(vault, now=None):
+    """Delete Everything on the hub (the twin of the Mac app's TrainingVault.deleteEverything): refuse everything
+    captured until now (written first: if it can't be, nothing is deleted), delete the hub's own capture in place, and
+    every other device's folder, the test cases, the reports and any leftover copy. Returns purgeBefore."""
+    now = time.time() if now is None else now
+    os.makedirs(vault.root, exist_ok=True)
+    with flocked(vault.p(".lock")):
+        with flocked(vault.p(FIXTURES_LOCK)):
+            s = read_json(vault.p("settings.json"))
+            if s is None:
+                s = {"schema": "afterword.training.vault-settings", "v": 1, "retentionDays": 21, "fixtureCap": 500,
+                     "purgeBefore": now, "updatedAt": now}
+            else:
+                s["purgeBefore"] = max(s["purgeBefore"] if is_num(s.get("purgeBefore")) else 0, now)
+                s["updatedAt"] = now
+            atomic_write(vault.p("settings.json"), json.dumps(s, sort_keys=True).encode("utf-8"))
+        local = s.get("localDeviceID") if is_uuid(s.get("localDeviceID")) else None
+        kept = local is not None and delete_store_in_place(vault.p("devices", local), now)
+        devroot = vault.p("devices")
+        for name in os.listdir(devroot) if is_dir(devroot) else []:
+            if not (kept and name == local):
+                remove_path(os.path.join(devroot, name))
+        with flocked(vault.p(FIXTURES_LOCK)):
+            remove_path(vault.p("fixtures"))
+        for folder in ("reports", STAGING_DIR, HANDOFF_DIR):
+            remove_path(vault.p(folder))
+    return s["purgeBefore"]
+
+
+def content_free(e):
+    if isinstance(e, PullError):
+        return str(e)
+    if isinstance(e, OSError) and e.strerror:
+        return f"{type(e).__name__}: {e.strerror}"  # never the path
+    return type(e).__name__
+
+
+def serve(vault, request, stdin, out, device=None, now=None, hub=None, limits=None):
+    """Answers one request from a Mac's restricted SSH key (`request` is the split SSH_ORIGINAL_COMMAND) with one
+    JSON line on `out` (binary). Returns the exit code: 0 ok, 1 failed, 2 unknown request."""
+    code, reply = 2, {"ok": False, "error": "unknown request"}
+    verb, args = (request[0], list(request[1:])) if request else (None, [])
+    try:
+        if verb == "handoff" and not args:
+            code, reply = handoff(vault, stdin, device=device, now=now, limits=limits)
+        elif verb == "status" and not args:
+            code, reply = 0, hub_status(vault, now=now, hub=hub)
+        elif verb == "promote" and len(args) == 1:
+            if not is_uuid(args[0]):
+                code, reply = 1, {"ok": False, "error": "not a dictation id"}
+            else:
+                try:
+                    code, reply = 0, {"ok": True, "fixture": promote(vault, args[0], now=now)}
+                except PullError as e:
+                    code, reply = 1, {"ok": False, "error": str(e)}
+        elif verb == "delete-hub" and not args:
+            code, reply = 0, {"ok": True, "purgeBefore": delete_hub(vault, now=now)}
+    except Exception as e:  # one JSON line whatever happens, and never a record's text
+        code, reply = 1, {"ok": False, "error": content_free(e)}
+    out.write(dump_line(reply))
+    out.flush()
+    return code
+
+
+def parse_training_key(text):
+    """(base64, device id) from `ssh-ed25519 <base64> afterword-training:<device id>`."""
+    lines = (text or "").strip().splitlines()
+    parts = lines[0].split() if len(lines) == 1 else []
+    bad = PullError("expected one line: ssh-ed25519 <key> afterword-training:<device id>")
+    if len(parts) != 3 or parts[0] != "ssh-ed25519" or not PUBKEY_RE.match(parts[1]):
+        raise bad
+    if not (parts[2].startswith(TRAINING_KEY_COMMENT) and is_uuid(parts[2][len(TRAINING_KEY_COMMENT):])):
+        raise bad
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except ValueError:
+        raise bad
+    if not blob.startswith(struct.pack(">I", 11) + b"ssh-ed25519"):
+        raise bad
+    return parts[1], parts[2][len(TRAINING_KEY_COMMENT):]
+
+
+def authorized_line(vault, dev_id, key):
+    script = vault.p("bin", "training-pull.py")
+    for path in (vault.root, script):
+        if any(c in "'\"\\" or ord(c) < 32 or ord(c) == 127 for c in path):
+            raise PullError("the vault's path can't be quoted safely in authorized_keys")
+    return (f"command=\"/usr/bin/python3 -I '{script}' serve --vault '{vault.root}' --device {dev_id}\",restrict "
+            f"ssh-ed25519 {key} {TRAINING_KEY_COMMENT}{dev_id}")
+
+
+def merge_authorized_keys(data, line, dev_id, key):
+    """authorized_keys with this Mac's line (any older line for its device id or its key removed), every other line
+    kept byte for byte."""
+    ours, out = f"{TRAINING_KEY_COMMENT}{dev_id}".lower(), []
+    for raw in re.findall(rb"[^\n]*\n|[^\n]+\Z", data):
+        try:
+            m = AUTH_KEY_RE.match(raw.decode("utf-8").rstrip("\r\n"))
+        except UnicodeDecodeError:
+            m = None
+        if m and ((m.group(3) or "").strip().lower() == ours or m.group(2) == key):
+            continue
+        out.append(raw)
+    if out and not out[-1].endswith(b"\n"):
+        out[-1] += b"\n"
+    return b"".join(out) + line.encode("utf-8") + b"\n"
+
+
+def authorize_mac(vault, text, authorized_keys=None, dry_run=False, out=sys.stdout, hub=None):
+    """Lets a Mac's training key (one line on stdin) run only `serve` for its own device. Prints one JSON line;
+    returns the exit code."""
+    try:
+        key, dev_id = parse_training_key(text)
+        line = authorized_line(vault, dev_id, key)
+        path = os.path.abspath(os.path.expanduser(authorized_keys or "~/.ssh/authorized_keys"))
+        if dry_run:
+            print(line, file=out)
+        else:
+            if _mode(path) is not None and not is_file(path):
+                raise PullError("authorized_keys is not a regular file (a symlink?): add the line by hand")
+            install_script(vault)
+            parent = os.path.dirname(path)
+            if not os.path.isdir(parent):
+                os.makedirs(parent, 0o700)
+                os.chmod(parent, 0o700)
+            atomic_write(path, merge_authorized_keys(read_bytes(path), line, dev_id, key))
+            os.chmod(path, 0o600)
+        code, reply = 0, {"ok": True, "deviceID": dev_id, "hub": hub or hub_name()}
+    except (PullError, OSError) as e:
+        code, reply = 1, {"ok": False, "error": content_free(e)}
+    print(json.dumps(reply, sort_keys=True), file=out, flush=True)
+    return code
 
 
 # ---------------------------------------------------------------------------------------------- agent & config
@@ -1185,6 +1622,20 @@ def parse_time(text):
     return int(m.group(1)), int(m.group(2))
 
 
+def install_script(vault):
+    """Copies this tool (and the G2 corpus) to `<vault>/bin`, the stable path the agents and the SSH forced command
+    run. Returns the script's path."""
+    os.makedirs(vault.root, exist_ok=True)
+    bindir = ensure_dir(vault.root, "bin")
+    script, corpus = vault.p("bin", "training-pull.py"), g2_corpus()
+    if os.path.realpath(os.path.abspath(__file__)) != os.path.realpath(script):
+        copy_file(os.path.abspath(__file__), bindir, "training-pull.py")
+        os.chmod(script, 0o755)
+    if corpus and os.path.realpath(corpus) != os.path.realpath(vault.p("bin", G2_CORPUS)):
+        copy_file(corpus, bindir, G2_CORPUS)
+    return script
+
+
 def install_agent(vault, device, group, interval, dry_run, out=sys.stdout, home=None, nightly_at=None, app=None):
     plan = agent_plan(vault, device, group, interval, home, nightly_at, app)
     agents = [plan] + ([plan["nightly"]] if plan["nightly"] else [])
@@ -1201,14 +1652,8 @@ def install_agent(vault, device, group, interval, dry_run, out=sys.stdout, home=
             print("# would run: " + " ".join(agent["bootout"]) + " (failure ignored)", file=out)
             print("# would run: " + " ".join(agent["bootstrap"]), file=out)
         return plan
-    os.makedirs(vault.root, exist_ok=True)
-    bindir = ensure_dir(vault.root, "bin")
+    install_script(vault)
     ensure_dir(vault.root, "logs")
-    if os.path.realpath(os.path.abspath(__file__)) != os.path.realpath(plan["script"]):
-        copy_file(os.path.abspath(__file__), bindir, "training-pull.py")
-        os.chmod(plan["script"], 0o755)
-    if corpus and os.path.realpath(corpus) != os.path.realpath(plan["corpus"]):
-        copy_file(corpus, bindir, G2_CORPUS)
     os.makedirs(os.path.dirname(plan["plist_path"]), exist_ok=True)
     stale_nightly = None if plan["nightly"] else os.path.join(os.path.dirname(plan["plist_path"]), f"{NIGHTLY_LABEL}.plist")
     if stale_nightly and os.path.lexists(stale_nightly):  # installed before, without --no-nightly
@@ -1461,9 +1906,11 @@ class TrainingPullTests(unittest.TestCase):
         self.pull()
         r = self.receipt()
         self.assertEqual({k: r[k] for k in ("schema", "v", "deviceID", "generation", "audioIDs",
-                                            "studioRetentionDays", "purgeBefore", "collectedAt")},
+                                            "studioRetentionDays", "purgeBefore", "collectedAt", "collectorName",
+                                            "collectorID")},
                          {"schema": "afterword.training.receipt", "v": 1, "deviceID": DEV, "generation": 1,
-                          "audioIDs": [a], "studioRetentionDays": 21, "purgeBefore": None, "collectedAt": NOW})
+                          "audioIDs": [a], "studioRetentionDays": 21, "purgeBefore": None, "collectedAt": NOW,
+                          "collectorName": hub_name(), "collectorID": None})
         self.assertTrue(is_file(self.vault.p("devices", DEV, "device.json")))
         self.assertEqual(os.listdir(self.vault.p(".staging")), [])
 
@@ -1632,9 +2079,9 @@ class TrainingPullTests(unittest.TestCase):
 
 
     # phase 2: nightly analysis, reports and test cases
-    def vault_dictation(self, n, at, outcome=None, final=None, raw="after word rocks", gen=1):
+    def vault_dictation(self, n, at, outcome=None, final=None, raw="after word rocks", gen=1, dev=DEV):
         """Writes a dictation (and its outcome) straight into the vault, as a pull would."""
-        dev_dir = self.vault.p("devices", DEV)
+        dev_dir = self.vault.p("devices", dev)
         day = os.path.join(dev_dir, utc_day(at))
         os.makedirs(os.path.join(day, "audio"), exist_ok=True)
         rid = uid(n)
@@ -1650,7 +2097,7 @@ class TrainingPullTests(unittest.TestCase):
                                     "observedAt": at + 5, "outcome": outcome, "finalText": final}) + "\n")
         if not os.path.exists(os.path.join(dev_dir, "device.json")):
             with open(os.path.join(dev_dir, "device.json"), "w") as f:
-                json.dump({"schema": "afterword.training.device", "v": 1, "deviceID": DEV, "generation": gen,
+                json.dump({"schema": "afterword.training.device", "v": 1, "deviceID": dev, "generation": gen,
                            "retentionDays": 21}, f)
         return rid
 
@@ -1796,9 +2243,297 @@ class TrainingPullTests(unittest.TestCase):
         with self.assertRaises(PullError):
             promote(self.vault, old, now=NOW)
 
+    # the hub: Mac handoffs over SSH
+    def mac_tar(self, extra=(), root=None):
+        """The Mac's store as the app sends it (a stream of its folder), plus extra (TarInfo, data) members."""
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+            tf.add(root or self.train, arcname=".")
+            for info, data in extra:
+                if data is not None:
+                    info.size = len(data)
+                tf.addfile(info, io.BytesIO(data) if data is not None else None)
+        return buf.getvalue()
+
+    def ask(self, request, data=b"", device=None, now=NOW, limits=None, stdin=None):
+        out = io.BytesIO()
+        code = serve(self.vault, request, stdin if stdin is not None else io.BytesIO(data), out, device=device,
+                     now=now, hub="Test Hub", limits=limits)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        return code, json.loads(lines[0])
+
+    def test_handoff_files_a_mac_like_a_phone(self):
+        a = self.dictation(1, NOW - DAY)
+        self.typing(2, NOW - DAY)
+        with open(os.path.join(self.train, "collected.json"), "w") as f:
+            f.write("{}")  # the Mac's own copy of the last receipt: never read from an upload
+        derived = os.path.join(self.train, utc_day(NOW - DAY), "derived")
+        os.makedirs(derived)
+        open(os.path.join(derived, f"{a}.asr.json"), "w").close()
+        code, r = self.ask(["handoff"], self.mac_tar(), device=DEV.lower())
+        self.assertEqual(code, 0, r)
+        self.assertEqual(r["receipt"]["audioIDs"], [a])
+        self.assertEqual((r["receipt"]["collectorName"], r["receipt"]["studioRetentionDays"]), (hub_name(), 21))
+        self.assertEqual((r["ingested"]["dictation"], r["ingested"]["typing"], r["ingested"]["audio"]), (1, 1, 1))
+        self.assertEqual(self.ids(), [a])
+        self.assertTrue(is_file(self.vault.p("devices", DEV, utc_day(NOW - DAY), "audio", f"{a}.wav")))
+        self.assertFalse(os.path.exists(self.vault.p("devices", DEV, utc_day(NOW - DAY), "derived")))
+        self.assertEqual(read_json(self.vault.p("devices", DEV, "collected.json")), r["receipt"])
+        self.assertFalse(os.path.exists(os.path.join(self.train, "collected.json.tmp")))
+        self.assertEqual(os.listdir(self.vault.p(HANDOFF_DIR)), [])
+        pulls = [o for _, o, _ in jsonl(read_bytes(self.vault.p("pulls.jsonl")))]
+        self.assertEqual((pulls[-1]["device"], pulls[-1]["transport"]), (f"mac:{DEV}", "ssh"))
+        self.assertNotIn("secret", json.dumps(r))
+        buf = io.StringIO()  # a handoff isn't the phone spike
+        status(self.vault, 5, NOW, out=buf)
+        self.assertNotIn("mac:", buf.getvalue())
+        self.assertIn(f"last collected {utc_iso(NOW)}", buf.getvalue())
+        code, r = self.ask(["handoff"], self.mac_tar())  # again: nothing new
+        self.assertEqual((code, r["reasons"].get("duplicate")), (0, 2))
+
+    def test_handoff_of_real_bsdtar_output(self):
+        if not os.access("/usr/bin/tar", os.X_OK):
+            self.skipTest("no /usr/bin/tar")
+        a = self.dictation(1, NOW - DAY)
+        with open(os.path.join(self.train, ".DS_Store"), "wb") as f:
+            f.write(b"junk")
+        data = subprocess.run(["/usr/bin/tar", "-c", "-f", "-", "--no-mac-metadata", "-C", self.train, "."],
+                              capture_output=True, check=True, env=dict(os.environ, COPYFILE_DISABLE="1")).stdout
+        code, r = self.ask(["handoff"], data, device=DEV)
+        self.assertEqual(code, 0, r)
+        self.assertEqual((self.ids(), r["receipt"]["audioIDs"]), ([a], [a]))
+
+    def test_unsafe_archives_are_refused_whole(self):
+        self.dictation(1, NOW - DAY)
+        day = utc_day(NOW - DAY)
+
+        def member(name, kind=tarfile.REGTYPE, link=""):
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname = kind, link
+            return info
+        bad = [(member(f"./{day}/audio/{uid(2)}.wav", tarfile.SYMTYPE, "/etc/passwd"), None),
+               (member(f"./{day}/audio/{uid(3)}.wav", tarfile.LNKTYPE, "./device.json"), None),
+               (member("./junk", tarfile.SYMTYPE, "/tmp"), None),
+               (member("../evil"), b"x"), (member(f"./{day}/../../evil"), b"x"), (member("/abs"), b"x"),
+               (member("./a\\b"), b"x"), (member("./fifo", tarfile.FIFOTYPE), None),
+               (member("./dev", tarfile.CHRTYPE), None), (member("./blk", tarfile.BLKTYPE), None),
+               (member(f"./{day}/derived/x/y"), b"x")]
+        for extra in bad:
+            code, r = self.ask(["handoff"], self.mac_tar([extra]), device=DEV)
+            self.assertEqual((code, r["ok"]), (1, False), extra[0].name)
+            self.assertIn("unsafe", r["error"])
+            self.assertFalse(os.path.exists(self.vault.p("devices", DEV)), extra[0].name)
+            self.assertEqual(os.listdir(self.vault.p(HANDOFF_DIR)), [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "evil")))
+        code, r = self.ask(["handoff"], b"not a tar archive at all" * 50)
+        self.assertEqual((code, r["error"]), (1, "the upload is not a readable archive"))
+        code, r = self.ask(["handoff"], self.mac_tar(), limits={"max_file": 10})
+        self.assertIn("too large", r["error"])
+        code, r = self.ask(["handoff"], self.mac_tar(), limits={"max_members": 3})
+        self.assertIn("too many", r["error"])
+        rfd, wfd = os.pipe()  # a Mac that stops sending
+        try:
+            os.write(wfd, self.mac_tar()[:700])
+            with os.fdopen(os.dup(rfd), "rb", buffering=0) as stalled:
+                code, r = self.ask(["handoff"], stdin=stalled, limits={"idle": 0.2})
+            self.assertEqual((code, r["error"]), (1, "the upload stalled"))
+        finally:
+            os.close(rfd)
+            os.close(wfd)
+        self.assertFalse(os.path.exists(self.vault.p("devices", DEV)))
+        self.assertEqual(os.listdir(self.vault.p(HANDOFF_DIR)), [])
+
+    def test_handoff_key_is_bound_to_its_mac(self):
+        self.dictation(1, NOW - DAY)
+        code, r = self.ask(["handoff"], self.mac_tar(), device=uid(500))
+        self.assertEqual((code, r["error"]), (1, "this key belongs to another Mac"))
+        self.settings(localDeviceID=DEV)  # nor can it write over the hub's own capture
+        code, r = self.ask(["handoff"], self.mac_tar())
+        self.assertIn("hub's own", r["error"])
+        self.assertFalse(os.path.exists(self.vault.p("devices", DEV)))
+
+    def test_handoff_generation_going_backwards_is_refused(self):
+        self.device(generation=2)
+        a = self.dictation(1, NOW - DAY, gen=2)
+        self.assertEqual(self.ask(["handoff"], self.mac_tar())[0], 0)
+        self.device(generation=1)
+        self.dictation(2, NOW - 0.5 * DAY, gen=1)
+        code, r = self.ask(["handoff"], self.mac_tar())
+        self.assertEqual(code, 1)
+        self.assertIn("backwards", r["error"])
+        self.assertEqual(self.ids(), [a])
+        self.assertEqual(read_json(self.vault.p("devices", DEV, "device.json"))["generation"], 2)
+
+    def test_handoff_deletion_arriving_first_never_ingests(self):
+        a = self.dictation(1, NOW - DAY)
+        b = self.dictation(2, NOW - DAY)
+        self.tomb(NOW - 100, n=1)  # forgotten on the Mac, with a stale copy still in the same upload
+        code, r = self.ask(["handoff"], self.mac_tar())
+        self.assertEqual(code, 0, r)
+        self.assertEqual(self.ids(), [b])
+        self.assertEqual(r["receipt"]["audioIDs"], [b])
+        os.unlink(os.path.join(self.train, "tombstones.jsonl"))
+        code, r = self.ask(["handoff"], self.mac_tar())
+        self.assertEqual(self.ids(), [b])
+        self.assertEqual(r["reasons"].get("purged"), 1)
+        self.assertNotIn(a, r["receipt"]["audioIDs"])
+
+    def test_delete_hub(self):
+        hub = uid(900)
+        self.settings(localDeviceID=hub, retentionDays=21, extra={"kept": [1, 2]})
+        own = ensure_dir(self.vault.root, "devices", hub)
+        with open(os.path.join(own, "device.json"), "w") as f:
+            json.dump({"schema": "afterword.training.device", "v": 1, "deviceID": hub, "platform": "macos",
+                       "generation": 4, "enrolled": True, "paused": True}, f)
+        own_day = ensure_dir(own, utc_day(NOW - DAY))
+        with open(os.path.join(own_day, "dictations.jsonl"), "w") as f:
+            f.write("{}\n")
+        self.dictation(1, NOW - DAY)
+        self.assertEqual(self.ask(["handoff"], self.mac_tar())[0], 0)
+        for folder in ("fixtures", "reports", STAGING_DIR, HANDOFF_DIR):
+            open(os.path.join(ensure_dir(self.vault.root, folder), "x"), "w").close()
+        code, r = self.ask(["delete-hub"], now=NOW)
+        self.assertEqual((code, r), (0, {"ok": True, "purgeBefore": NOW}))
+        s = read_json(self.vault.p("settings.json"))
+        self.assertEqual((s["purgeBefore"], s["updatedAt"], s["localDeviceID"], s["extra"]), (NOW, NOW, hub, {"kept": [1, 2]}))
+        self.assertEqual(os.listdir(self.vault.p("devices")), [hub])
+        dj = read_json(os.path.join(own, "device.json"))
+        self.assertEqual((dj["generation"], dj["updatedAt"], dj["paused"], dj["enrolled"]), (5, NOW, True, True))
+        self.assertEqual(parse_tombstones(read_bytes(os.path.join(own, "tombstones.jsonl"))),
+                         [{"all": True, "generation": 4, "at": NOW}])
+        self.assertEqual(list_days(own), [])
+        for folder in ("fixtures", "reports", STAGING_DIR, HANDOFF_DIR):
+            self.assertFalse(os.path.exists(self.vault.p(folder)), folder)
+        code, r = self.ask(["handoff"], self.mac_tar(), now=NOW + 10)  # the Mac's copy from before it
+        self.assertEqual(code, 0, r)
+        self.assertEqual(self.ids(), [])
+        self.assertGreaterEqual(r["reasons"].get("expired", 0), 1)
+        self.assertEqual((r["receipt"]["purgeBefore"], r["receipt"]["collectorID"]), (NOW, hub))
+        os.unlink(os.path.join(own, "device.json"))  # unreadable: the whole folder goes instead
+        self.assertEqual(self.ask(["delete-hub"], now=NOW + 20)[1]["purgeBefore"], NOW + 20)
+        self.assertEqual(os.listdir(self.vault.p("devices")), [])
+        os.unlink(self.vault.p("settings.json"))
+        self.ask(["delete-hub"], now=NOW + 30)
+        self.assertEqual({k: v for k, v in read_json(self.vault.p("settings.json")).items()},
+                         {"schema": "afterword.training.vault-settings", "v": 1, "retentionDays": 21,
+                          "fixtureCap": 500, "purgeBefore": NOW + 30, "updatedAt": NOW + 30})
+
+    def test_authorize_mac(self):
+        mac = uid(321)
+        key = base64.b64encode(struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + bytes(range(32))).decode()
+        old_key = base64.b64encode(struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + bytes(32)).decode()
+        home = os.path.join(self.tmp.name, "home")
+        path = os.path.join(home, ".ssh", "authorized_keys")
+
+        def run(text, vault=None, dry=False, keys=path):
+            buf = io.StringIO()
+            code = authorize_mac(vault or self.vault, text, keys, dry, out=buf, hub="Test Hub")
+            return code, buf.getvalue().splitlines()
+        code, lines = run(f"ssh-ed25519 {key} afterword-training:{mac}\n")
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(json.loads(lines[-1]), {"ok": True, "deviceID": mac, "hub": "Test Hub"})
+        expected = (f"command=\"/usr/bin/python3 -I '{self.vault.root}/bin/training-pull.py' serve --vault "
+                    f"'{self.vault.root}' --device {mac}\",restrict ssh-ed25519 {key} afterword-training:{mac}\n")
+        self.assertEqual(read_bytes(path).decode(), expected)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(self.vault.p("bin", "training-pull.py")).st_mode), 0o755)
+        other = (b"ssh-rsa AAAAB3Nza me@laptop\n# a comment\n"
+                 b'command="x",restrict ssh-ed25519 ' + old_key.encode() + b" afterword-training:" + mac.lower().encode() + b"\n"
+                 b"from=\"10.0.0.1\" ssh-ed25519 " + key.encode() + b" reused@elsewhere\n"
+                 b"ssh-ed25519 AAAAC3Nz other-mac-key afterword-training:" + uid(322).encode())
+        with open(path, "wb") as f:
+            f.write(other)
+        self.assertEqual(run(f"ssh-ed25519 {key} afterword-training:{mac}")[0], 0)
+        self.assertEqual(read_bytes(path), b"ssh-rsa AAAAB3Nza me@laptop\n# a comment\n" b"ssh-ed25519 AAAAC3Nz "
+                         b"other-mac-key afterword-training:" + uid(322).encode() + b"\n" + expected.encode())
+        before = read_bytes(path)
+        for text in (f"ssh-rsa {key} afterword-training:{mac}", f"ssh-ed25519 {key} afterword-training:nope",
+                     f"ssh-ed25519 {key} someone@else", f"ssh-ed25519 {key}", f"ssh-ed25519 not*base64 afterword-training:{mac}",
+                     f"ssh-ed25519 {old_key[:-4]}AAAA afterword-training:{mac}x",
+                     f"ssh-ed25519 {key} afterword-training:{mac}\nssh-ed25519 {key} afterword-training:{mac}", ""):
+            code, lines = run(text)
+            self.assertEqual((code, json.loads(lines[-1])["ok"]), (1, False), text)
+        quoted = Vault(os.path.join(self.tmp.name, "it's a vault"))
+        code, lines = run(f"ssh-ed25519 {key} afterword-training:{mac}", vault=quoted)
+        self.assertEqual(code, 1)
+        self.assertIn("quoted", json.loads(lines[-1])["error"])
+        self.assertFalse(os.path.exists(quoted.root))
+        code, lines = run(f"ssh-ed25519 {old_key} afterword-training:{uid(7)}", dry=True)
+        self.assertEqual(code, 0)
+        self.assertIn(f"--device {uid(7)}\",restrict ssh-ed25519 {old_key}", lines[0])
+        self.assertEqual(read_bytes(path), before)
+        link = os.path.join(home, "linked_keys")
+        os.symlink(path, link)
+        self.assertEqual(run(f"ssh-ed25519 {key} afterword-training:{mac}", keys=link)[0], 1)
+        self.assertEqual(read_bytes(path), before)
+
+    def test_serve_status_promote_and_unknown(self):
+        hub = uid(900)
+        self.settings(localDeviceID=hub)
+        a = self.vault_dictation(1, NOW - 300, "edited", "Afterword rocks")
+        self.vault_dictation(2, NOW - 200)
+        with open(self.vault.p("devices", DEV, "collected.json"), "w") as f:
+            json.dump({"schema": "afterword.training.receipt", "v": 1, "deviceID": DEV, "generation": 1,
+                       "collectedAt": NOW - 50, "studioRetentionDays": 21}, f)
+        self.vault_dictation(3, NOW - 100, "unchanged", dev=hub)
+        with open(self.vault.p("devices", hub, "device.json"), "a") as f:
+            f.write("{half")  # written under us: skipped, not fatal
+        reports = ensure_dir(self.vault.root, "reports")
+        with open(os.path.join(reports, "daily-2025-12-12.json"), "w") as f:
+            json.dump({"schema": REPORT_SCHEMA, "generatedAt": NOW - 60, "expiresAt": NOW + DAY,
+                       "sources": [{"kind": "dictation", "deviceID": DEV, "id": a, "capturedAt": NOW - 300}]}, f)
+        with open(os.path.join(reports, "daily-2025-12-12.md"), "w") as f:
+            f.write("a quote")
+        code, r = self.ask(["promote", a], now=NOW)
+        self.assertEqual((code, r["fixture"]["expectedText"]), (0, "Afterword rocks"))
+        self.assertEqual(self.ask(["promote", "../x"])[0], 1)
+        self.assertEqual(self.ask(["promote", uid(77)])[0], 1)
+        before = sorted(os.walk(self.vault.root))
+        code, r = self.ask(["status"], now=NOW)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(os.walk(self.vault.root)), before)  # read-only
+        self.assertEqual(r["hub"], {"name": "Test Hub", "retentionDays": 21, "fixtureCap": 500, "purgeBefore": None,
+                                    "fixtures": 1})
+        devs = {d["deviceID"]: d for d in r["devices"]}
+        self.assertEqual({k: devs[DEV][k] for k in ("isLocal", "lastCollectedAt", "dictations", "typing", "audio",
+                                                     "generation")},
+                         {"isLocal": False, "lastCollectedAt": NOW - 50, "dictations": 2, "typing": 0, "audio": 2,
+                          "generation": 1})
+        self.assertEqual((devs[hub]["isLocal"], devs[hub]["lastCollectedAt"], devs[hub]["generation"]), (True, None, None))
+        self.assertEqual([(c["id"], c["deviceID"], c["outcome"], c["expected"]) for c in r["cases"]],
+                         [(uid(3), hub, "unchanged", "after word rocks"), (a, DEV, "edited", "Afterword rocks")])
+        self.assertEqual(r["daily"]["markdown"], "a quote")
+        self.assertIsNone(r["weekly"])
+        self.assertEqual([f["id"] for f in r["fixtures"]], [a])
+        dumped = json.dumps(r)
+        self.assertNotIn(".wav", dumped)
+        self.assertNotIn(self.tmp.name, dumped)
+        self.assertNotIn("audioFile", dumped)
+        for request in ([], ["rm", "-rf"], ["status", "x"], ["handoff", "x"], ["promote"], ["promote", a, "b"],
+                        ["delete-hub", "now"]):
+            self.assertEqual(self.ask(request), (2, {"ok": False, "error": "unknown request"}), request)
+        self.assertTrue(is_dir(self.vault.p("devices", DEV)))
+
+    def test_sweep_clears_leftover_copies(self):
+        os.makedirs(self.vault.root)
+        stage = ensure_dir(self.vault.root, STAGING_DIR, "tmpabc")
+        open(os.path.join(stage, "x"), "w").close()
+        handoff_dir = ensure_dir(self.vault.root, HANDOFF_DIR)
+        for name, age in (("old", 2 * 3600), ("fresh", 60)):
+            ensure_dir(handoff_dir, name)
+            os.utime(os.path.join(handoff_dir, name), (NOW - age, NOW - age))
+        sweep(self.vault, now=NOW)
+        self.assertEqual(os.listdir(self.vault.p(STAGING_DIR)), [])
+        self.assertEqual(os.listdir(handoff_dir), ["fresh"])
+
 
 def self_test():
+    global _HUB_NAME
     os.environ["AFTERWORD_TRAINING_SKIP_TMUTIL"] = "1"  # temporary folders need no Time Machine exclusion
+    os.environ["AFTERWORD_TRAINING_HUB_NAME"] = "Test Hub"  # no scutil, and the same name on every Mac
+    _HUB_NAME = None
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TrainingPullTests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -1806,8 +2541,9 @@ def self_test():
 # ---------------------------------------------------------------------------------------------- CLI
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="training-pull.py", description="Pull Afterword Training Capture data "
-                                 "from an iPhone into the Mac Studio vault (docs/TRAINING_CAPTURE.md).")
+    ap = argparse.ArgumentParser(prog="training-pull.py", description="Afterword Training Capture on the hub "
+                                 "(M5 Hub): collect iPhones by devicectl and Macs by SSH handoff into the vault, "
+                                 "analyse, report (docs/TRAINING_CAPTURE.md).")
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--vault", help=f"vault folder (default: $AFTERWORD_TRAINING_VAULT or {DEFAULT_VAULT})")
     sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
@@ -1816,8 +2552,8 @@ def main(argv=None):
     p.add_argument("--device", required=True, help="devicectl identifier, UDID or name")
     p.add_argument("--app-group", help="App Group (default: $AFTERWORD_APP_GROUP, then the repo's xcconfigs)")
     p.add_argument("--transfer-timeout", type=int, default=600, help="devicectl copy timeout in seconds")
-    sub.add_parser("sweep", parents=[common], help="delete everything past retention now")
-    s = sub.add_parser("status", parents=[common], help="show pulls, spike verdict and vault size")
+    sub.add_parser("sweep", parents=[common], help="delete everything past retention now (and leftover copies)")
+    s = sub.add_parser("status", parents=[common], help="show phone pulls, spike verdict, devices and vault size")
     s.add_argument("--days", type=int, default=5, help="spike window in UTC days (default 5)")
     n = sub.add_parser("nightly", parents=[common], help="pull, then re-transcribe, attribute and write the reports")
     n.add_argument("--device", action="append", default=[], help="pull this phone first (repeatable)")
@@ -1849,6 +2585,13 @@ def main(argv=None):
     i.add_argument("--dry-run", action="store_true", help="print the plists and commands; change nothing")
     u = sub.add_parser("uninstall-agent", help="remove both LaunchAgents (keeps the vault)")
     u.add_argument("--dry-run", action="store_true", help="print the commands; change nothing")
+    a = sub.add_parser("authorize-mac", parents=[common],
+                       help="let a Mac hand off over SSH: install its training key (stdin) as a restricted key")
+    a.add_argument("--authorized-keys", help="authorized_keys file (default ~/.ssh/authorized_keys)")
+    a.add_argument("--dry-run", action="store_true", help="print the authorized_keys line; change nothing")
+    sv = sub.add_parser("serve", parents=[common],
+                        help="answer one request from a Mac's restricted key ($SSH_ORIGINAL_COMMAND; the forced command)")
+    sv.add_argument("--device", help="the Mac this key belongs to (its handoffs must carry this device id)")
     sub.add_parser("self-test", help="run the offline unit tests")
     args = ap.parse_args(argv)
 
@@ -1858,6 +2601,17 @@ def main(argv=None):
         uninstall_agent(args.dry_run)
         return 0
     vault = Vault(args.vault or os.environ.get("AFTERWORD_TRAINING_VAULT") or DEFAULT_VAULT)
+    if args.cmd == "serve":
+        if args.device is not None and not is_uuid(args.device):
+            sys.stdout.buffer.write(dump_line({"ok": False, "error": "--device is not a device id"}))
+            return 1
+        try:
+            request = shlex.split(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+        except ValueError:
+            request = None
+        return serve(vault, request, sys.stdin.buffer, sys.stdout.buffer, device=args.device)
+    if args.cmd == "authorize-mac":
+        return authorize_mac(vault, sys.stdin.read(65536), args.authorized_keys, args.dry_run)
     if args.cmd == "nightly":
         group = resolve_app_group(args.app_group) if args.device else None
         rec = nightly(vault, args.device, group, app=args.app, weekly=args.weekly,

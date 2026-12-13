@@ -117,6 +117,29 @@ public struct TrainingReportMiss: Codable, Equatable, Sendable {
     public var words: Int
 }
 
+/// A device in a report's Devices section: no content, only when it was last collected.
+public struct TrainingReportDevice: Codable, Equatable, Sendable {
+    public var deviceID: String
+    public var name: String
+    public var platform: String
+    /// The vault's own Mac (its captures are never collected; they are already here).
+    public var isLocal: Bool
+    public var lastCollectedAt: Double?
+
+    public init(deviceID: String, name: String, platform: String, isLocal: Bool, lastCollectedAt: Double?) {
+        self.deviceID = deviceID
+        self.name = name
+        self.platform = platform
+        self.isLocal = isLocal
+        self.lastCollectedAt = lastCollectedAt
+    }
+
+    /// Not collected for longer than `TrainingCapture.staleCollectionSeconds` before `now`.
+    public func isStale(now: Double) -> Bool {
+        !isLocal && (lastCollectedAt.map { now - $0 > TrainingCapture.staleCollectionSeconds } ?? true)
+    }
+}
+
 /// `reports/<daily|weekly>-<UTC day>.json`, rendered beside it as `.md`. Deleted at `expiresAt`
 /// (the earliest expiry of anything it quotes), as soon as anything it quotes is forgotten or
 /// expires, and once older than the window.
@@ -138,6 +161,8 @@ public struct TrainingReport: Codable, Equatable, Sendable {
     public var probableMisses: [TrainingReportMiss]
     public var candidates: [TrainingCandidate]
     public var notes: [String]
+    /// Every device the vault holds and when the hub last collected it (nil in older reports).
+    public var devices: [TrainingReportDevice]? = nil
 
     public var fileStem: String {
         "\(kind)-\(TrainingCapture.dayFolderName(for: Date(timeIntervalSince1970: generatedAt)))"
@@ -185,7 +210,8 @@ public enum TrainingReportBuilder {
         candidates: [TrainingCandidate],
         trend: [TrainingTrendPoint],
         expiry: (TrainingSourceRef) -> Double?,
-        notes: [String]
+        notes: [String],
+        devices: [TrainingReportDevice] = []
     ) -> TrainingReport {
         let inPeriod = dictations.filter { period.contains($0.record.capturedAt) }
         var groups: [String: TrainingReportGroup] = [:]
@@ -236,7 +262,8 @@ public enum TrainingReportBuilder {
             misses: shownMisses,
             probableMisses: shownProbable,
             candidates: candidates,
-            notes: notes
+            notes: notes,
+            devices: devices.isEmpty ? nil : devices
         )
     }
 
@@ -254,6 +281,24 @@ public enum TrainingReportBuilder {
         lines.append("Nothing here is applied automatically.")
         for note in report.notes { lines.append("- \(note)") }
         lines.append("")
+
+        if let devices = report.devices, !devices.isEmpty {
+            lines.append("## Devices")
+            lines.append("")
+            for device in devices.sorted(by: { ($0.isLocal ? 0 : 1, $0.name) < ($1.isLocal ? 0 : 1, $1.name) }) {
+                let collected: String
+                if device.isLocal {
+                    collected = "this hub's own dictations"
+                } else if let at = device.lastCollectedAt {
+                    let hours = Int(((report.generatedAt - at) / 3_600).rounded(.down))
+                    collected = "last collected \(stamp(at))" + (device.isStale(now: report.generatedAt) ? " (**not collected for \(hours) hours**)" : "")
+                } else {
+                    collected = "**never collected**"
+                }
+                lines.append("- \(device.name) (\(device.platform)): \(collected)")
+            }
+            lines.append("")
+        }
 
         lines.append("## Summary")
         lines.append("")
@@ -477,6 +522,19 @@ extension TrainingVault {
                 && report.generatedAt > (settings.purgeBefore ?? -.infinity)
                 && report.sources.allSatisfy { live.contains(Self.sourceKey($0)) }
         }.sorted { $0.generatedAt > $1.generatedAt }
+    }
+
+    /// Every device folder, for a report's Devices section (names and collection times only).
+    public func reportDevices(now: Date = Date()) -> [TrainingReportDevice] {
+        deviceSummaries(now: now).map { summary in
+            TrainingReportDevice(
+                deviceID: summary.deviceID,
+                name: summary.device?.name ?? "Device",
+                platform: summary.device?.platform ?? "?",
+                isLocal: summary.isLocal,
+                lastCollectedAt: summary.summary.lastCollectedAt?.timeIntervalSince1970
+            )
+        }
     }
 
     public func trends() -> [TrainingTrendPoint] {

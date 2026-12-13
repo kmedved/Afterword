@@ -10,8 +10,11 @@ public struct TrainingVaultSettings: Codable, Equatable, Sendable {
     public var fixtureCap: Int
     /// Delete Everything on the Mac: anything captured at or before this is refused and deleted.
     public var purgeBefore: Double?
-    /// This Mac's own push-to-talk device folder (`devices/<id>/`).
+    /// This Mac's own push-to-talk device folder (`devices/<id>/`), named for its `device.json` id.
     public var localDeviceID: String?
+    /// The hub this Mac hands its own captures to over SSH (an `~/.ssh/config` alias or host
+    /// name), or nil: this Mac keeps its own (it is the hub, or not set up).
+    public var hubHost: String?
     public var updatedAt: Double
 
     public init(
@@ -19,12 +22,14 @@ public struct TrainingVaultSettings: Codable, Equatable, Sendable {
         fixtureCap: Int = TrainingCapture.defaultFixtureCap,
         purgeBefore: Double? = nil,
         localDeviceID: String? = nil,
+        hubHost: String? = nil,
         updatedAt: Double = Date().timeIntervalSince1970
     ) {
         self.retentionDays = TrainingCapture.clampedRetentionDays(retentionDays)
         self.fixtureCap = TrainingCapture.clampedFixtureCap(fixtureCap)
         self.purgeBefore = purgeBefore
         self.localDeviceID = localDeviceID
+        self.hubHost = hubHost
         self.updatedAt = updatedAt
     }
 }
@@ -82,6 +87,12 @@ public final class TrainingVault: @unchecked Sendable {
     public static let reportsFolderName = "reports"
     /// The pull tool's scratch copy of a phone's folder, deleted after each pull.
     public static let stagingFolderName = ".staging"
+    /// Where the hub receives a Mac's handoff before filing it (`training-pull.py serve`).
+    public static let handoffFolderName = ".handoff"
+    /// A handoff still in `.handoff` after this long was cut short.
+    public static let staleHandoffSeconds: TimeInterval = 60 * 60
+    /// A Mac's restricted SSH key for handing off to the hub (`hub/id_ed25519`).
+    public static let hubFolderName = "hub"
     /// Held by the pull tool for a whole pull; sweeps and Delete Everything wait for it.
     static let lockFileName = ".lock"
     /// Held briefly around every change to the test cases (here and by `training-pull.py`), never
@@ -155,6 +166,26 @@ public final class TrainingVault: @unchecked Sendable {
         TrainingStore(root: devicesRoot.appendingPathComponent(deviceID, isDirectory: true))
     }
 
+    /// Names this Mac's own folder for the device id in its `device.json`, the id the hub files
+    /// it under, when an earlier build named the folder differently (`localDeviceID` was made
+    /// before `device.json`). Nothing moves if the folder is missing, unreadable, already
+    /// aligned, or the target name is taken. Waits for a pull under way.
+    @discardableResult
+    public func alignLocalStore() -> Bool {
+        withVaultLock {
+            guard let folderID = settings().localDeviceID,
+                  let deviceID = store(deviceID: folderID).device()?.deviceID,
+                  deviceID != folderID, TrainingCapture.isValidID(deviceID) else { return false }
+            let target = devicesRoot.appendingPathComponent(deviceID, isDirectory: true)
+            guard !fileManager.fileExists(atPath: target.path),
+                  (try? fileManager.moveItem(at: devicesRoot.appendingPathComponent(folderID, isDirectory: true), to: target)) != nil else {
+                return false
+            }
+            updateSettings { $0.localDeviceID = deviceID }
+            return true
+        }
+    }
+
     // MARK: Test Cases
 
     public func fixtures() -> [TrainingFixture] {
@@ -221,14 +252,25 @@ public final class TrainingVault: @unchecked Sendable {
     private func sweepLocked(now: Date) {
         let settings = settings()
         for id in deviceIDs() {
-            // A phone's folder here holds the Studio's own receipt: its audio is the copy kept.
-            store(deviceID: id).sweep(
+            // A phone's folder here holds this vault's own receipt: its audio is the copy kept.
+            // This Mac's own folder holds a receipt only from the hub it hands off to (never
+            // from itself): the audio the hub listed is deleted here.
+            let store = store(deviceID: id)
+            let reclaims = id == settings.localDeviceID
+                && store.receipt().map { $0.collectorID?.caseInsensitiveCompare(id) != .orderedSame } == true
+            store.sweep(
                 now: now,
                 retentionDays: settings.retentionDays,
                 purgeBefore: settings.purgeBefore,
                 storageCapBytes: nil,
-                reclaimsCollectedAudio: false
+                reclaimsCollectedAudio: reclaims
             )
+        }
+        // No pull runs while the vault's lock is held, so its scratch copy is a leftover; a
+        // handoff receives into `.handoff` without the lock, so only stale ones go.
+        removeContents(of: root.appendingPathComponent(Self.stagingFolderName, isDirectory: true)) { _ in true }
+        removeContents(of: root.appendingPathComponent(Self.handoffFolderName, isDirectory: true)) { modified in
+            modified.map { now.timeIntervalSince($0) > Self.staleHandoffSeconds } ?? true
         }
         sweepReports(now: now, settings: settings)
         withFixturesLock {
@@ -254,7 +296,7 @@ public final class TrainingVault: @unchecked Sendable {
             for id in deviceIDs() where !(keptLocal && id == localID) {
                 try? fileManager.removeItem(at: devicesRoot.appendingPathComponent(id, isDirectory: true))
             }
-            for folder in [Self.fixturesFolderName, Self.reportsFolderName, Self.stagingFolderName] {
+            for folder in [Self.fixturesFolderName, Self.reportsFolderName, Self.stagingFolderName, Self.handoffFolderName] {
                 try? fileManager.removeItem(at: root.appendingPathComponent(folder, isDirectory: true))
             }
         }
@@ -291,6 +333,15 @@ public final class TrainingVault: @unchecked Sendable {
         while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
         defer { _ = flock(descriptor, LOCK_UN) }
         return body()
+    }
+
+    /// Removes the entries of `folder` (never following a symlink) whose modification date passes.
+    private func removeContents(of folder: URL, where passes: (Date?) -> Bool) {
+        for name in (try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? [] {
+            let url = folder.appendingPathComponent(name)
+            let modified = (try? fileManager.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+            if passes(modified) { try? fileManager.removeItem(at: url) }
+        }
     }
 
     private func ensureRoot() {
