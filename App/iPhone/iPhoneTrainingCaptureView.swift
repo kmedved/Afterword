@@ -43,7 +43,7 @@ struct iPhoneTrainingCaptureView: View {
                 .disabled(store == nil)
                 if enrolled {
                     Toggle("Pause", isOn: Binding(get: { device?.paused ?? false }, set: { paused in update { $0.paused = paused } }))
-                    Toggle("Include Typing Corrections", isOn: Binding(
+                    Toggle("Include Everything I Type", isOn: Binding(
                         get: { device?.includeTyping ?? true },
                         set: { include in update { $0.includeTyping = include } }
                     ))
@@ -53,7 +53,7 @@ struct iPhoneTrainingCaptureView: View {
                 }
                 .disabled(device == nil)
             } footer: {
-                Text("On by default in this personal build: it keeps your own keyboard dictations (audio and text), whether you kept, edited or undid them, and a sample of typing corrections on this iPhone, for your Mac Studio to collect over your network and tune Afterword. Nothing goes anywhere else. Everything is deleted \(days) days after it's captured, here and on the Mac. Never in password, code, email, phone, address, card, or search fields. Tap the tray while dictating to leave one out; turning this off or pausing it stays that way.")
+                Text("On by default in this personal build: it keeps your own keyboard dictations (audio and text), whether you kept, edited or undid them, and everything you type with these keys on this iPhone (every tap, every word and correction, and the text in the field), for your Mac Studio to collect over your network and tune Afterword. That includes passwords, codes and keys typed in any field the keys type in. Nothing goes anywhere else. Everything is deleted \(days) days after it's captured, here and on the Mac. Dictations are never kept from password, code, email, phone, address, card, or search fields. Tap the tray while dictating to leave one out; turning this off or pausing it stays that way.")
             }
 
             if device != nil {

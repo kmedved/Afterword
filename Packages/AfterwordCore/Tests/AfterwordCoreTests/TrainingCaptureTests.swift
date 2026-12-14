@@ -367,6 +367,71 @@ struct TrainingStoreTests {
     }
 }
 
+@Suite("Training Capture: keystrokes (DEC-22)")
+struct TrainingKeystrokeStoreTests {
+    private func stretch(_ id: String = UUID().uuidString, at time: TimeInterval, text: String = "hello wrold") -> TrainingKeystrokeRecord {
+        var record = TrainingKeystrokeRecord(
+            id: id, capturedAt: time, endedAt: time + 3, session: "S", segment: 0, endedBy: "return",
+            events: [
+                .object(["kind": .string("touch"), "phase": .string("began"), "x": .number(12.5), "y": .number(30.25), "dt": .number(0)]),
+                .object(["kind": .string("edit"), "op": .string("insert"), "inserted": .string("h"), "dt": .number(80)]),
+            ]
+        )
+        record.start = TrainingFieldText(before: "", after: "")
+        record.end = TrainingFieldText(before: text, after: "")
+        return record
+    }
+
+    @Test("Stretches of keystrokes are kept with every event and the field's text, round-trip, and count in the summary")
+    func keepsAndReads() throws {
+        let (store, root) = enrolledStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let record = stretch("K1", at: now.timeIntervalSince1970 - 60, text: "my password is hunter2")
+        #expect(store.appendKeystrokes([record]))
+        let live = store.liveKeystrokes(now: now)
+        #expect(live.count == 1)
+        #expect(live.first?.end?.before == "my password is hunter2")
+        #expect(live.first?.events.first?["x"]?.number == 12.5)
+        #expect(live.first?.generation == 1)
+        #expect(store.summary(now: now).keystrokes == 1)
+    }
+
+    @Test("Keystrokes follow typing's switch, pause, expiry, Delete Everything and the hub snapshot")
+    func followsTheRules() throws {
+        let (store, root) = enrolledStore(retentionDays: 7)
+        defer { try? FileManager.default.removeItem(at: root) }
+        store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.includeTyping = false }, now: now)
+        #expect(!store.appendKeystrokes([stretch(at: now.timeIntervalSince1970)]))
+        store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.includeTyping = true }, now: now)
+        #expect(store.appendKeystrokes([stretch("OLD", at: now.timeIntervalSince1970 - 8 * day), stretch("NEW", at: now.timeIntervalSince1970 - day)]))
+        store.sweep(now: now)
+        #expect(store.liveKeystrokes(now: now).map(\.id) == ["NEW"])
+        // Kept byte for byte through a sweep that rewrote the day's file.
+        let snapshot = root.appendingPathComponent("snapshot")
+        #expect(store.exportSnapshot(to: snapshot))
+        let day = TrainingCapture.dayFolderName(for: now.addingTimeInterval(-day))
+        #expect(FileManager.default.fileExists(atPath: snapshot.appendingPathComponent("\(day)/\(TrainingStore.keystrokesFileName)").path))
+        let before = now.timeIntervalSince1970 - 30
+        #expect(store.deleteEverything(now: now))
+        #expect(store.summary(now: now).keystrokes == 0)
+        store.appendKeystrokes([stretch(at: before)])
+        #expect(store.summary(now: now).keystrokes == 0)
+        store.appendKeystrokes([stretch(at: now.timeIntervalSince1970 + 1)])
+        #expect(store.liveKeystrokes(now: now.addingTimeInterval(2)).first?.generation == 2)
+    }
+
+    @Test("Any JSON value round-trips, and Swift values convert without turning numbers into bools")
+    func jsonValues() throws {
+        let value = TrainingJSONValue(any: ["n": 1, "b": true, "d": 2.5, "s": "x", "a": [1, "y"], "z": NSNull()] as [String: Any])
+        #expect(value["n"] == .number(1))
+        #expect(value["b"] == .bool(true))
+        #expect(value["a"] == .array([.number(1), .string("y")]))
+        #expect(value["z"] == .null)
+        let data = try JSONEncoder().encode(value)
+        #expect(try JSONDecoder().decode(TrainingJSONValue.self, from: data) == value)
+    }
+}
+
 @Suite("Training Capture: Mac vault")
 struct TrainingVaultTests {
     @Test("Approved test cases keep the newest under the cap (default 500; 0 keeps none) and are deletable")

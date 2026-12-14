@@ -115,21 +115,25 @@ struct DiagnosticsExpiryTests {
 // MARK: - Typing filter
 
 @MainActor
-@Suite("Training Capture: typing filter")
+@Suite("Training Capture: typing filter (everything, DEC-22)")
 struct TypingTrainingFilterTests {
-    private func filter(random: Double = 0.99) -> (TypingTrainingFilter, () -> [TrainingTypingRecord]) {
+    private func filter(random: Double = 0.99, text: String = "") -> (TypingTrainingFilter, () -> [TrainingTypingRecord]) {
         var kept: [TrainingTypingRecord] = []
         let filter = TypingTrainingFilter { kept.append($0) }
         filter.random = { random }
+        filter.build = "1.0 (9)"
+        filter.fieldText = { TrainingFieldText(before: text, after: "") }
         return (filter, { kept })
     }
 
-    @Test("Autocorrections, close calls and near misses are kept with the word's own taps, never the word before")
+    @Test("Each word's decision keeps its taps, the word before, the text the model read and the strip")
     func decisions() throws {
-        let (filter, kept) = filter()
+        let (filter, kept) = filter(text: "I said bepow")
         filter.wordDecision(
-            typed: "bepow", taps: [CGPoint(x: 1.234, y: 2)], decision: .init(replacement: "below", readings: [.init(text: "below", cost: 1.111)], literalCost: 9),
-            replacement: "below", source: "space", typingLMState: "loaded", layout: "390x260-portrait"
+            typed: "bepow", previous: "said", taps: [CGPoint(x: 1.234, y: 2)],
+            decision: .init(replacement: "below", readings: [.init(text: "below", cost: 1.111)], literalCost: 9),
+            replacement: "below", source: "space", typingLMState: "loaded", layout: "390x260-portrait",
+            strip: ["below", "bepow", "blow"], segment: "SEG"
         )
         filter.wordDecision(typed: "tho", taps: nil, decision: .init(replacement: nil, readings: [.init(text: "though", cost: 2)], literalCost: 3),
                             replacement: nil, source: "space", typingLMState: "off", layout: nil)
@@ -140,48 +144,187 @@ struct TypingTrainingFilterTests {
         #expect(records[0].typed == "bepow" && records[0].replacement == "below")
         #expect(records[0].taps == [[1.23, 2]])
         #expect(records[0].layout == "390x260-portrait")
-        let json = String(decoding: try JSONEncoder().encode(records[0]), as: UTF8.self)
-        #expect(!json.contains("prev"))
+        #expect(records[0].previous == "said")
+        #expect(records[0].context == "I said bepow")
+        #expect(records[0].strip == ["below", "bepow", "blow"])
+        #expect(records[0].build == "1.0 (9)" && records[0].segment == "SEG")
     }
 
-    @Test("Ordinary words are a 5% sample; words with digits, @ or slashes are never kept")
-    func sampling() {
+    @Test("Every ordinary word is kept, digits, addresses, links and passwords too")
+    func everything() {
         let (filter, kept) = filter(random: 0.5)
-        filter.wordDecision(typed: "hello", taps: nil, decision: nil, replacement: nil, source: "space", typingLMState: "off", layout: nil)
-        #expect(kept().isEmpty)
-        filter.random = { 0.01 }
-        filter.wordDecision(typed: "hello", taps: nil, decision: nil, replacement: nil, source: "space", typingLMState: "off", layout: nil)
-        #expect(kept().map(\.reason) == ["sample"])
-        for word in ["4155550100", "me@example", "a/b", "two words"] {
-            filter.wordDecision(typed: word, taps: nil, decision: nil, replacement: "x", source: "space", typingLMState: "off", layout: nil)
+        for word in ["hello", "4155550100", "me@example.com", "https://a.b/c", "hunter2!", "two words"] {
+            filter.wordDecision(typed: word, taps: nil, decision: nil, replacement: nil, source: "space", typingLMState: "off", layout: nil)
         }
-        #expect(kept().count == 1)
-        #expect(TrainingCapture.typingSampleRate == 0.05)
+        #expect(kept().map(\.typed) == ["hello", "4155550100", "me@example.com", "https://a.b/c", "hunter2!", "two words"])
+        #expect(kept().allSatisfy { $0.reason == "plain" })
+        #expect(TrainingCapture.typingSampleRate == 1)
     }
 
-    @Test("Corrections keep only whitelisted fields; other edits (keystrokes, deletes) are dropped")
+    @Test("Corrections keep both words whole; undos, hand fixes and kept typed words are labelled")
     func corrections() throws {
         let (filter, kept) = filter()
         filter.edit("autocorrect", [
             TypingLogField("from", .string("teh")), TypingLogField("to", .string("the")),
-            TypingLogField("deleted", .string("said teh")), TypingLogField("inserted", .string("said the ")),
-            TypingLogField("revised", .strings(["said", "the"])), TypingLogField("lm_delta", .number(1.234, places: 2)),
+            TypingLogField("lm_delta", .number(1.234, places: 2)),
             TypingLogField("posture", .string("portrait")), TypingLogField("isSplitLayout", .bool(false)),
         ], layout: nil)
-        filter.edit("autocorrect_undo", [TypingLogField("deleted", .string("the")), TypingLogField("inserted", .string("teh")), TypingLogField("src", .string("strip"))], layout: nil)
+        filter.edit("autocorrect_undo", [TypingLogField("deleted", .string("the")), TypingLogField("inserted", .string("teh")), TypingLogField("revertedVia", .string("retype"))], layout: nil)
+        filter.edit("autocorrect_handfix", [
+            TypingLogField("deleted", .string("subpart")), TypingLogField("inserted", .string("subpar")), TypingLogField("original", .string("subparr")),
+        ], layout: nil)
+        filter.edit("kept_typed", [TypingLogField("text", .string("Incan"))], layout: nil)
         filter.edit("suggestion", [
             TypingLogField("slot", .int(1)), TypingLogField("text", .string("their")), TypingLogField("deleted", .string("thier")),
             TypingLogField("candidates", .array([.object([TypingLogField("text", .string("their")), TypingLogField("auto", .bool(true))])])),
         ], layout: nil)
         filter.edit("delete", [TypingLogField("deleted", .string("x"))], layout: nil)
-        filter.edit("insert", [TypingLogField("inserted", .string("secret"))], layout: nil)
         let records = kept()
-        #expect(records.map(\.op) == ["autocorrect", "autocorrect_undo", "suggestion"])
+        #expect(records.map(\.op) == ["autocorrect", "autocorrect_undo", "autocorrect_handfix", "kept_typed", "suggestion"])
         #expect(records[0].from == "teh" && records[0].to == "the" && records[0].lmDelta == 1.23)
-        #expect(records[1].from == "the" && records[1].to == "teh" && records[1].source == "strip")
-        #expect(records[2].slot == 1 && records[2].candidates == ["their"])
-        let json = String(decoding: try JSONEncoder().encode(records[0]), as: UTF8.self)
-        #expect(!json.contains("said"))
+        #expect(records[1].from == "the" && records[1].to == "teh" && records[1].source == "retype")
+        #expect(records[2].from == "subpart" && records[2].to == "subpar" && records[2].original == "subparr")
+        #expect(records[3].from == "Incan" && records[3].to == "Incan")
+        #expect(records[4].slot == 1 && records[4].candidates == ["their"])
+    }
+
+    @Test("A word erased and typed differently is a retype, naming what was typed before an autocorrection")
+    func retypes() {
+        let (filter, kept) = filter()
+        filter.edit("autocorrect", [TypingLogField("from", .string("subparr")), TypingLogField("to", .string("subpart"))], layout: nil)
+        filter.willErase(word: "subpart")
+        filter.willErase(word: "subpar")
+        filter.didFinish(word: "subpar", layout: nil, segment: nil)
+        filter.willErase(word: "cat")
+        filter.didFinish(word: "Cat", layout: nil, segment: nil)
+        let retypes = kept().filter { $0.op == "retyped" }
+        #expect(retypes.count == 1)
+        #expect(retypes.first?.from == "subpart" && retypes.first?.to == "subpar" && retypes.first?.original == "subparr")
+        // Retyped, so not still in the field when it was left.
+        filter.fieldLeft(text: TrainingFieldText(before: "it is subpart", after: ""))
+        #expect(!kept().contains { $0.op == "autocorrect_kept" })
+    }
+
+    @Test("Autocorrections still in the field when it is left are confirmed kept; undone ones are not")
+    func keptAtTheEnd() {
+        var text = TrainingFieldText(before: "the cat sat on teh", after: "")
+        var kept: [TrainingTypingRecord] = []
+        let filter = TypingTrainingFilter { kept.append($0) }
+        filter.fieldText = { text }
+        filter.edit("autocorrect", [TypingLogField("from", .string("teh")), TypingLogField("to", .string("the"))], layout: nil)
+        text = TrainingFieldText(before: "the cat sat on the mst", after: "")
+        filter.edit("autocorrect", [TypingLogField("from", .string("mst")), TypingLogField("to", .string("mat"))], layout: nil)
+        filter.edit("autocorrect_undo", [TypingLogField("deleted", .string("mat")), TypingLogField("inserted", .string("mst"))], layout: nil)
+        filter.fieldLeft(text: TrainingFieldText(before: "the cat sat on the mst.", after: ""))
+        let confirmed = kept.filter { $0.op == "autocorrect_kept" }
+        #expect(confirmed.map(\.from) == ["teh"])
+        #expect(confirmed.first?.to == "the")
+        // Erased some other way: not there once more than before, so not confirmed.
+        text = TrainingFieldText(before: "go to teh", after: "")
+        filter.edit("autocorrect", [TypingLogField("from", .string("teh")), TypingLogField("to", .string("the"))], layout: nil)
+        filter.fieldLeft(text: TrainingFieldText(before: "go to it", after: ""))
+        #expect(kept.filter { $0.op == "autocorrect_kept" }.count == 1)
+        #expect(TypingTrainingFilter.occurrences(of: "the", in: TrainingFieldText(before: "The theme, the", after: " other")) == 2)
+    }
+}
+
+// MARK: - Keystroke recorder
+
+@MainActor
+@Suite("Training Capture: keystroke recorder (DEC-22)")
+struct TypingKeystrokeRecorderTests {
+    private final class Clock {
+        var time: TimeInterval = 1_000
+        var text = TrainingFieldText(before: "", after: "")
+    }
+
+    private func recorder() -> (TypingKeystrokeRecorder, Clock, () -> [TrainingKeystrokeRecord], () -> [TrainingFieldText?]) {
+        let clock = Clock()
+        var kept: [TrainingKeystrokeRecord] = []
+        var left: [TrainingFieldText?] = []
+        let recorder = TypingKeystrokeRecorder { kept.append($0) }
+        recorder.uptime = { clock.time }
+        recorder.now = { Date(timeIntervalSince1970: 1_765_560_000 + clock.time) }
+        recorder.fieldText = { clock.text }
+        recorder.field = .init(traits: ["keyboardType": .number(0)], document: "DOC")
+        recorder.onLeft = { left.append($0) }
+        return (recorder, clock, { kept }, { left })
+    }
+
+    private func type(_ recorder: TypingKeystrokeRecorder, _ clock: Clock, _ text: String) {
+        for character in text {
+            clock.time += 0.12
+            recorder.record(["kind": "touch", "phase": "began", "id": 1, "x": 10.5, "y": 20.25, "key": String(character)])
+            clock.text.before = (clock.text.before ?? "") + String(character)
+            recorder.record(["kind": "edit", "op": "insert", "inserted": String(character), "src": "key"])
+        }
+    }
+
+    @Test("Every event goes into a stretch with the field's text; Return ends it with the text as sent")
+    func returnEnds() throws {
+        let (recorder, clock, kept, left) = recorder()
+        recorder.record(["kind": "layout", "width": 402, "keys": [["k": "a", "f": [1, 2, 3, 4]]]])
+        clock.text = TrainingFieldText(before: "Re: ", after: "")
+        type(recorder, clock, "hi")
+        recorder.record(["kind": "word_decision", "typed": "hi", "src": "space"])
+        // Return goes in, then the app clears the field to send it.
+        clock.text = TrainingFieldText(before: "", after: "")
+        recorder.record(["kind": "edit", "op": "insert", "inserted": "\n", "src": "key"])
+        let record = try #require(kept().first)
+        #expect(kept().count == 1)
+        #expect(record.endedBy == "return")
+        #expect(record.start?.before == "")
+        #expect(record.end?.before == "Re: hi")
+        #expect(left().last??.before == "Re: hi")
+        #expect(record.field?["keyboardType"] == .number(0) && record.document == "DOC")
+        #expect(record.events.first?["kind"]?.string == "layout")
+        #expect(record.events.filter { $0["kind"]?.string == "touch" }.count == 2)
+        #expect(record.events.first(where: { $0["kind"]?.string == "word_decision" })?["ctx"]?.string == "Re: hi")
+        #expect(record.events.last?["dt"]?.number == 240)
+        #expect(record.build == KeyboardTrainingHooks.build)
+    }
+
+    @Test("A long pause starts a new stretch, which repeats the key map; another field and hiding end one")
+    func pausesFieldsAndHiding() throws {
+        let (recorder, clock, kept, left) = recorder()
+        recorder.record(["kind": "layout", "width": 402])
+        type(recorder, clock, "ab")
+        clock.time += TypingKeystrokeRecorder.idleSeconds + 1
+        type(recorder, clock, "c")
+        #expect(kept().map(\.endedBy) == ["idle"])
+        recorder.end("field")
+        #expect(kept().map(\.endedBy) == ["idle", "field"])
+        #expect(kept()[1].events.first?["kind"]?.string == "layout" && kept()[1].events.first?["repeated"] == .bool(true))
+        #expect(kept()[1].segment == 1 && kept()[1].session == kept()[0].session)
+        #expect(left().count == 1)
+        type(recorder, clock, "d")
+        recorder.end("hide")
+        #expect(kept().last?.endedBy == "hide")
+        #expect(left().count == 2)
+    }
+
+    @Test("Changes the app makes to the field are noted in the stretch; the keys' own are not repeated")
+    func fieldChanges() throws {
+        let (recorder, clock, kept, _) = recorder()
+        type(recorder, clock, "ok")
+        recorder.fieldTextDidChange()
+        clock.text = TrainingFieldText(before: "ok", after: " more", selected: nil)
+        recorder.fieldTextDidChange()
+        recorder.end("hide")
+        let texts = try #require(kept().first).events.filter { $0["kind"]?.string == "text" }
+        #expect(texts.count == 1)
+        #expect(texts.first?["after"]?.string == " more")
+    }
+
+    @Test("A stretch ends at its event limit")
+    func eventLimit() {
+        let (recorder, clock, kept, _) = recorder()
+        for _ in 0..<(TypingKeystrokeRecorder.maxEvents + 1) {
+            clock.time += 0.01
+            recorder.record(["kind": "touch", "phase": "ended", "id": 1])
+        }
+        #expect(kept().map(\.endedBy) == ["length"])
+        #expect(kept().first?.events.count == TypingKeystrokeRecorder.maxEvents)
     }
 }
 

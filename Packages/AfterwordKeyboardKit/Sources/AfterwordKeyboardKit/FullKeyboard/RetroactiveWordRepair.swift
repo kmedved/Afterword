@@ -709,6 +709,11 @@ extension FullKeyboardEngine {
             prefixCap: min(unit.right.count, unit.wrong.count)
         )
         retroactiveRepair.suppress(wrong: unit.wrong, right: unit.right)
+        typingLog?.edit("autocorrect_undo", [
+            TypingLogField("deleted", .string(unit.right)),
+            TypingLogField("inserted", .string(unit.wrong)),
+            TypingLogField("src", .string(fromStrip ? "strip_retroactive" : "backspace_retroactive")),
+        ])
         learning?.record(.undone, typed: unit.right, final: unit.wrong, language: unit.language?.rawValue)
         if var swiped = swipedWord, unit.ending.isEmpty {
             swiped.before = unit.restoredExpectedBefore

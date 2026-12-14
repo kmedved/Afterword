@@ -15,6 +15,7 @@ public final class TrainingStore: @unchecked Sendable {
     public static let dictationsFileName = "dictations.jsonl"
     public static let outcomesFileName = "outcomes.jsonl"
     public static let typingFileName = "typing.jsonl"
+    public static let keystrokesFileName = "keystrokes.jsonl"
     public static let audioFolderName = "audio"
     public static let derivedFolderName = "derived"
     static let lockFileName = ".lock"
@@ -23,6 +24,7 @@ public final class TrainingStore: @unchecked Sendable {
         public var dictations = 0
         public var outcomes = 0
         public var typing = 0
+        public var keystrokes = 0
         public var audioFiles = 0
         public var totalBytes: Int64 = 0
         public var oldestCapture: Date?
@@ -115,7 +117,7 @@ public final class TrainingStore: @unchecked Sendable {
                 for day in dayFolders() {
                     let copy = destination.appendingPathComponent(day.lastPathComponent, isDirectory: true)
                     try fileManager.createDirectory(at: copy, withIntermediateDirectories: false)
-                    for name in [Self.dictationsFileName, Self.outcomesFileName, Self.typingFileName] {
+                    for name in [Self.dictationsFileName, Self.outcomesFileName, Self.typingFileName, Self.keystrokesFileName] {
                         let source = day.appendingPathComponent(name)
                         if isRegularFile(source) { try fileManager.copyItem(at: source, to: copy.appendingPathComponent(name)) }
                     }
@@ -225,6 +227,40 @@ public final class TrainingStore: @unchecked Sendable {
                 ok = ensureDirectory(day) && append(lines, to: day.appendingPathComponent(Self.typingFileName)) && ok
             }
             return ok
+        }
+    }
+
+    /// Keeps stretches of keystrokes, stamped with the current generation, when typing capture
+    /// is on. Like `appendTyping`, anything captured before the last Delete Everything is dropped.
+    @discardableResult
+    public func appendKeystrokes(_ records: [TrainingKeystrokeRecord]) -> Bool {
+        guard !records.isEmpty else { return true }
+        return withLock(orElse: false) {
+            guard let info = readDevice(), info.isCapturing, info.includeTyping else { return false }
+            let deleted = lastDeleteEverything()
+            var byDay: [String: [TrainingKeystrokeRecord]] = [:]
+            for var record in records where TrainingCapture.isValidID(record.id) && record.capturedAt > deleted {
+                record.generation = info.generation
+                byDay[TrainingCapture.dayFolderName(for: Date(timeIntervalSince1970: record.capturedAt)), default: []].append(record)
+            }
+            var ok = true
+            for (name, lines) in byDay {
+                let day = root.appendingPathComponent(name, isDirectory: true)
+                ok = ensureDirectory(day) && append(lines, to: day.appendingPathComponent(Self.keystrokesFileName)) && ok
+            }
+            return ok
+        }
+    }
+
+    /// Every stretch of keystrokes of the current generation inside the window.
+    public func liveKeystrokes(now: Date = Date(), retentionDays override: Int? = nil, purgeBefore extraPurge: Double? = nil) -> [TrainingKeystrokeRecord] {
+        withLock(orElse: []) {
+            let (floor, _) = windowFloor(now: now, override: override, extraPurge: extraPurge)
+            let generation = readDevice()?.generation
+            return dayFolders().flatMap { day -> [TrainingKeystrokeRecord] in
+                let records: [TrainingKeystrokeRecord] = readLines(day.appendingPathComponent(Self.keystrokesFileName))
+                return records.filter { record in record.capturedAt > floor && (generation.map { record.generation == $0 } ?? true) }
+            }
         }
     }
 
@@ -472,7 +508,9 @@ public final class TrainingStore: @unchecked Sendable {
                 summary.outcomes += lineCount(day.appendingPathComponent(Self.outcomesFileName))
                 let typing = lineCount(day.appendingPathComponent(Self.typingFileName))
                 summary.typing += typing
-                if typing > 0, let start = TrainingCapture.dayStart(forFolderName: day.lastPathComponent)?.timeIntervalSince1970 {
+                let keystrokes = lineCount(day.appendingPathComponent(Self.keystrokesFileName))
+                summary.keystrokes += keystrokes
+                if typing + keystrokes > 0, let start = TrainingCapture.dayStart(forFolderName: day.lastPathComponent)?.timeIntervalSince1970 {
                     oldest = min(oldest ?? start, start)
                 }
                 summary.audioFiles += audioFiles(in: day).count
@@ -612,6 +650,37 @@ public final class TrainingStore: @unchecked Sendable {
         if keptTyping.count != typing.count {
             removed += typing.count - keptTyping.count
             _ = rewrite(keptTyping, to: typingURL)
+        }
+        removed += removeStampedLines(in: day.appendingPathComponent(Self.keystrokesFileName)) {
+            expired($0.capturedAt) || $0.generation < generation
+        }
+        return removed
+    }
+
+    /// The fields every kept line carries, read without decoding the rest of a long line.
+    private struct LineStamp: Decodable {
+        var capturedAt: Double
+        var generation: Int
+    }
+
+    /// Drops the lines `doomed` picks (and unreadable ones), keeping the rest byte for byte.
+    private func removeStampedLines(in url: URL, doomed: (LineStamp) -> Bool) -> Int {
+        guard let data = try? Data(contentsOf: url) else { return 0 }
+        var kept = Data()
+        var removed = 0
+        for line in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            if let stamp = try? JSONDecoder().decode(LineStamp.self, from: Data(line)), !doomed(stamp) {
+                kept.append(contentsOf: line)
+                kept.append(0x0A)
+            } else {
+                removed += 1
+            }
+        }
+        guard removed > 0 else { return 0 }
+        if kept.isEmpty {
+            try? fileManager.removeItem(at: url)
+        } else {
+            _ = write(kept, to: url)
         }
         return removed
     }

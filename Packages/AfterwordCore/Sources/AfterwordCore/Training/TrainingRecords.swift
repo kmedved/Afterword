@@ -15,8 +15,11 @@ public enum TrainingCapture {
     public static let tombstoneRetentionDays = 90
     /// A device the hub hasn't collected for longer than this is flagged (Settings, reports).
     public static let staleCollectionSeconds: Double = 48 * 3_600
-    /// Share of ordinary typed words kept as a sample (no surrounding words).
-    public static let typingSampleRate = 0.05
+    /// Share of ordinary typed words kept as word decisions. Every word: owner builds keep
+    /// everything typed (DEC-22), so this stays at 1 unless a test lowers it.
+    public static let typingSampleRate = 1.0
+    /// Characters of the field's text kept before the cursor with each word decision.
+    public static let typingContextLimit = 400
 
     public static func clampedRetentionDays(_ days: Int) -> Int {
         min(max(days, retentionDayRange.lowerBound), retentionDayRange.upperBound)
@@ -220,8 +223,9 @@ public struct TrainingTypingReading: Codable, Equatable, Sendable {
     }
 }
 
-/// One line of `typing.jsonl`: one word's decision, or one correction. Never the previous
-/// word, the surrounding text, or a keystroke stream.
+/// One line of `typing.jsonl`: one word's decision, or one correction, with the word before it
+/// and the text the typing model read. The full keystroke stream is `keystrokes.jsonl`
+/// (`TrainingKeystrokeRecord`). Owner builds only (DEC-22).
 public struct TrainingTypingRecord: Codable, Equatable, Sendable {
     public var schema = "afterword.training.typing"
     public var v = 1
@@ -230,9 +234,12 @@ public struct TrainingTypingRecord: Codable, Equatable, Sendable {
     public var generation: Int
     /// `decision` or `correction`.
     public var kind: String
-    /// Decisions: `autocorrect`, `close`, `nearMiss`, or `sample`.
+    /// Decisions: `autocorrect`, `close`, `nearMiss`, or `plain` (`sample` in older records).
     public var reason: String?
-    /// Corrections: `autocorrect`, `autocorrect_undo`, or `suggestion`.
+    /// Corrections: `autocorrect`, `autocorrect_undo`, `autocorrect_kept` (still in the field
+    /// when it was sent, left or hidden), `autocorrect_handfix` (erased and typed as another
+    /// word), `retyped` (a word erased and typed again differently), `kept_typed` (the typed
+    /// word picked from the strip over its autocorrection) or `suggestion`.
     public var op: String?
     public var typed: String?
     public var replacement: String?
@@ -255,12 +262,164 @@ public struct TrainingTypingRecord: Codable, Equatable, Sendable {
     public var isSplit: Bool?
     /// The keyboard's size, posture, split, layer and orientation when the word was typed.
     public var layout: String?
+    /// Decisions: the word before this one.
+    public var previous: String?
+    /// The field's text before the cursor when the word was finished (what the typing model
+    /// reads), at most `TrainingCapture.typingContextLimit` characters.
+    public var context: String?
+    /// What the suggestion strip showed just before the word was finished.
+    public var strip: [String]?
+    /// `autocorrect_handfix` and `retyped`: what was typed before the autocorrection that was
+    /// erased, when the erased word was one.
+    public var original: String?
+    /// The keyboard build (`CFBundleShortVersionString (CFBundleVersion)`); nil in records from
+    /// before this field existed, whose autocorrections have no `autocorrect_kept`.
+    public var build: String?
+    /// The keystroke stretch (`TrainingKeystrokeRecord.id`) this was typed in.
+    public var segment: String?
 
     public init(id: String = UUID().uuidString, capturedAt: Double, kind: String) {
         self.id = id
         self.capturedAt = capturedAt
         self.generation = 0
         self.kind = kind
+    }
+}
+
+/// Any JSON value: one keystroke event in a `TrainingKeystrokeRecord`.
+public enum TrainingJSONValue: Codable, Equatable, Sendable {
+    case null
+    case bool(Bool)
+    case number(Double)
+    case string(String)
+    case array([TrainingJSONValue])
+    case object([String: TrainingJSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let value = try? container.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? container.decode(Double.self) {
+            self = .number(value)
+        } else if let value = try? container.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? container.decode([TrainingJSONValue].self) {
+            self = .array(value)
+        } else {
+            self = .object(try container.decode([String: TrainingJSONValue].self))
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null: try container.encodeNil()
+        case .bool(let value): try container.encode(value)
+        case .number(let value): if value.isFinite { try container.encode(value) } else { try container.encodeNil() }
+        case .string(let value): try container.encode(value)
+        case .array(let value): try container.encode(value)
+        case .object(let value): try container.encode(value)
+        }
+    }
+
+    /// A value built by `JSONSerialization` or a Swift literal (`[String: Any]`, numbers,
+    /// strings, bools, arrays, `NSNull`); anything else is `null`.
+    public init(any value: Any?) {
+        switch value {
+        case nil, is NSNull: self = .null
+        case let value as Bool: self = .bool(value)
+        case let value as Int: self = .number(Double(value))
+        case let value as Double: self = .number(value)
+        case let value as Float: self = .number(Double(value))
+        case let value as CGFloat: self = .number(Double(value))
+        case let value as String: self = .string(value)
+        case let value as [Any]: self = .array(value.map { TrainingJSONValue(any: $0) })
+        case let value as [String: Any]: self = .object(value.mapValues { TrainingJSONValue(any: $0) })
+        default: self = .null
+        }
+    }
+
+    public subscript(key: String) -> TrainingJSONValue? {
+        if case .object(let fields) = self { return fields[key] }
+        return nil
+    }
+
+    public var string: String? {
+        if case .string(let value) = self { return value }
+        return nil
+    }
+
+    public var number: Double? {
+        if case .number(let value) = self { return value }
+        return nil
+    }
+}
+
+/// The field's text around the cursor at one moment.
+public struct TrainingFieldText: Codable, Equatable, Sendable {
+    public var before: String?
+    public var after: String?
+    public var selected: String?
+
+    public init(before: String? = nil, after: String? = nil, selected: String? = nil) {
+        self.before = before
+        self.after = after
+        self.selected = selected
+    }
+
+    public var isEmpty: Bool { (before ?? "").isEmpty && (after ?? "").isEmpty && (selected ?? "").isEmpty }
+}
+
+/// One line of `keystrokes.jsonl`: one stretch of typing in one field, every event the keys
+/// logged (the key map, each touch with its position and time, every edit, what the strip
+/// showed, each word's decision) with the field's text when it began and as it was left, so the
+/// keyboard can be replayed on it. A stretch ends at Return, another field, the keyboard hiding,
+/// a long pause, or its size limit. Owner builds only (DEC-22): every field the keys type in,
+/// nothing filtered.
+public struct TrainingKeystrokeRecord: Codable, Equatable, Sendable {
+    public var schema = "afterword.training.keystrokes"
+    public var v = 1
+    public var id: String
+    /// Wall-clock time of the first event.
+    public var capturedAt: Double
+    public var endedAt: Double
+    public var generation: Int
+    /// One keyboard session (from when the keys were set up) and this stretch's place in it.
+    public var session: String
+    public var segment: Int
+    /// `return`, `field`, `hide`, `idle`, or `length`.
+    public var endedBy: String
+    public var build: String?
+    /// The field: keyboard type, content type, return key, autocorrection, capitals, secure.
+    public var field: [String: TrainingJSONValue]?
+    public var document: String?
+    /// The field's text when the stretch began, and as it was last seen in this field.
+    public var start: TrainingFieldText?
+    public var end: TrainingFieldText?
+    /// The system uptime (seconds, the clock touch times use) of the first event; each event's
+    /// `dt` is milliseconds after it.
+    public var uptime: Double?
+    public var events: [TrainingJSONValue]
+
+    public init(
+        id: String = UUID().uuidString,
+        capturedAt: Double,
+        endedAt: Double,
+        session: String,
+        segment: Int,
+        endedBy: String,
+        events: [TrainingJSONValue]
+    ) {
+        self.id = id
+        self.capturedAt = capturedAt
+        self.endedAt = endedAt
+        self.generation = 0
+        self.session = session
+        self.segment = segment
+        self.endedBy = endedBy
+        self.events = events
     }
 }
 

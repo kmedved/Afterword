@@ -64,13 +64,33 @@ final class TypingLogger {
     /// Whether events go to the opt-in diagnostics files (set per field by `syncDiagnosticLogging`).
     var writesDiagnostics = true
     #if !AFTERWORD_DISTRIBUTION
-    /// Personal builds' Training Capture: word decisions and corrections only, filtered
-    /// (`TypingTrainingFilter`). Set per field by `syncDiagnosticLogging`.
+    /// Personal builds' Training Capture: every word decision and correction
+    /// (`TypingTrainingFilter`) and every event in stretches of keystrokes
+    /// (`TypingKeystrokeRecorder`), in every field (DEC-22). Set by `syncDiagnosticLogging`.
     var training: TypingTrainingFilter?
+    var keystrokes: TypingKeystrokeRecorder?
     #endif
     private var lastGeometryKey: String?
     private var lastLayoutKey: String?
     private var pendingGeometry: (size: CGSize, safeArea: UIEdgeInsets)?
+    /// What the strip showed last, for the word decision that follows.
+    private var lastStrip: [String] = []
+
+    /// Whether anything wants events: the diagnostics files or the keystroke recorder.
+    private var isRecording: Bool {
+        #if !AFTERWORD_DISTRIBUTION
+        if keystrokes != nil { return true }
+        #endif
+        return writesDiagnostics
+    }
+
+    /// Hands one event to the keystroke recorder and the diagnostics files, as each wants it.
+    private func emit(_ event: [String: Any], flushNow: Bool = false) {
+        #if !AFTERWORD_DISTRIBUTION
+        keystrokes?.record(event)
+        #endif
+        if writesDiagnostics { store.appendTypingEvent(event, flushNow: flushNow) }
+    }
 
     init(store: KeyboardDiagnosticCapture) {
         self.store = store
@@ -80,7 +100,7 @@ final class TypingLogger {
         let key = "\(layout.width)x\(layout.totalHeight)-\(layout.posture)-\(layout.isSplit)-\(layout.layer)-\(layout.orientation)"
         guard key != lastLayoutKey || cause == "field" else { return }
         lastLayoutKey = key
-        guard writesDiagnostics else { return }
+        guard isRecording else { return }
         let keyMap: [[String: Any]] = layout.keys.compactMap { k -> [String: Any]? in
             let id = Self.keyID(k.kind)
             guard !id.isEmpty else { return nil }
@@ -93,7 +113,7 @@ final class TypingLogger {
             if let gap = k.gapHitFrame { item["g"] = Self.roundRect(gap) }
             return item
         }
-        store.appendTypingEvent([
+        emit([
             "kind": "layout",
             "cause": cause,
             "width": Self.round2(layout.width),
@@ -114,13 +134,13 @@ final class TypingLogger {
     }
 
     func commitGeometry() {
-        guard writesDiagnostics else { return }
+        guard isRecording else { return }
         guard let g = pendingGeometry else { return }
         pendingGeometry = nil
         let key = "\(Self.round2(g.size.width))x\(Self.round2(g.size.height))-\(Self.round2(g.safeArea.bottom))"
         guard key != lastGeometryKey else { return }
         lastGeometryKey = key
-        store.appendTypingEvent([
+        emit([
             "kind": "geometry",
             "w": Self.round2(g.size.width),
             "h": Self.round2(g.size.height),
@@ -129,7 +149,7 @@ final class TypingLogger {
     }
 
     func touch(_ phase: TypingLogTouchPhase, id: Int, sample: KeyTouchSample, key: KeyboardKey?, under: KeyboardKey? = nil) {
-        guard writesDiagnostics else { return }
+        guard isRecording else { return }
         var event: [String: Any] = [
             "kind": "touch",
             "phase": phase.rawValue,
@@ -151,38 +171,39 @@ final class TypingLogger {
                 event["under"] = underID
             }
         }
-        store.appendTypingEvent(event)
+        emit(event)
     }
 
     func edit(_ op: String, _ fields: [TypingLogField] = []) {
         #if !AFTERWORD_DISTRIBUTION
-        training?.edit(op, fields, layout: lastLayoutKey)
+        training?.edit(op, fields, layout: lastLayoutKey, segment: keystrokes?.segmentID)
         #endif
-        guard writesDiagnostics else { return }
+        guard isRecording else { return }
         var event: [String: Any] = ["kind": "edit", "op": op]
         for f in fields { event[f.key] = f.value.jsonObject }
-        store.appendTypingEvent(event, flushNow: op == "autocorrect" || op == "autocorrect_undo")
+        emit(event, flushNow: op == "autocorrect" || op == "autocorrect_undo")
     }
 
     func ui(_ action: String, _ fields: [TypingLogField] = []) {
-        guard writesDiagnostics else { return }
+        guard isRecording else { return }
         var event: [String: Any] = ["kind": "ui", "action": action]
         for f in fields { event[f.key] = f.value.jsonObject }
-        store.appendTypingEvent(event)
+        emit(event)
     }
 
     func suggestionsChanged(_ suggestions: [KeyboardSuggestion]) {
-        guard writesDiagnostics else { return }
+        lastStrip = suggestions.prefix(3).map(\.replacement)
+        guard isRecording else { return }
         guard !suggestions.isEmpty else { return }
-        store.appendTypingEvent([
+        emit([
             "kind": "suggestions",
             "items": Self.candidates(suggestions).jsonObject,
         ])
     }
 
     func context(_ why: String, force: Bool = false) {
-        guard writesDiagnostics else { return }
-        store.appendTypingEvent(["kind": "context", "why": why], flushNow: force)
+        guard isRecording else { return }
+        emit(["kind": "context", "why": why], flushNow: force)
     }
 
     func wordDecision(
@@ -196,11 +217,12 @@ final class TypingLogger {
     ) {
         #if !AFTERWORD_DISTRIBUTION
         training?.wordDecision(
-            typed: typed, taps: taps, decision: decision, replacement: replacement,
-            source: source, typingLMState: typingLMState, layout: lastLayoutKey
+            typed: typed, previous: previous, taps: taps, decision: decision, replacement: replacement,
+            source: source, typingLMState: typingLMState, layout: lastLayoutKey,
+            strip: lastStrip, segment: keystrokes?.segmentID
         )
         #endif
-        guard writesDiagnostics else { return }
+        guard isRecording else { return }
         var event: [String: Any] = [
             "kind": "word_decision",
             "typed": typed,
@@ -209,6 +231,7 @@ final class TypingLogger {
         ]
         if let previous { event["prev"] = previous }
         if let replacement { event["replacement"] = replacement }
+        if !lastStrip.isEmpty { event["strip"] = lastStrip }
         if let taps {
             event["taps"] = taps.map { [Self.round2($0.x), Self.round2($0.y)] }
         }
@@ -228,7 +251,7 @@ final class TypingLogger {
                 if let bigram = diag.bigramPick { event["bigramPick"] = bigram }
             }
         }
-        store.appendTypingEvent(event, flushNow: true)
+        emit(event, flushNow: true)
     }
 
     static func candidates(_ suggestions: [KeyboardSuggestion]) -> TypingLogValue {
@@ -267,8 +290,13 @@ final class TypingLogger {
 extension TypingLogger {
     /// An event for Training Capture only (the diagnostics files keep their own).
     func trainingEdit(_ op: String, _ fields: [TypingLogField]) {
-        training?.edit(op, fields, layout: lastLayoutKey)
+        training?.edit(op, fields, layout: lastLayoutKey, segment: keystrokes?.segmentID)
+        guard keystrokes != nil else { return }
+        var event: [String: Any] = ["kind": "edit", "op": op]
+        for f in fields { event[f.key] = f.value.jsonObject }
+        keystrokes?.record(event)
     }
+
 }
 
 extension FullKeyboardEngine {
@@ -276,7 +304,7 @@ extension FullKeyboardEngine {
     /// for Training Capture. The engine's own pick path logs no edit, so it's read around it.
     func acceptSuggestionNotingTraining(_ suggestion: KeyboardSuggestion) {
         let picksWord = switch suggestion.kind {
-        case .primary, .secondary: true
+        case .primary, .secondary, .keepLiteral: true
         default: false
         }
         guard picksWord, let log = typingLog, log.training != nil else { return acceptSuggestion(suggestion) }
@@ -284,8 +312,20 @@ extension FullKeyboardEngine {
         let token = autocorrect.textReplacement(before: before)?.typed ?? AutocorrectEngine.currentToken(in: before)
         let slot = suggestions.firstIndex(of: suggestion)
         let candidates = TypingLogger.candidates(suggestions)
+        let autoFix = suggestions.first(where: \.willAutoReplace)
         acceptSuggestion(suggestion)
-        guard let token, !token.isEmpty, token != suggestion.replacement, textBefore != before else { return }
+        guard let token, !token.isEmpty, textBefore != before else { return }
+        guard token != suggestion.replacement else {
+            // What you typed, picked over the autocorrection space would have applied.
+            guard let autoFix, autoFix.replacement != token else { return }
+            log.trainingEdit("kept_typed", [
+                TypingLogField("slot", slot.map { .int($0) } ?? .null),
+                TypingLogField("text", .string(token)),
+                TypingLogField("candidates", candidates),
+                TypingLogField("src", .string("strip")),
+            ])
+            return
+        }
         log.trainingEdit("suggestion", [
             TypingLogField("slot", slot.map { .int($0) } ?? .null),
             TypingLogField("text", .string(suggestion.replacement)),
@@ -298,22 +338,85 @@ extension FullKeyboardEngine {
 #endif
 
 extension TypingLogger {
+    /// Backspace is about to erase part of `word` (the word at the cursor). Training Capture only.
+    func willErase(word: String?) {
+        #if !AFTERWORD_DISTRIBUTION
+        training?.willErase(word: word)
+        #endif
+    }
+
+    /// A word was finished (nil: something other than a word ended it). Training Capture only.
+    func didFinishWord(_ word: String?) {
+        #if !AFTERWORD_DISTRIBUTION
+        training?.didFinish(word: word, layout: lastLayoutKey, segment: keystrokes?.segmentID)
+        #endif
+    }
+
+    /// The keyboard is going away: the stretch of keystrokes under way ends (`hide`).
+    func keyboardWillHide() {
+        #if !AFTERWORD_DISTRIBUTION
+        keystrokes?.end("hide")
+        #endif
+    }
+
     /// Points the logger at the field the keys type in now: the opt-in diagnostics files when
-    /// they're on, and in personal builds Training Capture's typing filter when it's on. Returns
-    /// the logger when either wants this field (`KeyboardCapturePolicy`), else nil.
-    func configured(forAllowedField allowed: Bool) -> TypingLogger? {
+    /// they're on and the field passes `KeyboardCapturePolicy`, and in personal builds Training
+    /// Capture's typing filter and keystroke recorder when typing capture is on, in every field
+    /// (DEC-22). `newField`: the keys moved to another field (or were just set up), so the
+    /// stretch under way ends. Returns the logger when anything wants this field, else nil.
+    func configured(forAllowedField allowed: Bool, target: KeyboardTextTarget? = nil, field: KeyboardFieldKind? = nil, newField: Bool = true) -> TypingLogger? {
         writesDiagnostics = allowed && KeyboardDiagnosticCapture.shared.isActive
         #if !AFTERWORD_DISTRIBUTION
-        if allowed, KeyboardTrainingHooks.isTypingCaptureOn(), let keep = KeyboardTrainingHooks.keepTyping {
-            training = TypingTrainingFilter(keep: keep)
+        if KeyboardTrainingHooks.isTypingCaptureOn(), KeyboardTrainingHooks.keepTyping != nil,
+           KeyboardTrainingHooks.keepKeystrokes != nil {
+            // The hooks are read as each record is kept, so a keyboard set up again keeps these.
+            let filter = training ?? TypingTrainingFilter { KeyboardTrainingHooks.keepTyping?($0) }
+            let recorder = keystrokes ?? TypingKeystrokeRecorder { KeyboardTrainingHooks.keepKeystrokes?($0) }
+            if training == nil || keystrokes == nil {
+                recorder.onLeft = { [weak filter] text in filter?.fieldLeft(text: text) }
+                training = filter
+                keystrokes = recorder
+            }
+            if newField {
+                recorder.end("field")
+            }
+            if let target {
+                let reader = { [weak target] in Self.fieldText(of: target) }
+                filter.fieldText = reader
+                recorder.fieldText = reader
+                if newField { recorder.field = Self.fieldInfo(of: target, kind: field) }
+            }
+            if !newField { recorder.fieldTextDidChange() }
         } else {
+            keystrokes?.end("field")
             training = nil
+            keystrokes = nil
         }
         return writesDiagnostics || training != nil ? self : nil
         #else
         return writesDiagnostics ? self : nil
         #endif
     }
+
+    #if !AFTERWORD_DISTRIBUTION
+    static func fieldText(of target: KeyboardTextTarget?) -> TrainingFieldText {
+        guard let target else { return TrainingFieldText() }
+        return TrainingFieldText(before: target.documentContextBeforeInput, after: target.documentContextAfterInput, selected: target.selectedText)
+    }
+
+    /// The field's traits, for the stretches typed in it.
+    static func fieldInfo(of target: KeyboardTextTarget, kind: KeyboardFieldKind?) -> TypingKeystrokeRecorder.Field {
+        var traits: [String: TrainingJSONValue] = [:]
+        if let kind { traits["kind"] = .string("\(kind)") }
+        if let value = target.keyboardType { traits["keyboardType"] = .number(Double(value.rawValue)) }
+        if let value = target.textContentType { traits["contentType"] = .string(value.rawValue) }
+        if let value = target.returnKeyType { traits["returnKey"] = .number(Double(value.rawValue)) }
+        if let value = target.autocorrectionType { traits["autocorrection"] = .number(Double(value.rawValue)) }
+        if let value = target.autocapitalizationType { traits["autocapitalization"] = .number(Double(value.rawValue)) }
+        if let value = target.isSecureTextEntry { traits["secure"] = .bool(value) }
+        return TypingKeystrokeRecorder.Field(traits: traits, document: target.documentIdentifier?.uuidString)
+    }
+    #endif
 }
 
 extension FullKeyboardEngine {
