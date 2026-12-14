@@ -20,6 +20,8 @@ private final class Field: KeyboardTextTarget {
     var rejectsNonASCII = false
     /// Ignores a cursor move that would go past the text's ends (instead of stopping at the edge).
     var ignoresMovesPastEnds = false
+    /// Every `insertText` call, in order (an empty one made Messages restore deleted text).
+    private(set) var insertions: [String] = []
 
     init(_ text: String, cursor: Int? = nil, selection: Range<Int>? = nil) {
         self.text = text
@@ -49,6 +51,7 @@ private final class Field: KeyboardTextTarget {
     var documentIdentifier: UUID? { document }
 
     func insertText(_ inserted: String) {
+        insertions.append(inserted)
         if rejectsNonASCII, !inserted.allSatisfy(\.isASCII) { return }
         if let selection {
             text.replaceSubrange(index(selection.lowerBound)..<index(selection.upperBound), with: inserted)
@@ -481,8 +484,13 @@ struct TranslateKeyTests {
         await waitUntil({ keyboard.translationNotice != nil }, timeout: .seconds(3))
         keyboard.performTranslationNoticeAction()
         #expect(field.text == "Dinner at seven 七点吃晚饭")
+        let insertsBeforeUndo = field.insertions.count
         keyboard.undoTranslation()
         #expect(field.text == "Dinner at seven ")
+        // Deletions only, as Undo dictation: never an empty insertText (Messages then restored
+        // the deleted Chinese when the conversation reopened).
+        #expect(field.insertions.count == insertsBeforeUndo)
+        #expect(!field.insertions.contains(""))
     }
 
     @Test("Typing in the compose bar while it translates clears the stale \"Translating…\"")

@@ -257,7 +257,11 @@ enum KeyboardTranslationEdit {
     static func undo(_ applied: TranslationApplied, target: KeyboardTextTarget) -> Bool {
         guard canUndo(applied, target: target) else { return false }
         for _ in 0..<(applied.translation + applied.trailing).count { target.deleteBackward() }
-        target.insertText(applied.original + applied.trailing)
+        // Nothing to put back (an Insert offer's English never left the field): deletions only,
+        // as Undo dictation does. An empty insertText made Messages bring the deleted Chinese
+        // back when the conversation reopened (CBT-16, eighth simulator review).
+        let restored = applied.original + applied.trailing
+        if !restored.isEmpty { target.insertText(restored) }
         if applied.cursorBack > 0 { target.adjustTextPosition(byCharacterOffset: -applied.cursorBack) }
         return true
     }
