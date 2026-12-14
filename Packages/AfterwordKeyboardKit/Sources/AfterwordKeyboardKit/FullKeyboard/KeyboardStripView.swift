@@ -64,6 +64,8 @@ final class KeyboardStripView: UIView {
     /// A slot was held (half a second): the word you typed offers Add to vocabulary.
     var onHoldSuggestion: ((KeyboardSuggestion) -> Void)?
     var onUndoDictation: (() -> Void)?
+    /// The translation bar's Undo (`KeyboardStripTranslation`).
+    var onUndoTranslation: (() -> Void)?
     var onPaste: (() -> Void)?
     /// Paste chip was held (~0.35 s) while Clipboard history Lab is enabled.
     var onHoldPaste: (() -> Void)?
@@ -89,6 +91,15 @@ final class KeyboardStripView: UIView {
     private let slotButtons: [SlotButton] = [SlotButton(), SlotButton(), SlotButton()]
     private var currentSuggestions: [KeyboardSuggestion] = []
     private var showsUndo = false
+    /// A translation that went in: Undo, "On-device" and one line, in place of the words.
+    private var translation: KeyboardStripTranslation?
+    /// Built for the first translation.
+    private var translationBar: TranslationResultBar?
+    /// The 中 key's room at the strip's ends (`FullKeyboardView+Translation`): the translation bar
+    /// and the clipboard history chip keep clear of it.
+    var translationKeyInsets: UIEdgeInsets = .zero { didSet { if translationKeyInsets != oldValue { setNeedsLayout() } } }
+    /// Undo dictation or the translation's Undo: either keeps the words and clipboard chips away.
+    private var showsUndoLike: Bool { showsUndo || translation != nil }
     private var statusText: String?
     private var clipboard: KeyboardClipboardOffer?
     private var showsClipboardHistory = false
@@ -262,15 +273,17 @@ final class KeyboardStripView: UIView {
         clipboard: KeyboardClipboardOffer? = nil,
         fullAccessHint: Bool = false,
         notice: KeyboardStripNotice? = nil,
-        showsClipboardHistory: Bool = false
+        showsClipboardHistory: Bool = false,
+        translation: KeyboardStripTranslation? = nil
     ) {
         let changed = suggestions != currentSuggestions || showsUndo != self.showsUndo
             || statusText != self.statusText || clipboard != self.clipboard
             || fullAccessHint != showsFullAccessHint || notice != self.notice
-            || showsClipboardHistory != self.showsClipboardHistory
+            || showsClipboardHistory != self.showsClipboardHistory || translation != self.translation
         guard changed else { return }
         currentSuggestions = suggestions
         self.showsUndo = showsUndo
+        self.translation = translation
         self.statusText = statusText
         self.clipboard = clipboard
         self.showsClipboardHistory = showsClipboardHistory
@@ -283,7 +296,12 @@ final class KeyboardStripView: UIView {
         if let notice { noticeView?.show(notice) }
         if let noticeView { show(noticeView, notice != nil && !fullAccessHint) }
         let showsHint = fullAccessHint || notice != nil
-        show(undoChip, showsUndo && !showsHint)
+        show(undoChip, showsUndo && translation == nil && !showsHint)
+        if let translation {
+            if translationBar == nil { _ = makeTranslationBar() }
+            translationBar?.show(translation)
+        }
+        if let translationBar { show(translationBar, translation != nil && !showsHint) }
         let showsClipboard = showsClipboard
         var paste = pasteControl.configuration
         let pasteTitle = clipboard == .dictation ? String(localized: "Paste dictation") : String(localized: "Paste")
@@ -319,7 +337,7 @@ final class KeyboardStripView: UIView {
         // Words swap letter by letter (and leave the same way when a chip or status takes the
         // strip); the strip being shown for the first time just draws them.
         let animated = animates
-        if showsHint || showsUndo || showsClipboard {
+        if showsHint || showsUndoLike || showsClipboard {
             show(statusLabel, false)
             slotButtons.forEach { $0.configure(with: nil, palette: palette, animated: animated) }
         } else if let statusText, suggestions.isEmpty {
@@ -382,7 +400,7 @@ final class KeyboardStripView: UIView {
 
     /// Clipboard chips replace the empty strip; suggestions and status win.
     private var showsClipboard: Bool {
-        guard let clipboard, !showsUndo, statusText == nil, !showsFullAccessHint, notice == nil else { return false }
+        guard let clipboard, !showsUndoLike, statusText == nil, !showsFullAccessHint, notice == nil else { return false }
         if clipboard.leadsToAppleKeyboard { return true }
         return currentSuggestions.isEmpty
     }
@@ -401,7 +419,7 @@ final class KeyboardStripView: UIView {
     }
 
     private var showsClipboardHistoryChip: Bool {
-        showsClipboardHistory && !showsUndo && statusText == nil && !showsFullAccessHint
+        showsClipboardHistory && !showsUndoLike && statusText == nil && !showsFullAccessHint
             && notice == nil && currentSuggestions.isEmpty && clipboard?.leadsToAppleKeyboard != true
     }
 
@@ -440,6 +458,17 @@ final class KeyboardStripView: UIView {
         return hint
     }
 
+    private func makeTranslationBar() -> TranslationResultBar {
+        let bar = TranslationResultBar()
+        bar.onUndo = { [weak self] in self?.onUndoTranslation?() }
+        bar.isHidden = true
+        addSubview(bar)
+        translationBar = bar
+        applyPalette()
+        setNeedsLayout()
+        return bar
+    }
+
     private func makeNoticeView() -> FullAccessHintView {
         let view = FullAccessHintView()
         view.chipLeads = dictateOnLeading
@@ -472,6 +501,7 @@ final class KeyboardStripView: UIView {
         undoChip.configuration = chip
         fullAccessHintView?.palette = palette
         noticeView?.palette = palette
+        translationBar?.palette = palette
         for (item, slot) in Self.slots(for: currentSuggestions).enumerated() {
             slotButtons[slot].configure(with: currentSuggestions[item], palette: palette, animated: false)
         }
@@ -508,7 +538,9 @@ final class KeyboardStripView: UIView {
         let historyH = min(28, chipH)
         let historyW: CGFloat = 34
         let historyInset: CGFloat = 6
-        let historyX = dictateOnLeading ? max(0, bounds.width - historyInset - historyW) : historyInset
+        let historyX = dictateOnLeading
+            ? max(0, bounds.width - historyInset - historyW - translationKeyInsets.right)
+            : historyInset + translationKeyInsets.left
         let historyFrame = CGRect(x: historyX, y: max(0, midY - historyH / 2), width: historyW, height: historyH)
         place(clipboardHistoryButton, historyFrame)
 
@@ -550,6 +582,13 @@ final class KeyboardStripView: UIView {
         fullAccessHintView?.chipHeight = chipH
         if let noticeView { place(noticeView, noticeFrame) }
         noticeView?.chipHeight = chipH
+        if let translationBar {
+            let left = translationKeyInsets.left
+            let barWidth = max(0, bounds.width - left - translationKeyInsets.right)
+            place(translationBar, CGRect(x: left, y: hintY, width: barWidth, height: 2 * hintHalf))
+            translationBar.chipHeight = chipH
+            translationBar.midX = midX - left
+        }
         let slots = currentSlotFrames
         for (idx, button) in slotButtons.enumerated() {
             button.inSystemPlatter = inSystemPlatter
@@ -581,7 +620,7 @@ final class KeyboardStripView: UIView {
     /// both beside its bubble, and the one beside a revert. The last stands beside the Dictate key.
     private var dividerFrames: [CGRect?] {
         let none: [CGRect?] = [nil, nil, nil]
-        guard !showsUndo, !showsClipboard, !showsFullAccessHint, notice == nil, statusText == nil || !currentSuggestions.isEmpty,
+        guard !showsUndoLike, !showsClipboard, !showsFullAccessHint, notice == nil, statusText == nil || !currentSuggestions.isEmpty,
               bounds.width > 60 else { return none }
         let reverting = currentSuggestions.first?.kind == .revert
         let lineH: CGFloat = min(24, bounds.height - 2, chipHeight ?? .infinity, 2 * contentCenterY)
@@ -659,7 +698,7 @@ final class KeyboardStripView: UIView {
     var canPullUndo: Bool {
         StripPullUndo.allows(
             enabled: pullUndoEnabled,
-            showsUndoDictation: showsUndo,
+            showsUndoDictation: showsUndoLike,
             showsStatus: statusText != nil,
             showsClipboardChips: showsClipboard || showsClipboardHistoryChip,
             showsFullAccessHint: showsFullAccessHint,

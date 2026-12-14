@@ -449,6 +449,9 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     /// Selected BYOK cloud model for keyboard & warm-session cleanup when `hostCleanupTier == .anthropicCloud`.
     /// Unknown or missing values decode as `.gemini35FlashLite`.
     public var hostCloudModel: DictationCloudModel
+    /// Settings › Keyboard › Translation: the 中 key (off by default) and how it translates.
+    /// Missing in older files, it reads as the defaults (off).
+    public var translation: KeyboardTranslationSettings
 
     public init(
         style: DictationStyle = .clean,
@@ -463,7 +466,8 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         formatting: DictationFormatter.Options = .standard,
         vocabulary: DictationVocabulary = DictationVocabulary(),
         hostCleanupTier: DictationCleanupTier = .localTagger,
-        hostCloudModel: DictationCloudModel = .gemini35FlashLite
+        hostCloudModel: DictationCloudModel = .gemini35FlashLite,
+        translation: KeyboardTranslationSettings = .default
     ) {
         self.style = style
         self.captureMode = captureMode
@@ -478,13 +482,14 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         self.vocabulary = vocabulary
         self.hostCleanupTier = hostCleanupTier
         self.hostCloudModel = hostCloudModel
+        self.translation = translation
     }
 
     public static let `default` = KeyboardPreferences()
 
     private enum CodingKeys: String, CodingKey {
         case style, captureMode, warmDuration, warmEngine, parakeetVariant, autocorrect, swipeTyping, haptics
-        case autoCapitalization, formatting, vocabulary, hostCleanupTier, hostCloudModel
+        case autoCapitalization, formatting, vocabulary, hostCleanupTier, hostCloudModel, translation
     }
 
     public init(from decoder: Decoder) throws {
@@ -508,6 +513,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         hostCleanupTier = value(.hostCleanupTier, defaults.hostCleanupTier)
         let rawCloudModel = (try? container.decodeIfPresent(String.self, forKey: .hostCloudModel)) ?? nil
         hostCloudModel = rawCloudModel.flatMap(DictationCloudModel.init(rawValue:)) ?? defaults.hostCloudModel
+        translation = value(.translation, defaults.translation)
     }
 }
 

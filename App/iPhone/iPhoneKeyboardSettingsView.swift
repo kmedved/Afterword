@@ -137,6 +137,7 @@ struct iPhoneKeyboardSettingsView: View {
         Form {
             setupSection
             dictationSection
+            translationSection
             dictionarySection
             replacementsSection
             typingSection
@@ -303,6 +304,20 @@ struct iPhoneKeyboardSettingsView: View {
             Text("Dictation")
         } footer: {
             Text("\(model.preferences.style.shortDescription) Dictation runs directly inside the keyboard on iOS 26+ (falling back to Apple Speech while a model loads or over 35 s with Cohere Nano). With Apple Foundation Models on, cleanup runs on-device and automatically skips search/URL fields and 1–2 word replies.")
+        }
+    }
+
+    // MARK: - Translation
+
+    private var translationSection: some View {
+        Section {
+            NavigationLink {
+                KeyboardTranslationSettingsView(model: model)
+            } label: {
+                LabeledContent("Translation", value: model.preferences.translation.enabled ? "中 key on" : "Off")
+            }
+        } footer: {
+            Text("Turn English into Mandarin from the keyboard: tap 中 to translate what you typed, or hold it to speak English.")
         }
     }
 
@@ -836,6 +851,8 @@ private final class KeyboardSandboxModel: ObservableObject {
     init() {
         host = AfterwordKeyboardHost(buffer: buffer, model: dictation)
         host.allowsHaptics = { KeyboardKitPreferences.current.haptics }
+        // The 中 key works here as in the keyboard, with the same keys and Foundation Models.
+        host.translator = KeyboardTranslator()
         buffer.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -965,6 +982,137 @@ private final class KeyboardSandboxModel: ObservableObject {
             message = session?.lastMessage
             dictation.stagePhase = .idle
         }
+    }
+}
+/// Settings › Keyboard › Translation: the 中 key (off until turned on here), Simplified or
+/// Traditional characters, the tone, the translator (a BYOK cloud model, Claude Sonnet 5.5 by
+/// default, with Apple Intelligence on this iPhone as the fallback), names and family terms to
+/// keep consistent, and what the strip shows after translating.
+private struct KeyboardTranslationSettingsView: View {
+    @ObservedObject var model: KeyboardSettingsModel
+    @State private var configuredProviders = PhoneKeychainStore.configuredProviders()
+    @State private var keyDraft = ""
+    @State private var newEnglish = ""
+    @State private var newChinese = ""
+
+    private var settings: KeyboardTranslationSettings { model.preferences.translation }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Translate key (中)", isOn: model.binding(\.translation.enabled))
+            } footer: {
+                Text("Adds 中 to the keyboard's suggestion bar. Tap it to turn the English you typed into Mandarin, or hold it, say it in English and let go. Undo puts your English back. Never in password, login, email, web address, search or number fields.")
+            }
+            Section("Chinese") {
+                Picker("Characters", selection: model.binding(\.translation.script)) {
+                    ForEach(ChineseScript.allCases) { Text($0.displayName).tag($0) }
+                }
+                Picker("Tone", selection: model.binding(\.translation.tone)) {
+                    ForEach(TranslationTone.allCases) { Text($0.displayName).tag($0) }
+                }
+            }
+            translatorSection
+            glossarySection
+            Section {
+                Toggle("Show Pinyin", isOn: model.binding(\.translation.showPinyin))
+                Toggle("Show English read-back", isOn: model.binding(\.translation.showReadBack))
+            } header: {
+                Text("After translating")
+            } footer: {
+                Text("Shown beside Undo. The read-back translates the Chinese back into English with a second request to the same translator.")
+            }
+        }
+        .navigationTitle("Translation")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { configuredProviders = PhoneKeychainStore.configuredProviders() }
+    }
+
+    @ViewBuilder
+    private var translatorSection: some View {
+        let provider = settings.model.provider
+        let hasKey = configuredProviders.contains(provider)
+        let onDevice = PhoneDictationCleanup.foundationModelsAvailability()
+        Section {
+            Picker("Translator", selection: model.binding(\.translation.model)) {
+                ForEach(TranslationCloudModel.allCases) { Text($0.displayName).tag($0) }
+            }
+            .onChange(of: settings.model.provider) { _, _ in keyDraft = "" }
+            if hasKey {
+                Label("\(provider.displayName) key saved", systemImage: "key.fill")
+                    .font(.footnote)
+                    .foregroundStyle(keyboardTint)
+            } else {
+                HStack {
+                    SecureField(provider.keyPlaceholder, text: $keyDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("Save") {
+                        PhoneKeychainStore.saveAPIKey(
+                            keyDraft, for: provider,
+                            synchronizable: PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
+                        )
+                        keyDraft = ""
+                        configuredProviders = PhoneKeychainStore.configuredProviders()
+                    }
+                    .disabled(keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                Label(
+                    settings.onDeviceFallback && onDevice.available
+                        ? "No \(provider.displayName) key yet: translations run on this iPhone until one is saved."
+                        : "No \(provider.displayName) key yet: 中 can't translate until one is saved.",
+                    systemImage: "exclamationmark.triangle"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+            }
+            Toggle("Translate on this iPhone as a fallback", isOn: model.binding(\.translation.onDeviceFallback))
+            if settings.onDeviceFallback {
+                LabeledContent("Apple Intelligence", value: onDevice.label)
+                    .font(.footnote)
+            }
+        } header: {
+            Text("Translator")
+        } footer: {
+            Text("Only the message's text goes to \(provider.displayName), with your own API key (plus any names and terms below that it mentions): never audio, and nothing else in the field. Without a key or a connection, Apple Intelligence translates on this iPhone instead and the bar says On-device (it's more literal with idioms). With the fallback off, your English stays as it is.")
+        }
+    }
+
+    private var glossarySection: some View {
+        Section {
+            ForEach(settings.glossary) { entry in
+                LabeledContent(entry.english, value: entry.chinese.isEmpty ? "Kept as written" : entry.chinese)
+            }
+            .onDelete { offsets in
+                let ids = Set(offsets.compactMap { settings.glossary.indices.contains($0) ? settings.glossary[$0].id : nil })
+                model.update { $0.translation.glossary.removeAll { ids.contains($0.id) } }
+            }
+            if settings.glossary.count < TranslationGlossaryEntry.maxEntries {
+                HStack {
+                    TextField("Name or term (Lily, Grandma)", text: $newEnglish)
+                        .textInputAutocapitalization(.words)
+                        .autocorrectionDisabled()
+                    TextField("Chinese (optional)", text: $newChinese)
+                        .autocorrectionDisabled()
+                    Button("Add", action: addGlossaryEntry)
+                        .disabled(newEnglish.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        } header: {
+            Text("Names & family terms")
+        } footer: {
+            Text("Keeps names and family words the same every time. Leave Chinese empty to keep a name as written, so Lily stays Lily; or give one, so Grandma is always 奶奶.")
+        }
+    }
+
+    private func addGlossaryEntry() {
+        guard let entry = TranslationGlossaryEntry(english: newEnglish, chinese: newChinese).cleaned else { return }
+        model.update { prefs in
+            prefs.translation.glossary.removeAll { $0.english.caseInsensitiveCompare(entry.english) == .orderedSame }
+            prefs.translation.glossary.append(entry)
+        }
+        newEnglish = ""
+        newChinese = ""
     }
 }
 #endif

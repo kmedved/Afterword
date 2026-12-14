@@ -129,6 +129,11 @@ final class KeyboardViewController: UIInputViewController {
         // The typing model's loads and releases (memory and times, never typed text) go to the
         // diagnostics log beside the speech model's.
         host.setTypingModelLog { KeyboardDiagnostics.log.info($0) }
+        // The 中 key (Settings › Keyboard › Translation): the BYOK cloud model from the shared
+        // Keychain, then Apple Foundation Models. Its log lines name engines and times, never text.
+        let translator = KeyboardTranslator()
+        translator.log = { KeyboardDiagnostics.log.info($0) }
+        host.translator = translator
         #if AFTERWORD_OWNER_BUILD
         host.onDictationOutcome = { record in KeyboardTrainingCapture.shared?.keepOutcome(record) }
         #endif
@@ -787,7 +792,8 @@ final class KeyboardViewController: UIInputViewController {
             let traits = KeyboardFieldTraits(textDocumentProxy)
             captureStart = (traits, localJobDocument)
             #if AFTERWORD_OWNER_BUILD
-            KeyboardTrainingHooks.skipsCurrentDictation = false
+            // A hold on 中 turns this dictation into Mandarin: nothing to learn from.
+            KeyboardTrainingHooks.skipsCurrentDictation = model.translatesNextDictation
             #endif
             if !local.begin(
                 style: model.style,

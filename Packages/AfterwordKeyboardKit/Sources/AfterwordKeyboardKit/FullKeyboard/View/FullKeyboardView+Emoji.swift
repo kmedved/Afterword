@@ -58,6 +58,7 @@ extension FullKeyboardView {
 
     func openEmojiPanel() {
         guard emojiPanel == nil, !showsRecording else { return }
+        endTranslationCompose()
         let started = CACurrentMediaTime()
         guard let library = loadEmojiLibrary() else { return }
         engine.commitHangulComposition()
