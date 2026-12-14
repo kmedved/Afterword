@@ -41,7 +41,7 @@ enum TranslationSourcePlan: Equatable {
 enum TranslationComposeReason: Equatable {
     /// Several lines: hosts show only some of a multi-line draft around the cursor.
     case multiLine
-    /// Longer than `KeyboardTranslationEdit.maxInPlaceCharacters`: past what hosts reliably show.
+    /// At least `KeyboardTranslationEdit.maxInPlaceCharacters`: maybe past what the host shows.
     case long
     /// The field showed less than the whole draft when it was replaced (found out and undone).
     case partial
@@ -75,9 +75,11 @@ struct TranslationApplied: Equatable {
 /// `deleteBackward` and `insertText`, so the host's undo and autocorrect see a normal edit.
 @MainActor
 enum KeyboardTranslationEdit {
-    /// Hosts reliably show a few hundred characters either side of the cursor; a longer draft
-    /// goes to the compose bar rather than risk replacing only the part shown.
-    static let maxInPlaceCharacters = 600
+    /// Hosts report a window of about 300 characters before the cursor (Messages and a native
+    /// editor, iOS 27.2 simulator, CBT-16), so a draft showing this much or more may be longer
+    /// than what shows: it goes to the compose bar (where selecting it and tapping 中 translates
+    /// exactly the selection) rather than risk replacing only the part shown.
+    static let maxInPlaceCharacters = 280
 
     static func plan(_ snapshot: TranslationFieldSnapshot) -> TranslationSourcePlan {
         // Any selection is the source, even only spaces (then there's nothing to translate):
@@ -86,7 +88,7 @@ enum KeyboardTranslationEdit {
         let draft = snapshot.before + snapshot.after
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .empty }
         if draft.contains(where: \.isNewline) { return .compose(.multiLine) }
-        if draft.count > maxInPlaceCharacters { return .compose(.long) }
+        if draft.count >= maxInPlaceCharacters { return .compose(.long) }
         return .draft(draft)
     }
 

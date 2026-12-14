@@ -310,147 +310,11 @@ extension FullKeyboardView {
             beginTranslationCompose(reason: nil)
         case .compose(let reason):
             beginTranslationCompose(reason: reason)
-        case .selection(let text):
+        case .selection(let text), .draft(let text):
             runTranslation(text) { [weak self] outcome in
                 self?.finishTapTranslation(outcome, english: text, plan: plan, snapshot: snapshot)
             }
-        case .draft(let text):
-            runDraftTranslation(text, plan: plan, snapshot: snapshot)
         }
-    }
-
-    /// A draft's translation, with the check for hidden text running while it's on its way: a
-    /// field that shows only part of the draft (its sentence, its paragraph, or a window of a
-    /// long one) sends it to the compose bar untouched.
-    private func runDraftTranslation(_ text: String, plan: TranslationSourcePlan, snapshot: TranslationFieldSnapshot) {
-        guard let translator = translation.translator else {
-            return finishTapTranslation(.failed(cloud: "no_translator", onDevice: nil), english: text, plan: plan, snapshot: snapshot)
-        }
-        translation.generation += 1
-        let generation = translation.generation
-        let settings = translation.settings
-        setTranslationBusy(true)
-        let translating = Task { @MainActor in await translator.translate(text, settings: settings) }
-        translation.task = Task { @MainActor [weak self] in
-            let probe = await self?.probeWholeDraft(snapshot) ?? .uncertain
-            guard let self, self.translation.generation == generation else { return translating.cancel() }
-            if probe == .hidden {
-                // The English stays as it was; the compose bar translates without touching it.
-                translating.cancel()
-                self.translation.generation += 1
-                self.translation.task = nil
-                self.setTranslationBusy(false)
-                self.beginTranslationCompose(reason: .partial)
-                return
-            }
-            let result = await translating.value
-            guard self.translation.generation == generation else { return }
-            self.translation.task = nil
-            self.setTranslationBusy(false)
-            self.finishTapTranslation(result, english: text, plan: plan, snapshot: snapshot)
-        }
-    }
-
-    enum DraftProbe: Equatable {
-        /// The field holds exactly the draft it showed.
-        case whole
-        /// It holds more before or after the draft than it showed.
-        case hidden
-        /// The field didn't answer the cursor's moves (or changed meanwhile): nothing is known,
-        /// and the guarded replace goes ahead as it would without the check.
-        case uncertain
-    }
-
-    /// How long a cursor move may take to show in what the field reports.
-    static let probeMoveTimeout: Duration = .milliseconds(500)
-    /// How long the check waits to be sure a one-character step at the draft's edge changed
-    /// nothing (the field's own edge: a host ignores a move past it).
-    static let probeEdgeTimeout: Duration = .milliseconds(300)
-
-    /// Whether the field holds only the draft it shows. A host reports a window of the text
-    /// around the cursor (its sentence, its paragraph, a few hundred characters), and the
-    /// keyboard's copy of it can't tell what lies beyond. So the cursor goes to each end of the
-    /// draft (always a move within the text, which the host reports back) and tries one character
-    /// further: at the field's edge the host ignores it and nothing changes; with hidden text
-    /// there, the cursor moves into it and the report changes. Every move is confirmed before the
-    /// next, so the cursor goes back exactly where it was.
-    func probeWholeDraft(_ snapshot: TranslationFieldSnapshot) async -> DraftProbe {
-        let field = routedTarget.document
-        guard TranslationFieldSnapshot(field) == snapshot else { return .uncertain }
-        let draft = snapshot.before + snapshot.after
-        let beforeUnits = snapshot.before.utf16.count
-        let afterUnits = snapshot.after.utf16.count
-        let head = String(draft.prefix(24))
-        let tail = String(draft.suffix(24))
-
-        // 1. To the start of what the field shows.
-        var atStart = snapshot
-        if beforeUnits > 0 {
-            guard let shown = await moveCursor(-beforeUnits, until: { $0.after.hasPrefix(head) }) else {
-                return await relocateCursor(to: snapshot)
-            }
-            atStart = shown
-        }
-        if !atStart.before.isEmpty {
-            _ = await moveCursor(beforeUnits, until: { $0 == snapshot })
-            return .hidden
-        }
-        // 2. One character further: only hidden text lets the cursor move.
-        if await moveCursor(-1, until: { $0 != atStart }, timeout: Self.probeEdgeTimeout) != nil {
-            _ = await moveCursor(beforeUnits + 1, until: { $0 == snapshot })
-            return .hidden
-        }
-        if Task.isCancelled { return .uncertain }
-        // 3. To the end of what the field shows.
-        guard let atEnd = await moveCursor(draft.utf16.count, until: { $0.before.hasSuffix(tail) }) else {
-            return await relocateCursor(to: snapshot)
-        }
-        if !atEnd.after.isEmpty {
-            _ = await moveCursor(-afterUnits, until: { $0 == snapshot })
-            return .hidden
-        }
-        // 4. One character further.
-        if await moveCursor(1, until: { $0 != atEnd }, timeout: Self.probeEdgeTimeout) != nil {
-            _ = await moveCursor(-(afterUnits + 1), until: { $0 == snapshot })
-            return .hidden
-        }
-        if Task.isCancelled { return .uncertain }
-        // 5. Back where the cursor was.
-        if afterUnits > 0, await moveCursor(-afterUnits, until: { $0 == snapshot }) == nil {
-            return await relocateCursor(to: snapshot)
-        }
-        return .whole
-    }
-
-    /// Moves the cursor by `offset` UTF-16 units and waits until the field's report satisfies
-    /// `done`; nil if it never does within `timeout` (or the keyboard went away).
-    private func moveCursor(
-        _ offset: Int,
-        until done: (TranslationFieldSnapshot) -> Bool,
-        timeout: Duration = FullKeyboardView.probeMoveTimeout
-    ) async -> TranslationFieldSnapshot? {
-        guard !Task.isCancelled else { return nil }
-        let field = routedTarget.document
-        if offset != 0 { field.adjustTextPosition(byCharacterOffset: offset) }
-        let clock = ContinuousClock()
-        let deadline = clock.now + timeout
-        while true {
-            let shown = TranslationFieldSnapshot(field)
-            if done(shown) { return shown }
-            if clock.now >= deadline || Task.isCancelled { return nil }
-            try? await Task.sleep(for: .milliseconds(15))
-        }
-    }
-
-    /// A move the field didn't confirm: where the field shows the draft whole, the cursor goes
-    /// back to where it was from where it is now; the check is then inconclusive.
-    private func relocateCursor(to snapshot: TranslationFieldSnapshot) async -> DraftProbe {
-        let field = routedTarget.document
-        let shown = TranslationFieldSnapshot(field)
-        if shown.before + shown.after == snapshot.before + snapshot.after, shown != snapshot {
-            _ = await moveCursor(snapshot.before.utf16.count - shown.before.utf16.count, until: { $0 == snapshot })
-        }
-        return .uncertain
     }
 
     /// Runs `text` through the translator, with the busy state, and hands the outcome on unless
@@ -747,8 +611,8 @@ extension FullKeyboardView {
 
     static func composeMessage(_ reason: TranslationComposeReason?) -> String {
         switch reason {
-        case .multiLine: String(localized: "Several lines: type the part to translate, or select it and tap 中")
-        case .long, .partial: String(localized: "Long message: type the part to translate, or select it and tap 中")
+        case .multiLine: String(localized: "Several lines: select them and tap 中, or type the part to translate here")
+        case .long, .partial: String(localized: "Long message: select it and tap 中, or type the part to translate here")
         case nil: String(localized: "Type in English, then tap Translate")
         }
     }

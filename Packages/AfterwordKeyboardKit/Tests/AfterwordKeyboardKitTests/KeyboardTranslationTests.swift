@@ -84,6 +84,8 @@ private final class Field: KeyboardTextTarget {
 private final class StubTranslator: KeyboardTranslating {
     var outcome: (String) -> TranslationOutcome
     var readBackText: String?
+    /// How long a translation takes (zero: at once).
+    var delay: Duration = .zero
     private(set) var asked: [String] = []
 
     init(_ outcome: @escaping (String) -> TranslationOutcome) {
@@ -96,6 +98,7 @@ private final class StubTranslator: KeyboardTranslating {
 
     func translate(_ text: String, settings: KeyboardTranslationSettings) async -> TranslationOutcome {
         asked.append(text)
+        if delay > .zero { try? await Task.sleep(for: delay) }
         return outcome(text)
     }
 
@@ -137,6 +140,14 @@ struct TranslationPlanTests {
         #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: "Hi\nthere", after: "", document: UUID())) == .compose(.multiLine))
         let long = String(repeating: "word ", count: 130)
         #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: long, after: "", document: UUID())) == .compose(.long))
+    }
+
+    @Test("A draft showing 280 characters or more may be a window of a longer one: compose bar; shorter goes in place")
+    func windowLimit() {
+        let window = String(repeating: "a", count: 280)
+        #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: window, after: "", document: UUID())) == .compose(.long))
+        let shorter = String(repeating: "a", count: 279)
+        #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: shorter, after: "", document: UUID())) == .draft(shorter))
     }
 }
 
@@ -428,18 +439,21 @@ struct TranslateKeyTests {
         #expect(field.cursor == 1)
     }
 
-    @Test("The keyboard going away during the check leaves the text untouched")
-    func hideDuringCheck() async {
+    @Test("The keyboard going away while the translation is on its way leaves the text untouched")
+    func hideDuringTranslation() async {
         let field = Field("Running late, save me a seat")
         let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
-        keyboard.translation.translator = StubTranslator(chinese: "我晚点到，帮我占个座")
+        let translator = StubTranslator(chinese: "我晚点到，帮我占个座")
+        translator.delay = .milliseconds(300)
+        keyboard.translation.translator = translator
         keyboard.translation.settingsOverride = enabled
         keyboard.syncTranslationSettings()
         keyboard.translateKeyTapped()
-        try? await Task.sleep(for: .milliseconds(100))
+        try? await Task.sleep(for: .milliseconds(50))
         keyboard.translationKeyboardWillDisappear()
-        try? await Task.sleep(for: .milliseconds(1_200))
+        try? await Task.sleep(for: .milliseconds(600))
         #expect(field.text == "Running late, save me a seat")
+        #expect(!keyboard.translation.isBusy)
     }
 
     @Test("After an Insert offer, Undo takes back only the Chinese: the English already in the field stays once")
