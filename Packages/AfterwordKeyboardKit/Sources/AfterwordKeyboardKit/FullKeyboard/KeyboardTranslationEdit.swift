@@ -118,39 +118,87 @@ enum KeyboardTranslationEdit {
                 document: snapshot.document, after: target.documentContextAfterInput ?? "", cursorBack: 0, engine: engine
             ))
         case .draft(let draft):
-            let afterUnits = snapshot.after.utf16.count
-            if afterUnits > 0 {
-                target.adjustTextPosition(byCharacterOffset: afterUnits)
-                let moved = TranslationFieldSnapshot(target)
-                guard moved.after.isEmpty, moved.before == draft else {
-                    // The cursor didn't land at the draft's end: put it back, change nothing.
-                    target.adjustTextPosition(byCharacterOffset: -afterUnits)
-                    return .partial
-                }
-            }
-            for _ in 0..<draft.count { target.deleteBackward() }
-            // Whatever is still before the cursor, or anywhere in the field (a host that shows
-            // only the cursor's paragraph), is draft the field didn't show: the English goes back
-            // exactly as it was, cursor and all.
-            guard (target.documentContextBeforeInput ?? "").isEmpty, !target.hasText else {
-                target.insertText(draft)
-                if afterUnits > 0 { target.adjustTextPosition(byCharacterOffset: -afterUnits) }
+            switch beginDraftReplace(draft, snapshot: snapshot, target: target) {
+            case .deleted(let pending):
+                return finishDraftReplace(pending, translation: translation, engine: engine, target: target)
+            case .fieldChanged:
+                return .fieldChanged
+            case .partial:
                 return .partial
             }
-            target.insertText(translation)
-            // A field that refuses the Chinese is left empty: the English goes back.
-            guard !translation.isEmpty, target.hasText else {
-                target.insertText(draft)
-                if afterUnits > 0 { target.adjustTextPosition(byCharacterOffset: -afterUnits) }
-                return .rejected
-            }
-            return .applied(TranslationApplied(
-                kind: .draft, original: draft, translation: translation, trailing: "",
-                document: snapshot.document, after: "", cursorBack: afterUnits, engine: engine
-            ))
         case .empty, .compose:
             return .fieldChanged
         }
+    }
+
+    /// A draft deleted for its translation, kept to put the English back exactly.
+    struct PendingDraft: Equatable {
+        let draft: String
+        /// UTF-16 units after the cursor when it was read (where the cursor goes back).
+        let afterUnits: Int
+        let document: UUID?
+    }
+
+    enum DraftDeletion: Equatable {
+        case deleted(PendingDraft)
+        case fieldChanged
+        case partial
+    }
+
+    /// The first half of replacing a draft: only if the field still shows `snapshot`, the
+    /// cursor goes to the draft's end and the draft is deleted. Anything still showing then is
+    /// draft the field didn't show, and the English goes straight back.
+    static func beginDraftReplace(_ draft: String, snapshot: TranslationFieldSnapshot, target: KeyboardTextTarget) -> DraftDeletion {
+        guard TranslationFieldSnapshot(target) == snapshot else { return .fieldChanged }
+        let afterUnits = snapshot.after.utf16.count
+        if afterUnits > 0 {
+            target.adjustTextPosition(byCharacterOffset: afterUnits)
+            let moved = TranslationFieldSnapshot(target)
+            guard moved.after.isEmpty, moved.before == draft else {
+                // The cursor didn't land at the draft's end: put it back, change nothing.
+                target.adjustTextPosition(byCharacterOffset: -afterUnits)
+                return .partial
+            }
+        }
+        for _ in 0..<draft.count { target.deleteBackward() }
+        let pending = PendingDraft(draft: draft, afterUnits: afterUnits, document: snapshot.document)
+        guard fieldLooksEmpty(target) else {
+            restoreDraft(pending, target: target)
+            return .partial
+        }
+        return .deleted(pending)
+    }
+
+    /// The second half, once the field has had its say: text still before the cursor or
+    /// anywhere in the field (a host that showed only a paragraph or a window of the draft) puts
+    /// the English back; otherwise the Chinese goes in, and a field that refuses it gets the
+    /// English back too.
+    static func finishDraftReplace(
+        _ pending: PendingDraft, translation: String, engine: TranslationEngine, target: KeyboardTextTarget
+    ) -> ApplyResult {
+        guard fieldLooksEmpty(target) else {
+            restoreDraft(pending, target: target)
+            return .partial
+        }
+        target.insertText(translation)
+        guard !translation.isEmpty, target.hasText else {
+            restoreDraft(pending, target: target)
+            return .rejected
+        }
+        return .applied(TranslationApplied(
+            kind: .draft, original: pending.draft, translation: translation, trailing: "",
+            document: pending.document, after: "", cursorBack: pending.afterUnits, engine: engine
+        ))
+    }
+
+    /// The English back exactly as it was, cursor and all.
+    static func restoreDraft(_ pending: PendingDraft, target: KeyboardTextTarget) {
+        target.insertText(pending.draft)
+        if pending.afterUnits > 0 { target.adjustTextPosition(byCharacterOffset: -pending.afterUnits) }
+    }
+
+    static func fieldLooksEmpty(_ target: KeyboardTextTarget) -> Bool {
+        (target.documentContextBeforeInput ?? "").isEmpty && (target.documentContextAfterInput ?? "").isEmpty && !target.hasText
     }
 
     /// Puts `translation` in place of a dictation the keys just typed (`inserted`, between

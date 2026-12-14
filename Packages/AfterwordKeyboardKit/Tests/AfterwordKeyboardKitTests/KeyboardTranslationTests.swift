@@ -250,7 +250,8 @@ struct TranslateKeyTests {
         let (keyboard, buffer) = keyboard("Running 10 min late, save me a seat!", translator: translator)
         #expect(keyboard.showsTranslateKey)
         keyboard.translateKeyTapped()
-        await waitUntil { buffer.text != "Running 10 min late, save me a seat!" }
+        // The draft goes, the field reports in, then the Chinese goes in.
+        await waitUntil { buffer.text == "我晚到10分钟，帮我占个座！" }
         #expect(buffer.text == "我晚到10分钟，帮我占个座！")
         #expect(translator.asked == ["Running 10 min late, save me a seat!"])
         #expect(keyboard.translationStripState?.onDevice == false)
@@ -345,8 +346,8 @@ struct TranslateKeyTests {
         #expect(keyboard.translationNotice != nil)
     }
 
-    @Test("A field showing only the cursor's paragraph: the probe finds the rest, nothing is replaced, the compose bar opens")
-    func probeFindsHiddenParagraph() async {
+    @Test("A field showing only the cursor's paragraph: the rest shows up after the delete, the English goes back, the compose bar opens")
+    func hiddenParagraphRestored() async {
         let field = Field("Hi\nYes")
         field.paragraphOnly = true
         let translator = StubTranslator(chinese: "是的")
@@ -362,8 +363,8 @@ struct TranslateKeyTests {
         #expect(field.cursor == field.text.count)
     }
 
-    @Test("A field showing a window of a long draft: the probe finds the rest and nothing is replaced")
-    func probeFindsHiddenWindow() async {
+    @Test("A field showing a window of a long draft: the English goes back whole and the compose bar opens")
+    func hiddenWindowRestored() async {
         let draft = String(repeating: "Lots of words here. ", count: 20)
         let field = Field(draft)
         field.visibleBefore = 300
@@ -377,8 +378,8 @@ struct TranslateKeyTests {
         #expect(field.text == draft)
     }
 
-    @Test("A whole draft, cursor mid-text, passes the probe and is replaced; the cursor comes back on Undo")
-    func probePassesWholeDraft() async {
+    @Test("A whole draft, cursor mid-text, is replaced; the cursor comes back on Undo")
+    func wholeDraftReplaced() async {
         let field = Field("Running late, save me a seat", cursor: 12)
         let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
         keyboard.translation.translator = StubTranslator(chinese: "我晚点到，帮我占个座")
@@ -390,6 +391,23 @@ struct TranslateKeyTests {
         keyboard.undoTranslation()
         #expect(field.text == "Running late, save me a seat")
         #expect(field.cursor == 12)
+    }
+
+    @Test("The keyboard going away while the field reports in puts the English back at once, cursor and all")
+    func hideDuringReplace() async {
+        let field = Field("Running late, save me a seat", cursor: 12)
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
+        keyboard.translation.translator = StubTranslator(chinese: "我晚点到，帮我占个座")
+        keyboard.translation.settingsOverride = enabled
+        keyboard.syncTranslationSettings()
+        keyboard.translateKeyTapped()
+        await waitUntil { field.text.isEmpty }
+        #expect(keyboard.translation.pendingDraft != nil)
+        keyboard.translationKeyboardWillDisappear()
+        #expect(field.text == "Running late, save me a seat")
+        #expect(field.cursor == 12)
+        try? await Task.sleep(for: .milliseconds(400))
+        #expect(field.text == "Running late, save me a seat")
     }
 
     @Test("After an Insert offer, Undo takes back only the Chinese: the English already in the field stays once")
