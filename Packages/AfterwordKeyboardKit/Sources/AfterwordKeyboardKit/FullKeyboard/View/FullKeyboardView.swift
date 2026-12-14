@@ -599,11 +599,14 @@ final class FullKeyboardView: UIView {
             refreshReturnKey()
             return
         }
-        // The compose bar likewise, unless the keyboard moved to another field.
+        // The compose bar likewise. Moved to another field (or this one turned literal), the bar
+        // closes and the field change is handled as any other, its logging check included.
         if routedTarget.isComposing {
             translationTextDidChange()
-            refreshReturnKey()
-            return
+            if routedTarget.isComposing {
+                refreshReturnKey()
+                return
+            }
         }
         // A field change (or the host's own edit) ends a range whose text no longer holds,
         // and clears any Afterword still waiting on its words.

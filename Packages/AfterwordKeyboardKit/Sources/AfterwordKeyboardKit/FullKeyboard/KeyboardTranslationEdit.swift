@@ -80,9 +80,9 @@ enum KeyboardTranslationEdit {
     static let maxInPlaceCharacters = 600
 
     static func plan(_ snapshot: TranslationFieldSnapshot) -> TranslationSourcePlan {
-        if let selected = snapshot.selected, !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .selection(selected)
-        }
+        // Any selection is the source, even only spaces (then there's nothing to translate):
+        // the draft around a selection is never read as the whole field.
+        if let selected = snapshot.selected { return .selection(selected) }
         let draft = snapshot.before + snapshot.after
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .empty }
         if draft.contains(where: \.isNewline) { return .compose(.multiLine) }
@@ -96,6 +96,8 @@ enum KeyboardTranslationEdit {
         case fieldChanged
         /// The field held more than it showed: the English was put back as it was.
         case partial
+        /// The field took the deletion but not the Chinese: the English was put back.
+        case rejected
     }
 
     /// Puts `translation` in place of what `plan` read from `snapshot`, only if the field still
@@ -127,14 +129,21 @@ enum KeyboardTranslationEdit {
                 }
             }
             for _ in 0..<draft.count { target.deleteBackward() }
-            // Whatever is still before the cursor is draft the field didn't show: the English
-            // goes back exactly as it was, cursor and all.
-            guard (target.documentContextBeforeInput ?? "").isEmpty else {
+            // Whatever is still before the cursor, or anywhere in the field (a host that shows
+            // only the cursor's paragraph), is draft the field didn't show: the English goes back
+            // exactly as it was, cursor and all.
+            guard (target.documentContextBeforeInput ?? "").isEmpty, !target.hasText else {
                 target.insertText(draft)
                 if afterUnits > 0 { target.adjustTextPosition(byCharacterOffset: -afterUnits) }
                 return .partial
             }
             target.insertText(translation)
+            // A field that refuses the Chinese is left empty: the English goes back.
+            guard !translation.isEmpty, target.hasText else {
+                target.insertText(draft)
+                if afterUnits > 0 { target.adjustTextPosition(byCharacterOffset: -afterUnits) }
+                return .rejected
+            }
             return .applied(TranslationApplied(
                 kind: .draft, original: draft, translation: translation, trailing: "",
                 document: snapshot.document, after: "", cursorBack: afterUnits, engine: engine

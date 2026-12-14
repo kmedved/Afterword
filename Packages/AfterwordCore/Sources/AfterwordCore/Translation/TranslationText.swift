@@ -38,7 +38,8 @@ public enum TranslationPromptBuilder {
         - Use Chinese punctuation.
         - If the message is already in Chinese, return it unchanged.
         """
-        let glossary = settings.cleanedGlossary
+        // Only the names and terms this message mentions go with it, never the whole list.
+        let glossary = settings.cleanedGlossary.filter { mentions($0.english, in: text) }
         let renderings = glossary.filter { !$0.chinese.isEmpty }
         let kept = glossary.filter { $0.chinese.isEmpty }
         if !renderings.isEmpty {
@@ -66,6 +67,18 @@ public enum TranslationPromptBuilder {
         The message to translate is between <message> tags.
         """
         return Prompt(system: system, user: wrap(chinese))
+    }
+
+    /// Whether `text` mentions `term` as a whole word or phrase, in any capitalization.
+    static func mentions(_ term: String, in text: String) -> Bool {
+        var searchRange = text.startIndex..<text.endIndex
+        while let found = text.range(of: term, options: [.caseInsensitive, .diacriticInsensitive], range: searchRange) {
+            let startsWord = found.lowerBound == text.startIndex || !text[text.index(before: found.lowerBound)].isLetter
+            let endsWord = found.upperBound == text.endIndex || !text[found.upperBound].isLetter
+            if startsWord && endsWord { return true }
+            searchRange = found.upperBound..<text.endIndex
+        }
+        return false
     }
 
     static func wrap(_ text: String) -> String {

@@ -1074,7 +1074,7 @@ private struct KeyboardTranslationSettingsView: View {
         } header: {
             Text("Translator")
         } footer: {
-            Text("Only the message's text goes to \(provider.displayName), with your own API key: never audio, and nothing else in the field. Without a key or a connection, Apple Intelligence translates on this iPhone instead and the bar says On-device (it's more literal with idioms). With the fallback off, your English stays as it is.")
+            Text("Only the message's text goes to \(provider.displayName), with your own API key (plus any names and terms below that it mentions): never audio, and nothing else in the field. Without a key or a connection, Apple Intelligence translates on this iPhone instead and the bar says On-device (it's more literal with idioms). With the fallback off, your English stays as it is.")
         }
     }
 

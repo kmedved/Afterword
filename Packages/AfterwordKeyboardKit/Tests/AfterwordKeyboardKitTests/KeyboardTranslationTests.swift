@@ -14,6 +14,10 @@ private final class Field: KeyboardTextTarget {
     var visibleBefore: Int?
     var contentType: UITextContentType?
     var document: UUID? = UUID()
+    /// Shows only the cursor's paragraph before it, as some hosts do.
+    var paragraphOnly = false
+    /// Takes deletions but refuses anything that isn't ASCII.
+    var rejectsNonASCII = false
 
     init(_ text: String, cursor: Int? = nil, selection: Range<Int>? = nil) {
         self.text = text
@@ -25,7 +29,8 @@ private final class Field: KeyboardTextTarget {
 
     var documentContextBeforeInput: String? {
         let start = selection?.lowerBound ?? cursor
-        let before = String(text[..<index(start)])
+        var before = String(text[..<index(start)])
+        if paragraphOnly, let newline = before.lastIndex(of: "\n") { before = String(before[before.index(after: newline)...]) }
         guard let visibleBefore else { return before }
         return String(before.suffix(visibleBefore))
     }
@@ -42,6 +47,7 @@ private final class Field: KeyboardTextTarget {
     var documentIdentifier: UUID? { document }
 
     func insertText(_ inserted: String) {
+        if rejectsNonASCII, !inserted.allSatisfy(\.isASCII) { return }
         if let selection {
             text.replaceSubrange(index(selection.lowerBound)..<index(selection.upperBound), with: inserted)
             cursor = selection.lowerBound + inserted.count
@@ -182,6 +188,33 @@ struct TranslationEditTests {
         #expect(field.text == "Tell Grandma hi")
     }
 
+    @Test("A selection of only spaces is the source (nothing to translate), never the draft around it")
+    func whitespaceSelection() {
+        let snapshot = TranslationFieldSnapshot(before: "Hello", after: "", selected: " ", document: UUID())
+        #expect(KeyboardTranslationEdit.plan(snapshot) == .selection(" "))
+    }
+
+    @Test("A host showing only the cursor's paragraph can't get half a message translated")
+    func paragraphOnlyHost() {
+        let field = Field("Line one\nLine two")
+        field.paragraphOnly = true
+        let snapshot = TranslationFieldSnapshot(field)
+        #expect(snapshot.before == "Line two")
+        let result = KeyboardTranslationEdit.apply("第二行", plan: KeyboardTranslationEdit.plan(snapshot), snapshot: snapshot, engine: .cloud(.sonnet55), target: field)
+        #expect(result == .partial)
+        #expect(field.text == "Line one\nLine two")
+    }
+
+    @Test("A field that refuses Chinese gets its English back")
+    func rejectingField() {
+        let field = Field("On my way")
+        field.rejectsNonASCII = true
+        let snapshot = TranslationFieldSnapshot(field)
+        let result = KeyboardTranslationEdit.apply("在路上了", plan: .draft("On my way"), snapshot: snapshot, engine: .cloud(.sonnet55), target: field)
+        #expect(result == .rejected)
+        #expect(field.text == "On my way")
+    }
+
     @Test("Undo refuses once the field moved on or is another field")
     func undoGuards() {
         let field = Field("On my way")
@@ -294,6 +327,38 @@ struct TranslateKeyTests {
         #expect(buffer.text == "Hi!\nSee youLet me know when you're home safe")
     }
 
+    @Test("Insert never types over a selection made while the translation was on its way")
+    func insertRefusesSelection() async {
+        let field = Field("On my way")
+        let translator = StubTranslator(chinese: "在路上了")
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
+        keyboard.translation.translator = translator
+        keyboard.translation.settingsOverride = enabled
+        keyboard.syncTranslationSettings()
+        keyboard.translateKeyTapped()
+        field.insertText("!")
+        field.selection = 0..<2
+        await waitUntil { keyboard.translationNotice != nil }
+        #expect(keyboard.translationNotice?.button == "Insert")
+        keyboard.performTranslationNoticeAction()
+        #expect(field.text == "On my way!")
+        #expect(keyboard.translationNotice != nil)
+    }
+
+    @Test("Moving to another field closes the compose bar")
+    func composeClosesOnFieldSwitch() {
+        let field = Field("")
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
+        keyboard.translation.translator = StubTranslator(chinese: "嗨")
+        keyboard.translation.settingsOverride = enabled
+        keyboard.syncTranslationSettings()
+        keyboard.translateKeyTapped()
+        #expect(keyboard.routedTarget.isComposing)
+        field.document = UUID()
+        keyboard.textDidChange()
+        #expect(!keyboard.routedTarget.isComposing)
+    }
+
     @Test("Chinese already in the field isn't sent")
     func alreadyChinese() async {
         let translator = StubTranslator { _ in .alreadyChinese }
@@ -349,6 +414,55 @@ struct TranslateHoldTests {
         try? await Task.sleep(for: .milliseconds(30))
         #expect(translator.asked.isEmpty)
         #expect(buffer.text == "Plain English dictation.")
+    }
+
+    @Test("A hold that couldn't start a dictation lapses on release: the next plain dictation stays English")
+    func blockedHoldLapses() async {
+        let translator = StubTranslator(chinese: "不该翻译")
+        let (host, buffer, model) = host(translator: translator)
+        host.keyboard.translateKeyHeld()
+        // Short of memory: nothing records, the phase stays idle, the strip says why.
+        model.dictationBlock = .memory
+        host.keyboard.translateKeyReleased()
+        #expect(!model.translatesNextDictation)
+        model.dismissDictationBlock()
+        host.keyboard.dictateKeyHeld()
+        host.insertDictation("Plain English.")
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(translator.asked.isEmpty)
+        #expect(buffer.text == "Plain English.")
+    }
+
+    @Test("Typing after the dictation turns the translation into an offer, never a replacement by position")
+    func typedAfterDictation() async {
+        let translator = StubTranslator(chinese: "是的")
+        let (host, buffer, model) = host(translator: translator)
+        host.keyboard.translateKeyHeld()
+        model.stagePhase = .recording
+        host.keyboard.syncTranslationHold()
+        host.insertDictation("Yes")
+        buffer.insertText(" Yes")
+        host.keyboard.translationDidEdit()
+        await waitUntil { host.keyboard.translationNotice != nil }
+        #expect(buffer.text == "Yes Yes")
+        #expect(host.keyboard.translationNotice?.button == "Insert")
+    }
+
+    @Test("Retry after a failed hold translates that dictation again, not the whole field")
+    func holdRetryScope() async {
+        var failing = true
+        let translator = StubTranslator { _ in failing ? .failed(cloud: "timeout", onDevice: "timeout") : .translated("在路上了", engine: .cloud(.sonnet55), milliseconds: 5) }
+        let (host, buffer, model) = host("Private earlier text.", translator: translator)
+        host.keyboard.translateKeyHeld()
+        model.stagePhase = .recording
+        host.keyboard.syncTranslationHold()
+        host.insertDictation("On my way")
+        await waitUntil { host.keyboard.translationNotice != nil }
+        failing = false
+        host.keyboard.performTranslationNoticeAction()
+        await waitUntil { buffer.text.hasSuffix("在路上了") }
+        #expect(translator.asked == ["On my way", "On my way"])
+        #expect(buffer.text == "Private earlier text. 在路上了")
     }
 
     @Test("The normal Dictate key never translates")

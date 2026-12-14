@@ -37,11 +37,17 @@ struct TranslationPromptTests {
             TranslationGlossaryEntry(english: " Lily "),
             TranslationGlossaryEntry(english: "lily", chinese: "莉莉"),
             TranslationGlossaryEntry(english: "   "),
+            TranslationGlossaryEntry(english: "Uncle Wei", chinese: "伟叔"),
+            TranslationGlossaryEntry(english: "Leo"),
         ]
         let prompt = TranslationPromptBuilder.build(text: "Tell Grandma Lily says hi", settings: settings)
         #expect(prompt.system.contains("Grandma → 奶奶"))
         #expect(prompt.system.contains("Keep these names exactly as written, never in Chinese characters: Lily."))
         #expect(!prompt.system.contains("莉莉"))
+        // Only what this message mentions is sent: not Uncle Wei, and not "Leo" inside "Leonard".
+        #expect(!prompt.system.contains("Uncle Wei") && !prompt.system.contains("伟叔"))
+        #expect(!TranslationPromptBuilder.build(text: "Leonard says hi", settings: settings).system.contains("Leo"))
+        #expect(!TranslationPromptBuilder.build(text: "Good morning", settings: settings).system.contains("Grandma"))
     }
 
     @Test("A message that tries to give orders is still only text inside the tags")

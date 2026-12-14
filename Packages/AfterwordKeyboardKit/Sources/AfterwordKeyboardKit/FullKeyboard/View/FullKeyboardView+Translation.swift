@@ -42,10 +42,24 @@ final class KeyboardTranslationState {
     enum NoticeAction: Equatable {
         case none
         case retry
+        /// A hold's translation failed: Retry translates that dictation again, nothing else.
+        case retryDictation(DictationSpan)
         case openApp
         /// The translation came back after the field changed: Insert types it at the cursor.
         case insert(english: String, chinese: String, engine: TranslationEngine)
     }
+
+    /// A dictation as it went in: its text, the field's text either side, and the field.
+    struct DictationSpan: Equatable {
+        let inserted: String
+        let before: String
+        let after: String
+        let document: UUID?
+    }
+
+    /// Counts the keys' own edits in the field, so a hold's translation coming back after more
+    /// typing never replaces text by where it happens to sit.
+    var keyEdits = 0
 
     /// The dictation a hold on 中 started, for the field it started in. It translates only the
     /// next dictation that goes in there, and lapses once that dictation ends without one.
@@ -77,7 +91,7 @@ extension FullKeyboardView {
     static let translationResultDuration: TimeInterval = 15
     static let translationNoticeDuration: TimeInterval = 8
     /// A hold whose dictation never ended (the keyboard went away) lapses after this.
-    static let translationHoldLifetime: TimeInterval = 120
+    static let translationHoldLifetime: TimeInterval = 30
 
     // MARK: - Settings and visibility
 
@@ -97,7 +111,9 @@ extension FullKeyboardView {
 
     /// Literal fields (passwords, logins, email, URLs, search, number pads, codes) never offer 中.
     var fieldBlocksTranslation: Bool {
-        KeyboardFieldPolicy.blocksTextCleanup(KeyboardFieldTraits(target: routedTarget.document))
+        let field = routedTarget.document
+        // An ASCII-only field can't take the Chinese.
+        return KeyboardFieldPolicy.blocksTextCleanup(KeyboardFieldTraits(target: field)) || field.keyboardType == .asciiCapable
     }
 
     /// Whether 中 shows: on in Settings, in a field that allows it, with the strip showing.
@@ -187,12 +203,18 @@ extension FullKeyboardView {
     func performTranslationNoticeAction() {
         keyFeedback()
         let action = translation.noticeAction
+        if case .insert = action, routedTarget.document.selectedText?.isEmpty == false {
+            // Insert would type over a selection made meanwhile: it waits for a plain cursor.
+            return showTranslationStatus(String(localized: "Tap where it goes first"), clearAfter: 2)
+        }
         hideTranslationNotice()
         switch action {
         case .none:
             break
         case .retry:
             translateKeyTapped()
+        case .retryDictation(let span):
+            translateDictation(span)
         case .openApp:
             model.onOpenURL?(KeyboardLaunchRequest.home.url)
         case .insert(let english, let chinese, let engine):
@@ -252,13 +274,15 @@ extension FullKeyboardView {
         if let applied = translation.applied, !KeyboardTranslationEdit.canUndo(applied, target: routedTarget.document) {
             hideTranslationResult()
         }
-        if routedTarget.isComposing, routedTarget.document.documentIdentifier != translation.composeDocument {
+        if routedTarget.isComposing,
+           routedTarget.document.documentIdentifier != translation.composeDocument || fieldBlocksTranslation {
             endTranslationCompose()
         }
     }
 
     /// The keys typed or deleted: a finished translation's Undo and its notices step aside.
     func translationDidEdit() {
+        translation.keyEdits &+= 1
         hideTranslationResult()
         if case .insert = translation.noticeAction {} else { hideTranslationNotice() }
     }
@@ -330,6 +354,8 @@ extension FullKeyboardView {
         guard case .translated(let chinese, let engine, _) = outcome else {
             return showTranslationProblem(outcome, kept: String(localized: "kept your English"))
         }
+        // The field turned literal meanwhile (a host can change its traits in place).
+        guard !fieldBlocksTranslation else { return }
         switch KeyboardTranslationEdit.apply(chinese, plan: plan, snapshot: snapshot, engine: engine, target: routedTarget.document) {
         case .applied(let applied):
             didApplyTranslation(applied, tipEligible: true)
@@ -343,6 +369,11 @@ extension FullKeyboardView {
             // The field held more than it showed: the English is back as it was; the compose
             // bar translates it without touching the draft.
             beginTranslationCompose(reason: .partial)
+        case .rejected:
+            showTranslationNotice(
+                KeyboardStripNotice(title: String(localized: "This field doesn't take Chinese"), detail: String(localized: "Your English is back as it was"), button: "", dismissible: true),
+                action: .none
+            )
         }
     }
 
@@ -376,7 +407,7 @@ extension FullKeyboardView {
         }
     }
 
-    private func showTranslationProblem(_ outcome: TranslationOutcome, kept: String) {
+    private func showTranslationProblem(_ outcome: TranslationOutcome, kept: String, retry: KeyboardTranslationState.NoticeAction = .retry) {
         switch outcome {
         case .translated:
             return
@@ -390,12 +421,13 @@ extension FullKeyboardView {
                 action: .none
             )
         case .failed(let cloud, let onDevice):
-            let (detail, action) = Self.failureDetail(cloud: cloud, onDevice: onDevice)
+            var (detail, action) = Self.failureDetail(cloud: cloud, onDevice: onDevice)
+            if action == .retry { action = retry }
             showTranslationNotice(
                 KeyboardStripNotice(
                     title: String(localized: "Couldn't translate · ") + kept,
                     detail: detail,
-                    button: action == .openApp ? String(localized: "Open Afterword") : String(localized: "Retry"),
+                    button: action == .openApp ? String(localized: "Open Afterword") : (action == .none ? "" : String(localized: "Retry")),
                     dismissible: true
                 ),
                 action: action
@@ -457,6 +489,17 @@ extension FullKeyboardView {
     }
 
     func translateKeyReleased() {
+        // A hold that started no dictation (short of memory, blocked) lapses as the finger lifts,
+        // so the next plain dictation stays English.
+        if var pending = translation.pendingHold {
+            switch model.stagePhase {
+            case .starting, .recording, .transcribing:
+                pending.sawDictation = true
+                translation.pendingHold = pending
+            case .idle, .failed:
+                if !pending.sawDictation { translation.pendingHold = nil }
+            }
+        }
         dictateKeyReleased(from: "translate_release")
         setNeedsLayout()
     }
@@ -473,7 +516,8 @@ extension FullKeyboardView {
                 translation.pendingHold = pending
             }
         case .idle, .failed:
-            if pending.sawDictation || Date().timeIntervalSince(pending.armedAt) > Self.translationHoldLifetime {
+            if pending.sawDictation || model.dictationBlock != nil
+                || Date().timeIntervalSince(pending.armedAt) > Self.translationHoldLifetime {
                 translation.pendingHold = nil
             }
         }
@@ -486,17 +530,27 @@ extension FullKeyboardView {
         guard let pending = translation.pendingHold else { return }
         translation.pendingHold = nil
         let document = routedTarget.document.documentIdentifier
-        guard pending.document == document, translation.settings.enabled, !fieldBlocksTranslation else { return }
+        guard pending.document == document else { return }
         hideUndo()
-        let english = inserted.trimmingCharacters(in: .whitespacesAndNewlines)
+        translateDictation(KeyboardTranslationState.DictationSpan(inserted: inserted, before: before, after: after, document: document))
+    }
+
+    /// Translates a dictation where it went in (`span`); its Retry does the same, never more.
+    private func translateDictation(_ span: KeyboardTranslationState.DictationSpan) {
+        guard translation.settings.enabled, !fieldBlocksTranslation, !translation.isBusy else { return }
+        let english = span.inserted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !english.isEmpty else { return }
+        let edits = translation.keyEdits
         runTranslation(english) { [weak self] outcome in
             guard let self else { return }
             guard case .translated(let chinese, let engine, _) = outcome else {
-                return self.showTranslationProblem(outcome, kept: String(localized: "kept what you said"))
+                return self.showTranslationProblem(outcome, kept: String(localized: "kept what you said"), retry: .retryDictation(span))
             }
-            if let applied = KeyboardTranslationEdit.applyToDictation(
-                chinese, inserted: inserted, before: before, after: after, document: document, engine: engine, target: self.routedTarget.document
+            guard !self.fieldBlocksTranslation else { return }
+            // Typed meanwhile: the same words could now sit before the cursor by chance.
+            if self.translation.keyEdits == edits, let applied = KeyboardTranslationEdit.applyToDictation(
+                chinese, inserted: span.inserted, before: span.before, after: span.after, document: span.document,
+                engine: engine, target: self.routedTarget.document
             ) {
                 self.didApplyTranslation(applied, tipEligible: false)
             } else {
@@ -569,6 +623,7 @@ extension FullKeyboardView {
         guard let text = routedTarget.compose, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !translation.isBusy else { return }
         keyFeedback()
         guard model.hasFullAccess else { return showFullAccessHint() }
+        guard !fieldBlocksTranslation else { return endTranslationCompose() }
         runTranslation(text) { [weak self] outcome in
             guard let self, self.routedTarget.compose == text else { return }
             switch outcome {
@@ -592,6 +647,11 @@ extension FullKeyboardView {
     private func insertComposeResult() {
         guard let result = translation.composeResult else { return }
         keyFeedback()
+        // Never typed over a selection in the field.
+        guard routedTarget.document.selectedText?.isEmpty ?? true else {
+            translation.previewRow?.message = String(localized: "Tap where it goes first")
+            return
+        }
         endTranslationCompose()
         insertTranslationAtCursor(result.chinese, english: result.english, engine: result.engine, kind: .compose)
     }
