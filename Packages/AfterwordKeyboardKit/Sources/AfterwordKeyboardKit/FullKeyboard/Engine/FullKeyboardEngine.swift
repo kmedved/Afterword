@@ -936,6 +936,8 @@ final class FullKeyboardEngine {
                 autocorrect.decoderTaps = currentTokenTaps
                 _ = finishWord(ending: "")
             }
+            // Afterword: what the field holds as Return goes in (Training Capture ends a stretch).
+            typingLog?.edit("return")
             insert("\n", source: nil)
         case .layerSwitch:
             layerSwitchEnded(touch, at: point)
@@ -1180,6 +1182,7 @@ final class FullKeyboardEngine {
             }
             return false
         }
+        #if !AFTERWORD_DISTRIBUTION
         if let handFix = autocorrect.takeHandFix() {
             typingLog?.edit("autocorrect_handfix", [
                 TypingLogField("deleted", .string(handFix.corrected)),
@@ -1188,6 +1191,7 @@ final class FullKeyboardEngine {
                 TypingLogField("src", .string("retype")),
             ])
         }
+        #endif
         if !sureOnly, let finished = finishedWord, before == finished.before + token,
            let taps = finished.taps, let space = finished.space, field.takesWords, target.autocorrectionType != .no,
            let merged = autocorrect.merge(

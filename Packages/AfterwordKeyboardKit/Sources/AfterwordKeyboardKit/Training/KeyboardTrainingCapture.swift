@@ -134,12 +134,26 @@ final class TypingTrainingFilter {
             default: return nil
             }
         }
+        if op == "autocorrect" {
+            // A retroactive repair names the word before in `revised` ([from, to]); the word just
+            // finished is `from` → `to`, often unchanged. Each word that changed is one record.
+            var pairs: [(String, String, String?)] = []
+            if case .array(let revised) = values["revised"], revised.count == 2,
+               case .string(let wrong) = revised[0], case .string(let right) = revised[1], wrong != right {
+                pairs.append((wrong, right, "retroactive"))
+            }
+            if let from = string("from"), let to = string("to"), from != to,
+               !pairs.contains(where: { $0.0 == from && $0.1 == to }) {
+                pairs.append((from, to, nil))
+            }
+            for (from, to, source) in pairs {
+                keepCorrection(op, from: from, to: to, source: source, values: values, layout: layout, segment: segment)
+            }
+            return
+        }
         let from: String?
         let to: String?
         switch op {
-        case "autocorrect":
-            from = string("from")
-            to = string("to")
         case "autocorrect_undo", "autocorrect_handfix":
             from = string("deleted")
             to = string("inserted")
@@ -152,13 +166,36 @@ final class TypingTrainingFilter {
         default:
             return
         }
-        guard let from, let to, !from.isEmpty, !to.isEmpty else { return }
+        guard let from, let to else { return }
+        keepCorrection(op, from: from, to: to, source: nil, values: values, layout: layout, segment: segment)
+    }
+
+    private func keepCorrection(
+        _ op: String, from: String, to: String, source: String?,
+        values: [String: TypingLogValue], layout: String?, segment: String?
+    ) {
+        guard !from.isEmpty, !to.isEmpty else { return }
+        func string(_ key: String) -> String? {
+            if case .string(let value) = values[key] { return value }
+            return nil
+        }
+        func bool(_ key: String) -> Bool? {
+            if case .bool(let value) = values[key] { return value }
+            return nil
+        }
+        func number(_ key: String) -> Double? {
+            switch values[key] {
+            case .number(let value, _): return value.isFinite ? Self.round2(value) : nil
+            case .int(let value): return Double(value)
+            default: return nil
+            }
+        }
         var record = makeRecord(kind: "correction", layout: layout, segment: segment)
         record.op = op
         record.from = from
         record.to = to
         record.original = string("original")
-        record.source = string("src") ?? string("revertedVia")
+        record.source = source ?? string("src") ?? string("revertedVia")
         record.textReplacement = bool("textReplacement")
         record.split = bool("split")
         record.lenDiff = number("lenDiff").map { Int($0) }
@@ -183,7 +220,7 @@ final class TypingTrainingFilter {
             if recent.count > 16 { recent.removeFirst(recent.count - 16) }
         case "autocorrect_undo", "autocorrect_handfix":
             // Undone or erased: no longer one to confirm.
-            if let index = pending.lastIndex(where: { $0.to == from }) { pending.remove(at: index) }
+            if let index = pending.lastIndex(where: { Self.normalized($0.to) == Self.normalized(from) }) { pending.remove(at: index) }
         default:
             break
         }
@@ -204,11 +241,17 @@ final class TypingTrainingFilter {
         record.op = "retyped"
         record.from = erased
         record.to = word
-        if let index = recent.lastIndex(where: { $0.to == erased }) {
+        // Whether the erased autocorrection still stands is read from the field when it's left
+        // (its undo or hand fix, logged next, takes it off `pending`).
+        if let index = recent.lastIndex(where: { Self.normalized($0.to) == Self.normalized(erased) }) {
             record.original = recent[index].from
-            if let pendingIndex = pending.lastIndex(where: { $0.to == erased }) { pending.remove(at: pendingIndex) }
         }
         keep(record)
+    }
+
+    /// The keys moved to another field: a word being erased here isn't retyped there.
+    func fieldWillChange() {
+        erased = nil
     }
 
     /// The field was sent, left or hidden, last reading `text`: each autocorrection made in it
@@ -241,8 +284,8 @@ final class TypingTrainingFilter {
     /// How often `word` appears in the field as a whole word (no letter or digit on either
     /// side), ignoring case.
     static func occurrences(of word: String, in text: TrainingFieldText) -> Int {
-        let haystack = ((text.before ?? "") + (text.selected ?? "") + (text.after ?? "")).lowercased()
-        let needle = word.lowercased()
+        let haystack = normalized((text.before ?? "") + (text.selected ?? "") + (text.after ?? ""))
+        let needle = normalized(word)
         guard !needle.isEmpty else { return 0 }
         var count = 0
         var searchStart = haystack.startIndex
@@ -258,6 +301,18 @@ final class TypingTrainingFilter {
 
     private static func isWordCharacter(_ character: Character) -> Bool {
         character.isLetter || character.isNumber
+    }
+
+    /// Lowercased, with smart quotes and apostrophes made plain: the keys write "don’t" for an
+    /// autocorrection logged as "don't".
+    static func normalized(_ text: String) -> String {
+        String(text.lowercased().map { character -> Character in
+            switch character {
+            case "\u{2018}", "\u{2019}", "\u{02BC}": "'"
+            case "\u{201C}", "\u{201D}": "\""
+            default: character
+            }
+        })
     }
 
     private static func round2(_ value: CGFloat) -> Double { round2(Double(value)) }
@@ -276,6 +331,8 @@ final class TypingKeystrokeRecorder {
         var document: String?
     }
 
+    /// Events that start a stretch when none is under way.
+    static let startingKinds: Set<String> = ["touch", "edit", "word_decision", "ui"]
     static let idleSeconds: TimeInterval = 30
     static let maxEvents = 1_500
     static let maxSeconds: TimeInterval = 180
@@ -333,7 +390,11 @@ final class TypingKeystrokeRecorder {
         let kind = fields["kind"]?.string
         if kind == "layout" { layoutEvent = fields }
         if kind == "geometry" { geometryEvent = fields }
-        if current == nil { begin(at: time, with: kind) }
+        if current == nil {
+            // Only typing starts a stretch: a field shown, or its strip filling in, doesn't.
+            guard let kind, Self.startingKinds.contains(kind) else { return }
+            begin(at: time, with: kind)
+        }
         fields["dt"] = .number(((time - (current?.uptime ?? time)) * 1_000).rounded())
         if kind == "word_decision", let before = fieldText().before {
             fields["ctx"] = .string(String(before.suffix(Self.snapshotLimit)))
@@ -341,13 +402,18 @@ final class TypingKeystrokeRecorder {
         current?.events.append(.object(fields))
         current?.lastUptime = time
         guard kind == "edit" || kind == "word_decision" else { return }
-        let inserted = fields["inserted"]?.string ?? ""
-        if kind == "edit", fields["op"]?.string == "insert", inserted.contains("\n") || inserted.contains("\r") {
-            // Return: the field as it read just before is what was sent (the app may clear it).
-            finish("return", refresh: false)
+        if kind == "edit", fields["op"]?.string == "return" {
+            // Logged as Return goes in: the field now is what was sent (the app may clear it next).
+            finish("return", refresh: true)
             onLeft?(lastSeen)
             return
         }
+        lastSeen = fieldText()
+    }
+
+    /// The keys' own edit just went into the field: what it reads now is what they left (some
+    /// edits are logged before they're made). Nothing is added to the stretch.
+    func ownEditApplied() {
         lastSeen = fieldText()
     }
 

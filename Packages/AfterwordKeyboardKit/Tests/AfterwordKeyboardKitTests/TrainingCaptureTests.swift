@@ -201,8 +201,55 @@ struct TypingTrainingFilterTests {
         #expect(retypes.count == 1)
         #expect(retypes.first?.from == "subpart" && retypes.first?.to == "subpar" && retypes.first?.original == "subparr")
         // Retyped, so not still in the field when it was left.
-        filter.fieldLeft(text: TrainingFieldText(before: "it is subpart", after: ""))
+        filter.fieldLeft(text: TrainingFieldText(before: "it is subpar", after: ""))
         #expect(!kept().contains { $0.op == "autocorrect_kept" })
+        // A word being erased in one field isn't retyped in the next.
+        filter.willErase(word: "cat")
+        filter.fieldWillChange()
+        filter.didFinish(word: "dog", layout: nil, segment: nil)
+        #expect(kept().filter { $0.op == "retyped" }.count == 1)
+    }
+
+    @Test("A retroactive repair keeps the word it changed, and its undo takes that one off")
+    func retroactive() {
+        var text = TrainingFieldText(before: "your welcome", after: "")
+        var kept: [TrainingTypingRecord] = []
+        let filter = TypingTrainingFilter { kept.append($0) }
+        filter.fieldText = { text }
+        filter.edit("autocorrect", [
+            TypingLogField("from", .string("welcome")), TypingLogField("to", .string("welcome")),
+            TypingLogField("revised", .strings(["your", "you're"])),
+        ], layout: nil)
+        #expect(kept.map { "\($0.from ?? "")>\($0.to ?? "") \($0.source ?? "")" } == ["your>you're retroactive"])
+        text = TrainingFieldText(before: "you’re welcome ", after: "")
+        filter.fieldLeft(text: text)
+        #expect(kept.last?.op == "autocorrect_kept" && kept.last?.to == "you're")
+        // Undone: not confirmed.
+        filter.edit("autocorrect", [
+            TypingLogField("from", .string("ok")), TypingLogField("to", .string("ok")),
+            TypingLogField("revised", .strings(["your", "you're"])),
+        ], layout: nil)
+        filter.edit("autocorrect_undo", [TypingLogField("deleted", .string("you're")), TypingLogField("inserted", .string("your"))], layout: nil)
+        filter.fieldLeft(text: TrainingFieldText(before: "you’re welcome your ok ", after: ""))
+        #expect(kept.filter { $0.op == "autocorrect_kept" }.count == 1)
+    }
+
+    @Test("Two autocorrections to one word: erasing the second for a third word leaves the first kept")
+    func secondOfTwo() {
+        var text = TrainingFieldText(before: "teh", after: "")
+        var kept: [TrainingTypingRecord] = []
+        let filter = TypingTrainingFilter { kept.append($0) }
+        filter.fieldText = { text }
+        filter.edit("autocorrect", [TypingLogField("from", .string("teh")), TypingLogField("to", .string("the"))], layout: nil)
+        text = TrainingFieldText(before: "the cat and teh", after: "")
+        filter.edit("autocorrect", [TypingLogField("from", .string("teh")), TypingLogField("to", .string("the"))], layout: nil)
+        filter.willErase(word: "the")
+        filter.didFinish(word: "tea", layout: nil, segment: nil)
+        filter.edit("autocorrect_handfix", [
+            TypingLogField("deleted", .string("the")), TypingLogField("inserted", .string("tea")), TypingLogField("original", .string("teh")),
+        ], layout: nil)
+        filter.fieldLeft(text: TrainingFieldText(before: "the cat and tea ", after: ""))
+        #expect(kept.filter { $0.op == "autocorrect_kept" }.count == 1)
     }
 
     @Test("Autocorrections still in the field when it is left are confirmed kept; undone ones are not")
@@ -225,6 +272,8 @@ struct TypingTrainingFilterTests {
         filter.fieldLeft(text: TrainingFieldText(before: "go to it", after: ""))
         #expect(kept.filter { $0.op == "autocorrect_kept" }.count == 1)
         #expect(TypingTrainingFilter.occurrences(of: "the", in: TrainingFieldText(before: "The theme, the", after: " other")) == 2)
+        // The keys write a curly apostrophe for a contraction logged with a straight one.
+        #expect(TypingTrainingFilter.occurrences(of: "don't", in: TrainingFieldText(before: "i don’t know", after: "")) == 1)
     }
 }
 
@@ -267,20 +316,22 @@ struct TypingKeystrokeRecorderTests {
         clock.text = TrainingFieldText(before: "Re: ", after: "")
         type(recorder, clock, "hi")
         recorder.record(["kind": "word_decision", "typed": "hi", "src": "space"])
-        // Return goes in, then the app clears the field to send it.
+        // Return is logged as it goes in; then the app clears the field to send it.
+        recorder.record(["kind": "edit", "op": "return"])
         clock.text = TrainingFieldText(before: "", after: "")
-        recorder.record(["kind": "edit", "op": "insert", "inserted": "\n", "src": "key"])
+        recorder.fieldTextDidChange()
         let record = try #require(kept().first)
         #expect(kept().count == 1)
         #expect(record.endedBy == "return")
-        #expect(record.start?.before == "")
+        #expect(record.start?.before == "Re: ")
         #expect(record.end?.before == "Re: hi")
         #expect(left().last??.before == "Re: hi")
         #expect(record.field?["keyboardType"] == .number(0) && record.document == "DOC")
         #expect(record.events.first?["kind"]?.string == "layout")
         #expect(record.events.filter { $0["kind"]?.string == "touch" }.count == 2)
         #expect(record.events.first(where: { $0["kind"]?.string == "word_decision" })?["ctx"]?.string == "Re: hi")
-        #expect(record.events.last?["dt"]?.number == 240)
+        // The stretch began at the first tap (the key map alone starts none), 120 ms before Return.
+        #expect(record.events.last?["op"]?.string == "return" && record.events.last?["dt"]?.number == 120)
         #expect(record.build == KeyboardTrainingHooks.build)
     }
 
@@ -301,6 +352,19 @@ struct TypingKeystrokeRecorderTests {
         recorder.end("hide")
         #expect(kept().last?.endedBy == "hide")
         #expect(left().count == 2)
+    }
+
+    @Test("Showing a field, its key map or its strip starts no stretch; the first tap does")
+    func onlyTypingStarts() {
+        let (recorder, clock, kept, _) = recorder()
+        recorder.record(["kind": "layout", "width": 402])
+        recorder.record(["kind": "suggestions", "items": []])
+        recorder.end("hide")
+        #expect(kept().isEmpty)
+        type(recorder, clock, "a")
+        recorder.end("hide")
+        #expect(kept().count == 1)
+        #expect(kept().first?.events.map { $0["kind"]?.string } == ["layout", "touch", "edit"])
     }
 
     @Test("Changes the app makes to the field are noted in the stretch; the keys' own are not repeated")

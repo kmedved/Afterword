@@ -39,6 +39,7 @@ final class TypingCaptureEndToEndTests: XCTestCase {
 
     override func tearDown() async throws {
         KeyboardTrainingHooks.keyboardWillHide()
+        TypingLogger.shared.keystrokes?.uptime = { ProcessInfo.processInfo.systemUptime }
         KeyboardTrainingHooks.isTypingCaptureOn = { false }
         KeyboardTrainingHooks.keepTyping = nil
         KeyboardTrainingHooks.keepKeystrokes = nil
@@ -90,6 +91,44 @@ final class TypingCaptureEndToEndTests: XCTestCase {
         let corrections = typing.filter { $0.kind == "correction" }
         XCTAssertEqual(corrections.map { "\($0.op ?? "") \($0.from ?? "")>\($0.to ?? "")" },
                        ["autocorrect teh>the", "autocorrect_kept teh>the"])
+    }
+
+    func testReturnEndsTheStretchWithTheTextAsSentAndConfirmsItsAutocorrection() throws {
+        try type("hi teh")
+        try tap(.returnKey)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(buffer.text, "hi the\n")
+        let stretch = try XCTUnwrap(keystrokes.last)
+        XCTAssertEqual(stretch.endedBy, "return")
+        XCTAssertEqual(stretch.end?.before, "hi the")
+        XCTAssertTrue(corrections.contains("autocorrect_kept teh>the"), "\(corrections)")
+    }
+
+    func testAContractionKeptWithItsCurlyApostropheIsConfirmedKept() throws {
+        try type("i dont ")
+        XCTAssertEqual(buffer.text, "i don\u{2019}t ")
+        KeyboardTrainingHooks.keyboardWillHide()
+        XCTAssertTrue(corrections.contains("autocorrect_kept dont>don't"), "\(corrections)")
+    }
+
+    func testAFieldLeftRightAfterABackspaceEndsWithTheTextAsLeft() throws {
+        try type("cat")
+        try tap(.delete)
+        host.keyboard.engine.typingLog = nil
+        host.prepareForField()
+        XCTAssertEqual(keystrokes.last?.endedBy, "field")
+        XCTAssertEqual(keystrokes.last?.end?.before, "ca")
+    }
+
+    func testAWordAfterALongPauseNamesTheNewStretch() throws {
+        try type("hello ")
+        TypingLogger.shared.keystrokes?.uptime = { ProcessInfo.processInfo.systemUptime + 100 }
+        try type("there ")
+        KeyboardTrainingHooks.keyboardWillHide()
+        XCTAssertEqual(keystrokes.map(\.endedBy), ["idle", "hide"])
+        let there = try XCTUnwrap(typing.first { $0.typed == "there" })
+        XCTAssertEqual(there.segment, keystrokes.last?.id)
+        XCTAssertTrue(keystrokes.last?.events.contains { $0["typed"]?.string == "there" } == true)
     }
 
     private func eraseLastWordAndSpace() throws {

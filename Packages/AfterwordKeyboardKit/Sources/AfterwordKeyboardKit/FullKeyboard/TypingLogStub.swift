@@ -175,13 +175,14 @@ final class TypingLogger {
     }
 
     func edit(_ op: String, _ fields: [TypingLogField] = []) {
-        #if !AFTERWORD_DISTRIBUTION
-        training?.edit(op, fields, layout: lastLayoutKey, segment: keystrokes?.segmentID)
-        #endif
         guard isRecording else { return }
         var event: [String: Any] = ["kind": "edit", "op": op]
         for f in fields { event[f.key] = f.value.jsonObject }
+        // The recorder first: an event can start a new stretch, which the record then names.
         emit(event, flushNow: op == "autocorrect" || op == "autocorrect_undo")
+        #if !AFTERWORD_DISTRIBUTION
+        training?.edit(op, fields, layout: lastLayoutKey, segment: keystrokes?.segmentID)
+        #endif
     }
 
     func ui(_ action: String, _ fields: [TypingLogField] = []) {
@@ -215,14 +216,17 @@ final class TypingLogger {
         source: String,
         typingLMState: String
     ) {
-        #if !AFTERWORD_DISTRIBUTION
-        training?.wordDecision(
-            typed: typed, previous: previous, taps: taps, decision: decision, replacement: replacement,
-            source: source, typingLMState: typingLMState, layout: lastLayoutKey,
-            strip: lastStrip, segment: keystrokes?.segmentID
-        )
-        #endif
         guard isRecording else { return }
+        defer {
+            // After the event is in its stretch (it can start one), so the record names it.
+            #if !AFTERWORD_DISTRIBUTION
+            training?.wordDecision(
+                typed: typed, previous: previous, taps: taps, decision: decision, replacement: replacement,
+                source: source, typingLMState: typingLMState, layout: lastLayoutKey,
+                strip: lastStrip, segment: keystrokes?.segmentID
+            )
+            #endif
+        }
         var event: [String: Any] = [
             "kind": "word_decision",
             "typed": typed,
@@ -290,11 +294,12 @@ final class TypingLogger {
 extension TypingLogger {
     /// An event for Training Capture only (the diagnostics files keep their own).
     func trainingEdit(_ op: String, _ fields: [TypingLogField]) {
+        if keystrokes != nil {
+            var event: [String: Any] = ["kind": "edit", "op": op]
+            for f in fields { event[f.key] = f.value.jsonObject }
+            keystrokes?.record(event)
+        }
         training?.edit(op, fields, layout: lastLayoutKey, segment: keystrokes?.segmentID)
-        guard keystrokes != nil else { return }
-        var event: [String: Any] = ["kind": "edit", "op": op]
-        for f in fields { event[f.key] = f.value.jsonObject }
-        keystrokes?.record(event)
     }
 
 }
@@ -352,6 +357,13 @@ extension TypingLogger {
         #endif
     }
 
+    /// The keys' own edit just went into the field (`FullKeyboardEngine.withOwnEdit`).
+    func ownEditApplied() {
+        #if !AFTERWORD_DISTRIBUTION
+        keystrokes?.ownEditApplied()
+        #endif
+    }
+
     /// The keyboard is going away: the stretch of keystrokes under way ends (`hide`).
     func keyboardWillHide() {
         #if !AFTERWORD_DISTRIBUTION
@@ -379,6 +391,7 @@ extension TypingLogger {
             }
             if newField {
                 recorder.end("field")
+                filter.fieldWillChange()
             }
             if let target {
                 let reader = { [weak target] in Self.fieldText(of: target) }

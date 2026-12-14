@@ -663,26 +663,67 @@ public final class TrainingStore: @unchecked Sendable {
         var generation: Int
     }
 
-    /// Drops the lines `doomed` picks (and unreadable ones), keeping the rest byte for byte.
+    /// Drops the lines `doomed` picks (and unreadable or torn ones), keeping the rest byte for
+    /// byte. Streams the file a chunk at a time, and rewrites it (through a temporary file, then
+    /// a rename) only when something goes: the keyboard sweeps too, under a tight memory limit.
     private func removeStampedLines(in url: URL, doomed: (LineStamp) -> Bool) -> Int {
-        guard let data = try? Data(contentsOf: url) else { return 0 }
-        var kept = Data()
+        let decoder = JSONDecoder()
+        func keeps(_ line: Data) -> Bool {
+            guard let stamp = try? decoder.decode(LineStamp.self, from: line) else { return false }
+            return !doomed(stamp)
+        }
         var removed = 0
-        for line in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
-            if let stamp = try? JSONDecoder().decode(LineStamp.self, from: Data(line)), !doomed(stamp) {
-                kept.append(contentsOf: line)
-                kept.append(0x0A)
-            } else {
-                removed += 1
+        guard forEachLine(in: url, { line, _ in if !keeps(line) { removed += 1 } }), removed > 0 else { return 0 }
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).sweep")
+        try? fileManager.removeItem(at: temporary)
+        guard fileManager.createFile(atPath: temporary.path, contents: nil),
+              let handle = try? FileHandle(forWritingTo: temporary) else { return 0 }
+        protect(temporary)
+        var kept = 0
+        var failed = false
+        _ = forEachLine(in: url) { line, _ in
+            guard !failed, keeps(line) else { return }
+            do {
+                try handle.write(contentsOf: line)
+                try handle.write(contentsOf: Data([0x0A]))
+                kept += 1
+            } catch {
+                failed = true
             }
         }
-        guard removed > 0 else { return 0 }
-        if kept.isEmpty {
+        try? handle.close()
+        guard !failed else {
+            try? fileManager.removeItem(at: temporary)
+            return 0
+        }
+        if kept == 0 {
+            try? fileManager.removeItem(at: temporary)
             try? fileManager.removeItem(at: url)
-        } else {
-            _ = write(kept, to: url)
+        } else if rename(temporary.path, url.path) != 0 {
+            try? fileManager.removeItem(at: temporary)
+            return 0
         }
         return removed
+    }
+
+    /// Calls `body` with each line of `url` (without its newline; `terminated` false for a torn
+    /// last line), reading 256 KB at a time. False when the file can't be read.
+    @discardableResult
+    private func forEachLine(in url: URL, _ body: (Data, _ terminated: Bool) -> Void) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        var buffer = Data()
+        while let chunk = try? handle.read(upToCount: 256 * 1_024), !chunk.isEmpty {
+            buffer.append(chunk)
+            var start = buffer.startIndex
+            while let newline = buffer[start...].firstIndex(of: 0x0A) {
+                if newline > start { body(Data(buffer[start..<newline]), true) }
+                start = buffer.index(after: newline)
+            }
+            buffer = Data(buffer[start...])
+        }
+        if !buffer.isEmpty { body(buffer, false) }
+        return true
     }
 
     private func removeAudio(in day: URL, ids: (String) -> Bool) -> Int {
@@ -754,9 +795,15 @@ public final class TrainingStore: @unchecked Sendable {
         return lines.compactMap { $0.isEmpty ? nil : try? decoder.decode(T.self, from: Data($0)) }
     }
 
+    /// Newlines in `url`, counted a chunk at a time (a day of keystrokes can be large).
     private func lineCount(_ url: URL) -> Int {
-        guard let data = try? Data(contentsOf: url) else { return 0 }
-        return data.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return 0 }
+        defer { try? handle.close() }
+        var count = 0
+        while let chunk = try? handle.read(upToCount: 256 * 1_024), !chunk.isEmpty {
+            count += chunk.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
+        }
+        return count
     }
 
     private func encodeLines<T: Encodable>(_ values: [T]) -> Data? {

@@ -329,12 +329,16 @@ public enum TrainingJSONValue: Codable, Equatable, Sendable {
     public init(any value: Any?) {
         switch value {
         case nil, is NSNull: self = .null
+        case let value as String: self = .string(value)
+        // Swift numbers and bools bridge to NSNumber too; only a CFBoolean is a bool, so
+        // `JSONSerialization`'s 0 and 1 stay numbers.
+        case let value as NSNumber where CFGetTypeID(value) == CFBooleanGetTypeID(): self = .bool(value.boolValue)
+        case let value as NSNumber: self = .number(value.doubleValue)
         case let value as Bool: self = .bool(value)
         case let value as Int: self = .number(Double(value))
         case let value as Double: self = .number(value)
         case let value as Float: self = .number(Double(value))
         case let value as CGFloat: self = .number(Double(value))
-        case let value as String: self = .string(value)
         case let value as [Any]: self = .array(value.map { TrainingJSONValue(any: $0) })
         case let value as [String: Any]: self = .object(value.mapValues { TrainingJSONValue(any: $0) })
         default: self = .null

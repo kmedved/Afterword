@@ -429,6 +429,29 @@ struct TrainingKeystrokeStoreTests {
         #expect(value["z"] == .null)
         let data = try JSONEncoder().encode(value)
         #expect(try JSONDecoder().decode(TrainingJSONValue.self, from: data) == value)
+        let parsed = try JSONSerialization.jsonObject(with: Data(#"{"zero":0,"one":1,"yes":true}"#.utf8))
+        let fromJSON = TrainingJSONValue(any: parsed)
+        #expect(fromJSON["zero"] == .number(0) && fromJSON["one"] == .number(1) && fromJSON["yes"] == .bool(true))
+    }
+
+    @Test("A sweep with nothing to expire leaves the keystrokes file as it was; a torn line goes")
+    func sweepStreams() throws {
+        let (store, root) = enrolledStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(store.appendKeystrokes([stretch("A", at: now.timeIntervalSince1970 - 60), stretch("B", at: now.timeIntervalSince1970 - 30)]))
+        let file = root.appendingPathComponent("\(TrainingCapture.dayFolderName(for: now))/\(TrainingStore.keystrokesFileName)")
+        let before = try Data(contentsOf: file)
+        store.sweep(now: now)
+        #expect(try Data(contentsOf: file) == before)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(#"{"schema":"afterword.training.keystrokes","capturedAt":"#.utf8))
+        try handle.close()
+        store.sweep(now: now)
+        #expect(try Data(contentsOf: file) == before)
+        #expect(store.liveKeystrokes(now: now).map(\.id) == ["A", "B"])
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path).filter { $0.hasSuffix(".sweep") }
+        #expect(leftovers.isEmpty)
     }
 }
 
