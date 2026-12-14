@@ -612,6 +612,7 @@ extension FullKeyboardView {
     static func composeMessage(_ reason: TranslationComposeReason?) -> String {
         switch reason {
         case .multiLine: String(localized: "Several lines: select them and tap 中, or type the part to translate here")
+        case .severalSentences: String(localized: "Several sentences: select one at a time and tap 中, or type the message here")
         case .long, .partial: String(localized: "Long message: select it and tap 中, or type the part to translate here")
         case nil: String(localized: "Type in English, then tap Translate")
         }

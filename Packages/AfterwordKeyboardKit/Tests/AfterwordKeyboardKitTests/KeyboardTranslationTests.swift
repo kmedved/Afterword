@@ -202,6 +202,19 @@ struct TranslationEditTests {
         #expect(field.text == "Tell Grandma hi")
     }
 
+    @Test("A selection of several sentences or lines is never typed over: compose bar (hosts can report it with parts missing)")
+    func severalSentenceSelection() {
+        let three = "I'm running late tonight. Please save some dinner for me and put the kettle on. See you at nine."
+        #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: "", after: "", selected: three, document: UUID())) == .compose(.severalSentences))
+        #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: "", after: "", selected: "Running late! Save me a seat", document: UUID())) == .compose(.severalSentences))
+        #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: "", after: "", selected: "Hi\nYes", document: UUID())) == .compose(.severalSentences))
+        // One sentence, however long, and decimals, times and initials inside it stay in place.
+        let one = "Can you pick up Lily at 3:15 and grab 2.5 lbs of rice from the store on the way home"
+        #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: "", after: "", selected: one, document: UUID())) == .selection(one))
+        #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: "", after: "", selected: "On my way.", document: UUID())) == .selection("On my way."))
+        #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: "", after: "", selected: "See you at 6 p.m.", document: UUID())) == .selection("See you at 6 p.m."))
+    }
+
     @Test("A selection of only spaces is the source (nothing to translate), never the draft around it")
     func whitespaceSelection() {
         let snapshot = TranslationFieldSnapshot(before: "Hello", after: "", selected: " ", document: UUID())

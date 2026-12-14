@@ -45,6 +45,10 @@ enum TranslationComposeReason: Equatable {
     case long
     /// The field showed less than the whole draft when it was replaced (found out and undone).
     case partial
+    /// A selection of several sentences or lines: hosts can report it with parts missing (a
+    /// three-sentence selection came back without its middle sentence, CBT-16), and typing over a
+    /// selection deletes all of it, so it's never replaced in place.
+    case severalSentences
 }
 
 /// A translation that went into the field, and how to take it back (Undo puts the exact
@@ -83,13 +87,25 @@ enum KeyboardTranslationEdit {
 
     static func plan(_ snapshot: TranslationFieldSnapshot) -> TranslationSourcePlan {
         // Any selection is the source, even only spaces (then there's nothing to translate):
-        // the draft around a selection is never read as the whole field.
-        if let selected = snapshot.selected { return .selection(selected) }
+        // the draft around a selection is never read as the whole field. Typing over a selection
+        // deletes all of it, so it's replaced in place only when it's one sentence on one line,
+        // the shape hosts report whole.
+        if let selected = snapshot.selected {
+            return spansSeveralSentences(selected) ? .compose(.severalSentences) : .selection(selected)
+        }
         let draft = snapshot.before + snapshot.after
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .empty }
         if draft.contains(where: \.isNewline) { return .compose(.multiLine) }
         if draft.count >= maxInPlaceCharacters { return .compose(.long) }
         return .draft(draft)
+    }
+
+    /// Whether `text` holds more than one sentence or line: a line break, or a sentence's end
+    /// (. ! ? … or their Chinese forms, maybe closed by a quote or bracket) followed by space and more.
+    static func spansSeveralSentences(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains(where: \.isNewline) { return true }
+        return trimmed.range(of: #"[.!?…。！？]+["'”’)\]）」]*\s+\S"#, options: .regularExpression) != nil
     }
 
     enum ApplyResult: Equatable {
