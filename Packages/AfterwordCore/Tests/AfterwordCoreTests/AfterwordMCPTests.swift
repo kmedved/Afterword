@@ -351,6 +351,14 @@ struct AfterwordMCPTests {
         #expect(try Self.recordingIDs(watch, key: "recordings") == [Self.walkID.uuidString])
         let recent = try await Self.call(server, "list_recordings", ["since": "2d"])
         #expect(try Self.recordingIDs(recent, key: "recordings") == [Self.syncID, Self.pendingID].map(\.uuidString))
+        // The tools' own `createdAt` timestamps (with milliseconds) work as filters: since is inclusive, before exclusive.
+        let sinceWalk = try await Self.call(server, "list_recordings", ["since": "2026-11-22T14:00:00.000Z"])
+        #expect(try sinceWalk.json()["total"] == 3)
+        let beforeWalk = try await Self.call(server, "list_recordings", ["before": "2026-11-22T14:00:00.000Z"])
+        #expect(!beforeWalk.isError)
+        #expect(try beforeWalk.json()["total"] == 0)
+        let afterWalk = try await Self.call(server, "list_recordings", ["since": "2026-11-22T14:00:00.001Z"])
+        #expect(try Self.recordingIDs(afterWalk, key: "recordings") == [Self.syncID, Self.pendingID].map(\.uuidString))
         let older = try await Self.call(server, "list_recordings", ["before": "2d"])
         #expect(try Self.recordingIDs(older, key: "recordings") == [Self.walkID.uuidString])
         let untranscribed = try await Self.call(server, "list_recordings", ["transcribed": false])
@@ -628,10 +636,12 @@ struct AfterwordMCPTests {
 
             var rebuilt = ""
             var offset = 0
+            var revision: String?
             var parts = 0
             while true {
                 var arguments: [String: MCPJSONValue] = ["id": .string(id.uuidString), "format": .string(format), "offset": .integer(Int64(offset))]
                 if let maxCharacters { arguments["max_characters"] = .integer(Int64(maxCharacters)) }
+                if let revision { arguments["revision"] = .string(revision) }
                 let reply = try await Self.call(server, "get_transcript", arguments)
                 #expect(!reply.isError, "\(format) part \(parts): \(reply.text)")
                 #expect(reply.text.count <= limit)
@@ -650,11 +660,35 @@ struct AfterwordMCPTests {
                 let digits = reply.texts[1][range.upperBound...].prefix { $0.isNumber }
                 offset = try #require(Int(digits))
                 #expect(offset == rebuilt.count)
+                let revisionRange = try #require(reply.texts[1].range(of: "\"revision\": \""))
+                let token = String(reply.texts[1][revisionRange.upperBound...].prefix { $0 != "\"" })
+                #expect(token.count == 12)
+                #expect(revision == nil || revision == token, "the revision is stable while nothing changes")
+                revision = token
                 if parts > 500 { Issue.record("paging did not finish"); break }
             }
             #expect(parts > 1)
             #expect(rebuilt == full.stdout, "\(format) parts must concatenate to the full export")
         }
+
+        // A rename synced between parts changes the Markdown header, so the old offset no longer fits: the
+        // continuation is refused instead of returning text that starts mid-line or repeats.
+        let first = try await Self.call(server, "get_transcript", ["id": .string(id.uuidString)])
+        let hint = first.texts[1]
+        let offsetRange = try #require(hint.range(of: "\"offset\": "))
+        let nextOffset = try #require(Int(hint[offsetRange.upperBound...].prefix { $0.isNumber }))
+        let revisionRange = try #require(hint.range(of: "\"revision\": \""))
+        let staleRevision = String(hint[revisionRange.upperBound...].prefix { $0 != "\"" })
+        try await repo.updateTitle(id: id, title: "Two Hour Meeting With A Much Longer Synced Title", modifiedAt: Self.now)
+        let stale = try await Self.call(server, "get_transcript", [
+            "id": .string(id.uuidString), "engine": "parakeet", "format": "markdown",
+            "offset": .integer(Int64(nextOffset)), "revision": .string(staleRevision)
+        ])
+        #expect(stale.isError)
+        #expect(stale.text.contains("changed since the earlier part") && stale.text.contains("offset 0"))
+        let restart = try await Self.call(server, "get_transcript", ["id": .string(id.uuidString)])
+        #expect(restart.text.hasPrefix("# Two Hour Meeting With A Much Longer Synced Title"))
+        #expect(!restart.texts[1].contains(staleRevision))
 
         let clamped = try await Self.call(server, "get_transcript", ["id": .string(id.uuidString), "format": "plain", "max_characters": 1])
         #expect(!clamped.isError)

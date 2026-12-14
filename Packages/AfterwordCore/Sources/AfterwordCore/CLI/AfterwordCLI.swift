@@ -649,10 +649,13 @@ public enum AfterwordCLI {
         }
 
         let iso8601 = ISO8601DateFormatter()
-        if let date = iso8601.date(from: raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        let timestamp = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let date = iso8601.date(from: timestamp) {
             return date
         }
-        return nil
+        // Afterword's own JSON timestamps carry milliseconds (`createdAt` from `list --json` and the MCP tools).
+        iso8601.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return iso8601.date(from: timestamp)
     }
 
     private static func loadRecordingsReadOnly(rootURL: URL) async -> [StoredRecording] {

@@ -302,7 +302,8 @@ enum AfterwordMCPTools {
         least 6 characters, or "latest", also works). Without `engine`, returns the most recent transcript; with \
         `engine`, returns that engine's transcript or an error if the recording has none from it (never another \
         engine's). Default format is Markdown with title, date, engine, and timestamped, speaker-labeled lines. Long \
-        transcripts come in parts of up to `max_characters`; the last content block says how to read the next part.
+        transcripts come in parts of up to `max_characters`; the last content block gives the arguments for the next \
+        part, including a `revision`, so a transcript that changed in between is reported instead of misread.
         """,
         inputSchema: [
             "type": "object",
@@ -331,13 +332,17 @@ enum AfterwordMCPTools {
                     "maximum": .integer(Int64(transcriptMaxCharacters)),
                     "default": .integer(Int64(transcriptDefaultCharacters)),
                     "description": "Largest part to return (1000–100000 characters, default 40000)."
+                ],
+                "revision": [
+                    "type": "string",
+                    "description": "When continuing, the `revision` given with the previous part. If the transcript changed since (renamed, re-transcribed), the call fails; read it again from offset 0."
                 ]
             ],
             "required": ["id"],
             "additionalProperties": false
         ],
         handler: { arguments, context in
-            try arguments.rejectUnknown(allowed: ["id", "engine", "format", "offset", "max_characters"])
+            try arguments.rejectUnknown(allowed: ["id", "engine", "format", "offset", "max_characters", "revision"])
             guard let rawID = try arguments.string("id", maxLength: 64) else {
                 throw MCPToolError("'id' is required: a recording ID from list_recordings or search, or \"latest\".")
             }
@@ -358,6 +363,7 @@ enum AfterwordMCPTools {
                 max(try arguments.integer("max_characters") ?? transcriptDefaultCharacters, transcriptMinCharacters),
                 transcriptMaxCharacters
             )
+            let expectedRevision = try arguments.string("revision", maxLength: 64)?.lowercased()
 
             let recording = try await context.library.resolve(rawID)
             let available = recording.transcriptsByEngine.keys.sorted()
@@ -385,6 +391,15 @@ enum AfterwordMCPTools {
             } catch {
                 throw MCPToolError("Could not render the transcript as \(format.rawValue).")
             }
+            // Offsets index this exact rendering. If it changed between parts (a synced rename, a better model's
+            // transcript, a renamed speaker), an old offset would land mid-line, so refuse it instead.
+            let revision = String(AudioDigest.sha256Hex(data: Data(rendered.utf8)).prefix(12))
+            if let expectedRevision, expectedRevision != revision {
+                throw MCPToolError(
+                    "This transcript changed since the earlier part was read (revision \(revision), not "
+                        + "\(MCPToolArguments.clipped(expectedRevision))). Read it again from offset 0."
+                )
+            }
             let page = try TranscriptPage(
                 rendered,
                 offset: offset,
@@ -407,7 +422,8 @@ enum AfterwordMCPTools {
             if let next = page.nextOffset {
                 info.append(
                     "More remains. To continue, call get_transcript with {\"id\": \"\(recording.id.uuidString)\", "
-                        + "\"engine\": \"\(transcript.engine)\", \"format\": \"\(format.rawValue)\", \"offset\": \(next)"
+                        + "\"engine\": \"\(transcript.engine)\", \"format\": \"\(format.rawValue)\", \"offset\": \(next), "
+                        + "\"revision\": \"\(revision)\""
                         + (maxCharacters == transcriptDefaultCharacters ? "" : ", \"max_characters\": \(maxCharacters)")
                         + "}."
                 )

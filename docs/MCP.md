@@ -11,7 +11,7 @@ or `--root PATH`), and it works while Afterword.app is closed. Decision: DEC-27.
 | --- | --- | --- |
 | `list_recordings` | Live recordings, newest first (or `sort: "oldest"`): `id`, `shortId`, title, `createdAt` (UTC) and `createdAtLocal`, device, duration, transcript `engines`, `preferredEngine`, speakers, a preview. Filters: `since`, `before` (`30m`/`24h`/`7d`/`2w`, `YYYY-MM-DD`, ISO-8601), `device` (`watch`/`iphone`/`mac`), `transcribed`. | `limit` 20 by default, at most 100; `offset` + `nextOffset` page the rest. Preview 160 characters. |
 | `search` | Recordings whose title, device, speaker names, or transcript text contain the query (case-insensitive, exact phrase; the same matching as `afterword search`), each with up to 3 snippets: `engine`, `timestamp`, `startMs`, `speaker`, `text`. Filters: `since`, `before`, `device`. | `limit` 10 by default, at most 50; query at most 200 characters; snippets at most 280 characters, centered on the match. |
-| `get_transcript` | One transcript by `id` (full UUID, unique prefix of 6+ characters, or `latest`), exactly as `afterword show` renders it: `markdown` (default), `plain`, `timestamped`, `srt`, `vtt`, or `json`. A second content block names the recording, the engine used, the other engines, and the character range. | Parts of `max_characters` (40,000 by default, 1,000–100,000), cut at a line break (a cue break for SRT/WebVTT); the info block gives the `offset` for the next part. The parts concatenate to the full export. |
+| `get_transcript` | One transcript by `id` (full UUID, unique prefix of 6+ characters, or `latest`), exactly as `afterword show` renders it: `markdown` (default), `plain`, `timestamped`, `srt`, `vtt`, or `json`. A second content block names the recording, the engine used, the other engines, and the character range. | Parts of `max_characters` (40,000 by default, 1,000–100,000), cut at a line break (a cue break for SRT/WebVTT); the info block gives the `offset` and `revision` for the next part, and a transcript that changed in between (a synced rename, a new transcript) is refused rather than misread. The parts concatenate to the full export. |
 
 The registry is `AfterwordMCPTools.all` in `Packages/AfterwordCore/Sources/AfterwordCore/MCP/`; a later tool
 (e.g. `get_summary`) is one more `MCPTool` entry there.
@@ -66,8 +66,10 @@ command = "/absolute/path/to/afterword"
 args = ["mcp"]
 ```
 
+Claude Desktop, in `~/Library/Application Support/Claude/claude_desktop_config.json` (T3 Code takes the same
+command and args):
+
 ```json
-// Claude Desktop: ~/Library/Application Support/Claude/claude_desktop_config.json (T3 Code takes the same command and args)
 { "mcpServers": { "afterword": { "command": "/absolute/path/to/afterword", "args": ["mcp"] } } }
 ```
 
