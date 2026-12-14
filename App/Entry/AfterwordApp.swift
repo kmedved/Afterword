@@ -2176,6 +2176,10 @@ extension MacEngineVerifier {
         case whisperKit(WhisperKitBenchRunner)
         case parakeet(ParakeetTranscriptionEngine)
         case appleSpeech(any TranscriptionEngine)
+        /// `--bench-path dictation`: Parakeet's warm push-to-talk decoder on 16 kHz samples.
+        case parakeetDictation(ParakeetModelStore, variant: String)
+        /// `--bench-path recording` with a WhisperKit catalog preset.
+        case whisperKitEngine(WhisperKitTranscriptionEngine)
     }
 
     private static func benchSeconds(_ duration: Duration) -> Double {
@@ -2233,6 +2237,19 @@ extension MacEngineVerifier {
                 recordingId: UUID(), audioURL: url, locale: Locale(identifier: "en_US")
             )
             return (transcript.plainText.trimmingCharacters(in: .whitespacesAndNewlines), "apple-speech", nil)
+        case .parakeetDictation(let store, let variant):
+            // Push-to-talk pads clips shorter than FluidAudio's minimum the same way.
+            let minimum = ParakeetModelStore.dictationMinimumSamples
+            let clip = samples.count >= minimum ? samples : samples + [Float](repeating: 0, count: minimum - samples.count)
+            let text = try await store.transcribeDictationSamples(
+                clip, locale: Locale(identifier: "en_US"), variant: variant, compute: MacDictationTranscriber.defaultCompute
+            )
+            return (text, "dictation", nil)
+        case .whisperKitEngine(let engine):
+            let transcript = try await engine.transcribe(
+                recordingId: UUID(), audioURL: url, locale: Locale(identifier: "en_US")
+            )
+            return (transcript.plainText.trimmingCharacters(in: .whitespacesAndNewlines), "recording", nil)
         }
     }
 
@@ -2245,22 +2262,54 @@ extension MacEngineVerifier {
         let wake = args.contains("--bench-wake")
         // Word timings change what is measured (alignment heads run), so they are opt-in and recorded in meta.
         let timing = args.contains("--bench-timing")
+        if args.contains("--bench-encode") {
+            try await benchEncode(manifestURL, outPath: outPath)
+            return
+        }
+        let benchPath = try benchPathArgument(args)
+        let catalogEngine = ASRBenchEngineID.resolve(engineArg)
+        let described = try await benchDescribe(
+            engineArg: engineArg, catalogEngine: catalogEngine, args: args, modelsRoot: modelsRoot, log: log
+        )
+        if args.contains("--bench-describe") {
+            let data = try JSONSerialization.data(withJSONObject: described, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: URL(fileURLWithPath: outPath))
+            return
+        }
+        guard described["installed"] as? Bool != false else {
+            throw VerificationError("'\(engineArg)' is not installed; the bench never downloads models.")
+        }
         let clips = try String(contentsOf: manifestURL, encoding: .utf8)
             .split(separator: "\n")
             .map { try JSONDecoder().decode(ASRBenchClip.self, from: Data($0.utf8)) }
         var loaded: [(clip: ASRBenchClip, samples: [Float])] = []
+        var clipErrors: [String: Error] = [:]
         loaded.reserveCapacity(clips.count)
         for clip in clips {
-            loaded.append((clip, try MacDictationAudioFile.read16kMono(URL(fileURLWithPath: clip.wav))))
+            // The recording path hands each file to the engine whole, so nothing is decoded ahead.
+            guard benchPath != .recording else {
+                loaded.append((clip, []))
+                continue
+            }
+            do {
+                loaded.append((clip, try MacDictationAudioFile.read16kMono(URL(fileURLWithPath: clip.wav))))
+            } catch {
+                clipErrors[clip.id] = error
+                loaded.append((clip, []))
+            }
         }
 
         let footprintBefore = benchFootprintMB().current
+        let thermalBefore = benchThermalState()
         let loadStart = ContinuousClock.now
         let engine: ASRBenchEngine
         var meta: [String: Any] = ["engine": engineArg]
+        meta.merge(described) { _, new in new }
+        meta.merge(benchBuildMeta()) { _, new in new }
+        meta["bench_path"] = benchPath.rawValue
         switch engineArg {
-        case "cohere-nano", "cohere-2b":
-            let variant = engineArg == "cohere-2b" ? CohereModelCatalog.cohere2BID : CohereModelCatalog.cohereNanoID
+        case _ where catalogEngine?.family == .cohere:
+            let variant = catalogEngine?.variant ?? CohereModelCatalog.cohereNanoID
             let explicitRoot = try argumentValue(for: "--cohere-models-root", in: args)
             let root = explicitRoot.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? modelsRoot
             // Verifiers never modify an installed model unless asked: a newer verifier upgrading the shared
@@ -2273,7 +2322,16 @@ extension MacEngineVerifier {
                     : args.contains("--cohere-background-upgrade") ? .background : .off,
                 log: log
             )
-            let backend = try await store.loadInstalledForDictation(variant: variant)
+            let backend: CohereRuntimeBackend
+            if benchPath == .recording {
+                // The library queue's batch runner loads on first use; the dictation runner stays unloaded.
+                guard let preferred = await store.preferredBackend(for: variant) else {
+                    throw VerificationError("Cohere '\(variant)' is not installed.")
+                }
+                backend = preferred
+            } else {
+                backend = try await store.loadInstalledForDictation(variant: variant)
+            }
             meta["models_root"] = root.path
             let indexURL = store.metalModelDirectory(for: variant).appendingPathComponent("index.json")
             if let index = try? JSONDecoder().decode(CohereMetalIndex.self, from: Data(contentsOf: indexURL)) {
@@ -2295,33 +2353,77 @@ extension MacEngineVerifier {
             meta["model_folder"] = folder
             meta["prompt_tokens"] = runner.promptTokenCount
             engine = .whisperKit(runner)
-        case "parakeet":
-            let variant = try argumentValue(for: "--parakeet-variant", in: args) ?? ParakeetModelCatalog.recommendedMacDefault
-            let parakeet = ParakeetTranscriptionEngine(
-                modelVariant: variant,
-                modelStore: ParakeetModelStore(
-                    modelsRootURL: modelsRoot.appendingPathComponent("Parakeet", isDirectory: true),
-                    log: log
-                )
+        case _ where catalogEngine?.family == .parakeet:
+            // `described` applied --parakeet-variant to bare `parakeet`.
+            let variant = described["variant"] as? String ?? ParakeetModelCatalog.recommendedMacDefault
+            let parakeetStore = ParakeetModelStore(
+                modelsRootURL: modelsRoot.appendingPathComponent("Parakeet", isDirectory: true),
+                log: log
             )
             meta["variant"] = variant
-            engine = .parakeet(parakeet)
+            if benchPath == .dictation {
+                try await parakeetStore.loadInstalledForDictation(variant: variant, compute: MacDictationTranscriber.defaultCompute)
+                meta["backend"] = "Core ML (\(MacDictationTranscriber.defaultCompute.rawValue))"
+                engine = .parakeetDictation(parakeetStore, variant: variant)
+            } else {
+                engine = .parakeet(ParakeetTranscriptionEngine(modelVariant: variant, modelStore: parakeetStore))
+            }
+        case _ where catalogEngine?.family == .whisperkit:
+            let variant = catalogEngine?.variant ?? WhisperModelCatalog.recommendedMacDefault
+            let whisperStore = WhisperKitModelStore(modelsRootURL: benchWhisperRoot(args: args, modelsRoot: modelsRoot), log: log)
+            guard let folder = await whisperStore.modelFolderURL(for: variant) else {
+                throw VerificationError("WhisperKit '\(variant)' is not installed.")
+            }
+            meta["variant"] = variant
+            if benchPath == .recording {
+                engine = .whisperKitEngine(WhisperKitTranscriptionEngine(modelVariant: variant, modelStore: whisperStore))
+            } else {
+                engine = .whisperKit(try await WhisperKitBenchRunner(modelFolder: folder, prompt: nil))
+            }
         case "apple-speech":
             guard #available(macOS 26.0, *) else {
                 throw VerificationError("--bench-engine apple-speech requires macOS 26+.")
             }
             engine = .appleSpeech(AppleSpeechTranscriptionEngine(automaticallyDownloadsModel: true))
         default:
-            throw VerificationError("Unknown --bench-engine '\(engineArg)' (cohere-nano, cohere-2b, whisperkit, parakeet, apple-speech).")
+            throw VerificationError("Unknown --bench-engine '\(engineArg)' (whisperkit with a folder, or one of \(ASRBenchEngineID.allCanonicalIDs.joined(separator: ", "))).")
+        }
+        var recordingPipeline: ASRBenchRecordingPipeline?
+        if benchPath == .recording {
+            let recordingEngine: any TranscriptionEngine
+            switch engine {
+            case .cohere(let store, let variant): recordingEngine = CohereTranscriptionEngine(modelVariant: variant, modelStore: store)
+            case .parakeet(let parakeet): recordingEngine = parakeet
+            case .appleSpeech(let apple): recordingEngine = apple
+            case .whisperKitEngine(let whisper): recordingEngine = whisper
+            case .whisperKit, .parakeetDictation:
+                throw VerificationError("--bench-path recording needs a catalog engine, not a WhisperKit folder.")
+            }
+            recordingPipeline = try await benchRecordingPipeline(
+                engine: recordingEngine, args: args, modelsRoot: modelsRoot, log: log, meta: &meta
+            )
         }
         let loadSeconds = benchSeconds(ContinuousClock.now - loadStart)
         let footprintLoaded = benchFootprintMB().current
 
         // One warm-up so shader compilation and first-use allocation stay out of every clip's time.
-        if let first = loaded.first {
+        let warmupStart = ContinuousClock.now
+        if let recordingPipeline, let first = loaded.first {
+            let warmURL = try benchWarmupFile(from: URL(fileURLWithPath: first.clip.wav), seconds: 4)
+            defer { try? FileManager.default.removeItem(at: warmURL) }
+            _ = try await benchRecordingRow(id: "warmup", url: warmURL, pipeline: recordingPipeline, repeats: 1)
+            if case .cohere(let store, let variant) = engine {
+                let batchBackend = await store.batchRunnerBackend(for: variant)
+                guard batchBackend == .metal4 else {
+                    throw VerificationError("Cohere '\(variant)' batch runner is on \(batchBackend?.displayName ?? "nothing"), not Metal 4.")
+                }
+            }
+        } else if let first = loaded.first(where: { !$0.samples.isEmpty }) {
             let warm = Array(first.samples.prefix(4 * 16_000))
             _ = try await benchTranscribe(engine, samples: warm, url: URL(fileURLWithPath: first.clip.wav))
         }
+        // The recording path's models load lazily, so their load lands here rather than in load_s.
+        meta["warmup_s"] = benchSeconds(ContinuousClock.now - warmupStart)
 
         FileManager.default.createFile(atPath: outPath, contents: nil)
         let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: outPath))
@@ -2331,8 +2433,30 @@ extension MacEngineVerifier {
         var audioSeconds = 0.0
         var processSeconds = 0.0
         var nondeterministic = 0
-        for (index, item) in loaded.enumerated() {
+        var failedClips = 0
+        func emit(_ data: Data, _ index: Int) {
+            handle.write(data)
+            handle.write(Data("\n".utf8))
+            if (index + 1) % 50 == 0 || index + 1 == loaded.count {
+                print("[ASR bench \(engineArg)] \(index + 1)/\(loaded.count) clips")
+                fflush(nil)
+            }
+        }
+        clipLoop: for (index, item) in loaded.enumerated() {
             let url = URL(fileURLWithPath: item.clip.wav)
+            if let recordingPipeline {
+                do {
+                    let row = try await benchRecordingRow(id: item.clip.id, url: url, pipeline: recordingPipeline, repeats: repeats)
+                    if row.distinct_hyps > 1 { nondeterministic += 1 }
+                    audioSeconds += row.dur
+                    processSeconds += row.proc_s
+                    emit(try encoder.encode(row), index)
+                } catch {
+                    failedClips += 1
+                    emit(try benchErrorRow(id: item.clip.id, error: error, path: benchPath, encoder: encoder), index)
+                }
+                continue
+            }
             var times: [Double] = []
             var texts: [String] = []
             var path = ""
@@ -2342,7 +2466,18 @@ extension MacEngineVerifier {
                     await store.wakeDictationGPU(variant: variant)
                 }
                 let start = ContinuousClock.now
-                let out = try await benchTranscribe(engine, samples: item.samples, url: url, timing: timing)
+                let out: (text: String, path: String, words: [ASRBenchWord]?)
+                do {
+                    if let decodeError = clipErrors[item.clip.id] { throw decodeError }
+                    if benchPath == .dictation, case .cohere = engine, item.samples.count > 30 * 16_000 {
+                        throw VerificationError("\(item.samples.count / 16_000) s is longer than Cohere's 30 s dictation window.")
+                    }
+                    out = try await benchTranscribe(engine, samples: item.samples, url: url, timing: timing)
+                } catch {
+                    failedClips += 1
+                    emit(try benchErrorRow(id: item.clip.id, error: error, path: benchPath, encoder: encoder), index)
+                    continue clipLoop
+                }
                 times.append(benchSeconds(ContinuousClock.now - start))
                 texts.append(out.text)
                 path = out.path
@@ -2357,15 +2492,13 @@ extension MacEngineVerifier {
                 id: item.clip.id, hyp: texts[0], dur: duration, proc_s: times[0],
                 times_s: times, distinct_hyps: distinct, path: path, words: words
             )
-            handle.write(try encoder.encode(row))
-            handle.write(Data("\n".utf8))
-            if (index + 1) % 50 == 0 || index + 1 == loaded.count {
-                print("[ASR bench \(engineArg)] \(index + 1)/\(loaded.count) clips")
-                fflush(nil)
-            }
+            emit(try encoder.encode(row), index)
         }
 
         let footprint = benchFootprintMB()
+        meta["thermal_pre"] = thermalBefore
+        meta["thermal_post"] = benchThermalState()
+        meta["failed_clips"] = failedClips
         meta["clips"] = loaded.count
         meta["repeats"] = repeats
         meta["wake"] = wake
@@ -2378,7 +2511,9 @@ extension MacEngineVerifier {
         meta["footprint_after_load_mb"] = footprintLoaded
         meta["footprint_end_mb"] = footprint.current
         meta["footprint_peak_mb"] = footprint.peak
-        meta["timing"] = "wall clock around one transcription of 16 kHz samples in memory"
+        meta["timing"] = benchPath == .recording
+            ? "wall clock around the recording pipeline on the whole file (stages_s per stage)"
+            : "wall clock around one transcription of 16 kHz samples in memory"
         let metaData = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys])
         try metaData.write(to: URL(fileURLWithPath: outPath + ".meta.json"))
         print(String(
@@ -2386,6 +2521,359 @@ extension MacEngineVerifier {
             engineArg, loaded.count, audioSeconds, processSeconds, audioSeconds / max(processSeconds, 1e-9),
             loadSeconds, footprint.peak, nondeterministic
         ))
+    }
+}
+
+/// Additions for `scripts/asr-bench` (docs/ASR_BENCH.md), all opt-in flags on `--verify-asr-bench`:
+///
+/// - `--bench-engine` also takes any catalog preset (`ASRBenchEngineID`: `fluid-speech-pro`, `cohere-2.0`,
+///   `large-v3-v20240930_turbo`, `parakeet:parakeet-tdt-v3`, ...). Installed models only: the bench never downloads.
+/// - `--bench-path dictation|recording`. Without it, today's behavior (Cohere ≤30 s on the dictation window,
+///   longer on the recording path). `dictation`: 16 kHz samples in memory on the warm dictation path (Cohere's
+///   dictation window, Parakeet's warm dictation decoder). `recording`: each file is handed whole to the engine's
+///   `TranscriptionEngine.transcribe(audioURL:)`, which reads it the way the library queue reads a recording.
+/// - `--bench-denoise [--denoise-quality v1.3|v1.2]` and `--bench-diarize` (recording path): the library queue's
+///   LocalVQE and speaker stages before/around recognition; rows then carry `segments` and `turns` with speakers.
+/// - `--bench-describe`: writes the resolved engine and its model folder to `--json-out` and exits (no load).
+/// - `--bench-encode`: the manifest's `{"id", "wav", "out"}` rows are imported through `AudioImportService`
+///   (24 kHz mono 48 kbps ADTS AAC, the capture format) and moved to `out`; one result row per clip.
+///
+/// A clip that fails writes `{"id", "error", "path"}` and the bench goes on; the scorer counts it as all deletions.
+extension MacEngineVerifier {
+    enum ASRBenchPath: String {
+        case auto
+        case dictation
+        case recording
+    }
+
+    private struct ASRBenchErrorRow: Encodable {
+        let id: String
+        let error: String
+        let path: String
+    }
+
+    private struct ASRBenchSegment: Encodable {
+        let s: Int
+        let e: Int
+        let text: String
+        let spk: String?
+    }
+
+    private struct ASRBenchTurn: Encodable {
+        let spk: String
+        let s: Int
+        let e: Int
+    }
+
+    private struct ASRBenchRecordingRow: Encodable {
+        let id: String
+        let hyp: String
+        let dur: Double
+        let proc_s: Double
+        let times_s: [Double]
+        let distinct_hyps: Int
+        let path: String
+        /// Wall clock per stage: `denoise`, `diarize`, `asr`. `proc_s` is the whole pipeline.
+        let stages_s: [String: Double]
+        let segments: [ASRBenchSegment]
+        let turns: [ASRBenchTurn]?
+        /// LocalVQE's safety check kept the original audio.
+        let denoise_fallback: Bool?
+    }
+
+    private struct ASRBenchEncodeClip: Decodable {
+        let id: String
+        let wav: String
+        let out: String
+    }
+
+    private struct ASRBenchEncodeRow: Encodable {
+        let id: String
+        let out: String?
+        let bytes: Int64?
+        let duration_ms: Int?
+        let sha256: String?
+        let error: String?
+    }
+
+    /// The library queue's stages, as `TranscriptionCoordinator` runs them, minus its UI and memory juggling.
+    private struct ASRBenchRecordingPipeline {
+        let engine: any TranscriptionEngine
+        let denoiser: (service: AudioDenoiseService, quality: DenoiseQuality)?
+        let diarizer: SpeakerDiarizationService?
+    }
+
+    static func benchPathArgument(_ args: [String]) throws -> ASRBenchPath {
+        guard let raw = try argumentValue(for: "--bench-path", in: args) else { return .auto }
+        guard let path = ASRBenchPath(rawValue: raw), path != .auto else {
+            throw VerificationError("--bench-path must be dictation or recording.")
+        }
+        return path
+    }
+
+    private static func benchThermalState() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: "nominal"
+        case .fair: "fair"
+        case .serious: "serious"
+        case .critical: "critical"
+        @unknown default: "unknown"
+        }
+    }
+
+    /// What the run was built and measured with, for `run.json`'s timing gate.
+    private static func benchBuildMeta() -> [String: Any] {
+        let info = Bundle.main.infoDictionary ?? [:]
+        return [
+            "build_configuration": "Debug",
+            // `-Onone` keeps the debug assert configuration; any optimized build drops it.
+            "swift_optimization": _isDebugAssertConfiguration() ? "-Onone" : "optimized",
+            "app_version": "\(info["CFBundleShortVersionString"] ?? "?") (\(info["CFBundleVersion"] ?? "?"))",
+            "app_executable": Bundle.main.executablePath ?? "",
+        ]
+    }
+
+    /// The engine `engineArg` names and its model folder, without loading anything.
+    private static func benchDescribe(
+        engineArg: String,
+        catalogEngine: ASRBenchEngineID?,
+        args: [String],
+        modelsRoot: URL,
+        log: AppLog
+    ) async throws -> [String: Any] {
+        guard let catalogEngine else {
+            if engineArg == "whisperkit" {
+                // A model folder outside the catalog (the switch below asks for it if it's missing).
+                guard let folder = try argumentValue(for: "--whisperkit-model-folder", in: args) else {
+                    return ["engine_id": "whisperkit"]
+                }
+                return ["engine_id": "whisperkit", "variant": "folder:\(URL(fileURLWithPath: folder).lastPathComponent)",
+                        "backend": "Core ML", "model_dir": folder, "installed": FileManager.default.fileExists(atPath: folder)]
+            }
+            throw VerificationError("Unknown --bench-engine '\(engineArg)'. Known: \(ASRBenchEngineID.allCanonicalIDs.joined(separator: ", ")).")
+        }
+        var out: [String: Any] = ["engine_id": catalogEngine.family.rawValue, "canonical": catalogEngine.canonical]
+        let variant = catalogEngine.variant ?? ""
+        switch catalogEngine.family {
+        case .cohere:
+            let root = (try argumentValue(for: "--cohere-models-root", in: args))
+                .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? modelsRoot
+            let store = CohereModelStore(
+                modelsRootURL: root.appendingPathComponent("Cohere", isDirectory: true),
+                metalModelsRootURL: root.appendingPathComponent("CohereMetal", isDirectory: true),
+                quantizedUpgrade: .off,
+                log: log
+            )
+            let backend = store.installedBackend(for: variant)
+            out["variant"] = variant
+            out["installed"] = backend != nil
+            out["backend"] = backend?.displayName ?? NSNull()
+            out["model_dir"] = (backend == .coreML ? store.modelDirectory(for: variant) : store.metalModelDirectory(for: variant)).path
+        case .parakeet:
+            let variant = (engineArg == "parakeet" ? try argumentValue(for: "--parakeet-variant", in: args) : nil) ?? variant
+            let root = modelsRoot.appendingPathComponent("Parakeet", isDirectory: true)
+            let store = ParakeetModelStore(modelsRootURL: root, log: log)
+            out["variant"] = variant
+            out["installed"] = store.isInstalledForDictation(variant: variant)
+            out["backend"] = "Core ML"
+            out["model_dir"] = try ParakeetModelStore.directory(for: variant, in: root).path
+        case .whisperkit:
+            let store = WhisperKitModelStore(modelsRootURL: benchWhisperRoot(args: args, modelsRoot: modelsRoot), log: log)
+            let folder = await store.modelFolderURL(for: variant)
+            out["variant"] = variant
+            out["installed"] = folder != nil
+            out["backend"] = "Core ML"
+            out["model_dir"] = folder?.path ?? NSNull()
+        case .appleSpeech:
+            out["variant"] = "system"
+            out["installed"] = true
+            out["backend"] = "SpeechAnalyzer"
+            out["model_dir"] = NSNull()
+        }
+        return out
+    }
+
+    private static func benchWhisperRoot(args: [String], modelsRoot: URL) -> URL {
+        ((try? argumentValue(for: "--models-dir", in: args)) ?? nil)
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? modelsRoot.appendingPathComponent("WhisperKit", isDirectory: true)
+    }
+
+    /// `--bench-denoise` / `--bench-diarize`, from installed models only.
+    private static func benchRecordingPipeline(
+        engine: any TranscriptionEngine,
+        args: [String],
+        modelsRoot: URL,
+        log: AppLog,
+        meta: inout [String: Any]
+    ) async throws -> ASRBenchRecordingPipeline {
+        var denoiser: (service: AudioDenoiseService, quality: DenoiseQuality)?
+        if args.contains("--bench-denoise") {
+            let raw = try argumentValue(for: "--denoise-quality", in: args) ?? DenoiseQuality.best.rawValue
+            guard let quality = DenoiseQuality(rawValue: raw) else {
+                throw VerificationError("--denoise-quality must be v1.3 or v1.2.")
+            }
+            let root = modelsRoot.appendingPathComponent("Denoiser", isDirectory: true)
+            let service = AudioDenoiseService(modelsRootURL: root, log: log)
+            guard await service.isModelInstalled(quality: quality) else {
+                throw VerificationError("--bench-denoise needs the \(quality.rawValue) noise cleaner installed (the bench never downloads).")
+            }
+            denoiser = (service, quality)
+            meta["denoise"] = ["quality": quality.rawValue, "model_dir": root.path]
+        }
+        var diarizer: SpeakerDiarizationService?
+        if args.contains("--bench-diarize") {
+            let root = modelsRoot.appendingPathComponent("Diarizer", isDirectory: true)
+            let service = SpeakerDiarizationService(modelsRootURL: root, log: log)
+            guard await service.isModelInstalled() else {
+                throw VerificationError("--bench-diarize needs speaker identification installed (the bench never downloads).")
+            }
+            diarizer = service
+            meta["diarize"] = ["model_dir": root.path]
+        }
+        return ASRBenchRecordingPipeline(engine: engine, denoiser: denoiser, diarizer: diarizer)
+    }
+
+    /// One recording through the library queue's stages. The engine reads the file itself.
+    private static func benchRecordingRow(
+        id: String,
+        url: URL,
+        pipeline: ASRBenchRecordingPipeline,
+        repeats: Int
+    ) async throws -> ASRBenchRecordingRow {
+        let file = try AVAudioFile(forReading: url)
+        let duration = Double(file.length) / max(1, file.fileFormat.sampleRate)
+        let english = Locale(identifier: "en_US")
+        var times: [Double] = []
+        var texts: [String] = []
+        var stages: [String: Double] = [:]
+        var segments: [ASRBenchSegment] = []
+        var turnsOut: [ASRBenchTurn]?
+        var fallback: Bool?
+        for run in 0..<repeats {
+            let start = ContinuousClock.now
+            var workingURL = url
+            var tempDirectory: URL?
+            defer { tempDirectory.map { try? FileManager.default.removeItem(at: $0) } }
+            if let denoiser = pipeline.denoiser {
+                let stage = ContinuousClock.now
+                let cleaned = try await denoiser.service.denoiseToTemporaryWAV(from: url, quality: denoiser.quality)
+                tempDirectory = cleaned.tempDirectoryURL
+                workingURL = cleaned.audioURL
+                if run == 0 {
+                    fallback = cleaned.usedFallbackOriginalPCM
+                    stages["denoise"] = benchSeconds(ContinuousClock.now - stage)
+                }
+            }
+            var turns: [DiarizedTurn] = []
+            if let diarizer = pipeline.diarizer {
+                let stage = ContinuousClock.now
+                turns = try await diarizer.diarize(audioURL: workingURL)
+                if run == 0 { stages["diarize"] = benchSeconds(ContinuousClock.now - stage) }
+            }
+            let stage = ContinuousClock.now
+            var transcript: Transcript
+            if !turns.isEmpty, let parakeet = pipeline.engine as? ParakeetTranscriptionEngine {
+                transcript = try await parakeet.transcribe(
+                    recordingId: UUID(), audioURL: workingURL, locale: english, diarizedTurns: turns
+                )
+            } else if !turns.isEmpty, let cohere = pipeline.engine as? CohereTranscriptionEngine {
+                transcript = try await cohere.transcribe(
+                    recordingId: UUID(), audioURL: workingURL, locale: english, diarizedTurns: turns
+                )
+            } else {
+                transcript = try await pipeline.engine.transcribe(recordingId: UUID(), audioURL: workingURL, locale: english)
+                if !turns.isEmpty {
+                    transcript = transcript.withSegments(SpeakerAlignment.assignSpeakers(to: transcript.segments, turns: turns))
+                }
+            }
+            let end = ContinuousClock.now
+            times.append(benchSeconds(end - start))
+            texts.append(transcript.plainText.trimmingCharacters(in: .whitespacesAndNewlines))
+            if run == 0 {
+                stages["asr"] = benchSeconds(end - stage)
+                segments = transcript.segments.map {
+                    ASRBenchSegment(s: $0.startMs, e: $0.endMs, text: $0.text, spk: $0.speaker)
+                }
+                if pipeline.diarizer != nil {
+                    turnsOut = turns.map { ASRBenchTurn(spk: $0.speakerId, s: $0.startMs, e: $0.endMs) }
+                }
+            }
+        }
+        return ASRBenchRecordingRow(
+            id: id, hyp: texts[0], dur: duration, proc_s: times[0], times_s: times,
+            distinct_hyps: Set(texts).count, path: "recording", stages_s: stages, segments: segments,
+            turns: turnsOut, denoise_fallback: fallback
+        )
+    }
+
+    /// A short temporary copy of `url`'s first seconds, to warm the recording path without paying for a whole meeting.
+    private static func benchWarmupFile(from url: URL, seconds: Double) throws -> URL {
+        let source = try AVAudioFile(forReading: url)
+        let frames = AVAudioFrameCount(min(Double(source.length), seconds * source.processingFormat.sampleRate))
+        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: source.processingFormat, frameCapacity: frames) else {
+            throw VerificationError("Could not read \(url.lastPathComponent) for warm-up.")
+        }
+        try source.read(into: buffer, frameCount: frames)
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("afterword-bench-warmup-\(UUID().uuidString).caf")
+        let writer = try AVAudioFile(
+            forWriting: out, settings: source.processingFormat.settings,
+            commonFormat: source.processingFormat.commonFormat, interleaved: source.processingFormat.isInterleaved
+        )
+        try writer.write(from: buffer)
+        return out
+    }
+
+    /// `--bench-encode`: each input through the importer's real transcoder, so bench clips match imported audio.
+    private static func benchEncode(_ manifestURL: URL, outPath: String) async throws {
+        let clips = try String(contentsOf: manifestURL, encoding: .utf8)
+            .split(separator: "\n")
+            .map { try JSONDecoder().decode(ASRBenchEncodeClip.self, from: Data($0.utf8)) }
+        FileManager.default.createFile(atPath: outPath, contents: nil)
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: outPath))
+        defer { try? handle.close() }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var failed = 0
+        for (index, clip) in clips.enumerated() {
+            let row: ASRBenchEncodeRow
+            do {
+                let destination = URL(fileURLWithPath: clip.out)
+                guard !FileManager.default.fileExists(atPath: destination.path) else {
+                    throw VerificationError("\(destination.path) already exists.")
+                }
+                let prepared = try await AudioImportService.prepareImport(from: URL(fileURLWithPath: clip.wav), device: .mac)
+                defer { try? FileManager.default.removeItem(at: prepared.tempDirectoryURL) }
+                guard prepared.manifest.audioFilename == AudioCaptureConfiguration.adtsAACFilename else {
+                    throw VerificationError("\(clip.wav) was archived as \(prepared.manifest.audioFilename), not re-encoded; pass WAV/FLAC input.")
+                }
+                try FileManager.default.createDirectory(
+                    at: destination.deletingLastPathComponent(), withIntermediateDirectories: true
+                )
+                try FileManager.default.moveItem(at: prepared.audioURL, to: destination)
+                row = ASRBenchEncodeRow(
+                    id: clip.id, out: destination.path, bytes: prepared.manifest.audioByteCount,
+                    duration_ms: prepared.manifest.durationMs, sha256: prepared.manifest.audioSHA256, error: nil
+                )
+            } catch {
+                failed += 1
+                row = ASRBenchEncodeRow(id: clip.id, out: nil, bytes: nil, duration_ms: nil, sha256: nil, error: error.localizedDescription)
+            }
+            handle.write(try encoder.encode(row))
+            handle.write(Data("\n".utf8))
+            if (index + 1) % 25 == 0 || index + 1 == clips.count {
+                print("[ASR bench encode] \(index + 1)/\(clips.count) clips, \(failed) failed")
+                fflush(nil)
+            }
+        }
+        let config = AudioCaptureConfiguration.voiceDefault
+        print("[ASR bench encode] ADTS AAC \(Int(config.sampleRateHz)) Hz, \(config.channelCount) ch, \(config.bitRateBps) bps via AudioImportService")
+        if failed > 0 { throw VerificationError("\(failed) of \(clips.count) clips failed to encode.") }
+    }
+
+    private static func benchErrorRow(id: String, error: Error, path: ASRBenchPath, encoder: JSONEncoder) throws -> Data {
+        let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+        return try encoder.encode(ASRBenchErrorRow(id: id, error: message, path: path.rawValue))
     }
 }
 #endif
