@@ -345,6 +345,81 @@ struct TranslateKeyTests {
         #expect(keyboard.translationNotice != nil)
     }
 
+    @Test("A field showing only the cursor's paragraph: the probe finds the rest, nothing is replaced, the compose bar opens")
+    func probeFindsHiddenParagraph() async {
+        let field = Field("Hi\nYes")
+        field.paragraphOnly = true
+        let translator = StubTranslator(chinese: "是的")
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
+        keyboard.translation.translator = translator
+        keyboard.translation.settingsOverride = enabled
+        keyboard.syncTranslationSettings()
+        #expect(TranslationFieldSnapshot(field).before == "Yes")
+        keyboard.translateKeyTapped()
+        await waitUntil { keyboard.routedTarget.isComposing }
+        #expect(keyboard.routedTarget.isComposing)
+        #expect(field.text == "Hi\nYes")
+        #expect(field.cursor == field.text.count)
+    }
+
+    @Test("A field showing a window of a long draft: the probe finds the rest and nothing is replaced")
+    func probeFindsHiddenWindow() async {
+        let draft = String(repeating: "Lots of words here. ", count: 20)
+        let field = Field(draft)
+        field.visibleBefore = 300
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
+        keyboard.translation.translator = StubTranslator(chinese: "很多字")
+        keyboard.translation.settingsOverride = enabled
+        keyboard.syncTranslationSettings()
+        keyboard.translateKeyTapped()
+        await waitUntil { keyboard.routedTarget.isComposing }
+        #expect(keyboard.routedTarget.isComposing)
+        #expect(field.text == draft)
+    }
+
+    @Test("A whole draft, cursor mid-text, passes the probe and is replaced; the cursor comes back on Undo")
+    func probePassesWholeDraft() async {
+        let field = Field("Running late, save me a seat", cursor: 12)
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
+        keyboard.translation.translator = StubTranslator(chinese: "我晚点到，帮我占个座")
+        keyboard.translation.settingsOverride = enabled
+        keyboard.syncTranslationSettings()
+        keyboard.translateKeyTapped()
+        await waitUntil { field.text == "我晚点到，帮我占个座" }
+        #expect(field.text == "我晚点到，帮我占个座")
+        keyboard.undoTranslation()
+        #expect(field.text == "Running late, save me a seat")
+        #expect(field.cursor == 12)
+    }
+
+    @Test("After an Insert offer, Undo takes back only the Chinese: the English already in the field stays once")
+    func undoAfterInsertOffer() async {
+        let field = Field("Dinner at seven")
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
+        keyboard.translation.translator = StubTranslator(chinese: "七点吃晚饭")
+        keyboard.translation.settingsOverride = enabled
+        keyboard.syncTranslationSettings()
+        keyboard.translateKeyTapped()
+        field.insertText(" ")
+        await waitUntil { keyboard.translationNotice != nil }
+        keyboard.performTranslationNoticeAction()
+        #expect(field.text == "Dinner at seven 七点吃晚饭")
+        keyboard.undoTranslation()
+        #expect(field.text == "Dinner at seven ")
+    }
+
+    @Test("Typing in the compose bar while it translates clears the stale \"Translating…\"")
+    func composeStaleProgress() async {
+        let (keyboard, _) = keyboard("", translator: StubTranslator(chinese: "你好"))
+        keyboard.translateKeyTapped()
+        keyboard.engine.target.insertText("Hello")
+        keyboard.translateComposeText()
+        keyboard.engine.target.insertText("!")
+        await waitUntil { !keyboard.translation.isBusy }
+        #expect(keyboard.translation.previewRow?.translation == nil)
+        #expect(keyboard.translation.previewRow?.message == FullKeyboardView.composeMessage(nil))
+    }
+
     @Test("Moving to another field closes the compose bar")
     func composeClosesOnFieldSwitch() {
         let field = Field("")

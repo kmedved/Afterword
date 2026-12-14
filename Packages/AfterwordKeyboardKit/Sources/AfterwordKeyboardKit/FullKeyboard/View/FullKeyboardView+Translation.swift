@@ -57,6 +57,10 @@ final class KeyboardTranslationState {
         let document: UUID?
     }
 
+    /// Counts the host's reports of the field changing (`textDidChange`), so the draft probe
+    /// knows when the field has answered a cursor move.
+    var fieldSyncs = 0
+
     /// Counts the keys' own edits in the field, so a hold's translation coming back after more
     /// typing never replaces text by where it happens to sit.
     var keyEdits = 0
@@ -173,7 +177,10 @@ extension FullKeyboardView {
             : (translateKeyLeads ? UIEdgeInsets(top: 0, left: width, bottom: 0, right: 0) : UIEdgeInsets(top: 0, left: 0, bottom: 0, right: width))
         let inset = layout.horizontalInset
         let band = m.stripLineBand
-        translation.composeBar?.frame = CGRect(x: inset, y: m.stripTop + lift + band.top, width: bounds.width - 2 * inset, height: band.height)
+        // The strip's own room: the Dictate key keeps its cell beside the bar, never under it.
+        let strip = layout.stripFrame
+        translation.composeBar?.frame = CGRect(x: max(inset, strip.minX), y: m.stripTop + lift + band.top,
+                                               width: min(bounds.width - inset, strip.maxX) - max(inset, strip.minX), height: band.height)
         translation.previewRow?.frame = CGRect(x: inset + m.side, y: 0, width: bounds.width - 2 * (inset + m.side), height: lift)
     }
 
@@ -217,8 +224,9 @@ extension FullKeyboardView {
             translateDictation(span)
         case .openApp:
             model.onOpenURL?(KeyboardLaunchRequest.home.url)
-        case .insert(let english, let chinese, let engine):
-            insertTranslationAtCursor(chinese, english: english, engine: engine, kind: .compose)
+        case .insert(_, let chinese, let engine):
+            // The English is still in the field: Undo takes only the inserted Chinese back.
+            insertTranslationAtCursor(chinese, english: "", engine: engine, kind: .compose)
         }
     }
 
@@ -305,11 +313,110 @@ extension FullKeyboardView {
             beginTranslationCompose(reason: nil)
         case .compose(let reason):
             beginTranslationCompose(reason: reason)
-        case .selection(let text), .draft(let text):
+        case .selection(let text):
             runTranslation(text) { [weak self] outcome in
                 self?.finishTapTranslation(outcome, english: text, plan: plan, snapshot: snapshot)
             }
+        case .draft(let text):
+            runDraftTranslation(text, plan: plan, snapshot: snapshot)
         }
+    }
+
+    /// A draft's translation, with the probe for hidden text running while it's on its way: a
+    /// field that shows only part of the draft (its paragraph, or a window of a long one) sends it
+    /// to the compose bar before anything is replaced.
+    private func runDraftTranslation(_ text: String, plan: TranslationSourcePlan, snapshot: TranslationFieldSnapshot) {
+        guard let translator = translation.translator else {
+            return finishTapTranslation(.failed(cloud: "no_translator", onDevice: nil), english: text, plan: plan, snapshot: snapshot)
+        }
+        translation.generation += 1
+        let generation = translation.generation
+        let settings = translation.settings
+        setTranslationBusy(true)
+        let translating = Task { @MainActor in await translator.translate(text, settings: settings) }
+        translation.task = Task { @MainActor [weak self] in
+            let probe = await self?.probeWholeDraft(snapshot) ?? .changed
+            guard let self, self.translation.generation == generation else { return translating.cancel() }
+            if probe == .hidden {
+                // The English stays as it was; the compose bar translates without touching it.
+                translating.cancel()
+                self.translation.generation += 1
+                self.translation.task = nil
+                self.setTranslationBusy(false)
+                self.beginTranslationCompose(reason: .partial)
+                return
+            }
+            let result = await translating.value
+            guard self.translation.generation == generation else { return }
+            self.translation.task = nil
+            self.setTranslationBusy(false)
+            self.finishTapTranslation(result, english: text, plan: plan, snapshot: snapshot)
+        }
+    }
+
+    enum DraftProbe: Equatable {
+        /// The field holds exactly the draft it showed.
+        case whole
+        /// It holds more before or after it than it showed.
+        case hidden
+        /// It changed meanwhile (the guarded replace then declines on its own).
+        case changed
+    }
+
+    /// Longest the probe waits for the field to answer a cursor move.
+    static let fieldSettleTimeout: Duration = .milliseconds(250)
+
+    /// Whether the field holds only the draft it shows. A field's view of its text can be a
+    /// window (a paragraph, a few hundred characters), and the keyboard's copy of it doesn't
+    /// learn of hidden text from its own deletions. So the cursor goes one character past each end
+    /// of the draft: where the field ends it stays at the edge; where hidden text is, it moves
+    /// into it, and the field reports text there. The cursor goes back where it was.
+    func probeWholeDraft(_ snapshot: TranslationFieldSnapshot) async -> DraftProbe {
+        let field = routedTarget.document
+        guard TranslationFieldSnapshot(field) == snapshot else { return .changed }
+        let draft = snapshot.before + snapshot.after
+        let beforeUnits = snapshot.before.utf16.count
+        let afterUnits = snapshot.after.utf16.count
+        field.adjustTextPosition(byCharacterOffset: -(beforeUnits + 1))
+        await settleField()
+        // The keyboard went away meanwhile: no more moves (the text itself was never touched).
+        if Task.isCancelled { return .changed }
+        let atStart = TranslationFieldSnapshot(field)
+        let atFieldStart = atStart.before.isEmpty
+            && (atStart.after.hasPrefix(draft) || (!atStart.after.isEmpty && draft.hasPrefix(atStart.after)))
+        guard atFieldStart else {
+            field.adjustTextPosition(byCharacterOffset: beforeUnits + 1)
+            await settleField()
+            return .hidden
+        }
+        field.adjustTextPosition(byCharacterOffset: draft.utf16.count + 1)
+        await settleField()
+        if Task.isCancelled { return .changed }
+        let atEnd = TranslationFieldSnapshot(field)
+        let atFieldEnd = atEnd.after.isEmpty
+            && (atEnd.before.hasSuffix(draft) || (!atEnd.before.isEmpty && draft.hasSuffix(atEnd.before)))
+        guard atFieldEnd else {
+            field.adjustTextPosition(byCharacterOffset: -(afterUnits + 1))
+            await settleField()
+            return .hidden
+        }
+        if afterUnits > 0 {
+            field.adjustTextPosition(byCharacterOffset: -afterUnits)
+            await settleField()
+        }
+        return TranslationFieldSnapshot(field) == snapshot ? .whole : .changed
+    }
+
+    /// Waits for the field to report a change (then a moment more for the rest of it), or
+    /// `fieldSettleTimeout`.
+    private func settleField() async {
+        let start = translation.fieldSyncs
+        let clock = ContinuousClock()
+        let deadline = clock.now + Self.fieldSettleTimeout
+        while translation.fieldSyncs == start, clock.now < deadline, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        if translation.fieldSyncs != start, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(30)) }
     }
 
     /// Runs `text` through the translator, with the busy state, and hands the outcome on unless
@@ -625,7 +732,13 @@ extension FullKeyboardView {
         guard model.hasFullAccess else { return showFullAccessHint() }
         guard !fieldBlocksTranslation else { return endTranslationCompose() }
         runTranslation(text) { [weak self] outcome in
-            guard let self, self.routedTarget.compose == text else { return }
+            guard let self, self.routedTarget.isComposing else { return }
+            guard self.routedTarget.compose == text else {
+                // Typed meanwhile: this result is for older text.
+                self.translation.previewRow?.translation = nil
+                self.translation.previewRow?.message = Self.composeMessage(nil)
+                return
+            }
             switch outcome {
             case .translated(let chinese, let engine, _):
                 self.translation.composeResult = (text, chinese, engine)
