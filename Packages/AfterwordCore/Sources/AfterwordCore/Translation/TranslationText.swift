@@ -226,9 +226,8 @@ public enum TranslationText {
                 text = lines.dropFirst().dropLast().joined(separator: "\n")
             }
         }
-        for tag in ["<message>", "</message>"] {
-            text = text.replacingOccurrences(of: tag, with: "")
-        }
+        // The tags, whole or cut short ("</message" at the end of a long reply).
+        text = text.replacingOccurrences(of: #"</?\s*message\s*>?"#, with: "", options: [.regularExpression, .caseInsensitive])
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let pairs: [(Character, Character)] = [("\"", "\""), ("“", "”"), ("「", "」")]
         let trimmedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -593,7 +593,6 @@ final class FullKeyboardView: UIView {
     var swipeOverride: Bool? { didSet { syncSwipeTyping() } }
     /// The field or its contents changed outside these keys.
     func textDidChange() {
-        translation.fieldSyncs &+= 1
         applyAppearance()
         // While you search emoji the keys still type the query, whatever the host changed.
         if routedTarget.isSearching {

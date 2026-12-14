@@ -57,12 +57,6 @@ final class KeyboardTranslationState {
         let document: UUID?
     }
 
-    /// Counts the host's reports of the field changing (`textDidChange`), so a draft's replace
-    /// knows when the field has answered its deletion.
-    var fieldSyncs = 0
-    /// A draft deleted for its translation while the field answers: the English goes back at
-    /// once if the keyboard goes away meanwhile.
-    var pendingDraft: KeyboardTranslationEdit.PendingDraft?
 
     /// Counts the keys' own edits in the field, so a hold's translation coming back after more
     /// typing never replaces text by where it happens to sit.
@@ -316,26 +310,147 @@ extension FullKeyboardView {
             beginTranslationCompose(reason: nil)
         case .compose(let reason):
             beginTranslationCompose(reason: reason)
-        case .selection(let text), .draft(let text):
+        case .selection(let text):
             runTranslation(text) { [weak self] outcome in
                 self?.finishTapTranslation(outcome, english: text, plan: plan, snapshot: snapshot)
             }
+        case .draft(let text):
+            runDraftTranslation(text, plan: plan, snapshot: snapshot)
         }
     }
 
-    /// Longest the replace waits for the field to report its text after the draft's deletion.
-    static let fieldSettleTimeout: Duration = .milliseconds(250)
-
-    /// Waits for the field to report a change (then a moment more for the rest of it), or
-    /// `fieldSettleTimeout`.
-    private func settleField() async {
-        let start = translation.fieldSyncs
-        let clock = ContinuousClock()
-        let deadline = clock.now + Self.fieldSettleTimeout
-        while translation.fieldSyncs == start, clock.now < deadline, !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(10))
+    /// A draft's translation, with the check for hidden text running while it's on its way: a
+    /// field that shows only part of the draft (its sentence, its paragraph, or a window of a
+    /// long one) sends it to the compose bar untouched.
+    private func runDraftTranslation(_ text: String, plan: TranslationSourcePlan, snapshot: TranslationFieldSnapshot) {
+        guard let translator = translation.translator else {
+            return finishTapTranslation(.failed(cloud: "no_translator", onDevice: nil), english: text, plan: plan, snapshot: snapshot)
         }
-        if translation.fieldSyncs != start, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(30)) }
+        translation.generation += 1
+        let generation = translation.generation
+        let settings = translation.settings
+        setTranslationBusy(true)
+        let translating = Task { @MainActor in await translator.translate(text, settings: settings) }
+        translation.task = Task { @MainActor [weak self] in
+            let probe = await self?.probeWholeDraft(snapshot) ?? .uncertain
+            guard let self, self.translation.generation == generation else { return translating.cancel() }
+            if probe == .hidden {
+                // The English stays as it was; the compose bar translates without touching it.
+                translating.cancel()
+                self.translation.generation += 1
+                self.translation.task = nil
+                self.setTranslationBusy(false)
+                self.beginTranslationCompose(reason: .partial)
+                return
+            }
+            let result = await translating.value
+            guard self.translation.generation == generation else { return }
+            self.translation.task = nil
+            self.setTranslationBusy(false)
+            self.finishTapTranslation(result, english: text, plan: plan, snapshot: snapshot)
+        }
+    }
+
+    enum DraftProbe: Equatable {
+        /// The field holds exactly the draft it showed.
+        case whole
+        /// It holds more before or after the draft than it showed.
+        case hidden
+        /// The field didn't answer the cursor's moves (or changed meanwhile): nothing is known,
+        /// and the guarded replace goes ahead as it would without the check.
+        case uncertain
+    }
+
+    /// How long a cursor move may take to show in what the field reports.
+    static let probeMoveTimeout: Duration = .milliseconds(500)
+    /// How long the check waits to be sure a one-character step at the draft's edge changed
+    /// nothing (the field's own edge: a host ignores a move past it).
+    static let probeEdgeTimeout: Duration = .milliseconds(300)
+
+    /// Whether the field holds only the draft it shows. A host reports a window of the text
+    /// around the cursor (its sentence, its paragraph, a few hundred characters), and the
+    /// keyboard's copy of it can't tell what lies beyond. So the cursor goes to each end of the
+    /// draft (always a move within the text, which the host reports back) and tries one character
+    /// further: at the field's edge the host ignores it and nothing changes; with hidden text
+    /// there, the cursor moves into it and the report changes. Every move is confirmed before the
+    /// next, so the cursor goes back exactly where it was.
+    func probeWholeDraft(_ snapshot: TranslationFieldSnapshot) async -> DraftProbe {
+        let field = routedTarget.document
+        guard TranslationFieldSnapshot(field) == snapshot else { return .uncertain }
+        let draft = snapshot.before + snapshot.after
+        let beforeUnits = snapshot.before.utf16.count
+        let afterUnits = snapshot.after.utf16.count
+        let head = String(draft.prefix(24))
+        let tail = String(draft.suffix(24))
+
+        // 1. To the start of what the field shows.
+        var atStart = snapshot
+        if beforeUnits > 0 {
+            guard let shown = await moveCursor(-beforeUnits, until: { $0.after.hasPrefix(head) }) else {
+                return await relocateCursor(to: snapshot)
+            }
+            atStart = shown
+        }
+        if !atStart.before.isEmpty {
+            _ = await moveCursor(beforeUnits, until: { $0 == snapshot })
+            return .hidden
+        }
+        // 2. One character further: only hidden text lets the cursor move.
+        if await moveCursor(-1, until: { $0 != atStart }, timeout: Self.probeEdgeTimeout) != nil {
+            _ = await moveCursor(beforeUnits + 1, until: { $0 == snapshot })
+            return .hidden
+        }
+        if Task.isCancelled { return .uncertain }
+        // 3. To the end of what the field shows.
+        guard let atEnd = await moveCursor(draft.utf16.count, until: { $0.before.hasSuffix(tail) }) else {
+            return await relocateCursor(to: snapshot)
+        }
+        if !atEnd.after.isEmpty {
+            _ = await moveCursor(-afterUnits, until: { $0 == snapshot })
+            return .hidden
+        }
+        // 4. One character further.
+        if await moveCursor(1, until: { $0 != atEnd }, timeout: Self.probeEdgeTimeout) != nil {
+            _ = await moveCursor(-(afterUnits + 1), until: { $0 == snapshot })
+            return .hidden
+        }
+        if Task.isCancelled { return .uncertain }
+        // 5. Back where the cursor was.
+        if afterUnits > 0, await moveCursor(-afterUnits, until: { $0 == snapshot }) == nil {
+            return await relocateCursor(to: snapshot)
+        }
+        return .whole
+    }
+
+    /// Moves the cursor by `offset` UTF-16 units and waits until the field's report satisfies
+    /// `done`; nil if it never does within `timeout` (or the keyboard went away).
+    private func moveCursor(
+        _ offset: Int,
+        until done: (TranslationFieldSnapshot) -> Bool,
+        timeout: Duration = FullKeyboardView.probeMoveTimeout
+    ) async -> TranslationFieldSnapshot? {
+        guard !Task.isCancelled else { return nil }
+        let field = routedTarget.document
+        if offset != 0 { field.adjustTextPosition(byCharacterOffset: offset) }
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while true {
+            let shown = TranslationFieldSnapshot(field)
+            if done(shown) { return shown }
+            if clock.now >= deadline || Task.isCancelled { return nil }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+    }
+
+    /// A move the field didn't confirm: where the field shows the draft whole, the cursor goes
+    /// back to where it was from where it is now; the check is then inconclusive.
+    private func relocateCursor(to snapshot: TranslationFieldSnapshot) async -> DraftProbe {
+        let field = routedTarget.document
+        let shown = TranslationFieldSnapshot(field)
+        if shown.before + shown.after == snapshot.before + snapshot.after, shown != snapshot {
+            _ = await moveCursor(snapshot.before.utf16.count - shown.before.utf16.count, until: { $0 == snapshot })
+        }
+        return .uncertain
     }
 
     /// Runs `text` through the translator, with the busy state, and hands the outcome on unless
@@ -382,50 +497,8 @@ extension FullKeyboardView {
         }
         // The field turned literal meanwhile (a host can change its traits in place).
         guard !fieldBlocksTranslation else { return }
-        if case .draft(let draft) = plan {
-            return replaceDraft(draft, chinese: chinese, english: english, engine: engine, snapshot: snapshot)
-        }
         handleApply(KeyboardTranslationEdit.apply(chinese, plan: plan, snapshot: snapshot, engine: engine, target: routedTarget.document),
                     chinese: chinese, english: english, engine: engine)
-    }
-
-    /// A draft's replace: deleted, then (once the field has reported its text, which the
-    /// keyboard's own copy of it can't tell from its deletions) the Chinese in its place, or the
-    /// English back exactly if the field showed only part of the draft. The cursor never moves
-    /// beyond the draft, and the busy state holds until it's done.
-    private func replaceDraft(_ draft: String, chinese: String, english: String, engine: TranslationEngine, snapshot: TranslationFieldSnapshot) {
-        let field = routedTarget.document
-        switch KeyboardTranslationEdit.beginDraftReplace(draft, snapshot: snapshot, target: field) {
-        case .fieldChanged:
-            return handleApply(.fieldChanged, chinese: chinese, english: english, engine: engine)
-        case .partial:
-            return handleApply(.partial, chinese: chinese, english: english, engine: engine)
-        case .deleted(let pending):
-            translation.pendingDraft = pending
-            setTranslationBusy(true)
-            let generation = translation.generation
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.awaitDraftDeletion(pending)
-                // The keyboard went away meanwhile: the English was already put back.
-                guard self.translation.pendingDraft == pending, self.translation.generation == generation else { return }
-                self.translation.pendingDraft = nil
-                self.setTranslationBusy(false)
-                let result = KeyboardTranslationEdit.finishDraftReplace(pending, translation: chinese, engine: engine, target: self.routedTarget.document)
-                self.handleApply(result, chinese: chinese, english: english, engine: engine)
-            }
-        }
-    }
-
-    /// Waits for the field to report its text after a draft's deletion: at least one answer (or
-    /// `fieldSettleTimeout`), and more while what shows is only the rest of the draft still
-    /// being deleted.
-    private func awaitDraftDeletion(_ pending: KeyboardTranslationEdit.PendingDraft) async {
-        for _ in 0..<3 {
-            await settleField()
-            let before = routedTarget.document.documentContextBeforeInput ?? ""
-            if before.isEmpty || !pending.draft.hasPrefix(before) { return }
-        }
     }
 
     private func handleApply(_ result: KeyboardTranslationEdit.ApplyResult, chinese: String, english: String, engine: TranslationEngine) {
@@ -778,10 +851,6 @@ extension FullKeyboardView {
 
     /// The keyboard is going away: a translation on its way can't go in, and the compose bar closes.
     func translationKeyboardWillDisappear() {
-        if let pending = translation.pendingDraft {
-            translation.pendingDraft = nil
-            KeyboardTranslationEdit.restoreDraft(pending, target: routedTarget.document)
-        }
         translation.generation += 1
         translation.task?.cancel()
         translation.task = nil

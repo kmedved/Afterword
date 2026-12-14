@@ -18,6 +18,8 @@ private final class Field: KeyboardTextTarget {
     var paragraphOnly = false
     /// Takes deletions but refuses anything that isn't ASCII.
     var rejectsNonASCII = false
+    /// Ignores a cursor move that would go past the text's ends (instead of stopping at the edge).
+    var ignoresMovesPastEnds = false
 
     init(_ text: String, cursor: Int? = nil, selection: Range<Int>? = nil) {
         self.text = text
@@ -71,6 +73,7 @@ private final class Field: KeyboardTextTarget {
     }
 
     func adjustTextPosition(byCharacterOffset offset: Int) {
+        if ignoresMovesPastEnds, cursor + offset < 0 || cursor + offset > text.count { return }
         selection = nil
         cursor = min(max(0, cursor + offset), text.count)
     }
@@ -251,7 +254,7 @@ struct TranslateKeyTests {
         #expect(keyboard.showsTranslateKey)
         keyboard.translateKeyTapped()
         // The draft goes, the field reports in, then the Chinese goes in.
-        await waitUntil { buffer.text == "我晚到10分钟，帮我占个座！" }
+        await waitUntil({ buffer.text == "我晚到10分钟，帮我占个座！" }, timeout: .seconds(3))
         #expect(buffer.text == "我晚到10分钟，帮我占个座！")
         #expect(translator.asked == ["Running 10 min late, save me a seat!"])
         #expect(keyboard.translationStripState?.onDevice == false)
@@ -264,7 +267,7 @@ struct TranslateKeyTests {
     func onDeviceBadge() async {
         let (keyboard, buffer) = keyboard("On my way", translator: StubTranslator(chinese: "在路上了", engine: .onDevice))
         keyboard.translateKeyTapped()
-        await waitUntil { buffer.text == "在路上了" }
+        await waitUntil({ buffer.text == "在路上了" }, timeout: .seconds(3))
         #expect(keyboard.translationStripState?.onDevice == true)
     }
 
@@ -273,7 +276,7 @@ struct TranslateKeyTests {
         let translator = StubTranslator { _ in .failed(cloud: "offline", onDevice: "apple_intelligence_off") }
         let (keyboard, buffer) = keyboard("On my way", translator: translator)
         keyboard.translateKeyTapped()
-        await waitUntil { keyboard.translationNotice != nil }
+        await waitUntil({ keyboard.translationNotice != nil }, timeout: .seconds(3))
         #expect(buffer.text == "On my way")
         #expect(keyboard.translationNotice?.title.contains("kept your English") == true)
         #expect(keyboard.translationNotice?.button == "Retry")
@@ -339,7 +342,7 @@ struct TranslateKeyTests {
         keyboard.translateKeyTapped()
         field.insertText("!")
         field.selection = 0..<2
-        await waitUntil { keyboard.translationNotice != nil }
+        await waitUntil({ keyboard.translationNotice != nil }, timeout: .seconds(3))
         #expect(keyboard.translationNotice?.button == "Insert")
         keyboard.performTranslationNoticeAction()
         #expect(field.text == "On my way!")
@@ -357,7 +360,7 @@ struct TranslateKeyTests {
         keyboard.syncTranslationSettings()
         #expect(TranslationFieldSnapshot(field).before == "Yes")
         keyboard.translateKeyTapped()
-        await waitUntil { keyboard.routedTarget.isComposing }
+        await waitUntil({ keyboard.routedTarget.isComposing }, timeout: .seconds(3))
         #expect(keyboard.routedTarget.isComposing)
         #expect(field.text == "Hi\nYes")
         #expect(field.cursor == field.text.count)
@@ -373,7 +376,7 @@ struct TranslateKeyTests {
         keyboard.translation.settingsOverride = enabled
         keyboard.syncTranslationSettings()
         keyboard.translateKeyTapped()
-        await waitUntil { keyboard.routedTarget.isComposing }
+        await waitUntil({ keyboard.routedTarget.isComposing }, timeout: .seconds(3))
         #expect(keyboard.routedTarget.isComposing)
         #expect(field.text == draft)
     }
@@ -386,27 +389,56 @@ struct TranslateKeyTests {
         keyboard.translation.settingsOverride = enabled
         keyboard.syncTranslationSettings()
         keyboard.translateKeyTapped()
-        await waitUntil { field.text == "我晚点到，帮我占个座" }
+        await waitUntil({ field.text == "我晚点到，帮我占个座" }, timeout: .seconds(3))
         #expect(field.text == "我晚点到，帮我占个座")
         keyboard.undoTranslation()
         #expect(field.text == "Running late, save me a seat")
         #expect(field.cursor == 12)
     }
 
-    @Test("The keyboard going away while the field reports in puts the English back at once, cursor and all")
-    func hideDuringReplace() async {
-        let field = Field("Running late, save me a seat", cursor: 12)
+    @Test("A field showing only the last sentence: the check finds the rest and the compose bar opens, nothing replaced")
+    func hiddenSentenceRestored() async {
+        let field = Field("Hi there. Running late. Save me a seat")
+        field.visibleBefore = 14
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
+        keyboard.translation.translator = StubTranslator(chinese: "帮我占个座")
+        keyboard.translation.settingsOverride = enabled
+        keyboard.syncTranslationSettings()
+        keyboard.translateKeyTapped()
+        await waitUntil({ keyboard.routedTarget.isComposing }, timeout: .seconds(3))
+        #expect(keyboard.routedTarget.isComposing)
+        #expect(field.text == "Hi there. Running late. Save me a seat")
+        #expect(field.cursor == field.text.count)
+    }
+
+    @Test("A host that ignores moves past the text (as Messages does): a short whole draft still translates in place")
+    func ignoredEdgeMoves() async {
+        let field = Field("Hi", cursor: 1)
+        field.ignoresMovesPastEnds = true
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
+        keyboard.translation.translator = StubTranslator(chinese: "嗨")
+        keyboard.translation.settingsOverride = enabled
+        keyboard.syncTranslationSettings()
+        keyboard.translateKeyTapped()
+        await waitUntil({ field.text == "嗨" }, timeout: .seconds(3))
+        #expect(field.text == "嗨")
+        #expect(!keyboard.routedTarget.isComposing)
+        keyboard.undoTranslation()
+        #expect(field.text == "Hi")
+        #expect(field.cursor == 1)
+    }
+
+    @Test("The keyboard going away during the check leaves the text untouched")
+    func hideDuringCheck() async {
+        let field = Field("Running late, save me a seat")
         let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
         keyboard.translation.translator = StubTranslator(chinese: "我晚点到，帮我占个座")
         keyboard.translation.settingsOverride = enabled
         keyboard.syncTranslationSettings()
         keyboard.translateKeyTapped()
-        await waitUntil { field.text.isEmpty }
-        #expect(keyboard.translation.pendingDraft != nil)
+        try? await Task.sleep(for: .milliseconds(100))
         keyboard.translationKeyboardWillDisappear()
-        #expect(field.text == "Running late, save me a seat")
-        #expect(field.cursor == 12)
-        try? await Task.sleep(for: .milliseconds(400))
+        try? await Task.sleep(for: .milliseconds(1_200))
         #expect(field.text == "Running late, save me a seat")
     }
 
@@ -419,7 +451,7 @@ struct TranslateKeyTests {
         keyboard.syncTranslationSettings()
         keyboard.translateKeyTapped()
         field.insertText(" ")
-        await waitUntil { keyboard.translationNotice != nil }
+        await waitUntil({ keyboard.translationNotice != nil }, timeout: .seconds(3))
         keyboard.performTranslationNoticeAction()
         #expect(field.text == "Dinner at seven 七点吃晚饭")
         keyboard.undoTranslation()
@@ -457,7 +489,7 @@ struct TranslateKeyTests {
         let translator = StubTranslator { _ in .alreadyChinese }
         let (keyboard, buffer) = keyboard("在路上了", translator: translator)
         keyboard.translateKeyTapped()
-        await waitUntil { keyboard.translationStatus == "Already in Chinese" }
+        await waitUntil({ keyboard.translationStatus == "Already in Chinese" }, timeout: .seconds(3))
         #expect(buffer.text == "在路上了")
     }
 }

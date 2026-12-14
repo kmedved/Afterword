@@ -121,6 +121,9 @@ struct TranslationTextTests {
     func wrappers() {
         #expect(TranslationText.stripWrappers("<message>\n在路上了\n</message>", source: "On my way") == "在路上了")
         #expect(TranslationText.stripWrappers("```\n在路上了\n```", source: "On my way") == "在路上了")
+        #expect(TranslationText.stripWrappers("在路上了</message", source: "On my way") == "在路上了")
+        #expect(TranslationText.stripWrappers("<message>在路上了</ message >", source: "On my way") == "在路上了")
+        #expect(TranslationValidator.accept("我晚点到。</message", source: "Running late.") == .success("我晚点到。"))
         #expect(TranslationText.stripWrappers("“在路上了”", source: "On my way") == "在路上了")
         #expect(TranslationText.stripWrappers("“好”和“行”", source: "Good and OK") == "“好”和“行”")
     }
