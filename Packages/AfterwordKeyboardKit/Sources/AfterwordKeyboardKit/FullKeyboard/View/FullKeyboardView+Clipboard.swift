@@ -90,6 +90,7 @@ extension FullKeyboardView {
             return
         }
         if emojiPanel != nil { closeEmojiPanel() }
+        endTranslationCompose()
         engine.commitHangulComposition()
         typingLog?.ui("clipboard_history_open")
         dismissStyleMenu()

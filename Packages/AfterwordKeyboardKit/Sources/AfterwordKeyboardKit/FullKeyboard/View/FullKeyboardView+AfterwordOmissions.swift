@@ -5,12 +5,12 @@ import AfterwordCore
 // unchanged and later syncs stay mechanical:
 // - In-keyboard Parakeet's download notice (Afterword's keyboard dictates with Apple Speech or
 //   hands off to the app's warm session).
-// - Live translation and its strip notice.
+// - Hex's sticky "Translate what I say" dictation mode (Afterword's 中 key translates on one tap
+//   or one hold instead; its notice is `translationNotice` in FullKeyboardView+Translation).
 // - Multi-language input-mode signals: Afterword's keyboard types English only
 //   (`syncLanguage`).
 extension FullKeyboardView {
     var modelNotice: KeyboardStripNotice? { nil }
     func hideModelNotice() {}
-    var translationNotice: KeyboardStripNotice? { nil }
     func refreshLanguageSignals() {}
 }

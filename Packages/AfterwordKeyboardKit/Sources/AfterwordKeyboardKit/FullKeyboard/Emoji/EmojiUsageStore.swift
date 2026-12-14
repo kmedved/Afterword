@@ -101,7 +101,8 @@ final class EmojiUsageStore {
 }
 
 /// The keyboard's text target while the emoji panel is up: the field, or the emoji search's
-/// query while you search, so the letter keys type into the search instead of the field.
+/// query while you search, so the letter keys type into the search instead of the field. The
+/// translation compose bar (`compose`) routes the keys the same way while it's open.
 @MainActor
 final class EmojiRoutedTarget: KeyboardTextTarget {
     let document: KeyboardTextTarget
@@ -109,52 +110,76 @@ final class EmojiRoutedTarget: KeyboardTextTarget {
     var query: String?
     /// Return while searching.
     var onSearchReturn: (() -> Void)?
+    /// Set while the translation compose bar is open; the keys type the English here.
+    var compose: String?
+    /// Return in the compose bar (it translates).
+    var onComposeReturn: (() -> Void)?
 
     init(document: KeyboardTextTarget) {
         self.document = document
     }
 
     var isSearching: Bool { query != nil }
+    var isComposing: Bool { compose != nil }
+    /// The keys type into a buffer of the keyboard's own, not the field.
+    var isRouted: Bool { isSearching || isComposing }
+    private var buffer: String? { query ?? compose }
 
-    var documentContextBeforeInput: String? { query ?? document.documentContextBeforeInput }
-    var documentContextAfterInput: String? { isSearching ? nil : document.documentContextAfterInput }
-    var hasText: Bool { query.map { !$0.isEmpty } ?? document.hasText }
-    var autocapitalizationType: UITextAutocapitalizationType? { isSearching ? UITextAutocapitalizationType.none : document.autocapitalizationType }
-    var autocorrectionType: UITextAutocorrectionType? { isSearching ? .no : document.autocorrectionType }
-    var keyboardType: UIKeyboardType? { isSearching ? .default : document.keyboardType }
-    var returnKeyType: UIReturnKeyType? { isSearching ? .done : document.returnKeyType }
-    var enablesReturnKeyAutomatically: Bool? { isSearching ? false : document.enablesReturnKeyAutomatically }
+    var documentContextBeforeInput: String? { buffer ?? document.documentContextBeforeInput }
+    var documentContextAfterInput: String? { isRouted ? nil : document.documentContextAfterInput }
+    var hasText: Bool { buffer.map { !$0.isEmpty } ?? document.hasText }
+    var autocapitalizationType: UITextAutocapitalizationType? {
+        isSearching ? UITextAutocapitalizationType.none : (isComposing ? .sentences : document.autocapitalizationType)
+    }
+    // No autocorrect in the compose bar: the strip that would show a correction is the bar itself.
+    var autocorrectionType: UITextAutocorrectionType? { isRouted ? .no : document.autocorrectionType }
+    var keyboardType: UIKeyboardType? { isRouted ? .default : document.keyboardType }
+    var returnKeyType: UIReturnKeyType? { isSearching ? .done : (isComposing ? .go : document.returnKeyType) }
+    var enablesReturnKeyAutomatically: Bool? { isSearching ? false : (isComposing ? true : document.enablesReturnKeyAutomatically) }
     var keyboardAppearance: UIKeyboardAppearance? { document.keyboardAppearance }
-    var textContentType: UITextContentType? { isSearching ? nil : document.textContentType }
-    var smartQuotesType: UITextSmartQuotesType? { isSearching ? .no : document.smartQuotesType }
-    var smartDashesType: UITextSmartDashesType? { isSearching ? .no : document.smartDashesType }
-    var selectedText: String? { isSearching ? nil : document.selectedText }
-    var isSecureTextEntry: Bool? { isSearching ? nil : document.isSecureTextEntry }
+    var textContentType: UITextContentType? { isRouted ? nil : document.textContentType }
+    var smartQuotesType: UITextSmartQuotesType? { isRouted ? .no : document.smartQuotesType }
+    var smartDashesType: UITextSmartDashesType? { isRouted ? .no : document.smartDashesType }
+    var selectedText: String? { isRouted ? nil : document.selectedText }
+    var isSecureTextEntry: Bool? { isRouted ? nil : document.isSecureTextEntry }
     var documentIdentifier: UUID? { document.documentIdentifier }
 
     func insertText(_ text: String) {
-        guard let current = query else {
-            document.insertText(text)
+        if let current = query {
+            if text.contains("\n") {
+                onSearchReturn?()
+            } else {
+                query = current + text
+            }
             return
         }
-        if text.contains("\n") {
-            onSearchReturn?()
-        } else {
-            query = current + text
+        if let current = compose {
+            if text.contains("\n") {
+                onComposeReturn?()
+            } else {
+                compose = String((current + text).prefix(TranslationSource.maxCharacters))
+            }
+            return
         }
+        document.insertText(text)
     }
 
     func deleteBackward() {
-        guard var current = query else {
-            document.deleteBackward()
+        if var current = query {
+            if !current.isEmpty { current.removeLast() }
+            query = current
             return
         }
-        if !current.isEmpty { current.removeLast() }
-        query = current
+        if var current = compose {
+            if !current.isEmpty { current.removeLast() }
+            compose = current
+            return
+        }
+        document.deleteBackward()
     }
 
     func adjustTextPosition(byCharacterOffset offset: Int) {
-        guard !isSearching else { return }
+        guard !isRouted else { return }
         document.adjustTextPosition(byCharacterOffset: offset)
     }
 }

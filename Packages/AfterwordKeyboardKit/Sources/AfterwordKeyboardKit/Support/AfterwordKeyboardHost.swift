@@ -35,6 +35,13 @@ public final class AfterwordKeyboardHost {
     /// The keys typed, deleted, or pasted something.
     public var onTextEdit: (() -> Void)?
 
+    /// What the 中 key translates with (Settings › Keyboard › Translation). Without one, 中
+    /// says translation isn't available here.
+    public var translator: KeyboardTranslating? {
+        get { keyboard.translation.translator }
+        set { keyboard.translation.translator = newValue }
+    }
+
     /// The keyboard extension's keys, typing into `controller.textDocumentProxy`. The globe key
     /// follows `controller.needsInputModeSwitchKey` and lists input modes through
     /// `handleInputModeList(from:with:)`.
@@ -97,6 +104,7 @@ public final class AfterwordKeyboardHost {
         finishDictationOutcome(trigger: "hide")
         #endif
         model.dismissDictationBlock()
+        keyboard.translationKeyboardWillDisappear()
         keyboard.engine.commitHangulComposition()
         keyboard.tearDownKeyHaptics()
         TypingJournal.sharedIfEnabled()?.save()
@@ -126,6 +134,7 @@ public final class AfterwordKeyboardHost {
     public func syncSettings() {
         KeyboardKitPreferences.applyTypingSettings()
         keyboard.syncSettings()
+        keyboard.syncTranslationSettings()
     }
 
     /// Frees optional memory (emoji index, haptics, an idle recording panel).

@@ -61,6 +61,9 @@ public final class KeyboardDictationModel: ObservableObject {
     @Published public var isWarmAvailable = false
     /// In-keyboard dictation can take a tap now (iOS 26+, Automatic capture mode).
     @Published public var canDictateInKeyboard = false
+    /// A hold on 中 started the dictation under way (or about to start): its text goes in as
+    /// Mandarin, so the host keeps it out of anything that learns from dictations.
+    public internal(set) var translatesNextDictation = false
     /// A short failure shown in the strip's status slot.
     @Published public var failureMessage: String?
     @Published public var dictationBlock: KeyboardDictationBlock?

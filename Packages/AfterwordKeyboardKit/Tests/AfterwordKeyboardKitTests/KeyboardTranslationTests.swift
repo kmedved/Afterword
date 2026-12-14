@@ -1,0 +1,414 @@
+import AfterwordCore
+@testable import AfterwordKeyboardKit
+import Foundation
+import Testing
+import UIKit
+
+/// A field with a selection and, like some hosts, a limited window of text before the cursor.
+@MainActor
+private final class Field: KeyboardTextTarget {
+    var text: String
+    var cursor: Int
+    var selection: Range<Int>?
+    /// Characters before the cursor the "host" shows (nil: all of them).
+    var visibleBefore: Int?
+    var contentType: UITextContentType?
+    var document: UUID? = UUID()
+
+    init(_ text: String, cursor: Int? = nil, selection: Range<Int>? = nil) {
+        self.text = text
+        self.cursor = cursor ?? text.count
+        self.selection = selection
+    }
+
+    private func index(_ offset: Int) -> String.Index { text.index(text.startIndex, offsetBy: offset) }
+
+    var documentContextBeforeInput: String? {
+        let start = selection?.lowerBound ?? cursor
+        let before = String(text[..<index(start)])
+        guard let visibleBefore else { return before }
+        return String(before.suffix(visibleBefore))
+    }
+    var documentContextAfterInput: String? { String(text[index(selection?.upperBound ?? cursor)...]) }
+    var hasText: Bool { !text.isEmpty }
+    var autocapitalizationType: UITextAutocapitalizationType? { .sentences }
+    var keyboardType: UIKeyboardType? { .default }
+    var returnKeyType: UIReturnKeyType? { .default }
+    var keyboardAppearance: UIKeyboardAppearance? { .default }
+    var smartQuotesType: UITextSmartQuotesType? { .default }
+    var smartDashesType: UITextSmartDashesType? { .default }
+    var textContentType: UITextContentType? { contentType }
+    var selectedText: String? { selection.map { String(text[index($0.lowerBound)..<index($0.upperBound)]) } }
+    var documentIdentifier: UUID? { document }
+
+    func insertText(_ inserted: String) {
+        if let selection {
+            text.replaceSubrange(index(selection.lowerBound)..<index(selection.upperBound), with: inserted)
+            cursor = selection.lowerBound + inserted.count
+            self.selection = nil
+            return
+        }
+        text.insert(contentsOf: inserted, at: index(cursor))
+        cursor += inserted.count
+    }
+
+    func deleteBackward() {
+        if let selection {
+            text.removeSubrange(index(selection.lowerBound)..<index(selection.upperBound))
+            cursor = selection.lowerBound
+            self.selection = nil
+            return
+        }
+        guard cursor > 0 else { return }
+        text.remove(at: index(cursor - 1))
+        cursor -= 1
+    }
+
+    func adjustTextPosition(byCharacterOffset offset: Int) {
+        selection = nil
+        cursor = min(max(0, cursor + offset), text.count)
+    }
+}
+
+/// A translator that answers at once, and counts what it was asked.
+@MainActor
+private final class StubTranslator: KeyboardTranslating {
+    var outcome: (String) -> TranslationOutcome
+    var readBackText: String?
+    private(set) var asked: [String] = []
+
+    init(_ outcome: @escaping (String) -> TranslationOutcome) {
+        self.outcome = outcome
+    }
+
+    convenience init(chinese: String, engine: TranslationEngine = .cloud(.sonnet55)) {
+        self.init { _ in .translated(chinese, engine: engine, milliseconds: 10) }
+    }
+
+    func translate(_ text: String, settings: KeyboardTranslationSettings) async -> TranslationOutcome {
+        asked.append(text)
+        return outcome(text)
+    }
+
+    func readBack(_ chinese: String, settings: KeyboardTranslationSettings) async -> String? { readBackText }
+}
+
+@MainActor
+private func waitUntil(_ condition: @MainActor () -> Bool, timeout: Duration = .seconds(2)) async {
+    let deadline = ContinuousClock.now + timeout
+    while !condition(), ContinuousClock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+private var enabled: KeyboardTranslationSettings {
+    var settings = KeyboardTranslationSettings.default
+    settings.enabled = true
+    return settings
+}
+
+@MainActor
+@Suite("Keyboard translation: what a tap reads")
+struct TranslationPlanTests {
+    @Test("A selection is translated on its own")
+    func selection() {
+        let snapshot = TranslationFieldSnapshot(before: "Hi ", after: " there", selected: "Lily", document: UUID())
+        #expect(KeyboardTranslationEdit.plan(snapshot) == .selection("Lily"))
+    }
+
+    @Test("Otherwise the whole draft, cursor anywhere in it")
+    func draft() {
+        let snapshot = TranslationFieldSnapshot(before: "Running 10 min", after: " late", document: UUID())
+        #expect(KeyboardTranslationEdit.plan(snapshot) == .draft("Running 10 min late"))
+    }
+
+    @Test("An empty field opens the compose bar; several lines or a long draft go there too")
+    func composeFallbacks() {
+        #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: "  ", after: "", document: UUID())) == .empty)
+        #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: "Hi\nthere", after: "", document: UUID())) == .compose(.multiLine))
+        let long = String(repeating: "word ", count: 130)
+        #expect(KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: long, after: "", document: UUID())) == .compose(.long))
+    }
+}
+
+@MainActor
+@Suite("Keyboard translation: guarded replace and Undo")
+struct TranslationEditTests {
+    @Test("The draft is replaced whole, and Undo puts the exact English back with the cursor where it was")
+    func draftMidCursorRoundTrip() {
+        let field = Field("Running late, save me a seat", cursor: 12)
+        let snapshot = TranslationFieldSnapshot(field)
+        let plan = KeyboardTranslationEdit.plan(snapshot)
+        let result = KeyboardTranslationEdit.apply("我晚点到，帮我占个座", plan: plan, snapshot: snapshot, engine: .cloud(.sonnet55), target: field)
+        guard case .applied(let applied) = result else { Issue.record("\(result)"); return }
+        #expect(field.text == "我晚点到，帮我占个座")
+        #expect(KeyboardTranslationEdit.undo(applied, target: field))
+        #expect(field.text == "Running late, save me a seat")
+        #expect(field.cursor == 12)
+    }
+
+    @Test("A field that changed while the translation was on its way is never touched")
+    func fieldChanged() {
+        let field = Field("On my way")
+        let snapshot = TranslationFieldSnapshot(field)
+        field.insertText("!")
+        let result = KeyboardTranslationEdit.apply("在路上了", plan: .draft("On my way"), snapshot: snapshot, engine: .cloud(.sonnet55), target: field)
+        #expect(result == .fieldChanged)
+        #expect(field.text == "On my way!")
+    }
+
+    @Test("A host that showed only part of the draft gets the English back exactly, and nothing is half-translated")
+    func truncatedContext() {
+        let field = Field("I wrote a long first sentence here. Then a short one")
+        field.visibleBefore = 14
+        let snapshot = TranslationFieldSnapshot(field)
+        #expect(snapshot.before == "Then a short one".suffix(14).description)
+        let plan = KeyboardTranslationEdit.plan(snapshot)
+        let result = KeyboardTranslationEdit.apply("然后一个短的", plan: plan, snapshot: snapshot, engine: .cloud(.sonnet55), target: field)
+        #expect(result == .partial)
+        #expect(field.text == "I wrote a long first sentence here. Then a short one")
+        #expect(field.cursor == field.text.count)
+    }
+
+    @Test("A selection is replaced in place and Undo restores it")
+    func selectionRoundTrip() {
+        let field = Field("Tell Grandma hi", selection: 5..<12)
+        let snapshot = TranslationFieldSnapshot(field)
+        let result = KeyboardTranslationEdit.apply("奶奶", plan: .selection("Grandma"), snapshot: snapshot, engine: .onDevice, target: field)
+        guard case .applied(let applied) = result else { Issue.record("\(result)"); return }
+        #expect(field.text == "Tell 奶奶 hi")
+        #expect(applied.engine.isOnDevice)
+        #expect(KeyboardTranslationEdit.undo(applied, target: field))
+        #expect(field.text == "Tell Grandma hi")
+    }
+
+    @Test("Undo refuses once the field moved on or is another field")
+    func undoGuards() {
+        let field = Field("On my way")
+        let snapshot = TranslationFieldSnapshot(field)
+        guard case .applied(let applied) = KeyboardTranslationEdit.apply("在路上了", plan: .draft("On my way"), snapshot: snapshot, engine: .cloud(.sonnet55), target: field) else {
+            Issue.record("not applied"); return
+        }
+        field.insertText("！")
+        #expect(!KeyboardTranslationEdit.canUndo(applied, target: field))
+        field.deleteBackward()
+        field.document = UUID()
+        #expect(!KeyboardTranslationEdit.undo(applied, target: field))
+        #expect(field.text == "在路上了")
+    }
+}
+
+@MainActor
+@Suite("Keyboard translation: the 中 key")
+struct TranslateKeyTests {
+    private func keyboard(_ text: String, translator: StubTranslator, settings: KeyboardTranslationSettings = enabled) -> (FullKeyboardView, KeyboardTextBuffer) {
+        let buffer = KeyboardTextBuffer(text: text)
+        let model = KeyboardDictationModel()
+        let keyboard = FullKeyboardView(model: model, target: buffer)
+        keyboard.translation.translator = translator
+        keyboard.translation.settingsOverride = settings
+        keyboard.syncTranslationSettings()
+        return (keyboard, buffer)
+    }
+
+    @Test("Tap 中 translates what's typed; Undo puts the English back")
+    func tapAndUndo() async {
+        let translator = StubTranslator(chinese: "我晚到10分钟，帮我占个座！")
+        let (keyboard, buffer) = keyboard("Running 10 min late, save me a seat!", translator: translator)
+        #expect(keyboard.showsTranslateKey)
+        keyboard.translateKeyTapped()
+        await waitUntil { buffer.text != "Running 10 min late, save me a seat!" }
+        #expect(buffer.text == "我晚到10分钟，帮我占个座！")
+        #expect(translator.asked == ["Running 10 min late, save me a seat!"])
+        #expect(keyboard.translationStripState?.onDevice == false)
+        keyboard.undoTranslation()
+        #expect(buffer.text == "Running 10 min late, save me a seat!")
+        #expect(keyboard.translationStripState == nil)
+    }
+
+    @Test("Apple Foundation Models' translation is marked On-device beside Undo")
+    func onDeviceBadge() async {
+        let (keyboard, buffer) = keyboard("On my way", translator: StubTranslator(chinese: "在路上了", engine: .onDevice))
+        keyboard.translateKeyTapped()
+        await waitUntil { buffer.text == "在路上了" }
+        #expect(keyboard.translationStripState?.onDevice == true)
+    }
+
+    @Test("Both engines failing keeps the English and says so")
+    func failureKeepsEnglish() async {
+        let translator = StubTranslator { _ in .failed(cloud: "offline", onDevice: "apple_intelligence_off") }
+        let (keyboard, buffer) = keyboard("On my way", translator: translator)
+        keyboard.translateKeyTapped()
+        await waitUntil { keyboard.translationNotice != nil }
+        #expect(buffer.text == "On my way")
+        #expect(keyboard.translationNotice?.title.contains("kept your English") == true)
+        #expect(keyboard.translationNotice?.button == "Retry")
+    }
+
+    @Test("Without a key or Apple Intelligence, the notice points to Afterword")
+    func failureNoKey() {
+        let (detail, action) = FullKeyboardView.failureDetail(cloud: "missing_key_anthropic", onDevice: "apple_intelligence_off")
+        #expect(action == .openApp)
+        #expect(detail.contains("API key"))
+    }
+
+    @Test("Literal fields never show 中, and a tap there does nothing")
+    func literalFieldsBlocked() async {
+        let field = Field("hunter2")
+        field.contentType = .password
+        let translator = StubTranslator(chinese: "不行")
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
+        keyboard.translation.translator = translator
+        keyboard.translation.settingsOverride = enabled
+        keyboard.syncTranslationSettings()
+        #expect(!keyboard.showsTranslateKey)
+        keyboard.translateKeyTapped()
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(translator.asked.isEmpty)
+        #expect(field.text == "hunter2")
+    }
+
+    @Test("Off in Settings (the default), 中 doesn't show")
+    func offByDefault() {
+        let (keyboard, _) = keyboard("Hi", translator: StubTranslator(chinese: "嗨"), settings: .default)
+        #expect(!keyboard.showsTranslateKey)
+    }
+
+    @Test("A multi-line draft opens the compose bar; its translation goes in at the cursor, and Undo puts the English there")
+    func composeFallback() async {
+        let translator = StubTranslator(chinese: "到家了跟我说一声")
+        let (keyboard, buffer) = keyboard("Hi!\nSee you", translator: translator)
+        keyboard.translateKeyTapped()
+        #expect(keyboard.routedTarget.isComposing)
+        #expect(translator.asked.isEmpty)
+        // The keys type into the compose bar, not the field.
+        keyboard.engine.target.insertText("Let me know when you're home safe")
+        #expect(buffer.text == "Hi!\nSee you")
+        keyboard.translateComposeText()
+        await waitUntil { keyboard.translation.previewRow?.translation != nil }
+        #expect(keyboard.translation.previewRow?.translation == "到家了跟我说一声")
+        keyboard.translation.previewRow?.onInsert?()
+        #expect(!keyboard.routedTarget.isComposing)
+        #expect(buffer.text == "Hi!\nSee you到家了跟我说一声")
+        keyboard.undoTranslation()
+        #expect(buffer.text == "Hi!\nSee youLet me know when you're home safe")
+    }
+
+    @Test("Chinese already in the field isn't sent")
+    func alreadyChinese() async {
+        let translator = StubTranslator { _ in .alreadyChinese }
+        let (keyboard, buffer) = keyboard("在路上了", translator: translator)
+        keyboard.translateKeyTapped()
+        await waitUntil { keyboard.translationStatus == "Already in Chinese" }
+        #expect(buffer.text == "在路上了")
+    }
+}
+
+@MainActor
+@Suite("Keyboard translation: hold 中 to speak")
+struct TranslateHoldTests {
+    private func host(_ text: String = "", translator: StubTranslator) -> (AfterwordKeyboardHost, KeyboardTextBuffer, KeyboardDictationModel) {
+        let buffer = KeyboardTextBuffer(text: text)
+        let model = KeyboardDictationModel()
+        model.isWarmAvailable = true
+        model.onDictateTap = {}
+        let host = AfterwordKeyboardHost(buffer: buffer, model: model)
+        host.translator = translator
+        host.keyboard.translation.settingsOverride = enabled
+        host.keyboard.syncTranslationSettings()
+        return (host, buffer, model)
+    }
+
+    @Test("Spoken English goes in, turns into Mandarin, and Undo restores what was said")
+    func spokenRoundTrip() async {
+        let translator = StubTranslator(chinese: "能帮我3:15去学校接Lily吗？")
+        let (host, buffer, model) = host(translator: translator)
+        host.keyboard.translateKeyHeld()
+        #expect(model.translatesNextDictation)
+        model.stagePhase = .recording
+        host.keyboard.syncTranslationHold()
+        host.insertDictation("Can you pick up Lily from school at 3:15?")
+        await waitUntil { buffer.text.contains("Lily吗") }
+        #expect(buffer.text == "能帮我3:15去学校接Lily吗？")
+        #expect(!model.translatesNextDictation)
+        host.keyboard.undoTranslation()
+        #expect(buffer.text == "Can you pick up Lily from school at 3:15?")
+    }
+
+    @Test("A hold whose dictation ended without text lapses: the next plain dictation stays English")
+    func holdLapses() async {
+        let translator = StubTranslator(chinese: "不该翻译")
+        let (host, buffer, model) = host(translator: translator)
+        host.keyboard.translateKeyHeld()
+        model.stagePhase = .recording
+        host.keyboard.syncTranslationHold()
+        model.stagePhase = .idle
+        host.keyboard.syncTranslationHold()
+        #expect(!model.translatesNextDictation)
+        host.insertDictation("Plain English dictation.")
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(translator.asked.isEmpty)
+        #expect(buffer.text == "Plain English dictation.")
+    }
+
+    @Test("The normal Dictate key never translates")
+    func dictateKeyStaysEnglish() async {
+        let translator = StubTranslator(chinese: "不该翻译")
+        let (host, buffer, _) = host(translator: translator)
+        host.keyboard.dictateKeyHeld()
+        host.insertDictation("Just English.")
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(translator.asked.isEmpty)
+        #expect(buffer.text == "Just English.")
+    }
+
+    @Test("A failed translation keeps what was said, with a notice")
+    func spokenFailure() async {
+        let translator = StubTranslator { _ in .failed(cloud: "timeout", onDevice: "timeout") }
+        let (host, buffer, model) = host(translator: translator)
+        host.keyboard.translateKeyHeld()
+        model.stagePhase = .transcribing
+        host.keyboard.syncTranslationHold()
+        host.insertDictation("On my way")
+        await waitUntil { host.keyboard.translationNotice != nil }
+        #expect(buffer.text == "On my way")
+        #expect(host.keyboard.translationNotice?.title.contains("kept what you said") == true)
+    }
+}
+
+@MainActor
+@Suite("Keyboard translation: the keyboard's translator")
+struct KeyboardTranslatorTests {
+    @Test("The keyboard's translator sends the message to the chosen model with the saved key")
+    func cloudPath() async {
+        let client = CloudTranslationClient { request in
+            #expect(request.value(forHTTPHeaderField: "x-api-key") == "sk-ant-test")
+            let data = try JSONSerialization.data(withJSONObject: ["stop_reason": "end_turn", "content": [["type": "text", "text": "在路上了。"]]])
+            return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let translator = KeyboardTranslator(client: client, loadKey: { $0 == .anthropic ? "sk-ant-test" : nil }, registry: .init())
+        var settings = enabled
+        settings.onDeviceFallback = false
+        let outcome = await translator.translate("On my way", settings: settings)
+        guard case .translated(let text, let engine, _) = outcome else { Issue.record("\(outcome)"); return }
+        #expect(text == "在路上了")
+        #expect(engine == .cloud(.sonnet55))
+    }
+
+    @Test("Offline with the fallback off, the English stays and nothing else is tried")
+    func offline() async {
+        let client = CloudTranslationClient { _ in throw URLError(.notConnectedToInternet) }
+        let translator = KeyboardTranslator(client: client, loadKey: { _ in "key" }, registry: .init())
+        var settings = enabled
+        settings.onDeviceFallback = false
+        #expect(await translator.translate("On my way", settings: settings) == .failed(cloud: "offline", onDevice: nil))
+    }
+
+    @Test("No key for the chosen provider is said plainly")
+    func noKey() async {
+        let translator = KeyboardTranslator(loadKey: { _ in nil }, registry: .init())
+        var settings = enabled
+        settings.onDeviceFallback = false
+        #expect(await translator.translate("On my way", settings: settings) == .failed(cloud: "missing_key_anthropic", onDevice: nil))
+    }
+}

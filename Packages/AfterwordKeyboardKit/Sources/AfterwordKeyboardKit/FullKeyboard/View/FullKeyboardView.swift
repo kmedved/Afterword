@@ -42,6 +42,9 @@ final class FullKeyboardView: UIView {
     let callout = KeyCalloutView()
     let accentCallout = AccentCalloutView()
     let dictateKey = DictateKeyControl()
+    /// The 中 key and its state (Settings › Keyboard › Translation; `FullKeyboardView+Translation`).
+    let translateKey = TranslateKeyControl()
+    let translation = KeyboardTranslationState()
     let globeButton = UIButton(type: .custom)
     /// The words' side of the soft edge the recording bar's dots come out of the Dictate key behind
     /// (`StripRevealMask`); only while the bar is coming, shown, or going.
@@ -202,6 +205,9 @@ final class FullKeyboardView: UIView {
         backgroundColor = .clear
 
         addSubview(stripView)
+        // Under the keys' plane (which passes strip touches through) and the recording panel.
+        addSubview(translateKey)
+        translateKey.isHidden = true
         addSubview(plane)
         addSubview(selectionStrip)
         addSubview(dictateKey)
@@ -231,6 +237,15 @@ final class FullKeyboardView: UIView {
             self.keyFeedback()
         }
         stripView.onUndoDictation = { [weak self] in self?.undoDictation() }
+        stripView.onUndoTranslation = { [weak self] in self?.undoTranslation() }
+        translation.onPendingHoldChange = { [weak model] pending in model?.translatesNextDictation = pending }
+        translateKey.onTap = { [weak self] in self?.translateKeyTapped() }
+        translateKey.onHold = { [weak self] in self?.translateKeyHeld() }
+        translateKey.onHoldRelease = { [weak self] in self?.translateKeyReleased() }
+        translateKey.yieldsTouch = { [weak self] point in
+            guard let self else { return false }
+            return self.engine.takesStripTouch(at: self.translateKey.convert(point, to: self.plane))
+        }
         stripView.onPaste = { [weak self] in self?.pasteFromClipboard() }
         stripView.onHoldPaste = { [weak self] in self?.openClipboardPanelFromHold() }
         stripView.onOpenClipboardHistory = { [weak self] in
@@ -259,6 +274,7 @@ final class FullKeyboardView: UIView {
                 self.model.onRetrySavedRecording?()
                 return self.refreshStrip()
             }
+            if self.translationNotice != nil { return self.performTranslationNoticeAction() }
             if self.showsFullAccessHint { return self.openSetupFromHint() }
         }
         stripView.onNextKeyboard = { [weak self] in
@@ -310,7 +326,12 @@ final class FullKeyboardView: UIView {
                 self.refreshEmojiSearch()
                 return
             }
+            if self.routedTarget.isComposing {
+                self.refreshTranslationCompose()
+                return
+            }
             self.hideUndo()
+            self.translationDidEdit()
             self.vocabularyOffer = nil
             self.hideFullAccessHint()
             self.hideAllowPasteHint()
@@ -319,7 +340,7 @@ final class FullKeyboardView: UIView {
             self.onTextEdit?()
         }
         engine.onReturn = { [weak self] in
-            guard self?.routedTarget.isSearching == false else { return }
+            guard self?.routedTarget.isRouted == false else { return }
             self?.onReturnKey?()
         }
         engine.onEmojiKey = { [weak self] in self?.emojiKeyTapped() }
@@ -412,7 +433,7 @@ final class FullKeyboardView: UIView {
 
     /// Room above the strip for the emoji search results. The strip itself keeps its height in
     /// every state, the recording bar's included.
-    private var lift: CGFloat { emojiSearchLift }
+    private var lift: CGFloat { emojiSearchLift + translation.composeLift }
 
     /// Asks the host to apply `preferredHeight` now (the keyboard extension resizes itself).
     var onPreferredHeightChange: (() -> Void)?
@@ -578,6 +599,12 @@ final class FullKeyboardView: UIView {
             refreshReturnKey()
             return
         }
+        // The compose bar likewise, unless the keyboard moved to another field.
+        if routedTarget.isComposing {
+            translationTextDidChange()
+            refreshReturnKey()
+            return
+        }
         // A field change (or the host's own edit) ends a range whose text no longer holds,
         // and clears any Afterword still waiting on its words.
         engine.selectionTextChanged()
@@ -596,6 +623,7 @@ final class FullKeyboardView: UIView {
         if let undo = lastDictation, !undo.belongs(to: engine.target.documentIdentifier) || undoPlan(undo) == nil {
             hideUndo()
         }
+        translationTextDidChange()
         syncClipboardHistory()
         refreshReturnKey()
         refreshStrip()
@@ -606,6 +634,7 @@ final class FullKeyboardView: UIView {
         stripView.appearing = true
         // A dictation's Undo never follows the keyboard into another field.
         hideUndo()
+        translationPrepareForField()
         closeEmojiPanel()
         closeClipboardPanel()
         refreshLanguageSignals()
@@ -688,6 +717,8 @@ final class FullKeyboardView: UIView {
         engine.forgetTextAroundKeys()
         engine.textDidChange()
         refreshReturnKey()
+        // A hold on 中 started this dictation: it goes in as Mandarin.
+        translateDictationIfHeld(text, before: before, after: after)
     }
 
     // MARK: - Layout
@@ -714,7 +745,8 @@ final class FullKeyboardView: UIView {
         accentCallout.frame = content
         stripView.frame = layout.stripFrame.offsetBy(dx: 0, dy: lift)
         selectionStrip.frame = stripView.frame
-        stripView.slotFrames = layout.stripSlotFrames.map { $0.offsetBy(dx: -layout.stripFrame.minX, dy: -layout.stripFrame.minY) }
+        // 中 (Settings › Keyboard › Translation) takes its room from the slot beside it.
+        stripView.slotFrames = translationTrimmed(slots: layout.stripSlotFrames.map { $0.offsetBy(dx: -layout.stripFrame.minX, dy: -layout.stripFrame.minY) })
         stripView.pillInset = layout.metrics.stripInset
         stripView.textCenterY = layout.metrics.stripTextCenter
         stripView.chipHeight = layout.metrics.stripChipHeight
@@ -732,7 +764,7 @@ final class FullKeyboardView: UIView {
                 ? CGRect(x: leadingEnd, y: bar.minY, width: bar.maxX - leadingEnd, height: bar.height)
                 : CGRect(x: bar.minX, y: bar.minY, width: trailingEnd - bar.minX, height: bar.height)
         }
-        stripView.barTouchFrame = bar.offsetBy(dx: -layout.stripFrame.minX, dy: -layout.stripFrame.minY)
+        stripView.barTouchFrame = translationTrimmed(bar: bar.offsetBy(dx: -layout.stripFrame.minX, dy: -layout.stripFrame.minY))
 
         dictateKey.cornerRadius = layout.metrics.cornerRadius
         if let dictate = layout.key(.dictate) {
@@ -760,6 +792,7 @@ final class FullKeyboardView: UIView {
             menu.frame = bounds
             menu.anchor = dictate.frame
         }
+        layoutTranslation()
         plane.setNeedsDisplay()
         updateCallout()
     }
@@ -783,6 +816,9 @@ final class FullKeyboardView: UIView {
         callout.setNeedsDisplay()
         accentCallout.palette = next
         dictateKey.palette = next
+        translateKey.palette = next
+        translation.composeBar?.palette = next
+        translation.previewRow?.palette = next
         recordingPanel?.palette = next
         styleMenu?.palette = next
         emojiPanel?.palette = next
@@ -826,6 +862,7 @@ final class FullKeyboardView: UIView {
             menu.style = model.style
         }
         trackSelectionDictation()
+        syncTranslationHold()
         refreshStrip()
     }
 
@@ -843,10 +880,12 @@ final class FullKeyboardView: UIView {
         } else if selection == nil, selectionTookStrip {
             selectionTookStrip = false
             stripView.isHidden = stripWasHiddenBeforeSelection || emojiPanel != nil || clipboardPanel != nil || showsRecording
+                || routedTarget.isComposing
         }
         // Without Full Access the strip suggests and corrects like any keyboard's; what
         // dictation needs shows only once the Dictate key is tapped (`showFullAccessHint`).
-        let status = model.failureMessage
+        let status = model.failureMessage ?? translationStatus
+        let translationResult = translationStripState
         let fieldIsEmpty = !engine.target.hasText && (engine.typingContext ?? "").isEmpty
         var clipboardOffer = clipboard.offer(
             textContentType: engine.target.textContentType,
@@ -864,7 +903,7 @@ final class FullKeyboardView: UIView {
             if clipboardOffer?.leadsToAppleKeyboard != true { clipboardOffer = .dictation }
         }
         stripOffer = clipboardOffer
-        let quiet = lastDictation != nil || status != nil || clipboardOffer != nil
+        let quiet = lastDictation != nil || status != nil || clipboardOffer != nil || translationResult != nil
         let contextTail = String((engine.typingContext ?? engine.textBefore ?? "").suffix(48))
         let stripEmojiKey = StripEmojiCacheKey(
             raw: engine.suggestions,
@@ -890,15 +929,25 @@ final class FullKeyboardView: UIView {
         if hidesWordSuggestions {
             suggestions = suggestions.filter { $0.kind == .revert }
         }
+        // "Translating…" and a translation's Undo take the strip from the words.
+        if translationStatus != nil || translationResult != nil { suggestions = [] }
+        let fullAccessHint = showsFullAccessHint && !model.hasFullAccess
+        let notice = dictationBlockNotice ?? allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? savedRecordingNotice ?? translationNotice ?? modelNotice
         stripView.update(
             suggestions: suggestions,
-            showsUndo: lastDictation != nil,
+            showsUndo: lastDictation != nil && translationResult == nil,
             statusText: status,
             clipboard: clipboardOffer,
-            fullAccessHint: showsFullAccessHint && !model.hasFullAccess,
-            notice: dictationBlockNotice ?? allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? savedRecordingNotice ?? translationNotice ?? modelNotice,
-            showsClipboardHistory: showsClipboardHistoryInStrip
+            fullAccessHint: fullAccessHint,
+            notice: notice,
+            showsClipboardHistory: showsClipboardHistoryInStrip,
+            translation: translationResult
         )
+        // 中 follows the strip's state (shown, hidden by a notice's chip, busy).
+        translation.stripShowsNotice = fullAccessHint || notice != nil
+        if translateKey.isHidden != (!showsTranslateKey && !translateKey.isHolding) || translateKey.isBusy != translation.isBusy {
+            setNeedsLayout()
+        }
     }
 
     private struct StripEmojiCacheKey: Equatable {
@@ -929,6 +978,7 @@ final class FullKeyboardView: UIView {
             model.onDismissSavedRecording?()
             return refreshStrip()
         }
+        if translationNotice != nil { hideTranslationNotice() }
     }
 
     /// A dictation that didn't go in by itself (it finished after the keyboard hid, or in
@@ -1139,7 +1189,7 @@ final class FullKeyboardView: UIView {
 
     /// Push to talk: lifting the finger after a hold finishes the dictation the hold started,
     /// as Done does. A hold that opened Afterword has nothing to finish here.
-    private func dictateKeyReleased(from source: String = "dictate_key_release") {
+    func dictateKeyReleased(from source: String = "dictate_key_release") {
         guard dictatingFromDictateKey else { return }
         dictatingFromDictateKey = false
         model.onStopTap?()
