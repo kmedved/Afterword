@@ -8,8 +8,8 @@ set -euo pipefail
 #   1. Packaging: THIRD_PARTY_NOTICES.md matches AfterwordKeyboardKit's bundled copy byte for byte,
 #      every PrivacyInfo.xcprivacy passes `plutil -lint` with the required keys, personal builds
 #      compile Training Capture while Distribution.xcconfig compiles it out (AfterwordCore's
-#      stores and nightly analysis included), and the Mac Studio's scripts/training-pull.py passes
-#      its self-test.
+#      stores and nightly analysis included), the Mac Studio's scripts/training-pull.py passes
+#      its self-test, and `afterword mcp` passes its stdio end-to-end check in both builds.
 #   2. AfterwordCore unit tests (`swift test`).
 #   3. AfterwordKeyboardKit tests on an iOS Simulator (iPhone 17, or any available iPhone).
 #   4. Unsigned Mac build; the app carries its privacy manifest and notices.
@@ -179,8 +179,12 @@ for mode in personal distribution; do
   elif [[ "$mode" == distribution && "$found" != 0 ]]; then
     fail "AfterwordCore built with AFTERWORD_DISTRIBUTION still contains Training Capture code ($found markers)"
   fi
+  # `afterword mcp` (docs/MCP.md) must work the same in both builds: real stdio pipes, synthetic library.
+  /usr/bin/python3 -I "$REPO_ROOT/scripts/mcp-stdio-check.py" "$cli" > "$LOGS/mcp-stdio-$mode.log" 2>&1 \
+    || { cat "$LOGS/mcp-stdio-$mode.log" >&2; fail "afterword mcp stdio check ($mode build)"; }
 done
 echo "[OK] AfterwordCore: Training Capture (capture, nightly analysis) compiled in personal builds, out of distribution builds"
+echo "[OK] afterword mcp: stdio end-to-end check passes in personal and distribution builds"
 done_step
 
 # ---------------------------------------------------------------------------------------------
