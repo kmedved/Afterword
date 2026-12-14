@@ -283,6 +283,10 @@ extension FullKeyboardView {
            routedTarget.document.documentIdentifier != translation.composeDocument || fieldBlocksTranslation {
             endTranslationCompose()
         }
+        // The cursor was placed (no selection now): Insert can go.
+        if translation.previewRow?.notice != nil, routedTarget.document.selectedText?.isEmpty ?? true {
+            translation.previewRow?.notice = nil
+        }
     }
 
     /// The keys typed or deleted: a finished translation's Undo and its notices step aside.
@@ -664,9 +668,12 @@ extension FullKeyboardView {
     private func insertComposeResult() {
         guard let result = translation.composeResult else { return }
         keyFeedback()
-        // Never typed over a selection in the field.
+        // Never typed over a selection in the field: the row says to place the cursor first, and
+        // the translation waits beside Insert.
         guard routedTarget.document.selectedText?.isEmpty ?? true else {
-            translation.previewRow?.message = String(localized: "Tap where it goes first")
+            let notice = String(localized: "Tap in your message where it goes, then Insert")
+            translation.previewRow?.notice = notice
+            UIAccessibility.post(notification: .announcement, argument: notice)
             return
         }
         endTranslationCompose()

@@ -342,6 +342,9 @@ final class TranslationPreviewRow: UIView {
     /// The translation ready to go in (Insert shows), with "On-device" when that engine made it.
     var translation: String? { didSet { if translation != oldValue { refresh() } } }
     var onDevice = false { didSet { if onDevice != oldValue { refresh() } } }
+    /// Why Insert can't go yet ("Tap in your message where it goes, then Insert"): shown in place
+    /// of the translation, which waits beside Insert until it's cleared.
+    var notice: String? { didSet { if notice != oldValue { refresh() } } }
     var onInsert: (() -> Void)?
 
     private let label = UILabel()
@@ -369,7 +372,11 @@ final class TranslationPreviewRow: UIView {
     @objc private func insert() { onInsert?() }
 
     private func refresh() {
-        if let translation {
+        if let notice, translation != nil {
+            label.text = notice
+            label.font = .systemFont(ofSize: 13, weight: .medium)
+            label.textColor = palette.textBase
+        } else if let translation {
             label.text = onDevice ? translation + "  · " + String(localized: "On-device") : translation
             label.font = .systemFont(ofSize: 17)
             label.textColor = palette.textBase

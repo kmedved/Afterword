@@ -497,6 +497,32 @@ struct TranslateKeyTests {
         #expect(keyboard.translation.previewRow?.message == FullKeyboardView.composeMessage(nil))
     }
 
+    @Test("Compose from a multi-sentence selection: Insert says to place the cursor, then inserts once the selection is gone")
+    func composeInsertWithSelection() async {
+        let field = Field("Hi there. See you soon.", selection: 0..<23)
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
+        keyboard.translation.translator = StubTranslator(chinese: "你好")
+        keyboard.translation.settingsOverride = enabled
+        keyboard.syncTranslationSettings()
+        keyboard.translateKeyTapped()
+        #expect(keyboard.routedTarget.isComposing)
+        keyboard.engine.target.insertText("Hello")
+        keyboard.translateComposeText()
+        await waitUntil { keyboard.translation.previewRow?.translation != nil }
+        keyboard.translation.previewRow?.onInsert?()
+        #expect(keyboard.translation.previewRow?.notice != nil)
+        #expect(keyboard.routedTarget.isComposing)
+        #expect(field.text == "Hi there. See you soon.")
+        // She taps at the end of her message: the selection goes, and so does the notice.
+        field.selection = nil
+        field.cursor = field.text.count
+        keyboard.textDidChange()
+        #expect(keyboard.translation.previewRow?.notice == nil)
+        keyboard.translation.previewRow?.onInsert?()
+        #expect(!keyboard.routedTarget.isComposing)
+        #expect(field.text == "Hi there. See you soon.你好")
+    }
+
     @Test("Moving to another field closes the compose bar")
     func composeClosesOnFieldSwitch() {
         let field = Field("")
