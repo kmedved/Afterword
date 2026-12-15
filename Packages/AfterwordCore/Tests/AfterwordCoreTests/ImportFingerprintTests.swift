@@ -36,6 +36,10 @@ struct ImportFingerprintTests {
         #expect(AcousticMatcher.compare(a.features, silence.features) == nil)
         let roomTone = try analyze(ImportFixtures.noise(seconds: 60, seed: 3, level: 0.0015), "r.m4a")
         #expect(roomTone.isNearSilent)
+        // A quiet but real recording (speech around -50 dBFS over a -70 dBFS floor) is not silence.
+        let quiet = try analyze(speech.map { $0 * 0.01 }, "q.m4a")
+        #expect(!quiet.isNearSilent)
+        #expect(AcousticMatcher.compare(a.features, quiet.features)?.isSameAudio == true)
     }
 
     @Test("Decoded-PCM hash is stable for the same coded audio and the analysis caches by SHA-256")
@@ -58,6 +62,22 @@ struct ImportFingerprintTests {
         #expect(FileManager.default.fileExists(atPath: cache.appendingPathComponent("\(a.fileSHA256).analysis.json").path))
         let second = try AudioAnalyzer.analyze(original, sha256: a.fileSHA256, cacheDirectory: cache)
         #expect(first == second)
+    }
+
+    @Test("Simultaneous captures: originals on different (or unknown) devices overlapping in time; copies and same-device never")
+    func simultaneousCaptureRule() {
+        let descriptor = ImportSourceDescriptor(kind: .justPressRecord, path: "/x")
+        let t = Date(timeIntervalSince1970: 1_790_000_000)
+        func c(_ app: RecordingOriginApp, via: RecordingOriginApp? = nil, _ device: CaptureDevice, start: Date) -> ImportCandidate {
+            ImportCandidate(sourceApp: app, via: via, sourceID: UUID().uuidString, descriptor: descriptor, stagedAudioPath: nil,
+                            captureDevice: device, dateCandidates: [RecordedAtCandidate(date: start, source: .mvhd)])
+        }
+        let watch = c(.justPressRecord, .appleWatch, start: t)
+        #expect(ImportPlanner.isSimultaneousCapture(watch, 600, c(.justPressRecord, .iPhone, start: t.addingTimeInterval(5)), 600))
+        #expect(ImportPlanner.isSimultaneousCapture(watch, 600, c(.voiceMemos, via: .macWhisper, .unknown, start: t.addingTimeInterval(60)), 500))
+        #expect(!ImportPlanner.isSimultaneousCapture(watch, 600, c(.justPressRecord, .appleWatch, start: t), 600))
+        #expect(!ImportPlanner.isSimultaneousCapture(watch, 600, c(.macWhisper, .unknown, start: t), 600))
+        #expect(!ImportPlanner.isSimultaneousCapture(watch, 600, c(.justPressRecord, .iPhone, start: t.addingTimeInterval(500)), 600))
     }
 
     @Test("A damaged file fails analysis instead of importing a truncated prefix")

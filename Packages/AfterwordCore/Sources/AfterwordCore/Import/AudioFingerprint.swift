@@ -56,15 +56,27 @@ public struct AudioFeatures: Codable, Sendable, Equatable {
         return Double(energies.filter { $0 < Self.silentFrameDB }.count) / Double(energies.count)
     }
 
-    /// Silence or near-silence (room tone only): such recordings are never merged acoustically or by decoded
-    /// payload, because two different silent captures can decode (and even encode) to identical data.
+    /// The recording's own activity floor: 6 dB above its 20th-percentile loudness (its noise floor), never below
+    /// -75 dBFS. Relative, so quiet but real recordings (a far-away phone, low gain) still count as sound.
+    public var activityFloorDB: Float {
+        Self.activityFloor(energiesDB.sorted())
+    }
+
+    static func activityFloor(_ sorted: [Float]) -> Float {
+        guard !sorted.isEmpty else { return 0 }
+        return max(-75, sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.2))] + 6)
+    }
+
+    /// Silence or near-silence: fewer than 2 % of frames ever reach -60 dBFS (digital silence, an idle or muted
+    /// microphone). Such recordings are never merged acoustically or by decoded payload, because two different silent
+    /// captures can decode (and even encode) to identical data. Calibrated on the owner's archive: quiet far-mic
+    /// meetings (median -67 dBFS, speech peaks above -60) and loud continuous ones (median -31 dBFS, 10 dB of
+    /// dynamics) both count as sound.
     public var isNearSilent: Bool {
         let energies = energiesDB
         guard !energies.isEmpty else { return true }
-        let loud = energies.filter { $0 > -45 }.count
-        let sorted = energies.sorted()
-        let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
-        return p95 < -50 || Double(loud) / Double(energies.count) < 0.02
+        let audible = energies.filter { $0 > -60 }.count
+        return Double(audible) / Double(energies.count) < 0.02
     }
 }
 
@@ -204,9 +216,20 @@ public struct AcousticComparison: Codable, Sendable, Equatable {
 
     /// The same event heard by a different microphone (correlated loudness, weaker spectral agreement).
     public var isSameEvent: Bool {
-        comparedFrames >= AcousticMatcher.minimumComparedFrames
-            && (isSameAudio || (envelopeCorrelation >= AcousticMatcher.sameEventEnvelope
-                && similarity >= AcousticMatcher.sameEventSimilarity))
+        isSameEvent(clockAligned: false)
+    }
+
+    /// `clockAligned`: the match was searched only within ±2 min of where the two recordings' own clocks put it.
+    /// There, spectral agreement alone is enough evidence (unrelated audio scores ≈0.50; on the owner's archive a
+    /// Watch and a phone in the same meeting scored 0.61–0.65 exactly at the clock offset, even when the Watch's
+    /// loudness envelope didn't correlate).
+    public func isSameEvent(clockAligned: Bool) -> Bool {
+        guard comparedFrames >= AcousticMatcher.minimumComparedFrames else { return false }
+        if isSameAudio { return true }
+        if envelopeCorrelation >= AcousticMatcher.sameEventEnvelope && similarity >= AcousticMatcher.sameEventSimilarity {
+            return true
+        }
+        return clockAligned && similarity >= AcousticMatcher.clockAlignedEventSimilarity
     }
 }
 
@@ -217,15 +240,19 @@ public enum AcousticMatcher {
     public static let sameAudioEnvelope = 0.9
     public static let sameEventSimilarity = 0.55
     public static let sameEventEnvelope = 0.6
+    public static let clockAlignedEventSimilarity = 0.58
     /// 15 s of non-silent overlap.
     public static let minimumComparedFrames = 300
 
     /// Finds the best alignment of `b` against `a`. `maxOffsetSeconds` bounds the search (nil = any overlap of at
     /// least `minimumOverlapSeconds`). Returns nil when either side is near-silent or the overlap is too short.
+    /// `centerOffsetSeconds` is where `b` is expected to start inside `a` (e.g. from the two recordings' start
+    /// times); with `maxOffsetSeconds` the search stays within that window around it.
     public static func compare(
         _ a: AudioFeatures,
         _ b: AudioFeatures,
         maxOffsetSeconds: Double? = nil,
+        centerOffsetSeconds: Double = 0,
         minimumOverlapSeconds: Double = 20
     ) -> AcousticComparison? {
         guard !a.isNearSilent, !b.isNearSilent else { return nil }
@@ -238,14 +265,19 @@ public enum AcousticMatcher {
         // Coarse alignment on 200 ms loudness envelopes (4 hops), via FFT cross-correlation.
         let factor = 4
         let ca = coarse(ea, factor: factor), cb = coarse(eb, factor: factor)
+        let coarseHop = AudioFeatures.hopSeconds * Double(factor)
         let candidates = bestLags(ca, cb, minOverlap: max(1, minOverlap / factor),
-                                  maxLag: maxOffsetSeconds.map { Int($0 / (AudioFeatures.hopSeconds * Double(factor))) + 1 },
+                                  maxLag: maxOffsetSeconds.map { Int($0 / coarseHop) + 1 },
+                                  center: Int((centerOffsetSeconds / coarseHop).rounded()),
                                   top: 5)
+        let floorA = AudioFeatures.activityFloor(ea.sorted()), floorB = AudioFeatures.activityFloor(eb.sorted())
         var best: AcousticComparison?
         for coarseLag in candidates {
             for fine in (coarseLag * factor - factor)...(coarseLag * factor + factor) {
-                if let maxOffsetSeconds, abs(Double(fine) * AudioFeatures.hopSeconds) > maxOffsetSeconds + 1 { continue }
-                guard let result = evaluate(fa: fa, fb: fb, ea: ea, eb: eb, lag: fine, minOverlap: minOverlap) else { continue }
+                if let maxOffsetSeconds,
+                   abs(Double(fine) * AudioFeatures.hopSeconds - centerOffsetSeconds) > maxOffsetSeconds + 1 { continue }
+                guard let result = evaluate(fa: fa, fb: fb, ea: ea, eb: eb, floorA: floorA, floorB: floorB,
+                                            lag: fine, minOverlap: minOverlap) else { continue }
                 if best == nil || result.similarity > best!.similarity { best = result }
             }
         }
@@ -259,7 +291,9 @@ public enum AcousticMatcher {
         }
     }
 
-    static func evaluate(fa: [UInt32], fb: [UInt32], ea: [Float], eb: [Float], lag: Int, minOverlap: Int) -> AcousticComparison? {
+    static func evaluate(
+        fa: [UInt32], fb: [UInt32], ea: [Float], eb: [Float], floorA: Float, floorB: Float, lag: Int, minOverlap: Int
+    ) -> AcousticComparison? {
         let na = min(fa.count, ea.count), nb = min(fb.count, eb.count)
         let start = max(0, lag), end = min(na, nb + lag)
         guard end - start >= minOverlap else { return nil }
@@ -273,7 +307,7 @@ public enum AcousticMatcher {
             let j = i - lag
             xs.append(max(ea[i], -80))
             ys.append(max(eb[j], -80))
-            guard ea[i] >= AudioFeatures.silentFrameDB, eb[j] >= AudioFeatures.silentFrameDB else { continue }
+            guard ea[i] >= floorA, eb[j] >= floorB else { continue }
             errors += (fa[i] ^ fb[j]).nonzeroBitCount
             compared += 1
         }
@@ -302,14 +336,14 @@ public enum AcousticMatcher {
     }
 
     /// Lags (offset of `b` inside `a`, in frames) with the highest normalized envelope correlation.
-    static func bestLags(_ a: [Float], _ b: [Float], minOverlap: Int, maxLag: Int?, top: Int) -> [Int] {
+    static func bestLags(_ a: [Float], _ b: [Float], minOverlap: Int, maxLag: Int?, center: Int = 0, top: Int) -> [Int] {
         let za = zNormalized(a), zb = zNormalized(b)
         let corr = crossCorrelate(za, zb)
         var scored: [(lag: Int, score: Float)] = []
         let minLag = -(zb.count - minOverlap), maxLagAllowed = za.count - minOverlap
         guard minLag <= maxLagAllowed else { return [] }
         for lag in minLag...maxLagAllowed {
-            if let maxLag, abs(lag) > maxLag { continue }
+            if let maxLag, abs(lag - center) > maxLag { continue }
             let overlap = min(za.count, zb.count + lag) - max(0, lag)
             guard overlap >= minOverlap else { continue }
             scored.append((lag, corr(lag) / Float(overlap)))

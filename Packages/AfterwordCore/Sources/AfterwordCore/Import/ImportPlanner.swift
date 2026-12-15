@@ -213,28 +213,41 @@ public struct ImportPlanner {
                 let durA = Double(fa.durationMs) / 1_000, durB = Double(fb.durationMs) / 1_000
                 let durationDelta = abs(durA - durB)
                 let similarDuration = durationDelta <= max(3, 0.02 * max(durA, durB))
+                let isPairCandidate = Self.isSimultaneousCapture(a, durA, b, durB)
                 comparisons += 1
-                let comparison = similarDuration
-                    ? AcousticMatcher.compare(fa.features, fb.features, maxOffsetSeconds: max(30, durationDelta + 10))
-                    : AcousticMatcher.compare(fa.features, fb.features)
+                // Copies: aligned near the start. Simultaneous captures: aligned where their clocks say they overlap
+                // (± 2 min of clock and start-button difference). Trims and joins: anywhere.
+                let comparison: AcousticComparison?
+                var clockAligned = false
+                if isPairCandidate {
+                    let expected = b.bestDate!.timeIntervalSince(a.bestDate!)
+                    comparison = AcousticMatcher.compare(fa.features, fb.features, maxOffsetSeconds: max(120, 0.02 * max(durA, durB)),
+                                                         centerOffsetSeconds: expected)
+                    clockAligned = comparison != nil
+                } else if similarDuration {
+                    comparison = AcousticMatcher.compare(fa.features, fb.features, maxOffsetSeconds: max(30, durationDelta + 10))
+                } else {
+                    comparison = AcousticMatcher.compare(fa.features, fb.features)
+                }
                 guard let comparison else { continue }
 
-                let isPairCandidate = Self.isSimultaneousCapture(a, durA, b, durB)
-                if comparison.isSameAudio && !isPairCandidate {
-                    if similarDuration && min(comparison.coverageA, comparison.coverageB) >= 0.9 {
-                        let id = "review-\(reviews.count + 1)"
-                        reviews.append(ImportReview(
-                            id: id, a: a.sourceKey, b: b.sourceKey, comparison: comparison,
-                            durationDeltaSeconds: durationDelta, dateDeltaHours: dateDelta / 3_600, decision: .pending
-                        ))
-                    } else {
-                        overlaps.append(ImportOverlap(a: a.sourceKey, b: b.sourceKey, comparison: comparison))
-                    }
-                } else if isPairCandidate && comparison.isSameEvent {
+                if !comparison.isSameAudio && isPairCandidate && comparison.isSameEvent(clockAligned: clockAligned) {
+                    // 6. Simultaneous captures of one event: keep both, link them.
                     let group = ImportIdentity.captureGroupID(for: [a.sourceKey, b.sourceKey])
                     pairs.append(ImportPair(members: [a.sourceKey, b.sourceKey], captureGroupID: group, comparison: comparison))
                     for index in [actionA, actionB].compactMap({ $0 }) where actions[index].kind == .createRecording {
                         actions[index].captureGroupID = group
+                    }
+                } else if comparison.isSameAudio || comparison.isSameEvent {
+                    if similarDuration && min(comparison.coverageA, comparison.coverageB) >= 0.9 {
+                        // 4. Possible duplicate (same audio, or the same event from a non-original copy): review only.
+                        reviews.append(ImportReview(
+                            id: "review-\(reviews.count + 1)", a: a.sourceKey, b: b.sourceKey, comparison: comparison,
+                            durationDeltaSeconds: durationDelta, dateDeltaHours: dateDelta / 3_600, decision: .pending
+                        ))
+                    } else {
+                        // 5. Trim, join, or partial overlap (of the same audio or the same event): keep both, record it.
+                        overlaps.append(ImportOverlap(a: a.sourceKey, b: b.sourceKey, comparison: comparison))
                     }
                 }
             }
@@ -256,11 +269,15 @@ public struct ImportPlanner {
         )
     }
 
-    /// Originals (not copies) from two different known devices whose recorded time ranges overlap by at least half
-    /// of the shorter one.
+    /// Original captures (Afterword, Just Press Record, Voice Memos — including a Voice Memo that reached us through
+    /// MacWhisper) that can't be from the same device (devices differ, or one is unknown), whose recorded time ranges
+    /// overlap by at least half of the shorter one.
     static func isSimultaneousCapture(_ a: ImportCandidate, _ durA: Double, _ b: ImportCandidate, _ durB: Double) -> Bool {
-        guard a.precedence >= 2, b.precedence >= 2,
-              a.captureDevice != .unknown, b.captureDevice != .unknown, a.captureDevice != b.captureDevice,
+        func isOriginal(_ c: ImportCandidate) -> Bool {
+            c.isExistingRecording || [.afterword, .justPressRecord, .voiceMemos].contains(c.sourceApp)
+        }
+        guard isOriginal(a), isOriginal(b),
+              a.captureDevice == .unknown || b.captureDevice == .unknown || a.captureDevice != b.captureDevice,
               let startA = a.bestDate, let startB = b.bestDate else { return false }
         let overlap = min(startA.addingTimeInterval(durA), startB.addingTimeInterval(durB)).timeIntervalSince(max(startA, startB))
         return overlap >= 0.5 * min(durA, durB)
