@@ -156,6 +156,13 @@ public actor LiveTranscriptionSession {
         let partialCadenceSamples = Int((config.partialCadenceSeconds * Double(config.sampleRate)).rounded())
 
         var cursor = 0
+        // Frames the loop processed are consumed even when a commit decode throws; otherwise the next
+        // append (or `finish()`) would process them again and the transcript would repeat speech.
+        defer {
+            if cursor > 0 {
+                frameRemainder.removeFirst(cursor)
+            }
+        }
         var shouldEmitPartialAtBatchEnd = false
 
         while cursor + frameSize <= frameRemainder.count {
@@ -231,8 +238,11 @@ public actor LiveTranscriptionSession {
             }
         }
 
+        // Consume the processed frames before the partial decode suspends this actor (the `defer` above
+        // covers a commit that throws inside the loop).
         if cursor > 0 {
             frameRemainder.removeFirst(cursor)
+            cursor = 0
         }
 
         // Coalesce rolling partial decodes to at most one decode per batch at the latest audio edge.

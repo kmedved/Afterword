@@ -28,8 +28,9 @@ final class MacLiveRecordingTranscriber: ObservableObject {
     private var activeLocale: Locale?
     private var committedSegments: [String] = []
     private var session: LiveTranscriptionSession?
-    private var pcmContinuation: AsyncStream<[Float]>.Continuation?
-    private var pumpTask: Task<Void, Never>?
+    /// Batches captured audio into the session: nothing is dropped, and a model slower than real time
+    /// decodes everything since its last pass at once instead of falling further behind.
+    private var feeder: LiveTranscriptionFeeder?
 
     init(cohereModelsRootURL: URL, parakeetModelsRootURL: URL, log: AppLog) {
         self.cohereStore = CohereModelStore(modelsRootURL: cohereModelsRootURL, quantizedUpgrade: CohereModelStore.appDefaultPolicy, log: log)
@@ -149,25 +150,22 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         }
         self.session = liveSession
 
-        // Coalesced queue: natural backpressure so slow ticks skip straight to latest audio.
-        let (stream, continuation) = AsyncStream<[Float]>.makeStream(bufferingPolicy: .bufferingNewest(64))
-        self.pcmContinuation = continuation
+        // Every captured sample reaches the session (the saved live transcript must not lose words), in
+        // batches: a model slower than real time decodes everything since its last pass at once.
+        let log = self.log
+        let feeder = LiveTranscriptionFeeder(
+            priority: .utility,
+            onError: .continue({ error in
+                log.warning("Live recording transcription chunk failed: \(error.localizedDescription)")
+            })
+        ) { samples, emitPartial in
+            try await liveSession.append(samples: samples, emitPartial: emitPartial)
+        }
+        self.feeder = feeder
         self.isActive = true
 
-        let log = self.log
-        pumpTask = Task.detached(priority: .utility) {
-            for await chunk in stream {
-                if Task.isCancelled { break }
-                do {
-                    try await liveSession.append(samples: chunk)
-                } catch {
-                    log.warning("Live recording transcription chunk failed: \(error.localizedDescription)")
-                }
-            }
-        }
-
         return { samples in
-            continuation.yield(samples)
+            feeder.push(samples)
         }
     }
 
@@ -181,11 +179,9 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         let variant = activeModelVariant
         let localeID = activeLocale?.identifier ?? "auto"
 
-        pcmContinuation?.finish()
-        pcmContinuation = nil
-        if let pumpTask {
-            await pumpTask.value
-            self.pumpTask = nil
+        if let feeder {
+            await feeder.close()
+            self.feeder = nil
         }
 
         var transcript: Transcript?
@@ -217,10 +213,8 @@ final class MacLiveRecordingTranscriber: ObservableObject {
     }
 
     func cancel() {
-        pcmContinuation?.finish()
-        pcmContinuation = nil
-        pumpTask?.cancel()
-        pumpTask = nil
+        feeder?.cancel()
+        feeder = nil
         session = nil
         isActive = false
         engineLabel = nil
