@@ -18,6 +18,7 @@ re-runs; do that after changing engine code, which the key can't see). Latency r
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -207,6 +208,7 @@ def main():
         print(f"  ledger: {folder}")
         if proc.returncode != 0:
             status = 1
+    shutil.rmtree(scratch, ignore_errors=True)  # the ledger holds the rows now
     sys.exit(status)
 
 
