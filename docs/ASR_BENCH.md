@@ -59,42 +59,56 @@ python3 -I scripts/asr-bench/run.py --app $APP --suite notsofar1-eval-sc \
 python3 -I scripts/asr-bench/run.py --app $APP --suite keyboard-fixtures --engine cohere-2b --mode latency --require-idle
 ```
 
+`--ledger` defaults to `~/Library/Application Support/Afterword/Bench/`; a ledger inside a git checkout is refused.
+Before every run the suite's audio is checked against its SHA-256s (a size and modification-time cache keeps that
+quick), and a suite without `suite_sha256` doesn't load.
+
 `--engine` takes any catalog preset ID (`cohere-2.0`, `cohere-2.0-nano`, `fluid-speech-pro`, `parakeet-tdt-v3`,
 `large-v3-v20240930_turbo`, ...), `family:preset` (`parakeet:parakeet-tdt-v3`), `apple-speech`, or the shorthands
 `cohere-2b`, `cohere-nano` and `parakeet` (the Mac default preset). `ASRBenchEngineID` in AfterwordCore resolves
 them, so a preset added to a catalog is benchable without bench changes.
 
 `--bench-path` picks how audio reaches the engine:
-- `dictation` (and `auto`, the default for short-clip suites) feeds 16 kHz samples to the dictation runners,
-  as push-to-talk does. Cohere's dictation window is 30 s; a longer clip is an error row, not a silent truncation.
+- `dictation` (the default for latency runs on short-clip suites; `auto`, the default for their accuracy runs, is
+  the same runners) feeds 16 kHz samples to the dictation runners, as push-to-talk does. Cohere's dictation window
+  is 30 s; a longer clip is an error row, not a silent truncation.
 - `recording` (the default for meeting and long-form suites) decodes the whole file through the app's recording
   read path and transcribes it as `TranscriptionCoordinator` does: optional LocalVQE (`--denoise`), optional
-  speaker identification (`--diarize`, which gives MeetEval speaker-attributed output), then the engine.
+  speaker identification (`--diarize`, which gives MeetEval speaker-attributed output), then the engine. The
+  warm-up uses the first clip that loads (or generated audio), so a missing or corrupt clip is only its own error
+  row. `--denoise` and `--diarize` need this path; anywhere else they are refused, and a run records a stage as on
+  only when the app reports it ran.
+
+`apple-speech` uses the en_US model only if it is already installed; the bench reports it as not installed rather
+than starting a download.
 
 ### Accuracy runs and the cache
 
 An accuracy run is reused instead of re-run when nothing it depends on changed: engine, variant, the model folder's
-SHA-256, the suite's SHA-256, the clip selection, the normalizer versions, the bench path, and the LocalVQE and
-diarization settings. The key can't see engine code: pass `--force` after changing it.
+SHA-256, the suite's SHA-256 and its `corpus.jsonl` SHA-256 (which also covers clusters and strata), the clip
+selection, the normalizer versions, the bench path, and the LocalVQE and speaker-identification settings with their
+model folders' SHA-256. The key can't see engine code: pass `--force` after changing it.
 
 ### Latency runs and timing validity
 
 Timing is trusted only when, before and after the run, the GPU was at most 10% busy (`ioreg`), `pmset` reported no
 thermal or performance warning, the Mac was on AC power, the app reported a nominal thermal state, and the build
-was optimized. Otherwise the run is kept but marked `timing_valid: false` with the reasons. `--require-idle` aborts
+was optimized, and every clip transcribed (a run with failed clips timed a different workload, so it reports no
+p50/p95). Otherwise the run is kept but marked `timing_valid: false` with the reasons. `--require-idle` aborts
 before running instead. Screen recording or another app animating the display keeps the GPU busy enough to fail
-this check.
+this check. Push-to-talk p95 comes only from runs on the `dictation` path over clips of at most 30 s.
 
 ## The ledger
 
 Each run is a new directory `Bench/runs/<UTC>_<run_id>/` holding `rows.jsonl` (the app's rows), `scores.json`,
 `app.log` and `run.json`. A directory is created exclusively and its files are written once and made read-only;
-`run.json` is written last, so a directory without it was interrupted and is ignored. `run.json` records the git
+`run.json` is written last, by rename, so a directory without it was interrupted and is ignored (an unreadable
+`run.json` is skipped with a warning). `run.json` records the git
 commit and whether the tree was dirty, the bench scripts' SHA-256, the build configuration and optimization, the app
 binary's SHA-256, the engine, variant, backend, model folder and its SHA-256, the bench path, LocalVQE and
 diarization, the Mac's model, chip, RAM and macOS build, power source, `pmset` thermal state, GPU busy and load
-average before and after, the app's thermal state before and after, the suite ID and SHA-256, the clip selection,
-the normalizer versions and the mode.
+average before and after, the app's thermal state before and after, the suite ID, suite and corpus SHA-256, the
+clip selection and its longest clip, the normalizer versions and the mode.
 
 ## Reading reports
 
@@ -107,15 +121,21 @@ the normalizer versions and the mode.
   `human-checked`, `silver`) and never blended. A clip whose reference came from an engine's own model family
   (`ref_produced_by`) is left out of that engine's numbers, and the report says so.
 - **Per cluster.** Meetings and long recordings are reported as mean per-cluster WER (every meeting counts once),
-  next to corpus WER, S/D/I and per-stratum tables.
+  next to corpus WER, S/D/I and per-stratum tables. Clips with no reference words (silence) are left out of WER
+  and of the cluster count; the silence check judges them.
 - **Other checks.** Words inserted per minute of non-speech (silence clips and reference gaps), repetition loops,
   long dropouts (20 or more consecutive reference words deleted), and MeetEval cpWER, tcpWER (5 s collar) and DER
-  when the run has speaker output.
+  when the run has speaker output, per provenance group. A meeting that failed is scored as an empty transcript
+  (every word deleted) and listed.
 
 ### Comparisons
 
 `compare.py` resamples whole clusters (meetings, speakers, sentences) with replacement, pairing both engines in
-every draw (10,000 draws, fixed seed), and reports the difference with a 95% interval:
+every draw (10,000 draws, fixed seed), and reports the difference with a 95% interval. Runs must have scored the
+same suite, corpus and clips under both normalizers with identical versions, or the comparison is refused. Each pair
+is compared only on the clips both engines were eligible for (so a clip one engine is excluded from can't decide it)
+and only on clusters with reference words. Each verdict names its metric (mean per-cluster WER for meeting and
+long-form suites, corpus WER otherwise) and shows the other one for context:
 - `too small to rank` with fewer than 20 clusters;
 - `tie` when the interval includes 0 (with several challengers, also when the Holm-adjusted p is 0.05 or more);
 - `better` or `worse` otherwise.
@@ -139,10 +159,16 @@ python3 -I scripts/asr-bench/frontier.py [--markdown FILE]
 ```
 
 It joins each configuration's latest accuracy run on a suite with its latest timing-valid latency run on each Mac
-model, and writes `Bench/frontier.json` (schema `afterword.asr-bench.frontier/1`, described in the script). Speeds
-within 100 ms (push-to-talk p95) or 1 minute per hour of audio (recordings) are a tie, as are statistical ties in
-accuracy. `--markdown` rewrites the block between `<!-- BENCH:FRONTIER -->` and `<!-- /BENCH:FRONTIER -->` in a
-file you choose (public suites only unless `--include-private`). It never generates Swift.
+model, and writes `Bench/frontier.json` (schema `afterword.asr-bench.frontier/1`, described in the script). A
+configuration is engine, variant, weights SHA-256 and LocalVQE model (or off). Accuracy runs are compared only over
+the identical suite SHA-256, corpus and clips (the hashes are reported), and speeds only over one shared latency
+workload per Mac; push-to-talk speed comes only from dictation-path runs on clips of at most 30 s, recording speed
+from recording-path runs. Speeds within 100 ms (push-to-talk p95) or 1 minute per hour of audio are a tie. One
+configuration dominates another only if it is significantly better under both normalizers and no slower, or tied
+under both and faster; `too small to rank` and `mixed` comparisons never dominate, so a faster configuration can't
+eliminate one that may be more accurate. `--markdown` rewrites the block between `<!-- BENCH:FRONTIER -->` and
+`<!-- /BENCH:FRONTIER -->` in a file you choose. Private suites are left out of both outputs unless
+`--include-private`, which refuses to write inside a git checkout. It never generates Swift.
 
 ## Suites
 
@@ -201,6 +227,10 @@ recorded speech (human-checked) are reported apart.
 ## Tests
 
 ```bash
-python3 -I -m unittest discover -s scripts/asr-bench/tests -t scripts/asr-bench
+python3 -I -B -m unittest discover -s scripts/asr-bench/tests -t scripts/asr-bench
 cd Packages/AfterwordCore && swift test --filter ASRBenchEngineIDTests
 ```
+
+`tests/test_app_integration.py` also drives the app (missing clips on the recording path, stages off it, Apple
+Speech's model check) when `AFTERWORD_BENCH_APP` names a Debug `-O` binary (`AFTERWORD_BENCH_MODELS_ROOT` for a
+models clone); otherwise it is skipped.
