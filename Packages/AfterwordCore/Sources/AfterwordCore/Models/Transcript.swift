@@ -64,6 +64,9 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
     /// When each speaker's name was last set or reset, keyed by raw speaker label. A reset keeps its timestamp
     /// (with no name), so merging with an older copy can't bring the old name back.
     public let speakerNamesModifiedAt: [String: Date]?
+    /// Set for transcripts imported from another app (MacWhisper, Just Press Record). Optional and ignored by
+    /// older builds.
+    public let provenance: TranscriptProvenance?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -74,9 +77,11 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         completedAt: Date,
         segments: [TranscriptSegment],
         speakerNames: [String: String]? = nil,
-        speakerNamesModifiedAt: [String: Date]? = nil
+        speakerNamesModifiedAt: [String: Date]? = nil,
+        provenance: TranscriptProvenance? = nil
     ) {
         self.schemaVersion = schemaVersion
+        self.provenance = provenance
         self.recordingId = recordingId
         self.engine = engine
         self.model = model
@@ -158,7 +163,8 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             completedAt: nextTimestamp,
             segments: segments,
             speakerNames: updated.isEmpty ? nil : updated,
-            speakerNamesModifiedAt: times
+            speakerNamesModifiedAt: times,
+            provenance: provenance
         )
     }
 
@@ -178,7 +184,8 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             completedAt: completedAt,
             segments: segments,
             speakerNames: names,
-            speakerNamesModifiedAt: times
+            speakerNamesModifiedAt: times,
+            provenance: provenance
         )
     }
 
@@ -227,7 +234,8 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             completedAt: completedAt,
             segments: segments,
             speakerNames: names,
-            speakerNamesModifiedAt: times
+            speakerNamesModifiedAt: times,
+            provenance: provenance
         )
     }
 
@@ -242,8 +250,14 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             completedAt: nextTimestamp,
             segments: newSegments,
             speakerNames: speakerNames,
-            speakerNamesModifiedAt: speakerNamesModifiedAt
+            speakerNamesModifiedAt: speakerNamesModifiedAt,
+            provenance: provenance
         )
+    }
+
+    /// True for transcripts imported from another app (`imported.*` engine IDs).
+    public var isImported: Bool {
+        ImportedTranscriptEngine.isImported(engine)
     }
 
     public var plainText: String {

@@ -47,7 +47,12 @@ enum AfterwordFormatters {
         case ParakeetModelCatalog.engineID: return "Parakeet"
         case CohereModelCatalog.engineID: return "Cohere"
         case "macwhisper-cli": return "MacWhisper (Legacy)"
-        default: return engineID
+        default:
+            // Imported transcripts: "MacWhisper · Parakeet v3 (imported)".
+            if let imported = ImportedTranscriptEngine.displayName(engineID: engineID, provenance: nil) {
+                return imported
+            }
+            return engineID
         }
     }
 

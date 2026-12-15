@@ -6,24 +6,54 @@ import UniformTypeIdentifiers
 
 // MARK: - Root
 
-/// Which slice of the library the sidebar is showing.
-enum MacLibraryScope: String, CaseIterable, Identifiable {
-    case library
+/// Which slice of the library the sidebar is showing: LIBRARY (All Recordings, Use for testing), SOURCES (automatic,
+/// from each recording's origin), TAGS, and Trash.
+enum MacLibraryScope: Hashable, Identifiable {
+    case all
+    case testing
+    case source(LibrarySource)
+    case tag(String)
     case recentlyDeleted
 
-    var id: String { rawValue }
+    var id: String {
+        switch self {
+        case .all: return "all"
+        case .testing: return "testing"
+        case .source(let source): return "source.\(source.rawValue)"
+        case .tag(let tag): return "tag.\(tag)"
+        case .recentlyDeleted: return "trash"
+        }
+    }
 
     var title: String {
         switch self {
-        case .library: return "Library"
+        case .all: return "All Recordings"
+        case .testing: return "Use for Testing"
+        case .source(let source): return source.displayName
+        case .tag(let tag): return "#\(tag)"
         case .recentlyDeleted: return "Trash"
         }
     }
 
     var symbol: String {
         switch self {
-        case .library: return "waveform"
+        case .all: return "waveform"
+        case .testing: return "flask"
+        case .source(let source): return source.symbol
+        case .tag: return "number"
         case .recentlyDeleted: return "trash"
+        }
+    }
+
+    var isTrash: Bool { self == .recentlyDeleted }
+
+    var libraryScope: LibraryScope {
+        switch self {
+        case .all: return .all
+        case .testing: return .testing
+        case .source(let source): return .source(source)
+        case .tag(let tag): return .tag(tag)
+        case .recentlyDeleted: return .trash
         }
     }
 }
@@ -31,37 +61,58 @@ enum MacLibraryScope: String, CaseIterable, Identifiable {
 struct MacRootView: View {
     @ObservedObject var store: AfterwordStore
 
-    @State private var scope: MacLibraryScope = .library
-    @State private var selection: UUID?
+    @State private var scope: MacLibraryScope = .all
+    @State private var selection: Set<UUID> = []
     @State private var renameTarget: StoredRecording?
     @State private var pendingPermanentDelete: StoredRecording?
     @State private var showsAudioImporter = false
+    @State private var tagTarget: MacTagTarget?
 
+    /// Everything in the current scope (before search), including captures folded under a paired row.
     private var scopeRecordings: [StoredRecording] {
-        scope == .library ? store.liveRecordings : store.trashedRecordings
+        let base = scope.isTrash ? store.trashedRecordings : store.liveRecordings
+        return base.filter { scope.libraryScope.includes($0.manifest) }
     }
 
     private var visibleRecordings: [StoredRecording] {
-        scope == .library ? store.filteredLiveRecordings : store.filteredTrashedRecordings
+        let base = scope.isTrash ? store.filteredTrashedRecordings : store.filteredLiveRecordings
+        return base.filter { scope.libraryScope.includes($0.manifest) }
     }
 
-    /// Resolved against what the sidebar shows, so actions (and ⌘ shortcuts) never target a recording the
-    /// current search has hidden.
+    /// The part of the selection the current scope, filter, and search show. Every action (Trash, Tag, Use for
+    /// testing, ⌘ shortcuts) uses only this, never a recording a search has hidden.
+    private var actionableSelection: Set<UUID> {
+        LibrarySelection.actionable(selection, visible: visibleRecordings.map(\.id))
+    }
+
     private var selectedRecording: StoredRecording? {
-        guard let selection else { return nil }
-        return visibleRecordings.first { $0.id == selection }
+        let ids = actionableSelection
+        guard ids.count == 1, let id = ids.first else { return nil }
+        return visibleRecordings.first { $0.id == id }
+    }
+
+    private var selectedRecordings: [StoredRecording] {
+        visibleRecordings.filter { actionableSelection.contains($0.id) }
     }
 
     var body: some View {
         NavigationSplitView {
-            MacSidebar(
+            MacLibrarySidebar(
                 store: store,
                 scope: $scope,
+                canTag: !actionableSelection.isEmpty && !scope.isTrash,
+                onAddTag: { presentTagSheet() }
+            )
+            .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 280)
+        } content: {
+            MacRecordingList(
+                store: store,
+                scope: scope,
                 selection: $selection,
                 recordings: visibleRecordings,
                 actions: actions
             )
-            .navigationSplitViewColumnWidth(min: 290, ideal: 330, max: 480)
+            .navigationSplitViewColumnWidth(min: 300, ideal: 350, max: 520)
         } detail: {
             VStack(spacing: 0) {
                 MacBannerStack(store: store)
@@ -70,9 +121,28 @@ struct MacRootView: View {
             }
             .background(Color(nsColor: .textBackgroundColor))
         }
-        .searchable(text: $store.searchQuery, placement: .sidebar, prompt: "Titles, devices, transcripts")
+        .searchable(text: $store.searchQuery, prompt: "Search, or source:jpr tag:meetings")
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    presentTagSheet()
+                } label: {
+                    Label("Tag…", systemImage: "number")
+                }
+                .disabled(actionableSelection.isEmpty || scope.isTrash)
+                .keyboardShortcut("t", modifiers: [.command, .shift])
+                .help("Tag the selected recordings (⇧⌘T)")
+
+                let allMarked = !selectedRecordings.isEmpty && selectedRecordings.allSatisfy(\.manifest.isMarkedForTesting)
+                Button {
+                    let ids = actionableSelection
+                    Task { await store.setTesting(ids: ids, marked: !allMarked) }
+                } label: {
+                    Label(allMarked ? "Don’t Use for Testing" : "Use for Testing", systemImage: allMarked ? "flask.fill" : "flask")
+                }
+                .disabled(actionableSelection.isEmpty || scope.isTrash)
+                .help("Mark the selected recordings as usable for test excerpts")
+
                 Button {
                     showsAudioImporter = true
                 } label: {
@@ -122,6 +192,14 @@ struct MacRootView: View {
                 Task { await store.renameRecording(id: recording.id, title: newTitle) }
             }
         }
+        .sheet(item: $tagTarget) { target in
+            MacTagSheet(
+                recordings: (store.liveRecordings + store.trashedRecordings).filter { target.ids.contains($0.id) },
+                knownTags: store.libraryCounts.tags
+            ) { adding, removing in
+                Task { await store.updateTags(ids: target.ids, adding: adding, removing: removing) }
+            }
+        }
         .alert(
             "Delete Permanently?",
             isPresented: Binding(
@@ -131,7 +209,7 @@ struct MacRootView: View {
             presenting: pendingPermanentDelete
         ) { recording in
             Button("Delete Permanently", role: .destructive) {
-                if selection == recording.id { selection = nil }
+                selection.remove(recording.id)
                 Task { await store.deletePermanently(id: recording.id) }
             }
             Button("Cancel", role: .cancel) {}
@@ -152,48 +230,71 @@ struct MacRootView: View {
                 MacRecordingDetailView(
                     store: store,
                     recording: recording,
-                    isTrash: scope == .recentlyDeleted,
+                    isTrash: scope.isTrash,
                     actions: actions
                 )
                 .id(recording.id)
-            } else if scopeRecordings.isEmpty {
-            switch scope {
-            case .library:
-                ContentUnavailableView {
-                    Label("No Recordings Yet", systemImage: "waveform")
-                } description: {
-                    Text("Record on this Mac, your iPhone, or Apple Watch. Recordings sync here automatically and are transcribed locally.")
-                } actions: {
-                    HStack(spacing: 10) {
-                        Button {
-                            Task { await store.startRecording() }
-                        } label: {
-                            Label("Start Recording", systemImage: "record.circle")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                        .disabled(store.capture.isRecording)
-
-                        Button {
-                            showsAudioImporter = true
-                        } label: {
-                            Label("Import Audio or Video…", systemImage: "square.and.arrow.down")
-                        }
-                        .disabled(store.isImportingAudio)
+            } else if actionableSelection.count > 1 {
+                MacMultipleSelectionView(
+                    count: selectedRecordings.count,
+                    isTrash: scope.isTrash,
+                    onTag: { presentTagSheet() },
+                    onTesting: { marked in
+                        let ids = actionableSelection
+                        Task { await store.setTesting(ids: ids, marked: marked) }
+                    },
+                    onTrash: {
+                        let ids = actionableSelection
+                        selection.subtract(ids)
+                        Task { for id in ids { await store.trashRecording(id: id) } }
                     }
+                )
+            } else if scopeRecordings.isEmpty {
+                switch scope {
+                case .all:
+                    ContentUnavailableView {
+                        Label("No Recordings Yet", systemImage: "waveform")
+                    } description: {
+                        Text("Record on this Mac, your iPhone, or Apple Watch. Recordings sync here automatically and are transcribed locally.")
+                    } actions: {
+                        HStack(spacing: 10) {
+                            Button {
+                                Task { await store.startRecording() }
+                            } label: {
+                                Label("Start Recording", systemImage: "record.circle")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                            .disabled(store.capture.isRecording)
+
+                            Button {
+                                showsAudioImporter = true
+                            } label: {
+                                Label("Import Audio or Video…", systemImage: "square.and.arrow.down")
+                            }
+                            .disabled(store.isImportingAudio)
+                        }
+                    }
+                case .recentlyDeleted:
+                    MacTrashEmptyState()
+                case .testing:
+                    ContentUnavailableView(
+                        "Nothing Marked for Testing",
+                        systemImage: "flask",
+                        description: Text("Select recordings and choose Use for Testing. Imported recordings start unmarked.")
+                    )
+                case .source, .tag:
+                    ContentUnavailableView(scope.title, systemImage: scope.symbol, description: Text("No recordings here."))
                 }
-            case .recentlyDeleted:
-                MacTrashEmptyState()
+            } else if visibleRecordings.isEmpty {
+                ContentUnavailableView.search(text: store.searchQuery)
+            } else {
+                ContentUnavailableView(
+                    "No Recording Selected",
+                    systemImage: "text.below.photo",
+                    description: Text("Choose a recording from the list to play it and read its transcript.")
+                )
             }
-        } else if visibleRecordings.isEmpty {
-            ContentUnavailableView.search(text: store.searchQuery)
-        } else {
-            ContentUnavailableView(
-                "No Recording Selected",
-                systemImage: "text.below.photo",
-                description: Text("Choose a recording from the sidebar to play it and read its transcript.")
-            )
-        }
         }
     }
 
@@ -205,15 +306,25 @@ struct MacRootView: View {
                 if !store.liveRecordings.contains(where: { $0.id == id }) { return }
                 showInLibrary(id)
             },
-            importAudio: { showsAudioImporter = true }
+            importAudio: { showsAudioImporter = true },
+            tag: { ids in tagTarget = MacTagTarget(ids: ids) }
         )
     }
 
+    private func presentTagSheet() {
+        let ids = actionableSelection
+        guard !ids.isEmpty, !scope.isTrash else { return }
+        tagTarget = MacTagTarget(ids: ids)
+    }
+
     private func ensureValidSelection() {
-        if let selection, visibleRecordings.contains(where: { $0.id == selection }) {
+        // Drop anything the scope, filter, or search hides, so nothing invisible stays selected.
+        let valid = actionableSelection
+        if !valid.isEmpty {
+            if valid != selection { selection = valid }
             return
         }
-        selection = visibleRecordings.first?.id
+        selection = visibleRecordings.first.map { [$0.id] } ?? []
     }
 
     /// Explicit navigation to a library recording: clear a search that would hide it, then select it.
@@ -221,8 +332,8 @@ struct MacRootView: View {
         if !store.searchQuery.isEmpty {
             store.searchQuery = ""
         }
-        selection = id
-        scope = .library
+        selection = [id]
+        scope = .all
     }
 }
 
@@ -232,44 +343,103 @@ struct MacRecordingActions {
     let requestPermanentDelete: (StoredRecording) -> Void
     let select: (UUID) -> Void
     let importAudio: () -> Void
+    let tag: (Set<UUID>) -> Void
 }
 
-// MARK: - Sidebar
+struct MacTagTarget: Identifiable {
+    let id = UUID()
+    let ids: Set<UUID>
+}
 
-private struct MacSidebar: View {
+// MARK: - Sidebar (Library / Sources / Tags / Trash)
+
+private struct MacLibrarySidebar: View {
     @ObservedObject var store: AfterwordStore
     @Binding var scope: MacLibraryScope
-    @Binding var selection: UUID?
+    let canTag: Bool
+    let onAddTag: () -> Void
+
+    var body: some View {
+        let counts = store.libraryCounts
+        List(selection: Binding<MacLibraryScope?>(get: { scope }, set: { if let value = $0 { scope = value } })) {
+            Section("Library") {
+                row(.all, count: counts.all)
+                row(.testing, count: counts.testing)
+            }
+            Section("Sources") {
+                ForEach(counts.visibleSources) { source in
+                    row(.source(source), count: counts.bySource[source] ?? 0)
+                }
+            }
+            Section {
+                ForEach(counts.tags, id: \.self) { tag in
+                    row(.tag(tag), count: counts.byTag[tag] ?? 0)
+                }
+            } header: {
+                HStack {
+                    Text("Tags")
+                    Spacer()
+                    Button(action: onAddTag) {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!canTag)
+                    .help(canTag ? "Tag the selected recordings" : "Select recordings to tag them")
+                    .accessibilityLabel("Add Tag")
+                }
+            }
+            Section {
+                row(.recentlyDeleted, count: store.trashedRecordings.count)
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    private func row(_ value: MacLibraryScope, count: Int) -> some View {
+        Label(value.title, systemImage: value.symbol)
+            .badge(count)
+            .tag(value)
+            .accessibilityLabel("\(value.title), \(count) recordings")
+    }
+}
+
+// MARK: - Recording list (grouped by month of recording date)
+
+private struct MacRecordingList: View {
+    @ObservedObject var store: AfterwordStore
+    let scope: MacLibraryScope
+    @Binding var selection: Set<UUID>
     let recordings: [StoredRecording]
     let actions: MacRecordingActions
 
     var body: some View {
+        let sections = LibraryGrouping.byMonth(recordings) { $0.manifest }
         List(selection: $selection) {
-            ForEach(recordings) { recording in
-                MacRecordingRow(
-                    store: store,
-                    recording: recording,
-                    isTrash: scope == .recentlyDeleted
-                )
-                .tag(recording.id)
-                .contextMenu { contextMenu(for: recording) }
+            ForEach(sections) { section in
+                Section {
+                    ForEach(section.rows) { row in
+                        MacRecordingRow(
+                            store: store,
+                            recording: row.primary,
+                            paired: row.paired,
+                            isTrash: scope.isTrash
+                        )
+                        .tag(row.primary.id)
+                        .contextMenu { contextMenu(for: row.primary, paired: row.paired) }
+                    }
+                } header: {
+                    Text(section.monthStart.formatted(.dateTime.month(.wide).year()))
+                        .font(.caption.weight(.semibold))
+                        .textCase(.uppercase)
+                }
             }
         }
-        .listStyle(.sidebar)
+        .listStyle(.inset)
+        .navigationTitle(scope.title)
         .overlay {
             if recordings.isEmpty {
-                sidebarEmptyState
+                emptyState
             }
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            MacScopeSwitcher(
-                scope: $scope,
-                libraryCount: store.liveRecordings.count,
-                trashCount: store.trashedRecordings.count
-            )
-            .padding(.horizontal, 10)
-            .padding(.top, 4)
-            .padding(.bottom, 8)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             MacSidebarFooter(store: store, onImportAudio: actions.importAudio)
@@ -277,16 +447,16 @@ private struct MacSidebar: View {
     }
 
     @ViewBuilder
-    private var sidebarEmptyState: some View {
+    private var emptyState: some View {
         let hasQuery = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         VStack(spacing: 6) {
             Image(systemName: hasQuery ? "magnifyingglass" : scope.symbol)
                 .font(.title2)
                 .foregroundStyle(.tertiary)
-            Text(hasQuery ? "No Matches" : (scope == .library ? "No Recordings" : "Nothing Deleted"))
+            Text(hasQuery ? "No Matches" : (scope.isTrash ? "Nothing Deleted" : "No Recordings"))
                 .font(.headline)
                 .foregroundStyle(.secondary)
-            if scope == .recentlyDeleted && !hasQuery {
+            if scope.isTrash && !hasQuery {
                 Text("Deleted recordings stay here for 30 days.")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
@@ -296,18 +466,40 @@ private struct MacSidebar: View {
         .padding()
     }
 
+    /// Acts on the visible part of the selection when the clicked row is in it, else on the clicked row.
+    private func targets(_ recording: StoredRecording) -> Set<UUID> {
+        selection.contains(recording.id)
+            ? LibrarySelection.actionable(selection, visible: recordings.map(\.id))
+            : [recording.id]
+    }
+
     @ViewBuilder
-    private func contextMenu(for recording: StoredRecording) -> some View {
+    private func contextMenu(for recording: StoredRecording, paired: [StoredRecording]) -> some View {
         let transcript = recording.preferredTranscript(preferredEngineID: store.resolvedDefaultEngineID)
-        if scope == .library {
+        if !scope.isTrash {
             Button("Rename…", systemImage: "pencil") { actions.rename(recording) }
+            Button("Tag…", systemImage: "number") { actions.tag(targets(recording)) }
+            Button(
+                recording.manifest.isMarkedForTesting ? "Don’t Use for Testing" : "Use for Testing",
+                systemImage: "flask"
+            ) {
+                let ids = targets(recording)
+                let mark = !recording.manifest.isMarkedForTesting
+                Task { await store.setTesting(ids: ids, marked: mark) }
+            }
+            ForEach(paired) { other in
+                Button("Show Paired Capture (\(other.manifest.captureDevice.displayName))", systemImage: "rectangle.on.rectangle") {
+                    selection = [other.id]
+                }
+            }
             Button("Copy Transcript", systemImage: "doc.on.doc") {
                 if let transcript { store.copyToClipboard(transcript.plainText) }
             }
             .disabled(transcript == nil)
             Divider()
             Button("Move to Trash", systemImage: "trash", role: .destructive) {
-                Task { await store.trashRecording(id: recording.id) }
+                let ids = targets(recording)
+                Task { for id in ids { await store.trashRecording(id: id) } }
             }
         } else {
             Button("Restore", systemImage: "arrow.uturn.backward") {
@@ -325,65 +517,127 @@ private struct MacSidebar: View {
     }
 }
 
-private struct MacScopeSwitcher: View {
-    @Binding var scope: MacLibraryScope
-    let libraryCount: Int
-    let trashCount: Int
-
-    @Namespace private var selectionNamespace
+private struct MacMultipleSelectionView: View {
+    let count: Int
+    let isTrash: Bool
+    let onTag: () -> Void
+    let onTesting: (Bool) -> Void
+    let onTrash: () -> Void
 
     var body: some View {
-        HStack(spacing: 2) {
-            segment(.library, count: libraryCount)
-            segment(.recentlyDeleted, count: trashCount)
-        }
-        .padding(3)
-        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-    }
-
-    private func segment(_ value: MacLibraryScope, count: Int) -> some View {
-        let isSelected = scope == value
-        return Button {
-            withAnimation(.snappy(duration: 0.22)) { scope = value }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: value.symbol)
-                    .imageScale(.small)
-                Text(value.title)
-                    .lineLimit(1)
-                Text("\(count)")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(
-                        Capsule().fill(isSelected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.08))
-                    )
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                    .contentTransition(.numericText())
-            }
-            .font(.callout.weight(isSelected ? .semibold : .regular))
-            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 5)
-            .background {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Color(nsColor: .controlBackgroundColor))
-                        .shadow(color: .black.opacity(0.12), radius: 1.5, y: 0.5)
-                        .matchedGeometryEffect(id: "scope", in: selectionNamespace)
+        ContentUnavailableView {
+            Label("\(count) Recordings Selected", systemImage: "square.stack")
+        } description: {
+            Text(isTrash ? "Restore or delete them from the list’s context menu." : "Tag them, mark them for testing, or move them to Trash.")
+        } actions: {
+            if !isTrash {
+                HStack(spacing: 10) {
+                    Button("Tag…", systemImage: "number", action: onTag)
+                    Button("Use for Testing", systemImage: "flask") { onTesting(true) }
+                    Button("Don’t Use for Testing") { onTesting(false) }
+                    Button("Move to Trash", systemImage: "trash", role: .destructive, action: onTrash)
                 }
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityLabel("\(value.title), \(count) recordings")
+    }
+}
+
+/// Add or remove tags on one or more recordings. A tag shown checked is on every selected recording; a dash
+/// means some have it.
+private struct MacTagSheet: View {
+    let recordings: [StoredRecording]
+    let knownTags: [String]
+    let onSave: (_ adding: [String], _ removing: [String]) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var newTag = ""
+    @State private var states: [String: Bool?] = [:]
+
+    private var allTags: [String] {
+        Array(Set(knownTags).union(states.keys)).sorted()
+    }
+
+    private func initialState(_ tag: String) -> Bool? {
+        let having = recordings.filter { ($0.manifest.tags ?? []).contains(tag) }.count
+        if having == 0 { return false }
+        return having == recordings.count ? true : nil
+    }
+
+    private func state(_ tag: String) -> Bool? {
+        if let explicit = states[tag] { return explicit }
+        return initialState(tag)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(recordings.count == 1 ? "Tags" : "Tags for \(recordings.count) Recordings")
+                .font(.headline)
+            HStack {
+                TextField("New tag", text: $newTag)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(addNewTag)
+                Button("Add", action: addNewTag)
+                    .disabled(RecordingTags.normalize(newTag) == nil)
+            }
+            if allTags.isEmpty {
+                Text("No tags yet.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(allTags, id: \.self) { tag in
+                            Toggle(isOn: Binding(
+                                get: { state(tag) ?? false },
+                                set: { states[tag] = .some($0) }
+                            )) {
+                                HStack(spacing: 4) {
+                                    Text("#\(tag)")
+                                    if state(tag) == nil {
+                                        Text("(some)").foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 220)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    addNewTag()
+                    var adding: [String] = []
+                    var removing: [String] = []
+                    for (tag, value) in states {
+                        guard let value, value != initialState(tag) else { continue }
+                        if value { adding.append(tag) } else { removing.append(tag) }
+                    }
+                    onSave(adding, removing)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+    }
+
+    private func addNewTag() {
+        guard let tag = RecordingTags.normalize(newTag) else { return }
+        states[tag] = .some(true)
+        newTag = ""
     }
 }
 
 private struct MacRecordingRow: View {
     @ObservedObject var store: AfterwordStore
     let recording: StoredRecording
+    var paired: [StoredRecording] = []
     let isTrash: Bool
 
     private var manifest: RecordingManifest { recording.manifest }
@@ -402,6 +656,12 @@ private struct MacRecordingRow: View {
                         .font(.body.weight(.medium))
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    if manifest.isMarkedForTesting {
+                        Image(systemName: "flask.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.teal)
+                            .help("Use for testing")
+                    }
                     Spacer(minLength: 4)
                     Text(AfterwordFormatters.duration(milliseconds: manifest.durationMs))
                         .font(.caption.monospacedDigit())
@@ -409,9 +669,15 @@ private struct MacRecordingRow: View {
                 }
 
                 HStack(spacing: 6) {
-                    Text(manifest.createdAt.formatted(.relative(presentation: .named)))
+                    Text(dateText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize()
+                    Text(LibraryOriginDescription.line(for: manifest))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     if manifest.endReason == .interrupted {
                         MacPill(text: "Interrupted", symbol: "exclamationmark.triangle.fill", tint: .orange)
                     } else if manifest.endReason == .recovered {
@@ -426,10 +692,41 @@ private struct MacRecordingRow: View {
                     }
                 }
 
+                if !paired.isEmpty || !(manifest.tags ?? []).isEmpty {
+                    HStack(spacing: 4) {
+                        if !paired.isEmpty {
+                            MacPill(
+                                text: "Paired · " + paired.map(\.manifest.captureDevice.displayName).joined(separator: ", "),
+                                symbol: "rectangle.on.rectangle",
+                                tint: .accentColor
+                            )
+                            .help("The same event, also captured on another device (kept as its own recording)")
+                        }
+                        ForEach(manifest.tags ?? [], id: \.self) { tag in
+                            Text("#\(tag)")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(.quaternary.opacity(0.6), in: Capsule())
+                        }
+                    }
+                    .lineLimit(1)
+                }
+
                 statusLine
             }
         }
         .padding(.vertical, 4)
+    }
+
+    /// "Dec 12" in the current year, "Mar 3, 2025" otherwise; the month header already groups by month.
+    private var dateText: String {
+        let calendar = Calendar.current
+        if calendar.isDate(manifest.createdAt, equalTo: Date(), toGranularity: .year) {
+            return manifest.createdAt.formatted(.dateTime.month(.abbreviated).day())
+        }
+        return manifest.createdAt.formatted(.dateTime.month(.abbreviated).day().year())
     }
 
     @ViewBuilder
@@ -479,12 +776,12 @@ private struct MacRecordingRow: View {
                     Label("In iCloud", systemImage: "icloud")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
-                } else if store.settings.autoTranscribeOnThisMac {
+                } else if store.settings.autoTranscribeOnThisMac && !manifest.isBulkImport {
                     Label("Queued to transcribe", systemImage: "hourglass")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("No transcript")
+                    Text(manifest.isBulkImport ? "Imported · no Afterword transcript yet" : "No transcript")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -803,6 +1100,11 @@ private struct MacRecordingDetailView: View {
 
     private var manifest: RecordingManifest { recording.manifest }
 
+    /// Other recordings of the same event (same capture group), e.g. the Watch and iPhone halves of one meeting.
+    private var pairedCaptures: [StoredRecording] {
+        LibraryGrouping.pairedCaptures(of: manifest, in: store.liveRecordings) { $0.manifest }
+    }
+
     private var transcripts: [Transcript] {
         recording.transcriptsByEngine.values.sorted {
             AfterwordFormatters.engineDisplayName(for: $0.engine)
@@ -915,7 +1217,11 @@ private struct MacRecordingDetailView: View {
             }
 
             HStack(spacing: 8) {
-                Label(manifest.sourceDevice.displayName, systemImage: AfterwordFormatters.sfSymbol(for: manifest.sourceDevice))
+                if manifest.origin != nil {
+                    Label(LibraryOriginDescription.line(for: manifest), systemImage: LibrarySource.of(manifest).symbol)
+                } else {
+                    Label(manifest.sourceDevice.displayName, systemImage: AfterwordFormatters.sfSymbol(for: manifest.sourceDevice))
+                }
                 Text("·").foregroundStyle(.tertiary)
                 Text(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
                 Text("·").foregroundStyle(.tertiary)
@@ -926,8 +1232,24 @@ private struct MacRecordingDetailView: View {
             .font(.callout)
             .foregroundStyle(.secondary)
 
-            if manifest.endReason != .userStopped || manifest.continuationOf != nil || !recording.hasLocalAudio {
+            if manifest.endReason != .userStopped || manifest.continuationOf != nil || !recording.hasLocalAudio
+                || !(manifest.tags ?? []).isEmpty || manifest.isMarkedForTesting || !pairedCaptures.isEmpty {
                 MacFlowLayout(spacing: 6, lineSpacing: 6) {
+                    ForEach(manifest.tags ?? [], id: \.self) { tag in
+                        MacChip(text: "#\(tag)", symbol: "number")
+                    }
+                    if manifest.isMarkedForTesting {
+                        MacChip(text: "Use for testing", symbol: "flask.fill", tint: .teal)
+                    }
+                    ForEach(pairedCaptures) { other in
+                        Button {
+                            actions.select(other.id)
+                        } label: {
+                            MacChip(text: "Paired capture · \(other.manifest.captureDevice.displayName)", symbol: "rectangle.on.rectangle", tint: .accentColor)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Show the same event captured on another device")
+                    }
                     switch manifest.endReason {
                     case .interrupted:
                         MacChip(text: "Interrupted", symbol: "exclamationmark.triangle.fill", tint: .orange)

@@ -30,9 +30,47 @@ struct iPhoneRootView: View {
     @State private var pendingDeletion: StoredRecording?
     @State private var captureActionInProgress = false
     @State private var confirmsResumeSync = false
+    @State private var libraryFilter = PhoneLibraryFilter()
+    @State private var showsFilters = false
 
     private var recordings: [StoredRecording] {
-        showsTrash ? store.filteredTrashedRecordings : store.filteredLiveRecordings
+        let base = showsTrash ? store.filteredTrashedRecordings : store.filteredLiveRecordings
+        return base.filter { libraryFilter.matches($0.manifest) }
+    }
+
+    /// Month sections by recording date; simultaneous captures of one event fold into one row.
+    private var sections: [LibraryMonthSection<StoredRecording>] {
+        LibraryGrouping.byMonth(recordings) { $0.manifest }
+    }
+
+    @ViewBuilder
+    private func recordingRow(_ recording: StoredRecording, paired: [StoredRecording]) -> some View {
+        NavigationLink(value: recording.id) {
+            PhoneRecordingRow(
+                recording: recording,
+                status: store.status(for: recording),
+                isDownloading: store.downloadingAudioIDs.contains(recording.id),
+                isQueued: store.transcription?.pendingManualRetries
+                    .contains { $0.key.recordingId == recording.id } ?? false,
+                preferredEngineID: store.resolvedDefaultEngineID,
+                paired: paired
+            )
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: !showsTrash) {
+            if showsTrash {
+                Button("Delete Permanently", systemImage: "trash.slash", role: .destructive) {
+                    pendingDeletion = recording
+                }
+                Button("Restore", systemImage: "arrow.uturn.backward") {
+                    Task { await store.restoreRecording(id: recording.id) }
+                }
+                .tint(libraryTint)
+            } else {
+                Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                    Task { await store.trashRecording(id: recording.id) }
+                }
+            }
+        }
     }
 
     private var isImportingMedia: Bool {
@@ -67,37 +105,31 @@ struct iPhoneRootView: View {
                     }
                 }
 
-                Section {
-                    if recordings.isEmpty {
+                if libraryFilter.isActive {
+                    Section {
+                        Button {
+                            showsFilters = true
+                        } label: {
+                            Label(libraryFilter.summary, systemImage: "line.3.horizontal.decrease.circle.fill")
+                                .font(.subheadline)
+                        }
+                        .listRowBackground(Color.clear)
+                    }
+                }
+
+                if recordings.isEmpty {
+                    Section {
                         emptyState
                             .listRowBackground(Color.clear)
                     }
-                    ForEach(recordings) { recording in
-                        NavigationLink(value: recording.id) {
-                            PhoneRecordingRow(
-                                recording: recording,
-                                status: store.status(for: recording),
-                                isDownloading: store.downloadingAudioIDs.contains(recording.id),
-                                isQueued: store.transcription?.pendingManualRetries
-                                    .contains { $0.key.recordingId == recording.id } ?? false,
-                                preferredEngineID: store.resolvedDefaultEngineID
-                            )
+                }
+                ForEach(sections) { section in
+                    Section {
+                        ForEach(section.rows) { row in
+                            recordingRow(row.primary, paired: row.paired)
                         }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: !showsTrash) {
-                            if showsTrash {
-                                Button("Delete Permanently", systemImage: "trash.slash", role: .destructive) {
-                                    pendingDeletion = recording
-                                }
-                                Button("Restore", systemImage: "arrow.uturn.backward") {
-                                    Task { await store.restoreRecording(id: recording.id) }
-                                }
-                                .tint(libraryTint)
-                            } else {
-                                Button("Move to Trash", systemImage: "trash", role: .destructive) {
-                                    Task { await store.trashRecording(id: recording.id) }
-                                }
-                            }
-                        }
+                    } header: {
+                        Text(section.monthStart.formatted(.dateTime.month(.wide).year()))
                     }
                 }
             }
@@ -135,6 +167,10 @@ struct iPhoneRootView: View {
                     .accessibilityLabel("Import Audio or Video")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button("Filter", systemImage: libraryFilter.isActive
+                           ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle") {
+                        showsFilters = true
+                    }
                     PhoneSyncButton(store: store, compact: true)
                     Button("Settings", systemImage: "gearshape") { showsSettings = true }
                 }
@@ -174,6 +210,10 @@ struct iPhoneRootView: View {
             }
             .navigationDestination(for: UUID.self) { id in
                 PhoneRecordingDetail(store: store, id: id)
+            }
+            .sheet(isPresented: $showsFilters) {
+                PhoneFilterSheet(filter: $libraryFilter, counts: store.libraryCounts)
+                    .presentationDetents([.medium, .large])
             }
             .sheet(isPresented: $showsSettings, onDismiss: {
                 // Keyboard setup asked for while Settings was open shows once it's gone.
@@ -339,6 +379,7 @@ private struct PhoneRecordingRow: View {
     let isDownloading: Bool
     let isQueued: Bool
     let preferredEngineID: String
+    var paired: [StoredRecording] = []
 
     private var manifest: RecordingManifest { recording.manifest }
 
@@ -369,9 +410,40 @@ private struct PhoneRecordingRow: View {
                 .accessibilityLabel(manifest.sourceDevice.displayName)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(AfterwordFormatters.displayTitle(for: manifest))
-                    .font(.headline)
-                    .foregroundStyle(.primary)
+                HStack(spacing: 4) {
+                    Text(AfterwordFormatters.displayTitle(for: manifest))
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    if manifest.isMarkedForTesting {
+                        Image(systemName: "flask.fill")
+                            .font(.caption)
+                            .foregroundStyle(.teal)
+                            .accessibilityLabel("Use for testing")
+                    }
+                }
+                if manifest.origin != nil || !paired.isEmpty || !(manifest.tags ?? []).isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if manifest.origin != nil {
+                            Text(LibraryOriginDescription.line(for: manifest))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        if !paired.isEmpty || !(manifest.tags ?? []).isEmpty {
+                            HStack(spacing: 6) {
+                                if !paired.isEmpty {
+                                    PhoneTag("Paired", symbol: "rectangle.on.rectangle", tint: libraryTint)
+                                }
+                                ForEach(manifest.tags ?? [], id: \.self) { tag in
+                                    Text("#\(tag)")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .lineLimit(1)
+                        }
+                    }
+                }
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         date.fixedSize()
@@ -687,6 +759,7 @@ private struct PhoneRecordingDetail: View {
                     PhoneNotice(message, symbol: "info.circle", tint: libraryTint) { store.dismissBanner() }
                 }
                 header(recording)
+                pairedCaptures(recording)
                 PhoneAudioPlayer(store: store, recording: recording)
                 transcriptSection(recording)
             }
@@ -696,6 +769,39 @@ private struct PhoneRecordingDetail: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    /// The other device's capture of the same event (folded into one row in the list) stays one tap away.
+    @ViewBuilder
+    private func pairedCaptures(_ recording: StoredRecording) -> some View {
+        let paired = LibraryGrouping.pairedCaptures(of: recording.manifest, in: store.liveRecordings) { $0.manifest }
+        if !paired.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Also captured on", systemImage: "rectangle.on.rectangle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(paired) { other in
+                    NavigationLink(value: other.id) {
+                        HStack {
+                            Text(other.manifest.captureDevice == .unknown
+                                 ? LibraryOriginDescription.line(for: other.manifest)
+                                 : other.manifest.captureDevice.displayName)
+                            Spacer()
+                            Text(AfterwordFormatters.duration(milliseconds: other.manifest.durationMs))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(12)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open the paired capture from \(other.manifest.captureDevice.displayName)")
+                }
+            }
+        }
     }
 
     private func header(_ recording: StoredRecording) -> some View {
@@ -2364,6 +2470,96 @@ private struct PhoneNotice: View {
         .buttonStyle(.borderless)
         .padding(.leading, 12)
         .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+    }
+}
+
+/// One filter sheet for the iPhone library: Source and Tag chips plus "Use for testing". Metadata only — filtering
+/// never downloads audio.
+struct PhoneLibraryFilter: Equatable {
+    var sources: Set<LibrarySource> = []
+    var tags: Set<String> = []
+    var testingOnly = false
+
+    var isActive: Bool { !sources.isEmpty || !tags.isEmpty || testingOnly }
+
+    func matches(_ manifest: RecordingManifest) -> Bool {
+        if !sources.isEmpty, !sources.contains(LibrarySource.of(manifest)) { return false }
+        if !tags.isEmpty, !tags.isSubset(of: Set(manifest.tags ?? [])) { return false }
+        if testingOnly, !manifest.isMarkedForTesting { return false }
+        return true
+    }
+
+    var summary: String {
+        var parts = sources.map(\.displayName).sorted()
+        parts += tags.sorted().map { "#\($0)" }
+        if testingOnly { parts.append("Use for testing") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct PhoneFilterSheet: View {
+    @Binding var filter: PhoneLibraryFilter
+    let counts: LibraryCounts
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Source") {
+                    chips(counts.visibleSources.map { ($0.displayName, counts.bySource[$0] ?? 0, filter.sources.contains($0), $0) }) { source in
+                        if filter.sources.contains(source) { filter.sources.remove(source) } else { filter.sources.insert(source) }
+                    }
+                }
+                Section("Tags") {
+                    if counts.tags.isEmpty {
+                        Text("No tags yet. Tag recordings on your Mac.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        chips(counts.tags.map { ("#\($0)", counts.byTag[$0] ?? 0, filter.tags.contains($0), $0) }) { tag in
+                            if filter.tags.contains(tag) { filter.tags.remove(tag) } else { filter.tags.insert(tag) }
+                        }
+                    }
+                }
+                Section {
+                    Toggle(isOn: $filter.testingOnly) {
+                        Label("Use for testing (\(counts.testing))", systemImage: "flask")
+                    }
+                }
+            }
+            .navigationTitle("Filter")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Clear") { filter = PhoneLibraryFilter() }
+                        .disabled(!filter.isActive)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func chips<Value: Hashable>(_ items: [(String, Int, Bool, Value)], toggle: @escaping (Value) -> Void) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(items, id: \.3) { item in
+                    Button {
+                        toggle(item.3)
+                    } label: {
+                        Text("\(item.0) \(item.1)")
+                            .font(.subheadline.weight(item.2 ? .semibold : .regular))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(item.2 ? libraryTint.opacity(0.18) : Color.secondary.opacity(0.10), in: Capsule())
+                            .foregroundStyle(item.2 ? libraryTint : .primary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(item.2 ? .isSelected : [])
+                }
+            }
+            .padding(.vertical, 2)
+        }
     }
 }
 

@@ -17,6 +17,10 @@ let package = Package(
         .executable(
             name: "afterword",
             targets: ["AfterwordCLI"]
+        ),
+        .executable(
+            name: "afterword-import",
+            targets: ["AfterwordImportCLI"]
         )
     ],
     targets: [
@@ -25,6 +29,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "AfterwordCLI",
+            dependencies: ["AfterwordCore"]
+        ),
+        .executableTarget(
+            name: "AfterwordImportCLI",
             dependencies: ["AfterwordCore"]
         ),
         .testTarget(

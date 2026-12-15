@@ -270,6 +270,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private var quotaExceededDuringPass = false
     /// While set, uploads are held back (deletes still go out and free space) instead of retrying in a loop.
     private var quotaBlockedUntil: Date?
+    /// Spreads approved bulk-import audio uploads out (in memory; a relaunch at most allows one more early upload).
+    private var importUploadPacer = ImportUploadPacer()
 
     /// Local edit generations: an acknowledgment only clears a dirty flag when no newer local edit was made
     /// after the acknowledged batch was built (otherwise the newer edit would never be uploaded).
@@ -377,9 +379,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     private var stateURL: URL { rootURL.appendingPathComponent("SyncState.json") }
     private var fetchZones: [CKRecordZone.ID] {
-        role == .phone
-            ? [CloudKitSchema.libraryZoneID]
-            : [CloudKitSchema.libraryZoneID, CloudKitSchema.audioZoneID]
+        CloudSyncFetchPolicy.zoneNames(forPhone: role == .phone).map { CKRecordZone.ID(zoneName: $0) }
     }
 
     // MARK: - Public Coordination API
@@ -494,6 +494,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     }
 
     /// Call when this device originates or Watch-ingests a new recording.
+    /// `afterword-import` added recordings or approved a batch outside the app: rescan the library (as at launch) and
+    /// send whatever the upload gate now allows.
+    func reconcileAfterExternalImportChange() async {
+        await reconcileUnsyncedLocalData()
+        if let engine {
+            enqueuePendingChanges(on: engine)
+        }
+        _ = await syncNow(sendOnly: false)
+    }
+
     func markLocalRecordingCreated(id: UUID) async {
         markRecordingDirty(id)
         state.pendingAudioUploads.insert(id)
@@ -1204,6 +1214,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         var recordsToSave: [CKRecord] = []
         var recordIDsToDelete: [CKRecord.ID] = []
         var audioCountInBatch = 0
+        let importApprovals = ImportUploadApprovals.load(libraryRoot: repository.layout.rootURL)
 
         for change in ordered {
             switch change {
@@ -1279,6 +1290,15 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         break
                     }
 
+                    // Cheap manifest-only check first: an unapproved bulk import that never reached CloudKit sends
+                    // nothing yet, so don't load (and decode the transcripts of) every held import on every pass.
+                    if let heldID = kind.recordingID, !state.pendingPurges.contains(heldID),
+                       let manifest = try? await repository.manifestState(id: heldID),
+                       manifest.isBulkImport, !manifest.isTombstoned,
+                       !importApprovals.isApproved(manifest.origin?.importBatchID),
+                       !hasCachedServerRecord(CloudKitSchema.RecordKind.recording(heldID).recordID) {
+                        continue
+                    }
                     guard let recordingID = kind.recordingID,
                           let local = try await repository.loadRecording(id: recordingID) else {
                         // Gone locally (never committed or removed): drop all sync intent so it isn't re-queued forever.
@@ -1287,6 +1307,26 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                             pruneSyncState(forMissingRecording: recordingID)
                         }
                         continue
+                    }
+
+                    // Bulk imports — and imported transcripts donated to any recording — stay on this Mac until their
+                    // import batch is approved for upload; approved imported audio is paced (docs/IMPORT.md).
+                    if !state.pendingPurges.contains(recordingID), let gateKind = Self.importGateKind(kind, local: local) {
+                        let now = Date()
+                        switch ImportUploadGate.decide(
+                            manifest: local.manifest, kind: gateKind, approvals: importApprovals,
+                            pacer: importUploadPacer,
+                            recordInCloud: hasCachedServerRecord(recordID),
+                            parentInCloud: hasCachedServerRecord(CloudKitSchema.RecordKind.recording(recordingID).recordID),
+                            now: now
+                        ) {
+                        case .allow:
+                            if case .audio(let bytes) = gateKind, local.manifest.isBulkImport {
+                                importUploadPacer.record(bytes: bytes, now: now)
+                            }
+                        case .holdUnapproved, .holdPaced:
+                            continue
+                        }
                     }
 
                     switch kind {
@@ -2196,6 +2236,21 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         }
     }
 
+    /// What the import upload gate needs to know about a record about to be sent (nil for non-recording records).
+    private static func importGateKind(_ kind: CloudKitSchema.RecordKind, local: StoredRecording) -> ImportUploadGate.RecordKind? {
+        switch kind {
+        case .recording:
+            return .recording
+        case .audio:
+            return .audio(bytes: local.manifest.audioByteCount)
+        case .transcript(_, let engineKey):
+            let transcript = local.transcriptsByEngine.values.first { RecordingStoreLayout.sanitizeEngineKey($0.engine) == engineKey }
+            return .transcript(transcript?.provenance)
+        case .dictationTerm, .dictationReplacement, .dictationProfile:
+            return nil
+        }
+    }
+
     /// Manifest equality at CloudKit's millisecond date precision, so sub-millisecond differences from JSON
     /// round-trips never mark a recording dirty and re-upload it on every fetch.
     private static func equivalentManifests(_ lhs: RecordingManifest, _ rhs: RecordingManifest) -> Bool {
@@ -2217,6 +2272,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             && ms(lhs.trashedAt) == ms(rhs.trashedAt)
             && ms(lhs.trashedModifiedAt) == ms(rhs.trashedModifiedAt)
             && ms(lhs.deletedAt) == ms(rhs.deletedAt)
+            && lhs.origin == rhs.origin
+            && lhs.recordedAt == rhs.recordedAt
+            && lhs.tags == rhs.tags
+            && ms(lhs.tagsModifiedAt) == ms(rhs.tagsModifiedAt)
+            && lhs.testing == rhs.testing
+            && ms(lhs.testingModifiedAt) == ms(rhs.testingModifiedAt)
+            && lhs.captureGroupID == rhs.captureGroupID
     }
 
     // MARK: - Transcript quality ordering

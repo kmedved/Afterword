@@ -12,6 +12,10 @@ public struct AudioCaptureConfiguration: Sendable, Equatable, Hashable {
     /// Archive container if a downstream reader requires off-Watch passthrough remuxing.
     public static let archivedM4AFilename = "audio.m4a"
     public static let allowedExtensions: Set<String> = ["aac", "caf", "m4a"]
+    /// Extra containers a bulk import may keep byte-for-byte (original AIFF, opt-in MP3) instead of transcoding.
+    /// Kept apart from `allowedExtensions` so single-file imports still transcode these to ADTS `.aac`. Builds
+    /// older than manifest v3 refuse these filenames, so approve uploads only after every device is updated.
+    public static let archivalImportExtensions: Set<String> = ["aiff", "aif", "mp3", "wav"]
 
     public let sampleRateHz: Double
     public let bitRateBps: Int

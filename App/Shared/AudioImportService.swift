@@ -120,7 +120,15 @@ enum AudioImportService {
                 audioSHA256: digest,
                 localeIdentifier: Locale.current.identifier,
                 endReason: .userStopped,
-                title: preferredTitle.isEmpty ? nil : preferredTitle
+                title: preferredTitle.isEmpty ? nil : preferredTitle,
+                // Shows under Sources › Other files. No import batch: single imports still auto-transcribe.
+                origin: RecordingOrigin(
+                    app: .file,
+                    originalFilename: sourceURL.lastPathComponent,
+                    originalSHA256: AudioCaptureConfiguration.allowedExtensions.contains(ext) ? digest : nil,
+                    importedAt: Date(),
+                    captureDevice: .unknown
+                )
             )
             return PreparedImport(manifest: manifest, audioURL: preparedURL, tempDirectoryURL: tempDir)
         } catch {

@@ -11,7 +11,8 @@
 // a non-nil value is written, whereas Production forbids JIT schema creation.
 // Importing this file into Development via `./scripts/cloudkit-schema.sh import`
 // guarantees every record type and nullable field (such as deletedAt, trashedAt,
-// continuationOf, profileJSON, and DictationProjectSymbols) exists before
+// continuationOf, profileJSON, DictationProjectSymbols, and the manifest v3 Recording
+// fields originJSON, recordedAtJSON, tags, testing, and captureGroupID) exists before
 // promoting Development -> Production in CloudKit Console.
 
 DEFINE SCHEMA
@@ -26,13 +27,20 @@ DEFINE SCHEMA
         audioByteCount    INT64,
         audioFilename     STRING,
         audioSHA256       STRING,
+        captureGroupID    STRING,
         continuationOf    STRING,
         createdAt         TIMESTAMP,
         deletedAt         TIMESTAMP,
         durationMs        INT64,
         endReason         STRING,
         localeIdentifier  STRING,
+        originJSON        STRING,
+        recordedAtJSON    STRING,
         sourceDevice      STRING,
+        tags              LIST<STRING>,
+        tagsModifiedAt    TIMESTAMP,
+        testing           INT64,
+        testingModifiedAt TIMESTAMP,
         title             STRING,
         titleModifiedAt   TIMESTAMP,
         trashedAt         TIMESTAMP,
