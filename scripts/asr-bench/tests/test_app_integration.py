@@ -12,6 +12,8 @@ import random
 import struct
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -77,6 +79,57 @@ class AppBenchTests(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("need --bench-path recording", proc.stdout + proc.stderr)
             self.assertEqual(rows, [])
+
+    def test_scratch_dir_keeps_clip_audio_out_of_the_system_temp_folder(self):
+        # CBT-29 review fix 3: with --bench-scratch-dir the recording path warms up on synthetic audio and the
+        # denoiser writes under the scratch folder, so nothing derived from a (private) clip lands in the system
+        # temp folder. A watcher polls the temp folder for the bench's file names during the whole run.
+        system_tmp = Path(subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True).stdout.strip())
+        scratch = self.dir / "scratch"
+        good = self.dir / "good.wav"
+        write_wav(good, seconds=6.0)
+        proc, _, described = self.bench([], "--bench-describe", "--bench-path", "recording", "--bench-scratch-dir", str(scratch))
+        self.assertEqual((described or {}).get("scratch_dir"), str(scratch), proc.stdout[-2000:])
+        seen, stop = set(), threading.Event()
+
+        def watch():
+            while not stop.is_set():
+                for entry in os.listdir(system_tmp):
+                    if entry.startswith(("afterword-bench-warmup-", "AfterwordDenoise-")):
+                        seen.add(entry)
+                time.sleep(0.02)
+
+        before = {e for e in os.listdir(system_tmp) if e.startswith(("afterword-bench-warmup-", "AfterwordDenoise-"))}
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        flags = ["--bench-path", "recording", "--bench-scratch-dir", str(scratch)]
+        if os.path.isdir(os.path.expanduser("~/Library/Application Support/Afterword/Models/Denoiser")):
+            flags.append("--bench-denoise")
+        try:
+            proc, rows, _ = self.bench([("good", good)], *flags)
+        finally:
+            stop.set()
+            watcher.join(5)
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        self.assertIn("hyp", rows[0])
+        self.assertEqual(seen - before, set(), "bench audio appeared in the system temp folder")
+        meta = json.loads(Path(str(self.dir / sorted(p.name for p in self.dir.glob("rows-*.jsonl"))[-1]) + ".meta.json").read_text())
+        self.assertEqual((meta["scratch_dir"], meta["warmup_source"]), (str(scratch), "synthetic"))
+        self.assertEqual([p.name for p in scratch.iterdir()], [], "the scratch folder is left empty")
+
+    def test_no_warm_up_copy_outlives_a_run(self):
+        # CBT-29 review fix 3: the clip warm-up used `lazy.compactMap { ... }.first`, which ran twice and left one
+        # copy of the first clip's audio in the system temp folder after every run.
+        system_tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True).stdout.strip()
+
+        def leftovers():
+            return {e for e in os.listdir(system_tmp) if e.startswith("afterword-bench-warmup-")}
+        good = self.dir / "good.wav"
+        write_wav(good)
+        before = leftovers()
+        proc, rows, _ = self.bench([("good", good)], "--bench-path", "recording")
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        self.assertEqual(leftovers() - before, set())
 
     def test_apple_speech_reports_its_asset_without_installing_it(self):
         # Fix 16: describe checks the en_US asset without starting a download; a run without it fails clearly.

@@ -274,9 +274,12 @@ actor AudioDenoiseService {
 
     /// Streams `sourceURL` through LocalVQE noise suppression + dereverberation and writes a temporary
     /// sample-aligned 16 kHz mono 16-bit PCM WAV file without modifying the original audio.
+    /// `temporaryRoot` puts that file under another folder than the system temp folder (the ASR bench's private
+    /// gold set keeps excerpt-derived audio inside its vault); nil keeps the system temp folder.
     func denoiseToTemporaryWAV(
         from sourceURL: URL,
         quality: DenoiseQuality,
+        temporaryRoot: URL? = nil,
         downloadProgressHandler: (@Sendable (Double) -> Void)? = nil,
         processingProgressHandler: (@Sendable (Double) -> Void)? = nil
     ) async throws -> DenoiseResult {
@@ -288,7 +291,8 @@ actor AudioDenoiseService {
         try Task.checkCancellation()
 
         let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("\(Self.temporaryDirectoryPrefix)\(UUID().uuidString)", isDirectory: true)
+        let tempDir = (temporaryRoot ?? fm.temporaryDirectory)
+            .appendingPathComponent("\(Self.temporaryDirectoryPrefix)\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let outputURL = tempDir.appendingPathComponent("cleaned.wav")
 
