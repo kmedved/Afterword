@@ -12,7 +12,7 @@ and commits; everything else syncs through the existing two-zone CloudKit librar
 | Source | What is read | Becomes |
 | --- | --- | --- |
 | **Just Press Record** archive (`Just Press Record.zip` or the same folders unpacked) | `YYYY-MM-DD/HH-MM-SS.m4a` only (`__MACOSX/` forks, `.index` and anything else are ignored). Each file's `mvhd` creation time (UTC, stamped when JPR finalizes the file — the *end* of the recording, so the start is `mvhd − duration`), the folder's wall-clock start (which reveals the device's UTC offset), and the `JPR2` user-data box: `srcwatch` (Apple Watch vs iPhone) and, when present, `txscriptv2` (Apple Speech words). | origin `justPressRecord`, capture device from `srcwatch`, transcript `imported.jpr.apple-speech` (silver). The original bytes are kept. |
-| **MacWhisper** (another Mac, default `ssh air`) | A read-only snapshot: `sqlite3 'file:…/main.sqlite?mode=ro' .backup` into `/tmp` on that Mac, pulled to the hub, then that temp copy is deleted; referenced audio is pulled with `rsync` (read-only on the sender). Sessions, Voice Memos, transcript lines with speakers. | Voice Memo sessions → origin `voiceMemos` *via* `macWhisper`; imported files → origin `macWhisper` (m4a/aiff bytes kept). Downloaded **podcast episodes (MP3 with show/episode ID3 tags) are skipped** unless `--include-podcasts`. Transcripts become `imported.macwhisper.parakeet-v3` / `imported.macwhisper.whisper-large-v3` (silver) with speakers ("Speaker N", named speakers become speaker names). MacWhisper's second copy of each Voice Memo is skipped as a source duplicate. |
+| **MacWhisper** (another Mac, default `ssh air`) | A read-only snapshot: `sqlite3 'file:…/main.sqlite?mode=ro' .backup` into `/tmp` on that Mac, pulled to the hub, then that temp copy is deleted; all referenced audio (session audio *and* MacWhisper's own copy of each Voice Memo) is pulled with `rsync` (read-only on the sender). Sessions, Voice Memos, transcript lines with speakers. | Voice Memo sessions → origin `voiceMemos` *via* `macWhisper`; imported files → origin `macWhisper` (m4a/aiff bytes kept). Downloaded **podcast episodes (MP3 with show/episode ID3 tags) are skipped** unless `--include-podcasts`. Transcripts become `imported.macwhisper.parakeet-v3` / `imported.macwhisper.whisper-large-v3` (silver) with speakers ("Speaker N", named speakers become speaker names). MacWhisper's own copy of a Voice Memo is skipped only when a live session holds byte-identical audio (SHA-256); a memo whose session was deleted, lost its media, or holds different bytes is imported from its own copy. |
 | **Apple Voice Memos** | The library folder (`~/Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings`, database copied to staging first) or a folder of exported `.m4a`. macOS privacy protection blocks the shell: the importer reports **"Voice Memos: needs Full Disk Access or an export folder"** and moves on (10 s timeout, never hangs). | origin `voiceMemos`. |
 | **This Afterword library** (read-only) | Live recordings with local audio. | Never re-imported; it wins every duplicate cluster it is in and receives donated titles/transcripts. |
 
@@ -77,8 +77,10 @@ which builds older than v3 refuse — update every device before approving uploa
    bytes, coded payload or decoded audio match a deleted import → *suppressed*. (Recording tombstones blank
    `audioSHA256`, so the library alone can't stop a resurrection — the ledger can.)
 2. **Identical bytes** (SHA-256) → merged automatically.
-3. **Same audio payload** (MP4 `mdat` hash) or **same decoded audio** (16-bit PCM hash) → merged automatically —
-   never for near-silent audio, where different captures decode identically.
+3. **Same audio payload** (MP4 `mdat` hash) or **same decoded audio** (16-bit PCM hash) → merged automatically, but
+   only when the decoded durations (and, for MP4, the playable `mvhd` durations, which honor edit lists) agree
+   within 100 ms — otherwise it's a trim and goes to steps 4–5 — and never for near-silent audio, where different
+   captures decode identically.
 4. **Acoustic fingerprint** (32-bit energy-band bits every 50 ms) for candidates with |Δduration| ≤ max(3 s, 2 %) and
    |Δdate| ≤ 26 h → **Possible duplicates** review (Merge / Keep both). **Never merged automatically.**
 5. **Trims, joins, partial overlaps** (same audio covering only part of either) → both kept, overlap recorded.
@@ -87,9 +89,26 @@ which builds older than v3 refuse — update every device before approving uploa
 7. **Silence / near-silence** never takes part in steps 3–6.
 
 **Precedence** (closest to the microphone wins): Afterword capture > Just Press Record / Voice Memos original >
-MacWhisper copy > re-encoded file. The winner supplies audio and date; the others donate a missing title, transcripts
+MacWhisper copy > re-encoded file. An existing library recording only wins when its audio file is on the hub and
+hashes to its manifest; otherwise a byte-identical incoming copy restores that file first, and failing that the
+incoming copy is imported as its own recording. A reviewed **Merge** into an existing recording is carried out (or
+the commit stops with the reason) — never silently kept as two. The winner supplies audio and date; the others donate a missing title, transcripts
 and speakers; conflicting titles stay as attributed alternatives and every transcript is kept under its own
 `imported.*` engine ID (a second one from the same engine gets `-2`).
+
+## Commit-time checks
+
+Commit never trusts the plan's proposed IDs: before each recording it re-reads the ledger and refuses (suppresses)
+anything whose source item or audio hashes belong to an import that was since trashed or deleted — so a stale plan,
+or one made by a dry run, can't bring a deleted recording back. `scripts/import-dry-run.sh` plans against a copy of
+the real ledger for the same reason. An interrupted batch resumes: a reserved identity whose recording was already
+saved is completed (transcripts, sources, ledger) instead of being treated as done or as deleted. Any failure makes
+`commit` exit non-zero with a summary. After `commit` and `approve-upload`, the CLI touches
+`Imports/library-changed`; a running Mac app watches it and reconciles and syncs at once (a relaunch does the same).
+
+Donor titles and sources (`alsoIn`, alternate titles) merged into an **existing** (native) recording sync with that
+recording's metadata right away, before any upload approval: they are text in the owner's private iCloud, and the
+approval gate is about imported recordings and audio.
 
 ## Safety rules (release gates)
 
@@ -128,7 +147,10 @@ titles, filenames, transcript text or speaker names. Tests use generated audio o
 ## Post-import verification & cleanup checklist
 
 Do **not** delete the Just Press Record ZIP or retire MacWhisper until every box is checked for a **live** import.
-`afterword-import verify` checks the first five mechanically (and prints `PASSED`); the rest need a person.
+`afterword-import verify` checks the first five mechanically (and prints `PASSED`); the rest need a person. Verify
+re-hashes the audio of every target recording (new and existing), compares each attached transcript's engine,
+segment count, speaker labels and named speakers with the plan, cross-checks every date source (e.g. a JPR folder
+time no whole UTC offset explains fails), and fails when a source item's audio was never captured (`missingAudio`).
 
 - [ ] `afterword-import ledger` shows a final state for every planned item; re-planning the same sources yields only
       *alreadyImported*, *suppressed* or *skip* (no *createRecording*).

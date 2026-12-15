@@ -8,7 +8,7 @@ set -euo pipefail
 #
 # 1. Builds `afterword-import` (release, -O).
 # 2. Seeds a TEMPORARY library root with read-only copies of the live library's recordings (manifests, transcripts,
-#    audio) so dedupe sees them; the live library is only read.
+#    audio) and of its permanent import ledger, so dedupe and suppression see them; the live library is only read.
 # 3. Plans against the sources: writes ImportStaging/<batch>/plan.json (private, titles included for a future review
 #    UI) and summary.txt / summary.json (counts only), and prints the counts-only summary.
 # Nothing is committed, uploaded, or queued for transcription.
@@ -37,6 +37,11 @@ trap cleanup EXIT
 if [[ -d "$LIVE/Recordings" ]]; then
   # Read-only copy of the live recordings; the temp library is the only thing the planner reads as "the library".
   cp -R "$LIVE/Recordings" "$TEMP_LIBRARY/Recordings"
+fi
+if [[ -f "$LIVE/Imports/ledger.jsonl" ]]; then
+  # A copy of the permanent ledger, so the plan already suppresses anything imported and deleted before.
+  mkdir -p "$TEMP_LIBRARY/Imports"
+  cp "$LIVE/Imports/ledger.jsonl" "$TEMP_LIBRARY/Imports/ledger.jsonl"
 fi
 echo "Seeded temporary library: $(find "$TEMP_LIBRARY/Recordings" -name manifest.json 2>/dev/null | wc -l | tr -d ' ') recordings"
 

@@ -44,15 +44,12 @@ scp -q -o BatchMode=yes "$HOST:$REMOTE_TMP" "$SNAPSHOT/main.sqlite"
 cleanup_remote
 trap - EXIT
 
-echo "[2/3] Listing unique referenced audio (sessions and session-less Voice Memos)"
+echo "[2/3] Listing referenced audio (sessions and Voice Memos)"
 LIST="$SNAPSHOT/.media-list"
-# Session audio, plus Voice Memos that have no session. MacWhisper's second (byte-identical) copy of a session's
-# Voice Memo is not copied.
-sqlite3 "file:$SNAPSHOT/main.sqlite?mode=ro&immutable=1" "
-  SELECT DISTINCT filename FROM mediafile
-  WHERE type = 'original'
-    AND (sessionID IS NOT NULL
-         OR voiceMemoID NOT IN (SELECT voiceMemoID FROM session WHERE voiceMemoID IS NOT NULL));" > "$LIST"
+# Every original: session audio and MacWhisper's own copy of each Voice Memo. The importer keeps a memo's copy only
+# when no live session holds byte-identical audio (checked by SHA-256), so both copies are needed here.
+sqlite3 "file:$SNAPSHOT/main.sqlite?mode=ro&immutable=1" \
+  "SELECT DISTINCT filename FROM mediafile WHERE type = 'original';" > "$LIST"
 COUNT="$(wc -l < "$LIST" | tr -d ' ')"
 echo "      $COUNT referenced media files"
 
