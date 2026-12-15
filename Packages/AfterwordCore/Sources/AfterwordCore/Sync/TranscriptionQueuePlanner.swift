@@ -1,5 +1,23 @@
 import Foundation
 
+/// Whether the hub's import backfill lane may transcribe bulk-imported recordings. Off unless the user enables it
+/// on the hub; `paused` (e.g. during benchmark speed runs) stops it without forgetting the choice.
+public struct ImportBackfillPolicy: Sendable, Equatable, Codable {
+    public var enabled: Bool
+    public var paused: Bool
+
+    public init(enabled: Bool, paused: Bool = false) {
+        self.enabled = enabled
+        self.paused = paused
+    }
+
+    public static let disabled = ImportBackfillPolicy(enabled: false)
+
+    public var isRunning: Bool {
+        enabled && !paused
+    }
+}
+
 public struct TranscriptionJobKey: Codable, Sendable, Equatable, Hashable {
     public let recordingId: UUID
     public let engineId: String
@@ -394,11 +412,17 @@ public actor TranscriptionQueuePlanner {
     ///
     /// The new in-flight attempt is persisted before it is published; if the write fails nothing changes in
     /// memory either, so a transient disk error can't leave a phantom in-flight attempt that blocks the queue.
+    ///
+    /// Bulk-imported recordings (`manifest.isBulkImport`) never enter the automatic lane. They are only picked by
+    /// the import backfill lane, which runs when `importBackfill` is enabled (an explicit hub setting), takes the
+    /// newest import first, and always yields to new recordings: it is consulted only when no manual retry and no
+    /// automatic job is eligible.
     public func nextAttempt(
         from recordings: [StoredRecording],
         defaultEngineID: String,
         includeAutomatic: Bool = true,
         preferredModel: String? = nil,
+        importBackfill: ImportBackfillPolicy = .disabled,
         now: Date = Date()
     ) throws -> TranscriptionAttempt? {
         guard inFlightAttempt == nil else {
@@ -410,6 +434,7 @@ public actor TranscriptionQueuePlanner {
                 defaultEngineID: defaultEngineID,
                 includeAutomatic: includeAutomatic,
                 preferredModel: preferredModel,
+                importBackfill: importBackfill,
                 now: now
             )
         }
@@ -420,6 +445,7 @@ public actor TranscriptionQueuePlanner {
         defaultEngineID: String,
         includeAutomatic: Bool,
         preferredModel: String?,
+        importBackfill: ImportBackfillPolicy,
         now: Date
     ) -> TranscriptionAttempt? {
 
@@ -465,14 +491,26 @@ public actor TranscriptionQueuePlanner {
                 return recording.isReadyForTranscription(engineID: defaultEngineID, preferredModel: preferredModel)
                     && failuresByKey[key] == nil
             }
-            .sorted { lhs, rhs in
+        let (imports, native) = eligible.reduce(into: ([StoredRecording](), [StoredRecording]())) { acc, rec in
+            if rec.manifest.isBulkImport { acc.0.append(rec) } else { acc.1.append(rec) }
+        }
+        let nativeOldestFirst = native.sorted { lhs, rhs in
+            if lhs.manifest.createdAt != rhs.manifest.createdAt {
+                return lhs.manifest.createdAt < rhs.manifest.createdAt
+            }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        // New recordings always come first; imported history only fills idle time, newest first.
+        let backfillNewestFirst = importBackfill.isRunning
+            ? imports.sorted { lhs, rhs in
                 if lhs.manifest.createdAt != rhs.manifest.createdAt {
-                    return lhs.manifest.createdAt < rhs.manifest.createdAt
+                    return lhs.manifest.createdAt > rhs.manifest.createdAt
                 }
                 return lhs.id.uuidString < rhs.id.uuidString
             }
+            : []
 
-        guard let chosen = eligible.first, let audioURL = chosen.audioURL else {
+        guard let chosen = nativeOldestFirst.first ?? backfillNewestFirst.first, let audioURL = chosen.audioURL else {
             return nil
         }
 

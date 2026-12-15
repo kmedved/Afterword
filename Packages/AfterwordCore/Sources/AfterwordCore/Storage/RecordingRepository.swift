@@ -59,6 +59,8 @@ public enum RecordingRepositoryError: Error, Sendable, Equatable {
     case recordingNotLive(UUID)
     /// An automatic save would have replaced a transcript from a higher-quality model of the same engine.
     case lowerQualityTranscript(existingModel: String?, newModel: String?)
+    /// An import tried to create a recording whose ID is already in the library.
+    case recordingAlreadyExists(UUID)
 }
 
 /// Local-first per-device recording store.
@@ -380,6 +382,61 @@ public actor FileRecordingRepository {
         let data = try AfterwordJSONCoding.makeEncoder().encode(updated)
         try data.write(to: layout.manifestURL(for: id), options: [.atomic])
         return updated
+    }
+
+    /// Replaces the recording's tags (one last-writer-wins set). Trashed recordings may be tagged; tombstones not.
+    @discardableResult
+    public func updateTags(id: UUID, tags: [String], modifiedAt: Date = Date()) throws -> RecordingManifest {
+        try updateManifest(id: id) { $0.withTags(tags, modifiedAt: modifiedAt) }
+    }
+
+    /// Sets or clears the "Use for testing" mark.
+    @discardableResult
+    public func updateTesting(id: UUID, marked: Bool, modifiedAt: Date = Date()) throws -> RecordingManifest {
+        try updateManifest(id: id) { $0.withTesting(marked, modifiedAt: modifiedAt) }
+    }
+
+    /// Records that duplicate copies from other sources were merged into this recording (grow-only).
+    @discardableResult
+    public func addOriginDonations(
+        id: UUID,
+        alsoIn: [RecordingOriginApp],
+        alternateTitles: [AttributedTitle]
+    ) throws -> RecordingManifest {
+        try updateManifest(id: id) { $0.withOriginDonations(alsoIn: alsoIn, alternateTitles: alternateTitles) }
+    }
+
+    private func updateManifest(id: UUID, _ transform: (RecordingManifest) -> RecordingManifest) throws -> RecordingManifest {
+        guard let manifest = try loadManifest(for: id) else {
+            throw RecordingRepositoryError.recordingNotFound(id)
+        }
+        guard !manifest.isTombstoned else {
+            throw RecordingRepositoryError.recordingNotLive(id)
+        }
+        let updated = transform(manifest)
+        guard updated != manifest else { return manifest }
+        try writeManifest(updated)
+        return updated
+    }
+
+    /// Commits a new imported recording without ever replacing an existing one: unlike `saveRecording`, any
+    /// manifest already at this ID (live, trashed, or tombstoned) is refused, so a re-run or a late resume can
+    /// never revive a recording the user trashed or deleted.
+    public func saveNewImportedRecording(
+        manifest: RecordingManifest,
+        audioSourceURL: URL
+    ) throws -> StoredRecording {
+        if let existing = try loadManifest(for: manifest.id) {
+            throw existing.isLive
+                ? RecordingRepositoryError.recordingAlreadyExists(manifest.id)
+                : RecordingRepositoryError.recordingNotLive(manifest.id)
+        }
+        return try saveRecording(manifest: manifest, audioSourceURL: audioSourceURL)
+    }
+
+    /// Current manifest state for `id` (nil when absent), including trashed and tombstoned manifests.
+    public func manifestState(id: UUID) throws -> RecordingManifest? {
+        try loadManifest(for: id)
     }
 
     /// Evicts the cached audio file while retaining the manifest and transcripts.
