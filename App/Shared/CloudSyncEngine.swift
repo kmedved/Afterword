@@ -347,9 +347,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     }
 
     private func recomputePaused() {
+        let wasPaused = paused
         paused = state.isPausedForUserPurge || state.isPausedForAccountMismatch || isSignedOut
         if paused, let timer = importResumeTimer {
             Task { await timer.cancel() }
+        } else if wasPaused, !paused, importResumeTimer != nil {
+            // Signed back in / resumed: a wake-up cancelled by the pause would otherwise leave paced import
+            // uploads waiting for an unrelated trigger. The next batch re-holds and reschedules as needed.
+            scheduleImportUploadResume(at: Date())
         }
     }
 
@@ -370,7 +375,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private func resumePacedImportUploads() async {
         guard !paused else { return }
         log.info("Import upload pacer window open; resuming paced uploads")
-        _ = await syncNow(sendOnly: true)
+        // A full pass, not send-only: overlapping requests coalesce into the running loop, so a send-only wake-up
+        // must never absorb a user's Sync Now (or trash expiry) that needs a fresh fetch.
+        _ = await syncNow()
     }
 
     private func pausedStatus() -> CloudSyncStatus {
@@ -1287,7 +1294,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     continue
                 }
                 if isQuotaBlocked {
-                    // Hold uploads while iCloud is full; deletes in this batch still free space.
+                    // Hold uploads while iCloud is full; deletes in this batch still free space. Wake up when the
+                    // backoff ends so held uploads (paced imports included) don't wait for an unrelated trigger.
+                    pacedResume.note(quotaBlockedUntil)
                     continue
                 }
                 do {
