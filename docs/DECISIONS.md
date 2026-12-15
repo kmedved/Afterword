@@ -647,8 +647,6 @@ Dogfooding showed the iPhone keyboard's autocorrect is weak ("thenautocror act")
 - **Rejected:** the panel's letters-only 60-second segments, 7-day session window, Off / Corrections Only / Everything picker, Forget Last 5 Minutes / Pause 1 Hour hold, and nightly hub distillation (all privacy bounds the owner declined); two-word episodes (break the old rule without enabling replay); prompted typing exercises (the owner's time). Typing capture's one switch stays Settings › Include Everything I Type (with Pause and Training Capture's own off switch).
 - **Next:** a replay bench that types each stretch back through the keyboard on the simulator and scores a decoder change as fixes N / breaks M against what was left in the field, trusted while it reproduces at least 95 % of the recorded decisions.
 
----
-
 ### 22. Speech-Model Frontier: Measured Table, Tolerant Pareto Rule, Air Push-to-Talk (CBT-23 / CBT-24 / CBT-26, DEC-30 / DEC-31, 2026-12-14)
 
 Thirteen downloadable presets plus Apple Speech cluttered Settings, and their summaries contradicted each other ("Recommended on Mac — highest speed and accuracy" on a Whisper model the shootout ranks fifth). Settings now show a **Speed vs accuracy** chart and list only the models nothing else beats on both, plus everything the user has, uses, or needs; "Show all N models" lists the rest. Nothing is removed: routing, sync, the CLI and `TranscriptModelQuality` never read the filtered list.
@@ -663,6 +661,8 @@ Thirteen downloadable presets plus Apple Speech cluttered Settings, and their su
 - **Automatic push-to-talk on base chips (DEC-31):** `MacChipClass` reads the Metal device name; on a base chip (e.g. "Apple M4") Automatic takes Cohere Nano before Cohere 2B, so 2B downloaded for recordings no longer slows push-to-talk there. Explicit choices are untouched (Invariant 5), Pro/Max/Ultra keep 2B first, and on a base chip with only 2B installed, Settings offers the Nano download. Copy frames it as speed vs accuracy (about one more error per 150 words); the personal-clip sanity check is not quoted, because those clips' reference text came from Nano itself.
 - **iPhone recordings default:** new installs get Parakeet Ultra (4.10 vs Redux 5.46 errors, 76 vs 199 ms in the keyboard, and 64 vs 142 ms on the Air). An install that never chose a variant but already has Redux downloaded keeps Redux (`ParakeetModelCatalog.compactVariantToPin`), so nobody gets a surprise download.
 - **Not measured yet:** Whisper on iPhone, 6 GB iPhones, M4 Pro and Max, M1/M2 (FP16 Cohere), non-English accuracy. The chart lists unmeasured models under the plot instead of guessing a position.
+
+---
 
 ## Spike 0 Decision Gates & Fallbacks
 
