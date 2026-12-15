@@ -108,6 +108,8 @@ final class AfterwordStore: ObservableObject {
     private var isApplyingCloudDictationToKeyboard = false
     #endif
     #if os(macOS)
+    /// Picks up `afterword-import` commits and upload approvals made while the app runs (docs/IMPORT.md).
+    private var importChangeWatcher: ImportLibraryChangeWatcher?
     private static let lastTrashPurgeKey = "afterword.mac.lastExpiredTrashPurgeAt"
     private var isPurgingExpiredTrash = false
     private var trashPurgeTimer: Timer?
@@ -309,6 +311,13 @@ final class AfterwordStore: ObservableObject {
                 cloudSync = sync
                 // Start CKSyncEngine eagerly so silent push/background wakes process even before UI opens.
                 Task { await sync.startIfNeeded() }
+                #if os(macOS)
+                let watcher = ImportLibraryChangeWatcher(libraryRoot: rootURL) { [weak self] in
+                    Task { @MainActor [weak self] in await self?.handleExternalImportChange() }
+                }
+                watcher.start()
+                importChangeWatcher = watcher
+                #endif
             } catch {
                 log.error("Failed initializing AfterwordCloudSync: \(error)")
                 syncStatus = .error(error.localizedDescription)
@@ -921,6 +930,17 @@ final class AfterwordStore: ObservableObject {
             return recording.transcriptsByEngine.values.contains { $0.matches(searchQuery: needle) }
         }
     }
+
+    #if os(macOS)
+    /// `afterword-import` committed recordings or approved a batch for upload while the app was running: reconcile so
+    /// they appear, and queue (gated, paced) uploads without waiting for a relaunch.
+    func handleExternalImportChange() async {
+        log.info("Import change signalled; reconciling library and sync")
+        await cloudSync?.reconcileAfterExternalImportChange()
+        await refreshLibrary()
+        transcription?.scheduleDrain()
+    }
+    #endif
 
     /// Sidebar counts for Sources, Tags and "Use for testing" (live recordings).
     var libraryCounts: LibraryCounts {

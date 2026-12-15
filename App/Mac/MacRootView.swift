@@ -79,15 +79,20 @@ struct MacRootView: View {
         return base.filter { scope.libraryScope.includes($0.manifest) }
     }
 
-    /// The single selected recording, resolved against the current scope (paired captures included), so actions
-    /// (and ⌘ shortcuts) never target a recording the current scope or search has hidden.
+    /// The part of the selection the current scope, filter, and search show. Every action (Trash, Tag, Use for
+    /// testing, ⌘ shortcuts) uses only this, never a recording a search has hidden.
+    private var actionableSelection: Set<UUID> {
+        LibrarySelection.actionable(selection, visible: visibleRecordings.map(\.id))
+    }
+
     private var selectedRecording: StoredRecording? {
-        guard selection.count == 1, let id = selection.first else { return nil }
-        return scopeRecordings.first { $0.id == id }
+        let ids = actionableSelection
+        guard ids.count == 1, let id = ids.first else { return nil }
+        return visibleRecordings.first { $0.id == id }
     }
 
     private var selectedRecordings: [StoredRecording] {
-        scopeRecordings.filter { selection.contains($0.id) }
+        visibleRecordings.filter { actionableSelection.contains($0.id) }
     }
 
     var body: some View {
@@ -95,7 +100,7 @@ struct MacRootView: View {
             MacLibrarySidebar(
                 store: store,
                 scope: $scope,
-                canTag: !selection.isEmpty && !scope.isTrash,
+                canTag: !actionableSelection.isEmpty && !scope.isTrash,
                 onAddTag: { presentTagSheet() }
             )
             .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 280)
@@ -124,18 +129,18 @@ struct MacRootView: View {
                 } label: {
                     Label("Tag…", systemImage: "number")
                 }
-                .disabled(selection.isEmpty || scope.isTrash)
+                .disabled(actionableSelection.isEmpty || scope.isTrash)
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .help("Tag the selected recordings (⇧⌘T)")
 
                 let allMarked = !selectedRecordings.isEmpty && selectedRecordings.allSatisfy(\.manifest.isMarkedForTesting)
                 Button {
-                    let ids = selection
+                    let ids = actionableSelection
                     Task { await store.setTesting(ids: ids, marked: !allMarked) }
                 } label: {
                     Label(allMarked ? "Don’t Use for Testing" : "Use for Testing", systemImage: allMarked ? "flask.fill" : "flask")
                 }
-                .disabled(selection.isEmpty || scope.isTrash)
+                .disabled(actionableSelection.isEmpty || scope.isTrash)
                 .help("Mark the selected recordings as usable for test excerpts")
 
                 Button {
@@ -229,18 +234,18 @@ struct MacRootView: View {
                     actions: actions
                 )
                 .id(recording.id)
-            } else if selection.count > 1 {
+            } else if actionableSelection.count > 1 {
                 MacMultipleSelectionView(
                     count: selectedRecordings.count,
                     isTrash: scope.isTrash,
                     onTag: { presentTagSheet() },
                     onTesting: { marked in
-                        let ids = selection
+                        let ids = actionableSelection
                         Task { await store.setTesting(ids: ids, marked: marked) }
                     },
                     onTrash: {
-                        let ids = selection
-                        selection = []
+                        let ids = actionableSelection
+                        selection.subtract(ids)
                         Task { for id in ids { await store.trashRecording(id: id) } }
                     }
                 )
@@ -307,12 +312,14 @@ struct MacRootView: View {
     }
 
     private func presentTagSheet() {
-        guard !selection.isEmpty, !scope.isTrash else { return }
-        tagTarget = MacTagTarget(ids: selection)
+        let ids = actionableSelection
+        guard !ids.isEmpty, !scope.isTrash else { return }
+        tagTarget = MacTagTarget(ids: ids)
     }
 
     private func ensureValidSelection() {
-        let valid = selection.filter { id in scopeRecordings.contains { $0.id == id } }
+        // Drop anything the scope, filter, or search hides, so nothing invisible stays selected.
+        let valid = actionableSelection
         if !valid.isEmpty {
             if valid != selection { selection = valid }
             return
@@ -459,9 +466,11 @@ private struct MacRecordingList: View {
         .padding()
     }
 
-    /// Acts on the whole selection when the clicked row is part of it, else on the clicked row.
+    /// Acts on the visible part of the selection when the clicked row is in it, else on the clicked row.
     private func targets(_ recording: StoredRecording) -> Set<UUID> {
-        selection.contains(recording.id) ? selection : [recording.id]
+        selection.contains(recording.id)
+            ? LibrarySelection.actionable(selection, visible: recordings.map(\.id))
+            : [recording.id]
     }
 
     @ViewBuilder
@@ -1093,8 +1102,7 @@ private struct MacRecordingDetailView: View {
 
     /// Other recordings of the same event (same capture group), e.g. the Watch and iPhone halves of one meeting.
     private var pairedCaptures: [StoredRecording] {
-        guard let group = manifest.captureGroupID else { return [] }
-        return store.liveRecordings.filter { $0.manifest.captureGroupID == group && $0.id != recording.id }
+        LibraryGrouping.pairedCaptures(of: manifest, in: store.liveRecordings) { $0.manifest }
     }
 
     private var transcripts: [Transcript] {

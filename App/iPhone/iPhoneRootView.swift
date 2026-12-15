@@ -759,6 +759,7 @@ private struct PhoneRecordingDetail: View {
                     PhoneNotice(message, symbol: "info.circle", tint: libraryTint) { store.dismissBanner() }
                 }
                 header(recording)
+                pairedCaptures(recording)
                 PhoneAudioPlayer(store: store, recording: recording)
                 transcriptSection(recording)
             }
@@ -768,6 +769,39 @@ private struct PhoneRecordingDetail: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    /// The other device's capture of the same event (folded into one row in the list) stays one tap away.
+    @ViewBuilder
+    private func pairedCaptures(_ recording: StoredRecording) -> some View {
+        let paired = LibraryGrouping.pairedCaptures(of: recording.manifest, in: store.liveRecordings) { $0.manifest }
+        if !paired.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Also captured on", systemImage: "rectangle.on.rectangle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(paired) { other in
+                    NavigationLink(value: other.id) {
+                        HStack {
+                            Text(other.manifest.captureDevice == .unknown
+                                 ? LibraryOriginDescription.line(for: other.manifest)
+                                 : other.manifest.captureDevice.displayName)
+                            Spacer()
+                            Text(AfterwordFormatters.duration(milliseconds: other.manifest.durationMs))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(12)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open the paired capture from \(other.manifest.captureDevice.displayName)")
+                }
+            }
+        }
     }
 
     private func header(_ recording: StoredRecording) -> some View {

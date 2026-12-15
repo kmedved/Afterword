@@ -9,6 +9,17 @@ import zlib
 ///   and small per-entry dictation dictionary/profile records (`DictationTerm`, `DictationReplacement`,
 ///   `DictationProfile` — never carrying audio assets, preserving Invariant #3).
 /// - `Audio` zone: immutable `AudioFile` (`audio-<uuid>`) carrying the audio `CKAsset`
+extension CloudFieldUpdate {
+    /// nil: leave the field alone; `.some(nil)`: clear it; `.some(value)`: write it.
+    func resolved(_ encode: (Value) -> __CKRecordObjCValue?) -> __CKRecordObjCValue?? {
+        switch self {
+        case .keep: return nil
+        case .set(let value): return .some(encode(value))
+        case .clear: return .some(nil)
+        }
+    }
+}
+
 enum CloudKitSchema {
     static let libraryZoneID = CKRecordZone.ID(zoneName: "Library")
     static let audioZoneID = CKRecordZone.ID(zoneName: "Audio")
@@ -130,14 +141,16 @@ enum CloudKitSchema {
         record["trashedModifiedAt"] = manifest.trashedModifiedAt
         record["deletedAt"] = manifest.deletedAt
         // Manifest v3 (all optional; older builds ignore these fields and keep them when they re-save the record,
-        // because they only ever update the fields they know on the cached server record).
-        record["originJSON"] = encodeJSONField(manifest.origin)
-        record["recordedAtJSON"] = encodeJSONField(manifest.recordedAt)
-        record["tags"] = manifest.tags.map { $0 as NSArray }
-        record["tagsModifiedAt"] = manifest.tagsModifiedAt
-        record["testing"] = manifest.testing.map { NSNumber(value: $0 ? 1 : 0) }
-        record["testingModifiedAt"] = manifest.testingModifiedAt
-        record["captureGroupID"] = manifest.captureGroupID?.uuidString
+        // because they only ever update the fields they know on the cached server record). A field the local
+        // manifest merely lacks (e.g. rewritten by a pre-v3 build) is left alone, never written as nil.
+        let v3 = ManifestV3CloudUpdates.updates(for: manifest, storedTagsModifiedAt: record["tagsModifiedAt"] as? Date)
+        if let value = v3.origin.resolved({ encodeJSONField($0) as NSString? }) { record["originJSON"] = value }
+        if let value = v3.recordedAt.resolved({ encodeJSONField($0) as NSString? }) { record["recordedAtJSON"] = value }
+        if let value = v3.tags.resolved({ $0 as NSArray }) { record["tags"] = value }
+        if let value = v3.tagsModifiedAt.resolved({ $0 as NSDate }) { record["tagsModifiedAt"] = value }
+        if let value = v3.testing.resolved({ NSNumber(value: $0 ? 1 : 0) }) { record["testing"] = value }
+        if let value = v3.testingModifiedAt.resolved({ $0 as NSDate }) { record["testingModifiedAt"] = value }
+        if let value = v3.captureGroupID.resolved({ $0.uuidString as NSString }) { record["captureGroupID"] = value }
         return record
     }
 

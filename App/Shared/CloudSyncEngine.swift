@@ -494,6 +494,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     }
 
     /// Call when this device originates or Watch-ingests a new recording.
+    /// `afterword-import` added recordings or approved a batch outside the app: rescan the library (as at launch) and
+    /// send whatever the upload gate now allows.
+    func reconcileAfterExternalImportChange() async {
+        await reconcileUnsyncedLocalData()
+        if let engine {
+            enqueuePendingChanges(on: engine)
+        }
+        _ = await syncNow(sendOnly: false)
+    }
+
     func markLocalRecordingCreated(id: UUID) async {
         markRecordingDirty(id)
         state.pendingAudioUploads.insert(id)
