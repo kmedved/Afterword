@@ -46,6 +46,7 @@
 		AF00000000000000000007B3 /* TrainingCaptureLaunch.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007A2 /* TrainingCaptureLaunch.swift */; };
 		AF000000000000000000020D /* iPhoneRootView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000D /* iPhoneRootView.swift */; };
 		AF000000000000000000020E /* TranscriptionCoordinator.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000010 /* TranscriptionCoordinator.swift */; };
+		AF00000000000000000F0002 /* ModelFrontierViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000F0001 /* ModelFrontierViews.swift */; };
 		AF000000000000000000020F /* WhisperKitTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */; };
 		AF0000000000000000000210 /* AudioImportService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000015 /* AudioImportService.swift */; };
 		AF0000000000000000000211 /* ParakeetTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */; };
@@ -79,6 +80,7 @@
 		AF000000000000000000024A /* AfterwordStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000C /* AfterwordStore.swift */; };
 		AF000000000000000000024B /* LoginItemService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000000F /* LoginItemService.swift */; };
 		AF000000000000000000024C /* TranscriptionCoordinator.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000010 /* TranscriptionCoordinator.swift */; };
+		AF00000000000000000F0003 /* ModelFrontierViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000F0001 /* ModelFrontierViews.swift */; };
 		AF000000000000000000024D /* MacRootView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000011 /* MacRootView.swift */; };
 		AF000000000000000000024E /* MacMenuBarView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000012 /* MacMenuBarView.swift */; };
 		AF0000000000000000000280 /* MacDictationController.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000040 /* MacDictationController.swift */; };
@@ -201,6 +203,7 @@
 		AF000000000000000000000E /* WatchRootView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WatchRootView.swift"; sourceTree = "<group>"; };
 		AF000000000000000000000F /* LoginItemService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LoginItemService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000010 /* TranscriptionCoordinator.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TranscriptionCoordinator.swift"; sourceTree = "<group>"; };
+		AF00000000000000000F0001 /* ModelFrontierViews.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ModelFrontierViews.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000011 /* MacRootView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacRootView.swift"; sourceTree = "<group>"; };
 		AF000000000000000000004B /* MacLiveRecordingTranscriber.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacLiveRecordingTranscriber.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000012 /* MacMenuBarView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacMenuBarView.swift"; sourceTree = "<group>"; };
@@ -360,6 +363,7 @@
 				AF000000000000000000000C /* AfterwordStore.swift */,
 				AF00000000000000000007A2 /* TrainingCaptureLaunch.swift */,
 				AF0000000000000000000010 /* TranscriptionCoordinator.swift */,
+				AF00000000000000000F0001 /* ModelFrontierViews.swift */,
 				AF0000000000000000000014 /* WhisperKitTranscriptionEngine.swift */,
 				AF0000000000000000000015 /* AudioImportService.swift */,
 				AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */,
@@ -792,6 +796,7 @@
 				AF000000000000000000020C /* AfterwordStore.swift in Sources */,
 				AF000000000000000000020D /* iPhoneRootView.swift in Sources */,
 				AF000000000000000000020E /* TranscriptionCoordinator.swift in Sources */,
+				AF00000000000000000F0002 /* ModelFrontierViews.swift in Sources */,
 				AF000000000000000000020F /* WhisperKitTranscriptionEngine.swift in Sources */,
 				AF0000000000000000000210 /* AudioImportService.swift in Sources */,
 				AF0000000000000000000211 /* ParakeetTranscriptionEngine.swift in Sources */,
@@ -837,6 +842,7 @@
 				AF000000000000000000024A /* AfterwordStore.swift in Sources */,
 				AF000000000000000000024B /* LoginItemService.swift in Sources */,
 				AF000000000000000000024C /* TranscriptionCoordinator.swift in Sources */,
+				AF00000000000000000F0003 /* ModelFrontierViews.swift in Sources */,
 				AF000000000000000000024D /* MacRootView.swift in Sources */,
 				AF000000000000000000024E /* MacMenuBarView.swift in Sources */,
 				AF000000000000000000024F /* MacSettingsView.swift in Sources */,

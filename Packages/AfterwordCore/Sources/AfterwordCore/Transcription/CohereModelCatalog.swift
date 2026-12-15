@@ -90,7 +90,7 @@ public enum CohereModelCatalog {
             hfRepoID: "CohereLabs/cohere-transcribe-2.0-nano",
             folderName: "cohere-2.0-nano",
             isNano: true,
-            summary: "Ultra-fast 450M model across 14 languages with 10 ms word alignment (~13 ms dictation on Metal 4 GPU, or 8-bit Core ML ANE fallback)."
+            summary: "Fast 450M model across 14 languages with 10 ms word alignment (Metal 4 GPU, or 8-bit Core ML fallback on the Neural Engine)."
         )
     ]
 

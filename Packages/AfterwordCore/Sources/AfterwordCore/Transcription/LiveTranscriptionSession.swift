@@ -143,7 +143,9 @@ public actor LiveTranscriptionSession {
     /// Runs serially inside the actor; backpressure is natural when callers drain queued audio in
     /// batches (each batch processes frames up to the latest audio before running at most one
     /// rolling partial decode).
-    public func append(samples: [Float]) async throws {
+    /// `emitPartial: false` processes the audio (and any commits it triggers) without a rolling partial
+    /// decode, for the last batch before `finish()`, whose final decode supersedes any partial.
+    public func append(samples: [Float], emitPartial: Bool = true) async throws {
         guard !finished, !samples.isEmpty else { return }
         frameRemainder.append(contentsOf: samples)
 
@@ -234,7 +236,7 @@ public actor LiveTranscriptionSession {
         }
 
         // Coalesce rolling partial decodes to at most one decode per batch at the latest audio edge.
-        if shouldEmitPartialAtBatchEnd, inSpeech, !openPCM.isEmpty {
+        if emitPartial, shouldEmitPartialAtBatchEnd, inSpeech, !openPCM.isEmpty {
             samplesSinceLastPartial = 0
             let decoded = try await decoder(openPCM, false)
             let stitched = Self.applyContinuation(text: decoded.text, words: [], continuing: continuing).text

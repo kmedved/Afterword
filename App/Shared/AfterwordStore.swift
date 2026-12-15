@@ -324,6 +324,11 @@ final class AfterwordStore: ObservableObject {
         let modelsRoot = rootURL.appendingPathComponent("Models", isDirectory: true)
         Self.excludeFromBackup(modelsRoot)
         let parakeetModelsRoot = Self.parakeetModelsRoot(appModelsRoot: modelsRoot, log: log)
+        #if os(iOS)
+        settings.pinCompactParakeetDefaultIfNeeded(
+            installedVariants: ParakeetModelStore(modelsRootURL: parakeetModelsRoot, log: log).installedVariantsForDictation()
+        )
+        #endif
         do {
             let coordinator = try TranscriptionCoordinator(
                 repository: repository,

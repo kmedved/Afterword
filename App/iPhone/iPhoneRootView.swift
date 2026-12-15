@@ -1791,19 +1791,10 @@ private struct PhoneSettingsView: View {
                     }
 
                     NavigationLink {
-                        PhoneParakeetModelsView(store: store)
+                        PhoneModelsView(store: store, settings: store.settings)
                     } label: {
-                        LabeledContent("Parakeet Models") {
-                            Text(ParakeetModelCatalog.shortName(for: store.settings.effectiveParakeetModelVariant))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    NavigationLink {
-                        PhoneWhisperModelsView(store: store)
-                    } label: {
-                        LabeledContent("Whisper Models") {
-                            Text(WhisperModelCatalog.shortName(for: store.settings.effectiveWhisperModelVariant))
+                        LabeledContent("Models") {
+                            Text(phoneInUseModel(store).shortName)
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -2046,115 +2037,154 @@ private struct PhoneEnhancementModelRow: View {
     }
 }
 
-private struct PhoneParakeetModelsView: View {
-    @ObservedObject var store: AfterwordStore
-
-    private var installedVariants: Set<String> {
-        store.transcription?.installedParakeetVariants ?? []
-    }
-    private var downloadingVariant: String? {
-        store.transcription?.downloadingParakeetVariant
-    }
-    private var downloadProgress: Double {
-        store.transcription?.parakeetDownloadProgress ?? 0
-    }
-    private var isAnyDownloadActive: Bool {
-        store.transcription?.isDownloadingAnyModel == true
-    }
-
-    var body: some View {
-        Form {
-            Section {
-                if let error = store.transcription?.parakeetDownloadError {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-                ForEach(ParakeetModelCatalog.presets) { preset in
-                    PhoneModelRow(
-                        title: preset.displayName,
-                        size: preset.approximateSize,
-                        summary: preset.summary,
-                        isSelected: store.settings.effectiveParakeetModelVariant == preset.id,
-                        isInstalled: installedVariants.contains(preset.id),
-                        isDownloading: downloadingVariant == preset.id,
-                        downloadProgress: downloadProgress,
-                        isAnyDownloadActive: isAnyDownloadActive,
-                        onSelect: {
-                            store.settings.parakeetModelVariant = preset.id
-                            Task { await store.transcription?.refreshEngines() }
-                        },
-                        onDownload: {
-                            Task { await store.transcription?.downloadParakeetModel(variant: preset.id) }
-                        },
-                        onRemove: {
-                            Task { await store.transcription?.removeParakeetModel(variant: preset.id) }
-                        }
-                    )
-                }
-            } footer: {
-                Text("NVIDIA Parakeet runs natively on the Apple Neural Engine via CoreML — ultra-fast offline transcription. Parakeet Redux (~220 MB) is recommended on iPhone.")
-            }
-        }
-        .navigationTitle("Parakeet Models")
-        .navigationBarTitleDisplayMode(.inline)
-        .task { await store.transcription?.refreshEngines() }
+/// The model new recordings use on this iPhone (Automatic resolved against installed models).
+@MainActor
+private func phoneInUseModel(_ store: AfterwordStore) -> ASRModelRef {
+    switch store.resolvedDefaultEngineID {
+    case ParakeetModelCatalog.engineID: return .parakeet(store.settings.effectiveParakeetModelVariant)
+    case WhisperModelCatalog.engineID: return .whisper(store.settings.effectiveWhisperModelVariant)
+    default: return .appleSpeech
     }
 }
 
-private struct PhoneWhisperModelsView: View {
+/// One list of every recording model on this iPhone (Parakeet, Whisper, Apple Speech) with the
+/// Speed vs accuracy chart: recommended models first, the rest behind "Show all".
+private struct PhoneModelsView: View {
     @ObservedObject var store: AfterwordStore
+    @ObservedObject var settings: AfterwordSettings
 
-    private var installedVariants: Set<String> {
-        store.transcription?.installedWhisperVariants ?? []
-    }
-    private var downloadingVariant: String? {
-        store.transcription?.downloadingWhisperVariant
-    }
-    private var downloadProgress: Double {
-        store.transcription?.whisperDownloadProgress ?? 0
-    }
-    private var isAnyDownloadActive: Bool {
-        store.transcription?.isDownloadingAnyModel == true
+    private var transcription: TranscriptionCoordinator? { store.transcription }
+    private var isAnyDownloadActive: Bool { transcription?.isDownloadingAnyModel == true }
+    private var inUse: ASRModelRef { phoneInUseModel(store) }
+
+    private var list: ModelChoiceList {
+        // Apple Speech transcribes recordings only where the coordinator registers it (iOS 26+).
+        let appleSpeech: [ASRModelRef] = transcription?.isAppleSpeechSupportedOnDevice == true ? [.appleSpeech] : []
+        let models = ParakeetModelCatalog.presets.map { ASRModelRef.parakeet($0.id) }
+            + WhisperModelCatalog.presets.map { .whisper($0.id) } + appleSpeech
+        var pinned: Set<ASRModelRef> = [inUse]
+        pinned.formUnion((transcription?.installedParakeetVariants ?? []).map { .parakeet($0) })
+        pinned.formUnion((transcription?.installedWhisperVariants ?? []).map { .whisper($0) })
+        if let variant = transcription?.downloadingParakeetVariant { pinned.insert(.parakeet(variant)) }
+        if let variant = transcription?.downloadingWhisperVariant { pinned.insert(.whisper(variant)) }
+        pinned.formUnion(store.modelsUsedByTranscripts)
+        return ModelChoiceBuilder.build(
+            job: .keyboard,
+            models: models,
+            device: ModelBenchmarks.bundled.device(platform: "iOS"),
+            locale: settings.effectiveLocale,
+            pinned: pinned,
+            showAll: settings.showAllModels
+        )
     }
 
     var body: some View {
+        let list = list
         Form {
             Section {
-                if let error = store.transcription?.whisperDownloadError {
+                ModelFrontierChart(list: list, inUse: inUse)
+            } header: {
+                Text("Speed vs accuracy")
+            } footer: {
+                Text("Speed was measured inside the keyboard on short dictations; recordings run the same models in the app. Speeds under 100 ms count as a tie.")
+            }
+
+            Section {
+                if let error = transcription?.parakeetDownloadError {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)
                         .foregroundStyle(.red)
                 }
-                ForEach(WhisperModelCatalog.presets) { preset in
-                    PhoneModelRow(
-                        title: preset.displayName,
-                        size: preset.approximateSize,
-                        summary: preset.summary,
-                        isSelected: store.settings.effectiveWhisperModelVariant == preset.id,
-                        isInstalled: installedVariants.contains(preset.id),
-                        isDownloading: downloadingVariant == preset.id,
-                        downloadProgress: downloadProgress,
-                        isAnyDownloadActive: isAnyDownloadActive,
-                        onSelect: {
-                            store.settings.whisperModelVariant = preset.id
-                            Task { await store.transcription?.refreshEngines() }
-                        },
-                        onDownload: {
-                            Task { await store.transcription?.downloadWhisperModel(variant: preset.id) }
-                        },
-                        onRemove: {
-                            Task { await store.transcription?.removeWhisperModel(variant: preset.id) }
-                        }
-                    )
+                if let error = transcription?.whisperDownloadError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
                 }
+                ForEach(list.visible) { choice in
+                    row(choice, list: list)
+                }
+                Toggle("Show all \(list.all.count) models", isOn: $settings.showAllModels)
+            } header: {
+                Text("Models")
             } footer: {
-                Text("Whisper runs locally on this iPhone using CoreML — no external app or cloud API required. Large v3 Turbo (Compact) is recommended on iPhone.")
+                Text("Choosing a model makes it the default for new recordings on this iPhone. Models in use, downloaded, or behind a transcript in your library always stay listed. Everything runs offline.")
             }
         }
-        .navigationTitle("Whisper Models")
+        .navigationTitle("Models")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await store.transcription?.refreshEngines() }
+        .task { await transcription?.refreshEngines() }
+    }
+
+    @ViewBuilder
+    private func row(_ choice: ModelChoice, list: ModelChoiceList) -> some View {
+        let ref = choice.ref
+        let variant = ref.variant ?? ""
+        let verdict = choice.verdict.isFrontier || ref == .appleSpeech
+            ? nil
+            : ModelGuide.explanation(for: choice.verdict, job: list.job, deviceLabel: list.device?.label)
+        switch ref.engine {
+        case ParakeetModelCatalog.engineID:
+            PhoneModelRow(
+                title: ParakeetModelCatalog.displayName(for: variant),
+                size: ParakeetModelCatalog.preset(for: variant)?.approximateSize ?? "",
+                summary: ModelGuide.useWhen(ref),
+                isSelected: inUse == ref,
+                isInstalled: transcription?.installedParakeetVariants.contains(variant) == true,
+                isDownloading: transcription?.downloadingParakeetVariant == variant,
+                downloadProgress: transcription?.parakeetDownloadProgress ?? 0,
+                isAnyDownloadActive: isAnyDownloadActive,
+                onSelect: { use(ref) },
+                onDownload: { Task { await transcription?.downloadParakeetModel(variant: variant) } },
+                onRemove: { Task { await transcription?.removeParakeetModel(variant: variant) } },
+                badge: modelFrontierBadge(choice),
+                verdict: verdict
+            )
+        case WhisperModelCatalog.engineID:
+            PhoneModelRow(
+                title: WhisperModelCatalog.displayName(for: variant),
+                size: WhisperModelCatalog.preset(for: variant)?.approximateSize ?? "",
+                summary: ModelGuide.useWhen(ref),
+                isSelected: inUse == ref,
+                isInstalled: transcription?.installedWhisperVariants.contains(variant) == true,
+                isDownloading: transcription?.downloadingWhisperVariant == variant,
+                downloadProgress: transcription?.whisperDownloadProgress ?? 0,
+                isAnyDownloadActive: isAnyDownloadActive,
+                onSelect: { use(ref) },
+                onDownload: { Task { await transcription?.downloadWhisperModel(variant: variant) } },
+                onRemove: { Task { await transcription?.removeWhisperModel(variant: variant) } },
+                badge: modelFrontierBadge(choice),
+                verdict: verdict
+            )
+        default:
+            PhoneModelRow(
+                title: "Apple Speech",
+                size: "Built in",
+                summary: ModelGuide.useWhen(ref),
+                isSelected: inUse == ref,
+                isInstalled: false,
+                isDownloading: false,
+                downloadProgress: 0,
+                isAnyDownloadActive: isAnyDownloadActive,
+                onSelect: { use(ref) },
+                onDownload: {},
+                onRemove: {},
+                badge: modelFrontierBadge(choice),
+                verdict: nil,
+                isBuiltIn: true
+            )
+        }
+    }
+
+    /// Makes `ref` the model new recordings use: its family's variant and, explicitly, its engine, so a
+    /// later download can't make Automatic switch away from what the user picked.
+    private func use(_ ref: ASRModelRef) {
+        switch ref.engine {
+        case ParakeetModelCatalog.engineID: settings.parakeetModelVariant = ref.variant ?? settings.parakeetModelVariant
+        case WhisperModelCatalog.engineID: settings.whisperModelVariant = ref.variant ?? settings.whisperModelVariant
+        default: break
+        }
+        settings.defaultEngineID = ref == .appleSpeech ? AfterwordFormatters.appleSpeechEngineID : ref.engine
+        Task { await transcription?.refreshEngines() }
     }
 }
 
@@ -2170,6 +2200,12 @@ private struct PhoneModelRow: View {
     let onSelect: () -> Void
     let onDownload: () -> Void
     let onRemove: () -> Void
+    /// "Recommended · fewest errors" when on the speed/accuracy frontier.
+    var badge: String? = nil
+    /// Why it isn't recommended, when it isn't.
+    var verdict: String? = nil
+    /// Apple Speech: nothing to download or remove.
+    var isBuiltIn = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -2203,10 +2239,19 @@ private struct PhoneModelRow: View {
                                         .foregroundStyle(.secondary)
                                 }
                             }
+                            if let badge {
+                                PhoneTag(badge, symbol: "star.fill", tint: libraryTint)
+                            }
                             Text(summary)
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
+                            if let verdict {
+                                Text(verdict)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             if isInstalled {
                                 PhoneTag("Installed", symbol: "checkmark.circle.fill", tint: libraryTint)
                                     .padding(.top, 2)
@@ -2218,7 +2263,9 @@ private struct PhoneModelRow: View {
                 }
                 .buttonStyle(.plain)
 
-                if isDownloading {
+                if isBuiltIn {
+                    EmptyView()
+                } else if isDownloading {
                     ProgressView()
                         .frame(width: 44, height: 44)
                 } else if isInstalled {

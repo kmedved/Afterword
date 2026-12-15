@@ -11,6 +11,8 @@ struct MacDictationSettingsView: View {
     @ObservedObject var controller: MacDictationController
     @ObservedObject private var fastLocal = MacCleanupTaggerService.shared
     var transcription: TranscriptionCoordinator? = nil
+    /// For the "Show all models" switch shared with Transcription settings.
+    @ObservedObject var settings: AfterwordSettings
 
     @State private var newTerm = ""
     @State private var newReplacementFrom = ""
@@ -254,16 +256,26 @@ struct MacDictationSettingsView: View {
                     Text(activeModelSummary(resolved))
                         .foregroundStyle(.secondary)
                 }
-                if !controller.installedCohereVariants.contains(CohereModelCatalog.cohere2BID) {
+                if MacChipClass.current.prefersFastDictationModel {
+                    if !controller.installedCohereVariants.contains(CohereModelCatalog.cohereNanoID) {
+                        inlineCohereDownloadRow(
+                            variant: CohereModelCatalog.cohereNanoID,
+                            title: "Download Cohere 2.0 Nano",
+                            detail: "Fast push-to-talk on this Mac: Cohere 2.0 (2B) gets slow on its GPU past a few seconds of speech, and Nano makes only about one more error per 150 words."
+                        )
+                    }
+                } else if !controller.installedCohereVariants.contains(CohereModelCatalog.cohere2BID) {
                     inlineCohereDownloadRow(
                         variant: CohereModelCatalog.cohere2BID,
                         title: "Upgrade to Cohere 2.0 (2B)",
-                        detail: "Highest local accuracy on Apple Silicon GPU with zero Neural Engine contention."
+                        detail: "Fewest errors of any local model, on the GPU with no Neural Engine contention."
                     )
                 }
+                if let ref = resolvedRef { engineGuide(ref) }
             } else if preferences.engine == .parakeet {
+                let shown = Set(pushToTalkList.visible.map(\.ref))
                 Picker("Model", selection: $controller.preferences.parakeetVariant) {
-                    ForEach(ParakeetModelCatalog.presets) { preset in
+                    ForEach(ParakeetModelCatalog.presets.filter { shown.contains(.parakeet($0.id)) }) { preset in
                         let installed = controller.installedParakeetVariants.contains(preset.id)
                         Text(installed ? preset.displayName : "\(preset.displayName) — Not Downloaded")
                             .tag(preset.id)
@@ -274,9 +286,8 @@ struct MacDictationSettingsView: View {
                 }
                 if !controller.installedParakeetVariants.contains(preferences.parakeetVariant) {
                     inlineParakeetDownloadRow(variant: preferences.parakeetVariant)
-                } else if let preset = ParakeetModelCatalog.preset(for: preferences.parakeetVariant) {
-                    caption(preset.summary)
                 }
+                engineGuide(.parakeet(preferences.parakeetVariant))
             } else if let cohereVariant = preferences.engine.cohereVariantID {
                 if !controller.installedCohereVariants.contains(cohereVariant) {
                     inlineCohereDownloadRow(
@@ -286,12 +297,9 @@ struct MacDictationSettingsView: View {
                     )
                 } else {
                     let backendLabel = controller.installedCohereBackends[cohereVariant]?.displayName ?? "Core ML"
-                    if cohereVariant == CohereModelCatalog.cohere2BID {
-                        caption("Top-accuracy 2B model running on \(backendLabel) across 14 languages with zero Neural Engine contention.")
-                    } else {
-                        caption("Ultra-fast 450M model running on \(backendLabel) across 14 languages.")
-                    }
+                    caption("Running on \(backendLabel), 14 languages.")
                 }
+                engineGuide(.cohere(cohereVariant))
             }
 
             Picker("Language", selection: $controller.preferences.localeIdentifier) {
@@ -316,10 +324,60 @@ struct MacDictationSettingsView: View {
                         .help("Load the dictation engine again")
                 }
             }
+            Button("Compare models\u{2026}") {
+                MacSettingsNavigation.shared.requestedFrontierJob = .pushToTalk
+                MacSettingsNavigation.shared.requestedTab = .transcription
+            }
+            .help("Open the Speed vs accuracy chart for push-to-talk in Transcription settings")
+            Toggle("Show all models", isOn: $settings.showAllModels)
+                .help("Lists every Parakeet model in the picker, including ones another model beats on both speed and accuracy. Hiding never changes your choice.")
         } header: {
             Text("Engine")
         } footer: {
-            footnote("Automatic uses the best model already installed on this Mac (Cohere 2.0 → Nano → Parakeet → Apple Speech) and keeps it warm so dictation starts immediately.")
+            footnote(MacChipClass.current.prefersFastDictationModel
+                ? "Automatic uses the best model already installed on this Mac and keeps it warm. On this Mac's GPU it takes Cohere 2.0 Nano before Cohere 2.0 (2B), then Parakeet, then Apple Speech: 2B is accurate but slow for push-to-talk here."
+                : "Automatic uses the best model already installed on this Mac (Cohere 2.0 → Nano → Parakeet → Apple Speech) and keeps it warm so dictation starts immediately.")
+        }
+    }
+
+    /// The model Automatic or an explicit choice resolves to, as a benchmark reference.
+    private var resolvedRef: ASRModelRef? {
+        let resolved = controller.resolvedEngineChoice
+        switch resolved.engine {
+        case .cohere2B, .cohereNano: return resolved.engine.cohereVariantID.map { .cohere($0) }
+        case .parakeet: return .parakeet(resolved.parakeetVariant)
+        case .appleSpeech, .automatic: return .appleSpeech
+        }
+    }
+
+    /// Push-to-talk models judged on this Mac's measurements: the frontier plus whatever is selected,
+    /// installed, or needed for the vocabulary booster stays visible.
+    private var pushToTalkList: ModelChoiceList {
+        var pinned: Set<ASRModelRef> = [.parakeet(preferences.parakeetVariant)]
+        if let resolvedRef { pinned.insert(resolvedRef) }
+        pinned.formUnion(controller.installedParakeetVariants.map { .parakeet($0) })
+        pinned.formUnion(controller.installedCohereVariants.map { .cohere($0) })
+        if let variant = transcription?.downloadingParakeetVariant { pinned.insert(.parakeet(variant)) }
+        if let variant = transcription?.downloadingCohereVariant { pinned.insert(.cohere(variant)) }
+        if preferences.vocabularyBoostingEnabled { pinned.insert(.parakeet(ParakeetModelCatalog.fluidSpeechProID)) }
+        let models = CohereModelCatalog.presets.map { ASRModelRef.cohere($0.id) }
+            + ParakeetModelCatalog.presets.map { .parakeet($0.id) } + [.appleSpeech]
+        return ModelChoiceBuilder.build(
+            job: .pushToTalk,
+            models: models,
+            device: ModelBenchmarks.bundled.device(platform: "macOS"),
+            locale: preferences.localeIdentifier.isEmpty ? nil : Locale(identifier: preferences.localeIdentifier),
+            pinned: pinned,
+            showAll: settings.showAllModels
+        )
+    }
+
+    /// "Use when" and the measured verdict for the engine in use.
+    @ViewBuilder
+    private func engineGuide(_ ref: ASRModelRef) -> some View {
+        let list = pushToTalkList
+        if let choice = list.all.first(where: { $0.ref == ref }) {
+            ModelChoiceCaption(choice: choice, list: list)
         }
     }
 
@@ -601,6 +659,7 @@ struct MacDictationSettingsView: View {
                     Text(tier.displayName).tag(tier)
                 }
             }
+            .help(ModelGuide.Helper.fastLocalCleanup.useWhen)
 
             if preferences.mayUseLocalTagger {
                 LabeledContent("Fast Local Model") {
@@ -935,6 +994,7 @@ struct MacDictationSettingsView: View {
             if controller.resolvedEngineChoice.engine == .parakeet || controller.isVocabularyBoostInstalled {
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle("Acoustic Vocabulary Boosting (Parakeet)", isOn: $controller.preferences.vocabularyBoostingEnabled)
+                        .help(ModelGuide.Helper.vocabularyBooster.useWhen)
                         .disabled(!controller.isVocabularyBoostInstalled)
                     HStack(spacing: 8) {
                         Text("Booster Model")

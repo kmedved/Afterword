@@ -55,20 +55,27 @@ public enum MacDictationEngineChoice: String, Codable, CaseIterable, Sendable, I
 
     /// Resolves `.automatic` to the highest-quality local engine already installed on this Mac.
     /// Explicit choices are returned verbatim (Invariant #5: no silent fallback on explicit requests).
+    /// On a base Apple chip (`chip == .base`, e.g. a MacBook Air) Cohere Nano comes before Cohere 2B:
+    /// measured on a MacBook Air (M4), 2B's push-to-talk time grows past the 300 ms gate on longer
+    /// dictations while Nano stays well under it (docs/DECISIONS.md §20), so 2B downloaded for
+    /// recordings no longer silently slows push-to-talk there.
     public func resolved(
         installedCohereVariants: Set<String>,
         installedParakeetVariants: Set<String>,
         preferredParakeetVariant: String,
-        supportsAppleSpeech: Bool
+        supportsAppleSpeech: Bool,
+        chip: MacChipClass = .unknown
     ) -> (engine: MacDictationEngineChoice, parakeetVariant: String) {
         guard self == .automatic else {
             return (self, preferredParakeetVariant)
         }
-        if installedCohereVariants.contains(CohereModelCatalog.cohere2BID) {
-            return (.cohere2B, preferredParakeetVariant)
-        }
-        if installedCohereVariants.contains(CohereModelCatalog.cohereNanoID) {
-            return (.cohereNano, preferredParakeetVariant)
+        let cohereOrder: [MacDictationEngineChoice] = chip.prefersFastDictationModel
+            ? [.cohereNano, .cohere2B]
+            : [.cohere2B, .cohereNano]
+        for choice in cohereOrder {
+            if let variant = choice.cohereVariantID, installedCohereVariants.contains(variant) {
+                return (choice, preferredParakeetVariant)
+            }
         }
         if installedParakeetVariants.contains(preferredParakeetVariant) {
             return (.parakeet, preferredParakeetVariant)
@@ -87,6 +94,34 @@ public enum MacDictationEngineChoice: String, Codable, CaseIterable, Sendable, I
         }
         return (.cohere2B, preferredParakeetVariant)
     }
+}
+
+/// Apple silicon tier, read from the Metal device name ("Apple M4", "Apple M4 Pro", …).
+public enum MacChipClass: String, Sendable, Equatable {
+    case base
+    case pro
+    case max
+    case ultra
+    case unknown
+
+    public init(metalDeviceName name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("Apple M") else {
+            self = .unknown
+            return
+        }
+        let suffix = trimmed.dropFirst("Apple M".count).drop { $0.isNumber }.trimmingCharacters(in: .whitespaces)
+        switch suffix.lowercased() {
+        case "": self = .base
+        case "pro": self = .pro
+        case "max": self = .max
+        case "ultra": self = .ultra
+        default: self = .unknown
+        }
+    }
+
+    /// Base chips have the smallest GPU, so Automatic push-to-talk takes Cohere Nano over Cohere 2B.
+    public var prefersFastDictationModel: Bool { self == .base }
 }
 
 /// How dictated text gets into the focused app.

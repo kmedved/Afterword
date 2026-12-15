@@ -271,18 +271,13 @@ struct iPhoneKeyboardSettingsView: View {
 
     private var dictationSection: some View {
         Section {
-            Picker("Engine", selection: model.binding(\.warmEngine)) {
-                // Cohere Nano only on iPhones with 8 GB or more, where the keyboard can hold it.
-                ForEach(CohereNanoKeyboardPolicy.offeredEngines(selected: model.preferences.warmEngine)) { engine in
-                    Text(engine.displayName).tag(engine)
-                }
+            let engines = keyboardEngineList
+            ForEach(engines.visible.filter { keyboardOffers($0.ref) }) { choice in
+                keyboardEngineRow(choice, list: engines)
             }
+            Toggle("Show all \(engines.all.filter { keyboardOffers($0.ref) }.count) engines", isOn: settingsShowAll)
+            ModelFrontierChart(list: engines, inUse: selectedKeyboardRef)
             if model.preferences.warmEngine == .parakeet {
-                Picker("Parakeet Model", selection: model.binding(\.parakeetVariant)) {
-                    ForEach(ParakeetModelCatalog.presets) { preset in
-                        Text(preset.shortName).tag(preset.id)
-                    }
-                }
                 parakeetModelStatus
             }
             if model.preferences.warmEngine == .cohereNano {
@@ -305,6 +300,87 @@ struct iPhoneKeyboardSettingsView: View {
         } footer: {
             Text("\(model.preferences.style.shortDescription) Dictation runs directly inside the keyboard on iOS 26+ (falling back to Apple Speech while a model loads or over 35 s with Cohere Nano). With Apple Foundation Models on, cleanup runs on-device and automatically skips search/URL fields and 1–2 word replies.")
         }
+    }
+
+    // MARK: - Engine list
+
+    private var settingsShowAll: Binding<Bool> {
+        Binding(get: { store.settings.showAllModels }, set: { store.settings.showAllModels = $0 })
+    }
+
+    private var selectedKeyboardRef: ASRModelRef {
+        switch model.preferences.warmEngine {
+        case .appleSpeech: return .appleSpeech
+        case .cohereNano: return .cohere(CohereModelCatalog.cohereNanoID)
+        case .parakeet: return .parakeet(model.preferences.parakeetVariant)
+        }
+    }
+
+    /// Cohere Nano only on iPhones with 8 GB or more, where the keyboard can hold it, unless already chosen.
+    private func keyboardOffers(_ ref: ASRModelRef) -> Bool {
+        ref != .cohere(CohereModelCatalog.cohereNanoID) || CohereNanoKeyboardPolicy.isEligible() || selectedKeyboardRef == ref
+    }
+
+    /// Keyboard engines judged on the in-keyboard measurements; the chosen and downloaded ones stay listed.
+    private var keyboardEngineList: ModelChoiceList {
+        let models = [ASRModelRef.cohere(CohereModelCatalog.cohereNanoID)]
+            + ParakeetModelCatalog.presets.map { .parakeet($0.id) } + [.appleSpeech]
+        var pinned: Set<ASRModelRef> = [selectedKeyboardRef]
+        pinned.formUnion((store.transcription?.installedParakeetVariants ?? []).map { .parakeet($0) })
+        if store.transcription?.isCohereNanoInstalled == true || store.transcription?.isDownloadingCohereNano == true {
+            pinned.insert(.cohere(CohereModelCatalog.cohereNanoID))
+        }
+        if let variant = store.transcription?.downloadingParakeetVariant { pinned.insert(.parakeet(variant)) }
+        return ModelChoiceBuilder.build(
+            job: .keyboard,
+            models: models,
+            device: ModelBenchmarks.bundled.device(platform: "iOS"),
+            // The keyboard recognizes English (`PhoneDictationSessionService.dictationLocale`).
+            locale: Locale(identifier: "en_US"),
+            pinned: pinned,
+            showAll: store.settings.showAllModels,
+            ineligible: { ref in
+                ref == .cohere(CohereModelCatalog.cohereNanoID) && !CohereNanoKeyboardPolicy.isEligible() ? .needsMoreMemory : nil
+            }
+        )
+    }
+
+    private func keyboardEngineRow(_ choice: ModelChoice, list: ModelChoiceList) -> some View {
+        let isSelected = choice.ref == selectedKeyboardRef
+        return Button {
+            model.update { preferences in
+                switch choice.ref.engine {
+                case CohereModelCatalog.engineID: preferences.warmEngine = .cohereNano
+                case ParakeetModelCatalog.engineID:
+                    preferences.warmEngine = .parakeet
+                    preferences.parakeetVariant = choice.ref.variant ?? preferences.parakeetVariant
+                default: preferences.warmEngine = .appleSpeech
+                }
+            }
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? keyboardTint : Color.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(choice.ref.shortName)
+                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                            .foregroundStyle(.primary)
+                        if let badge = modelFrontierBadge(choice) {
+                            Text(badge)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(keyboardTint)
+                        }
+                    }
+                    ModelChoiceCaption(choice: choice, list: list)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     // MARK: - Translation

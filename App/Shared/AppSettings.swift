@@ -21,6 +21,8 @@ final class AfterwordSettings: ObservableObject {
         static let denoiseQuality = "afterword.denoiseQuality"
         static let diarizeDuringTranscription = "afterword.diarizeDuringTranscription"
         static let liveTranscriptionWhileRecording = "afterword.mac.liveTranscriptionWhileRecording"
+        static let showAllModels = "afterword.models.showAll"
+        static let compactParakeetDefaultChecked = "afterword.iphone.compactParakeetDefaultChecked"
     }
 
     private let defaults: UserDefaults
@@ -80,8 +82,42 @@ final class AfterwordSettings: ObservableObject {
         didSet { defaults.set(liveTranscriptionWhileRecording, forKey: Keys.liveTranscriptionWhileRecording) }
     }
 
+    /// "Show all N models" in model lists. Local to this device and never synced; on iPhone it lives in
+    /// the App Group so the app and the keyboard share it.
+    @Published var showAllModels: Bool {
+        didSet { Self.modelListDefaults(fallback: defaults).set(showAllModels, forKey: Keys.showAllModels) }
+    }
+
+    private static func modelListDefaults(fallback: UserDefaults) -> UserDefaults {
+        #if os(iOS)
+        if fallback === UserDefaults.standard,
+           let group = KeyboardBridge.appGroupIdentifier(),
+           let shared = UserDefaults(suiteName: group) {
+            return shared
+        }
+        #endif
+        return fallback
+    }
+
+    /// An iPhone that never chose a recordings Parakeet model but already downloaded the old default
+    /// (Redux) keeps it; new installs get Ultra (`ParakeetModelCatalog.recommendedCompactDefault`).
+    /// Runs once: a fresh install that later downloads Redux (e.g. for the keyboard) keeps Ultra.
+    func pinCompactParakeetDefaultIfNeeded(installedVariants: Set<String>) {
+        #if os(iOS)
+        guard !defaults.bool(forKey: Keys.compactParakeetDefaultChecked) else { return }
+        defaults.set(true, forKey: Keys.compactParakeetDefaultChecked)
+        if let pinned = ParakeetModelCatalog.compactVariantToPin(
+            persisted: defaults.string(forKey: Keys.parakeetModelVariant),
+            installed: installedVariants
+        ) {
+            parakeetModelVariant = pinned
+        }
+        #endif
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.showAllModels = Self.modelListDefaults(fallback: defaults).bool(forKey: Keys.showAllModels)
         // Default OFF on fresh Macs so the user explicitly designates one always-on hub (docs/DECISIONS.md).
         if defaults.object(forKey: Keys.autoTranscribeOnThisMac) == nil {
             self.autoTranscribeOnThisMac = false

@@ -163,7 +163,8 @@ actor MacDictationTranscriber {
             installedCohereVariants: installedCohere,
             installedParakeetVariants: installedParakeet,
             preferredParakeetVariant: parakeetVariant,
-            supportsAppleSpeech: appleSupported
+            supportsAppleSpeech: appleSupported,
+            chip: MacChipClass.current
         )
     }
 
@@ -1285,6 +1286,7 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
             closed: false,
             ended: false,
             totalSamples: 0,
+            pending: [Float](),
             committed: [String](),
             partial: ""
         ))
@@ -1293,11 +1295,22 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
 
         var isCancelled: Bool { lock.withLockUnchecked { $0.cancelled } }
 
-        func markAppended(_ count: Int) -> Bool {
+        /// Queues captured audio for the worker; false once the session is closed or cancelled.
+        func push(_ samples: [Float]) -> Bool {
             lock.withLockUnchecked { state in
                 guard !state.closed, !state.cancelled else { return false }
-                state.totalSamples += count
+                state.totalSamples += samples.count
+                state.pending.append(contentsOf: samples)
                 return true
+            }
+        }
+
+        /// Everything captured since the worker's last batch, and whether key-up has happened (then
+        /// this is the last batch and its partial decode would only delay the final one).
+        func takePending() -> (samples: [Float], closed: Bool) {
+            lock.withLockUnchecked { state in
+                defer { state.pending.removeAll(keepingCapacity: true) }
+                return (state.pending, state.closed)
             }
         }
 
@@ -1343,7 +1356,9 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
     let partials: AsyncStream<String>?
     let variant: String
     private let partialsContinuation: AsyncStream<String>.Continuation
-    private let pcmContinuation: AsyncStream<[Float]>.Continuation
+    /// Wakes the worker; coalesces while it decodes, so a slow model processes everything captured
+    /// meanwhile as one batch (one partial decode) instead of building a backlog of 0.1 s chunks.
+    private let wakeContinuation: AsyncStream<Void>.Continuation
     private let worker: Task<Error?, Never>
     private let session: LiveTranscriptionSession
     private let shared: Shared
@@ -1369,17 +1384,30 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
         }
         self.session = liveSession
 
-        let (pcmStream, pcmContinuation) = AsyncStream<[Float]>.makeStream()
-        self.pcmContinuation = pcmContinuation
+        let (wakeStream, wakeContinuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.wakeContinuation = wakeContinuation
 
         self.worker = Task.detached(priority: .userInitiated) {
             var failure: Error?
-            for await chunk in pcmStream {
+            for await _ in wakeStream {
                 guard !shared.isCancelled, !Task.isCancelled, failure == nil else { continue }
+                let batch = shared.takePending()
+                guard !batch.samples.isEmpty else { continue }
                 do {
-                    try await liveSession.append(samples: chunk)
+                    try await liveSession.append(samples: batch.samples, emitPartial: !batch.closed)
                 } catch {
                     failure = error
+                }
+            }
+            // Key-up: the last audio goes straight to `finish()`'s final decode, with no partial first.
+            if failure == nil, !shared.isCancelled, !Task.isCancelled {
+                let rest = shared.takePending().samples
+                if !rest.isEmpty {
+                    do {
+                        try await liveSession.append(samples: rest, emitPartial: false)
+                    } catch {
+                        failure = error
+                    }
                 }
             }
             return failure
@@ -1388,15 +1416,15 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
 
     deinit {
         shared.cancel()
-        pcmContinuation.finish()
+        wakeContinuation.finish()
         worker.cancel()
         partialsContinuation.finish()
         shared.end()
     }
 
     func append(_ samples: [Float]) {
-        guard !samples.isEmpty, shared.markAppended(samples.count) else { return }
-        pcmContinuation.yield(samples)
+        guard !samples.isEmpty, shared.push(samples) else { return }
+        wakeContinuation.yield(())
     }
 
     func finish() async throws -> MacDictationTranscription {
@@ -1405,7 +1433,7 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
         guard !wasClosed else {
             throw shared.isCancelled ? CancellationError() : MacDictationTranscriber.TranscriberError.failed("Dictation already finished")
         }
-        pcmContinuation.finish()
+        wakeContinuation.finish()
         let streamError = await worker.value
         if shared.isCancelled {
             partialsContinuation.finish()
@@ -1438,7 +1466,7 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
 
     func cancel() {
         shared.cancel()
-        pcmContinuation.finish()
+        wakeContinuation.finish()
         worker.cancel()
         partialsContinuation.finish()
         shared.end()
