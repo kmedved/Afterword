@@ -1280,6 +1280,15 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         break
                     }
 
+                    // Cheap manifest-only check first: an unapproved bulk import that never reached CloudKit sends
+                    // nothing yet, so don't load (and decode the transcripts of) every held import on every pass.
+                    if let heldID = kind.recordingID, !state.pendingPurges.contains(heldID),
+                       let manifest = try? await repository.manifestState(id: heldID),
+                       manifest.isBulkImport, !manifest.isTombstoned,
+                       !importApprovals.isApproved(manifest.origin?.importBatchID),
+                       !hasCachedServerRecord(CloudKitSchema.RecordKind.recording(heldID).recordID) {
+                        continue
+                    }
                     guard let recordingID = kind.recordingID,
                           let local = try await repository.loadRecording(id: recordingID) else {
                         // Gone locally (never committed or removed): drop all sync intent so it isn't re-queued forever.
