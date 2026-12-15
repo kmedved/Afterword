@@ -116,8 +116,9 @@ MacWhisper"). Multi-select → **Tag…** (⇧⌘T) and **Use for testing**. Sea
 headers and one filter sheet (Source and Tag chips, Use for testing). CLI: `afterword list|search --source X --tag Y
 --testing`; JSON includes `origin`, `tags`, `testing`.
 
-MCP (PR #8, not yet merged): the `list`/`search` tools can accept the same filters with one line each —
-`LibrarySearch(sources: …, tags: …, testingOnly: …).matchesMetadata(recording.manifest)`.
+MCP (`afterword mcp`): `list_recordings` and `search` take the same `source` / `tag` / `testing` filters through the
+shared `LibrarySearch`, and report `origin` (imported recordings only, without filenames or IDs), `tags` and
+`testing` ([docs/MCP.md](MCP.md)).
 
 ## Privacy
 

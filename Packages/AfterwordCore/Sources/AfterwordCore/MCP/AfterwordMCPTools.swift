@@ -26,6 +26,31 @@ enum AfterwordMCPTools {
         "description": "Only recordings made on this device."
     ]
 
+    // Library organization filters, matched by AfterwordCore's `LibrarySearch` (the same as the CLI's --source,
+    // --tag and --testing and the Mac/iPhone library).
+    private static let sourceSchema: MCPJSONValue = [
+        "anyOf": [
+            ["type": "string", "enum": ["afterword", "voicememos", "jpr", "files", "macwhisper"]],
+            ["type": "array", "items": ["type": "string", "enum": ["afterword", "voicememos", "jpr", "files", "macwhisper"]], "maxItems": 5]
+        ],
+        "description": "Only recordings from this source (or any of these): afterword (recorded in Afterword), voicememos (Apple Voice Memos), jpr (Just Press Record), files (other imported files), macwhisper (anything that came through or also lives in MacWhisper)."
+    ]
+
+    private static let tagSchema: MCPJSONValue = [
+        "anyOf": [
+            ["type": "string", "maxLength": 40],
+            ["type": "array", "items": ["type": "string", "maxLength": 40], "maxItems": 10]
+        ],
+        "description": "Only recordings with this tag (or all of these tags). A leading # is optional."
+    ]
+
+    private static let testingSchema: MCPJSONValue = [
+        "type": "boolean",
+        "description": "true: only recordings marked \"Use for testing\"; false: only unmarked ones."
+    ]
+
+    static let filterArgumentNames = ["since", "before", "device", "source", "tag", "testing"]
+
     // MARK: - list_recordings
 
     static let listRecordings = MCPTool(
@@ -33,8 +58,9 @@ enum AfterwordMCPTools {
         title: "List Afterword recordings",
         description: """
         List the user's Afterword recordings (voice recordings from Apple Watch, iPhone, and Mac, transcribed \
-        on-device), newest first. Each item has an `id`, title, recording time, device, duration, the transcript \
-        engines available, speakers, and a short preview. Use get_transcript with an `id` to read one, or search to \
+        on-device, plus history imported from Just Press Record, Voice Memos and MacWhisper), newest first. Each item \
+        has an `id`, title, recording time, device, duration, where it came from (`origin`), `tags`, whether it is \
+        marked for testing, the transcript engines available, speakers, and a short preview. Use get_transcript with an `id` to read one, or search to \
         find recordings by what was said. Recordings in Trash or deleted are never listed.
         """,
         inputSchema: [
@@ -60,6 +86,9 @@ enum AfterwordMCPTools {
                     )
                 ],
                 "device": deviceSchema,
+                "source": sourceSchema,
+                "tag": tagSchema,
+                "testing": testingSchema,
                 "transcribed": [
                     "type": "boolean",
                     "description": "true: only recordings that have a transcript; false: only ones still without one."
@@ -72,7 +101,7 @@ enum AfterwordMCPTools {
             "additionalProperties": false
         ],
         handler: { arguments, context in
-            try arguments.rejectUnknown(allowed: ["limit", "offset", "since", "before", "device", "transcribed", "sort"])
+            try arguments.rejectUnknown(allowed: ["limit", "offset", "transcribed", "sort"] + filterArgumentNames)
             let limit = try clampedLimit(arguments, defaultValue: listDefaultLimit, max: listMaxLimit)
             let offset = try arguments.integer("offset") ?? 0
             guard offset >= 0 else { throw MCPToolError("'offset' must be 0 or more.") }
@@ -121,6 +150,12 @@ enum AfterwordMCPTools {
         let speakers: [String]?
         let preview: String?
         let hasLocalAudio: Bool
+        /// Present for imported recordings.
+        let origin: OriginSummary?
+        /// Present when the recording has tags.
+        let tags: [String]?
+        /// Present (true) when marked "Use for testing".
+        let testing: Bool?
 
         init(_ recording: StoredRecording, timeZone: TimeZone) {
             let preferred = recording.preferredTranscript()
@@ -143,6 +178,27 @@ enum AfterwordMCPTools {
             self.speakers = (speakers?.isEmpty ?? true) ? nil : speakers
             self.preview = preview.flatMap { $0.isEmpty ? nil : AfterwordMCPTools.truncated($0, to: previewMaxCharacters) }
             hasLocalAudio = recording.hasLocalAudio
+            origin = OriginSummary(recording.manifest)
+            tags = recording.manifest.tags
+            testing = recording.manifest.isMarkedForTesting ? true : nil
+        }
+    }
+
+    /// Where an imported recording came from — source, app it passed through, capture device, other sources holding
+    /// the same audio — without filenames, source IDs, or hashes. Nil for Afterword's own captures, so results stay
+    /// small.
+    struct OriginSummary: Encodable {
+        let source: String
+        let via: String?
+        let captureDevice: String
+        let alsoIn: [String]?
+
+        init?(_ manifest: RecordingManifest) {
+            guard let origin = manifest.origin, origin.app != .afterword else { return nil }
+            source = LibrarySource.of(manifest) == .otherFiles ? origin.app.displayName : LibrarySource.of(manifest).displayName
+            via = origin.via?.displayName
+            captureDevice = origin.captureDevice.rawValue
+            alsoIn = origin.alsoIn.map { $0.map(\.displayName) }
         }
     }
 
@@ -189,13 +245,16 @@ enum AfterwordMCPTools {
                         "Only recordings made before this: \(dateFilterHelp). A date means the start of that day."
                     )
                 ],
-                "device": deviceSchema
+                "device": deviceSchema,
+                "source": sourceSchema,
+                "tag": tagSchema,
+                "testing": testingSchema
             ],
             "required": ["query"],
             "additionalProperties": false
         ],
         handler: { arguments, context in
-            try arguments.rejectUnknown(allowed: ["query", "limit", "since", "before", "device"])
+            try arguments.rejectUnknown(allowed: ["query", "limit"] + filterArgumentNames)
             guard let query = try arguments.string("query", maxLength: searchMaxQueryLength) else {
                 throw MCPToolError("'query' is required: a keyword or phrase to find.")
             }
@@ -228,7 +287,10 @@ enum AfterwordMCPTools {
                                 speaker: snippet.speaker,
                                 text: excerpt(snippet.text, around: query, maxCharacters: snippetMaxCharacters)
                             )
-                        }
+                        },
+                        origin: OriginSummary(hit.recording.manifest),
+                        tags: hit.recording.manifest.tags,
+                        testing: hit.recording.manifest.isMarkedForTesting ? true : nil
                     )
                 }
             )
@@ -255,6 +317,9 @@ enum AfterwordMCPTools {
         let duration: String
         let matchedTitle: Bool
         let snippets: [SearchSnippet]
+        let origin: OriginSummary?
+        let tags: [String]?
+        let testing: Bool?
     }
 
     struct SearchResult: Encodable {
@@ -469,6 +534,9 @@ enum AfterwordMCPTools {
         var since: Date?
         var before: Date?
         var device: SourceDevice?
+        /// `source` / `tag` (shared `LibrarySearch` matching) and the optional testing mark.
+        var library = LibrarySearch()
+        var testing: Bool?
 
         init(_ arguments: MCPToolArguments, now: Date) throws {
             if let raw = try arguments.string("since", maxLength: 64) {
@@ -489,13 +557,43 @@ enum AfterwordMCPTools {
                 }
                 device = parsed
             }
+            for raw in try Self.strings(arguments, "source", maxItems: 5) {
+                guard let filter = LibrarySourceFilter.parse(raw) else {
+                    throw MCPToolError("Invalid 'source' '\(MCPToolArguments.clipped(raw))'. Use afterword, voicememos, jpr, files, or macwhisper.")
+                }
+                library.sources.append(filter)
+            }
+            for raw in try Self.strings(arguments, "tag", maxItems: 10) {
+                guard let tag = RecordingTags.normalize(raw) else {
+                    throw MCPToolError("Invalid 'tag' '\(MCPToolArguments.clipped(raw))'.")
+                }
+                library.tags.append(tag)
+            }
+            testing = try arguments.bool("testing")
+        }
+
+        /// A string or an array of strings (null and absent are empty).
+        static func strings(_ arguments: MCPToolArguments, _ key: String, maxItems: Int) throws -> [String] {
+            guard let value = arguments.values[key], !value.isNull else { return [] }
+            if let items = value.arrayValue {
+                guard items.count <= maxItems else { throw MCPToolError("'\(key)' takes at most \(maxItems) values.") }
+                return try items.map { item in
+                    guard let text = item.stringValue, text.count <= 64 else {
+                        throw MCPToolError("'\(key)' must be a string or an array of strings.")
+                    }
+                    return text
+                }
+            }
+            guard let text = try arguments.string(key, maxLength: 64) else { return [] }
+            return [text]
         }
 
         func includes(_ recording: StoredRecording) -> Bool {
             if let since, recording.manifest.createdAt < since { return false }
             if let before, recording.manifest.createdAt >= before { return false }
             if let device, recording.manifest.sourceDevice != device { return false }
-            return true
+            if let testing, recording.manifest.isMarkedForTesting != testing { return false }
+            return library.matchesMetadata(recording.manifest)
         }
     }
 
