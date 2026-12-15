@@ -137,9 +137,13 @@ families = {"cohere-2b": ("cohere", "cohere:cohere-2.0"), "parakeet": ("parakeet
             "apple-speech": ("apple-speech", "apple-speech")}
 missing = set(filter(None, os.environ.get("FAKE_NOT_INSTALLED", "").split(",")))
 family, canonical = families.get(engine, (engine, engine))
+scratch = None if os.environ.get("FAKE_NO_SCRATCH") else value("--bench-scratch-dir")
 if "--bench-describe" in args:
-    json.dump({"engine_id": family, "canonical": canonical, "variant": canonical.split(":")[-1],
-               "installed": engine not in missing, "model_dir": None}, open(out, "w"))
+    described = {"engine_id": family, "canonical": canonical, "variant": canonical.split(":")[-1],
+                 "installed": engine not in missing, "model_dir": None}
+    if scratch:
+        described["scratch_dir"] = scratch
+    json.dump(described, open(out, "w"))
     sys.exit(0)
 script = json.load(open(os.environ["FAKE_HYPS"]))
 with open(out, "w") as handle:

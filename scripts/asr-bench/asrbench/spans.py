@@ -10,19 +10,19 @@ A draft starts from three or more engine families' transcripts of one excerpt:
 3. A pivot word is agreed when every other transcript matched it exactly. An agreement region is a run of agreed
    words with nothing inserted between them by anyone. Everything between two agreement regions is one
    disagreement span; each family's alternative is its words there.
-4. Alternatives with the same keys collapse into one option; options are shown in lowercase without surrounding
-   punctuation (so house style doesn't hint at the engine) and shuffled per span with a seeded RNG. The draft
-   names no engine and doesn't say how many families backed an option.
+4. Each alternative is shown exactly as its engine wrote it (casing, punctuation and symbols like "$" kept, so
+   what gets saved is never a normalized stand-in); only exact duplicates collapse. Options are shuffled per span
+   with a seeded RNG. The draft names no engine and doesn't say how many families backed an option.
 
 Times come from the engines' segment timings (words spread evenly inside a segment) where the transcript's words
 match its segments, else from the word's position in the transcript times the excerpt length.
 
-The audit compares a from-scratch reference with the draft's agreement regions only: spans become wildcards that
-absorb any reference words, so what's left counts exactly the words every family agreed on and got wrong (plus
-reference words all of them missed inside an agreement region): what span labeling can't catch.
+The audit compares a from-scratch reference with the draft's agreement regions only. Regions stay anchored in
+order; each span stands in for at most as many reference words as its longest alternative (after normalization),
+so a span can't swallow words that belong to its neighbors. What's left counts the words every family agreed on
+and got wrong, plus reference words all of them missed: what span labeling can't catch.
 """
 
-import re
 from collections import namedtuple
 
 from . import align
@@ -30,12 +30,6 @@ from .suite import UNSURE_TOKEN
 
 DRAFT_SCHEMA = "afterword.bench-vault.draft/1"
 Token = namedtuple("Token", "text key start end")
-EMPTY_OPTION = ""
-
-
-def display_word(text):
-    """Lowercase, without leading or trailing punctuation (inner apostrophes, hyphens and decimals stay)."""
-    return re.sub(r"^[^\w']+|[^\w']+$", "", text.lower().replace("’", "'"))
 
 
 def hyp_tokens(hyp, segments, dur_s, keys_for):
@@ -120,12 +114,7 @@ def build_draft(token_lists, dur_s, rng):
         if b > a + 1 or gap_busy[b]:
             flush()
             alternatives = [alternative(h, a, b) for h in range(len(token_lists))]
-            options = {}
-            for tokens in alternatives:
-                key = tuple(t.key for t in tokens)
-                shown = " ".join(display_word(t.text) for t in tokens).strip()
-                options[key] = min(options.get(key, shown), shown)
-            texts = sorted(set(options.values()))
+            texts = sorted({" ".join(t.text for t in tokens) for tokens in alternatives})  # raw; exact dupes only
             rng.shuffle(texts)
             timed = [t for tokens in alternatives for t in tokens]
             start = min((t.start for t in timed), default=pivot_tokens[a].end if a >= 0 else 0.0)
@@ -145,21 +134,75 @@ def build_draft(token_lists, dur_s, rng):
 def shared_misses(reference_text, draft, normalizer):
     """Errors of the draft's agreement regions against a from-scratch reference, under one normalizer.
 
-    Spans (and unsure marks in the reference) are wildcards. Returns counts: `errors` (S + D + I outside
-    wildcards), `agreement_ref_words` (reference words aligned to agreement regions), `ref_words` (all reference
-    words except unsure marks), and S/D/I."""
+    Agreement words align in order; a span absorbs 0..k reference words, k = its longest alternative's normalized
+    length (bounded, so a span never eats a neighbor's words); unsure marks in the reference absorb agreement words
+    (that audio can't be judged). Returns counts: `errors` (S + D + I outside spans and unsure marks),
+    `agreement_ref_words` (reference words aligned to agreement words, or missed outside any span), `ref_words`
+    (all reference words except unsure marks), and S/D/I."""
     texts = [item["text"] for item in draft["items"] if item["type"] == "text"]
-    normalized = normalizer.normalize_many(texts + [reference_text or ""])
+    options = [opt for item in draft["items"] if item["type"] == "span" for opt in item["options"]]
+    normalized = normalizer.normalize_many(texts + options + [reference_text or ""])
     ref = normalized[-1]
-    regions = iter(normalized[:-1])
-    hyp = []
+    regions = iter(normalized[:len(texts)])
+    option_words = iter(normalized[len(texts):-1])
+    units = []  # ("w", word) or ("span", most reference words it may stand for)
     for item in draft["items"]:
         if item["type"] == "text":
-            hyp.extend(next(regions))
-        elif not hyp or hyp[-1] != UNSURE_TOKEN:
-            hyp.append(UNSURE_TOKEN)
-    result = align.align_wildcards(ref, hyp, UNSURE_TOKEN)
-    return {"errors": result.substitutions + result.deletions + result.insertions,
-            "agreement_ref_words": result.hits + result.substitutions + result.deletions,
-            "ref_words": sum(1 for w in ref if w != UNSURE_TOKEN),
-            "S": result.substitutions, "D": result.deletions, "I": result.insertions}
+            units.extend(("w", word) for word in next(regions))
+        else:
+            lengths = [len(next(option_words)) for _ in item["options"]]
+            units.append(("span", max(lengths, default=0)))
+    S, D, I, C = _anchored_alignment(ref, units)
+    return {"errors": S + D + I, "agreement_ref_words": C + S + D,
+            "ref_words": sum(1 for w in ref if w != UNSURE_TOKEN), "S": S, "D": D, "I": I}
+
+
+def _anchored_alignment(ref, units):
+    """(S, D, I, C) of the cheapest in-order alignment of reference words to agreement words and bounded spans."""
+    n, m = len(ref), len(units)
+    unsure = [w == UNSURE_TOKEN for w in ref]
+    big = n + m + 1
+    cost = [[big] * (n + 1) for _ in range(m + 1)]  # cost[j][i]: units[:j] against ref[:i]
+    back = [[None] * (n + 1) for _ in range(m + 1)]
+    cost[0][0] = 0
+    for j in range(m + 1):
+        row, prev = cost[j], cost[j - 1] if j else None
+        kind, value = units[j - 1] if j else (None, None)
+        for i in range(n + 1):
+            if i == 0 and j == 0:
+                continue
+            best, move = big, None
+            if kind == "span":
+                for t in range(0, min(value, i) + 1):  # the span stands for ref[i-t:i]
+                    if prev[i - t] < best:
+                        best, move = prev[i - t], ("span", t)
+            elif kind == "w":
+                if i:
+                    step = 0 if unsure[i - 1] or ref[i - 1] == value else 1
+                    if prev[i - 1] + step < best:
+                        best, move = prev[i - 1] + step, ("diag", step)
+                step = 0 if i and unsure[i - 1] else 1  # an agreement word with no reference word (I)
+                if prev[i] + step < best:
+                    best, move = prev[i] + step, ("ins", step)
+            if i:
+                step = 0 if unsure[i - 1] else 1  # a reference word every family missed (D)
+                if row[i - 1] + step < best:
+                    best, move = row[i - 1] + step, ("del", step)
+            row[i], back[j][i] = best, move
+    S = D = I = C = 0
+    j, i = m, n
+    while i or j:
+        move, amount = back[j][i]
+        if move == "span":
+            i, j = i - amount, j - 1
+        elif move == "diag":
+            if not unsure[i - 1]:
+                S, C = S + amount, C + (1 - amount)
+            i, j = i - 1, j - 1
+        elif move == "ins":
+            I += amount
+            j -= 1
+        else:
+            D += amount
+            i -= 1
+    return S, D, I, C

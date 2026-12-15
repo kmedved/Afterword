@@ -10,12 +10,14 @@ Without --clip-ids the whole suite is the selection, so every clip without a row
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from asrbench import scoring, textnorm  # noqa: E402
+from asrbench import ledger, scoring, textnorm  # noqa: E402
+from asrbench import vault as vaultlib  # noqa: E402
 from asrbench.util import read_jsonl  # noqa: E402
 from run import private_vault, resolve_suite  # noqa: E402
 
@@ -70,6 +72,12 @@ def main():
     args = parser.parse_args()
     names = [n for n in args.normalizers.split(",") if n]
     if args.run:
+        try:  # a private run directory: retention first (it may delete this very run)
+            vaultlib.prune_for_path(args.run)
+        except vaultlib.VaultError as error:
+            raise SystemExit(f"refusing to read a private run without retention ({error})")
+        if not (Path(args.run) / "run.json").exists():
+            raise SystemExit(f"no run at {args.run} (retention deletes a private run when an excerpt it used is gone)")
         run = json.loads((Path(args.run) / "run.json").read_text())
         suite = resolve_suite(run["suite_id"])
         if suite.sha256 != run["suite_sha256"]:
@@ -88,7 +96,20 @@ def main():
     scores = scoring.score_run(suite, rows, normalizers, selection, family, latency=latency, meeteval=not args.no_meeteval)
     print(report(scores))
     if args.out:
-        Path(args.out).write_text(json.dumps(scores, indent=2, sort_keys=True) + "\n")
+        write_scores(args.out, scores, vault)
+
+
+def write_scores(out, scores, vault):
+    """Writes scores.json. A private suite's scores go only inside its vault, mode 0600, never into a checkout."""
+    if vault is not None:
+        if ledger.inside_git_checkout(out) or not vaultlib.inside(out, vault.root):
+            raise SystemExit(f"--out for a private suite must be inside its vault ({vault.root})")
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(json.dumps(scores, indent=2, sort_keys=True) + "\n")
+        return
+    Path(out).write_text(json.dumps(scores, indent=2, sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":

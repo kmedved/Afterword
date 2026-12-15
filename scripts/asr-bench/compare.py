@@ -58,6 +58,16 @@ def load_run(ledger_root, ref, runs=None):
     return run
 
 
+def apply_retention_to_run_dirs(refs):
+    """A run named by its directory inside a bench vault gets that vault's retention first; a run retention
+    deleted (an excerpt it used is gone) is refused."""
+    for ref in refs:
+        if ref and "@" not in ref and Path(ref).is_dir() and vaultlib.vault_root_for(ref) is not None:
+            vaultlib.prune_for_path(ref)
+            if not (Path(ref) / "run.json").exists():
+                raise SystemExit(f"run {ref} was deleted by retention (an excerpt it used is gone)")
+
+
 def default_metric(run):
     """Mean per-cluster WER for meetings and long-form recordings (each meeting weighs the same), corpus WER else."""
     return "cluster" if run.get("suite_kind") in ("meeting", "long-form") else "corpus"
@@ -218,6 +228,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         vaultlib.prune_if_vault_ledger(args.ledger)
+        apply_retention_to_run_dirs([args.incumbent, *args.challenger])
     except vaultlib.VaultError as error:
         raise SystemExit(f"refusing to compare private runs without retention ({error})")
     runs = ledger.list_runs(args.ledger)

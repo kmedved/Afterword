@@ -8,9 +8,7 @@ The draft (`draft.json`, what the labeling page reads) names no engine; which fa
 
 import json
 import re
-import shutil
 import subprocess
-import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -30,9 +28,11 @@ def engine_key(name):
     return re.sub(r"[^A-Za-z0-9._-]", "_", name)
 
 
-def _base(app, engine, manifest, out, cohere_root):
+def _base(app, engine, manifest, out, cohere_root, scratch):
+    # --bench-scratch-dir: the app warms up on synthetic audio and keeps any audio it writes under the vault's
+    # scratch folder (never the system temp folder).
     cmd = [str(app), "-ApplePersistenceIgnoreState", "YES", "--verify-asr-bench", str(manifest), "--bench-engine", engine,
-           "--json-out", str(out), "--bench-path", "recording"]
+           "--json-out", str(out), "--bench-path", "recording", "--bench-scratch-dir", str(Path(scratch) / "app")]
     if cohere_root:
         cmd += ["--cohere-models-root", str(cohere_root)]
     return cmd
@@ -40,8 +40,8 @@ def _base(app, engine, manifest, out, cohere_root):
 
 def describe(app, engine, scratch, cohere_root=None):
     out = Path(scratch) / f"describe-{engine_key(engine)}.json"
-    subprocess.run(_base(app, engine, "/dev/null", out, cohere_root) + ["--bench-describe"], capture_output=True,
-                   text=True, timeout=600)
+    subprocess.run(_base(app, engine, "/dev/null", out, cohere_root, scratch) + ["--bench-describe"],
+                   capture_output=True, text=True, timeout=600)
     if not out.exists():
         raise RuntimeError("the app didn't describe this engine")
     return json.loads(out.read_text())
@@ -52,8 +52,8 @@ def run_engine(app, engine, clips, scratch, cohere_root=None, log_path=None, tim
     manifest = Path(scratch) / f"manifest-{engine_key(engine)}.jsonl"
     rows_path = Path(scratch) / f"rows-{engine_key(engine)}.jsonl"
     manifest.write_text("".join(json.dumps({"id": cid, "wav": str(wav)}) + "\n" for cid, wav in clips))
-    proc = subprocess.run(_base(app, engine, manifest, rows_path, cohere_root), capture_output=True, text=True,
-                          timeout=timeout)
+    proc = subprocess.run(_base(app, engine, manifest, rows_path, cohere_root, scratch), capture_output=True,
+                          text=True, timeout=timeout)
     if log_path:
         Path(log_path).write_text(proc.stdout[-20000:] + proc.stderr[-20000:])
     rows = []
@@ -91,9 +91,9 @@ def draft(vault, app, engines=DEFAULT_ENGINES, optional=OPTIONAL_ENGINES, cohere
     if not targets:
         return counts
     app_sha = sha256_file(app)
-    scratch = Path(tempfile.mkdtemp(prefix="draft-", dir=vault.tmp_dir))
     order = []
-    try:
+    with vault.scratch(prefix="draft-") as scratch:
+        (scratch / "app").mkdir(mode=0o700)
         for engine in list(engines) + list(optional):
             required = engine in engines
             try:
@@ -105,6 +105,11 @@ def draft(vault, app, engines=DEFAULT_ENGINES, optional=OPTIONAL_ENGINES, cohere
             if described.get("installed") is False:
                 counts[f"engine not installed: {engine}"] += 1
                 progress(f"{'SKIP' if required else 'skip (optional)'} {engine}: not installed (never downloaded)")
+                continue
+            if not described.get("scratch_dir"):
+                counts[f"app build lacks --bench-scratch-dir: {engine}"] += 1
+                progress(f"SKIP {engine}: this app build doesn't support --bench-scratch-dir, so private audio could "
+                         "land in the system temp folder; rebuild it")
                 continue
             engine_id = described.get("engine_id") or engine
             family = MODEL_FAMILY.get(engine_id, engine_id)
@@ -131,8 +136,6 @@ def draft(vault, app, engines=DEFAULT_ENGINES, optional=OPTIONAL_ENGINES, cohere
         for meta in targets:
             made = build_one(vault, meta, order, keys_for)
             counts["drafted" if made else f"not enough families (< {MIN_FAMILIES})"] += 1
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
     return counts
 
 

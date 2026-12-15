@@ -98,8 +98,10 @@ def aggregate(clips, ids, norm):
     return out
 
 
-def repetition_loops(words, ref_words):
-    """N-grams (n <= 8) repeated back to back more often than the reference ever repeats them."""
+def repetition_loops(words, ref_words, private=False):
+    """N-grams (n <= 8) repeated back to back more often than the reference ever repeats them. Each loop has its
+    length in words, repeat count and starting word; `private` leaves the words themselves out (a private suite's
+    scores must not carry transcript text)."""
     def runs(seq, n):
         best = {}
         i = 0
@@ -109,7 +111,8 @@ def repetition_loops(words, ref_words):
             while seq[i + count * n:i + (count + 1) * n] == list(gram):
                 count += 1
             if count > 1:
-                best[gram] = max(best.get(gram, 0), count)
+                if count > best.get(gram, (0, 0))[0]:
+                    best[gram] = (count, i)
                 i += (count - 1) * n
             i += 1
         return best
@@ -118,11 +121,14 @@ def repetition_loops(words, ref_words):
     for n in range(1, 9):
         threshold = 6 if n == 1 else 4 if n == 2 else 3
         ref_runs = runs(ref_words, n)
-        for gram, count in runs(words, n).items():
-            if count >= threshold and count > ref_runs.get(gram, 1):
-                found.append({"ngram": " ".join(gram), "repeats": count})
+        for gram, (count, start) in runs(words, n).items():
+            if count >= threshold and count > ref_runs.get(gram, (1, 0))[0]:
+                loop = {"ngram_words": n, "repeats": count, "start_word": start}
+                if not private:
+                    loop["ngram"] = " ".join(gram)
+                found.append(loop)
     # Keep the longest loop for overlapping n-grams ("a b a b a b" is also "a b" x3): biggest span first.
-    found.sort(key=lambda f: -len(f["ngram"].split()) * f["repeats"])
+    found.sort(key=lambda f: -f["ngram_words"] * f["repeats"])
     return found[:5]
 
 
@@ -264,13 +270,14 @@ def score_run(suite, rows, normalizers, selection=None, engine_family=None, late
         # A latency number from a workload with holes isn't comparable with a complete one.
         out["timing"].update(p50_ms=None, p95_ms=None, incomplete=f"{len(failures)} clips failed")
     if normalized_kb:
-        out.update(_behavior_checks(suite, selection, clips, by_id, ok_ids, normalized_kb, primary_ops))
+        out.update(_behavior_checks(suite, selection, clips, by_id, ok_ids, normalized_kb, primary_ops,
+                                    private=suite.meta.get("privacy_tier") == "private"))
     if meeteval and KEYBOARD in normalizers:
         out["meeteval"] = _meeteval(suite, selection, clips, by_id, normalizers[KEYBOARD], meeteval_runner)
     return out
 
 
-def _behavior_checks(suite, selection, clips, by_id, ok_ids, normalized, ops):
+def _behavior_checks(suite, selection, clips, by_id, ok_ids, normalized, ops, private=False):
     silence = {"clips": 0, "clips_with_text": 0, "inserted_words": 0, "minutes": 0.0}
     gap_words = gap_minutes = 0.0
     loops, dropouts = [], []
@@ -288,7 +295,7 @@ def _behavior_checks(suite, selection, clips, by_id, ok_ids, normalized, ops):
             continue
         if clip_id not in normalized["hyp"]:
             continue
-        found = repetition_loops(normalized["hyp"][clip_id], normalized["ref"][clip_id])
+        found = repetition_loops(normalized["hyp"][clip_id], normalized["ref"][clip_id], private=private)
         if found:
             loops.append({"id": clip_id, "loops": found})
         runs = long_dropouts(ops[clip_id])

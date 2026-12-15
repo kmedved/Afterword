@@ -60,6 +60,8 @@ class LabelApp:
 
     def excerpt(self, excerpt_id):
         with self.lock, self.vault.locked():
+            if self.prune_each_time:
+                self.vault.prune()
             meta = self.vault.read(excerpt_id, "excerpt.json")
             if not meta or meta.get("visibility") != "visible":
                 raise VaultError("no such excerpt")
@@ -79,6 +81,16 @@ class LabelApp:
                      {"type": "span", "n": i["n"], "options": i["options"], "start_s": i["start_s"], "end_s": i["end_s"]}
                      for i in draft["items"]]
             return dict(base, mode="spans", items=items)
+
+    def audio_path(self, excerpt_id):
+        """The excerpt's WAV, after retention: a deleted or hidden excerpt is never served."""
+        with self.lock, self.vault.locked():
+            if self.prune_each_time:
+                self.vault.prune()
+            meta = self.vault.read(excerpt_id, "excerpt.json")
+            if not meta or meta.get("visibility") != "visible":
+                raise VaultError("no such excerpt")
+            return self.vault.excerpt_dir(excerpt_id) / "audio.wav"
 
     def save(self, excerpt_id, body):
         with self.lock, self.vault.locked():
@@ -189,10 +201,7 @@ def make_handler(app, token, port_box):
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
 
         def _audio(self, excerpt_id):
-            meta = app.vault.read(excerpt_id, "excerpt.json")
-            if not meta or meta.get("visibility") != "visible":
-                raise VaultError("no such excerpt")
-            path = app.vault.excerpt_dir(excerpt_id) / "audio.wav"
+            path = app.audio_path(excerpt_id)
             size = os.path.getsize(path)
             start, end = 0, size - 1
             ranged = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())

@@ -36,7 +36,8 @@ class DraftTests(unittest.TestCase):
         d = draft_of("so we met on tuesday at nine", "so we met on thursday at nine", "So we met on Tuesday at nine.")
         kinds = [(i["type"], i.get("text"), sorted(i.get("options", []))) for i in d["items"]]
         # The pivot (closest to the others; first on ties) supplies the agreement text as written.
-        self.assertEqual(kinds, [("text", "so we met on", []), ("span", None, ["thursday", "tuesday"]),
+        # Options are the engines' words as written (the third family's "Tuesday" kept its capital).
+        self.assertEqual(kinds, [("text", "so we met on", []), ("span", None, ["Tuesday", "thursday", "tuesday"]),
                                  ("text", "at nine", [])])
         self.assertEqual(d["stats"]["spans"], 1)
         self.assertEqual(d["stats"]["agreed_words"], 6)
@@ -51,10 +52,22 @@ class DraftTests(unittest.TestCase):
         self.assertEqual([i["type"] for i in d["items"]], ["text", "span", "text"])
         self.assertEqual(sorted(d["items"][1]["options"]), ["", "z"])
 
-    def test_options_collapse_by_key_and_hide_house_style(self):
+    def test_options_are_raw_variants_only_exact_duplicates_collapse(self):
+        # Fix 11: no normalized stand-ins; "$5" and "5 dollars" stay apart and keep their symbols.
+        d = draft_of("it costs $5, ok", "it costs 5 dollars ok", "it costs $5, ok", "it costs fine ok")
+        span = [i for i in d["items"] if i["type"] == "span"][0]
+        self.assertEqual(sorted(span["options"]), ["$5,", "5 dollars", "fine"])
         d = draft_of("Hello, Bob.", "hello bob", "hello rob")
         span = [i for i in d["items"] if i["type"] == "span"][0]
-        self.assertEqual(sorted(span["options"]), ["bob", "rob"])
+        self.assertEqual(sorted(span["options"]), ["Bob.", "bob", "rob"])
+
+    def test_a_picked_raw_option_is_saved_verbatim(self):
+        from asrbench.vault import compose_span_reference
+        d = draft_of("it costs $5, ok", "it costs 5 dollars ok", "it costs fine ok")
+        k = d["items"][1]["options"].index("$5,")
+        text, _ = compose_span_reference(d, [{"text": d["items"][0]["text"]}, {"choice": "option", "option": k},
+                                             {"text": d["items"][2]["text"]}])
+        self.assertEqual(text, "it costs $5, ok")
 
     def test_shuffle_is_seeded(self):
         texts = ("one two three", "one too three", "one to three", "one 2 three")
@@ -101,6 +114,19 @@ class SharedMissTests(unittest.TestCase):
         self.assertEqual((out["D"], out["errors"]), (1, 1))
         out = spans.shared_misses("the sat on the mat", d, self.norm)
         self.assertEqual((out["I"], out["errors"]), (1, 1))
+
+    def test_spans_cannot_swallow_words_of_their_neighbors(self):
+        # Fix 10 ("red car / blue car"): every family heard "i saw a [red|bed] car" and missed "and a blue car".
+        # An unbounded span wildcard would absorb "red car and a blue" and let the agreed "car" match the last
+        # word: 0 shared misses. Anchored, bounded spans count the 4 missed words.
+        d = draft_of("i saw a red car", "i saw a bed car", "i saw a red car")
+        self.assertEqual([i["type"] for i in d["items"]], ["text", "span", "text"])
+        out = spans.shared_misses("i saw a red car and a blue car", d, self.norm)
+        self.assertEqual((out["errors"], out["D"], out["S"], out["I"]), (4, 4, 0, 0))
+        # A wrong agreed word next to a span is still a substitution.
+        d = draft_of("the blue car stopped", "the blue cart stopped", "the blue car stopped")
+        out = spans.shared_misses("the red car stopped", d, self.norm)
+        self.assertEqual((out["errors"], out["S"]), (1, 1))
 
     def test_unsure_reference_parts_are_excluded(self):
         d = draft_of("one two three four", "one two three four", "one two three four")
