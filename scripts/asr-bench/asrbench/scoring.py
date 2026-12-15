@@ -1,0 +1,322 @@
+"""Scores one run's rows against a suite.
+
+Rules (docs/ASR_BENCH.md):
+- A clip whose row is missing, has `error`, or has no `hyp` counts as 100% deletion of its reference words and is
+  listed under `failures`. Nothing is skipped. Two rows for one clip, or a row for a clip outside the run's
+  selection, is an error.
+- Every number is computed under each normalizer (keyboard-bench and whisper-en).
+- Clips are grouped by `ref_provenance`; numbers are never blended across provenances.
+- A clip whose reference was produced by the engine's own model family (`ref_produced_by`) is excluded from that
+  engine's numbers, and listed with the reason.
+- Per provenance: S/D/I, corpus WER, mean per-cluster WER (the primary number for meetings), per-stratum tables.
+- Non-WER checks, under the keyboard-bench normalizer: words inserted per minute of non-speech (silence clips, and
+  reference gaps when both sides have timing), repetition loops, long dropouts (long runs of deleted reference
+  words), and MeetEval cpWER/tcpWER/DER when the run has speaker output.
+"""
+
+import json
+import subprocess
+from pathlib import Path
+
+from . import align
+from .suite import selection_sha256
+from .textnorm import KEYBOARD
+from .util import VENV_PYTHON, percentile
+
+SCHEMA = "afterword.asr-bench.scores/1"
+# Engine family -> model family that a reference's `ref_produced_by` names.
+MODEL_FAMILY = {"whisperkit": "whisper", "cohere": "cohere", "parakeet": "parakeet", "apple-speech": "apple-speech"}
+DROPOUT_MIN_WORDS = 20
+NONSPEECH_MIN_GAP_S = 1.0
+NONSPEECH_TOLERANCE_S = 0.25
+
+
+class ScoreError(ValueError):
+    pass
+
+
+def index_rows(rows, selection):
+    """{clip id: row}; refuses duplicates and rows for clips the run didn't select."""
+    out = {}
+    selected = set(selection)
+    for row in rows:
+        clip_id = row.get("id")
+        if clip_id in out:
+            raise ScoreError(f"duplicate rows for clip {clip_id!r}")
+        if clip_id not in selected:
+            raise ScoreError(f"row for clip {clip_id!r}, which is not in this run's selection")
+        out[clip_id] = row
+    return out
+
+
+def row_failure(row):
+    if row is None:
+        return "missing row"
+    if row.get("error"):
+        return str(row["error"])
+    if not isinstance(row.get("hyp"), str):
+        return "row has no hyp"
+    return None
+
+
+def _tally(entries):
+    words = sum(e[0] for e in entries)
+    s = sum(e[1] for e in entries)
+    d = sum(e[2] for e in entries)
+    i = sum(e[3] for e in entries)
+    return {"ref_words": words, "S": s, "D": d, "I": i, "errors": s + d + i,
+            "wer": round(100 * (s + d + i) / words, 3) if words else None}
+
+
+def aggregate(clips, ids, norm):
+    """Corpus WER, S/D/I and mean per-cluster WER over `ids` (already filtered to one provenance)."""
+    entries = [clips[i]["counts"][norm] for i in ids]
+    out = _tally(entries)
+    clusters = {}
+    for clip_id in ids:
+        clusters.setdefault(clips[clip_id]["cluster"], []).append(clips[clip_id]["counts"][norm])
+    rates = [100 * sum(e[1] + e[2] + e[3] for e in v) / sum(e[0] for e in v) for v in clusters.values() if sum(e[0] for e in v)]
+    out["clips"] = len(ids)
+    out["failed_clips"] = sum(clips[i]["status"] == "failed" for i in ids)
+    out["clusters"] = len(clusters)
+    out["mean_cluster_wer"] = round(sum(rates) / len(rates), 3) if rates else None
+    return out
+
+
+def repetition_loops(words, ref_words):
+    """N-grams (n <= 8) repeated back to back more often than the reference ever repeats them."""
+    def runs(seq, n):
+        best = {}
+        i = 0
+        while i + n <= len(seq):
+            gram = tuple(seq[i:i + n])
+            count = 1
+            while seq[i + count * n:i + (count + 1) * n] == list(gram):
+                count += 1
+            if count > 1:
+                best[gram] = max(best.get(gram, 0), count)
+                i += (count - 1) * n
+            i += 1
+        return best
+
+    found = []
+    for n in range(1, 9):
+        threshold = 6 if n == 1 else 4 if n == 2 else 3
+        ref_runs = runs(ref_words, n)
+        for gram, count in runs(words, n).items():
+            if count >= threshold and count > ref_runs.get(gram, 1):
+                found.append({"ngram": " ".join(gram), "repeats": count})
+    # Keep the longest loop for overlapping n-grams ("a b a b a b" is also "a b" x3): biggest span first.
+    found.sort(key=lambda f: -len(f["ngram"].split()) * f["repeats"])
+    return found[:5]
+
+
+def long_dropouts(ops, min_words=DROPOUT_MIN_WORDS):
+    """Runs of deleted reference words (insertions inside a run don't end it; a hit or substitution does)."""
+    out = []
+    ref_pos = run_start = run_len = 0
+    for op in ops + "C":
+        if op == "D":
+            if run_len == 0:
+                run_start = ref_pos
+            run_len += 1
+            ref_pos += 1
+        elif op == "I":
+            continue
+        else:
+            if run_len >= min_words:
+                out.append({"start_word": run_start, "words": run_len})
+            run_len = 0
+            ref_pos += 1
+    return out
+
+
+def nonspeech_gaps(segments, duration, min_gap=NONSPEECH_MIN_GAP_S):
+    spans = sorted((s["start"], s["end"]) for s in segments)
+    gaps, cursor = [], 0.0
+    for start, end in spans:
+        if start - cursor >= min_gap:
+            gaps.append((cursor, start))
+        cursor = max(cursor, end)
+    if duration - cursor >= min_gap:
+        gaps.append((cursor, duration))
+    return gaps
+
+
+def run_meeteval(payload, python=VENV_PYTHON):
+    worker = Path(__file__).with_name("meeteval_worker.py")
+    proc = subprocess.run([str(python), "-I", str(worker)], input=json.dumps(payload), capture_output=True, text=True)
+    if proc.returncode != 0:
+        return {"error": proc.stderr[-1500:]}
+    return json.loads(proc.stdout)
+
+
+def timing_summary(clips_rows, latency=False):
+    """Per-clip wall clock. Latency runs drop each clip's first repeat (warm-up) and pool the rest."""
+    audio = proc = 0.0
+    times_ms = []
+    for row in clips_rows:
+        times = row.get("times_s") or ([row["proc_s"]] if row.get("proc_s") is not None else [])
+        if not times:
+            continue
+        kept = times[1:] if latency and len(times) > 1 else times[:1]
+        times_ms += [t * 1000 for t in kept]
+        audio += row.get("dur") or 0.0
+        proc += times[0] if not latency else sum(kept) / len(kept)
+    if not times_ms:
+        return None
+    return {"clips_timed": len(clips_rows), "samples": len(times_ms),
+            "p50_ms": round(percentile(times_ms, 0.5), 2), "p95_ms": round(percentile(times_ms, 0.95), 2),
+            "rtfx": round(audio / proc, 2) if proc else None,
+            "minutes_per_hour": round(60 * proc / audio, 4) if audio else None,
+            "audio_s": round(audio, 3), "proc_s": round(proc, 3), "drops_first_repeat": bool(latency)}
+
+
+def score_run(suite, rows, normalizers, selection=None, engine_family=None, latency=False, meeteval=True,
+              meeteval_runner=run_meeteval):
+    selection = list(selection) if selection is not None else [row["id"] for row in suite.rows]
+    unknown = [clip_id for clip_id in selection if clip_id not in suite.by_id]
+    if unknown:
+        raise ScoreError(f"selection names clips not in the suite: {unknown[:5]}")
+    by_id = index_rows(rows, selection)
+    model_family = MODEL_FAMILY.get(engine_family, engine_family)
+
+    clips, failures, excluded = {}, [], []
+    ok_ids = []
+    for clip_id in selection:
+        clip = suite.by_id[clip_id]
+        row = by_id.get(clip_id)
+        failure = row_failure(row)
+        status = "failed" if failure else "ok"
+        if model_family and clip.get("ref_produced_by") == model_family:
+            status = "excluded"
+            excluded.append(clip_id)
+        elif failure:
+            failures.append({"id": clip_id, "error": failure})
+        else:
+            ok_ids.append(clip_id)
+        clips[clip_id] = {"cluster": clip["cluster_id"], "stratum": clip["stratum"], "provenance": clip["ref_provenance"],
+                          "status": status, "counts": {}}
+
+    ref_texts = [suite.by_id[i]["ref_text"] for i in selection]
+    hyp_texts = [by_id[i]["hyp"] for i in ok_ids]
+    primary_ops = {}
+    normalized_kb = {}
+    for name, normalizer in normalizers.items():
+        refs = dict(zip(selection, normalizer.normalize_many(ref_texts)))
+        hyps = dict(zip(ok_ids, normalizer.normalize_many(hyp_texts)))
+        for clip_id in selection:
+            ref = refs[clip_id]
+            if clips[clip_id]["status"] == "ok":
+                result = align.align(ref, hyps[clip_id])
+                clips[clip_id]["counts"][name] = [len(ref), result.substitutions, result.deletions, result.insertions]
+                if name == KEYBOARD:
+                    primary_ops[clip_id] = result.ops
+            else:
+                clips[clip_id]["counts"][name] = [len(ref), 0, len(ref), 0]
+        if name == KEYBOARD:
+            normalized_kb = {"ref": refs, "hyp": hyps}
+
+    groups = {}
+    scored = [i for i in selection if clips[i]["status"] != "excluded"]
+    for provenance in sorted({clips[i]["provenance"] for i in scored}):
+        ids = [i for i in scored if clips[i]["provenance"] == provenance]
+        groups[provenance] = {}
+        for name in normalizers:
+            strata = {}
+            for stratum in sorted({clips[i]["stratum"] for i in ids}):
+                strata[stratum] = aggregate(clips, [i for i in ids if clips[i]["stratum"] == stratum], name)
+            groups[provenance][name] = {"overall": aggregate(clips, ids, name), "strata": strata}
+
+    out = {
+        "schema": SCHEMA, "suite_id": suite.suite_id, "suite_sha256": suite.sha256,
+        "selection_sha256": selection_sha256(selection), "clips_selected": len(selection),
+        "engine_family": engine_family, "model_family": model_family,
+        "normalizers": {name: n.version for name, n in normalizers.items()},
+        "groups": groups, "clips": clips, "failures": failures,
+        "excluded": {"reason": f"reference produced by the engine's own model family ({model_family})", "ids": excluded}
+        if excluded else None,
+        "timing": timing_summary([by_id[i] for i in ok_ids], latency=latency),
+    }
+    if normalized_kb:
+        out.update(_behavior_checks(suite, selection, clips, by_id, ok_ids, normalized_kb, primary_ops))
+    if meeteval and KEYBOARD in normalizers:
+        out["meeteval"] = _meeteval(suite, ok_ids, by_id, normalizers[KEYBOARD], meeteval_runner)
+    return out
+
+
+def _behavior_checks(suite, selection, clips, by_id, ok_ids, normalized, ops):
+    silence = {"clips": 0, "clips_with_text": 0, "inserted_words": 0, "minutes": 0.0}
+    gap_words = gap_minutes = 0.0
+    loops, dropouts = [], []
+    for clip_id in selection:
+        clip = suite.by_id[clip_id]
+        if not normalized["ref"][clip_id]:
+            silence["clips"] += 1
+            silence["minutes"] += clip["dur_s"] / 60
+            if clip_id in normalized["hyp"]:
+                words = len(normalized["hyp"][clip_id])
+                silence["inserted_words"] += words
+                silence["clips_with_text"] += words > 0
+            continue
+        if clip_id not in normalized["hyp"]:
+            continue
+        found = repetition_loops(normalized["hyp"][clip_id], normalized["ref"][clip_id])
+        if found:
+            loops.append({"id": clip_id, "loops": found})
+        runs = long_dropouts(ops[clip_id])
+        if runs:
+            dropouts.append({"id": clip_id, "runs": runs, "words": sum(r["words"] for r in runs)})
+        hyp_segments = by_id[clip_id].get("segments")
+        if clip.get("segments") and hyp_segments:
+            gaps = nonspeech_gaps(clip["segments"], clip["dur_s"])
+            gap_minutes += sum(end - start for start, end in gaps) / 60
+            for seg in hyp_segments:
+                start, end = seg["s"] / 1000, seg["e"] / 1000
+                if any(start >= g0 - NONSPEECH_TOLERANCE_S and end <= g1 + NONSPEECH_TOLERANCE_S for g0, g1 in gaps):
+                    gap_words += len(seg["text"].split())
+    minutes = silence["minutes"] + gap_minutes
+    words = silence["inserted_words"] + gap_words
+    silence["minutes"] = round(silence["minutes"], 3)
+    return {
+        "nonspeech": {"silence": silence, "reference_gap_minutes": round(gap_minutes, 3),
+                      "reference_gap_inserted_words": int(gap_words), "min_gap_s": NONSPEECH_MIN_GAP_S,
+                      "inserted_words_per_minute": round(words / minutes, 3) if minutes else None},
+        "repetition_loops": loops,
+        "long_dropouts": {"min_words": DROPOUT_MIN_WORDS, "clips": dropouts,
+                          "words": sum(d["words"] for d in dropouts)},
+    }
+
+
+def _meeteval(suite, ok_ids, by_id, normalizer, runner):
+    ref, hyp, turns = [], [], []
+    for clip_id in ok_ids:
+        clip = suite.by_id[clip_id]
+        row = by_id[clip_id]
+        segments = row.get("segments") or []
+        if not clip.get("segments") or not segments or not any(s.get("spk") for s in segments):
+            continue
+        ref_words = normalizer.normalize_many([s["text"] for s in clip["segments"]])
+        for seg, words in zip(clip["segments"], ref_words):
+            ref.append({"session_id": clip_id, "speaker": seg["speaker"], "start_time": seg["start"],
+                        "end_time": seg["end"], "words": " ".join(words)})
+        hyp_words = normalizer.normalize_many([s["text"] for s in segments])
+        for seg, words in zip(segments, hyp_words):
+            hyp.append({"session_id": clip_id, "speaker": seg.get("spk") or "unknown", "start_time": seg["s"] / 1000,
+                        "end_time": seg["e"] / 1000, "words": " ".join(words)})
+        for turn in row.get("turns") or []:
+            turns.append({"session_id": clip_id, "speaker": turn["spk"], "start_time": turn["s"] / 1000,
+                          "end_time": turn["e"] / 1000, "words": ""})
+    if not hyp:
+        return {"status": "no speaker output in this run (run with --diarize on the recording path)"}
+    result = runner({"ref": ref, "hyp": hyp, "turns": turns, "collar": 5.0, "der_collar": 0.25})
+    if "sessions" in result:
+        totals = {}
+        for metric in ("cpwer", "tcpwer"):
+            errors = sum(s[metric]["errors"] for s in result["sessions"].values() if metric in s)
+            length = sum(s[metric]["length"] for s in result["sessions"].values() if metric in s)
+            totals[metric] = round(100 * errors / length, 3) if length else None
+        result["totals_pct"] = totals
+        result["normalizer"] = normalizer.version
+        result["tcpwer_collar_s"] = 5.0
+    return result
