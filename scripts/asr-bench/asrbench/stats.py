@@ -1,8 +1,9 @@
 """Paired cluster bootstrap, Holm correction, and the adoption gate.
 
 A comparison resamples whole clusters (meetings, recordings, speakers) with replacement, so clips that share a
-room or a voice never count as independent evidence. Both engines are scored on the same clusters in every draw
-(paired). Verdicts:
+room or a voice never count as independent evidence. Both engines are scored on the same clips in every draw
+(paired): only clips both runs were eligible for (neither excluded its reference as self-produced) and that have
+reference words. Silence (no reference words) is judged by the non-speech checks, not here. Verdicts:
 - "too small to rank": fewer independent clusters than `min_clusters` (default 20);
 - "tie": the 95% interval of the difference includes 0 (or, with several challengers, the Holm-adjusted p >= 0.05);
 - "better" / "worse": the challenger's WER is lower / higher, interval excluding 0.
@@ -14,19 +15,63 @@ DRAWS = 10_000
 SEED = 20261214
 MIN_CLUSTERS = 20
 ALPHA = 0.05
+# A comparison claims a verdict "under both normalizers" only when both were scored, with the same versions.
+REQUIRED_NORMALIZERS = ("keyboard-bench", "whisper-en")
 
 
-def cluster_counts(scores, norm, provenance):
-    """{cluster: [errors, words]} for one engine's scores.json, one normalizer and one provenance group."""
+class ComparisonError(ValueError):
+    pass
+
+
+def cluster_counts(scores, norm, provenance, clip_ids=None):
+    """{cluster: [errors, words]} for one engine's scores.json, one normalizer and one provenance group, over clips
+    with reference words (optionally only `clip_ids`)."""
     out = {}
-    for clip in scores["clips"].values():
+    for clip_id, clip in scores["clips"].items():
         if clip["status"] == "excluded" or clip["provenance"] != provenance:
             continue
+        if clip_ids is not None and clip_id not in clip_ids:
+            continue
         words, s, d, i = clip["counts"][norm]
+        if not words:
+            continue
         entry = out.setdefault(clip["cluster"], [0, 0])
         entry[0] += s + d + i
         entry[1] += words
     return out
+
+
+def shared_clips(a, b, provenance):
+    """Clip ids both runs scored (not excluded) in `provenance`: the only clips a paired comparison may use."""
+    def eligible(scores):
+        return {cid for cid, clip in scores["clips"].items()
+                if clip["status"] != "excluded" and clip["provenance"] == provenance}
+    return eligible(a) & eligible(b)
+
+
+def paired_counts(a, b, norm, provenance):
+    """(a's, b's) cluster counts over their shared eligible clips, so a clip one engine was excluded from (its
+    family made the reference) can't move the comparison."""
+    shared = shared_clips(a, b, provenance)
+    return cluster_counts(a, norm, provenance, shared), cluster_counts(b, norm, provenance, shared)
+
+
+def check_normalizers(score_sets):
+    """Raises unless every scores.json has both required normalizers, with identical versions across them."""
+    versions = None
+    for scores in score_sets:
+        have = scores.get("normalizers") or {}
+        missing = [n for n in REQUIRED_NORMALIZERS if n not in have]
+        if missing:
+            raise ComparisonError(f"a run was scored without {', '.join(missing)}; re-score it under both "
+                                  f"{' and '.join(REQUIRED_NORMALIZERS)} before comparing")
+        current = {n: have[n] for n in REQUIRED_NORMALIZERS}
+        if versions is None:
+            versions = current
+        elif current != versions:
+            raise ComparisonError(f"runs were scored with different normalizer versions ({versions} vs {current}); "
+                                  "re-score them with the same bench before comparing")
+    return versions
 
 
 def _wer(pairs, metric):
@@ -40,9 +85,9 @@ def _wer(pairs, metric):
 def paired_bootstrap(incumbent, challenger, metric="corpus", draws=DRAWS, seed=SEED, min_clusters=MIN_CLUSTERS):
     """Challenger minus incumbent WER (percentage points; negative = challenger better) with a 95% interval.
 
-    `incumbent`/`challenger`: {cluster: [errors, words]}. Only clusters both engines were scored on are used, with
-    the incumbent's word counts (identical references give identical counts)."""
-    clusters = sorted(set(incumbent) & set(challenger))
+    `incumbent`/`challenger`: {cluster: [errors, words]}. Only clusters both engines were scored on and that have
+    reference words are used (and counted toward `min_clusters`)."""
+    clusters = sorted(c for c in set(incumbent) & set(challenger) if incumbent[c][1] and challenger[c][1])
     pairs_a = [incumbent[c] for c in clusters]
     pairs_b = [challenger[c] for c in clusters]
     base_a, base_b = _wer(pairs_a, metric), _wer(pairs_b, metric)
@@ -96,10 +141,10 @@ def holm(p_values):
     return adjusted
 
 
-def compare_many(incumbent, challengers, metric="corpus", draws=DRAWS, seed=SEED, min_clusters=MIN_CLUSTERS):
-    """Several challengers against one incumbent: each paired bootstrap, then Holm across them."""
-    results = {name: paired_bootstrap(incumbent, counts, metric, draws, seed, min_clusters)
-               for name, counts in challengers.items()}
+def compare_many(pairs, metric="corpus", draws=DRAWS, seed=SEED, min_clusters=MIN_CLUSTERS):
+    """Several challengers against one incumbent, `pairs` = {name: (incumbent counts, challenger counts)} (each pair
+    over its own shared clips): each paired bootstrap, then Holm across them."""
+    results = {name: paired_bootstrap(inc, chal, metric, draws, seed, min_clusters) for name, (inc, chal) in pairs.items()}
     ranked = [name for name, r in results.items() if r.get("p_value") is not None]
     for name, adjusted in zip(ranked, holm([results[n]["p_value"] for n in ranked])):
         results[name]["holm_p"] = round(adjusted, 5)
@@ -108,8 +153,12 @@ def compare_many(incumbent, challengers, metric="corpus", draws=DRAWS, seed=SEED
 
 
 def combine_normalizers(per_norm):
-    """A win (or loss) must hold under every normalizer; anything else is a tie, or "mixed" if they disagree."""
-    verdicts = {r["verdict"] for r in per_norm.values()}
+    """A win (or loss) must hold under both required normalizers; anything else is a tie, or "mixed" if they
+    disagree. Raises if either normalizer is missing."""
+    missing = [n for n in REQUIRED_NORMALIZERS if n not in per_norm]
+    if missing:
+        raise ComparisonError(f"no verdict under both normalizers without {', '.join(missing)}")
+    verdicts = {per_norm[n]["verdict"] for n in REQUIRED_NORMALIZERS}
     if "too small to rank" in verdicts:
         return "too small to rank"
     if len(verdicts) == 1:

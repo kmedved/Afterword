@@ -64,18 +64,68 @@ class HolmTests(unittest.TestCase):
     def test_compare_many_applies_holm(self):
         inc = clusters(30, 10, jitter=3)
         slight = {k: [v[0] - 1 if i % 2 else v[0], v[1]] for i, (k, v) in enumerate(inc.items())}
-        results = stats.compare_many(inc, {"a": slight, "b": slight, "c": slight}, draws=2000)
+        results = stats.compare_many({"a": (inc, slight), "b": (inc, slight), "c": (inc, slight)}, draws=2000)
         for r in results.values():
             self.assertGreaterEqual(r["holm_p"], r["p_value"])
 
 
 class CombinedVerdictTests(unittest.TestCase):
     def test_a_win_must_hold_under_both_normalizers(self):
-        self.assertEqual(stats.combine_normalizers({"kb": {"verdict": "better"}, "wh": {"verdict": "better"}}), "better")
-        self.assertEqual(stats.combine_normalizers({"kb": {"verdict": "better"}, "wh": {"verdict": "tie"}}), "tie")
-        self.assertEqual(stats.combine_normalizers({"kb": {"verdict": "better"}, "wh": {"verdict": "worse"}}), "mixed")
-        self.assertEqual(stats.combine_normalizers({"kb": {"verdict": "better"}, "wh": {"verdict": "too small to rank"}}),
-                         "too small to rank")
+        def both(kb, wh):
+            return stats.combine_normalizers({"keyboard-bench": {"verdict": kb}, "whisper-en": {"verdict": wh}})
+        self.assertEqual(both("better", "better"), "better")
+        self.assertEqual(both("better", "tie"), "tie")
+        self.assertEqual(both("better", "worse"), "mixed")
+        self.assertEqual(both("better", "too small to rank"), "too small to rank")
+
+    def test_one_normalizer_is_an_error_not_a_verdict(self):
+        # Fix 3: no "under both" claim (or KeyError) from a single-normalizer result.
+        with self.assertRaisesRegex(stats.ComparisonError, "whisper-en"):
+            stats.combine_normalizers({"keyboard-bench": {"verdict": "better"}})
+
+
+def scores(clips, versions=None):
+    """A minimal scores.json: clips = {id: (cluster, words, errors, status)}."""
+    return {"normalizers": versions or {"keyboard-bench": "kb/1", "whisper-en": "wh/1"},
+            "clips": {cid: {"cluster": cl, "provenance": "silver", "status": status, "stratum": "s",
+                            "counts": {"keyboard-bench": [words, errors, 0, 0], "whisper-en": [words, errors, 0, 0]}}
+                      for cid, (cl, words, errors, status) in clips.items()}}
+
+
+class PairingTests(unittest.TestCase):
+    def test_pairs_only_on_clips_both_engines_were_eligible_for(self):
+        # Fix 2: the challenger was excluded from clip x (its family made the reference). The incumbent did badly
+        # there; pairing after aggregation would credit the challenger with a cluster it was never scored on.
+        inc = scores({"x": ("k1", 100, 90, "ok"), "y": ("k1", 100, 10, "ok"), "z": ("k2", 100, 10, "ok")})
+        chal = scores({"x": ("k1", 100, 0, "excluded"), "y": ("k1", 100, 10, "ok"), "z": ("k2", 100, 10, "ok")})
+        self.assertEqual(stats.shared_clips(inc, chal, "silver"), {"y", "z"})
+        a, b = stats.paired_counts(inc, chal, "keyboard-bench", "silver")
+        self.assertEqual(a, {"k1": [10, 100], "k2": [10, 100]})
+        self.assertEqual(a, b)
+        self.assertEqual(stats.cluster_counts(inc, "keyboard-bench", "silver")["k1"], [100, 200])
+
+    def test_silent_clusters_count_neither_toward_rank_size_nor_wer(self):
+        # Fix 5: 19 speech clusters plus 5 silence clusters is still too small to rank (min 20).
+        speech = {f"s{i}": (f"k{i}", 100, 10, "ok") for i in range(19)}
+        silence = {f"q{i}": (f"quiet{i}", 0, 0, "ok") for i in range(5)}
+        a = scores({**speech, **silence})
+        inc, chal = stats.paired_counts(a, a, "whisper-en", "silver")
+        self.assertEqual(len(inc), 19)
+        self.assertEqual(stats.paired_bootstrap(inc, chal, draws=100)["verdict"], "too small to rank")
+        with_empty = dict(inc, quiet=[0, 0])
+        result = stats.paired_bootstrap(with_empty, dict(chal, quiet=[3, 0]), "cluster", draws=100, min_clusters=19)
+        self.assertEqual((result["clusters"], result["challenger_wer"]), (19, 10.0))
+
+
+class NormalizerCheckTests(unittest.TestCase):
+    def test_both_normalizers_with_identical_versions_are_required(self):
+        # Fix 3.
+        good = {"keyboard-bench": "kb/1", "whisper-en": "wh/1"}
+        self.assertEqual(stats.check_normalizers([{"normalizers": good}, {"normalizers": dict(good)}]), good)
+        with self.assertRaisesRegex(stats.ComparisonError, "without whisper-en"):
+            stats.check_normalizers([{"normalizers": good}, {"normalizers": {"keyboard-bench": "kb/1"}}])
+        with self.assertRaisesRegex(stats.ComparisonError, "different normalizer versions"):
+            stats.check_normalizers([{"normalizers": good}, {"normalizers": dict(good, **{"whisper-en": "wh/2"})}])
 
 
 class GateTests(unittest.TestCase):

@@ -17,10 +17,12 @@
     ref_sha256      SHA-256 of canonical JSON of {ref_text, segments, ref_provenance, ref_produced_by}
 
 `suite_sha256` is SHA-256 over the sorted lines "id<TAB>audio_sha256<TAB>ref_sha256<LF>": it changes when any
-clip's audio, reference or provenance changes, and only then.
+clip's audio, reference or provenance changes, and only then. `corpus_sha256` covers every field of every row
+(clusters and strata too), so anything that pairs or groups clips keys on it as well.
 """
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -54,7 +56,39 @@ def selection_sha256(ids):
     return sha256_text("".join(f"{clip_id}\n" for clip_id in sorted(ids)))
 
 
-def validate_rows(rows, suite_dir=None, verify_audio=False):
+def corpus_sha256(rows):
+    """SHA-256 of every row's canonical JSON, rows sorted by id."""
+    return sha256_text("".join(canonical_json(row) + "\n" for row in sorted(rows, key=lambda row: row["id"])))
+
+
+class AudioHashCache:
+    """SHA-256 of audio files, cached by (real path, size, mtime): verifying a suite rehashes only changed files."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        try:
+            self.entries = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            self.entries = {}
+        self.dirty = False
+
+    def sha256(self, file):
+        real = os.path.realpath(file)
+        stat = os.stat(real)
+        key = f"{real}|{stat.st_size}|{stat.st_mtime_ns}"
+        if key not in self.entries:
+            self.entries[key] = sha256_file(real)
+            self.dirty = True
+        return self.entries[key]
+
+    def save(self):
+        if self.dirty:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(self.path, json.dumps(self.entries, sort_keys=True))
+            self.dirty = False
+
+
+def validate_rows(rows, suite_dir=None, verify_audio=False, hash_cache=None):
     problems = []
     seen = set()
     for number, row in enumerate(rows, 1):
@@ -91,7 +125,7 @@ def validate_rows(rows, suite_dir=None, verify_audio=False):
             path = Path(suite_dir) / audio
             if not path.is_file():
                 problems.append(f"{where}: missing audio {path}")
-            elif sha256_file(path) != row["audio_sha256"]:
+            elif (hash_cache.sha256(path) if hash_cache else sha256_file(path)) != row["audio_sha256"]:
                 problems.append(f"{where}: audio_sha256 does not match {path}")
     return problems
 
@@ -116,6 +150,7 @@ class Suite:
         self.rows = rows
         self.by_id = {row["id"]: row for row in rows}
         self.sha256 = suite_sha256(rows)
+        self.corpus_sha256 = corpus_sha256(rows)
 
     @property
     def suite_id(self):
@@ -125,12 +160,16 @@ class Suite:
         return self.folder / row["audio"]
 
     @classmethod
-    def load(cls, folder, verify_audio=False):
+    def load(cls, folder, verify_audio=False, hash_cache=None):
         folder = Path(folder)
         meta = json.loads((folder / "suite.json").read_text(encoding="utf-8"))
         rows = read_jsonl(folder / "corpus.jsonl")
-        problems = validate_meta(meta) + validate_rows(rows, folder, verify_audio)
-        if not problems and meta.get("suite_sha256") not in (None, suite_sha256(rows)):
+        problems = validate_meta(meta) + validate_rows(rows, folder, verify_audio, hash_cache)
+        if hash_cache:
+            hash_cache.save()
+        if not meta.get("suite_sha256"):
+            problems.append("suite.json: missing suite_sha256 (write suites with write_suite)")
+        elif not problems and meta["suite_sha256"] != suite_sha256(rows):
             problems.append("suite.json: suite_sha256 does not match corpus.jsonl")
         if problems:
             raise SuiteError(f"{folder}: " + "; ".join(problems[:20]) + (" ..." if len(problems) > 20 else ""))

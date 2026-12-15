@@ -140,8 +140,8 @@ def main():
         for prov in scores[incumbent]["groups"]:
             per_norm = {}
             for norm in normalizers:
-                per_norm[norm] = stats.compare_many(stats.cluster_counts(scores[incumbent], norm, prov),
-                                                    {c: stats.cluster_counts(scores[c], norm, prov) for c in challengers})
+                per_norm[norm] = stats.compare_many(
+                    {c: stats.paired_counts(scores[incumbent], scores[c], norm, prov) for c in challengers})
             verdicts[prov] = {}
             for c in challengers:
                 combined = stats.combine_normalizers({n: per_norm[n][c] for n in normalizers})

@@ -75,6 +75,35 @@ class SuiteValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(S.SuiteError, "suite_sha256 does not match"):
                 S.Suite.load(folder)
 
+    def test_load_requires_suite_sha256_and_verifies_audio_through_the_cache(self):
+        # Fix 11: no suite hash, no run; tampered audio is caught on load even with a warm hash cache.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "suite-v1"
+            (folder / "audio").mkdir(parents=True)
+            (folder / "audio/a.aac").write_bytes(b"one")
+            meta = {"suite_id": "t", "version": 1, "created": "now", "license": "CC BY 4.0", "sources": [],
+                    "privacy_tier": "public", "encoder": {}, "normalizers": []}
+            S.write_suite(folder, meta, [dict(row("a", "x"), audio_sha256=sha256_bytes(b"one"))])
+            cache = S.AudioHashCache(Path(tmp) / "cache/audio-sha256.json")
+            S.Suite.load(folder, verify_audio=True, hash_cache=cache)
+            self.assertEqual(len(json.loads((Path(tmp) / "cache/audio-sha256.json").read_text())), 1)
+            (folder / "audio/a.aac").write_bytes(b"tampered")
+            with self.assertRaisesRegex(S.SuiteError, "audio_sha256 does not match"):
+                S.Suite.load(folder, verify_audio=True, hash_cache=S.AudioHashCache(Path(tmp) / "cache/audio-sha256.json"))
+            data = json.loads((folder / "suite.json").read_text())
+            del data["suite_sha256"]
+            (folder / "suite.json").write_text(json.dumps(data))
+            with self.assertRaisesRegex(S.SuiteError, "missing suite_sha256"):
+                S.Suite.load(folder)
+
+    def test_corpus_hash_tracks_clusters_the_suite_hash_ignores(self):
+        # Fix 11: moving a clip to another cluster changes pairing, so the corpus hash (in the cache key) changes.
+        rows = [row("a", "x"), row("b", "y", cluster="c2")]
+        moved = [rows[0], dict(rows[1], cluster_id="c1")]
+        self.assertEqual(S.suite_sha256(rows), S.suite_sha256(moved))
+        self.assertNotEqual(S.corpus_sha256(rows), S.corpus_sha256(moved))
+        self.assertEqual(S.corpus_sha256(rows), S.corpus_sha256(list(reversed(rows))))
+
     def test_meta_requires_known_privacy_tier(self):
         with self.assertRaises(S.SuiteError):
             S.write_suite(tempfile.mkdtemp(), {"suite_id": "t", "version": 1, "created": "", "license": "", "sources": [],

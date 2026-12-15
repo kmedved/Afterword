@@ -1,7 +1,9 @@
 """The append-only run ledger: Bench/runs/<UTC>_<run_id>/{run.json, rows.jsonl, scores.json, app.log}.
 
 A run directory is created exclusively and its files with O_EXCL, so nothing is ever overwritten; `run.json` is
-written last, so a directory without it is an interrupted run and is ignored. Files are made read-only.
+written last, to a temporary name then renamed, so a directory without it is an interrupted run and is ignored
+(as is a run.json that can't be read, with a warning). Files are made read-only. The ledger may not live inside
+a git checkout, so results can't be committed by accident.
 
 `run.json` records what was measured and under which conditions. Its timing is trusted (`timing_valid`) only if,
 before and after the run, the GPU was at most 10% busy, the thermal state was nominal, the Mac was on AC power,
@@ -15,6 +17,7 @@ import re
 import secrets
 import statistics
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -90,9 +93,10 @@ def git_state(repo):
     return {"git_sha": sha, "git_dirty": dirty}
 
 
-def timing_problems(pre, post, app_meta):
-    """Reasons a run's timing can't be trusted (empty when it can)."""
-    problems = []
+def timing_problems(pre, post, app_meta, failed_clips=0):
+    """Reasons a run's timing can't be trusted (empty when it can). A run with failed clips timed a different
+    workload than a complete one, so it isn't timing-valid either."""
+    problems = [f"{failed_clips} clips failed"] if failed_clips else []
     for label, snap in (("pre", pre), ("post", post)):
         if snap is None:
             problems.append(f"no {label}-run snapshot")
@@ -118,11 +122,32 @@ def idle_problems(pre):
 
 
 def accuracy_cache_key(engine_id, variant, weights_sha256, suite_sha256, selection_sha256, normalizer_versions,
-                       bench_path, denoise, diarize):
+                       bench_path, denoise, diarize, corpus_sha256=None):
+    """`denoise`/`diarize` are None when off, else the stage's identity (settings and model folder SHA-256);
+    `corpus_sha256` covers clusters and strata, which the suite hash doesn't."""
     return sha256_text(canonical_json({
         "engine_id": engine_id, "variant": variant, "weights_sha256": weights_sha256, "suite_sha256": suite_sha256,
-        "selection_sha256": selection_sha256, "normalizers": sorted(normalizer_versions), "bench_path": bench_path,
-        "denoise": denoise, "diarize": diarize}))
+        "corpus_sha256": corpus_sha256, "selection_sha256": selection_sha256,
+        "normalizers": sorted(normalizer_versions), "bench_path": bench_path, "denoise": denoise, "diarize": diarize}))
+
+
+PTT_MAX_CLIP_S = 30.0
+
+
+def is_ptt_latency_run(run):
+    """Push-to-talk timing comes only from timing-valid latency runs on the dictation path over clips of at most
+    30 s (a recording-path or `auto` run, or longer clips, time something else)."""
+    return (run.get("mode") == "latency" and bool(run.get("timing_valid")) and run.get("bench_path") == "dictation"
+            and run.get("max_clip_s") is not None and run["max_clip_s"] <= PTT_MAX_CLIP_S)
+
+
+def inside_git_checkout(path):
+    """Whether `path` (existing or not) is inside a git work tree."""
+    current = Path(os.path.abspath(path))
+    for folder in (current, *current.parents):
+        if (folder / ".git").exists():
+            return True
+    return False
 
 
 def utc_now():
@@ -145,10 +170,17 @@ def list_runs(ledger):
         return out
     for folder in sorted(root.iterdir()):
         meta = folder / "run.json"
-        if meta.exists():
+        if not meta.exists():
+            continue
+        try:
             run = json.loads(meta.read_text())
-            run["_dir"] = str(folder)
-            out.append(run)
+            if not isinstance(run, dict) or "run_id" not in run:
+                raise ValueError("not a run record")
+        except (OSError, ValueError) as error:
+            print(f"warning: skipping {folder.name}: unreadable run.json ({error})", file=sys.stderr)
+            continue
+        run["_dir"] = str(folder)
+        out.append(run)
     return out
 
 
@@ -161,7 +193,10 @@ def find_cached(ledger, key):
 
 
 def write_run(ledger, run, rows, scores, app_log=""):
-    """Writes one run into a new directory; refuses if it exists. Returns the directory."""
+    """Writes one run into a new directory; refuses if it exists or the ledger is inside a git checkout. Returns
+    the directory."""
+    if inside_git_checkout(ledger):
+        raise ValueError(f"refusing to write bench results inside a git checkout ({ledger})")
     created = run["created"].replace(":", "").replace("-", "")
     folder = runs_dir(ledger) / f"{created}_{run['run_id']}"
     folder.parent.mkdir(parents=True, exist_ok=True)
@@ -170,9 +205,16 @@ def write_run(ledger, run, rows, scores, app_log=""):
     with open(folder / "app.log", "x", encoding="utf-8") as handle:
         handle.write(app_log)
     write_json_new(folder / "scores.json", scores)
-    write_json_new(folder / "run.json", run)
-    for name in ("rows.jsonl", "app.log", "scores.json", "run.json"):
+    for name in ("rows.jsonl", "app.log", "scores.json"):
         os.chmod(folder / name, 0o444)
+    # run.json marks the run complete, so it appears whole or not at all.
+    temporary = folder / ".run.json.tmp"
+    with open(temporary, "x", encoding="utf-8") as handle:
+        handle.write(json.dumps(run, indent=2, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(temporary, 0o444)
+    os.rename(temporary, folder / "run.json")
     return folder
 
 

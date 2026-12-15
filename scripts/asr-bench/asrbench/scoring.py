@@ -9,9 +9,13 @@ Rules (docs/ASR_BENCH.md):
 - A clip whose reference was produced by the engine's own model family (`ref_produced_by`) is excluded from that
   engine's numbers, and listed with the reason.
 - Per provenance: S/D/I, corpus WER, mean per-cluster WER (the primary number for meetings), per-stratum tables.
+  Clips with no reference words (silence) are left out of WER and cluster counts; they are judged by the
+  non-speech check instead.
 - Non-WER checks, under the keyboard-bench normalizer: words inserted per minute of non-speech (silence clips, and
   reference gaps when both sides have timing), repetition loops, long dropouts (long runs of deleted reference
-  words), and MeetEval cpWER/tcpWER/DER when the run has speaker output.
+  words), and MeetEval cpWER/tcpWER/DER per provenance group when the run has speaker output (a failed meeting
+  is scored as an empty transcript, i.e. every word deleted).
+- Latency runs with a failed clip report no p50/p95: their workload is incomplete.
 """
 
 import json
@@ -69,14 +73,16 @@ def _tally(entries):
 
 
 def aggregate(clips, ids, norm):
-    """Corpus WER, S/D/I and mean per-cluster WER over `ids` (already filtered to one provenance)."""
-    entries = [clips[i]["counts"][norm] for i in ids]
-    out = _tally(entries)
+    """Corpus WER, S/D/I and mean per-cluster WER over `ids` (already filtered to one provenance). Clips without
+    reference words don't enter WER or the cluster count (`clips_without_reference_words` counts them)."""
+    speech = [i for i in ids if clips[i]["counts"][norm][0]]
+    out = _tally([clips[i]["counts"][norm] for i in speech])
     clusters = {}
-    for clip_id in ids:
+    for clip_id in speech:
         clusters.setdefault(clips[clip_id]["cluster"], []).append(clips[clip_id]["counts"][norm])
-    rates = [100 * sum(e[1] + e[2] + e[3] for e in v) / sum(e[0] for e in v) for v in clusters.values() if sum(e[0] for e in v)]
+    rates = [100 * sum(e[1] + e[2] + e[3] for e in v) / sum(e[0] for e in v) for v in clusters.values()]
     out["clips"] = len(ids)
+    out["clips_without_reference_words"] = len(ids) - len(speech)
     out["failed_clips"] = sum(clips[i]["status"] == "failed" for i in ids)
     out["clusters"] = len(clusters)
     out["mean_cluster_wer"] = round(sum(rates) / len(rates), 3) if rates else None
@@ -229,7 +235,7 @@ def score_run(suite, rows, normalizers, selection=None, engine_family=None, late
             groups[provenance][name] = {"overall": aggregate(clips, ids, name), "strata": strata}
 
     out = {
-        "schema": SCHEMA, "suite_id": suite.suite_id, "suite_sha256": suite.sha256,
+        "schema": SCHEMA, "suite_id": suite.suite_id, "suite_sha256": suite.sha256, "corpus_sha256": suite.corpus_sha256,
         "selection_sha256": selection_sha256(selection), "clips_selected": len(selection),
         "engine_family": engine_family, "model_family": model_family,
         "normalizers": {name: n.version for name, n in normalizers.items()},
@@ -238,10 +244,13 @@ def score_run(suite, rows, normalizers, selection=None, engine_family=None, late
         if excluded else None,
         "timing": timing_summary([by_id[i] for i in ok_ids], latency=latency),
     }
+    if latency and failures and out["timing"]:
+        # A latency number from a workload with holes isn't comparable with a complete one.
+        out["timing"].update(p50_ms=None, p95_ms=None, incomplete=f"{len(failures)} clips failed")
     if normalized_kb:
         out.update(_behavior_checks(suite, selection, clips, by_id, ok_ids, normalized_kb, primary_ops))
     if meeteval and KEYBOARD in normalizers:
-        out["meeteval"] = _meeteval(suite, ok_ids, by_id, normalizers[KEYBOARD], meeteval_runner)
+        out["meeteval"] = _meeteval(suite, selection, clips, by_id, normalizers[KEYBOARD], meeteval_runner)
     return out
 
 
@@ -288,35 +297,52 @@ def _behavior_checks(suite, selection, clips, by_id, ok_ids, normalized, ops):
     }
 
 
-def _meeteval(suite, ok_ids, by_id, normalizer, runner):
-    ref, hyp, turns = [], [], []
-    for clip_id in ok_ids:
+def _meeteval(suite, selection, clips, by_id, normalizer, runner):
+    """cpWER/tcpWER/DER per provenance group (never pooled across groups). Runs only when the run has speaker
+    output; then every selected meeting with timed reference segments counts, and a failed one is scored as an
+    empty transcript (all words deleted)."""
+    if not any(any(seg.get("spk") for seg in (by_id[i].get("segments") or []))
+               for i in selection if clips[i]["status"] == "ok"):
+        return {"status": "no speaker output in this run (run with --diarize on the recording path)"}
+    groups = {}
+    for clip_id in selection:
         clip = suite.by_id[clip_id]
-        row = by_id[clip_id]
-        segments = row.get("segments") or []
-        if not clip.get("segments") or not segments or not any(s.get("spk") for s in segments):
+        status = clips[clip_id]["status"]
+        if status == "excluded" or not clip.get("segments"):
             continue
+        payload = groups.setdefault(clip["ref_provenance"], {"ref": [], "hyp": [], "turns": [], "failed": []})
         ref_words = normalizer.normalize_many([s["text"] for s in clip["segments"]])
         for seg, words in zip(clip["segments"], ref_words):
-            ref.append({"session_id": clip_id, "speaker": seg["speaker"], "start_time": seg["start"],
-                        "end_time": seg["end"], "words": " ".join(words)})
+            payload["ref"].append({"session_id": clip_id, "speaker": seg["speaker"], "start_time": seg["start"],
+                                   "end_time": seg["end"], "words": " ".join(words)})
+        segments = (by_id[clip_id].get("segments") or []) if status == "ok" else []
+        if not segments:
+            # MeetEval needs every session in the hypothesis; an empty one deletes every reference word.
+            payload["hyp"].append({"session_id": clip_id, "speaker": "none", "start_time": 0.0, "end_time": 0.0, "words": ""})
+            if status != "ok":
+                payload["failed"].append(clip_id)
+            continue
         hyp_words = normalizer.normalize_many([s["text"] for s in segments])
         for seg, words in zip(segments, hyp_words):
-            hyp.append({"session_id": clip_id, "speaker": seg.get("spk") or "unknown", "start_time": seg["s"] / 1000,
-                        "end_time": seg["e"] / 1000, "words": " ".join(words)})
-        for turn in row.get("turns") or []:
-            turns.append({"session_id": clip_id, "speaker": turn["spk"], "start_time": turn["s"] / 1000,
-                          "end_time": turn["e"] / 1000, "words": ""})
-    if not hyp:
-        return {"status": "no speaker output in this run (run with --diarize on the recording path)"}
-    result = runner({"ref": ref, "hyp": hyp, "turns": turns, "collar": 5.0, "der_collar": 0.25})
-    if "sessions" in result:
-        totals = {}
-        for metric in ("cpwer", "tcpwer"):
-            errors = sum(s[metric]["errors"] for s in result["sessions"].values() if metric in s)
-            length = sum(s[metric]["length"] for s in result["sessions"].values() if metric in s)
-            totals[metric] = round(100 * errors / length, 3) if length else None
-        result["totals_pct"] = totals
-        result["normalizer"] = normalizer.version
-        result["tcpwer_collar_s"] = 5.0
-    return result
+            payload["hyp"].append({"session_id": clip_id, "speaker": seg.get("spk") or "unknown",
+                                   "start_time": seg["s"] / 1000, "end_time": seg["e"] / 1000, "words": " ".join(words)})
+        for turn in by_id[clip_id].get("turns") or []:
+            payload["turns"].append({"session_id": clip_id, "speaker": turn["spk"], "start_time": turn["s"] / 1000,
+                                     "end_time": turn["e"] / 1000, "words": ""})
+    if not groups:
+        return {"status": "no selected clip has timed speaker references"}
+    out = {"normalizer": normalizer.version, "tcpwer_collar_s": 5.0, "groups": {}}
+    for provenance, payload in sorted(groups.items()):
+        result = runner({"ref": payload["ref"], "hyp": payload["hyp"], "turns": payload["turns"], "collar": 5.0,
+                         "der_collar": 0.25})
+        if "sessions" in result:
+            totals = {}
+            for metric in ("cpwer", "tcpwer"):
+                errors = sum(s[metric]["errors"] for s in result["sessions"].values() if metric in s)
+                length = sum(s[metric]["length"] for s in result["sessions"].values() if metric in s)
+                totals[metric] = round(100 * errors / length, 3) if length else None
+            result["totals_pct"] = totals
+        result["failed_sessions"] = payload["failed"]
+        out["groups"][provenance] = result
+        out.setdefault("meeteval", result.get("meeteval"))
+    return out

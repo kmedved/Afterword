@@ -11,9 +11,15 @@ builds; see docs/ASR_BENCH.md). SUITE is a suite folder or id (~/Library/Caches/
 anything `--bench-engine` takes: catalog preset IDs (fluid-speech-pro, cohere-2.0, large-v3-v20240930_turbo,
 parakeet:parakeet-tdt-v3, ...), apple-speech, or the shorthands cohere-nano / cohere-2b / parakeet.
 
-Accuracy runs are cached by (engine, variant, weights SHA-256, suite SHA-256, clip selection, normalizer versions,
-bench path, denoise, diarize): an unchanged combination is reported from the ledger instead of re-run (--force
-re-runs; do that after changing engine code, which the key can't see). Latency runs are never cached.
+Accuracy runs are cached by (engine, variant, weights SHA-256, suite and corpus SHA-256, clip selection,
+normalizer versions, bench path, and the LocalVQE / speaker-identification settings and model SHA-256): an
+unchanged combination is reported from the ledger instead of re-run (--force re-runs; do that after changing
+engine code, which the key can't see). Latency runs are never cached.
+
+The default bench path is recording for meeting and long-form suites; otherwise dictation for latency runs (push-
+to-talk timing comes only from the dictation path on clips of at most 30 s) and auto for accuracy runs. --denoise
+and --diarize need the recording path. The suite's audio is checked against its SHA-256s before every run (a
+size/mtime cache keeps that quick), and the ledger may not be inside a git checkout.
 """
 
 import argparse
@@ -27,17 +33,40 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from asrbench import ledger, scoring, textnorm  # noqa: E402
-from asrbench.suite import Suite, selection_sha256  # noqa: E402
+from asrbench.suite import AudioHashCache, Suite, selection_sha256  # noqa: E402
 from asrbench.util import CACHE, LEDGER, REPO, SUITES, read_jsonl, sha256_file, sha256_text  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 
 
-def resolve_suite(name):
+def resolve_suite(name, verify_audio=False):
     for candidate in (Path(name), SUITES / name, SUITES / f"{name}-v1"):
         if (candidate / "suite.json").exists():
-            return Suite.load(candidate)
+            cache = AudioHashCache(CACHE / "cache" / "audio-sha256.json") if verify_audio else None
+            return Suite.load(candidate, verify_audio=verify_audio, hash_cache=cache)
     raise SystemExit(f"no suite at {name} (looked in {SUITES})")
+
+
+def default_bench_path(suite, mode):
+    if suite.meta.get("kind") in ("meeting", "long-form"):
+        return "recording"
+    return "dictation" if mode == "latency" else "auto"
+
+
+def check_options(bench_path, denoise, diarize, ledger_path):
+    """Refuses combinations that would record something that didn't happen, or results inside the repo."""
+    if (denoise or diarize) and bench_path != "recording":
+        raise SystemExit("--denoise and --diarize run only on the recording path (--bench-path recording)")
+    if ledger.inside_git_checkout(ledger_path):
+        raise SystemExit(f"--ledger {ledger_path} is inside a git checkout; bench results must stay out of the repo")
+
+
+def stage_identity(described, stage, hasher):
+    """None when the stage is off, else its settings plus the SHA-256 of its model folder."""
+    info = described.get(stage)
+    if not info:
+        return None
+    return dict(info, model_sha256=hasher.digest(info.get("model_dir")))
 
 
 def select(suite, limit_clusters=None, clip_ids=None):
@@ -69,9 +98,9 @@ def app_command(args, engine, manifest, out, bench_path):
     return cmd
 
 
-def describe(args, engine, scratch):
+def describe(args, engine, scratch, bench_path):
     out = Path(scratch) / f"describe-{engine.replace(':', '_')}.json"
-    cmd = app_command(args, engine, "/dev/null", out, "auto") + ["--bench-describe"]
+    cmd = app_command(args, engine, "/dev/null", out, bench_path) + ["--bench-describe"]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if not out.exists():
         raise RuntimeError(f"{engine}: {proc.stdout.strip()[-500:]}")
@@ -85,7 +114,8 @@ def summarize(run, scores):
         parts = []
         for norm, block in group.items():
             o = block["overall"]
-            parts.append(f"{norm}: WER {o['wer']}% (S {o['S']} D {o['D']} I {o['I']}), mean-cluster {o['mean_cluster_wer']}%")
+            parts.append(f"{norm}: corpus WER {o['wer']}% (S {o['S']} D {o['D']} I {o['I']}), "
+                         f"mean per-cluster {o['mean_cluster_wer']}%")
         lines.append(f"  [{provenance}] " + "; ".join(parts))
     if scores["failures"]:
         lines.append(f"  failed clips ({len(scores['failures'])}, counted as all deletions): "
@@ -121,10 +151,12 @@ def main():
     args = parser.parse_args()
     args.repeats = args.repeats or (11 if args.mode == "latency" else 1)
 
-    suite = resolve_suite(args.suite)
+    suite = resolve_suite(args.suite, verify_audio=True)
     selection = select(suite, args.limit_clusters, args.clip_ids.split(",") if args.clip_ids else None)
     selection_hash = selection_sha256(selection)
-    bench_path = args.bench_path or ("recording" if suite.meta.get("kind") in ("meeting", "long-form") else "auto")
+    bench_path = args.bench_path or default_bench_path(suite, args.mode)
+    check_options(bench_path, args.denoise, args.diarize, args.ledger)
+    max_clip_s = max((suite.by_id[i]["dur_s"] for i in selection), default=0.0)
     normalizers = textnorm.load([n for n in args.normalizers.split(",") if n])
     if set(normalizers) != set(textnorm.DEFAULT):
         print(f"note: scoring under {sorted(normalizers)} only; a win needs both {list(textnorm.DEFAULT)}")
@@ -139,7 +171,7 @@ def main():
 
     for engine in args.engine:
         try:
-            described = describe(args, engine, scratch)
+            described = describe(args, engine, scratch, bench_path)
         except RuntimeError as error:
             print(f"SKIP {engine}: {error}")
             status = 1
@@ -150,9 +182,15 @@ def main():
             continue
         weights = hasher.digest(described.get("model_dir")) or (
             f"system:{host['macos_build']}" if described.get("engine_id") == "apple-speech" else None)
+        denoise = stage_identity(described, "denoise", hasher) if args.denoise else None
+        diarize = stage_identity(described, "diarize", hasher) if args.diarize else None
+        if (args.denoise and not denoise) or (args.diarize and not diarize):
+            print(f"SKIP {engine}: this app build doesn't describe its LocalVQE / speaker-identification models")
+            status = 1
+            continue
         key = ledger.accuracy_cache_key(described.get("engine_id"), described.get("variant"), weights, suite.sha256,
                                         selection_hash, [n.version for n in normalizers.values()], bench_path,
-                                        args.denoise, args.diarize)
+                                        denoise, diarize, suite.corpus_sha256)
         if args.mode == "accuracy" and not args.force:
             cached = ledger.find_cached(args.ledger, key)
             if cached:
@@ -176,11 +214,15 @@ def main():
         rows = read_jsonl(rows_path) if rows_path.exists() else []
         meta_path = Path(str(rows_path) + ".meta.json")
         app_meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
-        problems = ledger.timing_problems(pre, post, app_meta)
-        if proc.returncode != 0:
-            problems.append(f"app exited {proc.returncode}")
         scores = scoring.score_run(suite, rows, normalizers, selection, described.get("engine_id"),
                                    latency=args.mode == "latency", meeteval=not args.no_meeteval)
+        problems = ledger.timing_problems(pre, post, app_meta, failed_clips=len(scores["failures"]))
+        if proc.returncode != 0:
+            problems.append(f"app exited {proc.returncode}")
+        # A stage counts as on only if the app says it ran; otherwise the run is never reused from the cache.
+        ran_denoise = denoise if args.denoise and app_meta.get("denoise") else None
+        ran_diarize = diarize if args.diarize and app_meta.get("diarize") else None
+        stages_confirmed = bool(args.denoise) == bool(ran_denoise) and bool(args.diarize) == bool(ran_diarize)
         run = {
             "schema": ledger.SCHEMA, "run_id": ledger.new_run_id(), "created": created, "label": args.label,
             "mode": args.mode, **git, "bench_scripts_sha256": bench_sha,
@@ -191,16 +233,17 @@ def main():
             "canonical_engine": described.get("canonical") or engine,
             "backend": app_meta.get("backend") or described.get("backend"),
             "model_dir": described.get("model_dir"), "weights_sha256": weights,
-            "bench_path": bench_path, "denoise": (app_meta.get("denoise") or True) if args.denoise else None,
-            "diarize": (app_meta.get("diarize") or True) if args.diarize else None, "repeats": args.repeats,
+            "bench_path": bench_path, "denoise": ran_denoise, "diarize": ran_diarize, "repeats": args.repeats,
+            "max_clip_s": max_clip_s,
             "device": host, "environment": {"pre": pre, "post": post},
             "thermal_app": {"pre": app_meta.get("thermal_pre"), "post": app_meta.get("thermal_post")},
             "timing_valid": not problems, "timing_problems": problems,
-            "suite_id": suite.suite_id, "suite_sha256": suite.sha256, "suite_version": suite.meta.get("version"),
+            "suite_id": suite.suite_id, "suite_sha256": suite.sha256, "corpus_sha256": suite.corpus_sha256,
+            "suite_version": suite.meta.get("version"),
             "suite_kind": suite.meta.get("kind"),
             "privacy_tier": suite.meta.get("privacy_tier"), "selection_sha256": selection_hash,
             "clips_selected": len(selection), "normalizers": scores["normalizers"],
-            "accuracy_cache_key": key if args.mode == "accuracy" else None,
+            "accuracy_cache_key": key if args.mode == "accuracy" and stages_confirmed else None,
             "app_exit": proc.returncode, "app_meta": app_meta,
         }
         folder = ledger.write_run(args.ledger, run, rows, scores, proc.stdout + proc.stderr)

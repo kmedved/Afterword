@@ -26,8 +26,10 @@ def report(scores):
     for provenance, group in scores["groups"].items():
         for norm, block in group.items():
             o = block["overall"]
-            lines.append(f"[{provenance}] {norm}: WER {o['wer']}% (S {o['S']} D {o['D']} I {o['I']} / {o['ref_words']} words), "
-                         f"mean-cluster {o['mean_cluster_wer']}% over {o['clusters']} clusters, {o['failed_clips']} failed")
+            lines.append(f"[{provenance}] {norm}: corpus WER {o['wer']}% (S {o['S']} D {o['D']} I {o['I']} / {o['ref_words']} words), "
+                         f"mean per-cluster WER {o['mean_cluster_wer']}% over {o['clusters']} clusters, {o['failed_clips']} failed"
+                         + (f", {o['clips_without_reference_words']} clips without reference words (see non-speech)"
+                            if o.get("clips_without_reference_words") else ""))
             for stratum, s in block["strata"].items():
                 lines.append(f"    {stratum}: WER {s['wer']}% ({s['clips']} clips, {s['failed_clips']} failed)")
     for failure in scores["failures"]:
@@ -44,8 +46,11 @@ def report(scores):
     if dropouts.get("clips"):
         lines.append(f"DROPOUTS: {dropouts['words']} words in runs >= {dropouts['min_words']} across {len(dropouts['clips'])} clips")
     meeteval = scores.get("meeteval") or {}
-    if meeteval.get("totals_pct"):
-        lines.append(f"MeetEval: cpWER {meeteval['totals_pct']['cpwer']}%, tcpWER {meeteval['totals_pct']['tcpwer']}%")
+    for provenance, group in (meeteval.get("groups") or {}).items():
+        totals = group.get("totals_pct") or {}
+        failed = f", {len(group['failed_sessions'])} failed meetings scored as empty" if group.get("failed_sessions") else ""
+        lines.append(f"MeetEval [{provenance}]: cpWER {totals.get('cpwer')}%, tcpWER {totals.get('tcpwer')}%{failed}"
+                     if totals else f"MeetEval [{provenance}]: {group.get('error', 'no result')[:200]}")
     return "\n".join(lines)
 
 

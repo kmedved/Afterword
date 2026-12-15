@@ -115,13 +115,55 @@ class BehaviorCheckTests(unittest.TestCase):
                "turns": [{"spk": "S1", "s": 0, "e": 1000}]}
         s = scoring.score_run(suite([row("a", "hello there general kenobi", segments=segments)]), [hyp], normalizers(),
                               meeteval=True, meeteval_runner=runner)
-        self.assertEqual(s["meeteval"]["totals_pct"], {"cpwer": 25.0, "tcpwer": 50.0})
+        group = s["meeteval"]["groups"]["human-checked"]
+        self.assertEqual((group["totals_pct"], group["failed_sessions"]), ({"cpwer": 25.0, "tcpwer": 50.0}, []))
         self.assertEqual(len(seen["ref"]), 2)
         self.assertEqual(seen["hyp"][1]["speaker"], "S2")
         self.assertEqual(seen["turns"][0]["end_time"], 1.0)
         plain = scoring.score_run(suite([row("a", "x")]), [{"id": "a", "hyp": "x"}], normalizers(), meeteval=True,
                                   meeteval_runner=runner)
         self.assertIn("no speaker output", plain["meeteval"]["status"])
+
+    def test_failed_meetings_count_as_all_deleted_and_provenances_never_pool(self):
+        # Fix 6: a meeting that failed still goes to MeetEval, as an empty hypothesis; each reference provenance
+        # is scored separately.
+        calls = []
+
+        def runner(payload):
+            calls.append(payload)
+            return {"meeteval": "test", "sessions": {}}
+        seg = [{"speaker": "A", "start": 0.0, "end": 1.0, "text": "hello there"}]
+        rows = [row("ok", "hello there", segments=seg), row("broken", "hello there", cluster="c2", segments=seg),
+                row("other", "hello there", cluster="c3", provenance="silver", segments=seg)]
+        hyps = [{"id": "ok", "hyp": "hello there", "segments": [{"s": 0, "e": 1000, "text": "hello there", "spk": "S1"}]},
+                {"id": "broken", "error": "decoder crashed"},
+                {"id": "other", "hyp": "hello", "segments": [{"s": 0, "e": 1000, "text": "hello", "spk": "S1"}]}]
+        s = scoring.score_run(suite(rows), hyps, normalizers(), meeteval=True, meeteval_runner=runner)
+        self.assertEqual(set(s["meeteval"]["groups"]), {"human-checked", "silver"})
+        self.assertEqual(len(calls), 2)
+        human = next(c for c in calls if any(r["session_id"] == "ok" for r in c["ref"]))
+        self.assertEqual({r["session_id"] for r in human["ref"]}, {"ok", "broken"})
+        empty = [h for h in human["hyp"] if h["session_id"] == "broken"]
+        self.assertEqual(empty, [{"session_id": "broken", "speaker": "none", "start_time": 0.0, "end_time": 0.0, "words": ""}])
+        self.assertEqual(s["meeteval"]["groups"]["human-checked"]["failed_sessions"], ["broken"])
+        self.assertEqual(s["meeteval"]["groups"]["silver"]["failed_sessions"], [])
+
+    def test_silence_stays_out_of_wer_and_cluster_counts(self):
+        # Fix 5: a silent clip is judged by the silence check, not WER, and isn't an independent WER cluster.
+        rows = [row("a", "one two"), row("quiet", "", cluster="c2", provenance="human-checked")]
+        s = score(rows, [{"id": "a", "hyp": "one two"}, {"id": "quiet", "hyp": "thank you"}])
+        overall = s["groups"]["human-checked"]["keyboard-bench"]["overall"]
+        self.assertEqual((overall["clusters"], overall["clips_without_reference_words"], overall["I"]), (1, 1, 0))
+        self.assertEqual((overall["wer"], overall["mean_cluster_wer"]), (0.0, 0.0))
+        self.assertEqual(s["nonspeech"]["silence"]["clips_with_text"], 1)
+
+    def test_latency_with_failed_clips_reports_no_percentiles(self):
+        # Fix 10: a latency workload with holes can't supply p50/p95.
+        rows = [row("a", "x"), row("b", "y", cluster="c2")]
+        s = score(rows, [{"id": "a", "hyp": "x", "dur": 2.0, "times_s": [1.0, 0.1, 0.1]}, {"id": "b", "error": "boom"}],
+                  latency=True)
+        self.assertEqual((s["timing"]["p50_ms"], s["timing"]["p95_ms"]), (None, None))
+        self.assertIn("1 clips failed", s["timing"]["incomplete"])
 
     def test_latency_timing_drops_the_warm_up_repeat(self):
         t = scoring.timing_summary([{"dur": 2.0, "times_s": [1.0, 0.1, 0.1, 0.1]}], latency=True)

@@ -62,12 +62,31 @@ class TimingGateTests(unittest.TestCase):
         self.assertEqual(values, [3.0, 5.0])
 
 
+class LatencyRunTests(unittest.TestCase):
+    def test_failed_clips_make_timing_invalid(self):
+        # Fix 10.
+        self.assertEqual(ledger.timing_problems(GOOD, GOOD, GOOD_APP, failed_clips=2), ["2 clips failed"])
+
+    def test_push_to_talk_timing_needs_the_dictation_path_and_short_clips(self):
+        # Fix 15.
+        good = {"mode": "latency", "timing_valid": True, "bench_path": "dictation", "max_clip_s": 30.0}
+        self.assertTrue(ledger.is_ptt_latency_run(good))
+        for bad in ({"bench_path": "auto"}, {"bench_path": "recording"}, {"max_clip_s": 30.5}, {"max_clip_s": None},
+                    {"timing_valid": False}, {"mode": "accuracy"}):
+            self.assertFalse(ledger.is_ptt_latency_run(dict(good, **bad)), bad)
+
+
 class CacheKeyTests(unittest.TestCase):
     def test_key_changes_with_every_field(self):
-        args = ["cohere", "cohere-2.0", "w", "s", "sel", ["kb/1", "wh/1"], "auto", False, False]
+        # Fix 11/12: the corpus hash (clusters, strata) and each stage's model identity are part of the key.
+        args = ["cohere", "cohere-2.0", "w", "s", "sel", ["kb/1", "wh/1"], "auto", None, None, "c"]
         base = ledger.accuracy_cache_key(*args)
         self.assertEqual(base, ledger.accuracy_cache_key(*(args[:5] + [["wh/1", "kb/1"]] + args[6:])))
-        for index, value in enumerate(["parakeet", "cohere-2.0-nano", "w2", "s2", "sel2", ["kb/2", "wh/1"], "recording", True, True]):
+        vqe = {"quality": "v1.3", "model_dir": "/m/Denoiser", "model_sha256": "1" * 64}
+        self.assertNotEqual(ledger.accuracy_cache_key(*(args[:7] + [vqe, None, "c"])),
+                            ledger.accuracy_cache_key(*(args[:7] + [dict(vqe, model_sha256="2" * 64), None, "c"])))
+        for index, value in enumerate(["parakeet", "cohere-2.0-nano", "w2", "s2", "sel2", ["kb/2", "wh/1"], "recording",
+                                       vqe, {"model_sha256": "3" * 64}, "c2"]):
             changed = list(args)
             changed[index] = value
             self.assertNotEqual(base, ledger.accuracy_cache_key(*changed), index)
@@ -100,6 +119,40 @@ class LedgerTests(unittest.TestCase):
             self.assertIsNone(ledger.find_cached(tmp, "other"))
             ledger.write_run(tmp, run_record("r4", "2026-12-14T13:00:00Z", app_exit=1), [], {})
             self.assertEqual(ledger.find_cached(tmp, "k")["run_id"], "r2")
+
+    def test_run_json_is_written_atomically(self):
+        # Fix 13: run.json goes in by rename, so a reader never sees half of it, and no temp file is left.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = ledger.write_run(tmp, run_record(), [], {})
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["app.log", "rows.jsonl", "run.json", "scores.json"])
+            self.assertEqual(json.loads((folder / "run.json").read_text())["run_id"], "r1")
+
+    def test_an_unreadable_run_json_is_skipped_with_a_warning(self):
+        # Fix 13.
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger.write_run(tmp, run_record("r1"), [], {})
+            for name, text in (("20261214T090000Z_bad", "{not json"), ("20261214T091000Z_list", "[]")):
+                (Path(tmp) / "runs" / name).mkdir()
+                (Path(tmp) / "runs" / name / "run.json").write_text(text)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                runs = ledger.list_runs(tmp)
+            self.assertEqual([r["run_id"] for r in runs], ["r1"])
+            self.assertIn("20261214T090000Z_bad", err.getvalue())
+            self.assertIn("20261214T091000Z_list", err.getvalue())
+
+    def test_refuses_a_ledger_inside_a_git_checkout(self):
+        # Fix 17.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "repo/.git").mkdir(parents=True)
+            inside = Path(tmp) / "repo/sub/ledger"
+            self.assertTrue(ledger.inside_git_checkout(inside))
+            self.assertFalse(ledger.inside_git_checkout(Path(tmp) / "elsewhere"))
+            with self.assertRaisesRegex(ValueError, "git checkout"):
+                ledger.write_run(inside, run_record(), [], {})
+            self.assertFalse(inside.exists())
 
     def test_weights_hash_is_stable_and_cached(self):
         with tempfile.TemporaryDirectory() as tmp:
