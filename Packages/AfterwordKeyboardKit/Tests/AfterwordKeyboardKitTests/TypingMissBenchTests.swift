@@ -264,7 +264,7 @@ final class TypingMissBenchTests: XCTestCase {
     /// Gates (CBT-36): before DEC-21's Options 2 and 3 the classes read clean 79/80 (1 word
     /// error), clean technical 75/79 (6), bottom-row space 41/80, with a dropped letter 0/70,
     /// with a swap 0/78, missed space with a dropped letter 23/74, stray space 0/78. After:
-    /// 79/80 (1), 75/79 (6), 78/80, 50/70, 69/78, 47/74, 51/78. A change may move these a
+    /// 79/80 (1), 75/79 (6), 78/80, 50/70, 69/78, 47/74, 50/78. A change may move these a
     /// little, never add a false correction.
     func testMissBench() throws {
         let results = try run(limit: 80)

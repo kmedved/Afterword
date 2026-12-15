@@ -1147,7 +1147,8 @@ struct TypingDecoder: Sendable {
         let secondReading = reading(secondCodes, at: (firstCodes.count + 1)..<taps.count, after: firstReading.word, valid: secondIsValid)
         let split = firstReading.cost + secondReading.cost
         guard split.isFinite else { return nil }
-        var best: (word: Int, cost: Double)?
+        // Each reading must clear its own margin; the one that clears it by most is taken.
+        var best: (word: Int, surplus: Double)?
         // The two typed halves run together are a rejoin (below, by its own rules), never this
         // reading's: here the space tap must be a letter ("deli ate" -> "delicate").
         let runTogether = model.index(ofCodes: firstCodes + secondCodes)
@@ -1155,23 +1156,22 @@ struct TypingDecoder: Sendable {
             for (word, spatial) in search(model, costs, range: 0..<costs.count, limit: 3, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
             where word != runTogether && model.length(word) > max(first.count, second.count) && !neverSuggest.follows(word, after: prev) {
                 let cost = spatial + parameters.lmWeight * lmCost(word, after: prev) + reach
-                if cost < best?.cost ?? .infinity { best = (word, cost) }
+                let margin = firstIsValid && secondIsValid ? parameters.validMargin : parameters.autoMargin
+                let surplus = split - cost - margin
+                if surplus > best?.surplus ?? -.infinity { best = (word, surplus) }
             }
         }
-        var margin = firstIsValid && secondIsValid ? parameters.validMargin : parameters.autoMargin
         if rejoins, let joined = Self.tapCostMatrix(taps: firstTaps + secondTaps, model: model, keys: keys, parameters: parameters) {
             for (word, spatial) in search(model, joined, range: 0..<joined.count, limit: 3, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
             where model.length(word) > max(first.count, second.count) && !neverSuggest.follows(word, after: prev) {
                 let cost = spatial + parameters.lmWeight * lmCost(word, after: prev) + parameters.straySpaceCost
-                if cost < best?.cost ?? .infinity {
-                    best = (word, cost)
-                    // A space read away needs a clearer win than one read as a letter.
-                    margin = parameters.autoMargin + 2
-                }
+                // A space read away needs a clearer win than one read as a letter.
+                let surplus = split - cost - (parameters.autoMargin + 2)
+                if surplus > best?.surplus ?? -.infinity { best = (word, surplus) }
             }
         }
-        guard let best else { return nil }
-        return split - best.cost >= margin ? model.word(best.word) : nil
+        guard let best, best.surplus >= 0 else { return nil }
+        return model.word(best.word)
     }
 
     /// A word that may stand alone in a split: two or more letters, or a common one-letter

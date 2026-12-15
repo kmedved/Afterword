@@ -81,6 +81,37 @@ final class AutocorrectSplitSlipTests: XCTestCase {
         XCTAssertEqual(try type("take a screen shot now ", spacesAtTopEdge: true), "take a screen shot now")
     }
 
+    func testAFirstWordAutocorrectMadeAWordNeverJoinsTheNext() throws {
+        // "im" becomes "I'm"; "proving" after it is a word: never "Improving" (Neon review).
+        // (Auto-capitals are off here, and smart punctuation curls the apostrophe.)
+        XCTAssertEqual(try type("im proving it "), "i\u{2019}m proving it")
+        XCTAssertEqual(try type("im possible to reach "), "i\u{2019}m possible to reach")
+    }
+
+    func testFixesThatKeepTheLettersStillGoInAfterAnUnreadWord() throws {
+        // An unknown brand or name before them doesn't stop a plain typo fix (Neon review).
+        XCTAssertEqual(try type("use cloudkit teh best "), "use cloudkit the best")
+        XCTAssertEqual(try type("kmedved im here "), "kmedved i\u{2019}m here")
+    }
+
+    func testARejoinThatMissesItsMarginDoesNotHideALetterMerge() throws {
+        // "ba bing" with the space at the bar's top edge under "c": the space is a letter
+        // ("batching"), though reading it away ("babing") alone is no word to take.
+        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let layout = KeyboardLayout(width: 402)
+        let keys = try XCTUnwrap(TypingDecoder.Keys(layout: layout))
+        let bar = try XCTUnwrap(layout.key(.space)?.frame)
+        let c = try XCTUnwrap(layout.key(.character("c"))?.frame)
+        let space = CGPoint(x: c.midX, y: bar.minY + 1)
+        let decoder = TypingDecoder(model: model)
+        let merged = decoder.merge(
+            first: "ba", firstTaps: "ba".compactMap { keys.centres[$0] }, space: space,
+            second: "bing", secondTaps: "bing".compactMap { keys.centres[$0] }, previous: nil,
+            firstIsValid: false, secondIsValid: false, keys: keys
+        )
+        XCTAssertEqual(merged, "batching")
+    }
+
     func testAShortLeftoverAfterAnUnreadWordIsNotCompleted() throws {
         // The owner's real slip: "thenautocror" then "ct". "ct" used to become "act".
         let got = try type("it seems thenautocror ct is subpar ", low: [12])

@@ -1165,7 +1165,7 @@ final class FullKeyboardEngine {
         guard (2...3).contains(token.count), token.allSatisfy(\.isLetter), !autocorrect.knowsAsTyped(token),
               let finished = finishedWord, before == finished.before + token,
               finished.text.caseInsensitiveCompare(finished.typed) == .orderedSame, finished.typed.count >= 3, finished.typed.allSatisfy(\.isLetter) else { return false }
-        return !autocorrect.knowsAsTyped(finished.typed)
+        return !autocorrect.knowsAsTyped(finished.typed) && autocorrect.workingPartner?.knowsAsTyped(finished.typed) != true
     }
 
     /// Corrects the word before the cursor as `ending` (a space or a closing mark) finishes
@@ -1205,7 +1205,7 @@ final class FullKeyboardEngine {
            let taps = finished.taps ?? finished.rejoin?.taps, let space = finished.space, field.takesWords, target.autocorrectionType != .no,
            let merged = autocorrect.merge(
                first: finished.rejoin?.typed ?? finished.typed, firstTaps: taps, space: space, second: token,
-               before: String(finished.before.dropLast())
+               before: String(finished.before.dropLast()), standing: finished.text, standingIsTyped: finished.rejoin == nil
            ) {
             let decodeUs = Int((DispatchTime.now().uptimeNanoseconds - decodeStarted) / 1_000)
             adaptiveTouch?.forget()
@@ -1240,8 +1240,13 @@ final class FullKeyboardEngine {
             : autocorrect.replacementOnSpace(beforeInput: before, field: field, autocorrectionType: target.autocorrectionType)
         // Afterword (CBT-36, DEC-21 Option 3): a two- or three-letter leftover right after a
         // word left as typed that is no word ("thenautocror ct") is the rest of that word, not
-        // a word to complete ("act"): it stays as typed.
-        if fix != nil, isFragmentAfterUnknownWord(token, before: before) { fix = nil }
+        // a word to complete with more letters ("act"): it stays as typed. Fixes that keep its
+        // letters' count ("teh" -> "the", "im" -> "I'm") still go in.
+        if let proposed = fix, proposed.replacement.filter(\.isLetter).count > token.filter(\.isLetter).count,
+           AutocorrectEngine.unambiguousFixes[token.lowercased()] == nil,
+           isFragmentAfterUnknownWord(token, before: before) {
+            fix = nil
+        }
         if let typingLog {
             let decision = autocorrect.decoderDecision(for: token)
             typingLog.wordDecision(

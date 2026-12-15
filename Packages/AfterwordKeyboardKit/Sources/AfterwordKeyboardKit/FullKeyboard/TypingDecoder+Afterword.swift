@@ -113,11 +113,8 @@ extension TypingDecoder {
                 }
             }
         }
-        // Two words spelled exactly as typed, every tap a letter ("meetingnotes": the "n" is
-        // the word's), beat a slip around a tap read as a space ("meeting toes").
-        if let reading = best, let exact = afterwordExactPairCost(costs, letters: letters, prev: prev), exact <= reading.cost {
-            return nil
-        }
+        // `missedSpaceReading` sets this against two words spelled exactly as typed, every tap a
+        // letter ("meetingnotes" is "meeting notes", not "meeting toes"): `afterwordExactPairCost`.
         return best
     }
 
@@ -132,7 +129,8 @@ extension TypingDecoder {
             guard let left = model.index(ofCodes: Array(letters[0..<k])),
                   let right = model.index(ofCodes: Array(letters[k..<n])),
                   canStandAlone(left), canStandAlone(right),
-                  !neverSuggest.words.contains(left), !neverSuggest.words.contains(right) else { continue }
+                  !neverSuggest.words.contains(left), !neverSuggest.words.contains(right),
+                  !neverSuggest.follows(left, after: prev), !neverSuggest.follows(right, after: left) else { continue }
             let cost = spatial + parameters.lmWeight * (lmCost(left, after: prev) + lmCost(right, after: left))
                 + parameters.spaceOmissionCost
             if best.map({ cost < $0 }) ?? true { best = cost }

@@ -1407,7 +1407,14 @@ final class AutocorrectEngine {
     /// the word being finished (`decoderTaps`), when Spatial autocorrect reads the space as a
     /// letter ("deli ate" -> "delicate"); nil to keep both. `before` is the text up to the
     /// end of `first`. `first` and `firstTaps` are as you typed them.
-    func merge(first: String, firstTaps: [CGPoint], space: CGPoint, second: String, before: String) -> String? {
+    /// `standing` is the first word as it now reads in the field, when autocorrect changed it
+    /// ("I'm" for "im", "work" for "wor"): the word before it is read from that. When
+    /// `standingIsTyped` (the fix kept the typed letters: "im" -> "I'm"), it also decides
+    /// whether the first word is a word, so two words never join ("I'm proving").
+    func merge(
+        first: String, firstTaps: [CGPoint], space: CGPoint, second: String, before: String,
+        standing: String? = nil, standingIsTyped: Bool = false
+    ) -> String? {
         // Adaptive touch's personal centres never join words: the centres read without it decide.
         guard isEnabled, hasWords, let decoder, let keys = decoderBaselineKeys ?? decoderKeys, let taps = decoderTaps,
               decoder.model.language == language.rawValue, !first.contains("'"), !second.contains("'") else { return nil }
@@ -1419,10 +1426,13 @@ final class AutocorrectEngine {
                 return nil
             }
         }
-        let previous = Self.previousWord(before, token: first)
+        let previous = Self.previousWord(before, token: standing ?? first)
+        // A first word autocorrect made a word of its letters ("im" -> "I'm") is one: two words
+        // never join. A fragment it lengthened or cut ("wor" -> "work") may still rejoin.
+        let firstIsValid = knowsAsTyped(first) || (standingIsTyped && standing.map { knowsAsTyped($0) } == true)
         guard let merged = decoder.merge(
             first: first, firstTaps: firstTaps, space: space, second: second, secondTaps: taps,
-            previous: previous, firstIsValid: knowsAsTyped(first), secondIsValid: knowsAsTyped(second), keys: keys
+            previous: previous, firstIsValid: firstIsValid, secondIsValid: knowsAsTyped(second), keys: keys
         ), mayOffer(merged, after: previous) else { return nil }
         // What was typed has the space in it: a rejoined word ("beau tiful" -> "beautiful") is
         // a change even though it's the same letters (CBT-36).
