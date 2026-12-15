@@ -40,9 +40,9 @@ public enum AfterwordCLI {
 
     USAGE:
       afterword status [--root PATH] [--json]
-      afterword list [--since 7d|24h|30m|YYYY-MM-DD] [--device watch|iphone|mac] [--limit N] [--include-trash] [--root PATH] [--json]
+      afterword list [--since 7d|24h|30m|YYYY-MM-DD] [--device watch|iphone|mac] [--source SOURCE] [--tag TAG] [--testing] [--limit N] [--include-trash] [--root PATH] [--json]
       afterword show <id-or-prefix|latest> [--engine parakeet|cohere|whisperkit|apple-speech] [--format markdown|text|timestamped|srt|vtt|json] [--include-trash] [--root PATH]
-      afterword search <query> [--since 7d|24h|30m|YYYY-MM-DD] [--device watch|iphone|mac] [--limit N] [--include-trash] [--root PATH] [--json]
+      afterword search <query> [--since 7d|24h|30m|YYYY-MM-DD] [--device watch|iphone|mac] [--source SOURCE] [--tag TAG] [--testing] [--limit N] [--include-trash] [--root PATH] [--json]
       afterword dictation last [--limit N] [--root PATH] [--json]
       afterword mcp [--root PATH]
 
@@ -50,6 +50,9 @@ public enum AfterwordCLI {
       --root PATH        Override Afterword data directory (default: ~/Library/Application Support/Afterword or $AFTERWORD_DATA_DIR)
       --since WINDOW     Filter recordings on or after a relative window (30m, 24h, 7d, 2w) or ISO date (YYYY-MM-DD)
       --device DEVICE    Filter by source device: watch, iphone, or mac
+      --source SOURCE    Filter by origin (repeatable, any): afterword, voicememos, jpr, files, macwhisper
+      --tag TAG          Filter by tag (repeatable, all must match)
+      --testing          Only recordings marked "Use for testing"
       --engine ENGINE    Select a specific transcript engine: parakeet, cohere, whisperkit, or apple-speech
       --format FORMAT    Output format for `show`: markdown (default), text, timestamped, srt, vtt, or json
       --limit N          Maximum number of results to print
@@ -182,6 +185,9 @@ public enum AfterwordCLI {
         let hasLocalAudio: Bool
         let engines: [String]
         let preview: String?
+        let origin: RecordingOrigin?
+        let tags: [String]
+        let testing: Bool
     }
 
     private static func runList(recordings: [StoredRecording], flags: ParsedFlags) -> Output {
@@ -207,7 +213,10 @@ public enum AfterwordCLI {
                     isTrashed: rec.manifest.isTrashed,
                     hasLocalAudio: rec.hasLocalAudio,
                     engines: engines,
-                    preview: preview.map(String.init)
+                    preview: preview.map(String.init),
+                    origin: rec.manifest.origin,
+                    tags: rec.manifest.tags ?? [],
+                    testing: rec.manifest.isMarkedForTesting
                 )
             }
             return encodeJSON(items)
@@ -325,6 +334,9 @@ public enum AfterwordCLI {
         let title: String
         let matchedTitle: Bool
         let snippets: [SearchSnippet]
+        let origin: RecordingOrigin?
+        let tags: [String]
+        let testing: Bool
     }
 
     private static func runSearch(query: String, recordings: [StoredRecording], flags: ParsedFlags) -> Output {
@@ -340,7 +352,10 @@ public enum AfterwordCLI {
                 matchedTitle: hit.matchedTitle,
                 snippets: hit.snippets.map {
                     SearchSnippet(engine: $0.engine, timestamp: $0.timestamp, speaker: $0.speaker, text: $0.text)
-                }
+                },
+                origin: hit.recording.manifest.origin,
+                tags: hit.recording.manifest.tags ?? [],
+                testing: hit.recording.manifest.isMarkedForTesting
             )
         }
 
@@ -534,6 +549,8 @@ public enum AfterwordCLI {
         var includeTrash = false
         var asJSON = false
         var positionals: [String] = []
+        /// `--source` / `--tag` / `--testing`, matched by `LibrarySearch` (shared with the Mac and iPhone library).
+        var library = LibrarySearch()
     }
 
     private static func parseFlags(_ args: [String], now: Date) throws -> ParsedFlags {
@@ -581,6 +598,18 @@ public enum AfterwordCLI {
                     throw CLIError(message: "invalid --limit '\(raw)'. Expected a positive integer.")
                 }
                 result.limit = count
+            case "--source":
+                let raw = try requireValue(for: "--source")
+                guard let filter = LibrarySourceFilter.parse(raw) else {
+                    throw CLIError(message: "invalid --source '\(raw)'. Expected afterword, voicememos, jpr, files, or macwhisper.")
+                }
+                result.library.sources.append(filter)
+            case "--tag":
+                let raw = try requireValue(for: "--tag")
+                guard let tag = RecordingTags.normalize(raw) else { throw CLIError(message: "invalid --tag '\(raw)'.") }
+                result.library.tags.append(tag)
+            case "--testing":
+                result.library.testingOnly = true
             case "--include-trash":
                 result.includeTrash = true
             case "--json":
@@ -673,7 +702,7 @@ public enum AfterwordCLI {
             if !flags.includeTrash && !rec.manifest.isLive { return false }
             if let since = flags.sinceDate, rec.manifest.createdAt < since { return false }
             if let device = flags.device, rec.manifest.sourceDevice != device { return false }
-            return true
+            return flags.library.matchesMetadata(rec.manifest)
         }
     }
 

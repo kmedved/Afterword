@@ -902,17 +902,70 @@ final class AfterwordStore: ObservableObject {
         filter(trashedRecordings, query: searchQuery)
     }
 
+    /// Structured search (`source:jpr tag:meetings is:testing`, see `LibrarySearch`) plus free text over titles,
+    /// devices, origins and transcripts. Metadata only: searching never downloads audio.
     func filter(_ items: [StoredRecording], query: String) -> [StoredRecording] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return items }
+        let search = LibrarySearch.parse(query)
+        let needle = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty || search.hasStructuredTerms else { return items }
         return items.filter { recording in
+            guard search.matchesMetadata(recording.manifest) else { return false }
+            guard !needle.isEmpty else { return true }
             if AfterwordFormatters.displayTitle(for: recording.manifest).localizedCaseInsensitiveContains(needle) {
                 return true
             }
-            if recording.manifest.sourceDevice.displayName.localizedCaseInsensitiveContains(needle) {
+            if recording.manifest.sourceDevice.displayName.localizedCaseInsensitiveContains(needle)
+                || LibraryOriginDescription.line(for: recording.manifest).localizedCaseInsensitiveContains(needle) {
                 return true
             }
             return recording.transcriptsByEngine.values.contains { $0.matches(searchQuery: needle) }
+        }
+    }
+
+    /// Sidebar counts for Sources, Tags and "Use for testing" (live recordings).
+    var libraryCounts: LibraryCounts {
+        LibraryCounts(manifests: liveRecordings.map(\.manifest))
+    }
+
+    /// Adds and removes tags on each recording (one last-writer-wins tag set per recording, synced via `Library`).
+    func updateTags(ids: Set<UUID>, adding: [String], removing: [String] = []) async {
+        let add = RecordingTags.normalized(adding)
+        let remove = Set(RecordingTags.normalized(removing))
+        guard !add.isEmpty || !remove.isEmpty else { return }
+        var changed: [UUID] = []
+        for id in ids {
+            guard let current = (liveRecordings + trashedRecordings).first(where: { $0.id == id })?.manifest else { continue }
+            let next = RecordingTags.normalized((current.tags ?? []) + add).filter { !remove.contains($0) }
+            guard next != (current.tags ?? []) else { continue }
+            do {
+                _ = try await repository.updateTags(id: id, tags: next, modifiedAt: Date())
+                changed.append(id)
+            } catch {
+                bannerMessage = "Could not update tags: \(error.localizedDescription)"
+            }
+        }
+        await refreshLibrary()
+        if !DemoSeedService.shouldSeedOnLaunch {
+            for id in changed { await cloudSync?.markManifestUpdated(id: id) }
+        }
+    }
+
+    /// Marks or unmarks recordings "Use for testing" (imports start unmarked).
+    func setTesting(ids: Set<UUID>, marked: Bool) async {
+        var changed: [UUID] = []
+        for id in ids {
+            guard let current = (liveRecordings + trashedRecordings).first(where: { $0.id == id })?.manifest,
+                  current.isMarkedForTesting != marked else { continue }
+            do {
+                _ = try await repository.updateTesting(id: id, marked: marked, modifiedAt: Date())
+                changed.append(id)
+            } catch {
+                bannerMessage = "Could not update “Use for testing”: \(error.localizedDescription)"
+            }
+        }
+        await refreshLibrary()
+        if !DemoSeedService.shouldSeedOnLaunch {
+            for id in changed { await cloudSync?.markManifestUpdated(id: id) }
         }
     }
 
