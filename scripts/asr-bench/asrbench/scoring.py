@@ -16,6 +16,10 @@ Rules (docs/ASR_BENCH.md):
   words), and MeetEval cpWER/tcpWER/DER per provenance group when the run has speaker output (a failed meeting
   is scored as an empty transcript, i.e. every word deleted).
 - Latency runs with a failed clip report no p50/p95: their workload is incomplete.
+- A reference may mark audio a person couldn't make out with `suite.UNSURE_TOKEN`: it aligns as a wildcard that
+  matches any hypothesis words at no cost and counts no reference words (excluded, never guessed).
+- A suite can attach a note to a provenance group (`provenance_notes` in suite.json, e.g. the private gold set's
+  agreement-bias caveat); it is carried into scores.json and printed with that group's numbers.
 """
 
 import json
@@ -23,7 +27,7 @@ import subprocess
 from pathlib import Path
 
 from . import align
-from .suite import selection_sha256
+from .suite import UNSURE_TOKEN, selection_sha256
 from .textnorm import KEYBOARD
 from .util import VENV_PYTHON, percentile
 
@@ -51,6 +55,11 @@ def index_rows(rows, selection):
             raise ScoreError(f"row for clip {clip_id!r}, which is not in this run's selection")
         out[clip_id] = row
     return out
+
+
+def reference_words(words):
+    """Reference words that count: every normalized word except unsure markers."""
+    return sum(1 for word in words if word != UNSURE_TOKEN)
 
 
 def row_failure(row):
@@ -118,7 +127,9 @@ def repetition_loops(words, ref_words):
 
 
 def long_dropouts(ops, min_words=DROPOUT_MIN_WORDS):
-    """Runs of deleted reference words (insertions inside a run don't end it; a hit or substitution does)."""
+    """Runs of deleted reference words (insertions inside a run don't end it; a hit or substitution does).
+    Wildcard steps ("w", unsure reference audio) neither extend nor end a run, and positions count every
+    alignment step that consumes a reference token or a wildcard."""
     out = []
     ref_pos = run_start = run_len = 0
     for op in ops + "C":
@@ -127,7 +138,7 @@ def long_dropouts(ops, min_words=DROPOUT_MIN_WORDS):
                 run_start = ref_pos
             run_len += 1
             ref_pos += 1
-        elif op == "I":
+        elif op in ("I", "w"):
             continue
         else:
             if run_len >= min_words:
@@ -213,13 +224,15 @@ def score_run(suite, rows, normalizers, selection=None, engine_family=None, late
         hyps = dict(zip(ok_ids, normalizer.normalize_many(hyp_texts)))
         for clip_id in selection:
             ref = refs[clip_id]
+            words = reference_words(ref)
             if clips[clip_id]["status"] == "ok":
-                result = align.align(ref, hyps[clip_id])
-                clips[clip_id]["counts"][name] = [len(ref), result.substitutions, result.deletions, result.insertions]
+                result = (align.align_wildcards(ref, hyps[clip_id], UNSURE_TOKEN) if UNSURE_TOKEN in ref
+                          else align.align(ref, hyps[clip_id]))
+                clips[clip_id]["counts"][name] = [words, result.substitutions, result.deletions, result.insertions]
                 if name == KEYBOARD:
                     primary_ops[clip_id] = result.ops
             else:
-                clips[clip_id]["counts"][name] = [len(ref), 0, len(ref), 0]
+                clips[clip_id]["counts"][name] = [words, 0, words, 0]
         if name == KEYBOARD:
             normalized_kb = {"ref": refs, "hyp": hyps}
 
@@ -240,6 +253,9 @@ def score_run(suite, rows, normalizers, selection=None, engine_family=None, late
         "engine_family": engine_family, "model_family": model_family,
         "normalizers": {name: n.version for name, n in normalizers.items()},
         "groups": groups, "clips": clips, "failures": failures,
+        "provenance_notes": {p: note for p, note in sorted((suite.meta.get("provenance_notes") or {}).items())
+                             if p in groups} or None,
+        "unsure_reference_clips": sum(1 for i in selection if UNSURE_TOKEN in (suite.by_id[i]["ref_text"] or "")) or None,
         "excluded": {"reason": f"reference produced by the engine's own model family ({model_family})", "ids": excluded}
         if excluded else None,
         "timing": timing_summary([by_id[i] for i in ok_ids], latency=latency),
@@ -260,7 +276,9 @@ def _behavior_checks(suite, selection, clips, by_id, ok_ids, normalized, ops):
     loops, dropouts = [], []
     for clip_id in selection:
         clip = suite.by_id[clip_id]
-        if not normalized["ref"][clip_id]:
+        if not reference_words(normalized["ref"][clip_id]):
+            if normalized["ref"][clip_id]:
+                continue  # all unsure: nothing to judge, not silence either
             silence["clips"] += 1
             silence["minutes"] += clip["dur_s"] / 60
             if clip_id in normalized["hyp"]:

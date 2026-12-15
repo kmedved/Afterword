@@ -7,8 +7,13 @@
     codec           aac-adts | wav | ...
     dur_s           seconds
     ref_text        the reference transcript (unnormalized; scoring normalizes both sides)
-    ref_provenance  script | edited-span | human-checked | silver
+    ref_provenance  script | edited-span | human-checked | human-transcribed | silver
+                    (human-checked: a person corrected engine drafts; human-transcribed: a person typed it from the
+                    audio alone, with no engine text in view)
     ref_produced_by optional: the model family that produced a silver/edited reference (whisper, cohere, ...)
+    ref_text may contain UNSURE_TOKEN where a person couldn't make out the words: the scorer aligns it as a
+    wildcard (it matches any hypothesis words at no cost and counts no reference words), so unsure audio is
+    excluded rather than guessed.
     cluster_id      the independent unit for the bootstrap (meeting, recording, speaker)
     stratum         reporting group (device, condition, set)
     segments        optional [{"speaker", "start", "end", "text"}] in seconds, for timing and MeetEval
@@ -29,7 +34,10 @@ from pathlib import Path
 from .util import atomic_write_text, canonical_json, read_jsonl, sha256_file, sha256_text
 
 SCHEMA = "afterword.asr-bench.suite/1"
-PROVENANCES = ("script", "edited-span", "human-checked", "silver")
+PROVENANCES = ("script", "edited-span", "human-checked", "human-transcribed", "silver")
+# Survives both normalizers unchanged (tests/test_vault_suite.py checks keyboard-bench, and whisper-en when its
+# venv is set up); never a real word.
+UNSURE_TOKEN = "zzunsurezz"
 PRIVACY_TIERS = ("public", "private")
 SUITE_KEYS = ("suite_id", "version", "created", "license", "sources", "privacy_tier", "encoder", "normalizers")
 ROW_KEYS = ("id", "audio", "codec", "dur_s", "ref_text", "ref_provenance", "cluster_id", "stratum",
