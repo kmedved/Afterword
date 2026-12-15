@@ -32,6 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from asrbench import ledger, stats  # noqa: E402
+from asrbench import vault as vaultlib  # noqa: E402
 from asrbench.util import LEDGER  # noqa: E402
 
 METRIC_NAMES = {"cluster": "mean per-cluster WER", "corpus": "corpus WER"}
@@ -215,6 +216,10 @@ def main(argv=None):
     parser.add_argument("--device")
     parser.add_argument("--json")
     args = parser.parse_args(argv)
+    try:
+        vaultlib.prune_if_vault_ledger(args.ledger)
+    except vaultlib.VaultError as error:
+        raise SystemExit(f"refusing to compare private runs without retention ({error})")
     runs = ledger.list_runs(args.ledger)
     if args.command == "gate":
         gate(args, runs)

@@ -16,14 +16,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from asrbench import scoring, textnorm  # noqa: E402
-from asrbench.suite import Suite  # noqa: E402
 from asrbench.util import read_jsonl  # noqa: E402
-from run import resolve_suite  # noqa: E402
+from run import private_vault, resolve_suite  # noqa: E402
 
 
 def report(scores):
     lines = [f"{scores['suite_id']} ({scores['clips_selected']} clips, engine family {scores['engine_family']})"]
+    notes = scores.get("provenance_notes") or {}
     for provenance, group in scores["groups"].items():
+        if provenance in notes:
+            lines.append(f"[{provenance}] NOTE: {notes[provenance]}")
         for norm, block in group.items():
             o = block["overall"]
             lines.append(f"[{provenance}] {norm}: corpus WER {o['wer']}% (S {o['S']} D {o['D']} I {o['I']} / {o['ref_words']} words), "
@@ -66,7 +68,7 @@ def main():
     parser.add_argument("--no-meeteval", action="store_true")
     parser.add_argument("--out")
     args = parser.parse_args()
-    normalizers = textnorm.load([n for n in args.normalizers.split(",") if n])
+    names = [n for n in args.normalizers.split(",") if n]
     if args.run:
         run = json.loads((Path(args.run) / "run.json").read_text())
         suite = resolve_suite(run["suite_id"])
@@ -77,10 +79,12 @@ def main():
         selection = list(old["clips"])
         family, latency = run["engine_id"], run["mode"] == "latency"
     else:
-        suite = resolve_suite(args.suite) if not Path(args.suite or "").is_dir() else Suite.load(args.suite)
+        suite = resolve_suite(args.suite)
         rows = read_jsonl(args.rows)
         selection = args.clip_ids.split(",") if args.clip_ids else None
         family, latency = args.engine_family, args.latency
+    vault = private_vault(suite)
+    normalizers = textnorm.load(names, cache_dir=vault.cache_dir / "norm-cache" if vault else None)
     scores = scoring.score_run(suite, rows, normalizers, selection, family, latency=latency, meeteval=not args.no_meeteval)
     print(report(scores))
     if args.out:

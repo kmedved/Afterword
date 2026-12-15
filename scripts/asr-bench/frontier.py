@@ -37,6 +37,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from asrbench import ledger, stats  # noqa: E402
+from asrbench import vault as vaultlib  # noqa: E402
 from asrbench.util import LEDGER, atomic_write_text, canonical_json  # noqa: E402
 
 SCHEMA = "afterword.asr-bench.frontier/1"
@@ -268,6 +269,10 @@ def main():
         for target in filter(None, (out, args.markdown)):
             if ledger.inside_git_checkout(target):
                 raise SystemExit(f"--include-private won't write private-suite numbers inside a git checkout ({target})")
+    try:
+        vaultlib.prune_if_vault_ledger(args.ledger)
+    except vaultlib.VaultError as error:
+        raise SystemExit(f"refusing to read private runs without retention ({error})")
     runs = ledger.list_runs(args.ledger)
 
     def load_scores(run):
