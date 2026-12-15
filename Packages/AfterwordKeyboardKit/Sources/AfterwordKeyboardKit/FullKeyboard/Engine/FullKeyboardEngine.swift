@@ -1159,6 +1159,15 @@ final class FullKeyboardEngine {
     /// (`FullKeyboardEngine+OwnWords`).
     var stagedOwnWord: StagedOwnWord?
 
+    /// Afterword (CBT-36): `token` is two or three letters, no word, and follows straight on from
+    /// a finished word that was left as typed and is no word either.
+    func isFragmentAfterUnknownWord(_ token: String, before: String) -> Bool {
+        guard (2...3).contains(token.count), token.allSatisfy(\.isLetter), !autocorrect.knowsAsTyped(token),
+              let finished = finishedWord, before == finished.before + token,
+              finished.text.caseInsensitiveCompare(finished.typed) == .orderedSame, finished.typed.count >= 3, finished.typed.allSatisfy(\.isLetter) else { return false }
+        return !autocorrect.knowsAsTyped(finished.typed) && autocorrect.workingPartner?.knowsAsTyped(finished.typed) != true
+    }
+
     /// Corrects the word before the cursor as `ending` (a space or a closing mark) finishes
     /// it, and revises the word before it now that this one follows (`RetroactiveWordRepair`).
     /// `sureOnly` (a "/"): only this word, and only a sure fix; nothing joined or revised.
@@ -1193,10 +1202,10 @@ final class FullKeyboardEngine {
         }
         #endif
         if !sureOnly, let finished = finishedWord, before == finished.before + token,
-           let taps = finished.taps, let space = finished.space, field.takesWords, target.autocorrectionType != .no,
+           let taps = finished.taps ?? finished.rejoin?.taps, let space = finished.space, field.takesWords, target.autocorrectionType != .no,
            let merged = autocorrect.merge(
-               first: finished.typed, firstTaps: taps, space: space, second: token,
-               before: String(finished.before.dropLast())
+               first: finished.rejoin?.typed ?? finished.typed, firstTaps: taps, space: space, second: token,
+               before: String(finished.before.dropLast()), standing: finished.text, standingIsTyped: finished.rejoin == nil
            ) {
             let decodeUs = Int((DispatchTime.now().uptimeNanoseconds - decodeStarted) / 1_000)
             adaptiveTouch?.forget()
@@ -1226,9 +1235,18 @@ final class FullKeyboardEngine {
             swipedWord = nil
             return true
         }
-        let fix = sureOnly
+        var fix = sureOnly
             ? autocorrect.replacementBeforeSlash(beforeInput: before, field: field, autocorrectionType: target.autocorrectionType)
             : autocorrect.replacementOnSpace(beforeInput: before, field: field, autocorrectionType: target.autocorrectionType)
+        // Afterword (CBT-36, DEC-21 Option 3): a two- or three-letter leftover right after a
+        // word left as typed that is no word ("thenautocror ct") is the rest of that word, not
+        // a word to complete with more letters ("act"): it stays as typed. Fixes that keep its
+        // letters' count ("teh" -> "the", "im" -> "I'm") still go in.
+        if let proposed = fix, proposed.replacement.filter(\.isLetter).count > token.filter(\.isLetter).count,
+           AutocorrectEngine.unambiguousFixes[token.lowercased()] == nil,
+           isFragmentAfterUnknownWord(token, before: before) {
+            fix = nil
+        }
         if let typingLog {
             let decision = autocorrect.decoderDecision(for: token)
             typingLog.wordDecision(

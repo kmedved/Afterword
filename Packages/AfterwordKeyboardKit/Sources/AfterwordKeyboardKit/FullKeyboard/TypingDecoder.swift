@@ -420,6 +420,16 @@ struct TypingDecoder: Sendable {
         /// only when the row is at most this many nats less likely than the space bar for it:
         /// within about the bar's top fifth, a little deeper than the system keyboard merges.
         var mergeReach = 3.0
+        /// Afterword (CBT-36): a space tapped by accident inside a word ("beau tiful"), anywhere
+        /// on the bar, read away when the halves joined make a word and one of them isn't one.
+        var straySpaceCost = 6.0
+        /// Afterword (CBT-36): nats per letter past six the run of an unknown token adds to what
+        /// two words read from it may cost (`missedSpaceReading`): a long run nobody knows is
+        /// rarer than the flat `unknownCost` says.
+        var missedSpaceLengthAllowance = 1.0
+        /// Afterword (CBT-36): read a bottom-row tap over the bar as a missed space with a slip
+        /// beside it (`afterwordBottomRowSplit`).
+        var bottomRowSlipSplits = true
         var maxEdits = 1
         var beam = 48
         /// Widened beam used only for strip-only near-misses when `beam` yields no candidate for
@@ -730,7 +740,7 @@ struct TypingDecoder: Sendable {
         if replacement == nil, literalIndex == nil, !literalIsValid, !literalIsYours,
            model.language != "de", parameters.splits, letters.count >= 5,
            !(model.language == "en" && Self.afterwordCompoundAllowlist.contains(typed)),
-           let fallback = missedSpaceReading(costs: costs, letters: letters, prev: prev, literalCost: literalCost) {
+           let fallback = missedSpaceReading(costs: costs, taps: taps, letters: letters, keys: keys, prev: prev, literalCost: literalCost) {
             let best = readings.first
             if best == nil || fallback.cost <= best!.cost
                 || best!.text.lowercased() == fallback.text.lowercased() {
@@ -763,7 +773,7 @@ struct TypingDecoder: Sendable {
             var bigramPick = choice(aloneReadings, checkNeural: false)
             if bigramPick == nil, literalIndex == nil, !literalIsValid, !literalIsYours,
                model.language != "de", parameters.splits, letters.count >= 5,
-               let fallback = missedSpaceReading(costs: costs, letters: letters, prev: prev, literalCost: literalCost) {
+               let fallback = missedSpaceReading(costs: costs, taps: taps, letters: letters, keys: keys, prev: prev, literalCost: literalCost) {
                 let best = aloneReadings.first
                 if best == nil || fallback.cost <= best!.cost || best!.text.lowercased() == fallback.text.lowercased() {
                     bigramPick = fallback.text
@@ -1055,8 +1065,12 @@ struct TypingDecoder: Sendable {
                 }
             }
         }
+        // Afterword (CBT-36, DEC-21 Option 3): a short run that begins a longer word is likelier
+        // the first half of a word with a stray space after it ("beauti" of "beauti ful") than
+        // two words with a slip ("be auto"): there, only the letters as typed split.
+        let begunWord = model.language == "en" && n <= 7 && afterwordBeginsLongerWord(letters)
         for k in 1..<n {
-            pair(left: 0..<k, right: k..<n, extra: parameters.spaceOmissionCost)
+            pair(left: 0..<k, right: k..<n, extra: parameters.spaceOmissionCost, exact: begunWord)
             guard k < n - 1 else { continue }
             if taps[k].y > keys.bottomRowY {
                 pair(left: 0..<k, right: (k + 1)..<n, extra: parameters.spaceOmissionCost)
@@ -1072,7 +1086,7 @@ struct TypingDecoder: Sendable {
     /// The cost of reading a tap on the bottom row's upper half as a space the finger missed,
     /// or nil when it can't be one: above the space bar, priced by how much nearer the row's
     /// centre than the bar's it landed.
-    private func spaceCost(of tap: CGPoint, keys: Keys) -> Double? {
+    func spaceCost(of tap: CGPoint, keys: Keys) -> Double? {
         guard parameters.spaceTapCost.isFinite, let bar = keys.space, bar.width > 0 else { return nil }
         let slack = keys.pitch.width / 2
         guard tap.x >= bar.minX - slack, tap.x <= bar.maxX + slack,
@@ -1105,8 +1119,12 @@ struct TypingDecoder: Sendable {
         previous: String?, firstIsValid: Bool, secondIsValid: Bool, keys: Keys
     ) -> String? {
         guard firstTaps.count == first.count, secondTaps.count == second.count, !second.isEmpty,
-              let firstCodes = model.encode(first.lowercased()), let secondCodes = model.encode(second.lowercased()),
-              let reach = rowCost(of: space, keys: keys), reach <= parameters.mergeReach else { return nil }
+              let firstCodes = model.encode(first.lowercased()), let secondCodes = model.encode(second.lowercased()) else { return nil }
+        let reach = rowCost(of: space, keys: keys).flatMap { $0 <= parameters.mergeReach ? $0 : nil }
+        // Afterword (CBT-36, DEC-21 Option 3): or the space was tapped by accident, anywhere on
+        // the bar ("beau tiful"), when the two as typed aren't both words.
+        let rejoins = model.language == "en" && !(firstIsValid && secondIsValid) && parameters.straySpaceCost.isFinite
+        guard reach != nil || rejoins else { return nil }
         let taps = firstTaps + [space] + secondTaps
         guard let costs = Self.tapCostMatrix(taps: taps, model: model, keys: keys, parameters: parameters) else { return nil }
         let prev = previous.flatMap { model.index(of: $0) }
@@ -1129,15 +1147,31 @@ struct TypingDecoder: Sendable {
         let secondReading = reading(secondCodes, at: (firstCodes.count + 1)..<taps.count, after: firstReading.word, valid: secondIsValid)
         let split = firstReading.cost + secondReading.cost
         guard split.isFinite else { return nil }
-        var best: (word: Int, cost: Double)?
-        for (word, spatial) in search(model, costs, range: 0..<costs.count, limit: 3, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
-        where model.length(word) > max(first.count, second.count) && !neverSuggest.follows(word, after: prev) {
-            let cost = spatial + parameters.lmWeight * lmCost(word, after: prev) + reach
-            if cost < best?.cost ?? .infinity { best = (word, cost) }
+        // Each reading must clear its own margin; the one that clears it by most is taken.
+        var best: (word: Int, surplus: Double)?
+        // The two typed halves run together are a rejoin (below, by its own rules), never this
+        // reading's: here the space tap must be a letter ("deli ate" -> "delicate").
+        let runTogether = model.index(ofCodes: firstCodes + secondCodes)
+        if let reach {
+            for (word, spatial) in search(model, costs, range: 0..<costs.count, limit: 3, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
+            where word != runTogether && model.length(word) > max(first.count, second.count) && !neverSuggest.follows(word, after: prev) {
+                let cost = spatial + parameters.lmWeight * lmCost(word, after: prev) + reach
+                let margin = firstIsValid && secondIsValid ? parameters.validMargin : parameters.autoMargin
+                let surplus = split - cost - margin
+                if surplus > best?.surplus ?? -.infinity { best = (word, surplus) }
+            }
         }
-        guard let best else { return nil }
-        let margin = firstIsValid && secondIsValid ? parameters.validMargin : parameters.autoMargin
-        return split - best.cost >= margin ? model.word(best.word) : nil
+        if rejoins, let joined = Self.tapCostMatrix(taps: firstTaps + secondTaps, model: model, keys: keys, parameters: parameters) {
+            for (word, spatial) in search(model, joined, range: 0..<joined.count, limit: 3, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
+            where model.length(word) > max(first.count, second.count) && !neverSuggest.follows(word, after: prev) {
+                let cost = spatial + parameters.lmWeight * lmCost(word, after: prev) + parameters.straySpaceCost
+                // A space read away needs a clearer win than one read as a letter.
+                let surplus = split - cost - (parameters.autoMargin + 2)
+                if surplus > best?.surplus ?? -.infinity { best = (word, surplus) }
+            }
+        }
+        guard let best, best.surplus >= 0 else { return nil }
+        return model.word(best.word)
     }
 
     /// A word that may stand alone in a split: two or more letters, or a common one-letter
@@ -1152,14 +1186,36 @@ struct TypingDecoder: Sendable {
     /// word or three are likelier than a spelling nobody knows. The missed spaces are the
     /// hypothesis, not evidence: a reading is taken only when its words, without them, cost
     /// no more than the run nothing knows does.
-    private func missedSpaceReading(costs: [[Double]], letters: [UInt8], prev: Int?, literalCost: Double) -> Reading? {
-        let slipped = slippedSecondWord(costs, letters: letters, prev: prev)
+    private func missedSpaceReading(costs: [[Double]], taps: [CGPoint], letters: [UInt8], keys: Keys, prev: Int?, literalCost: Double) -> Reading? {
+        var slipped = slippedSecondWord(costs, letters: letters, prev: prev)
+        // Afterword (CBT-36, DEC-21 Option 2): the space landed on the bottom row's letter
+        // above the bar, with a slip in a word beside it ("thenkeybord" -> "the keyboard").
+        if let bottomRow = afterwordBottomRowSplit(costs, taps: taps, letters: letters, keys: keys, prev: prev),
+           slipped.map({ bottomRow.cost < $0.cost }) ?? true {
+            slipped = bottomRow
+        }
+        // Afterword (CBT-36, DEC-21 Option 3): a short run that begins a longer word is the
+        // start of that word with a stray space after it ("beauti" of "beauti ful"), not a word
+        // and a slipped one ("be auto").
+        if slipped != nil, model.language == "en", letters.count <= 7, afterwordBeginsLongerWord(letters) {
+            slipped = nil
+        }
+        // Afterword: two words spelled exactly as typed, every tap a letter, are the exact
+        // split's to take ("noticeswith" is "notices with", not "notice switch").
+        if let reading = slipped, model.language == "en",
+           let exact = afterwordExactPairCost(costs, letters: letters, prev: prev), exact <= reading.cost {
+            slipped = nil
+        }
         let segmented = exactSegmentation(costs, letters: letters, prev: prev)
         func affordable(_ reading: Reading?) -> Reading? {
             guard let reading else { return nil }
             let words = reading.text.split(separator: " ").count
             let wordsCost = reading.cost - parameters.spaceOmissionCost * Double(words - 1)
-            return wordsCost <= literalCost ? reading : nil
+            // Afterword: two words may cost a little more than a long run nobody knows does.
+            let allowance = words == 2 && model.language == "en"
+                ? parameters.lmWeight * parameters.missedSpaceLengthAllowance * Double(max(0, letters.count - 6))
+                : 0
+            return wordsCost <= literalCost + allowance ? reading : nil
         }
         switch (affordable(slipped), affordable(segmented)) {
         case let (slipped?, segmented?): return segmented.cost < slipped.cost ? segmented : slipped

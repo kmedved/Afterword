@@ -313,6 +313,10 @@ extension FullKeyboardEngine {
         var candidates: [RetroactiveWordRepair.Candidate]
         var isSwipe: Bool = false
         var swipeCapital: Bool = false
+        /// Afterword (CBT-36): what was typed and its taps when autocorrect made it a word of
+        /// another length ("wor" -> "work"), for rejoining it with the next word only (`typed`
+        /// and `taps` stay as before: nothing else reads these against the corrected word).
+        var rejoin: (typed: String, taps: [CGPoint])? = nil
         var swipeLmWeight: Double? = nil
     }
 
@@ -346,10 +350,18 @@ extension FullKeyboardEngine {
         let epoch = retroactiveRepair.selectionEpoch
 
         guard word.filter({ $0 != "'" }).count == typed.count else {
+            // Afterword (CBT-36): a one-word correction of what was typed keeps its taps for a
+            // rejoin with the next word ("wor ker" -> "worker"); a split into words doesn't.
+            let correctedOneWord = autocorrect.lastCorrection.map {
+                $0.original.caseInsensitiveCompare(typed) == .orderedSame && !$0.corrected.contains(" ")
+                    && $0.corrected.caseInsensitiveCompare(word) == .orderedSame
+            } ?? false
+            let rejoin = correctedOneWord ? taps.flatMap { $0.count == typed.count ? (typed, $0) : nil } : nil
             finishedWord = FinishedWord(
                 text: word, typed: word, before: before, rawBefore: rawBefore, rawWord: rawWord,
                 previous: previous, startsSentence: startsSentence, after: after, document: doc,
-                selectionEpoch: epoch, at: now, taps: nil, space: nil, candidates: []
+                selectionEpoch: epoch, at: now, taps: nil, space: rejoin == nil ? nil : space, candidates: [],
+                rejoin: rejoin
             )
             return
         }
