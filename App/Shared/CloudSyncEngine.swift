@@ -272,6 +272,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private var quotaBlockedUntil: Date?
     /// Spreads approved bulk-import audio uploads out (in memory; a relaunch at most allows one more early upload).
     private var importUploadPacer = ImportUploadPacer()
+    /// Wakes a send pass when the pacer next allows a held import upload: CloudKit asks for batches only when
+    /// something triggers sync, so without it paced uploads stop after the first file (CBT-39).
+    private var importResumeTimer: ImportUploadResumeTimer?
 
     /// Local edit generations: an acknowledgment only clears a dirty flag when no newer local edit was made
     /// after the acknowledged batch was built (otherwise the newer edit would never be uploaded).
@@ -345,6 +348,29 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     private func recomputePaused() {
         paused = state.isPausedForUserPurge || state.isPausedForAccountMismatch || isSignedOut
+        if paused, let timer = importResumeTimer {
+            Task { await timer.cancel() }
+        }
+    }
+
+    /// Schedules (or keeps an earlier) wake-up for the moment a paced import upload may go.
+    private func scheduleImportUploadResume(at date: Date) {
+        let timer: ImportUploadResumeTimer
+        if let existing = importResumeTimer {
+            timer = existing
+        } else {
+            timer = ImportUploadResumeTimer { [weak self] in
+                await self?.resumePacedImportUploads()
+            }
+            importResumeTimer = timer
+        }
+        Task { await timer.schedule(at: date) }
+    }
+
+    private func resumePacedImportUploads() async {
+        guard !paused else { return }
+        log.info("Import upload pacer window open; resuming paced uploads")
+        _ = await syncNow(sendOnly: true)
     }
 
     private func pausedStatus() -> CloudSyncStatus {
@@ -1215,6 +1241,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         var recordIDsToDelete: [CKRecord.ID] = []
         var audioCountInBatch = 0
         let importApprovals = ImportUploadApprovals.load(libraryRoot: repository.layout.rootURL)
+        // Uploads the pacer holds are retried when it next allows one, without waiting for another trigger.
+        var pacedResume = ImportPacedResume()
+        defer {
+            if let date = pacedResume.earliest {
+                scheduleImportUploadResume(at: date)
+            }
+        }
 
         for change in ordered {
             switch change {
@@ -1324,7 +1357,12 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                             if case .audio(let bytes) = gateKind, local.manifest.isBulkImport {
                                 importUploadPacer.record(bytes: bytes, now: now)
                             }
-                        case .holdUnapproved, .holdPaced:
+                        case .holdUnapproved:
+                            continue
+                        case .holdPaced:
+                            pacedResume.note(ImportUploadGate.pacedResumeDate(
+                                kind: gateKind, approvals: importApprovals, pacer: importUploadPacer, now: now
+                            ))
                             continue
                         }
                     }
