@@ -27,6 +27,7 @@ public enum AfterwordImportCLI {
       afterword-import summary --plan PLAN.json [--json]
       afterword-import decide  --plan PLAN.json <review-id|all> merge|keep-both
       afterword-import commit  --plan PLAN.json --library-root PATH [--keep-pending-as-both] [--allow-live-library]
+      afterword-import verify  --plan PLAN.json --library-root PATH [--skip-audio-hash]
       afterword-import approve-upload --library-root PATH <batch-id>
       afterword-import ledger  --library-root PATH
 
@@ -45,6 +46,7 @@ public enum AfterwordImportCLI {
             case "summary": return try summary(flags)
             case "decide": return try decide(flags)
             case "commit": return try await commit(flags, environment: environment)
+            case "verify": return try await verify(flags)
             case "approve-upload": return try approve(flags)
             case "ledger": return try ledgerReport(flags)
             default: return Output(exitCode: 2, stderr: "error: unknown command '\(command)'\n")
@@ -241,6 +243,21 @@ public enum AfterwordImportCLI {
         committer.pendingReviews = flags.switches.contains("--keep-pending-as-both") ? .keepBoth : .refuse
         let report = try await committer.commit()
         return Output(stdout: String(decoding: try AfterwordJSONCoding.makeEncoder().encode(report), as: UTF8.self) + "\n")
+    }
+
+    /// The post-import checklist's mechanical part: every source item ↔ one recording or an explained skip, audio
+    /// hashes, durations, dates, and transcripts. Exit code 1 when anything fails.
+    static func verify(_ flags: Flags) async throws -> Output {
+        let (plan, _) = try loadPlan(flags)
+        let libraryRoot = try flags.require("--library-root")
+        var verifier = ImportVerifier(
+            plan: plan,
+            repository: FileRecordingRepository(rootURL: libraryRoot),
+            ledger: ImportLedger(url: ImportLedger.defaultURL(libraryRoot: libraryRoot))
+        )
+        verifier.hashAudio = !flags.switches.contains("--skip-audio-hash")
+        let report = try await verifier.verify()
+        return Output(exitCode: report.passed ? 0 : 1, stdout: report.renderText())
     }
 
     static func approve(_ flags: Flags) throws -> Output {

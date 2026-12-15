@@ -243,6 +243,11 @@ struct ImportPipelineTests {
 
         // Every source item is accounted for: one recording, or an explained skip.
         try await Self.assertAccounting(plan, scenario)
+        let verification = try await ImportVerifier(plan: plan, repository: scenario.repository, ledger: scenario.ledger).verify()
+        #expect(verification.passed, "\(verification.failures)")
+        #expect(verification.recordings == 10 && verification.mergedCopies == 3 && verification.audioVerified == 10)
+        #expect(verification.skipped.values.reduce(0, +) == 3)
+        #expect(verification.transcriptsVerified == 3)   // JPR Apple Speech + two MacWhisper sessions
         let afterFirst = try await scenario.allRecordings()
         #expect(afterFirst.count == 11)   // 10 imports + the existing recording
         let s1 = try #require(afterFirst.first { $0.manifest.origin?.sourceID == "2025-03-03/09-40-12" })
@@ -505,6 +510,16 @@ struct ImportSourceTests {
         #expect(committed.exitCode == 0 && committed.stdout.contains("\"created\" : 10"))
         let ledger = await AfterwordImportCLI.run(arguments: ["ledger", "--library-root", scenario.library.path], environment: env)
         #expect(ledger.stdout.contains("committed: 10"))
+        let verified = await AfterwordImportCLI.run(arguments: ["verify", "--plan", planPath, "--library-root", scenario.library.path], environment: env)
+        #expect(verified.exitCode == 0 && verified.stdout.contains("PASSED"))
+        // Tamper with one imported file: verification must fail.
+        let tampered = try #require(try await scenario.allRecordings().first { $0.manifest.isBulkImport && $0.audioURL != nil })
+        let handle = try FileHandle(forWritingTo: tampered.audioURL!)
+        try handle.seek(toOffset: 4_000)
+        try handle.write(contentsOf: Data([0xA5, 0x5A, 0xC3, 0x3C, 0x0F, 0xF0, 0x99, 0x66]))
+        try handle.close()
+        let failed = await AfterwordImportCLI.run(arguments: ["verify", "--plan", planPath, "--library-root", scenario.library.path], environment: env)
+        #expect(failed.exitCode == 1 && failed.stdout.contains("audioOnDiskMismatch"))
     }
 }
 #endif
