@@ -9,6 +9,8 @@ import Foundation
 /// 2. Bounded diagonal-neighbor retry (`applyAfterwordDiagonalRetry`) when the standard 48-beam,
 ///    9.0-nat spatial search returns zero readings on an unknown 4–12 letter word (recovering
 ///    row-staggered diagonal slips like `bepow` → `below` without loosening global thresholds).
+/// 3. Missed space onto the bottom row with a slip beside it (`afterwordBottomRowSplit`, CBT-36),
+///    and the short-prefix guard on splits (`afterwordBeginsLongerWord`, CBT-36).
 extension TypingDecoder {
     /// Compound, developer, slang, and brand tokens that are not in `en.hextm` / `en.valid` /
     /// `UITextChecker` and must never be split into two words by exact 2-word recovery.
@@ -53,6 +55,104 @@ extension TypingDecoder {
         "flashlight", "nightlight", "skylight", "twilight", "limelight", "stoplight", "greenlight",
         "redlight", "gaslight", "lowlight", "playgrounds", "microbench", "microbenchmarks",
     ]
+
+    /// CBT-36 (DEC-21 Option 2): two words around a bottom-row tap read as the space the thumb
+    /// missed ("thenkeybord" -> "the keyboard", "thenautocorect" -> "the autocorrect"): the tap
+    /// lies over the space bar, and one of the words is one slip (a letter dropped, added or two
+    /// swapped) from what was typed. Slips only in words of four letters or more; the word
+    /// either side is otherwise read as typed (substitutions only). Two words read exactly as
+    /// typed are `splitReadings`' and the exact split's, unless the tap sat low on its key, below
+    /// the row's centre: then they're read here too. `missedSpaceReading` weighs the result
+    /// against the unknown run like its other readings (`affordable`).
+    func afterwordBottomRowSplit(_ costs: [[Double]], taps: [CGPoint], letters: [UInt8], keys: Keys, prev: Int?) -> Reading? {
+        let n = letters.count
+        guard parameters.bottomRowSlipSplits, model.language == "en", n >= 6, let bar = keys.space, bar.width > 0 else { return nil }
+        let slack = keys.pitch.width / 2
+        let never = neverSuggest
+        var best: Reading?
+        for k in 2..<(n - 2) {
+            let tap = taps[k]
+            guard tap.x >= bar.minX - slack, tap.x <= bar.maxX + slack else { continue }
+            let low = tap.y > keys.bottomRowY
+            let extra: Double
+            if low {
+                extra = parameters.spaceOmissionCost
+            } else if let cost = spaceCost(of: tap, keys: keys) {
+                extra = cost
+            } else {
+                continue
+            }
+            let left = 0..<k, right = (k + 1)..<n
+            func asTyped(_ range: Range<Int>) -> [(Int, Double)] {
+                search(model, costs, range: range, limit: 3, maxEdits: 0, skipping: never.words).filter { canStandAlone($0.0) }
+            }
+            func slipped(_ range: Range<Int>, besides typed: [(Int, Double)]) -> [(Int, Double)] {
+                guard range.count >= 4 else { return [] }
+                let plain = Set(typed.map(\.0))
+                return search(model, costs, range: range, limit: 3, maxEdits: 1, skipping: never.words)
+                    .filter { !plain.contains($0.0) && model.length($0.0) >= 4 && canStandAlone($0.0) }
+            }
+            // The slipped side is searched only when the other reads as typed: a pair needs both.
+            let leftTyped = asTyped(left)
+            let rightTyped = asTyped(right)
+            guard !leftTyped.isEmpty || !rightTyped.isEmpty else { continue }
+            var pairs: [((Int, Double), (Int, Double))] = []
+            if !leftTyped.isEmpty {
+                for r in slipped(right, besides: rightTyped) { pairs += leftTyped.map { ($0, r) } }
+            }
+            if !rightTyped.isEmpty {
+                for l in slipped(left, besides: leftTyped) { pairs += rightTyped.map { (l, $0) } }
+            }
+            if low { for l in leftTyped { pairs += rightTyped.map { (l, $0) } } }
+            guard !pairs.isEmpty else { continue }
+            for ((l, ls), (r, rs)) in pairs where !never.follows(l, after: prev) && !never.follows(r, after: l) {
+                let cost = ls + parameters.lmWeight * lmCost(l, after: prev)
+                    + rs + parameters.lmWeight * lmCost(r, after: l) + extra
+                if best.map({ cost < $0.cost }) ?? true {
+                    best = Reading(text: model.word(l) + " " + model.word(r), cost: cost)
+                }
+            }
+        }
+        // Two words spelled exactly as typed, every tap a letter ("meetingnotes": the "n" is
+        // the word's), beat a slip around a tap read as a space ("meeting toes").
+        if let reading = best, let exact = afterwordExactPairCost(costs, letters: letters, prev: prev), exact <= reading.cost {
+            return nil
+        }
+        return best
+    }
+
+    /// The cheapest reading of all of `letters` as two words spelled exactly as typed.
+    func afterwordExactPairCost(_ costs: [[Double]], letters: [UInt8], prev: Int?) -> Double? {
+        let n = letters.count
+        guard n >= 4 else { return nil }
+        var spatial = 0.0
+        for i in 0..<n { spatial += costs[i][Int(letters[i])] }
+        var best: Double?
+        for k in 2...(n - 2) {
+            guard let left = model.index(ofCodes: Array(letters[0..<k])),
+                  let right = model.index(ofCodes: Array(letters[k..<n])),
+                  canStandAlone(left), canStandAlone(right),
+                  !neverSuggest.words.contains(left), !neverSuggest.words.contains(right) else { continue }
+            let cost = spatial + parameters.lmWeight * (lmCost(left, after: prev) + lmCost(right, after: left))
+                + parameters.spaceOmissionCost
+            if best.map({ cost < $0 }) ?? true { best = cost }
+        }
+        return best
+    }
+
+    /// CBT-36 (DEC-21 Option 3): whether `letters` begin a longer word of the model's (at least
+    /// two letters longer): "beauti" of "beautiful".
+    func afterwordBeginsLongerWord(_ letters: [UInt8]) -> Bool {
+        var lo = 0, hi = model.wordCount
+        for (depth, code) in letters.enumerated() {
+            (lo, hi) = model.narrow(lo, hi, depth: depth, byte: Int(code))
+            guard lo < hi else { return false }
+        }
+        for word in lo..<min(hi, lo + 64) where model.length(word) >= letters.count + 2 {
+            return true
+        }
+        return false
+    }
 
     /// Guarded exact 2-word missed-space recovery on unknown English tokens (`len >= 6`).
     ///

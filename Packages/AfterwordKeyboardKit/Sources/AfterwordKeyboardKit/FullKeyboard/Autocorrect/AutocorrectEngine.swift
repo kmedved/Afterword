@@ -1424,7 +1424,9 @@ final class AutocorrectEngine {
             first: first, firstTaps: firstTaps, space: space, second: second, secondTaps: taps,
             previous: previous, firstIsValid: knowsAsTyped(first), secondIsValid: knowsAsTyped(second), keys: keys
         ), mayOffer(merged, after: previous) else { return nil }
-        return withoutAddedCapitals(Self.matchCase(of: first, onto: merged), typed: first + second)
+        // What was typed has the space in it: a rejoined word ("beau tiful" -> "beautiful") is
+        // a change even though it's the same letters (CBT-36).
+        return withoutAddedCapitals(Self.matchCase(of: first, onto: merged), typed: first + " " + second)
     }
 
     /// Your own words for Swipe typing: Contacts names and other `UILexicon` terms, one-word
