@@ -1068,7 +1068,7 @@ struct TypingDecoder: Sendable {
         // Afterword (CBT-36, DEC-21 Option 3): a short run that begins a longer word is likelier
         // the first half of a word with a stray space after it ("beauti" of "beauti ful") than
         // two words with a slip ("be auto"): there, only the letters as typed split.
-        let begunWord = n <= 7 && afterwordBeginsLongerWord(letters)
+        let begunWord = model.language == "en" && n <= 7 && afterwordBeginsLongerWord(letters)
         for k in 1..<n {
             pair(left: 0..<k, right: k..<n, extra: parameters.spaceOmissionCost, exact: begunWord)
             guard k < n - 1 else { continue }
@@ -1123,7 +1123,7 @@ struct TypingDecoder: Sendable {
         let reach = rowCost(of: space, keys: keys).flatMap { $0 <= parameters.mergeReach ? $0 : nil }
         // Afterword (CBT-36, DEC-21 Option 3): or the space was tapped by accident, anywhere on
         // the bar ("beau tiful"), when the two as typed aren't both words.
-        let rejoins = !(firstIsValid && secondIsValid) && parameters.straySpaceCost.isFinite
+        let rejoins = model.language == "en" && !(firstIsValid && secondIsValid) && parameters.straySpaceCost.isFinite
         guard reach != nil || rejoins else { return nil }
         let taps = firstTaps + [space] + secondTaps
         guard let costs = Self.tapCostMatrix(taps: taps, model: model, keys: keys, parameters: parameters) else { return nil }
@@ -1148,9 +1148,12 @@ struct TypingDecoder: Sendable {
         let split = firstReading.cost + secondReading.cost
         guard split.isFinite else { return nil }
         var best: (word: Int, cost: Double)?
+        // The two typed halves run together are a rejoin (below, by its own rules), never this
+        // reading's: here the space tap must be a letter ("deli ate" -> "delicate").
+        let runTogether = model.index(ofCodes: firstCodes + secondCodes)
         if let reach {
             for (word, spatial) in search(model, costs, range: 0..<costs.count, limit: 3, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
-            where model.length(word) > max(first.count, second.count) && !neverSuggest.follows(word, after: prev) {
+            where word != runTogether && model.length(word) > max(first.count, second.count) && !neverSuggest.follows(word, after: prev) {
                 let cost = spatial + parameters.lmWeight * lmCost(word, after: prev) + reach
                 if cost < best?.cost ?? .infinity { best = (word, cost) }
             }
@@ -1209,7 +1212,7 @@ struct TypingDecoder: Sendable {
             let words = reading.text.split(separator: " ").count
             let wordsCost = reading.cost - parameters.spaceOmissionCost * Double(words - 1)
             // Afterword: two words may cost a little more than a long run nobody knows does.
-            let allowance = words == 2
+            let allowance = words == 2 && model.language == "en"
                 ? parameters.lmWeight * parameters.missedSpaceLengthAllowance * Double(max(0, letters.count - 6))
                 : 0
             return wordsCost <= literalCost + allowance ? reading : nil

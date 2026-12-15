@@ -21,7 +21,7 @@ final class AutocorrectSplitSlipTests: XCTestCase {
 
     /// Types `text` at key centres; `low` letters (by index) land low on their key, toward the
     /// space bar, as a thumb heading for the bar does.
-    private func type(_ text: String, low: Set<Int> = []) throws -> String {
+    private func type(_ text: String, low: Set<Int> = [], spacesAtTopEdge: Bool = false) throws -> String {
         keyboard.reset()
         let layout = keyboard.host.keyboard.engine.layout
         for (i, character) in text.enumerated() {
@@ -29,6 +29,7 @@ final class AutocorrectSplitSlipTests: XCTestCase {
             let frame = try XCTUnwrap(layout.key(kind)?.frame, "missing key \(character)")
             var point = CGPoint(x: frame.midX, y: frame.midY)
             if low.contains(i) { point.y = frame.midY + frame.height * 0.3 }
+            if character == " ", spacesAtTopEdge { point.y = frame.minY + 2 }
             touch += 1
             keyboard.host.keyboard.plane.began(id: touch, sample: KeyTouchSample(point: point, timestamp: Double(touch) * 0.2))
             keyboard.host.keyboard.plane.ended(id: touch, sample: KeyTouchSample(point: point, timestamp: Double(touch) * 0.2 + 0.05))
@@ -75,6 +76,9 @@ final class AutocorrectSplitSlipTests: XCTestCase {
     func testTwoRealWordsAreNeverJoined() throws {
         XCTAssertEqual(try type("take a screen shot now "), "take a screen shot now")
         XCTAssertEqual(try type("we sat on the wood en bench "), "we sat on the wood en bench")
+        // Even with each space tapped at the bar's top edge, where it can read as a letter.
+        XCTAssertEqual(try type("tell some one now ", spacesAtTopEdge: true), "tell some one now")
+        XCTAssertEqual(try type("take a screen shot now ", spacesAtTopEdge: true), "take a screen shot now")
     }
 
     func testAShortLeftoverAfterAnUnreadWordIsNotCompleted() throws {
