@@ -5,7 +5,8 @@ import Foundation
 import UIKit
 
 /// Personal builds only (`docs/TRAINING_CAPTURE.md`): keeps the owner's own keyboard dictations
-/// (the WAV moved, never copied), what became of them, and filtered typing in the App Group's
+/// (the WAV moved, never copied), what became of them, and everything typed (every word's
+/// decision and correction, and every keystroke with the field's text, DEC-22) in the App Group's
 /// `Training/` folder for the Mac Studio's pull. On by default for a device that has never had it
 /// set (the owner can turn it off or pause it in Settings › Keyboard › Training Capture, and that
 /// sticks), and everything expires on its own.
@@ -50,6 +51,7 @@ final class KeyboardTrainingCapture {
             return device.isCapturing && device.includeTyping
         }
         KeyboardTrainingHooks.keepTyping = { [weak self] record in self?.keepTyping(record) }
+        KeyboardTrainingHooks.keepKeystrokes = { [weak self] record in self?.keepKeystrokes(record) }
         KeyboardTrainingHooks.isDictationCaptureOn = { [weak self] in
             (self?.isCapturing ?? false) && fieldAllowsCapture()
         }
@@ -59,8 +61,10 @@ final class KeyboardTrainingCapture {
         queue.async { store.sweep() }
     }
 
-    /// The keyboard is going away: typing still buffered is written.
+    /// The keyboard is going away: the stretch of keystrokes under way ends, and typing still
+    /// buffered is written.
     func keyboardWillDisappear() {
+        KeyboardTrainingHooks.keyboardWillHide()
         flushTyping()
     }
 
@@ -86,6 +90,12 @@ final class KeyboardTrainingCapture {
     private func keepTyping(_ record: TrainingTypingRecord) {
         pendingTyping.append(record)
         if pendingTyping.count >= Self.typingBatch { flushTyping() }
+    }
+
+    /// A finished stretch of keystrokes is written at once (each is already a batch).
+    private func keepKeystrokes(_ record: TrainingKeystrokeRecord) {
+        let store = store
+        queue.async { store.appendKeystrokes([record]) }
     }
 
     private func flushTyping() {

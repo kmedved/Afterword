@@ -343,7 +343,7 @@ public enum TrainingReportBuilder {
             let corrections = report.typing.corrections.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }
             let decisions = report.typing.decisions.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }
             lines.append("- Corrections: \(corrections.isEmpty ? "none" : corrections.joined(separator: ", ")); autocorrect undo rate \(percent(report.typing.undoRate)).")
-            lines.append("- Word decisions: \(decisions.isEmpty ? "none" : decisions.joined(separator: ", ")) (\"sample\" is the 5% sample of ordinary words).")
+            lines.append("- Word decisions: \(decisions.isEmpty ? "none" : decisions.joined(separator: ", ")) (\"plain\" is every other word; \"sample\" was a 5% sample in older builds).")
             lines.append("")
         }
 

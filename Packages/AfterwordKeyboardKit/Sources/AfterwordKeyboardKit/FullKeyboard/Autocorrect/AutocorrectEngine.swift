@@ -344,6 +344,17 @@ final class AutocorrectEngine {
         return typed.caseInsensitiveCompare(dismantled.original) == .orderedSame
     }
 
+    #if !AFTERWORD_DISTRIBUTION
+    /// Afterword (Training Capture): the dismantled autocorrection last erased and typed as some
+    /// other word than what was typed before it. Read once with `takeHandFix()`.
+    private var handFix: (original: String, corrected: String, typed: String)?
+
+    func takeHandFix() -> (original: String, corrected: String, typed: String)? {
+        defer { handFix = nil }
+        return handFix
+    }
+    #endif
+
     /// Consumes `dismantledCorrection` once `beforeInput` finishes retyping its original text
     /// at the same anchor, suppressing the unwanted correction and returning its undone changes.
     @discardableResult
@@ -366,6 +377,11 @@ final class AutocorrectEngine {
            dismantled.original.lowercased().hasPrefix(typed.lowercased() + " ") {
             return nil
         }
+        #if !AFTERWORD_DISTRIBUTION
+        if typed.caseInsensitiveCompare(dismantled.corrected) != .orderedSame {
+            handFix = (dismantled.original, dismantled.corrected, String(typed))
+        }
+        #endif
         clearDismantledCorrection()
         return nil
     }

@@ -43,7 +43,9 @@ REPORT_SCHEMA = "afterword.training.report"
 NIGHTLY_TIMEOUT = 3 * 3600
 PHONE_DIR = "Library/Application Support/Training"
 DEFAULT_VAULT = "~/Library/Application Support/Afterword/TrainingVault"
-KINDS = (("dictation", "dictations.jsonl"), ("outcome", "outcomes.jsonl"), ("typing", "typing.jsonl"))
+# `keystrokes`: every event of stretches of typing with the field's text (owner builds, DEC-22).
+KINDS = (("dictation", "dictations.jsonl"), ("outcome", "outcomes.jsonl"), ("typing", "typing.jsonl"),
+         ("keystrokes", "keystrokes.jsonl"))
 UUID_RE = re.compile(r"\A[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\Z")
 DAY_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 DAY = 86400.0
@@ -512,8 +514,8 @@ def find_boot_id(obj):
 
 def new_record(device_arg, now):
     return {"at": now, "ok": False, "error": None, "durationSec": None, "device": device_arg, "deviceID": None,
-            "noop": False, "ingested": {"dictation": 0, "outcome": 0, "typing": 0, "audio": 0},
-            "skipped": {"dictation": 0, "outcome": 0, "typing": 0}, "reasons": {}, "bytesCopied": 0,
+            "noop": False, "ingested": {"dictation": 0, "outcome": 0, "typing": 0, "keystrokes": 0, "audio": 0},
+            "skipped": {"dictation": 0, "outcome": 0, "typing": 0, "keystrokes": 0}, "reasons": {}, "bytesCopied": 0,
             "xcodeRunning": None, "transport": None, "locked": None, "unlockedSinceBoot": None,
             "bootedAt": None, "unattended": False}
 
@@ -1349,9 +1351,10 @@ def device_summary(vault, name, now, local):
     dev_dir = vault.p("devices", name)
     floor, dj = device_floor(vault, dev_dir, now)
     gen = dj.get("generation") if is_int(dj.get("generation")) else None
-    counts = {"dictations": 0, "typing": 0, "audio": 0}
+    counts = {"dictations": 0, "typing": 0, "keystrokes": 0, "audio": 0}
     for _, _, day in list_days(dev_dir):
-        for kind, fname, key in (("dictation", "dictations.jsonl", "dictations"), ("typing", "typing.jsonl", "typing")):
+        for kind, fname, key in (("dictation", "dictations.jsonl", "dictations"), ("typing", "typing.jsonl", "typing"),
+                                 ("keystrokes", "keystrokes.jsonl", "keystrokes")):
             for _, o, term in jsonl(read_bytes(os.path.join(day, fname))):
                 if (term and valid_record(kind, o, now) and o["capturedAt"] > floor
                         and (gen is None or o.get("generation") == gen)):
@@ -1784,6 +1787,12 @@ class TrainingPullTests(unittest.TestCase):
         self.put("typing.jsonl", {"schema": "afterword.training.typing", "v": 1, "id": uid(n),
                                   "capturedAt": at, "generation": gen, "kind": "decision"}, at)
 
+    def keystrokes(self, n, at, gen=1):
+        self.put("keystrokes.jsonl", {"schema": "afterword.training.keystrokes", "v": 1, "id": uid(n),
+                                      "capturedAt": at, "endedAt": at + 5, "generation": gen, "session": uid(90),
+                                      "segment": 0, "endedBy": "return",
+                                      "events": [{"kind": "touch", "phase": "began", "x": 10.5, "y": 20.25, "dt": 0}]}, at)
+
     def tomb(self, at, gen=1, n=None):
         body = {"id": uid(n)} if n is not None else {"all": True}
         with open(os.path.join(self.train, "tombstones.jsonl"), "a") as f:
@@ -1876,12 +1885,28 @@ class TrainingPullTests(unittest.TestCase):
         self.dictation(1, NOW - DAY)
         self.outcome(1, NOW - DAY)
         self.typing(2, NOW - DAY)
+        self.keystrokes(3, NOW - DAY)
         first = self.pull()
         second = self.pull()
-        self.assertEqual(first["ingested"], {"dictation": 1, "outcome": 1, "typing": 1, "audio": 1})
-        self.assertEqual(second["ingested"]["dictation"] + second["ingested"]["typing"], 0)
-        self.assertEqual(second["reasons"]["duplicate"], 3)
+        self.assertEqual(first["ingested"], {"dictation": 1, "outcome": 1, "typing": 1, "keystrokes": 1, "audio": 1})
+        self.assertEqual(second["ingested"]["dictation"] + second["ingested"]["typing"] + second["ingested"]["keystrokes"], 0)
+        self.assertEqual(second["reasons"]["duplicate"], 4)
         self.assertEqual(len(self.ids()), 1)
+
+    def test_keystrokes_are_collected_expire_and_follow_delete_everything(self):
+        self.keystrokes(1, NOW - DAY)
+        self.keystrokes(2, NOW - 40 * DAY)  # past the 21-day window
+        r = self.pull()
+        self.assertEqual(r["ingested"]["keystrokes"], 1)
+        self.assertEqual(r["reasons"].get("expired"), 1)
+        self.assertEqual(self.ids("keystrokes.jsonl"), [uid(1)])
+        kept = [o for _, o, t in jsonl(read_bytes(os.path.join(self.vault.p("devices", DEV), utc_day(NOW - DAY),
+                                                                "keystrokes.jsonl"))) if t]
+        self.assertEqual(kept[0]["events"][0]["x"], 10.5)
+        self.tomb(NOW - 10, gen=1)
+        self.device(generation=2)
+        self.pull()
+        self.assertEqual(self.ids("keystrokes.jsonl"), [])
 
     def test_truncated_wav_and_unterminated_lines(self):
         fresh = self.dictation(1, NOW - 60, wav=make_wav()[:30])

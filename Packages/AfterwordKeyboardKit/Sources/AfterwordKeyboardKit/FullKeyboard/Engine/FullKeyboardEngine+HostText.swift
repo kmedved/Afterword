@@ -113,7 +113,11 @@ extension FullKeyboardEngine {
     @discardableResult
     func withOwnEdit<T>(_ body: () -> T) -> T {
         ownEditDepth += 1
-        defer { ownEditDepth -= 1 }
+        defer {
+            ownEditDepth -= 1
+            // Afterword: Training Capture reads what the field holds once the edit is in.
+            if ownEditDepth == 0 { typingLog?.ownEditApplied() }
+        }
         return body()
     }
 

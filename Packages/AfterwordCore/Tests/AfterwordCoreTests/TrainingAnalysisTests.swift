@@ -222,6 +222,31 @@ struct TrainingProposalTests {
         #expect(TrainingCandidates.removingFiller("um", from: "Um, please call") == "Please call")
     }
 
+    @Test("Stop-correcting proposals count only confirmed keeps from builds that confirm them (DEC-22)")
+    func keepTypedWordUsesConfirmedKeeps() {
+        func typing(_ op: String, from: String, to: String, build: String? = "1.0 (7)") -> TrainingAnalyzedTyping {
+            var record = TrainingTypingRecord(capturedAt: now.timeIntervalSince1970 - 100, kind: "correction")
+            record.op = op
+            record.from = from
+            record.to = to
+            record.build = build
+            return TrainingAnalyzedTyping(deviceID: "11111111-2222-3333-4444-555555555555", record: record)
+        }
+        // New builds: 4 autocorrections, 2 undone (one by retyping), 1 kept, 1 erased for a third word.
+        let typed = [
+            typing("autocorrect", from: "ct", to: "act"), typing("autocorrect", from: "ct", to: "act"),
+            typing("autocorrect", from: "ct", to: "act"), typing("autocorrect", from: "ct", to: "act"),
+            typing("autocorrect_undo", from: "act", to: "ct"), typing("autocorrect_undo", from: "act", to: "ct"),
+            typing("autocorrect_kept", from: "ct", to: "act"),
+            typing("autocorrect_handfix", from: "act", to: "cat"),
+            // An older build's record: one autocorrection, never undone, still counts as kept.
+            typing("autocorrect", from: "ct", to: "act", build: nil),
+        ]
+        let candidates = TrainingCandidates.propose(dictations: [], typing: typed, corpus: [], isCommonWord: nil, limit: 50)
+        let keep = candidates.first { $0.kind == .keepTypedWord && $0.from == "ct" }
+        #expect(keep?.suites[TrainingCandidates.typingSuite] == TrainingScore(cases: 4, fixes: 2, breaks: 2))
+    }
+
     @Test("The G2 corpus parser reads column 6 and skips short or comment rows")
     func g2Corpus() {
         let tsv = "# header\nnames_01\tcode\tnames\tSamantha\tspoken\tReference one.\tA|B\nbad\trow\ncode_01\tcode\tsym\tDaniel\tspoken\tReference two.\tx"

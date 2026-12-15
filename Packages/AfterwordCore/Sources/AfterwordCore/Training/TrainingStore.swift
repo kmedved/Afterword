@@ -15,6 +15,7 @@ public final class TrainingStore: @unchecked Sendable {
     public static let dictationsFileName = "dictations.jsonl"
     public static let outcomesFileName = "outcomes.jsonl"
     public static let typingFileName = "typing.jsonl"
+    public static let keystrokesFileName = "keystrokes.jsonl"
     public static let audioFolderName = "audio"
     public static let derivedFolderName = "derived"
     static let lockFileName = ".lock"
@@ -23,6 +24,7 @@ public final class TrainingStore: @unchecked Sendable {
         public var dictations = 0
         public var outcomes = 0
         public var typing = 0
+        public var keystrokes = 0
         public var audioFiles = 0
         public var totalBytes: Int64 = 0
         public var oldestCapture: Date?
@@ -115,7 +117,7 @@ public final class TrainingStore: @unchecked Sendable {
                 for day in dayFolders() {
                     let copy = destination.appendingPathComponent(day.lastPathComponent, isDirectory: true)
                     try fileManager.createDirectory(at: copy, withIntermediateDirectories: false)
-                    for name in [Self.dictationsFileName, Self.outcomesFileName, Self.typingFileName] {
+                    for name in [Self.dictationsFileName, Self.outcomesFileName, Self.typingFileName, Self.keystrokesFileName] {
                         let source = day.appendingPathComponent(name)
                         if isRegularFile(source) { try fileManager.copyItem(at: source, to: copy.appendingPathComponent(name)) }
                     }
@@ -225,6 +227,40 @@ public final class TrainingStore: @unchecked Sendable {
                 ok = ensureDirectory(day) && append(lines, to: day.appendingPathComponent(Self.typingFileName)) && ok
             }
             return ok
+        }
+    }
+
+    /// Keeps stretches of keystrokes, stamped with the current generation, when typing capture
+    /// is on. Like `appendTyping`, anything captured before the last Delete Everything is dropped.
+    @discardableResult
+    public func appendKeystrokes(_ records: [TrainingKeystrokeRecord]) -> Bool {
+        guard !records.isEmpty else { return true }
+        return withLock(orElse: false) {
+            guard let info = readDevice(), info.isCapturing, info.includeTyping else { return false }
+            let deleted = lastDeleteEverything()
+            var byDay: [String: [TrainingKeystrokeRecord]] = [:]
+            for var record in records where TrainingCapture.isValidID(record.id) && record.capturedAt > deleted {
+                record.generation = info.generation
+                byDay[TrainingCapture.dayFolderName(for: Date(timeIntervalSince1970: record.capturedAt)), default: []].append(record)
+            }
+            var ok = true
+            for (name, lines) in byDay {
+                let day = root.appendingPathComponent(name, isDirectory: true)
+                ok = ensureDirectory(day) && append(lines, to: day.appendingPathComponent(Self.keystrokesFileName)) && ok
+            }
+            return ok
+        }
+    }
+
+    /// Every stretch of keystrokes of the current generation inside the window.
+    public func liveKeystrokes(now: Date = Date(), retentionDays override: Int? = nil, purgeBefore extraPurge: Double? = nil) -> [TrainingKeystrokeRecord] {
+        withLock(orElse: []) {
+            let (floor, _) = windowFloor(now: now, override: override, extraPurge: extraPurge)
+            let generation = readDevice()?.generation
+            return dayFolders().flatMap { day -> [TrainingKeystrokeRecord] in
+                let records: [TrainingKeystrokeRecord] = readLines(day.appendingPathComponent(Self.keystrokesFileName))
+                return records.filter { record in record.capturedAt > floor && (generation.map { record.generation == $0 } ?? true) }
+            }
         }
     }
 
@@ -472,7 +508,9 @@ public final class TrainingStore: @unchecked Sendable {
                 summary.outcomes += lineCount(day.appendingPathComponent(Self.outcomesFileName))
                 let typing = lineCount(day.appendingPathComponent(Self.typingFileName))
                 summary.typing += typing
-                if typing > 0, let start = TrainingCapture.dayStart(forFolderName: day.lastPathComponent)?.timeIntervalSince1970 {
+                let keystrokes = lineCount(day.appendingPathComponent(Self.keystrokesFileName))
+                summary.keystrokes += keystrokes
+                if typing + keystrokes > 0, let start = TrainingCapture.dayStart(forFolderName: day.lastPathComponent)?.timeIntervalSince1970 {
                     oldest = min(oldest ?? start, start)
                 }
                 summary.audioFiles += audioFiles(in: day).count
@@ -613,7 +651,79 @@ public final class TrainingStore: @unchecked Sendable {
             removed += typing.count - keptTyping.count
             _ = rewrite(keptTyping, to: typingURL)
         }
+        removed += removeStampedLines(in: day.appendingPathComponent(Self.keystrokesFileName)) {
+            expired($0.capturedAt) || $0.generation < generation
+        }
         return removed
+    }
+
+    /// The fields every kept line carries, read without decoding the rest of a long line.
+    private struct LineStamp: Decodable {
+        var capturedAt: Double
+        var generation: Int
+    }
+
+    /// Drops the lines `doomed` picks (and unreadable or torn ones), keeping the rest byte for
+    /// byte. Streams the file a chunk at a time, and rewrites it (through a temporary file, then
+    /// a rename) only when something goes: the keyboard sweeps too, under a tight memory limit.
+    private func removeStampedLines(in url: URL, doomed: (LineStamp) -> Bool) -> Int {
+        let decoder = JSONDecoder()
+        func keeps(_ line: Data) -> Bool {
+            guard let stamp = try? decoder.decode(LineStamp.self, from: line) else { return false }
+            return !doomed(stamp)
+        }
+        var removed = 0
+        guard forEachLine(in: url, { line, _ in if !keeps(line) { removed += 1 } }), removed > 0 else { return 0 }
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).sweep")
+        try? fileManager.removeItem(at: temporary)
+        guard fileManager.createFile(atPath: temporary.path, contents: nil),
+              let handle = try? FileHandle(forWritingTo: temporary) else { return 0 }
+        protect(temporary)
+        var kept = 0
+        var failed = false
+        _ = forEachLine(in: url) { line, _ in
+            guard !failed, keeps(line) else { return }
+            do {
+                try handle.write(contentsOf: line)
+                try handle.write(contentsOf: Data([0x0A]))
+                kept += 1
+            } catch {
+                failed = true
+            }
+        }
+        try? handle.close()
+        guard !failed else {
+            try? fileManager.removeItem(at: temporary)
+            return 0
+        }
+        if kept == 0 {
+            try? fileManager.removeItem(at: temporary)
+            try? fileManager.removeItem(at: url)
+        } else if rename(temporary.path, url.path) != 0 {
+            try? fileManager.removeItem(at: temporary)
+            return 0
+        }
+        return removed
+    }
+
+    /// Calls `body` with each line of `url` (without its newline; `terminated` false for a torn
+    /// last line), reading 256 KB at a time. False when the file can't be read.
+    @discardableResult
+    private func forEachLine(in url: URL, _ body: (Data, _ terminated: Bool) -> Void) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        var buffer = Data()
+        while let chunk = try? handle.read(upToCount: 256 * 1_024), !chunk.isEmpty {
+            buffer.append(chunk)
+            var start = buffer.startIndex
+            while let newline = buffer[start...].firstIndex(of: 0x0A) {
+                if newline > start { body(Data(buffer[start..<newline]), true) }
+                start = buffer.index(after: newline)
+            }
+            buffer = Data(buffer[start...])
+        }
+        if !buffer.isEmpty { body(buffer, false) }
+        return true
     }
 
     private func removeAudio(in day: URL, ids: (String) -> Bool) -> Int {
@@ -685,9 +795,15 @@ public final class TrainingStore: @unchecked Sendable {
         return lines.compactMap { $0.isEmpty ? nil : try? decoder.decode(T.self, from: Data($0)) }
     }
 
+    /// Newlines in `url`, counted a chunk at a time (a day of keystrokes can be large).
     private func lineCount(_ url: URL) -> Int {
-        guard let data = try? Data(contentsOf: url) else { return 0 }
-        return data.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return 0 }
+        defer { try? handle.close() }
+        var count = 0
+        while let chunk = try? handle.read(upToCount: 256 * 1_024), !chunk.isEmpty {
+            count += chunk.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
+        }
+        return count
     }
 
     private func encodeLines<T: Encodable>(_ values: [T]) -> Data? {

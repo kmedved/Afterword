@@ -307,16 +307,27 @@ public enum TrainingCandidates {
         case .keepTypedWord:
             let typed = draft.from ?? "", corrected = draft.to ?? ""
             title = "Typing: stop correcting “\(typed)” to “\(corrected)”"
-            var undone = 0, autocorrected = 0
+            // Fixes every undone autocorrection; loses every one the owner kept. Builds that stamp
+            // `build` say so (`autocorrect_kept`: still in the field when it was sent, left or
+            // hidden). Older records only had undos, so there every autocorrection not undone
+            // counts as kept, as before; erased and retyped as some third word is neither.
+            var undone = 0, kept = 0, oldUndone = 0, oldAutocorrected = 0
             for item in typing where item.record.kind == "correction" {
-                if item.record.op == "autocorrect_undo", item.record.to == typed, item.record.from == corrected {
+                let record = item.record
+                switch record.op {
+                case "autocorrect_undo" where record.to == typed && record.from == corrected:
                     undone += 1
-                } else if item.record.op == "autocorrect", item.record.from == typed, item.record.to == corrected {
-                    autocorrected += 1
+                    if record.build == nil { oldUndone += 1 }
+                case "autocorrect_kept" where record.from == typed && record.to == corrected:
+                    kept += 1
+                case "autocorrect" where record.from == typed && record.to == corrected && record.build == nil:
+                    oldAutocorrected += 1
+                default:
+                    break
                 }
             }
-            // Fixes every undone autocorrection; loses every one the owner kept.
-            suites[typingSuite] = TrainingScore(cases: max(autocorrected, undone), fixes: undone, breaks: max(0, autocorrected - undone))
+            let breaks = kept + max(0, oldAutocorrected - oldUndone)
+            suites[typingSuite] = TrainingScore(cases: undone + breaks, fixes: undone, breaks: breaks)
         case .engine:
             let engine = draft.from ?? ""
             title = "Engine: \(engine) for \(draft.source ?? "dictation")"

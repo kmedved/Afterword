@@ -548,6 +548,7 @@ final class FullKeyboardEngine {
         // replacement's shortcut, which may hold digits or punctuation ("ad2").
         let before = textBefore
         let replacing = autocorrect.textReplacement(before: before)?.typed ?? AutocorrectEngine.currentToken(in: before)
+        typingLog?.didFinishWord(replacing == suggestion.replacement ? replacing : nil)
         if let journal = learning {
             let token = replacing
             if let token, !token.isEmpty, token != suggestion.replacement {
@@ -586,6 +587,7 @@ final class FullKeyboardEngine {
         commitHangulComposition()
         adaptiveTouch?.forget()
         learning?.didFinish(word: AutocorrectEngine.currentToken(in: typingContext), language: autocorrect.language.rawValue)
+        typingLog?.didFinishWord(AutocorrectEngine.currentToken(in: typingContext))
         insert(text, source: source)
     }
 
@@ -924,6 +926,7 @@ final class FullKeyboardEngine {
             let afterSwipe = swipedWord != nil
             swipedWord = nil
             learning?.didFinish(word: AutocorrectEngine.currentToken(in: typingContext), language: autocorrect.language.rawValue)
+        typingLog?.didFinishWord(AutocorrectEngine.currentToken(in: typingContext))
             syncLearning()
             onReturn?()
             // A text replacement and the word's own correction go in on return too, as on
@@ -933,6 +936,8 @@ final class FullKeyboardEngine {
                 autocorrect.decoderTaps = currentTokenTaps
                 _ = finishWord(ending: "")
             }
+            // Afterword: what the field holds as Return goes in (Training Capture ends a stretch).
+            typingLog?.edit("return")
             insert("\n", source: nil)
         case .layerSwitch:
             layerSwitchEnded(touch, at: point)
@@ -985,6 +990,7 @@ final class FullKeyboardEngine {
         if takesSwipeBack, !deletesSwipedWordsLetterByLetter, let swiped, deleteSwipedWord(swiped) { return }
         let before = typingContext
         learning?.willErase(word: AutocorrectEngine.currentToken(in: before))
+        typingLog?.willErase(word: AutocorrectEngine.currentToken(in: before))
         if autocorrect.revertibleCorrection(before: before.map { String($0.dropLast()) }) == nil {
             adaptiveLearning?.willDelete(before: before)
         }
@@ -1017,6 +1023,7 @@ final class FullKeyboardEngine {
             return
         }
         learning?.willErase(word: AutocorrectEngine.currentToken(in: before))
+        typingLog?.willErase(word: AutocorrectEngine.currentToken(in: before))
         var count = 0
         var index = before.endIndex
         while index > before.startIndex, before[before.index(before: index)].isWhitespace {
@@ -1090,6 +1097,7 @@ final class FullKeyboardEngine {
         // "approx." and "etc." are abbreviations, not typos.
         if mark == ".", AutocorrectEngine.abbreviations.contains(token.lowercased()) { return false }
         learning?.didFinish(word: token, language: autocorrect.language.rawValue)
+        typingLog?.didFinishWord(token)
         syncLearning()
         autocorrect.decoderTaps = currentTokenTaps
         guard finishWord(ending: text, sureOnly: beforeSlash) else { return false }
@@ -1162,12 +1170,28 @@ final class FullKeyboardEngine {
         guard let token = AutocorrectEngine.currentToken(in: before) else { return false }
         if field.takesWords, target.autocorrectionType != .no,
            let undone = autocorrect.consumeDismantledRetype(beforeInput: before) {
-            typingLog?.edit("autocorrect_undo", [TypingLogField("revertedVia", .string("retype"))])
+            for change in undone {
+                typingLog?.edit("autocorrect_undo", [
+                    TypingLogField("revertedVia", .string("retype")),
+                    TypingLogField("deleted", .string(change.to)),
+                    TypingLogField("inserted", .string(change.from)),
+                ])
+            }
             for change in undone {
                 learning?.record(.undone, typed: change.to, final: change.from, language: change.language?.rawValue)
             }
             return false
         }
+        #if !AFTERWORD_DISTRIBUTION
+        if let handFix = autocorrect.takeHandFix() {
+            typingLog?.edit("autocorrect_handfix", [
+                TypingLogField("deleted", .string(handFix.corrected)),
+                TypingLogField("inserted", .string(handFix.typed)),
+                TypingLogField("original", .string(handFix.original)),
+                TypingLogField("src", .string("retype")),
+            ])
+        }
+        #endif
         if !sureOnly, let finished = finishedWord, before == finished.before + token,
            let taps = finished.taps, let space = finished.space, field.takesWords, target.autocorrectionType != .no,
            let merged = autocorrect.merge(
@@ -1335,6 +1359,7 @@ final class FullKeyboardEngine {
         let token = AutocorrectEngine.currentToken(in: beforeSpace)
         let taps = currentTokenTaps
         learning?.didFinish(word: token, language: autocorrect.language.rawValue)
+        typingLog?.didFinishWord(token)
         syncLearning()
         autocorrect.decoderTaps = taps
         if !afterSwipe, applyTextReplacement(ending: ending) {

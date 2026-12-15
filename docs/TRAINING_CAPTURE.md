@@ -41,11 +41,17 @@ hands its own push-to-talk dictations to it over a restricted SSH key
 | --- | --- | --- |
 | Keyboard dictation | `KeyboardLocalDictation` (in-keyboard engines), typed into the field it started in | WAV (moved, never copied), raw → formatted → cleaned → **actually inserted** text, engine and cleanup details, non-PII field traits |
 | Dictation outcome | `DictationOutcomeTracker` (`AfterwordKeyboardKit`) | `unchanged`, `edited` (the dictation's final text only), `undone`, `redictated`, `unknown` |
-| Keyboard typing | `TypingLogger`'s word decisions and corrections | autocorrect / close-call / decoder-disagreement word decisions with that word's taps, autocorrect undos and suggestion picks, plus a 5 % sample of ordinary words; **never** the previous word, the surrounding text, or a keystroke stream |
+| Keyboard typing | `TypingLogger`'s word decisions and corrections (`typing.jsonl`) | **every** word's decision with its taps, the word before it, the text before the cursor (what the typing model read, up to 400 characters) and what the strip showed; every autocorrection, undo (strip, Backspace, retroactive, erase-and-retype), hand fix, retype, strip pick and kept-typed pick; and `autocorrect_kept` for each autocorrection still in the field when it was sent, left or hidden (DEC-22) |
+| Keyboard keystrokes | `TypingKeystrokeRecorder` (`keystrokes.jsonl`) | every event the typing log sees, in stretches of one field's typing: the key map, each touch (position, time, radius, key, the key under it), every edit, what the strip showed, each word's decision with the text before the cursor, the field's text when the stretch began, whenever it changed, and as it was left, and the field's traits; in **every** field the keys type in, passwords and keys included (DEC-22) |
 | Mac push-to-talk | `MacDictationController`, inserted into the target it started in | 16 kHz WAV, raw → formatted → cleaned → inserted text, engine, app bundle ID (no outcome: the Mac can't see later edits) |
 
-**Never kept** (checked before anything is written, and again when a record is finalized —
-`KeyboardCapturePolicy`): secure fields; every literal field (`KeyboardFieldPolicy`); every content
+**Typing is never filtered** (owner builds, DEC-22): the keyboard keeps everything typed with its
+keys in every field it types in, including literal, search and code fields, and passwords or API
+keys typed into ordinary fields. (iOS hands secure text entry to the system keyboard, so the keys
+never see those.) The opt-in diagnostics files keep their own check below.
+
+**Dictations are never kept** (checked before anything is written, and again when a record is
+finalized — `KeyboardCapturePolicy`): secure fields; every literal field (`KeyboardFieldPolicy`); every content
 type `TypingJournal` refuses to learn from (passwords, codes, usernames, emails, URLs, phone
 numbers, postal addresses, every payment-card field); search fields (`.webSearch`, Return = Search,
 Go, Google, Yahoo or Route); number and phone pads; terminal-like fields; unknown traits; a field or
@@ -90,7 +96,7 @@ unless the keyboard saw it still in place.
 ## Controls
 
 - **iPhone · Settings › Keyboard › Training Capture:** Keep Dictations for Training (on by
-  default), Pause, Keep For, Include Typing Corrections, counts and size, oldest capture and the
+  default), Pause, Keep For, Include Everything I Type, counts and size, oldest capture and the
   next deletion, "Collected by Mac Studio …", Forget Last Dictation, Delete Everything.
 - **Keyboard:** a tray in the recording panel while this dictation will be kept; **tap it** to
   keep this one out (it turns into an empty tray). Settings › Forget Last Dictation removes one
@@ -130,6 +136,7 @@ Training/
     dictations.jsonl
     outcomes.jsonl          written into the dictation's capture-day folder
     typing.jsonl
+    keystrokes.jsonl        stretches of every keystroke with the field's text (DEC-22)
     audio/<dictation id>.wav
 ```
 
@@ -201,9 +208,36 @@ close in length; a selection, or a bracket not found exactly once, is `unknown`.
  "posture":"portrait","isSplit":false}
 ```
 
-`kind` is `decision` (`reason`: `autocorrect`, `close`, `decoder`, `nearMiss`, `sample`) or
-`correction` (`op`: `autocorrect`, `autocorrect_undo`, `suggestion`, with `from`, `to`,
-`deleted`, `inserted`, `src`, and the correction's layout features).
+`kind` is `decision` (`reason`: `autocorrect`, `close`, `decoder`, `nearMiss`, `plain`; older
+records `sample`) with `previous`, `context` (the text before the cursor) and `strip`, or
+`correction` (`op`: `autocorrect`, `autocorrect_undo`, `autocorrect_kept`,
+`autocorrect_handfix`, `retyped`, `kept_typed`, `suggestion`, with `from`, `to`, `original` (what
+was typed before an erased autocorrection), `src`, and the correction's layout features). Records
+from builds with DEC-22 carry `build` and `segment` (the `keystrokes.jsonl` stretch they were
+typed in); the nightly "stop correcting X to Y" score counts only their `autocorrect_kept` as
+keeps, and older records' unconfirmed autocorrections as before.
+
+#### `keystrokes.jsonl`
+
+```json
+{"schema":"afterword.training.keystrokes","v":1,"id":"<uuid>","capturedAt":1765560000.0,
+ "endedAt":1765560012.4,"generation":3,"session":"<uuid>","segment":4,"endedBy":"return",
+ "build":"1.0 (42)","document":"<uuid>","uptime":81234.512,
+ "field":{"kind":"text","keyboardType":0,"returnKey":9,"autocorrection":0,"autocapitalization":2},
+ "start":{"before":"Lunch? ","after":""},"end":{"before":"Lunch? the autocorrect is subpar","after":""},
+ "events":[{"kind":"layout","repeated":true,"dt":0,"width":466,"keys":[{"k":"q","r":0,"f":[..],"h":[..]}]},
+           {"kind":"touch","phase":"began","id":12,"t":81234.53,"x":201.5,"y":88.25,"key":"t","dt":18},
+           {"kind":"edit","op":"insert","inserted":"t","src":"key","dt":64},
+           {"kind":"word_decision","typed":"thenautocror","ctx":"Lunch? thenautocror","dt":2510},
+           {"kind":"text","before":"…","after":"","dt":3001}]}
+```
+
+One stretch of one field's typing, ending at Return (`end` is the text as sent, read before the
+app clears it), another field, the keyboard hiding, 30 s without an event, or 1,500 events or
+3 minutes. Each stretch repeats the latest key map and geometry first (`repeated`), so it replays
+on its own. `dt` is milliseconds after the stretch's first event; touch `t` is the same uptime
+clock as `uptime`. The text kept at `start`/`end` is up to 4,000 characters each side of the
+cursor (what iOS hands the keyboard), and 600 with each `text` change and word decision.
 
 #### `tombstones.jsonl`
 
@@ -259,7 +293,7 @@ pull holds the vault's lock at that moment (then at a later launch: launch never
 - `settings.json`: `{"schema":"afterword.training.vault-settings","v":1,"retentionDays":21,
   "fixtureCap":500,"purgeBefore":null,"localDeviceID":"<uuid>","hubHost":null,"updatedAt":…}`.
   A missing file means the defaults. `hubHost` is set only on a Mac that hands off.
-- `ledger.jsonl`: `{"deviceID","kind":"dictation|outcome|typing","id","sha256","capturedAt",
+- `ledger.jsonl`: `{"deviceID","kind":"dictation|outcome|typing|keystrokes","id","sha256","capturedAt",
   "ingestedAt"}` plus `{"deviceID","kind","id","purgedAt"}` lines for tombstoned records. It never
   holds text or audio: `sha256` hashes the record's JSONL line. It lets a pull refuse a record it
   already ingested or purged, so a stale copy on the phone can't bring it back. Lines are dropped
@@ -412,7 +446,7 @@ A handoff is received **before** the vault's lock is taken, into `TrainingVault/
 limits (2 minutes idle, 30 minutes in all, 2 GB, 512 MB per file, 100,000 entries). The tar is
 read entry by entry and never extracted with `tarfile.extract`: only regular files and folders
 are accepted, and only the store's own paths (`device.json`, `tombstones.jsonl`, `<UTC
-day>/<dictations|outcomes|typing>.jsonl` and `<UTC day>/audio/<id>.wav`); absolute paths, `..`,
+day>/<dictations|outcomes|typing|keystrokes>.jsonl` and `<UTC day>/audio/<id>.wav`); absolute paths, `..`,
 links, devices and anything else are refused, and files are created with `O_EXCL | O_NOFOLLOW`. An
 upload that stops before the archive's end marker (a connection dropped between two entries) is
 refused whole. The upload's `device.json` must name the key's device id exactly (the ledger keys
