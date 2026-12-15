@@ -31,12 +31,14 @@ Nothing here generates Swift sources.
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from asrbench import ledger, stats  # noqa: E402
+from asrbench import vault as vaultlib  # noqa: E402
 from asrbench.util import LEDGER, atomic_write_text, canonical_json  # noqa: E402
 
 SCHEMA = "afterword.asr-bench.frontier/1"
@@ -120,6 +122,15 @@ def _latest_group(groups):
     return max(groups, key=lambda k: (len(groups[k]), max(r["created"] for r in groups[k].values())))
 
 
+def timing_candidates(runs, privacy_tier, suite_sha256):
+    """Latency runs that may time a suite: the same privacy tier (a public frontier never uses private timing, nor
+    the other way round), and for a private suite only timing on that same suite version."""
+    out = [r for r in runs if r.get("privacy_tier") == privacy_tier]
+    if privacy_tier != "public":
+        out = [r for r in out if r.get("suite_sha256") == suite_sha256]
+    return out
+
+
 def build(runs, load_scores, draws=stats.DRAWS, seed=stats.SEED, min_clusters=stats.MIN_CLUSTERS, include_private=False):
     visible = [r for r in runs if include_private or is_public(r)]
     accuracy = [r for r in visible if r["mode"] == "accuracy" and r.get("app_exit", 0) == 0]
@@ -153,6 +164,7 @@ def build(runs, load_scores, draws=stats.DRAWS, seed=stats.SEED, min_clusters=st
             candidates = [r for r in latency if ledger.is_ptt_latency_run(r)]
         else:
             candidates = [r for r in latency if r.get("bench_path") == "recording"]
+        candidates = timing_candidates(candidates, next(iter(chosen.values())).get("privacy_tier"), chosen_key[0])
         for device in devices:
             workloads = {}
             for run in candidates:
@@ -264,10 +276,17 @@ def main():
     parser.add_argument("--min-clusters", type=int, default=stats.MIN_CLUSTERS)
     args = parser.parse_args()
     out = Path(args.out or Path(args.ledger) / "frontier.json")
-    if args.include_private:
-        for target in filter(None, (out, args.markdown)):
-            if ledger.inside_git_checkout(target):
-                raise SystemExit(f"--include-private won't write private-suite numbers inside a git checkout ({target})")
+    vault_root = vaultlib.vault_root_for(args.ledger)
+    for target in filter(None, (out, args.markdown)):
+        if args.include_private and ledger.inside_git_checkout(target):
+            raise SystemExit(f"--include-private won't write private-suite numbers inside a git checkout ({target})")
+        if vault_root is not None and Path(os.path.realpath(target)).parent != Path(os.path.realpath(args.ledger)):
+            # Retention removes everything directly in the vault's ledger folder when its runs go.
+            raise SystemExit(f"a bench vault's frontier stays in its ledger folder ({args.ledger}): {target}")
+    try:
+        vaultlib.prune_if_vault_ledger(args.ledger)
+    except vaultlib.VaultError as error:
+        raise SystemExit(f"refusing to read private runs without retention ({error})")
     runs = ledger.list_runs(args.ledger)
 
     def load_scores(run):
@@ -275,6 +294,8 @@ def main():
 
     doc = build(runs, load_scores, args.draws, args.seed, args.min_clusters, include_private=args.include_private)
     atomic_write_text(out, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    if vault_root is not None:
+        os.chmod(out, 0o600)
     print(f"{len(doc['frontiers'])} frontiers over {len(doc['devices'])} device classes -> {out}")
     if doc["note"]:
         print(f"  {doc['note']}; untimed: {', '.join(doc['accuracy_without_timing'])}")

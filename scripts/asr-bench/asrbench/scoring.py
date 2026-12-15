@@ -16,6 +16,10 @@ Rules (docs/ASR_BENCH.md):
   words), and MeetEval cpWER/tcpWER/DER per provenance group when the run has speaker output (a failed meeting
   is scored as an empty transcript, i.e. every word deleted).
 - Latency runs with a failed clip report no p50/p95: their workload is incomplete.
+- A reference may mark audio a person couldn't make out with `suite.UNSURE_TOKEN`: it aligns as a wildcard that
+  matches any hypothesis words at no cost and counts no reference words (excluded, never guessed).
+- A suite can attach a note to a provenance group (`provenance_notes` in suite.json, e.g. the private gold set's
+  agreement-bias caveat); it is carried into scores.json and printed with that group's numbers.
 """
 
 import json
@@ -23,7 +27,7 @@ import subprocess
 from pathlib import Path
 
 from . import align
-from .suite import selection_sha256
+from .suite import UNSURE_TOKEN, selection_sha256
 from .textnorm import KEYBOARD
 from .util import VENV_PYTHON, percentile
 
@@ -51,6 +55,11 @@ def index_rows(rows, selection):
             raise ScoreError(f"row for clip {clip_id!r}, which is not in this run's selection")
         out[clip_id] = row
     return out
+
+
+def reference_words(words):
+    """Reference words that count: every normalized word except unsure markers."""
+    return sum(1 for word in words if word != UNSURE_TOKEN)
 
 
 def row_failure(row):
@@ -89,8 +98,10 @@ def aggregate(clips, ids, norm):
     return out
 
 
-def repetition_loops(words, ref_words):
-    """N-grams (n <= 8) repeated back to back more often than the reference ever repeats them."""
+def repetition_loops(words, ref_words, private=False):
+    """N-grams (n <= 8) repeated back to back more often than the reference ever repeats them. Each loop has its
+    length in words, repeat count and starting word; `private` leaves the words themselves out (a private suite's
+    scores must not carry transcript text)."""
     def runs(seq, n):
         best = {}
         i = 0
@@ -100,7 +111,8 @@ def repetition_loops(words, ref_words):
             while seq[i + count * n:i + (count + 1) * n] == list(gram):
                 count += 1
             if count > 1:
-                best[gram] = max(best.get(gram, 0), count)
+                if count > best.get(gram, (0, 0))[0]:
+                    best[gram] = (count, i)
                 i += (count - 1) * n
             i += 1
         return best
@@ -109,16 +121,21 @@ def repetition_loops(words, ref_words):
     for n in range(1, 9):
         threshold = 6 if n == 1 else 4 if n == 2 else 3
         ref_runs = runs(ref_words, n)
-        for gram, count in runs(words, n).items():
-            if count >= threshold and count > ref_runs.get(gram, 1):
-                found.append({"ngram": " ".join(gram), "repeats": count})
+        for gram, (count, start) in runs(words, n).items():
+            if count >= threshold and count > ref_runs.get(gram, (1, 0))[0]:
+                loop = {"ngram_words": n, "repeats": count, "start_word": start}
+                if not private:
+                    loop["ngram"] = " ".join(gram)
+                found.append(loop)
     # Keep the longest loop for overlapping n-grams ("a b a b a b" is also "a b" x3): biggest span first.
-    found.sort(key=lambda f: -len(f["ngram"].split()) * f["repeats"])
+    found.sort(key=lambda f: -f["ngram_words"] * f["repeats"])
     return found[:5]
 
 
 def long_dropouts(ops, min_words=DROPOUT_MIN_WORDS):
-    """Runs of deleted reference words (insertions inside a run don't end it; a hit or substitution does)."""
+    """Runs of deleted reference words (insertions inside a run don't end it; a hit or substitution does).
+    Wildcard steps ("w", unsure reference audio) neither extend nor end a run, and positions count every
+    alignment step that consumes a reference token or a wildcard."""
     out = []
     ref_pos = run_start = run_len = 0
     for op in ops + "C":
@@ -127,7 +144,7 @@ def long_dropouts(ops, min_words=DROPOUT_MIN_WORDS):
                 run_start = ref_pos
             run_len += 1
             ref_pos += 1
-        elif op == "I":
+        elif op in ("I", "w"):
             continue
         else:
             if run_len >= min_words:
@@ -213,13 +230,15 @@ def score_run(suite, rows, normalizers, selection=None, engine_family=None, late
         hyps = dict(zip(ok_ids, normalizer.normalize_many(hyp_texts)))
         for clip_id in selection:
             ref = refs[clip_id]
+            words = reference_words(ref)
             if clips[clip_id]["status"] == "ok":
-                result = align.align(ref, hyps[clip_id])
-                clips[clip_id]["counts"][name] = [len(ref), result.substitutions, result.deletions, result.insertions]
+                result = (align.align_wildcards(ref, hyps[clip_id], UNSURE_TOKEN) if UNSURE_TOKEN in ref
+                          else align.align(ref, hyps[clip_id]))
+                clips[clip_id]["counts"][name] = [words, result.substitutions, result.deletions, result.insertions]
                 if name == KEYBOARD:
                     primary_ops[clip_id] = result.ops
             else:
-                clips[clip_id]["counts"][name] = [len(ref), 0, len(ref), 0]
+                clips[clip_id]["counts"][name] = [words, 0, words, 0]
         if name == KEYBOARD:
             normalized_kb = {"ref": refs, "hyp": hyps}
 
@@ -240,6 +259,9 @@ def score_run(suite, rows, normalizers, selection=None, engine_family=None, late
         "engine_family": engine_family, "model_family": model_family,
         "normalizers": {name: n.version for name, n in normalizers.items()},
         "groups": groups, "clips": clips, "failures": failures,
+        "provenance_notes": {p: note for p, note in sorted((suite.meta.get("provenance_notes") or {}).items())
+                             if p in groups} or None,
+        "unsure_reference_clips": sum(1 for i in selection if UNSURE_TOKEN in (suite.by_id[i]["ref_text"] or "")) or None,
         "excluded": {"reason": f"reference produced by the engine's own model family ({model_family})", "ids": excluded}
         if excluded else None,
         "timing": timing_summary([by_id[i] for i in ok_ids], latency=latency),
@@ -248,19 +270,22 @@ def score_run(suite, rows, normalizers, selection=None, engine_family=None, late
         # A latency number from a workload with holes isn't comparable with a complete one.
         out["timing"].update(p50_ms=None, p95_ms=None, incomplete=f"{len(failures)} clips failed")
     if normalized_kb:
-        out.update(_behavior_checks(suite, selection, clips, by_id, ok_ids, normalized_kb, primary_ops))
+        out.update(_behavior_checks(suite, selection, clips, by_id, ok_ids, normalized_kb, primary_ops,
+                                    private=suite.meta.get("privacy_tier") == "private"))
     if meeteval and KEYBOARD in normalizers:
         out["meeteval"] = _meeteval(suite, selection, clips, by_id, normalizers[KEYBOARD], meeteval_runner)
     return out
 
 
-def _behavior_checks(suite, selection, clips, by_id, ok_ids, normalized, ops):
+def _behavior_checks(suite, selection, clips, by_id, ok_ids, normalized, ops, private=False):
     silence = {"clips": 0, "clips_with_text": 0, "inserted_words": 0, "minutes": 0.0}
     gap_words = gap_minutes = 0.0
     loops, dropouts = [], []
     for clip_id in selection:
         clip = suite.by_id[clip_id]
-        if not normalized["ref"][clip_id]:
+        if not reference_words(normalized["ref"][clip_id]):
+            if normalized["ref"][clip_id]:
+                continue  # all unsure: nothing to judge, not silence either
             silence["clips"] += 1
             silence["minutes"] += clip["dur_s"] / 60
             if clip_id in normalized["hyp"]:
@@ -270,7 +295,7 @@ def _behavior_checks(suite, selection, clips, by_id, ok_ids, normalized, ops):
             continue
         if clip_id not in normalized["hyp"]:
             continue
-        found = repetition_loops(normalized["hyp"][clip_id], normalized["ref"][clip_id])
+        found = repetition_loops(normalized["hyp"][clip_id], normalized["ref"][clip_id], private=private)
         if found:
             loops.append({"id": clip_id, "loops": found})
         runs = long_dropouts(ops[clip_id])

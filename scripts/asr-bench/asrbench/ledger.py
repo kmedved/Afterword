@@ -142,11 +142,12 @@ def is_ptt_latency_run(run):
 
 
 def inside_git_checkout(path):
-    """Whether `path` (existing or not) is inside a git work tree."""
-    current = Path(os.path.abspath(path))
-    for folder in (current, *current.parents):
-        if (folder / ".git").exists():
-            return True
+    """Whether `path` (existing or not) is inside a git work tree, judged on both the path as given and its real
+    path (so a symlink into a checkout, or out of one, can't hide it)."""
+    for current in {Path(os.path.abspath(path)), Path(os.path.realpath(path))}:
+        for folder in (current, *current.parents):
+            if (folder / ".git").exists():
+                return True
     return False
 
 

@@ -11,6 +11,11 @@ builds; see docs/ASR_BENCH.md). SUITE is a suite folder or id (~/Library/Caches/
 anything `--bench-engine` takes: catalog preset IDs (fluid-speech-pro, cohere-2.0, large-v3-v20240930_turbo,
 parakeet:parakeet-tdt-v3, ...), apple-speech, or the shorthands cohere-nano / cohere-2b / parakeet.
 
+A private suite built by vault.py (the private gold set) gets retention first: vault.py's prune runs before the
+suite loads, and the run refuses to start if the library can't be read. Its runs go to the vault's own ledger
+(<vault>/ledger, so a deletion can reach them), its scratch files and whisper-en text cache stay inside the vault,
+and its audio hashes skip the shared cache.
+
 Accuracy runs are cached by (engine, variant, weights SHA-256, suite and corpus SHA-256, clip selection,
 normalizer versions, bench path, and the LocalVQE / speaker-identification settings and model SHA-256): an
 unchanged combination is reported from the ledger instead of re-run (--force re-runs; do that after changing
@@ -23,6 +28,7 @@ size/mtime cache keeps that quick), and the ledger may not be inside a git check
 """
 
 import argparse
+import contextlib
 import json
 import shutil
 import subprocess
@@ -33,18 +39,59 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from asrbench import ledger, scoring, textnorm  # noqa: E402
+from asrbench import vault as vaultlib  # noqa: E402
 from asrbench.suite import AudioHashCache, Suite, selection_sha256  # noqa: E402
 from asrbench.util import CACHE, LEDGER, REPO, SUITES, read_jsonl, sha256_file, sha256_text  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 
 
+def suite_candidates(name):
+    vault_suites = vaultlib.default_vault_root() / "suites"
+    return (Path(name), SUITES / name, SUITES / f"{name}-v1", vault_suites / name, vault_suites / f"{name}-v1")
+
+
+def private_vault(suite):
+    """The Vault behind a private vault-built suite, else None."""
+    if suite.meta.get("privacy_tier") == "private" and suite.meta.get("vault"):
+        return vaultlib.Vault(vaultlib.vault_for_suite(suite.folder))
+    return None
+
+
+def ledger_for(suite, requested):
+    """(ledger path, Vault or None): a private vault suite's runs go to the vault's ledger, nowhere else, and a
+    public suite's runs never go into a vault (its frontier and timing would mix with private runs)."""
+    vault = private_vault(suite)
+    if vault is None:
+        target = requested or str(LEDGER)
+        if vaultlib.vault_root_for(target) is not None:
+            raise SystemExit("a public suite's runs may not go into a bench vault's ledger; use the hub ledger")
+        return target, None
+    if requested and Path(requested).resolve() != vault.ledger_dir.resolve():
+        raise SystemExit("a private vault suite's runs stay in the vault's ledger (so deletions reach them); "
+                         f"drop --ledger or pass {vault.ledger_dir}")
+    return str(vault.ledger_dir), vault
+
+
 def resolve_suite(name, verify_audio=False):
-    for candidate in (Path(name), SUITES / name, SUITES / f"{name}-v1"):
+    for candidate in suite_candidates(name):
         if (candidate / "suite.json").exists():
-            cache = AudioHashCache(CACHE / "cache" / "audio-sha256.json") if verify_audio else None
+            try:
+                meta = json.loads((candidate / "suite.json").read_text(encoding="utf-8"))
+            except ValueError:
+                meta = {}
+            private = meta.get("privacy_tier") == "private"
+            if private and meta.get("vault"):
+                try:
+                    vaultlib.prune_before_run(candidate)
+                except vaultlib.VaultError as error:
+                    raise SystemExit(f"private suite {name}: refusing to run without retention ({error})")
+                if not (candidate / "suite.json").exists():
+                    raise SystemExit(f"private suite {name}: nothing left after retention")
+            # Private audio hashes stay out of the shared cache (they'd outlive a deletion there).
+            cache = AudioHashCache(CACHE / "cache" / "audio-sha256.json") if verify_audio and not private else None
             return Suite.load(candidate, verify_audio=verify_audio, hash_cache=cache)
-    raise SystemExit(f"no suite at {name} (looked in {SUITES})")
+    raise SystemExit(f"no suite at {name} (looked in {SUITES} and the bench vault)")
 
 
 def default_bench_path(suite, mode):
@@ -95,7 +142,23 @@ def app_command(args, engine, manifest, out, bench_path):
         cmd.append("--bench-diarize")
     if args.repeats > 1:
         cmd += ["--bench-repeats", str(args.repeats)]
+    if getattr(args, "scratch_dir", None):
+        # Private suites: the app warms up on synthetic audio and writes denoised audio only under this folder.
+        cmd += ["--bench-scratch-dir", str(args.scratch_dir)]
     return cmd
+
+
+def record_run(vault, ledger_dir, run, rows, scores, app_log):
+    """Writes a ledger run. A private run is written under the vault lock and only if every excerpt it used still
+    exists (one deleted mid-run discards the run: retention already removed everything else derived from it).
+    Returns the run folder, or None when discarded."""
+    if vault is None:
+        return ledger.write_run(ledger_dir, run, rows, scores, app_log)
+    with vault.locked():
+        existing = {meta["excerpt_id"] for meta in vault.excerpts()}
+        if set(run["private_clip_ids"]) - existing:
+            return None
+        return ledger.write_run(ledger_dir, run, rows, scores, app_log)
 
 
 def describe(args, engine, scratch, bench_path):
@@ -110,6 +173,7 @@ def describe(args, engine, scratch, bench_path):
 def summarize(run, scores):
     lines = [f"{run['canonical_engine']} [{run['bench_path']}] on {run['suite_id']} ({scores['clips_selected']} clips): "
              f"run {run['run_id']}"]
+    notes = scores.get("provenance_notes") or {}
     for provenance, group in scores["groups"].items():
         parts = []
         for norm, block in group.items():
@@ -117,6 +181,8 @@ def summarize(run, scores):
             parts.append(f"{norm}: corpus WER {o['wer']}% (S {o['S']} D {o['D']} I {o['I']}), "
                          f"mean per-cluster {o['mean_cluster_wer']}%")
         lines.append(f"  [{provenance}] " + "; ".join(parts))
+        if provenance in notes:
+            lines.append(f"    NOTE: {notes[provenance]}")
     if scores["failures"]:
         lines.append(f"  failed clips ({len(scores['failures'])}, counted as all deletions): "
                      + ", ".join(f["id"] for f in scores["failures"][:8]))
@@ -144,7 +210,7 @@ def main():
     parser.add_argument("--require-idle", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--cohere-models-root")
-    parser.add_argument("--ledger", default=str(LEDGER))
+    parser.add_argument("--ledger", help=f"default {LEDGER} (private vault suites: the vault's ledger)")
     parser.add_argument("--normalizers", default=",".join(textnorm.DEFAULT))
     parser.add_argument("--no-meeteval", action="store_true")
     parser.add_argument("--label", default="")
@@ -152,14 +218,31 @@ def main():
     args.repeats = args.repeats or (11 if args.mode == "latency" else 1)
 
     suite = resolve_suite(args.suite, verify_audio=True)
+    args.ledger, vault = ledger_for(suite, args.ledger)
     selection = select(suite, args.limit_clusters, args.clip_ids.split(",") if args.clip_ids else None)
     selection_hash = selection_sha256(selection)
     bench_path = args.bench_path or default_bench_path(suite, args.mode)
     check_options(bench_path, args.denoise, args.diarize, args.ledger)
     max_clip_s = max((suite.by_id[i]["dur_s"] for i in selection), default=0.0)
-    normalizers = textnorm.load([n for n in args.normalizers.split(",") if n])
+    normalizers = textnorm.load([n for n in args.normalizers.split(",") if n],
+                                cache_dir=vault.cache_dir / "norm-cache" if vault else None)
     if set(normalizers) != set(textnorm.DEFAULT):
         print(f"note: scoring under {sorted(normalizers)} only; a win needs both {list(textnorm.DEFAULT)}")
+    with contextlib.ExitStack() as stack:
+        if vault is not None:  # held while in use, so retention never removes it mid-run
+            scratch = stack.enter_context(vault.scratch(prefix="run-"))
+            args.scratch_dir = scratch / "app"
+            args.scratch_dir.mkdir(mode=0o700)
+        else:
+            work = CACHE / "work" if (CACHE / "work").exists() else None
+            scratch = Path(tempfile.mkdtemp(prefix="run-", dir=str(work) if work else None))
+            stack.callback(shutil.rmtree, scratch, True)  # the ledger holds the rows now
+        status = run_engines(args, suite, vault, selection, selection_hash, bench_path, max_clip_s, normalizers,
+                             scratch)
+    sys.exit(status)
+
+
+def run_engines(args, suite, vault, selection, selection_hash, bench_path, max_clip_s, normalizers, scratch):
     hasher = ledger.WeightsHasher(args.ledger)
     host = ledger.device()
     git = ledger.git_state(REPO)
@@ -167,8 +250,6 @@ def main():
     bench_sha = sha256_text("".join(f"{p.relative_to(HERE)}\t{sha256_file(p)}\n"
                                     for p in sorted(HERE.rglob("*.py")) if "tests" not in p.parts))
     status = 0
-    scratch = Path(tempfile.mkdtemp(prefix="run-", dir=str(CACHE / "work") if (CACHE / "work").exists() else None))
-
     for engine in args.engine:
         try:
             described = describe(args, engine, scratch, bench_path)
@@ -178,6 +259,11 @@ def main():
             continue
         if described.get("installed") is False:
             print(f"SKIP {engine}: not installed (the bench never downloads models)")
+            status = 1
+            continue
+        if vault is not None and not described.get("scratch_dir"):
+            print(f"SKIP {engine}: this app build doesn't support --bench-scratch-dir, so private audio could land "
+                  "in the system temp folder; rebuild it")
             status = 1
             continue
         weights = hasher.digest(described.get("model_dir")) or (
@@ -246,13 +332,18 @@ def main():
             "accuracy_cache_key": key if args.mode == "accuracy" and stages_confirmed else None,
             "app_exit": proc.returncode, "app_meta": app_meta,
         }
-        folder = ledger.write_run(args.ledger, run, rows, scores, proc.stdout + proc.stderr)
+        if vault is not None:
+            run["private_clip_ids"] = list(selection)  # retention deletes the run if any of these goes
+        folder = record_run(vault, args.ledger, run, rows, scores, proc.stdout + proc.stderr)
+        if folder is None:
+            print(f"DISCARDED {engine}: excerpts were deleted by retention while this ran; nothing was recorded")
+            status = 1
+            continue
         print(summarize(run, scores))
         print(f"  ledger: {folder}")
         if proc.returncode != 0:
             status = 1
-    shutil.rmtree(scratch, ignore_errors=True)  # the ledger holds the rows now
-    sys.exit(status)
+    return status
 
 
 if __name__ == "__main__":

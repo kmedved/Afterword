@@ -135,6 +135,59 @@ def align(ref, hyp):
     return result
 
 
+def align_wildcards(ref, hyp, wildcard):
+    """Minimum-cost alignment where `wildcard` tokens on either side match any run of the other side's tokens
+    (including none) at no cost: an unsure stretch of a reference, or a disagreement span standing in for words
+    nobody resolved. Plain O(nm) DP (only used when a wildcard is present).
+
+    Ops: C/S/D/I as in `align`, plus "w" for every step that involves a wildcard (a wildcard token itself, or a
+    token a wildcard absorbed); "w" steps cost nothing and count as nothing. Ties prefer the diagonal, then a
+    deletion, then an insertion, like `align`."""
+    ref, hyp = list(ref), list(hyp)
+    m, n = len(ref), len(hyp)
+    ref_wild = [w == wildcard for w in ref]
+    hyp_wild = [w == wildcard for w in hyp]
+    big = m + n + 1
+    cost = [[big] * (n + 1) for _ in range(m + 1)]
+    back = [bytearray(n + 1) for _ in range(m + 1)]  # 0 diag, 1 up (ref token), 2 left (hyp token)
+    cost[0][0] = 0
+    for i in range(m + 1):
+        row, prev = cost[i], cost[i - 1] if i else None
+        for j in range(n + 1):
+            if i == 0 and j == 0:
+                continue
+            best, move = big, 0
+            if i and j:
+                step = 0 if (ref_wild[i - 1] or hyp_wild[j - 1] or ref[i - 1] == hyp[j - 1]) else 1
+                best, move = prev[j - 1] + step, 0
+            if i:
+                up = prev[j] + (0 if ref_wild[i - 1] or (j and hyp_wild[j - 1]) else 1)
+                if up < best:
+                    best, move = up, 1
+            if j:
+                left = row[j - 1] + (0 if hyp_wild[j - 1] or (i and ref_wild[i - 1]) else 1)
+                if left < best:
+                    best, move = left, 2
+            row[j], back[i][j] = best, move
+    ops = []
+    i, j = m, n
+    while i > 0 or j > 0:
+        move = back[i][j] if i and j else (1 if i else 2)
+        if move == 0:
+            if ref_wild[i - 1] or hyp_wild[j - 1]:
+                ops.append("w")
+            else:
+                ops.append("C" if ref[i - 1] == hyp[j - 1] else "S")
+            i, j = i - 1, j - 1
+        elif move == 1:
+            ops.append("w" if ref_wild[i - 1] or (j and hyp_wild[j - 1]) else "D")
+            i -= 1
+        else:
+            ops.append("w" if hyp_wild[j - 1] or (i and ref_wild[i - 1]) else "I")
+            j -= 1
+    return _summary("".join(reversed(ops)))
+
+
 def naive_alignment_cost(ref, hyp):
     """Textbook O(nm) DP, for tests."""
     prev = list(range(len(hyp) + 1))

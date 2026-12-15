@@ -119,13 +119,15 @@ class WhisperEnglishNormalizer:
         return [self._cache[key].split() for key in keys]
 
 
-def load(names=DEFAULT):
+def load(names=DEFAULT, cache_dir=None):
+    """`cache_dir` moves whisper-en's text cache (which holds normalized transcripts) elsewhere: private suites
+    keep it inside the bench vault, so their text never lands in the shared bench cache."""
     out = {}
     for name in names:
         if name == KEYBOARD:
             out[name] = KeyboardBenchNormalizer()
         elif name == WHISPER:
-            out[name] = WhisperEnglishNormalizer()
+            out[name] = WhisperEnglishNormalizer(cache_dir=cache_dir) if cache_dir else WhisperEnglishNormalizer()
         else:
             raise ValueError(f"unknown normalizer {name}")
     return out
