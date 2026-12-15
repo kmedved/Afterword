@@ -1296,7 +1296,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         let now = Date()
                         switch ImportUploadGate.decide(
                             manifest: local.manifest, kind: gateKind, approvals: importApprovals,
-                            pacer: importUploadPacer, now: now
+                            pacer: importUploadPacer,
+                            recordInCloud: hasCachedServerRecord(recordID),
+                            parentInCloud: hasCachedServerRecord(CloudKitSchema.RecordKind.recording(recordingID).recordID),
+                            now: now
                         ) {
                         case .allow:
                             if case .audio(let bytes) = gateKind, local.manifest.isBulkImport {

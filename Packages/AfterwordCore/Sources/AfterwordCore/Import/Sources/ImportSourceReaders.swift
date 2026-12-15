@@ -94,7 +94,7 @@ enum ImportSourceSupport {
     static func timeZoneIdentifier(localWallClock: Date, utc: Date) -> String? {
         let delta = localWallClock.timeIntervalSince(utc)
         let quarters = (delta / 900).rounded()
-        guard abs(delta - quarters * 900) <= 120, abs(quarters) <= 56 else { return nil }
+        guard abs(delta - quarters * 900) <= 30, abs(quarters) <= 56 else { return nil }
         let minutes = Int(quarters) * 15
         let sign = minutes < 0 ? "-" : "+"
         return String(format: "GMT%@%02d%02d", sign, abs(minutes) / 60, abs(minutes) % 60)
@@ -171,9 +171,12 @@ public struct JustPressRecordSource: ImportSourceReader {
         var dates: [RecordedAtCandidate] = []
         let wallClockAsUTC = Self.folderDate(sourceID, timeZone: TimeZone(identifier: "UTC")!)
         if let mvhd = summary?.creationTime {
-            // The folder name is the device's wall clock; against the UTC `mvhd` it reveals the device's offset.
-            let zone = wallClockAsUTC.flatMap { ImportSourceSupport.timeZoneIdentifier(localWallClock: $0, utc: mvhd) }
-            dates.append(RecordedAtCandidate(date: mvhd, source: .mvhd, timeZoneIdentifier: zone))
+            // Just Press Record stamps `mvhd` when it finalizes the file, i.e. at the END of the recording (verified on
+            // the real archive: wall-clock folder time − (mvhd − duration) is a whole-hour UTC offset for every file,
+            // within 4 s). The start is mvhd − duration; against the folder's wall-clock start it reveals the offset.
+            let start = mvhd.addingTimeInterval(-(summary?.movieDurationSeconds ?? 0))
+            let zone = wallClockAsUTC.flatMap { ImportSourceSupport.timeZoneIdentifier(localWallClock: $0, utc: start) }
+            dates.append(RecordedAtCandidate(date: start, source: .mvhd, timeZoneIdentifier: zone))
         }
         if let folderDate = Self.folderDate(sourceID, timeZone: .current) {
             // Wall-clock time on the recording device, read in this Mac's time zone (a fallback only).

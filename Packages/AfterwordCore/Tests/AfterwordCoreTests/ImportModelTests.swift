@@ -386,6 +386,13 @@ struct ImportQueueAndUploadTests {
         #expect(ImportUploadGate.decide(manifest: imported, kind: .audio(bytes: 2_000), approvals: approved, pacer: used, now: now.addingTimeInterval(120)) == .holdPaced)
         #expect(ImportUploadGate.decide(manifest: imported, kind: .audio(bytes: 500), approvals: approved, pacer: used, now: now.addingTimeInterval(120)) == .allow)
         #expect(ImportUploadGate.decide(manifest: imported, kind: .audio(bytes: 2_000), approvals: approved, pacer: used, now: now.addingTimeInterval(3_700)) == .allow)
+        // Once CloudKit has the record (another device approved it), edits flow from any device; imported audio
+        // still only ever goes up from the approving hub.
+        #expect(ImportUploadGate.decide(manifest: imported, kind: .recording, approvals: none, pacer: pacer, recordInCloud: true, now: now) == .allow)
+        #expect(ImportUploadGate.decide(manifest: imported, kind: .transcript(donated), approvals: none, pacer: pacer, recordInCloud: true, now: now) == .allow)
+        #expect(ImportUploadGate.decide(manifest: imported, kind: .transcript(nil), approvals: none, pacer: pacer, parentInCloud: true, now: now) == .allow)
+        #expect(ImportUploadGate.decide(manifest: native, kind: .transcript(donated), approvals: none, pacer: pacer, parentInCloud: true, now: now) == .holdUnapproved)
+        #expect(ImportUploadGate.decide(manifest: imported, kind: .audio(bytes: 1), approvals: none, pacer: pacer, parentInCloud: true, now: now) == .holdUnapproved)
         var quota = approved
         quota.pausedUntil = now.addingTimeInterval(900)
         #expect(ImportUploadGate.decide(manifest: imported, kind: .audio(bytes: 1), approvals: quota, pacer: pacer, now: now) == .holdPaced)

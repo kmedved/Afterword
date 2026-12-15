@@ -67,31 +67,41 @@ public struct ImportPlanner {
             if !options.includePodcasts { candidates[index].skipReason = .podcastEpisode }
         }
 
-        // Analyze everything still in play (full decode doubles as the integrity check).
+        // Analyze everything still in play (full decode doubles as the integrity check), several files at a time.
         var analyses: [String: AudioAnalysis] = [:]
         let toAnalyze = candidates.indices.filter { candidates[$0].skipReason == nil && candidates[$0].stagedAudioPath != nil }
-        for (n, index) in toAnalyze.enumerated() {
-            let url = URL(fileURLWithPath: candidates[index].stagedAudioPath!)
-            do {
+        let results = AnalysisResults(count: toAnalyze.count)
+        let snapshot = candidates
+        let cache = analysisCache
+        let progress = self.progress
+        DispatchQueue.concurrentPerform(iterations: toAnalyze.count) { n in
+            let url = URL(fileURLWithPath: snapshot[toAnalyze[n]].stagedAudioPath!)
+            let result = Result { () throws -> AudioAnalysis in
                 let sha = try AudioDigest.sha256Hex(fileURL: url)
-                let analysis = try AudioAnalyzer.analyze(url, sha256: sha, cacheDirectory: analysisCache)
+                return try AudioAnalyzer.analyze(url, sha256: sha, cacheDirectory: cache)
+            }
+            let done = results.set(n, result)
+            if done % 10 == 0 || done == toAnalyze.count {
+                progress?("analyzed \(done)/\(toAnalyze.count)")
+            }
+        }
+        for (n, index) in toAnalyze.enumerated() {
+            switch results.get(n) {
+            case .success(let analysis)?:
                 analyses[candidates[index].sourceKey] = analysis
-                candidates[index].fileSHA256 = sha
+                candidates[index].fileSHA256 = analysis.fileSHA256
                 candidates[index].byteCount = analysis.byteCount
                 candidates[index].durationMs = analysis.durationMs
                 candidates[index].payloadSHA256 = analysis.payloadSHA256
                 candidates[index].pcmSHA256 = analysis.pcmSHA256
                 candidates[index].nearSilent = analysis.isNearSilent
-            } catch {
-                if candidates[index].isExistingRecording {
-                    // Existing recordings still take part by their manifest hash; they just can't be fingerprinted.
-                    continue
-                }
+            case .failure(let error)?:
+                // Existing recordings still take part by their manifest hash; they just can't be fingerprinted.
+                if candidates[index].isExistingRecording { continue }
                 candidates[index].skipReason = .unreadableAudio
                 candidates[index].unreadableDetail = (error as? AudioAnalyzerError)?.errorDescription ?? "unreadable"
-            }
-            if (n + 1) % 10 == 0 || n + 1 == toAnalyze.count {
-                progress?("analyzed \(n + 1)/\(toAnalyze.count)")
+            case nil:
+                break
             }
         }
         for index in candidates.indices where candidates[index].skipReason == nil
@@ -297,6 +307,31 @@ public struct ImportPlanner {
             }
         }
         return nil
+    }
+}
+
+final class AnalysisResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Result<AudioAnalysis, Error>?]
+    private var finished = 0
+
+    init(count: Int) {
+        values = Array(repeating: nil, count: count)
+    }
+
+    /// Stores a result and returns how many have finished.
+    func set(_ index: Int, _ value: Result<AudioAnalysis, Error>) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        values[index] = value
+        finished += 1
+        return finished
+    }
+
+    func get(_ index: Int) -> Result<AudioAnalysis, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return values[index]
     }
 }
 

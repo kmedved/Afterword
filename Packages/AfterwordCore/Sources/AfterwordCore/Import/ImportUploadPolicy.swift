@@ -86,26 +86,35 @@ public enum ImportUploadGate {
         case holdPaced
     }
 
+    /// - `recordInCloud`: CloudKit already has this exact record (cached server record), e.g. an imported recording
+    ///   another device approved and uploaded. Edits to it (rename, tags, speaker names) always flow, so only the hub
+    ///   that holds the approvals file ever gates anything.
+    /// - `parentInCloud`: CloudKit already has the recording this record belongs to.
     public static func decide(
         manifest: RecordingManifest,
         kind: RecordKind,
         approvals: ImportUploadApprovals,
         pacer: ImportUploadPacer,
+        recordInCloud: Bool = false,
+        parentInCloud: Bool = false,
         now: Date
     ) -> Decision {
         // Tombstones always go out: they only ever remove data and stop resurrection.
         if manifest.isTombstoned { return .allow }
+        let importApproved = approvals.isApproved(manifest.origin?.importBatchID)
         switch kind {
         case .transcript(let provenance):
+            if recordInCloud { return .allow }
             if let batch = provenance?.importBatchID, !approvals.isApproved(batch) { return .holdUnapproved }
-            if manifest.isBulkImport, !approvals.isApproved(manifest.origin?.importBatchID) { return .holdUnapproved }
+            if manifest.isBulkImport, !importApproved, !parentInCloud { return .holdUnapproved }
             return .allow
         case .recording:
-            if manifest.isBulkImport, !approvals.isApproved(manifest.origin?.importBatchID) { return .holdUnapproved }
+            if manifest.isBulkImport, !importApproved, !recordInCloud { return .holdUnapproved }
             return .allow
         case .audio(let bytes):
             guard manifest.isBulkImport else { return .allow }
-            guard approvals.isApproved(manifest.origin?.importBatchID) else { return .holdUnapproved }
+            // Only the hub that approved the batch uploads imported audio, and it does so paced.
+            guard importApproved else { return .holdUnapproved }
             if let paused = approvals.pausedUntil, paused > now { return .holdPaced }
             return pacer.canUpload(bytes: bytes, now: now) ? .allow : .holdPaced
         }

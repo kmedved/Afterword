@@ -60,7 +60,7 @@ public struct AudioFeatures: Codable, Sendable, Equatable {
     /// payload, because two different silent captures can decode (and even encode) to identical data.
     public var isNearSilent: Bool {
         let energies = energiesDB
-        guard energies.count >= 20 else { return true }
+        guard !energies.isEmpty else { return true }
         let loud = energies.filter { $0 > -45 }.count
         let sorted = energies.sorted()
         let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
@@ -78,6 +78,12 @@ public final class AudioFeatureExtractor {
     private var previousBands: [Float]?
     private var fingerprints: [UInt32] = []
     private var energies: [Float] = []
+    // Scratch buffers reused for every frame (hours of audio means millions of frames).
+    private var frame = [Float](repeating: 0, count: AudioFeatures.windowSamples)
+    private var real = [Float](repeating: 0, count: AudioFeatures.windowSamples / 2)
+    private var imag = [Float](repeating: 0, count: AudioFeatures.windowSamples / 2)
+    private var magnitudes = [Float](repeating: 0, count: AudioFeatures.windowSamples / 2)
+    private var bands = [Float](repeating: 0, count: AudioFeatures.bandCount)
 
     public init() {
         let n = AudioFeatures.windowSamples
@@ -128,7 +134,6 @@ public final class AudioFeatureExtractor {
 
     private func processFrame(_ buffer: [Float], start: Int) {
         let n = AudioFeatures.windowSamples
-        var frame = [Float](repeating: 0, count: n)
         buffer.withUnsafeBufferPointer { src in
             frame.withUnsafeMutableBufferPointer { dst in
                 vDSP_vmul(src.baseAddress! + start, 1, window, 1, dst.baseAddress!, 1, vDSP_Length(n))
@@ -141,22 +146,21 @@ public final class AudioFeatureExtractor {
         }
         energies.append(10 * log10(max(meanSquare, 1e-12)))
 
-        var real = [Float](repeating: 0, count: n / 2)
-        var imag = [Float](repeating: 0, count: n / 2)
-        var magnitudes = [Float](repeating: 0, count: n / 2)
+        let setup = fftSetup, log2n = self.log2n
         real.withUnsafeMutableBufferPointer { realPtr in
             imag.withUnsafeMutableBufferPointer { imagPtr in
-                var split = DSPSplitComplex(realp: realPtr.baseAddress!, imagp: imagPtr.baseAddress!)
-                frame.withUnsafeBufferPointer { framePtr in
-                    framePtr.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: n / 2) {
-                        vDSP_ctoz($0, 2, &split, 1, vDSP_Length(n / 2))
+                magnitudes.withUnsafeMutableBufferPointer { magPtr in
+                    var split = DSPSplitComplex(realp: realPtr.baseAddress!, imagp: imagPtr.baseAddress!)
+                    frame.withUnsafeBufferPointer { framePtr in
+                        framePtr.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: n / 2) {
+                            vDSP_ctoz($0, 2, &split, 1, vDSP_Length(n / 2))
+                        }
                     }
+                    vDSP_fft_zrip(setup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
+                    vDSP_zvmags(&split, 1, magPtr.baseAddress!, 1, vDSP_Length(n / 2))
                 }
-                vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
-                vDSP_zvmags(&split, 1, &magnitudes, 1, vDSP_Length(n / 2))
             }
         }
-        var bands = [Float](repeating: 0, count: AudioFeatures.bandCount)
         for b in 0..<AudioFeatures.bandCount {
             let lo = min(bandEdges[b], n / 2 - 1)
             let hi = min(max(bandEdges[b + 1], lo + 1), n / 2)

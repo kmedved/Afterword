@@ -7,8 +7,9 @@ import SQLite3
 /// Synthetic sources shaped like the real ones (Just Press Record archive, MacWhisper snapshot, Voice Memos export).
 /// All audio is generated; all text is placeholder.
 enum ImportSourceFixtures {
-    /// Writes `<root>/<relative>.m4a` the way Just Press Record does: AAC in MP4 with an `mvhd` creation time and a
-    /// trailing `JPR2` box of JSON (`srcwatch`, optional `txscriptv2` words).
+    /// Writes `<root>/<relative>.m4a` the way Just Press Record does: AAC in MP4 with an `mvhd` creation time at the
+    /// end of the recording (`recordedAt` is the start) and a trailing `JPR2` box of JSON (`srcwatch`, optional
+    /// `txscriptv2` words).
     @discardableResult
     static func writeJPR(
         root: URL, relative: String, samples: [Float], watch: Bool, recordedAt: Date,
@@ -34,7 +35,9 @@ enum ImportSourceFixtures {
                 "sd": segments, "tx": ["_data": Data(text.utf8).base64EncodedString()]
             ]
         }
-        try ImportFixtures.rewrap(temp, to: url, creationTime: recordedAt, jprJSON: ["_root": rootJSON])
+        // Like Just Press Record: `mvhd` is stamped when the file is finalized, at the end of the recording.
+        try ImportFixtures.rewrap(temp, to: url, creationTime: recordedAt.addingTimeInterval(Double(samples.count) / 16_000),
+                                  jprJSON: ["_root": rootJSON])
         try FileManager.default.removeItem(at: temp)
         return url
     }

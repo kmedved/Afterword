@@ -173,7 +173,9 @@ struct ImportPipelineTests {
         #expect(s1.kind == .createRecording && s1.members.count == 2 && s1.members.first == j1)
         #expect(s1.evidence.map(\.step) == [.audioPayload])
         #expect(s1.captureDevice == .appleWatch)
-        #expect(s1.recordedAt?.source == .mvhd && s1.recordedAt?.date == ImportScenario.t1)
+        #expect(s1.recordedAt?.source == .mvhd)
+        // `mvhd` (whole seconds, stamped at the end) minus the movie duration gives the start to within a second.
+        #expect(abs((s1.recordedAt?.date ?? .distantPast).timeIntervalSince(ImportScenario.t1)) < 1.5)
 
         // Byte-identical Voice Memo: the Voice Memos original wins over the MacWhisper copy.
         let memo = Self.key(plan, "voicememos:file:")
@@ -446,7 +448,7 @@ struct ImportSourceTests {
             #expect(c.sourceKey == "jpr:2025-03-03/10-00-12")
             #expect(c.captureDevice == .appleWatch)
             #expect(c.dateCandidates.first?.source == .mvhd)
-            #expect(c.dateCandidates.first?.date == recorded)
+            #expect(abs((c.dateCandidates.first?.date ?? .distantPast).timeIntervalSince(recorded)) < 1.5)
             #expect(c.dateCandidates.first?.timeZoneIdentifier == "GMT-0500")
             #expect(c.transcripts.map(\.engineID) == ["imported.jpr.apple-speech"])
             let transcripts = try source.transcripts(for: c, recordingID: UUID())
