@@ -63,6 +63,10 @@ python3 scripts/training-pull.py nightly --device <identifier> && python3 script
 # Run core unit tests (with full Xcode selected)
 cd Packages/AfterwordCore && swift test
 
+# Read-only MCP server for agents (list_recordings, search, get_transcript; docs/MCP.md) and its stdio end-to-end check
+afterword mcp [--root PATH]
+python3 -I scripts/mcp-stdio-check.py Packages/AfterwordCore/.build/debug/afterword
+
 # Mac crash-safe .aac SIGKILL recovery & tombstone fencing check
 scripts/verify-mac-aac-crash.sh <signed-Debug-Afterword-Mac-binary>
 
