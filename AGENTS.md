@@ -66,6 +66,9 @@ cd Packages/AfterwordCore && swift test
 # Mac crash-safe .aac SIGKILL recovery & tombstone fencing check
 scripts/verify-mac-aac-crash.sh <signed-Debug-Afterword-Mac-binary>
 
+# ASR bench: suites, append-only hub ledger, paired comparisons, adoption gate, and frontier (docs/ASR_BENCH.md)
+python3 -I scripts/asr-bench/run.py --app <Debug -O Afterword-Mac binary> --suite notsofar1-eval-sc --engine cohere-2b --engine parakeet
+
 # Mac push-to-talk latency gate (G1), 40-prompt coding-accuracy gate (G2), & 150-pair cleanup comparison
 scripts/dictation-fixtures.sh && scripts/dictation-bench.sh <DerivedData>/Build/Products/Debug/Afterword-Mac.app/Contents/MacOS/Afterword-Mac 10 [--contend]
 scripts/dictation-g2-bench.sh <DerivedData>/Build/Products/Debug/Afterword-Mac.app/Contents/MacOS/Afterword-Mac --dictation-engine cohere2B

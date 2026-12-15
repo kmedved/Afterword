@@ -1,0 +1,206 @@
+# ASR Bench: Hub Bench Ledger
+
+The ASR bench measures transcription engines the way Afterword runs them, on fixed suites of audio, and keeps every
+run in an append-only ledger on the hub Mac. It answers two separate questions: how accurate an engine is on a
+suite (accuracy runs), and how fast it is on a given Mac (latency runs). The frontier joins the two.
+
+Nothing the bench downloads or measures goes into the repo. Corpora, suites and the bench's Python environment live
+in `~/Library/Caches/afterword-bench/`; runs live in `~/Library/Application Support/Afterword/Bench/` on the hub
+(hub-private).
+
+| Path | What |
+|---|---|
+| `scripts/asr-bench/run.py` | Runs engines over a suite through the Mac app and writes one ledger run per engine. |
+| `scripts/asr-bench/score.py` | Scores a rows file (or re-scores a ledger run) under the bench's rules. |
+| `scripts/asr-bench/compare.py` | Paired cluster-bootstrap comparisons, LocalVQE on/off pairs, and the adoption gate. |
+| `scripts/asr-bench/frontier.py` | Accuracy-vs-speed Pareto frontiers per Mac model, written to `frontier.json`. |
+| `scripts/asr-bench/rescore_legacy.py` | Re-scores old shootout rows (the 545-clip keyboard fixtures) old way vs new way. |
+| `scripts/asr-bench/corpora/prep.py` | Downloads and prepares the public meeting and far-field suites. |
+| `scripts/asr-bench/asrbench/` | The library: suites, ledger, scoring, alignment, statistics, normalizers. |
+| `scripts/asr-bench/tests/` | Standard-library unit tests (run by `scripts/verify-all.sh`). |
+
+## Setup
+
+The bench's own logic is standard-library Python 3.9 (the system `python3`). Corpus preparation, MeetEval and the
+Whisper English normalizer run in a pinned venv outside the repo:
+
+```bash
+scripts/asr-bench/setup-env.sh        # needs uv; creates ~/Library/Caches/afterword-bench/venv
+```
+
+It installs `scripts/asr-bench/requirements.txt` (exact pins) and extracts OpenAI's normalizers, unmodified, from the
+`openai-whisper==20250625` sdist (SHA-256 checked; `asrbench/textnorm.py` re-checks the files before every use).
+
+The bench drives the app's `--verify-asr-bench` verifier, which exists only in Debug builds. Build Debug with Swift
+optimizations on, or every run is marked not timing-valid (in a worktree without `Signing.local.xcconfig`, add
+`DEVELOPMENT_TEAM=<team> -allowProvisioningUpdates`):
+
+```bash
+xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath ~/Library/Caches/afterword-bench/build/dd \
+  SWIFT_OPTIMIZATION_LEVEL=-O build
+APP=~/Library/Caches/afterword-bench/build/dd/Build/Products/Debug/Afterword-Mac.app/Contents/MacOS/Afterword-Mac
+```
+
+The bench never downloads or changes models. It reads installed models from
+`~/Library/Application Support/Afterword/Models`; pass `--cohere-models-root DIR` to read Cohere models from a copy
+(for example an APFS clone made with `cp -cR`), so a Release app's background FP16-to-Q8 upgrade can't swap the
+folder mid-run. An engine that isn't installed is skipped and said so.
+
+## Running
+
+```bash
+# Accuracy: two engines on a suite (whole suite, or a slice)
+python3 -I scripts/asr-bench/run.py --app $APP --suite notsofar1-eval-sc \
+  --engine cohere-2b --engine parakeet [--limit-clusters 3 | --clip-ids a,b] \
+  [--cohere-models-root DIR] [--diarize] [--denoise]
+
+# Latency: repeats each clip (default 11, the first is dropped as warm-up); refuse to start unless idle
+python3 -I scripts/asr-bench/run.py --app $APP --suite keyboard-fixtures --engine cohere-2b --mode latency --require-idle
+```
+
+`--engine` takes any catalog preset ID (`cohere-2.0`, `cohere-2.0-nano`, `fluid-speech-pro`, `parakeet-tdt-v3`,
+`large-v3-v20240930_turbo`, ...), `family:preset` (`parakeet:parakeet-tdt-v3`), `apple-speech`, or the shorthands
+`cohere-2b`, `cohere-nano` and `parakeet` (the Mac default preset). `ASRBenchEngineID` in AfterwordCore resolves
+them, so a preset added to a catalog is benchable without bench changes.
+
+`--bench-path` picks how audio reaches the engine:
+- `dictation` (and `auto`, the default for short-clip suites) feeds 16 kHz samples to the dictation runners,
+  as push-to-talk does. Cohere's dictation window is 30 s; a longer clip is an error row, not a silent truncation.
+- `recording` (the default for meeting and long-form suites) decodes the whole file through the app's recording
+  read path and transcribes it as `TranscriptionCoordinator` does: optional LocalVQE (`--denoise`), optional
+  speaker identification (`--diarize`, which gives MeetEval speaker-attributed output), then the engine.
+
+### Accuracy runs and the cache
+
+An accuracy run is reused instead of re-run when nothing it depends on changed: engine, variant, the model folder's
+SHA-256, the suite's SHA-256, the clip selection, the normalizer versions, the bench path, and the LocalVQE and
+diarization settings. The key can't see engine code: pass `--force` after changing it.
+
+### Latency runs and timing validity
+
+Timing is trusted only when, before and after the run, the GPU was at most 10% busy (`ioreg`), `pmset` reported no
+thermal or performance warning, the Mac was on AC power, the app reported a nominal thermal state, and the build
+was optimized. Otherwise the run is kept but marked `timing_valid: false` with the reasons. `--require-idle` aborts
+before running instead. Screen recording or another app animating the display keeps the GPU busy enough to fail
+this check.
+
+## The ledger
+
+Each run is a new directory `Bench/runs/<UTC>_<run_id>/` holding `rows.jsonl` (the app's rows), `scores.json`,
+`app.log` and `run.json`. A directory is created exclusively and its files are written once and made read-only;
+`run.json` is written last, so a directory without it was interrupted and is ignored. `run.json` records the git
+commit and whether the tree was dirty, the bench scripts' SHA-256, the build configuration and optimization, the app
+binary's SHA-256, the engine, variant, backend, model folder and its SHA-256, the bench path, LocalVQE and
+diarization, the Mac's model, chip, RAM and macOS build, power source, `pmset` thermal state, GPU busy and load
+average before and after, the app's thermal state before and after, the suite ID and SHA-256, the clip selection,
+the normalizer versions and the mode.
+
+## Reading reports
+
+- **Failures count.** A clip with no row, an `error` row, or no hypothesis counts as deleting every reference word,
+  and is listed. Two rows for one clip is an error.
+- **Two normalizers.** Every number is computed under the keyboard bench's normalizer
+  (`scripts/keyboard-bench/score.py`) and under Whisper's English normalizer. A win must hold under both; a
+  comparison that wins under one and ties under the other is a tie, and one that disagrees is "mixed".
+- **Provenance groups.** Clips are grouped by how their reference was made (`script`, `edited-span`,
+  `human-checked`, `silver`) and never blended. A clip whose reference came from an engine's own model family
+  (`ref_produced_by`) is left out of that engine's numbers, and the report says so.
+- **Per cluster.** Meetings and long recordings are reported as mean per-cluster WER (every meeting counts once),
+  next to corpus WER, S/D/I and per-stratum tables.
+- **Other checks.** Words inserted per minute of non-speech (silence clips and reference gaps), repetition loops,
+  long dropouts (20 or more consecutive reference words deleted), and MeetEval cpWER, tcpWER (5 s collar) and DER
+  when the run has speaker output.
+
+### Comparisons
+
+`compare.py` resamples whole clusters (meetings, speakers, sentences) with replacement, pairing both engines in
+every draw (10,000 draws, fixed seed), and reports the difference with a 95% interval:
+- `too small to rank` with fewer than 20 clusters;
+- `tie` when the interval includes 0 (with several challengers, also when the Holm-adjusted p is 0.05 or more);
+- `better` or `worse` otherwise.
+
+```bash
+python3 -I scripts/asr-bench/compare.py --incumbent cohere:cohere-2.0@notsofar1-eval-sc \
+  --challenger parakeet:fluid-speech-pro@notsofar1-eval-sc
+python3 -I scripts/asr-bench/compare.py --denoise-pair cohere:cohere-2.0 --suite ami-sdm-test
+python3 -I scripts/asr-bench/compare.py gate --incumbent cohere:cohere-2.0 --challenger parakeet:fluid-speech-pro \
+  --noisy notsofar1-eval-sc,dipco-farfield --clean keyboard-fixtures --silence keyboard-fixtures
+```
+
+The adoption gate passes only if, under both normalizers, the challenger improves noisy meetings by at least 10%
+relative with an interval excluding 0, regresses clean speech by at most 0.5 points, puts no text on silence, and
+has a push-to-talk p95 of at most 300 ms in a timing-valid latency run on this Mac model.
+
+### Frontier
+
+```bash
+python3 -I scripts/asr-bench/frontier.py [--markdown FILE]
+```
+
+It joins each configuration's latest accuracy run on a suite with its latest timing-valid latency run on each Mac
+model, and writes `Bench/frontier.json` (schema `afterword.asr-bench.frontier/1`, described in the script). Speeds
+within 100 ms (push-to-talk p95) or 1 minute per hour of audio (recordings) are a tie, as are statistical ties in
+accuracy. `--markdown` rewrites the block between `<!-- BENCH:FRONTIER -->` and `<!-- /BENCH:FRONTIER -->` in a
+file you choose (public suites only unless `--include-private`). It never generates Swift.
+
+## Suites
+
+A suite is a folder with `suite.json`, `corpus.jsonl` and its audio. `suite.json` has `suite_id`, `version`,
+`created`, `license`, `sources`, `privacy_tier` (`public` or `private`), `encoder` and `normalizers`, plus the
+`suite_sha256` written by `write_suite`. Each `corpus.jsonl` row has `id`, `audio` (a path inside the folder),
+`codec`, `dur_s`, `ref_text`, `ref_provenance`, `cluster_id`, `stratum`, `audio_sha256` and `ref_sha256`, and
+optionally `segments` (speaker, start, end, text) and `ref_produced_by`. The suite's identity is the SHA-256 over
+the sorted (id, audio SHA-256, reference SHA-256) triples. Loading a suite validates it and refuses duplicate ids,
+missing or wrong hashes and unknown provenance.
+
+To add a suite, write the rows and call `asrbench.suite.write_suite` (see `corpora/*.py`). Choose clusters so that
+clips in different clusters are independent (a meeting, a speaker, or one sentence and all its recordings), and
+re-encode audio to the capture format (ADTS AAC, 24 kHz mono, 48 kbps) with the app's own importer
+(`--bench-encode`, which calls `AudioImportService`), so engines hear what they hear in the app.
+
+### Public corpora
+
+```bash
+~/Library/Caches/afterword-bench/venv/bin/python -I scripts/asr-bench/corpora/prep.py CORPUS --app $APP [--limit N]
+```
+
+Downloads are cached and checked (SHA-256, or the publisher's MD5) and recorded in `suite.json`; a download that
+would leave less than 50 GB free is refused. `--limit N` writes a `-smoke` suite.
+
+| Suite | Corpus | License | What is used | Clusters |
+|---|---|---|---|---|
+| `notsofar1-eval-sc-v1` | NOTSOFAR-1, Hugging Face `microsoft/NOTSOFAR` (eval set) | CC BY 4.0 | Whole meetings, one single-channel device per meeting (picked by hash) | meeting |
+| `ami-sdm-test-v1` | AMI Meeting Corpus, annotations 1.6.2 | CC BY 4.0 | The 16 full-corpus-ASR test meetings, Array1-01 | meeting |
+| `dipco-farfield-v1` | DiPCo, Zenodo 8122551 | CDLA-Permissive-1.0 | Whole sessions, one far-field device (CH1, picked by hash), close-talk references on that device's clock | session |
+| `wildasr-en-v1` | WildASR, Hugging Face `bosonai/WildASR` | Apache 2.0 | English far-field, reverberation and phone-codec splits of FLEURS | sentence |
+| `earnings21-longform-v1` | Earnings-21, Hugging Face `hf-audio/asr-leaderboard-longform` | CC BY-SA 4.0 | The first 10 calls in shard order | call |
+| `keyboard-fixtures-v1` | The keyboard bench's 545 clips (`scripts/keyboard-bench/fixtures.py`) | LibriSpeech and FLEURS CC BY 4.0 | All, in place | speaker or sentence |
+
+Notes: AMI's 16 meetings are 4 series with the same participants, so AMI alone can't rank engines. WildASR repeats
+some rows verbatim within a split; they are kept once. Every WildASR row has the same speaker label, so clusters are
+sentences. NOTSOFAR-1's eval set needs a Hugging Face token (`~/.cache/huggingface/token`).
+
+## Old shootout rows
+
+`rescore_legacy.py LABEL=rows.jsonl ...` builds `keyboard-fixtures-v1` from the fixtures' `index.json` and prints,
+per rows file, the old scorer's blended WER next to the new per-provenance numbers under both normalizers, then
+paired verdicts against the first file. Under the new rules the dictation sentences (script references) and the
+recorded speech (human-checked) are reported apart.
+
+## Invariants
+
+1. Nothing measured or downloaded is committed; results stay on the hub.
+2. A ledger run is never overwritten or edited.
+3. A failure is a 100% deletion, never a skipped clip.
+4. Provenance groups are never blended, and an engine is never scored on references its own family produced.
+5. A win must hold under both normalizers and, for ranking, a cluster bootstrap with at least 20 clusters.
+6. Timing comes only from timing-valid latency runs; accuracy runs may be cached, latency runs never are.
+7. The bench never downloads, changes or upgrades installed models.
+
+## Tests
+
+```bash
+python3 -I -m unittest discover -s scripts/asr-bench/tests -t scripts/asr-bench
+cd Packages/AfterwordCore && swift test --filter ASRBenchEngineIDTests
+```
