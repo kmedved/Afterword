@@ -123,28 +123,42 @@ public struct MacWhisperSource: ImportSourceReader {
                 )
             }
         }
-        var lineCounts: [String: (lines: Int, speakers: Int)] = [:]
-        for row in try db.query("SELECT sessionId, count(*) AS n, count(DISTINCT speakerID) AS s FROM transcriptline GROUP BY sessionId") {
-            guard let id = row["sessionId"]?.uuidString else { continue }
-            lineCounts[id] = (Int(row["n"]?.int ?? 0), Int(row["s"]?.int ?? 0))
-        }
-        var namedCounts: [String: Int] = [:]
+        // Transcript shape per session, counted exactly the way `transcripts(for:)` builds it (non-empty lines,
+        // speakers on those lines, named = non-stub speakers with a name), so verification can compare.
+        var speakerInfo: [String: (name: String, stub: Bool)] = [:]
         if db.tableExists("speaker") {
-            for row in try db.query("""
-                SELECT t.sessionId AS sid, count(DISTINCT t.speakerID) AS n FROM transcriptline t
-                JOIN speaker sp ON sp.id = t.speakerID WHERE sp.isStub = 0 GROUP BY t.sessionId
-                """) {
-                if let id = row["sid"]?.uuidString { namedCounts[id] = Int(row["n"]?.int ?? 0) }
+            for row in try db.query("SELECT id, name, isStub FROM speaker") {
+                if let id = row["id"]?.uuidString { speakerInfo[id] = (row["name"]?.string ?? "", row["isStub"]?.bool ?? true) }
             }
+        }
+        var shapes: [String: (lines: Int, speakers: Set<String>)] = [:]
+        for row in try db.query("SELECT sessionId, text, speakerID FROM transcriptline") {
+            guard let id = row["sessionId"]?.uuidString else { continue }
+            let text = (row["text"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            var shape = shapes[id] ?? (0, [])
+            shape.lines += 1
+            if let speaker = row["speakerID"].flatMap({ $0.isNull ? nil : $0.uuidString }) { shape.speakers.insert(speaker) }
+            shapes[id] = shape
+        }
+        func namedCount(_ speakers: Set<String>) -> Int {
+            speakers.filter { id in
+                guard let info = speakerInfo[id], !info.stub else { return false }
+                return !info.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }.count
         }
 
         var results: [ImportCandidate] = []
-        var memosWithSession: Set<String> = []
+        // Voice Memos whose audio a LIVE session holds with byte-identical media (checked by SHA-256 below).
+        var liveSessionMediaByMemo: [String: [String]] = [:]
         for session in sessionList.sorted(by: { $0.id < $1.id }) {
             let file = sessionFile[session.id]
             let path = file.map { mediaDirectory.appendingPathComponent($0).path }
             let isMemo = session.voiceMemoID != nil
-            if let memo = session.voiceMemoID { memosWithSession.insert(memo) }
+            if let memo = session.voiceMemoID, !session.deleted, !session.transient,
+               let path, FileManager.default.fileExists(atPath: path) {
+                liveSessionMediaByMemo[memo, default: []].append(path)
+            }
             let memo = session.voiceMemoID.flatMap { memos[$0] }
             var skip: ImportSkipReason?
             if session.deleted || session.transient { skip = .deletedInSource }
@@ -165,12 +179,12 @@ public struct MacWhisperSource: ImportSourceReader {
             if let created = session.created { dates.append(RecordedAtCandidate(date: created, source: .macWhisperSession)) }
 
             var transcripts: [ImportTranscriptRef] = []
-            if let counts = lineCounts[session.id], counts.lines > 0 {
+            if let shape = shapes[session.id], shape.lines > 0 {
                 transcripts.append(ImportTranscriptRef(
                     engineID: Self.engineID(engine: session.engine, model: session.model),
-                    segmentCount: counts.lines,
-                    speakerCount: counts.speakers,
-                    namedSpeakerCount: namedCounts[session.id] ?? 0
+                    segmentCount: shape.lines,
+                    speakerCount: shape.speakers.count,
+                    namedSpeakerCount: namedCount(shape.speakers)
                 ))
             }
             results.append(ImportCandidate(
@@ -189,14 +203,20 @@ public struct MacWhisperSource: ImportSourceReader {
                 podcastLike: podcast
             ))
         }
-        // Voice Memos MacWhisper stores without any session, and the second copy of memos that have one.
+        // Voice Memos MacWhisper stores itself. A memo is only "the second copy" of a session when a live session holds
+        // byte-identical audio; a memo whose session was deleted, lost its media, or holds different bytes is imported
+        // from its own copy.
         for (memoID, memo) in memos.sorted(by: { $0.key < $1.key }) {
             let file = memoFile[memoID]
             let path = file.map { mediaDirectory.appendingPathComponent($0).path }
+            let hasOwnAudio = path.map { FileManager.default.fileExists(atPath: $0) } ?? false
             var skip: ImportSkipReason?
-            if memosWithSession.contains(memoID) { skip = .sourceDuplicateCopy }
-            else if memo.deleted { skip = .deletedInSource }
-            else if path == nil || !FileManager.default.fileExists(atPath: path!) { skip = .missingAudio }
+            if memo.deleted { skip = .deletedInSource }
+            else if !hasOwnAudio { skip = .missingAudio }
+            else if let ownSHA = try? AudioDigest.sha256Hex(fileURL: URL(fileURLWithPath: path!)),
+                    (liveSessionMediaByMemo[memoID] ?? []).contains(where: { (try? AudioDigest.sha256Hex(fileURL: URL(fileURLWithPath: $0))) == ownSHA }) {
+                skip = .sourceDuplicateCopy
+            }
             var dates: [RecordedAtCandidate] = []
             if skip == nil, let path, MediaInspector.isMP4Family(URL(fileURLWithPath: path)),
                let mvhd = try? MediaInspector.inspectMP4(URL(fileURLWithPath: path), hashPayload: false).creationTime {

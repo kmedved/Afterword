@@ -167,7 +167,8 @@ public struct ImportLedgerIndex: Sendable {
     }
 
     public private(set) var bySource: [String: SourceState] = [:]
-    /// Every recording ever associated with a hash (original file, coded payload, or decoded audio).
+    /// Every recording a hash (original file, coded payload, or decoded audio) was finally committed, merged, or
+    /// suppressed into. Reservations are excluded: an in-flight identity that was never saved is not a deletion.
     public private(set) var recordingsByHash: [String: Set<UUID>] = [:]
     public private(set) var reservedBatchBySource: [String: String] = [:]
 
@@ -189,7 +190,7 @@ public struct ImportLedgerIndex: Sendable {
             case .suppressed:
                 bySource[entry.sourceKey] = .suppressed(entry.recordingID)
             }
-            if let id = entry.recordingID {
+            if let id = entry.recordingID, entry.event != .reserved {
                 for hash in [entry.originalSHA256, entry.payloadSHA256, entry.pcmSHA256].compactMap({ $0 }) where !hash.isEmpty {
                     recordingsByHash[hash, default: []].insert(id)
                 }
@@ -199,6 +200,12 @@ public struct ImportLedgerIndex: Sendable {
 
     public func state(forSourceKey key: String) -> SourceState {
         bySource[key] ?? .unknown
+    }
+
+    /// The identity reserved for a source item by an interrupted batch, if that is its latest state.
+    public func reservedID(forSourceKey key: String) -> UUID? {
+        if case .reserved(let id) = state(forSourceKey: key) { return id }
+        return nil
     }
 
     public func recordings(forHashes hashes: [String?]) -> Set<UUID> {

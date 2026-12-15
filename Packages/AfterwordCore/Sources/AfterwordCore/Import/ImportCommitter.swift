@@ -29,9 +29,26 @@ public struct ImportCommitReport: Codable, Sendable, Equatable {
     public var suppressed = 0
     public var skipped = 0
     public var transcriptsAdded = 0
+    public var audioRepaired = 0
     public var failures: [String: Int] = [:]
 
+    public var succeeded: Bool { failures.isEmpty }
+
     public init() {}
+
+    public func renderText() -> String {
+        var lines = [
+            "Created: \(created) (resumed \(resumed))",
+            "Merged into existing recordings: \(mergedIntoExisting) (copies merged \(donorsMerged), audio restored \(audioRepaired))",
+            "Already imported: \(alreadyImported) · suppressed: \(suppressed) · skipped: \(skipped)",
+            "Transcripts added: \(transcriptsAdded)"
+        ]
+        lines.append(failures.isEmpty
+            ? "OK: commit finished without failures."
+            : "FAILED: " + failures.keys.sorted().map { "\($0) \(failures[$0]!)" }.joined(separator: ", ")
+                + " — re-run commit after fixing; finished items are not repeated.")
+        return lines.joined(separator: "\n") + "\n"
+    }
 }
 
 /// Executes a plan against a library root: reserve identity → stage a copy → verify bytes (SHA-256 against the
@@ -83,24 +100,21 @@ public struct ImportCommitter {
         let pending = plan.reviews.filter { $0.decision == .pending }.count
         if pending > 0 && pendingReviews == .refuse { throw ImportCommitError.pendingReviews(pending) }
 
-        let actions = ImportReviewResolution.apply(plan)
+        let actions = try ImportReviewResolution.resolve(plan)
         var report = ImportCommitReport()
         var index = ImportLedgerIndex(entries: try ledger.entries())
         var createOrdinal = 0
 
-        for action in actions {
+        for planned in actions {
+            // The plan may be stale (another commit, a trash, a purge since it was made): re-check every member
+            // against the ledger and the library now, whatever ID the plan proposed.
+            let action = try await recheck(planned, index: index, report: &report)
             switch action.kind {
             case .skip:
                 report.skipped += 1
             case .alreadyImported:
+                // Only items the ledger already finalized (all attachments done) are "already imported".
                 report.alreadyImported += 1
-                var entries: [ImportLedgerEntry] = []
-                for key in action.members {
-                    if case .reserved = index.state(forSourceKey: key), let candidate = plan.candidate(key) {
-                        entries.append(entry(.committed, candidate, action.recordingID))
-                    }
-                }
-                try ledger.append(entries)
             case .suppressed:
                 report.suppressed += 1
                 var entries: [ImportLedgerEntry] = []
@@ -128,6 +142,55 @@ public struct ImportCommitter {
             index = ImportLedgerIndex(entries: try ledger.entries())
         }
         return report
+    }
+
+    /// Commit-time ledger check (the plan's proposal is not trusted): a member that is suppressed, or finalized into
+    /// a recording that is no longer live, or whose audio hashes belong to a deleted import, suppresses the whole
+    /// action — every member shares the same audio. A winner already finalized into another live recording makes the
+    /// action "already imported".
+    private func recheck(_ action: ImportAction, index: ImportLedgerIndex, report: inout ImportCommitReport) async throws -> ImportAction {
+        guard action.kind == .createRecording || action.kind == .mergeIntoExisting else { return action }
+        func becoming(_ kind: ImportAction.Kind, _ id: UUID?) -> ImportAction {
+            ImportAction(kind: kind, recordingID: id, members: action.members, evidence: action.evidence, skipReason: nil,
+                         recordedAt: action.recordedAt, captureDevice: action.captureDevice, durationMs: action.durationMs,
+                         newAudioBytes: 0)
+        }
+        func isLive(_ id: UUID) async throws -> Bool {
+            try await repository.manifestState(id: id)?.isLive == true
+        }
+        for key in action.members {
+            guard let candidate = plan.candidate(key), !candidate.isExistingRecording else { continue }
+            switch index.state(forSourceKey: key) {
+            case .suppressed(let id):
+                return becoming(.suppressed, id)
+            case .committed(let id), .merged(let id):
+                guard try await isLive(id) else { return becoming(.suppressed, id) }
+                if id != action.recordingID && key == action.members.first { return becoming(.alreadyImported, id) }
+            case .reserved(let id):
+                if id != action.recordingID, try await repository.manifestState(id: id) != nil {
+                    report.failures["staleReservation", default: 0] += 1
+                    return becoming(.skip, nil)
+                }
+            case .unknown:
+                break
+            }
+            let silent = candidate.nearSilent != false
+            let hashes = [candidate.fileSHA256, silent ? nil : candidate.payloadSHA256, silent ? nil : candidate.pcmSHA256]
+            for id in index.recordings(forHashes: hashes).sorted(by: { $0.uuidString < $1.uuidString }) where !(try await isLive(id)) {
+                return becoming(.suppressed, id)
+            }
+        }
+        return action
+    }
+
+    /// Resumed creates: the manifest was saved with every donor's source and title; make sure nothing is missing.
+    private func completeOriginDonations(id: UUID, winner: ImportCandidate, donors: [ImportCandidate]) async throws {
+        guard !donors.isEmpty, let manifest = try await repository.manifestState(id: id) else { return }
+        let titles = donors.compactMap { donor in
+            donor.title.flatMap { $0 == manifest.title ? nil : AttributedTitle(source: donor.via ?? donor.sourceApp, title: $0) }
+        }
+        let apps = donors.flatMap { [$0.sourceApp, $0.via].compactMap { $0 } }.filter { $0 != winner.sourceApp && $0 != winner.via }
+        _ = try await repository.addOriginDonations(id: id, alsoIn: apps, alternateTitles: titles)
     }
 
     static func failureCode(_ error: Error) -> String {
@@ -164,9 +227,14 @@ public struct ImportCommitter {
         // Already at this ID: a resumed batch (same audio, live) or something the user since trashed/deleted.
         if let existing = try await repository.manifestState(id: id) {
             if existing.isLive && existing.audioSHA256 == sha {
+                // Resume: complete every planned attachment before finalizing the ledger.
                 report.resumed += 1
                 report.transcriptsAdded += try await attachTranscripts(from: [winner] + donors, to: id)
-                try ledger.append(ledgerEntries(winner: winner, donors: donors, id: id, index: index))
+                try await completeOriginDonations(id: id, winner: winner, donors: Array(donors))
+                try ledger.append(ledgerEntries(winner: winner, donors: Array(donors), id: id, index: index))
+            } else if existing.isLive {
+                // A live recording with other audio at this ID: never overwrite it, never suppress the source.
+                report.failures["identityConflict", default: 0] += 1
             } else {
                 report.suppressed += 1
                 try ledger.append(([winner] + donors).map { entry(.suppressed, $0, id) })
@@ -231,6 +299,16 @@ public struct ImportCommitter {
             report.suppressed += 1
             try ledger.append(donors.map { entry(.suppressed, $0, id) })
             return
+        }
+        if let repairKey = action.repairAudioFrom {
+            // The existing recording's own file is missing or damaged on this Mac: restore it from the
+            // byte-identical copy first (the repository verifies the SHA-256 against the manifest).
+            guard let source = plan.candidate(repairKey)?.stagedAudioPath else {
+                report.failures["repair.sourceMissing", default: 0] += 1
+                return
+            }
+            _ = try await repository.verifyOrRepairLocalAudio(id: id, candidateSourceURL: URL(fileURLWithPath: source))
+            report.audioRepaired += 1
         }
         report.mergedIntoExisting += 1
         report.donorsMerged += donors.count
@@ -352,35 +430,84 @@ public struct ImportCommitter {
     }
 }
 
-/// Applies review decisions: a `merge` folds the lower-precedence side's cluster into the other as donors;
-/// `keepBoth` and `pending` (when allowed) change nothing.
+public struct ImportReviewError: Error, Equatable, LocalizedError {
+    public let reviewID: String
+    public let reason: String
+
+    public var errorDescription: String? { "\(reviewID): cannot merge — \(reason)" }
+}
+
+/// Applies review decisions: a `merge` folds one side into the other — into an existing library recording when one
+/// side is one (its audio must be verified on this Mac), otherwise the lower-precedence cluster becomes donors of
+/// the other. `keepBoth` and `pending` (when allowed) change nothing. A merge that can't be carried out is an error,
+/// never silently "kept both".
 public enum ImportReviewResolution {
-    public static func apply(_ plan: ImportPlan) -> [ImportAction] {
+    public static func resolve(_ plan: ImportPlan) throws -> [ImportAction] {
         var actions = plan.actions
+        func actionIndex(_ key: String) -> Int? {
+            actions.firstIndex { $0.members.contains(key) && ($0.kind == .createRecording || $0.kind == .mergeIntoExisting) }
+        }
         for review in plan.reviews where review.decision == .merge {
-            guard let ia = actions.firstIndex(where: { $0.members.contains(review.a) && ($0.kind == .createRecording || $0.kind == .mergeIntoExisting) }),
-                  let ib = actions.firstIndex(where: { $0.members.contains(review.b) && ($0.kind == .createRecording || $0.kind == .mergeIntoExisting) }),
-                  ia != ib else { continue }
-            let a = actions[ia], b = actions[ib]
-            let aWins: Bool = {
-                if a.kind == .mergeIntoExisting { return true }
-                if b.kind == .mergeIntoExisting { return false }
-                guard let wa = a.members.first.flatMap(plan.candidate), let wb = b.members.first.flatMap(plan.candidate) else { return true }
-                return ImportPlanner.winnerOrder(wa, wb)
-            }()
-            let (keep, fold) = aWins ? (ia, ib) : (ib, ia)
-            let kept = actions[keep], folded = actions[fold]
-            let evidence = kept.evidence + folded.evidence + folded.members.map {
-                ImportMergeEvidence(sourceKey: $0, step: .reviewedFingerprint, matchedSourceKey: kept.members.first ?? "")
+            let ia = actionIndex(review.a), ib = actionIndex(review.b)
+            switch (ia, ib) {
+            case let (ia?, ib?) where ia == ib:
+                continue
+            case let (ia?, ib?):
+                let a = actions[ia], b = actions[ib]
+                if a.kind == .mergeIntoExisting && b.kind == .mergeIntoExisting {
+                    throw ImportReviewError(reviewID: review.id, reason: "both sides are already separate recordings in the library")
+                }
+                let aWins: Bool = {
+                    if a.kind == .mergeIntoExisting { return true }
+                    if b.kind == .mergeIntoExisting { return false }
+                    guard let wa = a.members.first.flatMap(plan.candidate), let wb = b.members.first.flatMap(plan.candidate) else { return true }
+                    return ImportPlanner.winnerOrder(wa, wb)
+                }()
+                let (keep, fold) = aWins ? (ia, ib) : (ib, ia)
+                actions[keep] = folded(actions[fold], into: actions[keep], review: review)
+                actions.remove(at: fold)
+            case (let index?, nil), (nil, let index?):
+                // The other side has no action of its own: it must be an existing library recording.
+                let otherKey = ia == nil ? review.a : review.b
+                guard let other = plan.candidate(otherKey), let existingID = other.existingRecordingID else {
+                    throw ImportReviewError(reviewID: review.id, reason: "one side is not part of this import")
+                }
+                guard other.audioVerified == true else {
+                    throw ImportReviewError(reviewID: review.id, reason: "the library recording's audio is not verified on this Mac")
+                }
+                let source = actions[index]
+                guard source.kind == .createRecording else {
+                    throw ImportReviewError(reviewID: review.id, reason: "both sides are already separate recordings in the library")
+                }
+                let target = ImportAction(
+                    kind: .mergeIntoExisting, recordingID: existingID, members: [otherKey], evidence: [], skipReason: nil,
+                    recordedAt: source.recordedAt, captureDevice: other.captureDevice, durationMs: other.durationMs,
+                    newAudioBytes: 0
+                )
+                actions[index] = folded(source, into: target, review: review)
+            case (nil, nil):
+                throw ImportReviewError(reviewID: review.id, reason: "neither side is part of this import")
             }
-            actions[keep] = ImportAction(
-                kind: kept.kind, recordingID: kept.recordingID, members: kept.members + folded.members,
-                evidence: evidence, skipReason: nil, recordedAt: kept.recordedAt, captureDevice: kept.captureDevice,
-                durationMs: kept.durationMs, newAudioBytes: kept.newAudioBytes, captureGroupID: kept.captureGroupID
-            )
-            actions.remove(at: fold)
         }
         return actions
+    }
+
+    /// Non-throwing view for summaries and verification: unresolvable merges stay as planned.
+    public static func apply(_ plan: ImportPlan) -> [ImportAction] {
+        (try? resolve(plan)) ?? plan.actions
+    }
+
+    private static func folded(_ folded: ImportAction, into kept: ImportAction, review: ImportReview) -> ImportAction {
+        let evidence = kept.evidence + folded.evidence + folded.members.map {
+            ImportMergeEvidence(sourceKey: $0, step: .reviewedFingerprint, matchedSourceKey: kept.members.first ?? "")
+        }
+        var action = ImportAction(
+            kind: kept.kind, recordingID: kept.recordingID, members: kept.members + folded.members,
+            evidence: evidence, skipReason: nil, recordedAt: kept.recordedAt, captureDevice: kept.captureDevice,
+            durationMs: kept.durationMs, newAudioBytes: kept.newAudioBytes, captureGroupID: kept.captureGroupID
+        )
+        action.repairAudioFrom = kept.repairAudioFrom
+        return action
     }
 }
 #endif

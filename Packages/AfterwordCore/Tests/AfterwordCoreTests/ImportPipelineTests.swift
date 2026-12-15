@@ -18,7 +18,16 @@ final class ImportScenario {
     let existingID = UUID()
     var keys: [String: String] = [:]   // role → source key
 
-    static let t1 = Date(timeIntervalSince1970: 1_741_000_000)   // 2025-03-03
+    /// The UTC start of a Just Press Record folder recorded on a device at UTC-5 (folder = local wall clock).
+    static func jprStart(_ folder: String) -> Date {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: -5 * 3_600)
+        formatter.dateFormat = "yyyy-MM-dd/HH-mm-ss"
+        return formatter.date(from: folder)!
+    }
+
+    static let t1 = jprStart("2025-03-03/09-40-12")
 
     init() throws {
         root = ImportFixtures.tempDirectory("ImportScenario")
@@ -45,7 +54,7 @@ final class ImportScenario {
                                 lines: [(0, 1_000, "one", alex), (1_000, 2_000, "two", stub), (2_000, 3_000, "three", alex)])
 
         // S2: the same meeting captured simultaneously on iPhone and Watch (different microphones).
-        let t2 = Self.t1.addingTimeInterval(2 * day)
+        let t2 = Self.jprStart("2025-03-05/14-00-00")
         let s2 = ImportFixtures.speechLike(seconds: 60, seed: 2)
         try ImportSourceFixtures.writeJPR(root: jprDir, relative: "2025-03-05/14-00-00", samples: s2, watch: false, recordedAt: t2)
         try ImportSourceFixtures.writeJPR(root: jprDir, relative: "2025-03-05/14-00-03", samples: ImportFixtures.otherMicrophone(s2, delaySamples: 3_200, seed: 9),
@@ -63,7 +72,7 @@ final class ImportScenario {
                                 lines: [(0, 2_000, "memo words", nil)])
 
         // S4: a JPR recording and a re-encoded copy in MacWhisper → possible duplicate (review only).
-        let t4 = Self.t1.addingTimeInterval(6 * day)
+        let t4 = Self.jprStart("2025-03-09/08-00-00")
         let s4 = ImportFixtures.speechLike(seconds: 70, seed: 4)
         try ImportSourceFixtures.writeJPR(root: jprDir, relative: "2025-03-09/08-00-00", samples: s4, watch: true, recordedAt: t4)
         let m4raw = try ImportFixtures.writeM4A(s4, to: scratch.appendingPathComponent("m4raw.m4a"), bitRate: 24_000)
@@ -72,14 +81,14 @@ final class ImportScenario {
         try snapshot.addSession(audio: m4, created: t4.addingTimeInterval(20 * day), title: "Re-encoded")
 
         // S5: a JPR recording and a trimmed AIFF copy in MacWhisper → overlap (keep both).
-        let t5 = Self.t1.addingTimeInterval(8 * day)
+        let t5 = Self.jprStart("2025-03-11/10-00-00")
         let s5 = ImportFixtures.speechLike(seconds: 90, seed: 5)
         try ImportSourceFixtures.writeJPR(root: jprDir, relative: "2025-03-11/10-00-00", samples: s5, watch: false, recordedAt: t5)
         let m5 = try ImportFixtures.writeAIFF(Array(s5[(16_000 * 30)...]), to: scratch.appendingPathComponent("m5.aiff"))
         try snapshot.addSession(audio: m5, created: t5.addingTimeInterval(hour), title: "Trimmed")
 
         // Two different silent captures of the same length → never merged.
-        let t6 = Self.t1.addingTimeInterval(10 * day)
+        let t6 = Self.jprStart("2025-03-13/07-00-00")
         let silence = [Float](repeating: 0, count: 16_000 * 40)
         try ImportSourceFixtures.writeJPR(root: jprDir, relative: "2025-03-13/07-00-00", samples: silence, watch: true, recordedAt: t6)
         try ImportSourceFixtures.writeJPR(root: jprDir, relative: "2025-03-13/08-00-00", samples: silence, watch: true, recordedAt: t6.addingTimeInterval(hour))
@@ -245,7 +254,8 @@ struct ImportPipelineTests {
         try await Self.assertAccounting(plan, scenario)
         let verification = try await ImportVerifier(plan: plan, repository: scenario.repository, ledger: scenario.ledger).verify()
         #expect(verification.passed, "\(verification.failures)")
-        #expect(verification.recordings == 10 && verification.mergedCopies == 3 && verification.audioVerified == 10)
+        #expect(verification.recordings == 10 && verification.mergedCopies == 3)
+        #expect(verification.audioVerified == 11)   // every target, including the existing recording copies merged into
         #expect(verification.skipped.values.reduce(0, +) == 3)
         #expect(verification.transcriptsVerified == 3)   // JPR Apple Speech + two MacWhisper sessions
         let afterFirst = try await scenario.allRecordings()
@@ -287,7 +297,9 @@ struct ImportPipelineTests {
         let replay = try scenario.plan(batch: "batch-c", extraReaders: extra)
         #expect(Self.action(replay, containing: "jpr:2025-03-09/08-00-00")?.kind == .suppressed)
         #expect(Self.action(replay, containing: "jpr:2025-03-11/10-00-00")?.kind == .suppressed)
-        #expect(Self.action(replay, containing: "voicememos:file:Renamed.m4a")?.kind == .suppressed)
+        let renamedKey = try #require(replay.candidates.first { $0.descriptor.path == reoffer.path }?.sourceKey)
+        #expect(!renamedKey.contains("Renamed"))
+        #expect(Self.action(replay, containing: renamedKey)?.kind == .suppressed)
         #expect(replay.actions.filter { $0.kind == .createRecording }.isEmpty)
         _ = try await scenario.committer(replay, extraReaders: extra).commit()
 
@@ -299,7 +311,12 @@ struct ImportPipelineTests {
 
         // The ledger only grew, and still accounts for everything after the replays.
         let entries = try scenario.ledger.entries()
-        #expect(entries.contains { $0.event == .suppressed && $0.sourceKey == "voicememos:file:Renamed.m4a" })
+        #expect(entries.contains { $0.event == .suppressed && $0.sourceKey == renamedKey })
+        // The permanent ledger never stores file names or titles.
+        let ledgerText = String(decoding: try Data(contentsOf: scenario.ledger.url), as: UTF8.self)
+        for name in ["Renamed", "Memo", "Planning call", "original-name", ".m4a"] {
+            #expect(!ledgerText.contains(name))
+        }
         try await Self.assertAccounting(replay, scenario)
     }
 

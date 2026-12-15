@@ -241,8 +241,21 @@ public enum AfterwordImportCLI {
             stagingDirectory: staging
         )
         committer.pendingReviews = flags.switches.contains("--keep-pending-as-both") ? .keepBoth : .refuse
-        let report = try await committer.commit()
-        return Output(stdout: String(decoding: try AfterwordJSONCoding.makeEncoder().encode(report), as: UTF8.self) + "\n")
+        let report: ImportCommitReport
+        do {
+            report = try await committer.commit()
+        } catch {
+            // Even a refused or interrupted commit may have finished some items: let a running app pick them up.
+            _ = try? ImportLibraryChangeSignal.post(libraryRoot: libraryRoot, reason: "commit")
+            throw error
+        }
+        _ = try? ImportLibraryChangeSignal.post(libraryRoot: libraryRoot, reason: "commit")
+        let json = String(decoding: try AfterwordJSONCoding.makeEncoder().encode(report), as: UTF8.self)
+        return Output(
+            exitCode: report.succeeded ? 0 : 1,
+            stdout: json + "\n",
+            stderr: report.succeeded ? "" : report.renderText()
+        )
     }
 
     /// The post-import checklist's mechanical part: every source item ↔ one recording or an explained skip, audio
@@ -266,6 +279,8 @@ public enum AfterwordImportCLI {
         var approvals = ImportUploadApprovals.load(libraryRoot: libraryRoot)
         approvals.approvedBatches[batch] = Date()
         try approvals.save(libraryRoot: libraryRoot)
+        // A running app reconciles and starts the (paced) upload without a relaunch.
+        try ImportLibraryChangeSignal.post(libraryRoot: libraryRoot, reason: "approve-upload")
         return Output(stdout: "Approved iCloud upload for \(batch) (paced).\n")
     }
 

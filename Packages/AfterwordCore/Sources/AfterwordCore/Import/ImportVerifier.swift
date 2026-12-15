@@ -58,6 +58,7 @@ public struct ImportVerifier {
         let index = ImportLedgerIndex(entries: try ledger.entries())
         let actions = ImportReviewResolution.apply(plan)
         var winners: [UUID: String] = [:]
+        var audioChecked: [UUID: Bool] = [:]
 
         for candidate in plan.candidates where !candidate.isExistingRecording {
             report.sourceItems += 1
@@ -66,7 +67,14 @@ public struct ImportVerifier {
                 continue
             }
             if action.kind == .skip {
-                report.skipped[action.skipReason?.rawValue ?? "unknown", default: 0] += 1
+                switch action.skipReason {
+                case .missingAudio?:
+                    // The source has audio this import never captured (e.g. a snapshot that didn't copy it): that is
+                    // not an explained skip, and the source must not be retired.
+                    report.failures["sourceAudioNotCopied", default: 0] += 1
+                default:
+                    report.skipped[action.skipReason?.rawValue ?? "unknown", default: 0] += 1
+                }
                 continue
             }
             switch index.state(forSourceKey: candidate.sourceKey) {
@@ -79,7 +87,8 @@ public struct ImportVerifier {
                 }
                 report.mergedCopies += 1
                 if stored.manifest.isTombstoned { continue }
-                try await checkTranscripts(candidate, stored, &report)
+                checkAudio(stored, &audioChecked, &report)
+                checkTranscripts(candidate, stored, &report)
             case .committed(let id):
                 if let other = winners[id], other != candidate.sourceKey {
                     report.failures["recordingClaimedTwice", default: 0] += 1
@@ -102,18 +111,11 @@ public struct ImportVerifier {
                 if let date = action.recordedAt?.date, abs(manifest.createdAt.timeIntervalSince(date)) > 1 {
                     report.failures["dateMismatch", default: 0] += 1
                 }
-                if let audioURL = stored.audioURL {
-                    if hashAudio {
-                        if (try? AudioDigest.sha256Hex(fileURL: audioURL)) == candidate.fileSHA256 {
-                            report.audioVerified += 1
-                        } else {
-                            report.failures["audioOnDiskMismatch", default: 0] += 1
-                        }
-                    }
-                } else {
-                    report.failures["audioMissing", default: 0] += 1
+                if let problem = Self.dateEvidenceProblem(candidate) {
+                    report.failures[problem, default: 0] += 1
                 }
-                try await checkTranscripts(candidate, stored, &report)
+                checkAudio(stored, &audioChecked, &report)
+                checkTranscripts(candidate, stored, &report)
             case .reserved, .unknown:
                 report.failures["unaccounted", default: 0] += 1
             }
@@ -121,17 +123,73 @@ public struct ImportVerifier {
         return report
     }
 
-    private func checkTranscripts(_ candidate: ImportCandidate, _ stored: StoredRecording, _ report: inout ImportVerificationReport) async throws {
-        for ref in candidate.transcripts {
-            let attached = stored.transcriptsByEngine.values.contains {
-                $0.provenance?.sourceKey == candidate.sourceKey && $0.segments.count > 0
-            }
-            if attached {
-                report.transcriptsVerified += 1
-            } else if ref.segmentCount > 0 {
+    /// Every target recording — new or existing — must have its audio on this Mac, hashing to its manifest.
+    private func checkAudio(_ stored: StoredRecording, _ checked: inout [UUID: Bool], _ report: inout ImportVerificationReport) {
+        if checked[stored.id] != nil { return }
+        guard let url = stored.audioURL else {
+            checked[stored.id] = false
+            report.failures["audioMissing", default: 0] += 1
+            return
+        }
+        guard hashAudio else {
+            checked[stored.id] = true
+            return
+        }
+        let ok = (try? AudioDigest.sha256Hex(fileURL: url)) == stored.manifest.audioSHA256
+        checked[stored.id] = ok
+        if ok {
+            report.audioVerified += 1
+        } else {
+            report.failures["audioOnDiskMismatch", default: 0] += 1
+        }
+    }
+
+    /// Each planned transcript is attached under its engine ID (or a `-N` sibling) with the planned segment count,
+    /// speaker labels, and named speakers.
+    private func checkTranscripts(_ candidate: ImportCandidate, _ stored: StoredRecording, _ report: inout ImportVerificationReport) {
+        let own = stored.transcriptsByEngine.values.filter { $0.provenance?.sourceKey == candidate.sourceKey }
+        var used: Set<String> = []
+        for ref in candidate.transcripts where ref.segmentCount > 0 {
+            let matching = own.filter { ($0.engine == ref.engineID || $0.engine.hasPrefix(ref.engineID + "-")) && !used.contains($0.engine) }
+            guard let transcript = matching.first(where: { $0.segments.count == ref.segmentCount }) ?? matching.first else {
                 report.failures["transcriptMissing", default: 0] += 1
+                continue
+            }
+            used.insert(transcript.engine)
+            if transcript.segments.count != ref.segmentCount {
+                report.failures["transcriptIncomplete", default: 0] += 1
+            } else if transcript.orderedSpeakers.count != ref.speakerCount
+                        || (transcript.speakerNames?.count ?? 0) != ref.namedSpeakerCount {
+                report.failures["transcriptSpeakersMismatch", default: 0] += 1
+            } else {
+                report.transcriptsVerified += 1
             }
         }
+    }
+
+    /// Cross-checks every piece of recording-time evidence, not just the chosen date. Returns a failure code when two
+    /// sources disagree beyond what their known behavior explains.
+    static func dateEvidenceProblem(_ candidate: ImportCandidate) -> String? {
+        guard let chosen = candidate.dateCandidates.first else { return nil }
+        let duration = Double(candidate.durationMs ?? 0) / 1_000
+        for other in candidate.dateCandidates.dropFirst() {
+            let delta = other.date.timeIntervalSince(chosen.date)
+            switch other.source {
+            case .jprFolder:
+                // The folder is the device's wall clock: it must sit a whole UTC offset (inferred) from the start.
+                if chosen.source == .mvhd && chosen.timeZoneIdentifier == nil { return "dateEvidenceDisagrees.jprOffset" }
+                if abs(delta) > 14 * 3_600 + 60 { return "dateEvidenceDisagrees.jprFolder" }
+            case .voiceMemos, .mvhd:
+                // Start vs. start-or-end, up to a 6 h time-zone slip.
+                if abs(delta) > 6 * 3_600 + duration + 60 { return "dateEvidenceDisagrees.voiceMemos" }
+            case .macWhisperSession:
+                // A transcription session can't start before the recording did (6 h of zone slack).
+                if delta < -(6 * 3_600) { return "dateEvidenceDisagrees.macWhisperSession" }
+            case .fileDate, .capture:
+                break
+            }
+        }
+        return nil
     }
 }
 #endif

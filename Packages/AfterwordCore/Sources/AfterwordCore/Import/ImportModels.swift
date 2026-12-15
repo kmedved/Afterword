@@ -76,10 +76,15 @@ public struct ImportCandidate: Codable, Sendable, Equatable, Identifiable {
     public var fileSHA256: String?
     public var byteCount: Int64?
     public var durationMs: Int?
+    /// MP4 only: the container's playable duration (honors edit lists).
+    public var movieDurationMs: Int?
     public var payloadSHA256: String?
     public var pcmSHA256: String?
     public var nearSilent: Bool?
     public var unreadableDetail: String?
+    /// Existing library recordings only: the audio file is on this Mac and hashes to the manifest's SHA-256. Only a
+    /// verified existing recording can win a duplicate cluster.
+    public var audioVerified: Bool?
 
     public init(
         sourceApp: RecordingOriginApp,
@@ -199,6 +204,9 @@ public struct ImportAction: Codable, Sendable, Equatable, Identifiable {
     /// Audio bytes this action adds to the library (and later to the iCloud Audio zone).
     public let newAudioBytes: Int64
     public var captureGroupID: UUID?
+    /// `mergeIntoExisting` only: a member whose byte-identical audio restores the existing recording's missing or
+    /// damaged local file before anything is merged.
+    public var repairAudioFrom: String?
 }
 
 /// A fingerprint match that needs a decision (never auto-merged).

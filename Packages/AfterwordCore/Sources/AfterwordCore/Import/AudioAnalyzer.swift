@@ -6,7 +6,8 @@ import Foundation
 /// Everything the importer learns by fully decoding a file once: decoded duration, a hash of the decoded PCM, and
 /// acoustic features. A successful analysis doubles as the "full decode" integrity check before commit.
 public struct AudioAnalysis: Codable, Sendable, Equatable {
-    public static let currentVersion = 1
+    /// 2: adds `movieDurationMs` (the container's playable duration, which honors edit lists).
+    public static let currentVersion = 2
 
     public let version: Int
     public let fileSHA256: String
@@ -21,6 +22,8 @@ public struct AudioAnalysis: Codable, Sendable, Equatable {
     /// SHA-256 of the MP4 `mdat` payload, when the file is MP4/QuickTime.
     public let payloadSHA256: String?
     public let mvhdCreationTime: Date?
+    /// The MP4 movie duration from `mvhd`: what a player plays, edit lists included.
+    public let movieDurationMs: Int?
     public let features: AudioFeatures
 
     public var isNearSilent: Bool { features.isNearSilent }
@@ -147,6 +150,7 @@ public enum AudioAnalyzer {
             pcmSHA256: hasher.finalize().map { String(format: "%02x", $0) }.joined(),
             payloadSHA256: mp4?.mdatPayloadSHA256,
             mvhdCreationTime: mp4?.creationTime,
+            movieDurationMs: mp4?.movieDurationSeconds.map { Int(($0 * 1_000).rounded()) },
             features: extractor.finish()
         )
     }

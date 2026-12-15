@@ -44,9 +44,13 @@ public struct VoiceMemosSource: ImportSourceReader {
         if let created = try? file.resourceValues(forKeys: [.creationDateKey]).creationDate {
             dates.append(RecordedAtCandidate(date: created, source: .fileDate))
         }
+        // Keyed by content, not by name: exports from different folders often share names ("New Recording.m4a"), and
+        // the permanent ledger never stores file names.
+        let contentKey = (try? AudioDigest.sha256Hex(fileURL: file)).map { String($0.prefix(32)) }
+            ?? String(AudioDigest.sha256Hex(data: Data(file.path.utf8)).prefix(32))
         return ImportCandidate(
             sourceApp: .voiceMemos,
-            sourceID: "file:\(file.lastPathComponent)",
+            sourceID: "file:\(contentKey)",
             descriptor: descriptor,
             stagedAudioPath: file.path,
             originalFilename: file.lastPathComponent,
@@ -82,7 +86,9 @@ public struct VoiceMemosSource: ImportSourceReader {
         for row in rows {
             guard let relative = row["path"]?.string, !relative.isEmpty else { continue }
             let file = root.appendingPathComponent((relative as NSString).lastPathComponent)
-            let uid = row["uid"]?.string ?? relative
+            // Voice Memos' unique ID; never the file name (the permanent ledger stores no names).
+            let uid = row["uid"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+                ?? "path:\(AudioDigest.sha256Hex(data: Data(relative.utf8)).prefix(32))"
             var dates: [RecordedAtCandidate] = []
             if let seconds = row["date"]?.double {
                 // Core Data timestamps count from 2001-01-01.
