@@ -77,7 +77,8 @@ them, so a preset added to a catalog is benchable without bench changes.
   read path and transcribes it as `TranscriptionCoordinator` does: optional LocalVQE (`--denoise`), optional
   speaker identification (`--diarize`, which gives MeetEval speaker-attributed output), then the engine. The
   warm-up uses the first clip that loads (or generated audio), so a missing or corrupt clip is only its own error
-  row. `--denoise` and `--diarize` need this path; anywhere else they are refused, and a run records a stage as on
+  row; private suites pass `--bench-scratch-dir`, which warms up on generated audio and keeps denoised audio in the
+  vault instead of the system temp folder. `--denoise` and `--diarize` need this path; anywhere else they are refused, and a run records a stage as on
   only when the app reports it ran.
 
 `apple-speech` uses the en_US model only if it is already installed; the bench reports it as not installed rather
@@ -173,7 +174,10 @@ configuration dominates another only if it is significantly better under both no
 under both and faster; `too small to rank` and `mixed` comparisons never dominate, so a faster configuration can't
 eliminate one that may be more accurate. `--markdown` rewrites the block between `<!-- BENCH:FRONTIER -->` and
 `<!-- /BENCH:FRONTIER -->` in a file you choose. Private suites are left out of both outputs unless
-`--include-private`, which refuses to write inside a git checkout. It never generates Swift.
+`--include-private`, which refuses to write inside a git checkout. Timing comes only from runs of the accuracy
+suite's privacy tier (a public frontier never uses private timing), and a private suite is timed only on its own
+suite version. On a bench vault's ledger both outputs must stay in that ledger folder (mode 0600), where retention
+removes them whenever a run goes. It never generates Swift.
 
 ## Suites
 
@@ -262,8 +266,9 @@ app, month, source audio SHA-256, sampler version, seed and active fraction.
 keyboard-bench normalizer on each word ("20" and "twenty" agree; fillers drop out). The pivot is the transcript
 closest to all the others; every other one is aligned to it with the bench's exact aligner. A pivot word all families
 matched is agreed; everything between agreement regions is one disagreement span holding each family's words there.
-Alternatives that normalize the same collapse into one option, are shown lowercase without surrounding punctuation
-(so house style can't hint at the engine), and are shuffled per span with a salted seed. `draft.json` (what the page
+Each alternative is shown exactly as its engine wrote it (casing, punctuation and symbols such as `$` kept, so what
+gets saved is never a normalized stand-in); only exact duplicates collapse, and options are shuffled per span with a
+salted seed. `draft.json` (what the page
 reads) names no engine and doesn't say how many families backed an option; which families seeded it is kept in
 `draft-meta.json`, never served. Span times come from the engines' segment timings (words spread evenly in a
 segment), else from word position × excerpt length. A draft needs at least 3 families.
@@ -283,9 +288,10 @@ visible excerpts (half up), and at least one once there are three. The lowest sa
 nobody has opened or labeled is promoted; nothing is ever demoted, and an excerpt whose draft was shown is never
 promoted. Audit excerpts show **no engine text at all**: the person types the transcript from the audio alone
 (provenance `human-transcribed`, `label_method: "from-scratch"`). `vault.py audit-report` compares each audit
-reference with that excerpt's draft agreement regions (spans as wildcards): the rate of words every family agreed on
-and got wrong, plus words they all missed inside an agreement region, which is exactly what span labeling can't
-catch. Counts and rates only, under both normalizers, with a 95% cluster-bootstrap interval once audit excerpts come
+reference with that excerpt's draft agreement regions, aligned in order: each span stands in for at most as many
+reference words as its longest alternative (normalized), so it can't swallow its neighbors' words. The result is the
+rate of words every family agreed on and got wrong, plus words they all missed, which is exactly what span labeling
+can't catch. Counts and rates only, under both normalizers, with a 95% cluster-bootstrap interval once audit excerpts come
 from at least 5 recordings.
 
 **The private suite.** `build-suite` writes `BenchVault/suites/private-gold-v1/` (suite id `private-gold`, kind
@@ -298,24 +304,35 @@ survives into the reference, flattering every seed family), so read span-method 
 `human-transcribed` audit subset, the unbiased check. The scorer never blends the two, never pools them with public
 suites or `silver`, and frontier and Markdown output leave private suites out unless `--include-private`.
 
-A private suite's runs go to the vault's own ledger (`BenchVault/ledger`, the only ledger `run.py` accepts for it), so
-a deletion can reach them; its scratch files and whisper-en text cache stay in the vault, and its audio hashes skip
-the shared cache. `run.py` and `score.py` apply retention before loading it; `compare.py` and `frontier.py` do so when
-pointed at a vault ledger.
+A private suite's runs go to the vault's own ledger (`BenchVault/ledger`, the only ledger `run.py` accepts for it;
+public suites may not write there), so a deletion can reach them. Each private run records the excerpt ids it used
+(`private_clip_ids`) and is written under the vault lock only if they all still exist. The app runs with
+`--bench-scratch-dir` (builds without it are refused) in a scratch folder retention leaves alone while it is held;
+the whisper-en text cache stays in the vault, audio hashes skip the shared cache, repetition-loop diagnostics carry
+counts and positions but no words, and `score.py --out` writes only inside the vault (mode 0600). `run.py` and
+`score.py` apply retention before loading a private suite or run; `compare.py` and `frontier.py` do so for a vault
+ledger or an explicit private run directory, and refuse a run retention deleted.
 
 **Retention and the deletion cascade** (`vault.py prune`, run at the start of every vault command, before every
 private-suite run, and by the optional hourly agent):
 
 | Source recording | Excerpt |
 |---|---|
-| Tombstoned (deleted), gone from `Recordings/`, no longer marked for testing, or its audio changed | Deleted with everything derived from it: transcripts, draft, reference, suite row, every private ledger run that scored it, and the vault's caches, temp files and logs |
+| Tombstoned (deleted), gone from `Recordings/`, no longer marked for testing, or its audio changed | Deleted with everything derived from it, derived data first: every private ledger run that used it (or names any excerpt that no longer exists), the vault's caches, logs and frontier outputs, its suite row, its sampler index entry, reference, draft and transcripts, then the excerpt |
 | In Trash | Hidden: kept, left out of the suite and the labeling queue; back when restored |
 | In Trash 30 days | Deleted as above |
 | Manifest unreadable | Hidden (never deleted on a guess) |
-| Library has no `Recordings/` folder | Prune refuses and every command stops (fail closed) |
+| Library has no `Recordings/` folder, or isn't the vault's library | Prune refuses and every command stops (fail closed); nothing is deleted |
+| One pass would delete more than half the excerpts (and at least 3) | Refused, nothing deleted, until `vault.py prune --force` (or `--max-delete-share`) |
 
-The vault never stores a recording UUID, title, filename or library path: identifiers are HMAC-SHA256 of the UUID
-with the vault's random salt, and prune finds an excerpt's source by hashing the library's folder names.
+Deletions are journaled (`prune-journal.json`) before anything is removed, so an interrupted prune is finished by
+the next one. The vault records a salted fingerprint of its library root (real path plus the `Recordings/` folder's
+inode) the first time it reads a library while empty; any other root is refused. After a real move, `vault.py
+adopt-library` records the new one (the brake still guards the next prune). Paths are resolved through symlinks before
+every location check. The vault never stores a recording UUID, title, filename or library path: identifiers are
+HMAC-SHA256 of the UUID with the vault's random salt, and prune finds an excerpt's source by hashing the library's
+folder names. A recording that fails during sampling is skipped and logged by its salted hash only, and unexpected
+CLI errors print their type only (`AFTERWORD_VAULT_DEBUG=1` shows the traceback).
 `vault.py install-agent` installs a LaunchAgent (`com.kmedved.afterword.bench-vault-prune`) that runs `prune --quiet`
 hourly (`--dry-run` prints the plist, `--uninstall` removes it); install it from the main checkout, not a worktree.
 
