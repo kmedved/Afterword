@@ -269,7 +269,7 @@ private enum MacSnapshotExporter {
         do {
             let dictation = snapshotDictation
             renderOffscreen(
-                MacDictationSettingsView(controller: dictation),
+                MacDictationSettingsView(controller: dictation, settings: store.settings),
                 size: NSSize(width: 620, height: 900),
                 to: dirURL.appendingPathComponent("mac-settings-dictation.png")
             )

@@ -32,7 +32,11 @@ public enum ParakeetModelCatalog {
     public static let engineID = "parakeet"
     public static let fluidSpeechProID = "fluid-speech-pro"
     public static let recommendedMacDefault = fluidSpeechProID
-    public static let recommendedCompactDefault = "parakeet-redux"
+    /// iPhone recordings default for new installs: Ultra beats Redux on accuracy and speed in the
+    /// keyboard bench (docs/DECISIONS.md §10, §20); Redux only wins on download size.
+    public static let recommendedCompactDefault = "parakeet-ultra"
+    /// The iPhone default before Ultra. An existing install that already downloaded it keeps it.
+    public static let legacyCompactDefault = "parakeet-redux"
     /// The iPhone keyboard's model: English-only V2, which upstream measured inside a keyboard
     /// extension on a physical iPhone 17 Pro (anomalyco/hex).
     public static let keyboardDefault = "parakeet-tdt-v2"
@@ -50,7 +54,7 @@ public enum ParakeetModelCatalog {
             shortName: "Fluid Pro",
             approximateSize: "~650 MB",
             isMultilingual: true,
-            summary: "Recommended on Mac — highest-accuracy open model under 1B (CC BY 4.0) across 25 European languages on the Neural Engine."
+            summary: "Multilingual Parakeet (CC BY 4.0) across 25 European languages on the Neural Engine; works with the push-to-talk vocabulary booster."
         ),
         ParakeetModelPreset(
             id: "parakeet-tdt-v3",
@@ -58,7 +62,7 @@ public enum ParakeetModelCatalog {
             shortName: "TDT v3",
             approximateSize: "~650 MB",
             isMultilingual: true,
-            summary: "Blazing Apple Neural Engine speed across 25 European languages."
+            summary: "The original multilingual Parakeet across 25 European languages; Ultra is the same model retrained."
         ),
         ParakeetModelPreset(
             id: "parakeet-ultra",
@@ -74,7 +78,7 @@ public enum ParakeetModelCatalog {
             shortName: "Redux",
             approximateSize: "~220 MB",
             isMultilingual: true,
-            summary: "Recommended on iPhone — 2-bit compressed v3 encoder in a small download."
+            summary: "2-bit compressed v3 encoder: the smallest Parakeet download, slower and less accurate than Ultra."
         ),
         ParakeetModelPreset(
             id: "parakeet-tdt-v2",
@@ -82,9 +86,17 @@ public enum ParakeetModelCatalog {
             shortName: "TDT v2 (EN)",
             approximateSize: "~650 MB",
             isMultilingual: false,
-            summary: "English-only vocabulary tuned for maximum English dictation precision."
+            summary: "English-only Parakeet: the fastest model in the iPhone keyboard."
         )
     ]
+
+    /// The variant to pin on an iPhone that never chose one: an existing install that already
+    /// downloaded the old default keeps it (no surprise download); everyone else gets the new default.
+    /// Returns nil when nothing should be written.
+    public static func compactVariantToPin(persisted: String?, installed: Set<String>) -> String? {
+        guard persisted == nil, installed.contains(legacyCompactDefault) else { return nil }
+        return legacyCompactDefault
+    }
 
     public static func preset(for variant: String) -> ParakeetModelPreset? {
         presets.first { $0.id == variant }

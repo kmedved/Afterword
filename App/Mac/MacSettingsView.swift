@@ -17,6 +17,8 @@ final class MacSettingsNavigation: ObservableObject {
 
     /// Consumed by `MacSettingsView` as soon as it sees it.
     @Published var requestedTab: MacSettingsTab?
+    /// Which Speed vs accuracy chart Transcription settings opens on ("Compare models" in Dictation).
+    @Published var requestedFrontierJob: ASRJob?
 }
 
 struct MacSettingsView: View {
@@ -35,7 +37,7 @@ struct MacSettingsView: View {
             }
             if let dictation = store.dictation {
                 Tab("Dictation", systemImage: "mic", value: MacSettingsTab.dictation) {
-                    MacDictationSettingsView(controller: dictation, transcription: store.transcription)
+                    MacDictationSettingsView(controller: dictation, transcription: store.transcription, settings: store.settings)
                 }
             }
             Tab("Transcription", systemImage: "text.quote", value: MacSettingsTab.transcription) {
@@ -152,9 +154,7 @@ private struct MacTranscriptionSettings: View {
 
     @State private var isRefreshing = false
     @State private var needsAnotherRefresh = false
-    @State private var showParakeetModels = false
-    @State private var showCohereModels = false
-    @State private var showWhisperModels = false
+    @State private var frontierJob: ASRJob = .recordings
 
     private static let localeOptions: [(id: String, label: String)] = [
         ("", "Automatic"),
@@ -273,6 +273,22 @@ private struct MacTranscriptionSettings: View {
             }
 
             Section {
+                Picker("Show speed for", selection: $frontierJob) {
+                    Text("Recordings").tag(ASRJob.recordings)
+                    Text("Push-to-talk").tag(ASRJob.pushToTalk)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                ModelFrontierChart(list: chartList, inUse: frontierJob == .recordings ? inUseRef : dictationInUseRef)
+            } header: {
+                Text("Speed vs accuracy")
+            } footer: {
+                Text("Recommended models are the ones no other model here beats on both speed and accuracy. Speed differences nobody notices (under \(frontierJob.speedUnit.format(frontierJob.instantThreshold, long: true))) count as a tie.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
                 if let error = store.transcription?.parakeetDownloadError {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
@@ -292,81 +308,12 @@ private struct MacTranscriptionSettings: View {
                         .textSelection(.enabled)
                 }
 
-                DisclosureGroup(isExpanded: $showParakeetModels) {
-                    ForEach(ParakeetModelCatalog.presets) { preset in
-                        parakeetPresetRow(preset)
-                    }
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Parakeet Models")
-                                .font(.body.weight(.medium))
-                            Text("Active: \(ParakeetModelCatalog.shortName(for: settings.effectiveParakeetModelVariant)) · \(installedParakeetVariants.count) installed")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if downloadingParakeetVariant != nil {
-                            Text("Downloading \(Int((parakeetDownloadProgress * 100).rounded()))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        } else if installedParakeetVariants.contains(settings.effectiveParakeetModelVariant) {
-                            MacPill(text: "Ready", symbol: "checkmark", tint: .green)
-                        }
-                    }
+                let list = modelList
+                ForEach(list.visible) { choice in
+                    modelRow(choice, list: list)
                 }
-
-                DisclosureGroup(isExpanded: $showCohereModels) {
-                    ForEach(CohereModelCatalog.presets) { preset in
-                        coherePresetRow(preset)
-                    }
-                    Text(CohereModelCatalog.attributionNotice)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 2)
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Cohere Models")
-                                .font(.body.weight(.medium))
-                            Text("Active: \(CohereModelCatalog.shortName(for: settings.effectiveCohereModelVariant)) · \(installedCohereVariants.count) installed")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if downloadingCohereVariant != nil {
-                            Text("Downloading \(Int((cohereDownloadProgress * 100).rounded()))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        } else if installedCohereVariants.contains(settings.effectiveCohereModelVariant) {
-                            MacPill(text: "Ready", symbol: "checkmark", tint: .green)
-                        }
-                    }
-                }
-
-                DisclosureGroup(isExpanded: $showWhisperModels) {
-                    ForEach(WhisperModelCatalog.presets) { preset in
-                        whisperPresetRow(preset)
-                    }
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Whisper Models")
-                                .font(.body.weight(.medium))
-                            Text("Active: \(WhisperModelCatalog.shortName(for: settings.effectiveWhisperModelVariant)) · \(installedVariants.count) installed")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if downloadingVariant != nil {
-                            Text("Downloading \(Int((downloadProgress * 100).rounded()))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        } else if installedVariants.contains(settings.effectiveWhisperModelVariant) {
-                            MacPill(text: "Ready", symbol: "checkmark", tint: .green)
-                        }
-                    }
-                }
+                Toggle("Show all \(list.all.count) models", isOn: $settings.showAllModels)
+                    .help("Lists every model Afterword supports, including ones another model beats on both speed and accuracy. Hiding a model never deselects or deletes it.")
             } header: {
                 HStack {
                     Text("On-Device Models")
@@ -385,7 +332,7 @@ private struct MacTranscriptionSettings: View {
                     .help("Rescan installed local models")
                 }
             } footer: {
-                Text("Parakeet (Neural Engine), Cohere Transcribe 2 (Metal 4 GPU on macOS 26+ with 8-bit Core ML fallback), and Whisper (Core ML) all run completely offline with zero external apps. Selecting a model downloads it automatically on first use, or expand above to pre-download or remove models.")
+                Text("Choosing a model makes it the default engine for new transcriptions; choose Automatic above to go back. Models in use, downloaded, or behind a transcript in your library always stay listed. Everything runs offline. \(CohereModelCatalog.attributionNotice)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -394,6 +341,11 @@ private struct MacTranscriptionSettings: View {
         }
         .formStyle(.grouped)
         .task { refreshEngines() }
+        .onReceive(MacSettingsNavigation.shared.$requestedFrontierJob) { job in
+            guard let job else { return }
+            frontierJob = job
+            DispatchQueue.main.async { MacSettingsNavigation.shared.requestedFrontierJob = nil }
+        }
     }
 
     @ViewBuilder
@@ -410,7 +362,8 @@ private struct MacTranscriptionSettings: View {
         Section("Audio Enhancement & Speakers") {
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("Clean Background Noise", isOn: $settings.denoiseBeforeTranscription)
-                Text("Reduces wind, fan, and room noise on a temporary copy before transcribing. Your original recording stays untouched.")
+                    .help(ModelGuide.Helper.noiseCleaner.useWhen)
+                Text("Reduces wind, fan, and room noise on a temporary copy before transcribing. Your original recording stays untouched. \(ModelGuide.Helper.noiseCleaner.useWhen)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -434,6 +387,7 @@ private struct MacTranscriptionSettings: View {
             }
 
             Toggle("Identify Speakers", isOn: $settings.diarizeDuringTranscription)
+                .help(ModelGuide.Helper.speakerIdentification.useWhen)
 
             if showDiarizerDetails {
                 enhancementModelRow(
@@ -497,22 +451,139 @@ private struct MacTranscriptionSettings: View {
         }
     }
 
-    private func parakeetPresetRow(_ preset: ParakeetModelPreset) -> some View {
-        let isSelected = settings.effectiveParakeetModelVariant == preset.id
+    private var macDevice: ModelBenchmarks.Device? { ModelBenchmarks.bundled.device(platform: "macOS") }
+
+    /// The model new transcriptions use now (Automatic resolved against installed models).
+    private var inUseRef: ASRModelRef {
+        switch store.resolvedDefaultEngineID {
+        case CohereModelCatalog.engineID: return .cohere(settings.effectiveCohereModelVariant)
+        case ParakeetModelCatalog.engineID: return .parakeet(settings.effectiveParakeetModelVariant)
+        case WhisperModelCatalog.engineID: return .whisper(settings.effectiveWhisperModelVariant)
+        default: return .appleSpeech
+        }
+    }
+
+    /// The model push-to-talk uses now, for the push-to-talk chart.
+    private var dictationInUseRef: ASRModelRef? {
+        guard let resolved = store.dictation?.resolvedEngineChoice else { return nil }
+        switch resolved.engine {
+        case .cohere2B, .cohereNano: return resolved.engine.cohereVariantID.map { .cohere($0) }
+        case .parakeet: return .parakeet(resolved.parakeetVariant)
+        case .appleSpeech, .automatic: return .appleSpeech
+        }
+    }
+
+    /// Always listed: in use, installed, downloading, or behind a transcript in the library.
+    private var pinnedModels: Set<ASRModelRef> {
+        var refs: Set<ASRModelRef> = [inUseRef]
+        refs.formUnion(installedCohereVariants.map { .cohere($0) })
+        refs.formUnion(installedParakeetVariants.map { .parakeet($0) })
+        refs.formUnion(installedVariants.map { .whisper($0) })
+        if let variant = downloadingCohereVariant { refs.insert(.cohere(variant)) }
+        if let variant = downloadingParakeetVariant { refs.insert(.parakeet(variant)) }
+        if let variant = downloadingVariant { refs.insert(.whisper(variant)) }
+        refs.formUnion(store.modelsUsedByTranscripts)
+        return refs
+    }
+
+    private var modelList: ModelChoiceList {
+        ModelChoiceBuilder.build(
+            job: .recordings,
+            models: ASRModelRef.allShipped,
+            device: macDevice,
+            locale: settings.effectiveLocale,
+            pinned: pinnedModels,
+            showAll: settings.showAllModels
+        )
+    }
+
+    private var chartList: ModelChoiceList {
+        guard frontierJob == .pushToTalk else { return modelList }
+        return ModelChoiceBuilder.build(
+            job: .pushToTalk,
+            models: ASRModelRef.allShipped,
+            device: macDevice,
+            locale: store.dictation.flatMap { $0.preferences.localeIdentifier.isEmpty ? nil : Locale(identifier: $0.preferences.localeIdentifier) },
+            pinned: [],
+            showAll: true,
+            ineligible: { $0.engine == WhisperModelCatalog.engineID ? .notOffered : nil }
+        )
+    }
+
+    @ViewBuilder
+    private func modelRow(_ choice: ModelChoice, list: ModelChoiceList) -> some View {
+        let variant = choice.ref.variant ?? ""
+        switch choice.ref.engine {
+        case CohereModelCatalog.engineID:
+            if let preset = CohereModelCatalog.preset(for: variant) { coherePresetRow(preset, choice: choice, list: list) }
+        case ParakeetModelCatalog.engineID:
+            if let preset = ParakeetModelCatalog.preset(for: variant) { parakeetPresetRow(preset, choice: choice, list: list) }
+        case WhisperModelCatalog.engineID:
+            if let preset = WhisperModelCatalog.preset(for: variant) { whisperPresetRow(preset, choice: choice, list: list) }
+        default:
+            appleSpeechRow(choice: choice, list: list)
+        }
+    }
+
+    /// Makes `ref` the model new transcriptions use: its family's variant and, explicitly, its engine, so a
+    /// later download can't make Automatic switch away from what the user picked.
+    private func useModel(_ ref: ASRModelRef) {
+        switch ref.engine {
+        case CohereModelCatalog.engineID: settings.cohereModelVariant = ref.variant ?? settings.cohereModelVariant
+        case ParakeetModelCatalog.engineID: settings.parakeetModelVariant = ref.variant ?? settings.parakeetModelVariant
+        case WhisperModelCatalog.engineID: settings.whisperModelVariant = ref.variant ?? settings.whisperModelVariant
+        default: break
+        }
+        settings.defaultEngineID = ref == .appleSpeech ? AfterwordFormatters.appleSpeechEngineID : ref.engine
+        refreshEngines()
+    }
+
+    private func selectButton(_ ref: ASRModelRef) -> some View {
+        let isInUse = inUseRef == ref
+        return Button {
+            useModel(ref)
+        } label: {
+            Image(systemName: isInUse ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 16))
+                .foregroundStyle(isInUse ? Color.accentColor : Color.secondary)
+        }
+        .buttonStyle(.plain)
+        .help(isInUse ? "In use for new transcriptions" : "Use \(ref.displayName) for new transcriptions")
+    }
+
+    @ViewBuilder
+    private func frontierPill(_ choice: ModelChoice) -> some View {
+        if let badge = modelFrontierBadge(choice) {
+            MacPill(text: badge, symbol: "star.fill", tint: .blue)
+        }
+    }
+
+    private func appleSpeechRow(choice: ModelChoice, list: ModelChoiceList) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            selectButton(.appleSpeech)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("Apple Speech")
+                        .font(.body.weight(inUseRef == .appleSpeech ? .semibold : .medium))
+                    Text("Built in")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    frontierPill(choice)
+                }
+                ModelChoiceCaption(choice: choice, list: list)
+            }
+            Spacer(minLength: 8)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func parakeetPresetRow(_ preset: ParakeetModelPreset, choice: ModelChoice, list: ModelChoiceList) -> some View {
+        let isSelected = inUseRef == .parakeet(preset.id)
         let isInstalled = installedParakeetVariants.contains(preset.id)
         let isDownloading = downloadingParakeetVariant == preset.id
 
         return HStack(alignment: .center, spacing: 10) {
-            Button {
-                settings.parakeetModelVariant = preset.id
-                refreshEngines()
-            } label: {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 16))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-            }
-            .buttonStyle(.plain)
-            .help(isSelected ? "Active Parakeet model" : "Select \(preset.displayName)")
+            selectButton(.parakeet(preset.id))
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -524,11 +595,9 @@ private struct MacTranscriptionSettings: View {
                     if isInstalled {
                         MacPill(text: "Installed", symbol: "checkmark", tint: .green)
                     }
+                    frontierPill(choice)
                 }
-                Text(preset.summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                ModelChoiceCaption(choice: choice, list: list)
 
                 if isDownloading {
                     HStack(spacing: 8) {
@@ -568,8 +637,8 @@ private struct MacTranscriptionSettings: View {
         .padding(.vertical, 2)
     }
 
-    private func coherePresetRow(_ preset: CohereModelPreset) -> some View {
-        let isSelected = settings.effectiveCohereModelVariant == preset.id
+    private func coherePresetRow(_ preset: CohereModelPreset, choice: ModelChoice, list: ModelChoiceList) -> some View {
+        let isSelected = inUseRef == .cohere(preset.id)
         let isInstalled = installedCohereVariants.contains(preset.id)
         let backend = cohereInstalledBackends[preset.id]
         let isDownloading = downloadingCohereVariant == preset.id
@@ -579,16 +648,7 @@ private struct MacTranscriptionSettings: View {
             : preset.approximateSize
 
         return HStack(alignment: .center, spacing: 10) {
-            Button {
-                settings.cohereModelVariant = preset.id
-                refreshEngines()
-            } label: {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 16))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-            }
-            .buttonStyle(.plain)
-            .help(isSelected ? "Active Cohere model" : "Select \(preset.displayName)")
+            selectButton(.cohere(preset.id))
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -604,11 +664,9 @@ private struct MacTranscriptionSettings: View {
                             tint: backend == .metal4 ? .blue : .green
                         )
                     }
+                    frontierPill(choice)
                 }
-                Text(preset.summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                ModelChoiceCaption(choice: choice, list: list)
 
                 if isDownloading {
                     HStack(spacing: 8) {
@@ -656,22 +714,13 @@ private struct MacTranscriptionSettings: View {
         .padding(.vertical, 2)
     }
 
-    private func whisperPresetRow(_ preset: WhisperModelPreset) -> some View {
-        let isSelected = settings.effectiveWhisperModelVariant == preset.id
+    private func whisperPresetRow(_ preset: WhisperModelPreset, choice: ModelChoice, list: ModelChoiceList) -> some View {
+        let isSelected = inUseRef == .whisper(preset.id)
         let isInstalled = installedVariants.contains(preset.id)
         let isDownloading = downloadingVariant == preset.id
 
         return HStack(alignment: .center, spacing: 10) {
-            Button {
-                settings.whisperModelVariant = preset.id
-                refreshEngines()
-            } label: {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 16))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-            }
-            .buttonStyle(.plain)
-            .help(isSelected ? "Active Whisper model" : "Select \(preset.displayName)")
+            selectButton(.whisper(preset.id))
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -683,11 +732,9 @@ private struct MacTranscriptionSettings: View {
                     if isInstalled {
                         MacPill(text: "Installed", symbol: "checkmark", tint: .green)
                     }
+                    frontierPill(choice)
                 }
-                Text(preset.summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                ModelChoiceCaption(choice: choice, list: list)
 
                 if isDownloading {
                     HStack(spacing: 8) {

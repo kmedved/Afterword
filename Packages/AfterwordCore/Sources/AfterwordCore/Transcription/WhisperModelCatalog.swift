@@ -56,7 +56,7 @@ public enum WhisperModelCatalog {
             shortName: "Large v3 Turbo",
             approximateSize: "~1.6 GB",
             isMultilingual: true,
-            summary: "Recommended on Mac — highest speed and accuracy across languages."
+            summary: "Whisper's flagship: 99 languages, for languages Cohere and Parakeet don't cover."
         ),
         WhisperModelPreset(
             id: theWhisperTurboID,
@@ -64,7 +64,7 @@ public enum WhisperModelCatalog {
             shortName: "TheWhisper Turbo",
             approximateSize: "~665 MB",
             isMultilingual: true,
-            summary: "Recommended for English Whisper — fine-tuned Large v3 Turbo (CC BY 4.0) with stronger long-audio accuracy in a compact 665 MB download.",
+            summary: "Large v3 Turbo fine-tuned for English (CC BY 4.0), with stronger long-audio accuracy in a 665 MB download.",
             repository: theWhisperTurboRepository,
             revision: theWhisperTurboRevision,
             isRootLayout: true
@@ -75,7 +75,7 @@ public enum WhisperModelCatalog {
             shortName: "Turbo Compact",
             approximateSize: "~632 MB",
             isMultilingual: true,
-            summary: "Quantized Large v3 Turbo — fast near-flagship accuracy in a compact download."
+            summary: "Quantized Large v3 Turbo: the same accuracy in a smaller download."
         ),
         WhisperModelPreset(
             id: "small",
@@ -83,7 +83,7 @@ public enum WhisperModelCatalog {
             shortName: "Small",
             approximateSize: "~480 MB",
             isMultilingual: true,
-            summary: "Balanced accuracy and fast startup."
+            summary: "Older, smaller multilingual Whisper."
         ),
         WhisperModelPreset(
             id: "base.en",

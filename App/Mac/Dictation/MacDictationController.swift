@@ -8,6 +8,7 @@ import ApplicationServices
 import AVFoundation
 import Combine
 import Foundation
+import Metal
 import os
 import SystemConfiguration
 
@@ -327,9 +328,11 @@ final class MacDictationController: ObservableObject {
             installedCohereVariants: installedCohereVariants,
             installedParakeetVariants: installedParakeetVariants,
             preferredParakeetVariant: preferences.parakeetVariant,
-            supportsAppleSpeech: appleSupported
+            supportsAppleSpeech: appleSupported,
+            chip: .current
         )
     }
+
 
     /// Short engine name for the HUD ("Cohere 2.0 (2B)", "Fluid Speech Pro", "Apple Speech").
     var engineDisplayName: String {
@@ -2765,3 +2768,11 @@ final class MacEnglishWordChecker: Sendable {
     }
 }
 #endif
+
+extension MacChipClass {
+    /// This Mac's Apple silicon tier, read once from the Metal device name. Base chips (e.g. a MacBook
+    /// Air) get Cohere Nano before Cohere 2B in Automatic push-to-talk (docs/DECISIONS.md §22).
+    static let current: MacChipClass = {
+        MTLCreateSystemDefaultDevice().map { MacChipClass(metalDeviceName: $0.name) } ?? .unknown
+    }()
+}
