@@ -2267,10 +2267,14 @@ extension MacEngineVerifier {
             return
         }
         let benchPath = try benchPathArgument(args)
+        if benchPath != .recording, args.contains("--bench-denoise") || args.contains("--bench-diarize") {
+            throw VerificationError("--bench-denoise and --bench-diarize need --bench-path recording; the dictation path has no such stages.")
+        }
         let catalogEngine = ASRBenchEngineID.resolve(engineArg)
-        let described = try await benchDescribe(
+        var described = try await benchDescribe(
             engineArg: engineArg, catalogEngine: catalogEngine, args: args, modelsRoot: modelsRoot, log: log
         )
+        described.merge(try benchStageDescription(args: args, modelsRoot: modelsRoot)) { _, new in new }
         if args.contains("--bench-describe") {
             let data = try JSONSerialization.data(withJSONObject: described, options: [.prettyPrinted, .sortedKeys])
             try data.write(to: URL(fileURLWithPath: outPath))
@@ -2384,7 +2388,12 @@ extension MacEngineVerifier {
             guard #available(macOS 26.0, *) else {
                 throw VerificationError("--bench-engine apple-speech requires macOS 26+.")
             }
-            engine = .appleSpeech(AppleSpeechTranscriptionEngine(automaticallyDownloadsModel: true))
+            // The bench never downloads: the en_US model must already be on this Mac.
+            let readiness = await AppleSpeechTranscriptionEngine.modelReadiness(locale: Locale(identifier: "en_US"), installIfNeeded: false)
+            guard readiness == .installed else {
+                throw VerificationError("Apple Speech's en_US model is not installed (\(readiness)); the bench never downloads it.")
+            }
+            engine = .appleSpeech(AppleSpeechTranscriptionEngine(automaticallyDownloadsModel: false))
         default:
             throw VerificationError("Unknown --bench-engine '\(engineArg)' (whisperkit with a folder, or one of \(ASRBenchEngineID.allCanonicalIDs.joined(separator: ", "))).")
         }
@@ -2408,8 +2417,10 @@ extension MacEngineVerifier {
 
         // One warm-up so shader compilation and first-use allocation stay out of every clip's time.
         let warmupStart = ContinuousClock.now
-        if let recordingPipeline, let first = loaded.first {
-            let warmURL = try benchWarmupFile(from: URL(fileURLWithPath: first.clip.wav), seconds: 4)
+        if let recordingPipeline, !loaded.isEmpty {
+            // A missing or unreadable clip gets its own error row below; it must not stop the warm-up.
+            let warmURL = try loaded.lazy.compactMap { try? benchWarmupFile(from: URL(fileURLWithPath: $0.clip.wav), seconds: 4) }.first
+                ?? benchSyntheticWarmupFile(seconds: 4)
             defer { try? FileManager.default.removeItem(at: warmURL) }
             _ = try await benchRecordingRow(id: "warmup", url: warmURL, pipeline: recordingPipeline, repeats: 1)
             if case .cohere(let store, let variant) = engine {
@@ -2686,7 +2697,13 @@ extension MacEngineVerifier {
             out["model_dir"] = folder?.path ?? NSNull()
         case .appleSpeech:
             out["variant"] = "system"
-            out["installed"] = true
+            if #available(macOS 26.0, *) {
+                // Checked without starting an install.
+                let readiness = await AppleSpeechTranscriptionEngine.modelReadiness(locale: Locale(identifier: "en_US"), installIfNeeded: false)
+                out["installed"] = readiness == .installed
+            } else {
+                out["installed"] = false
+            }
             out["backend"] = "SpeechAnalyzer"
             out["model_dir"] = NSNull()
         }
@@ -2821,6 +2838,38 @@ extension MacEngineVerifier {
             commonFormat: source.processingFormat.commonFormat, interleaved: source.processingFormat.isInterleaved
         )
         try writer.write(from: buffer)
+        return out
+    }
+
+    /// Four seconds of quiet deterministic noise, for warming the recording path when no clip is readable.
+    private static func benchSyntheticWarmupFile(seconds: Double) throws -> URL {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(seconds * 16_000)),
+              let channel = buffer.floatChannelData?[0] else {
+            throw VerificationError("Could not make synthetic warm-up audio.")
+        }
+        buffer.frameLength = buffer.frameCapacity
+        var state: UInt32 = 0x2545_F491
+        for index in 0..<Int(buffer.frameLength) {
+            state = state &* 1_664_525 &+ 1_013_904_223
+            channel[index] = (Float(state >> 8) / Float(1 << 24) - 0.5) * 0.002
+        }
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("afterword-bench-warmup-\(UUID().uuidString).caf")
+        let writer = try AVAudioFile(forWriting: out, settings: format.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        try writer.write(from: buffer)
+        return out
+    }
+
+    /// The optional recording stages' model folders, so the bench's cache key can include their identity.
+    private static func benchStageDescription(args: [String], modelsRoot: URL) throws -> [String: Any] {
+        var out: [String: Any] = [:]
+        if args.contains("--bench-denoise") {
+            let quality = try argumentValue(for: "--denoise-quality", in: args) ?? DenoiseQuality.best.rawValue
+            out["denoise"] = ["quality": quality, "model_dir": modelsRoot.appendingPathComponent("Denoiser", isDirectory: true).path]
+        }
+        if args.contains("--bench-diarize") {
+            out["diarize"] = ["model_dir": modelsRoot.appendingPathComponent("Diarizer", isDirectory: true).path]
+        }
         return out
     }
 
