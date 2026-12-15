@@ -9,7 +9,8 @@ set -euo pipefail
 #      every PrivacyInfo.xcprivacy passes `plutil -lint` with the required keys, personal builds
 #      compile Training Capture while Distribution.xcconfig compiles it out (AfterwordCore's
 #      stores and nightly analysis included), the Mac Studio's scripts/training-pull.py passes
-#      its self-test, and `afterword mcp` passes its stdio end-to-end check in both builds.
+#      its self-test, the ASR bench's standard-library unit tests pass (scripts/asr-bench), and
+#      `afterword mcp` passes its stdio end-to-end check in both builds.
 #   2. AfterwordCore unit tests (`swift test`).
 #   3. AfterwordKeyboardKit tests on an iOS Simulator (iPhone 17, or any available iPhone).
 #   4. Unsigned Mac build; the app carries its privacy manifest and notices.
@@ -160,6 +161,10 @@ check_build_condition distribution
 /usr/bin/python3 -I "$REPO_ROOT/scripts/training-pull.py" self-test > "$LOGS/training-pull-self-test.log" 2>&1 \
   || { tail -20 "$LOGS/training-pull-self-test.log" >&2; fail "scripts/training-pull.py self-test"; }
 echo "[OK] scripts/training-pull.py self-test: $(tail -1 "$LOGS/training-pull-self-test.log")"
+/usr/bin/python3 -I -B -m unittest discover -s "$REPO_ROOT/scripts/asr-bench/tests" \
+  -t "$REPO_ROOT/scripts/asr-bench" > "$LOGS/asr-bench-tests.log" 2>&1 \
+  || { tail -30 "$LOGS/asr-bench-tests.log" >&2; fail "scripts/asr-bench unit tests"; }
+echo "[OK] scripts/asr-bench unit tests: $(grep -E '^Ran ' "$LOGS/asr-bench-tests.log")"
 
 # The stores and the nightly analysis live in AfterwordCore. The `afterword` CLI links all of it:
 # build it both ways and check the Training Capture code is in the personal build only.
