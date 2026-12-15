@@ -129,7 +129,26 @@ enum CloudKitSchema {
         record["trashedAt"] = manifest.trashedAt
         record["trashedModifiedAt"] = manifest.trashedModifiedAt
         record["deletedAt"] = manifest.deletedAt
+        // Manifest v3 (all optional; older builds ignore these fields and keep them when they re-save the record,
+        // because they only ever update the fields they know on the cached server record).
+        record["originJSON"] = encodeJSONField(manifest.origin)
+        record["recordedAtJSON"] = encodeJSONField(manifest.recordedAt)
+        record["tags"] = manifest.tags.map { $0 as NSArray }
+        record["tagsModifiedAt"] = manifest.tagsModifiedAt
+        record["testing"] = manifest.testing.map { NSNumber(value: $0 ? 1 : 0) }
+        record["testingModifiedAt"] = manifest.testingModifiedAt
+        record["captureGroupID"] = manifest.captureGroupID?.uuidString
         return record
+    }
+
+    private static func encodeJSONField<T: Encodable>(_ value: T?) -> String? {
+        guard let value, let data = try? AfterwordJSONCoding.makeEncoder().encode(value) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func decodeJSONField<T: Decodable>(_ type: T.Type, _ value: Any?) -> T? {
+        guard let string = value as? String, !string.isEmpty else { return nil }
+        return try? AfterwordJSONCoding.makeDecoder().decode(type, from: Data(string.utf8))
     }
 
     static func decodeManifest(from record: CKRecord) throws -> RecordingManifest {
@@ -156,7 +175,14 @@ enum CloudKitSchema {
             titleModifiedAt: record["titleModifiedAt"] as? Date,
             trashedAt: record["trashedAt"] as? Date,
             trashedModifiedAt: record["trashedModifiedAt"] as? Date,
-            deletedAt: record["deletedAt"] as? Date
+            deletedAt: record["deletedAt"] as? Date,
+            origin: decodeJSONField(RecordingOrigin.self, record["originJSON"]),
+            recordedAt: decodeJSONField(RecordedAtEvidence.self, record["recordedAtJSON"]),
+            tags: record["tags"] as? [String],
+            tagsModifiedAt: record["tagsModifiedAt"] as? Date,
+            testing: (record["testing"] as? NSNumber).map { $0.intValue != 0 },
+            testingModifiedAt: record["testingModifiedAt"] as? Date,
+            captureGroupID: (record["captureGroupID"] as? String).flatMap(UUID.init(uuidString:))
         )
 
         if !manifest.isTombstoned {

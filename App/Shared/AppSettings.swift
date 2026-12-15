@@ -23,6 +23,8 @@ final class AfterwordSettings: ObservableObject {
         static let liveTranscriptionWhileRecording = "afterword.mac.liveTranscriptionWhileRecording"
         static let showAllModels = "afterword.models.showAll"
         static let compactParakeetDefaultChecked = "afterword.iphone.compactParakeetDefaultChecked"
+        static let importBackfillEnabled = "afterword.mac.importBackfillEnabled"
+        static let importBackfillPaused = "afterword.mac.importBackfillPaused"
     }
 
     private let defaults: UserDefaults
@@ -115,9 +117,22 @@ final class AfterwordSettings: ObservableObject {
         #endif
     }
 
+    /// Hub only: transcribe bulk-imported history (newest first) when no new recording is waiting. Off by default;
+    /// imports never enter the automatic queue otherwise (docs/IMPORT.md).
+    @Published var importBackfillEnabled: Bool {
+        didSet { defaults.set(importBackfillEnabled, forKey: Keys.importBackfillEnabled) }
+    }
+
+    /// Temporarily stops the import backfill (e.g. during benchmark speed runs) without forgetting the choice.
+    @Published var importBackfillPaused: Bool {
+        didSet { defaults.set(importBackfillPaused, forKey: Keys.importBackfillPaused) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.showAllModels = Self.modelListDefaults(fallback: defaults).bool(forKey: Keys.showAllModels)
+        self.importBackfillEnabled = defaults.bool(forKey: Keys.importBackfillEnabled)
+        self.importBackfillPaused = defaults.bool(forKey: Keys.importBackfillPaused)
         // Default OFF on fresh Macs so the user explicitly designates one always-on hub (docs/DECISIONS.md).
         if defaults.object(forKey: Keys.autoTranscribeOnThisMac) == nil {
             self.autoTranscribeOnThisMac = false

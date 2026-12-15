@@ -1159,11 +1159,18 @@ final class TranscriptionCoordinator: ObservableObject {
                     try await queue.reconcileRemovedRecordings(liveIDs: Set(recordings.map(\.id)))
                     let defaultID = resolvedDefaultEngineID
                     let allowAuto = supportsAutomaticQueue && settings.autoTranscribeOnThisMac
+                    // Bulk imports only ever run in the opt-in backfill lane, after every new recording.
+                    let backfill = ImportBackfillPolicy(
+                        enabled: allowAuto && settings.importBackfillEnabled,
+                        paused: settings.importBackfillPaused
+                            || ImportBackfillPolicy.isPausedByFlag(libraryRoot: repository.layout.rootURL)
+                    )
                     guard let attempt = try await queue.nextAttempt(
                         from: recordings,
                         defaultEngineID: defaultID,
                         includeAutomatic: allowAuto,
-                        preferredModel: allowAuto ? preferredModel(forEngineID: defaultID) : nil
+                        preferredModel: allowAuto ? preferredModel(forEngineID: defaultID) : nil,
+                        importBackfill: backfill
                     ) else {
                         break
                     }

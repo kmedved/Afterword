@@ -13,6 +13,16 @@ public struct ImportBackfillPolicy: Sendable, Equatable, Codable {
 
     public static let disabled = ImportBackfillPolicy(enabled: false)
 
+    /// `touch <library>/Imports/backfill.pause` pauses the backfill from scripts (e.g. bench speed runs) without
+    /// touching app settings; remove it to resume.
+    public static func pauseFlagURL(libraryRoot: URL) -> URL {
+        libraryRoot.appendingPathComponent("Imports", isDirectory: true).appendingPathComponent("backfill.pause")
+    }
+
+    public static func isPausedByFlag(libraryRoot: URL) -> Bool {
+        FileManager.default.fileExists(atPath: pauseFlagURL(libraryRoot: libraryRoot).path)
+    }
+
     public var isRunning: Bool {
         enabled && !paused
     }
