@@ -159,7 +159,9 @@ struct iPhoneKeyboardSettingsView: View {
         .onAppear {
             model.reload()
             diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
-            if model.preferences.captureMode == .warmSessionOnly || store.dictationSession?.isWarm == true {
+            if model.preferences.captureMode == .warmSessionOnly
+                || model.preferences.whisperMode
+                || store.dictationSession?.isWarm == true {
                 showsAdvanced = true
             }
         }
@@ -289,6 +291,13 @@ struct iPhoneKeyboardSettingsView: View {
                 }
             }
             cleanupControls
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Whisper Mode", isOn: model.binding(\.whisperMode))
+                Text("For very quiet or whispered speech (e.g. AirPods or close-talk earbuds). Routes through Afterword's Warm Session with iOS 26+ high-quality Bluetooth capture, lowers silence rejection to -60 dBFS, keeps cleanup conservative, and prevents silent fallback to Apple Speech.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             lastDictationRow
             Toggle("Live preview while dictating", isOn: $livePreview)
                 .onChange(of: livePreview) { _, on in
@@ -435,7 +444,11 @@ struct iPhoneKeyboardSettingsView: View {
                 }
             } label: {
                 LabeledContent("Advanced & Warm Session") {
-                    Text(store.dictationSession?.isWarm == true ? "Warm" : model.preferences.captureMode == .automatic ? "Automatic" : "Warm Only")
+                    Text(store.dictationSession?.isWarm == true
+                        ? "Warm"
+                        : model.preferences.whisperMode
+                            ? "Whisper (Warm)"
+                            : model.preferences.captureMode == .automatic ? "Automatic" : "Warm Only")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

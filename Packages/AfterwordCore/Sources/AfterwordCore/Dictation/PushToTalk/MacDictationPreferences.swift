@@ -206,6 +206,11 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     /// the selection. Off by default: a stray selection must never turn a dictation into an LLM
     /// rewrite unless the user opted in.
     public var editModeEnabled: Bool = false
+    /// Opt-in Whisper Mode (DEC-42 Tier 1): bypasses energy VAD gates (-44.4 dBFS / -52 dBFS) and
+    /// adaptive tail early cutoff, decodes the whole utterance on release (keeping -60 dBFS digital
+    /// silence protection), allows Bluetooth headset microphone capture, and keeps cleanup conservative.
+    /// Strictly OFF by default so normal dictation is unchanged.
+    public var whisperMode: Bool = false
 
     public init() {}
 
@@ -238,6 +243,7 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         case activeCustomModeID
         case deniedCloudBundleIDs
         case editModeEnabled
+        case whisperMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -279,6 +285,7 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         if let v: UUID = value(.activeCustomModeID) { activeCustomModeID = v }
         if let v: [String] = value(.deniedCloudBundleIDs) { deniedCloudBundleIDs = v }
         if let v: Bool = value(.editModeEnabled) { editModeEnabled = v }
+        if let v: Bool = value(.whisperMode) { whisperMode = v }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -311,6 +318,7 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         try container.encode(activeCustomModeID, forKey: .activeCustomModeID)
         try container.encode(deniedCloudBundleIDs, forKey: .deniedCloudBundleIDs)
         try container.encode(editModeEnabled, forKey: .editModeEnabled)
+        try container.encode(whisperMode, forKey: .whisperMode)
     }
 
     public var activeCustomMode: DictationCustomMode? {
@@ -352,6 +360,9 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         windowTitle: String? = nil,
         hasConfiguredCloudKey: Bool = false
     ) -> DictationCleanupTier {
+        // Whisper Mode keeps cleanup strictly conservative (deterministic rules/vocabulary only)
+        // so low-confidence whispered words are never dropped or rewritten by taggers or LLMs.
+        if whisperMode { return .rulesOnly }
         let rawTier: DictationCleanupTier
         var chosenForThisApp = false
         if let modeTier = activeCustomMode?.cleanupTier {
@@ -394,6 +405,12 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
 
     /// `tailPaddingMs` clamped to 0...500.
     public var effectiveTailPaddingMs: Int { min(max(tailPaddingMs, 0), 500) }
+
+    /// Effective Bluetooth built-in-mic override: bypassed while Whisper Mode is on so close-talk
+    /// Bluetooth headset microphones (e.g. AirPods / Voicebuds) can capture whispered speech.
+    public var effectivePreferBuiltInMicWithBluetooth: Bool {
+        whisperMode ? false : preferBuiltInMicWithBluetooth
+    }
 
     /// `historyRetentionDays` clamped to 1...365, in seconds.
     public var historyRetention: TimeInterval {

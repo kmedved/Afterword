@@ -84,6 +84,11 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         get { stream.withLockUnchecked { $0.onLimitReached } }
         set { stream.withLockUnchecked { $0.onLimitReached = newValue } }
     }
+    /// Active input device changed or was resolved: `(deviceName, isBluetooth)` on the main actor.
+    var onDeviceChange: (@MainActor @Sendable (String?, Bool) -> Void)? {
+        get { stream.withLockUnchecked { $0.onDeviceChange } }
+        set { stream.withLockUnchecked { $0.onDeviceChange = newValue } }
+    }
 
     private let log: AppLog
     /// Every `AVAudioEngine` / CoreAudio call runs here, never on the main thread.
@@ -94,9 +99,12 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     // Engine state: `engineQueue` only.
     private var engine: AVAudioEngine?
     private var engineDeviceName: String?
+    private var engineDeviceID: AudioDeviceID?
+    private var engineTapFormat: AVAudioFormat?
     private var needsRebuild = false
     private var keepWarm = false
     private var preferBuiltInMicWithBluetooth = true
+    private var whisperMode = false
     /// The `StreamState.shutdownGeneration` the last `prepare()` saw. The hardware may be used
     /// only while they match: `shutdown()` bumps the generation synchronously, so even work already
     /// queued when Dictation was turned off (a late cancel or finish, a route change) can't build
@@ -169,6 +177,24 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             guard preferBuiltInMicWithBluetooth != prefer else { return }
             preferBuiltInMicWithBluetooth = prefer
             routeDidChange(reason: "device preference changed")
+            publishActiveDeviceSnapshot()
+        }
+    }
+
+    func setWhisperMode(_ enabled: Bool) {
+        engineQueue.async { [self] in
+            guard whisperMode != enabled else { return }
+            whisperMode = enabled
+            publishActiveDeviceSnapshot()
+        }
+    }
+
+    /// Queries the effective input device (respecting `preferBuiltInMicWithBluetooth`) off-main and
+    /// publishes `(deviceName, isBluetooth)` to `onDeviceChange` so Settings/HUD stay current even
+    /// before the first capture.
+    func refreshActiveDeviceInfo() {
+        engineQueue.async { [self] in
+            publishActiveDeviceSnapshot()
         }
     }
 
@@ -302,9 +328,11 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     /// Adaptive tail, capped at `tailMs` from the call. First lets the audio captured up to the
     /// call (the release) arrive from the tap and be analyzed (at most `maxReleaseDrain`), then
     /// stops at once if its last ~100 ms are below the speech threshold, otherwise keeps capturing
-    /// until ~120 ms of quiet or the cap. Then stops streaming (and the engine, unless keepWarm or
-    /// a new press is on its way). Ends only streams begun before this call.
-    func finish(tailMs: Int) async -> MacDictationCaptureSummary {
+    /// until ~120 ms of quiet or the cap. When `bypassAdaptiveTail` is `true` (Whisper Mode),
+    /// bypasses `MacDictationSpeechDetector` early cutoffs and records the full bounded `tailMs`.
+    /// Then stops streaming (and the engine, unless keepWarm or a new press is on its way). Ends
+    /// only streams begun before this call.
+    func finish(tailMs: Int, bypassAdaptiveTail: Bool = false) async -> MacDictationCaptureSummary {
         let releaseHostTime = mach_absolute_time()
         // The cap counts from release.
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(min(max(tailMs, 0), 2_000)))
@@ -326,7 +354,12 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             return finishToken
         }
         if let tailToken {
-            await recordTail(token: tailToken, releaseHostTime: releaseHostTime, deadline: deadline)
+            await recordTail(
+                token: tailToken,
+                releaseHostTime: releaseHostTime,
+                deadline: deadline,
+                bypassAdaptiveTail: bypassAdaptiveTail
+            )
         }
         let summary = stream.withLockUnchecked { state -> MacDictationCaptureSummary in
             if state.streaming, state.streamToken <= finishToken {
@@ -416,7 +449,12 @@ final class MacDictationAudioCapture: @unchecked Sendable {
 
     // MARK: - Tail
 
-    private func recordTail(token: Int, releaseHostTime: UInt64, deadline: ContinuousClock.Instant) async {
+    private func recordTail(
+        token: Int,
+        releaseHostTime: UInt64,
+        deadline: ContinuousClock.Instant,
+        bypassAdaptiveTail: Bool
+    ) async {
         // 1. The tap delivers whole buffers after the fact: wait until audio captured up to the
         //    release has been analyzed, so a final syllable in the last buffer isn't judged by the
         //    quiet before it.
@@ -427,6 +465,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                 guard state.streaming, state.streamToken == token, !state.muted, !state.hitLimit,
                       state.tailCutToken < token else { return false }
                 guard state.capturedThroughHostTime >= releaseHostTime else { return nil }
+                if bypassAdaptiveTail { return true }
                 return state.samplesSinceSpeech < Self.quietToStopNowSamples
             }
             if let verdict {
@@ -436,20 +475,26 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             if ContinuousClock.now >= drainDeadline || Task.isCancelled {
                 // Decide on what has arrived.
                 keepRecording = stream.withLockUnchecked { state in
-                    state.streaming && state.streamToken == token && !state.muted && !state.hitLimit
-                        && state.tailCutToken < token && state.samplesSinceSpeech < Self.quietToStopNowSamples
+                    guard state.streaming, state.streamToken == token, !state.muted, !state.hitLimit,
+                          state.tailCutToken < token else { return false }
+                    if bypassAdaptiveTail { return true }
+                    return state.samplesSinceSpeech < Self.quietToStopNowSamples
                 }
                 break
             }
             try? await Task.sleep(for: .milliseconds(2))
         }
         guard keepRecording else { return }
-        // 2. Still speaking at release: record until ~120 ms of quiet or the cap.
+        // 2. Normal mode: record until ~120 ms of quiet or the cap.
+        //    Whisper Mode (`bypassAdaptiveTail`): ignore -52 dBFS quiet frames and record the full
+        //    bounded `tailPaddingMs` cap so trailing quiet syllables are never cut off early.
         while ContinuousClock.now < deadline, !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(5))
             let done = stream.withLockUnchecked { state in
-                !state.streaming || state.streamToken != token || state.muted || state.hitLimit
-                    || state.tailCutToken >= token || state.samplesSinceSpeech >= Self.quietToEndTailSamples
+                let stopped = !state.streaming || state.streamToken != token || state.muted || state.hitLimit
+                    || state.tailCutToken >= token
+                if bypassAdaptiveTail { return stopped }
+                return stopped || state.samplesSinceSpeech >= Self.quietToEndTailSamples
             }
             if done { break }
         }
@@ -494,6 +539,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             throw CaptureError.engineFailed(error.localizedDescription)
         }
         log.info("Dictation microphone started in \(Int((ContinuousClock.now - start) / .milliseconds(1))) ms")
+        logRouteDiagnostics(deviceID: engineDeviceID, tapFormat: engineTapFormat)
     }
 
     private func rebuildEngine() throws {
@@ -530,7 +576,9 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         engine.prepare()
 
         self.engine = engine
+        engineDeviceID = deviceID
         engineDeviceName = deviceID.flatMap(Self.deviceName)
+        engineTapFormat = format
         needsRebuild = false
         tapBufferLogged = false
         stream.withLockUnchecked { state in
@@ -546,6 +594,8 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             self.engineQueue.async { self.engineConfigurationChanged() }
         }
         log.info("Dictation microphone prepared (\(Int(format.sampleRate)) Hz, \(format.channelCount) ch, \(bufferSize)-frame tap requested)")
+        logRouteDiagnostics(deviceID: deviceID, tapFormat: format)
+        notifyDeviceChange(name: engineDeviceName, isBluetooth: deviceID.map(Self.isBluetooth) ?? false)
     }
 
     /// Installed from a nonisolated static so the tap block never inherits actor isolation.
@@ -579,7 +629,9 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         self.engine = nil
+        engineDeviceID = nil
         engineDeviceName = nil
+        engineTapFormat = nil
         stream.withLockUnchecked { $0.clearPreroll() }
     }
 
@@ -866,6 +918,102 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         return transport
     }
 
+    private static func transportName(of device: AudioDeviceID) -> String {
+        guard let transport = transportType(of: device) else { return "unknown" }
+        switch transport {
+        case kAudioDeviceTransportTypeBuiltIn: return "builtIn"
+        case kAudioDeviceTransportTypeBluetooth: return "bluetooth"
+        case kAudioDeviceTransportTypeBluetoothLE: return "bluetoothLE"
+        case kAudioDeviceTransportTypeUSB: return "usb"
+        case kAudioDeviceTransportTypeAggregate: return "aggregate"
+        case kAudioDeviceTransportTypeVirtual: return "virtual"
+        case kAudioDeviceTransportTypeAirPlay: return "airPlay"
+        case kAudioDeviceTransportTypeDisplayPort: return "displayPort"
+        case kAudioDeviceTransportTypeHDMI: return "hdmi"
+        case kAudioDeviceTransportTypeContinuityCaptureWired,
+             kAudioDeviceTransportTypeContinuityCaptureWireless:
+            return "continuity"
+        default:
+            return String(format: "0x%08x", transport)
+        }
+    }
+
+    private static func nominalSampleRate(of device: AudioDeviceID) -> Double? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &rate) == noErr, rate > 0 else { return nil }
+        return rate
+    }
+
+    private static func inputLatencyMs(of device: AudioDeviceID, sampleRate: Double?) -> Double? {
+        guard let rate = sampleRate ?? nominalSampleRate(of: device), rate > 0 else { return nil }
+        func readUInt32(_ selector: AudioObjectPropertySelector) -> UInt32 {
+            var address = AudioObjectPropertyAddress(
+                mSelector: selector,
+                mScope: kAudioObjectPropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var value: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr else { return 0 }
+            return value
+        }
+        let frames = UInt64(readUInt32(kAudioDevicePropertyLatency))
+            + UInt64(readUInt32(kAudioDevicePropertySafetyOffset))
+            + UInt64(readUInt32(kAudioDevicePropertyBufferFrameSize))
+        guard frames > 0 else { return nil }
+        return Double(frames) / rate * 1_000
+    }
+
+    private func logRouteDiagnostics(deviceID: AudioDeviceID?, tapFormat: AVAudioFormat?) {
+        let resolvedDevice = deviceID ?? Self.defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
+        let hwRate = resolvedDevice.flatMap(Self.nominalSampleRate)
+        let diag = AudioRouteDiagnostics(
+            surface: "mac-ptt",
+            deviceName: resolvedDevice.flatMap(Self.deviceName),
+            transport: resolvedDevice.map(Self.transportName),
+            hardwareSampleRate: hwRate,
+            tapSampleRate: tapFormat?.sampleRate,
+            tapChannels: tapFormat.map { Int($0.channelCount) },
+            inputLatencyMs: resolvedDevice.flatMap { Self.inputLatencyMs(of: $0, sampleRate: hwRate) },
+            ioBufferMs: stream.withLockUnchecked { $0.tapBufferMs },
+            whisperMode: whisperMode,
+            preferBuiltInWithBluetooth: preferBuiltInMicWithBluetooth
+        )
+        log.info(diag.logLine)
+    }
+
+    private func publishActiveDeviceSnapshot() {
+        dispatchPrecondition(condition: .onQueue(engineQueue))
+        let resolved: AudioDeviceID?
+        if let engineDeviceID {
+            resolved = engineDeviceID
+        } else if preferBuiltInMicWithBluetooth, let builtIn = Self.builtInMicrophoneForBluetoothRoute() {
+            resolved = builtIn
+        } else {
+            resolved = Self.defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
+        }
+        notifyDeviceChange(
+            name: resolved.flatMap(Self.deviceName),
+            isBluetooth: resolved.map(Self.isBluetooth) ?? false
+        )
+    }
+
+    private func notifyDeviceChange(name: String?, isBluetooth: Bool) {
+        let callback = stream.withLockUnchecked { $0.onDeviceChange }
+        guard let callback else { return }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                callback(name, isBluetooth)
+            }
+        }
+    }
+
     private static func isBluetooth(_ device: AudioDeviceID) -> Bool {
         guard let transport = transportType(of: device) else { return false }
         return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
@@ -959,6 +1107,7 @@ private struct StreamState {
     var onLevel: (@MainActor @Sendable (Float) -> Void)?
     var onInterruption: (@MainActor @Sendable (String) -> Void)?
     var onLimitReached: (@MainActor @Sendable () -> Void)?
+    var onDeviceChange: (@MainActor @Sendable (String?, Bool) -> Void)?
 
     var streaming = false
     var sink: (any MacDictationSampleSink)?

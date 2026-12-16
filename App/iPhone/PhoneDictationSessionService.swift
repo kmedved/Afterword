@@ -69,7 +69,7 @@ final class PhoneDictationSessionService: ObservableObject {
     private var expiryTimer: Timer?
     private var interruptionObserver: NSObjectProtocol?
     private var configurationObserver: NSObjectProtocol?
-    private var activeJob: (id: String, style: DictationStyle, document: UUID?, blocksCleanup: Bool)?
+    private var activeJob: (id: String, style: DictationStyle, document: UUID?, blocksCleanup: Bool, microphoneName: String?, whisperMode: Bool)?
     private var recordingStartedAt: Date?
     private var transcription: Task<Void, Never>?
     /// The last queued keyboard command handled (`KeyboardBridge.commands(after:)`).
@@ -79,6 +79,10 @@ final class PhoneDictationSessionService: ObservableObject {
     /// interruption, a route change, or playback): the session closes when it's delivered.
     private var closesAfterTranscription = false
     private var isOpeningSession = false
+    /// Whether the currently open `AVAudioEngine` / `AVAudioSession` was configured for Whisper Mode.
+    private var openedWithWhisperMode = false
+    /// Active input port label reported by `AVAudioSession` (privacy-safe, e.g. "AirPods Pro").
+    private var activeMicrophoneName: String?
     /// Dedicated serial queue for `AVAudioSession` activation/deactivation so synchronous
     /// CoreAudio XPC calls never block the main thread or interleave out of order.
     private nonisolated static let audioSessionQueue = DispatchQueue(
@@ -132,6 +136,14 @@ final class PhoneDictationSessionService: ObservableObject {
     /// session once it's delivered).
     private func preferencesChanged() {
         guard engine != nil else { return }
+        if preferences.whisperMode != openedWithWhisperMode {
+            // Re-open on the next dictation so AVAudioSession category options (HQ BT vs mixWithOthers)
+            // match the updated Whisper Mode setting. Never interrupt an active dictation.
+            if activeJob == nil, pendingCommands == 0 {
+                stopWarmSession(reason: "whisper mode changed")
+            }
+            return
+        }
         guard let duration = preferences.warmDuration.seconds, duration > 0 else {
             // Not while a request is between opening the microphone and starting its dictation.
             if activeJob == nil, pendingCommands == 0 { stopWarmSession(reason: "warm duration off") }
@@ -156,7 +168,7 @@ final class PhoneDictationSessionService: ObservableObject {
             guard let self else { return }
             self.pendingCommands -= 1
             if self.pendingCommands == 0, self.activeJob == nil, self.engine != nil,
-               self.preferences.warmDuration.seconds == nil {
+               self.preferences.warmDuration.seconds == nil || self.preferences.whisperMode != self.openedWithWhisperMode {
                 self.preferencesChanged()
             }
         }
@@ -372,7 +384,13 @@ final class PhoneDictationSessionService: ObservableObject {
 
     private func openEngine() async throws {
         let openGen = audioSessionGeneration.bump()
-        try await Self.activateAudioSession(expectedGeneration: openGen, generation: audioSessionGeneration)
+        let whisperMode = preferences.whisperMode
+        try await Self.activateAudioSession(
+            whisperMode: whisperMode,
+            expectedGeneration: openGen,
+            generation: audioSessionGeneration,
+            log: log
+        )
         // Recording, playback, or another start may have taken the audio session while `setActive` ran.
         guard audioSessionGeneration.current() == openGen,
               !isRecordingLibraryAudio(),
@@ -402,6 +420,8 @@ final class PhoneDictationSessionService: ObservableObject {
                 throw error
             }
             self.engine = engine
+            self.openedWithWhisperMode = whisperMode
+            logWarmRouteDiagnostics(tapFormat: format, whisperMode: whisperMode)
         } catch {
             // The session went active above; give it back unless Afterword's own recording or
             // playback holds it.
@@ -412,8 +432,10 @@ final class PhoneDictationSessionService: ObservableObject {
     }
 
     private nonisolated static func activateAudioSession(
+        whisperMode: Bool,
         expectedGeneration: UInt64,
-        generation: AudioSessionGeneration
+        generation: AudioSessionGeneration,
+        log: AppLog
     ) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             audioSessionQueue.async {
@@ -425,11 +447,47 @@ final class PhoneDictationSessionService: ObservableObject {
                 }
                 do {
                     let session = AVAudioSession.sharedInstance()
-                    try session.setCategory(
-                        .playAndRecord,
-                        mode: .default,
-                        options: [.mixWithOthers, .allowBluetoothHFP, .defaultToSpeaker]
-                    )
+                    if whisperMode {
+                        // In Whisper Mode, prefer full-bandwidth iOS 26+ Bluetooth HQ recording with
+                        // HFP fallback and omit `.mixWithOthers` so iOS grants HQ Bluetooth capture;
+                        // fall back cleanly to the standard mixable HFP category if rejected.
+                        if #available(iOS 26.0, *) {
+                            do {
+                                try session.setCategory(
+                                    .playAndRecord,
+                                    mode: .default,
+                                    options: [.bluetoothHighQualityRecording, .allowBluetoothHFP, .defaultToSpeaker]
+                                )
+                            } catch {
+                                log.warning("Warm session HQ Bluetooth category failed, falling back to HFP: \(error.localizedDescription)")
+                                try session.setCategory(
+                                    .playAndRecord,
+                                    mode: .default,
+                                    options: [.mixWithOthers, .allowBluetoothHFP, .defaultToSpeaker]
+                                )
+                            }
+                        } else {
+                            do {
+                                try session.setCategory(
+                                    .playAndRecord,
+                                    mode: .default,
+                                    options: [.allowBluetoothHFP, .defaultToSpeaker]
+                                )
+                            } catch {
+                                try session.setCategory(
+                                    .playAndRecord,
+                                    mode: .default,
+                                    options: [.mixWithOthers, .allowBluetoothHFP, .defaultToSpeaker]
+                                )
+                            }
+                        }
+                    } else {
+                        try session.setCategory(
+                            .playAndRecord,
+                            mode: .default,
+                            options: [.mixWithOthers, .allowBluetoothHFP, .defaultToSpeaker]
+                        )
+                    }
                     guard generation.current() == expectedGeneration else {
                         continuation.resume(throwing: CocoaError(.userCancelled))
                         return
@@ -440,6 +498,41 @@ final class PhoneDictationSessionService: ObservableObject {
                     continuation.resume(throwing: error)
                 }
             }
+        }
+    }
+
+    private func logWarmRouteDiagnostics(tapFormat: AVAudioFormat?, whisperMode: Bool) {
+        let session = AVAudioSession.sharedInstance()
+        let inputPort = session.currentRoute.inputs.first
+        activeMicrophoneName = AudioRouteDiagnostics.sanitize(inputPort?.portName)
+        var hqSupported: Bool?
+        var hqEnabled: Bool?
+        if #available(iOS 26.0, *), let btExt = inputPort?.bluetoothMicrophoneExtension {
+            hqSupported = btExt.highQualityRecording.isSupported
+            hqEnabled = btExt.highQualityRecording.isEnabled
+        }
+        let diag = AudioRouteDiagnostics(
+            surface: "iphone-warm",
+            deviceName: inputPort?.portName,
+            transport: inputPort?.portType.rawValue,
+            hardwareSampleRate: session.sampleRate,
+            tapSampleRate: tapFormat?.sampleRate,
+            tapChannels: tapFormat.map { Int($0.channelCount) } ?? session.inputNumberOfChannels,
+            inputLatencyMs: session.inputLatency * 1_000,
+            ioBufferMs: session.ioBufferDuration * 1_000,
+            btHighQualitySupported: hqSupported,
+            btHighQualityEnabled: hqEnabled,
+            whisperMode: whisperMode
+        )
+        log.info(diag.logLine)
+    }
+
+    private func setPrefersNoSystemAlertInterruptions(_ prefer: Bool) {
+        let expected = audioSessionGeneration.current()
+        let generation = audioSessionGeneration
+        Self.audioSessionQueue.async {
+            guard generation.current() == expected else { return }
+            try? AVAudioSession.sharedInstance().setPrefersNoInterruptionsFromSystemAlerts(prefer)
         }
     }
 
@@ -486,6 +579,7 @@ final class PhoneDictationSessionService: ObservableObject {
             engine.prepare()
             do {
                 try engine.start()
+                logWarmRouteDiagnostics(tapFormat: format, whisperMode: openedWithWhisperMode)
             } catch {
                 log.warning("Keyboard warm session couldn't restart after a route change: \(error.localizedDescription)")
                 releaseMicrophone(action: state == .transcribing ? .releaseMicrophone : .stopSession, reason: "route change")
@@ -553,8 +647,11 @@ final class PhoneDictationSessionService: ObservableObject {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         self.engine = nil
+        openedWithWhisperMode = false
         if deactivateAudioSession {
             deactivateAudioSessionIfUnused()
+        } else {
+            setPrefersNoSystemAlertInterruptions(false)
         }
     }
 
@@ -573,7 +670,9 @@ final class PhoneDictationSessionService: ObservableObject {
     ) {
         audioSessionQueue.async {
             guard generation.current() == expectedGeneration else { return }
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            let session = AVAudioSession.sharedInstance()
+            try? session.setPrefersNoInterruptionsFromSystemAlerts(false)
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
 
@@ -650,11 +749,18 @@ final class PhoneDictationSessionService: ObservableObject {
             fail("Couldn't record the dictation", jobID: jobID)
             return
         }
-        activeJob = (jobID, style, document, blocksCleanup)
+        let session = AVAudioSession.sharedInstance()
+        let micName = AudioRouteDiagnostics.sanitize(session.currentRoute.inputs.first?.portName) ?? activeMicrophoneName
+        activeMicrophoneName = micName
+        let whisperMode = preferences.whisperMode
+        if whisperMode {
+            setPrefersNoSystemAlertInterruptions(true)
+        }
+        activeJob = (jobID, style, document, blocksCleanup, micName, whisperMode)
         recordingStartedAt = Date()
         state = .recording
         // Fast Local loads while the user speaks (a no-op once loaded, or on another tier).
-        if !blocksCleanup { PhoneDictationCleanup.prepareLocalTaggerIfSelected() }
+        if !blocksCleanup, !whisperMode { PhoneDictationCleanup.prepareLocalTaggerIfSelected() }
         lastMessage = nil
         extendExpiry(keepWarm: preferences.warmDuration.seconds != nil)
         publishSnapshot(signal: true)
@@ -664,7 +770,11 @@ final class PhoneDictationSessionService: ObservableObject {
     private func enforceRecordingCap() {
         guard state == .recording, let recordingStartedAt, let job = activeJob else { return }
         let elapsed = Date().timeIntervalSince(recordingStartedAt)
-        switch WarmDictationPolicy.capAction(elapsed: elapsed, loudestPeak: writer.loudestPeak) {
+        switch WarmDictationPolicy.capAction(
+            elapsed: elapsed,
+            loudestPeak: writer.loudestPeak,
+            whisperMode: job.whisperMode
+        ) {
         case .keepRecording:
             return
         case .finish:
@@ -680,19 +790,49 @@ final class PhoneDictationSessionService: ObservableObject {
 
     private func finish() {
         guard let job = activeJob, state == .recording else { return }
+        let stoppedAt = ContinuousClock.now
         let captured = writer.end()
+        if job.whisperMode {
+            setPrefersNoSystemAlertInterruptions(false)
+        }
         state = .transcribing
         recordingStartedAt = nil
         publishSnapshot(signal: true)
+        let preferences = preferences
         guard let captured, captured.duration >= WarmDictationPolicy.minimumDuration else {
             if let captured { try? FileManager.default.removeItem(at: captured.url) }
             activeJob = nil
+            recordWarmTelemetry(
+                engine: preferences.warmEngine,
+                parakeetVariant: preferences.parakeetVariant,
+                microphoneName: job.microphoneName,
+                whisperMode: job.whisperMode,
+                audioSeconds: captured?.duration ?? 0,
+                stopToFieldMs: nil,
+                result: captured?.hadWriteErrors == true ? .failed : .nothingHeard
+            )
             fail(captured?.hadWriteErrors == true ? "Couldn't record the dictation" : "No speech heard", jobID: job.id)
             closeIfNotKeptWarm()
             return
         }
-        let preferences = preferences
-        let cleanupTier = PhoneDictationCleanup.tier
+        // Whisper Mode keeps the -60 dBFS digital-silence guard (`1e-3`) consistently across engines.
+        if job.whisperMode, WarmDictationPolicy.isSilent(loudestPeak: captured.loudestPeak, whisperMode: true) {
+            try? FileManager.default.removeItem(at: captured.url)
+            activeJob = nil
+            recordWarmTelemetry(
+                engine: preferences.warmEngine,
+                parakeetVariant: preferences.parakeetVariant,
+                microphoneName: job.microphoneName,
+                whisperMode: true,
+                audioSeconds: captured.duration,
+                stopToFieldMs: nil,
+                result: .nothingHeard
+            )
+            fail("No speech heard", jobID: job.id)
+            closeIfNotKeptWarm()
+            return
+        }
+        let cleanupTier = job.whisperMode ? .rulesOnly : PhoneDictationCleanup.tier
         let cloudConfig = PhoneDictationCleanup.cloudConfig
         // Finish and deliver even when the app goes to the background mid-transcription.
         let backgroundTask = WarmDictationBackgroundTask()
@@ -721,7 +861,8 @@ final class PhoneDictationSessionService: ObservableObject {
                 guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
                 // Opt-in text-only cleanup, here in the host app only; any failure keeps the
                 // formatter's text.
-                // Never in a field that keeps dictation as heard (logins, URLs, search, terminals).
+                // Never in a field that keeps dictation as heard (logins, URLs, search, terminals)
+                // or in Whisper Mode (keeps cleanup conservative).
                 if let text = formatted, !text.isEmpty, cleanupTier != .rulesOnly, !job.blocksCleanup {
                     let cleaned = await PhoneDictationCleanup.clean(
                         text,
@@ -753,19 +894,49 @@ final class PhoneDictationSessionService: ObservableObject {
             }
             self.transcription = nil
             self.activeJob = nil
+            let elapsed = stoppedAt.duration(to: .now)
+            let stopToFieldMs = Int((Double(elapsed.components.seconds) * 1_000
+                + Double(elapsed.components.attoseconds) / 1e15).rounded())
             switch outcome {
             case .success:
                 guard let text = formatted, !text.isEmpty else {
+                    self.recordWarmTelemetry(
+                        engine: preferences.warmEngine,
+                        parakeetVariant: preferences.parakeetVariant,
+                        microphoneName: job.microphoneName,
+                        whisperMode: job.whisperMode,
+                        audioSeconds: captured.duration,
+                        stopToFieldMs: nil,
+                        result: .nothingHeard
+                    )
                     self.fail("No speech heard", jobID: job.id)
                     break
                 }
                 self.bridge?.publishResult(
                     KeyboardResult(jobID: job.id, text: text, style: job.style, source: .warmSession, document: job.document)
                 )
+                self.recordWarmTelemetry(
+                    engine: preferences.warmEngine,
+                    parakeetVariant: preferences.parakeetVariant,
+                    microphoneName: job.microphoneName,
+                    whisperMode: job.whisperMode,
+                    audioSeconds: captured.duration,
+                    stopToFieldMs: stopToFieldMs,
+                    result: .typed
+                )
                 self.state = self.engine != nil ? .ready : .offline
                 // Names the finished job, so the keyboard ties the result to its own dictation.
                 self.publishSnapshot(signal: true, jobID: job.id)
             case .failure(let message):
+                self.recordWarmTelemetry(
+                    engine: preferences.warmEngine,
+                    parakeetVariant: preferences.parakeetVariant,
+                    microphoneName: job.microphoneName,
+                    whisperMode: job.whisperMode,
+                    audioSeconds: captured.duration,
+                    stopToFieldMs: nil,
+                    result: .failed
+                )
                 self.fail(message, jobID: job.id)
             }
             if self.closesAfterTranscription {
@@ -779,6 +950,42 @@ final class PhoneDictationSessionService: ObservableObject {
         }
     }
 
+    private func recordWarmTelemetry(
+        engine: WarmSessionEngine,
+        parakeetVariant: String,
+        microphoneName: String?,
+        whisperMode: Bool,
+        audioSeconds: Double,
+        stopToFieldMs: Int?,
+        result: KeyboardLastDictation.Result
+    ) {
+        let engineID: String
+        let engineLabel: String
+        switch engine {
+        case .cohereNano:
+            engineID = "cohere-nano"
+            engineLabel = WarmSessionEngine.cohereNano.displayName
+        case .parakeet:
+            engineID = parakeetVariant
+            engineLabel = ParakeetModelCatalog.shortName(for: parakeetVariant)
+        case .appleSpeech:
+            engineID = "apple-speech"
+            engineLabel = WarmSessionEngine.appleSpeech.displayName
+        }
+        KeyboardLastDictationTelemetry.record(
+            KeyboardLastDictation(
+                engineID: engineID,
+                engineLabel: engineLabel,
+                stopToFieldMs: stopToFieldMs,
+                audioSeconds: audioSeconds,
+                result: result,
+                microphoneName: microphoneName,
+                whisperMode: whisperMode ? true : nil
+            ),
+            bridge: bridge
+        )
+    }
+
     /// Keep Warm Off: the session served its one dictation and closes.
     private func closeIfNotKeptWarm() {
         guard preferences.warmDuration.seconds == nil, activeJob == nil else { return }
@@ -786,6 +993,9 @@ final class PhoneDictationSessionService: ObservableObject {
     }
 
     private func cancelActiveJob() {
+        if activeJob?.whisperMode == true {
+            setPrefersNoSystemAlertInterruptions(false)
+        }
         transcription?.cancel()
         transcription = nil
         if let captured = writer.end() {
@@ -956,6 +1166,7 @@ final class DictationTapWriter: @unchecked Sendable {
         let url: URL
         let duration: TimeInterval
         let hadWriteErrors: Bool
+        let loudestPeak: Float
     }
 
     private let lock = NSLock()
@@ -1049,7 +1260,8 @@ final class DictationTapWriter: @unchecked Sendable {
         let captured = Captured(
             url: url,
             duration: sampleRate > 0 ? Double(frames) / sampleRate : 0,
-            hadWriteErrors: writeErrors > 0
+            hadWriteErrors: writeErrors > 0,
+            loudestPeak: min(1, loudest)
         )
         file = nil
         self.url = nil

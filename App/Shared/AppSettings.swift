@@ -25,6 +25,7 @@ final class AfterwordSettings: ObservableObject {
         static let compactParakeetDefaultChecked = "afterword.iphone.compactParakeetDefaultChecked"
         static let importBackfillEnabled = "afterword.mac.importBackfillEnabled"
         static let importBackfillPaused = "afterword.mac.importBackfillPaused"
+        static let highQualityBluetoothRecording = "afterword.iphone.highQualityBluetoothRecording"
     }
 
     private let defaults: UserDefaults
@@ -128,11 +129,19 @@ final class AfterwordSettings: ObservableObject {
         didSet { defaults.set(importBackfillPaused, forKey: Keys.importBackfillPaused) }
     }
 
+    /// Opt-in iOS 26+ native recorder toggle: enables `.bluetoothHighQualityRecording` with
+    /// `.allowBluetoothHFP` fallback and suppresses system alert interruptions while recording.
+    /// Strictly OFF by default.
+    @Published var highQualityBluetoothRecording: Bool {
+        didSet { defaults.set(highQualityBluetoothRecording, forKey: Keys.highQualityBluetoothRecording) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.showAllModels = Self.modelListDefaults(fallback: defaults).bool(forKey: Keys.showAllModels)
         self.importBackfillEnabled = defaults.bool(forKey: Keys.importBackfillEnabled)
         self.importBackfillPaused = defaults.bool(forKey: Keys.importBackfillPaused)
+        self.highQualityBluetoothRecording = defaults.bool(forKey: Keys.highQualityBluetoothRecording)
         // Default OFF on fresh Macs so the user explicitly designates one always-on hub (docs/DECISIONS.md).
         if defaults.object(forKey: Keys.autoTranscribeOnThisMac) == nil {
             self.autoTranscribeOnThisMac = false

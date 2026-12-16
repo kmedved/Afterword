@@ -101,8 +101,15 @@ private final class KeyboardCapturePermissionDelegate: NSObject, WKUIDelegate {
 
 @MainActor
 final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    struct RouteInfo: Equatable, Sendable {
+        var deviceName: String?
+        var hardwareSampleRate: Double?
+        var tapSampleRate: Double
+        var latencyMs: Double?
+    }
+
     enum Event {
-        case started(sampleRate: Double)
+        case started(sampleRate: Double, route: RouteInfo)
         /// One PCM chunk, numbered from 1 per capture (`KeyboardCaptureChunkLedger`).
         case samples(Data, peak: Float, sequence: Int?)
         /// The page sent everything it held: its last chunk's number, and how many it dropped
@@ -194,7 +201,17 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         switch type {
         case "started":
-            onEvent?(.started(sampleRate: (body["rate"] as? Double) ?? 48_000))
+            let tapRate = (body["rate"] as? Double) ?? 48_000
+            let trackRate = (body["trackRate"] as? Double).flatMap { $0 > 0 ? $0 : nil }
+            let latencyMs = (body["latencyMs"] as? Double).flatMap { $0 >= 0 ? $0 : nil }
+            let label = AudioRouteDiagnostics.sanitize(body["label"] as? String)
+            let route = RouteInfo(
+                deviceName: label,
+                hardwareSampleRate: trackRate ?? tapRate,
+                tapSampleRate: tapRate,
+                latencyMs: latencyMs
+            )
+            onEvent?(.started(sampleRate: tapRate, route: route))
         case "pcm":
             let sequence = body["seq"] as? Int
             if let sequence {
@@ -378,7 +395,19 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         source.connect(node);
         node.connect(ctx.destination);
         revive = setInterval(heal, 250);
-        post({ type: "started", rate: ctx.sampleRate });
+        const activeTrack = track();
+        const trackSettings = (activeTrack && activeTrack.getSettings) ? activeTrack.getSettings() : {};
+        const trackLabel = (activeTrack && activeTrack.label) ? String(activeTrack.label) : "";
+        const trackRate = typeof trackSettings.sampleRate === "number" ? trackSettings.sampleRate : 0;
+        const latencySec = (typeof ctx.baseLatency === "number" ? ctx.baseLatency : 0)
+          + (typeof ctx.outputLatency === "number" ? ctx.outputLatency : 0);
+        post({
+          type: "started",
+          rate: ctx.sampleRate,
+          label: trackLabel,
+          trackRate,
+          latencyMs: latencySec > 0 ? latencySec * 1000 : -1
+        });
       } catch (error) {
         if (stale()) return release(s, c);
         running = false;

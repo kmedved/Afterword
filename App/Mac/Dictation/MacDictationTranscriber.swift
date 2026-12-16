@@ -15,6 +15,9 @@ struct MacDictationRecognitionContext: Sendable, Equatable {
     var contextualStrings: [String]
     var boostingTerms: [String] = []
     var vocabularyBoostingEnabled: Bool = false
+    /// When `true` (opt-in Whisper Mode), bypasses `-44.4 dBFS` (`LiveTranscriptionSession`) and
+    /// `-52 dBFS` (`DictationPhraseSegmenter`) energy gates and decodes the whole utterance on release.
+    var whisperMode: Bool = false
 }
 
 struct MacDictationTranscription: Sendable, Equatable {
@@ -241,7 +244,7 @@ actor MacDictationTranscriber {
             let compute = compute
             let booster = context.vocabularyBoostingEnabled && !context.boostingTerms.isEmpty ? vocabularyBooster : nil
             let boostingTerms = context.boostingTerms
-            return MacParakeetDictationSession(variant: variant, onEnd: { ledger.release(variant) }) { samples in
+            let parakeetDecode: @Sendable ([Float]) async throws -> String = { samples in
                 do {
                     return try await gate.run {
                         if let booster, booster.isInstalled() {
@@ -264,6 +267,21 @@ actor MacDictationTranscriber {
                     throw Self.mapError(error)
                 }
             }
+            if context.whisperMode {
+                let whisperConfig = WhisperUtteranceDecoder.Configuration(
+                    maxWindowSamples: 15 * CohereLoopGuard.sampleRate,
+                    overlapSamples: 2 * CohereLoopGuard.sampleRate,
+                    minimumClipSamples: ParakeetModelStore.dictationMinimumSamples
+                )
+                return MacWholeUtteranceDictationSession(
+                    engineID: ParakeetModelCatalog.engineID,
+                    variant: variant,
+                    configuration: whisperConfig,
+                    onEnd: { ledger.release(variant) },
+                    decode: parakeetDecode
+                )
+            }
+            return MacParakeetDictationSession(variant: variant, onEnd: { ledger.release(variant) }, decode: parakeetDecode)
         case .cohere2B, .cohereNano:
             let variant = activeEngine.cohereVariantID ?? CohereModelCatalog.cohereNanoID
             let locale = context.locale
@@ -297,6 +315,28 @@ actor MacDictationTranscriber {
                         await gate.tryRunIfIdle {
                             await store.wakeDictationGPU(variant: variant)
                         }
+                    }
+                }
+            }
+            if context.whisperMode {
+                return MacWholeUtteranceDictationSession(
+                    engineID: CohereModelCatalog.engineID,
+                    variant: variant,
+                    configuration: .cohere,
+                    onEnd: { ledger.release(variant) }
+                ) { samples in
+                    do {
+                        return try await gate.run {
+                            let out = try await store.transcribeDictationWindow(
+                                samples: samples,
+                                locale: locale,
+                                variant: variant,
+                                includeTiming: false
+                            )
+                            return out.text
+                        }
+                    } catch {
+                        throw Self.mapError(error)
                     }
                 }
             }
@@ -1422,6 +1462,113 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
         feeder.cancel()
         partialsContinuation.finish()
         shared.end()
+    }
+}
+
+// MARK: - Whole-utterance Whisper Mode session (bypasses -44.4 dBFS / -52 dBFS energy VAD)
+
+/// Used ONLY when `MacDictationPreferences.whisperMode` is on: buffers raw 16 kHz mono Float32 PCM
+/// without gain normalization, `LocalVQE`, or mid-utterance energy gating, then decodes the full
+/// utterance on release via `WhisperUtteranceDecoder` (preserving `CohereLoopGuard.isSilent` at
+/// -60 dBFS as the digital-silence guard and fixed-overlap chunking only above the engine cap).
+final class MacWholeUtteranceDictationSession: MacDictationRecognitionSession, @unchecked Sendable {
+    typealias Decode = @Sendable ([Float]) async throws -> String
+
+    private struct State {
+        var samples: [Float] = []
+        var closed = false
+        var cancelled = false
+        var ended = false
+    }
+
+    let partials: AsyncStream<String>? = nil
+    let engineID: String
+    let variant: String
+    private let configuration: WhisperUtteranceDecoder.Configuration
+    private let onEnd: (@Sendable () -> Void)?
+    private let decode: Decode
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+    private static let maxSamples = Int(MacDictationPreferences.maxUtteranceSeconds * 16_000)
+
+    init(
+        engineID: String,
+        variant: String,
+        configuration: WhisperUtteranceDecoder.Configuration,
+        onEnd: (@Sendable () -> Void)? = nil,
+        decode: @escaping Decode
+    ) {
+        self.engineID = engineID
+        self.variant = variant
+        self.configuration = configuration
+        self.onEnd = onEnd
+        self.decode = decode
+    }
+
+    deinit {
+        endHoldOnce()
+    }
+
+    func append(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        state.withLockUnchecked { state in
+            guard !state.closed, !state.cancelled else { return }
+            let remaining = Self.maxSamples - state.samples.count
+            guard remaining > 0 else { return }
+            state.samples.append(contentsOf: samples.prefix(remaining))
+        }
+    }
+
+    func finish() async throws -> MacDictationTranscription {
+        let start = ContinuousClock.now
+        let snapshot: (samples: [Float], wasClosed: Bool, wasCancelled: Bool) = state.withLockUnchecked { state in
+            let out = (state.samples, state.closed, state.cancelled)
+            state.closed = true
+            state.samples.removeAll(keepingCapacity: false)
+            return out
+        }
+        guard !snapshot.wasClosed else {
+            endHoldOnce()
+            throw snapshot.wasCancelled
+                ? CancellationError()
+                : MacDictationTranscriber.TranscriberError.failed("Dictation already finished")
+        }
+        defer { endHoldOnce() }
+        if snapshot.wasCancelled || Task.isCancelled {
+            throw CancellationError()
+        }
+        let text = try await WhisperUtteranceDecoder.decode(
+            samples: snapshot.samples,
+            configuration: configuration,
+            decode: decode
+        )
+        let cancelled = state.withLockUnchecked { $0.cancelled }
+        if cancelled || Task.isCancelled {
+            throw CancellationError()
+        }
+        return MacDictationTranscription(
+            rawText: text.trimmingCharacters(in: .whitespacesAndNewlines),
+            engineID: engineID,
+            model: variant,
+            audioDurationMs: Int((Double(snapshot.samples.count) / 16.0).rounded()),
+            finishMs: MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
+        )
+    }
+
+    func cancel() {
+        state.withLockUnchecked { state in
+            state.cancelled = true
+            state.closed = true
+            state.samples.removeAll(keepingCapacity: false)
+        }
+        endHoldOnce()
+    }
+
+    private func endHoldOnce() {
+        let first = state.withLockUnchecked { state -> Bool in
+            defer { state.ended = true }
+            return !state.ended
+        }
+        if first { onEnd?() }
     }
 }
 #endif

@@ -106,6 +106,11 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
     #endif
 
     var onClipFinalized: ((CapturedClip) async throws -> Void)?
+    #if os(iOS)
+    /// Opt-in iOS 26+ high-quality Bluetooth recording (AirPods / compatible headsets) with HFP fallback.
+    /// Strictly OFF by default so normal native recording behavior is unchanged.
+    var prefersHighQualityBluetoothRecording = false
+    #endif
     #if os(macOS)
     /// Optional read-only 16 kHz mono Float32 PCM observer for opt-in live transcription while
     /// recording on Mac. When set, capture uses `.avAudioEngineADTS` first (still writing the exact
@@ -362,17 +367,35 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
     private func activateAudioSessionForRecording() throws {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(
-            .playAndRecord,
-            mode: .default,
-            options: [.defaultToSpeaker, .allowBluetoothHFP]
-        )
+        let hqRequested = prefersHighQualityBluetoothRecording
+        if hqRequested, #available(iOS 26.0, *) {
+            do {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .default,
+                    options: [.defaultToSpeaker, .bluetoothHighQualityRecording, .allowBluetoothHFP]
+                )
+            } catch {
+                log.warning("iOS HQ Bluetooth recording option failed, falling back to HFP: \(error.localizedDescription)")
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .default,
+                    options: [.defaultToSpeaker, .allowBluetoothHFP]
+                )
+            }
+            try? session.setPrefersNoInterruptionsFromSystemAlerts(true)
+        } else {
+            try session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.defaultToSpeaker, .allowBluetoothHFP]
+            )
+            if hqRequested {
+                try? session.setPrefersNoInterruptionsFromSystemAlerts(true)
+            }
+        }
         try session.setActive(true)
-        let inputs = session.currentRoute.inputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
-        log.info(
-            "iOS AVAudioSession active: sr=\(Int(session.sampleRate)) ch=\(session.inputNumberOfChannels) "
-                + "inputAvailable=\(session.isInputAvailable) inputs=[\(inputs)]"
-        )
+        logIOSRouteDiagnostics(session: session, tapFormat: nil, hqRequested: hqRequested)
         #elseif os(watchOS)
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.record, mode: .default)
@@ -384,6 +407,36 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
         )
         #endif
     }
+
+    #if os(iOS)
+    private func logIOSRouteDiagnostics(
+        session: AVAudioSession,
+        tapFormat: AVAudioFormat?,
+        hqRequested: Bool
+    ) {
+        let inputPort = session.currentRoute.inputs.first
+        var hqSupported: Bool?
+        var hqEnabled: Bool?
+        if #available(iOS 26.0, *), let btExt = inputPort?.bluetoothMicrophoneExtension {
+            hqSupported = btExt.highQualityRecording.isSupported
+            hqEnabled = btExt.highQualityRecording.isEnabled
+        }
+        let diag = AudioRouteDiagnostics(
+            surface: "iphone-recorder",
+            deviceName: inputPort?.portName,
+            transport: inputPort?.portType.rawValue,
+            hardwareSampleRate: session.sampleRate,
+            tapSampleRate: tapFormat?.sampleRate,
+            tapChannels: tapFormat.map { Int($0.channelCount) } ?? session.inputNumberOfChannels,
+            inputLatencyMs: session.inputLatency * 1_000,
+            ioBufferMs: session.ioBufferDuration * 1_000,
+            btHighQualitySupported: hqSupported,
+            btHighQualityEnabled: hqEnabled,
+            whisperMode: hqRequested
+        )
+        log.info(diag.logLine)
+    }
+    #endif
 
     // MARK: - Private Capture Backends
 
@@ -497,6 +550,13 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
             "AVAudioEngine tap active: input=\(Int(inputFormat.sampleRate)) Hz \(inputFormat.channelCount) ch -> "
                 + "target=\(Int(file.processingFormat.sampleRate)) Hz \(file.processingFormat.channelCount) ch ADTS AAC"
         )
+        #if os(iOS)
+        logIOSRouteDiagnostics(
+            session: AVAudioSession.sharedInstance(),
+            tapFormat: inputFormat,
+            hqRequested: prefersHighQualityBluetoothRecording
+        )
+        #endif
         return AudioCaptureConfiguration.adtsAACFilename
     }
 
@@ -854,7 +914,11 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
     private func deactivateAudioSession() {
         #if !os(macOS)
         do {
-            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            let session = AVAudioSession.sharedInstance()
+            #if os(iOS)
+            try? session.setPrefersNoInterruptionsFromSystemAlerts(false)
+            #endif
+            try session.setActive(false, options: .notifyOthersOnDeactivation)
         } catch {
             log.warning("Could not deactivate audio session: \(error.localizedDescription)")
         }

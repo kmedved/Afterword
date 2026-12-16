@@ -64,7 +64,7 @@ struct MacDictationPreferencesTests {
             "historyRetentionDays", "pasteLastShortcutEnabled", "showsHUD", "vocabulary",
             "pinnedProjectPaths", "vocabularyBoostingEnabled",
             "cleanupTier", "cloudCleanup", "customModes", "activeCustomModeID",
-            "deniedCloudBundleIDs", "editModeEnabled",
+            "deniedCloudBundleIDs", "editModeEnabled", "whisperMode",
         ]
         #expect(Set(object.keys) == expected)
         #expect(object["hotkey"] as? String == "rightOption")

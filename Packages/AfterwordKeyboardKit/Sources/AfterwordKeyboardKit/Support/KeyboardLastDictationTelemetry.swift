@@ -32,6 +32,10 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
     public var retried: Bool?
     /// PCM chunks the capture lost (0 for a complete one).
     public var droppedChunks: Int?
+    /// Active microphone/port label (e.g. "AirPods Pro", "iPhone Microphone"), when known.
+    public var microphoneName: String?
+    /// True when recorded with opt-in Whisper Mode enabled.
+    public var whisperMode: Bool?
     public var at: TimeInterval
 
     public init(
@@ -44,6 +48,8 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
         result: Result? = nil,
         retried: Bool? = nil,
         droppedChunks: Int? = nil,
+        microphoneName: String? = nil,
+        whisperMode: Bool? = nil,
         at: TimeInterval = Date().timeIntervalSince1970
     ) {
         self.engineID = engineID
@@ -55,12 +61,20 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
         self.result = result
         self.retried = retried
         self.droppedChunks = droppedChunks
+        self.microphoneName = AudioRouteDiagnostics.sanitize(microphoneName)
+        self.whisperMode = whisperMode
         self.at = at
     }
 
-    /// One line: "Cohere Nano · 280 ms", "Apple Speech · recording exceeded 35 s".
+    /// One line: "Cohere Nano · 280 ms", "Cohere Nano · AirPods Pro · 340 ms", "Apple Speech · recording exceeded 35 s".
     public var summary: String {
         var parts = [engineLabel]
+        if let microphoneName, !microphoneName.isEmpty {
+            parts.append(microphoneName)
+        }
+        if whisperMode == true {
+            parts.append("Whisper")
+        }
         if let fallbackReason {
             parts.append(Self.describe(fallback: fallbackReason, selected: selectedEngineLabel))
         }

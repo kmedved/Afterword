@@ -580,7 +580,7 @@ struct LastDictationTelemetryTests {
         let json = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         #expect(Set(json.keys).isSubset(of: [
             "engineID", "engineLabel", "selectedEngineLabel", "fallbackReason", "stopToFieldMs",
-            "audioSeconds", "result", "retried", "droppedChunks", "at",
+            "audioSeconds", "result", "retried", "droppedChunks", "microphoneName", "whisperMode", "at",
         ]))
         let permissions = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
         #expect(permissions == 0o600)
@@ -605,6 +605,10 @@ struct LastDictationTelemetryTests {
             == "Cohere Nano · 1.3 s · audio incomplete")
         #expect(KeyboardLastDictation(engineID: "cohere-nano", engineLabel: "Cohere Nano", result: .held, retried: true).summary
             == "Cohere Nano · retried")
+        #expect(KeyboardLastDictation(
+            engineID: "cohere-nano", engineLabel: "Cohere Nano", stopToFieldMs: 340,
+            result: .typed, microphoneName: "AirPods Pro", whisperMode: true
+        ).summary == "Cohere Nano · AirPods Pro · Whisper · 340 ms")
     }
 }
 

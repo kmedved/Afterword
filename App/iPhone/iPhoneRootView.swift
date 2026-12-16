@@ -2023,6 +2023,15 @@ private struct PhoneAudioEnhancementSettings: View {
             || transcription?.isDownloadingDiarizer == true
 
         Section("Audio Enhancement & Speakers") {
+            if #available(iOS 26.0, *) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("High-Quality Bluetooth Recording", isOn: $settings.highQualityBluetoothRecording)
+                    Text("Uses full-bandwidth AirPods and compatible Bluetooth headset recording on iOS 26+ (falling back to HFP if unsupported) and suppresses system-alert interruptions while recording.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("Clean Background Noise", isOn: $settings.denoiseBeforeTranscription)
                 Text("Reduces wind, fan, and room noise on a temporary copy before transcribing. Your original recording stays untouched.")

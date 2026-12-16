@@ -64,18 +64,58 @@ public enum KeyboardDictationRoute: Equatable, Sendable {
     ///   - inKeyboardUnavailable: in-keyboard capture failed earlier, or speech assets need the
     ///     containing app to download them.
     ///   - memory: the memory guard's decision for starting a capture now.
+    ///   - whisperMode: when `true`, always routes through the host Warm Session so `AVAudioSession`
+    ///     can enable iOS 26+ `.bluetoothHighQualityRecording` (never WebKit in-keyboard capture).
     public static func resolve(
         hasFullAccess: Bool,
         captureMode: KeyboardCaptureMode,
         supportsInKeyboardCapture: Bool,
         inKeyboardUnavailable: Bool,
         isWarmSessionAvailable: Bool,
-        memory: KeyboardMemoryGuard.Decision
+        memory: KeyboardMemoryGuard.Decision,
+        whisperMode: Bool = false
     ) -> KeyboardDictationRoute {
         guard hasFullAccess else { return .needsFullAccess }
         if isWarmSessionAvailable { return .warmSession }
-        let canDictateInKeyboard = captureMode == .automatic && supportsInKeyboardCapture && !inKeyboardUnavailable
+        let canDictateInKeyboard = captureMode == .automatic && !whisperMode && supportsInKeyboardCapture && !inKeyboardUnavailable
         guard canDictateInKeyboard else { return .openAppForWarmSession }
         return memory.isAllowed ? .inKeyboard : .insufficientMemory
+    }
+}
+
+/// Pure engine-fallback policy for in-keyboard recognition when a local model (`Cohere Nano` or
+/// `Parakeet`) is selected and unavailable or still loading.
+public enum KeyboardWhisperFallbackPolicy {
+    /// Whether in-keyboard recognition should wait up to `loadPatience` for `stillLoading` instead
+    /// of immediately falling back to Apple Speech.
+    ///
+    /// - When `whisperMode == false`: waits only when Apple Speech is NOT installed (existing behavior).
+    /// - When `whisperMode == true`: always waits up to `loadPatience` when Cohere Nano or Parakeet
+    ///   is selected, so an installed local model never silently falls back to Apple Speech.
+    public static func shouldWaitForModelLoad(
+        selectedEngine: WarmSessionEngine,
+        appleSpeechInstalled: Bool,
+        whisperMode: Bool
+    ) -> Bool {
+        guard selectedEngine == .cohereNano || selectedEngine == .parakeet else { return false }
+        if whisperMode { return true }
+        return !appleSpeechInstalled
+    }
+
+    /// Whether falling back to Apple Speech is allowed after the chosen local model (`Cohere Nano`
+    /// or `Parakeet`) returned unavailable.
+    ///
+    /// - When `whisperMode == false`: allowed (existing behavior).
+    /// - When `whisperMode == true`: prohibited whenever the chosen local model is installed
+    ///   (prevents silent Apple Speech fallback on whispered speech).
+    public static func allowsAppleSpeechFallback(
+        selectedEngine: WarmSessionEngine,
+        chosenModelInstalled: Bool,
+        whisperMode: Bool
+    ) -> Bool {
+        guard whisperMode, selectedEngine == .cohereNano || selectedEngine == .parakeet else {
+            return true
+        }
+        return !chosenModelInstalled
     }
 }
