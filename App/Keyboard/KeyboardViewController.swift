@@ -341,7 +341,9 @@ final class KeyboardViewController: UIInputViewController {
         #if AFTERWORD_BENCH
         guard !KeyboardBench.isActive else { return }
         #endif
-        guard isShown, #available(iOS 26.0, *), hasFullAccess, allowsInKeyboardCapture else { return }
+        let hasPendingRecovery = preferences.captureMode == .automatic && bridge?.pendingRecording != nil
+        guard isShown, #available(iOS 26.0, *), hasFullAccess,
+              allowsInKeyboardCapture || hasPendingRecovery else { return }
         switch preferences.warmEngine {
         case .parakeet: KeyboardCohereNano.shared.releaseIfUnused()
         case .cohereNano: KeyboardParakeet.shared.releaseIfUnused()
@@ -403,8 +405,10 @@ final class KeyboardViewController: UIInputViewController {
     /// when that's safe, or is offered as Paste dictation, even if this controller is gone by
     /// then. The strip's Retry calls it too.
     private func retryPendingRecording(checks: Int = 0) {
+        // Keep recovery of an earlier in-keyboard recording independent of Whisper Mode so enabling
+        // Whisper Mode never strands an already-captured WAV until its 24 h expiry.
         guard #available(iOS 26.0, *), isShown, hasFullAccess, localDictation?.isActive != true,
-              allowsInKeyboardCapture, let bridge, bridge.pendingRecording != nil else {
+              preferences.captureMode == .automatic, let bridge, bridge.pendingRecording != nil else {
             savedRetryScheduled = false
             return
         }
@@ -1034,7 +1038,7 @@ final class KeyboardViewController: UIInputViewController {
     /// The strip's saved-recording notice: Retry while a recording is kept to try again.
     private func syncSavedRecording(bridge: KeyboardBridge) {
         var saved: KeyboardSavedRecording?
-        if #available(iOS 26.0, *), allowsInKeyboardCapture, localDictation?.isActive != true {
+        if #available(iOS 26.0, *), preferences.captureMode == .automatic, localDictation?.isActive != true {
             saved = KeyboardPendingRecordingStore.savedRecording(bridge: bridge)
             if savedRetryScheduled { saved?.isRetrying = true }
         }

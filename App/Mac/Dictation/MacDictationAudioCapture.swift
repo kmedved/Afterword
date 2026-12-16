@@ -334,8 +334,10 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     /// only streams begun before this call.
     func finish(tailMs: Int, bypassAdaptiveTail: Bool = false) async -> MacDictationCaptureSummary {
         let releaseHostTime = mach_absolute_time()
+        let clampedTailMs = min(max(tailMs, 0), 2_000)
         // The cap counts from release.
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(min(max(tailMs, 0), 2_000)))
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(clampedTailMs))
+        let tailEndHostTime = releaseHostTime &+ AVAudioTime.hostTime(forSeconds: Double(clampedTailMs) / 1_000.0)
         let finishToken = stream.withLockUnchecked { $0.beginToken }
         // A `begin` still queued behind CoreAudio work runs first, so its audio gets its tail.
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -357,6 +359,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             await recordTail(
                 token: tailToken,
                 releaseHostTime: releaseHostTime,
+                tailEndHostTime: tailEndHostTime,
                 deadline: deadline,
                 bypassAdaptiveTail: bypassAdaptiveTail
             )
@@ -452,6 +455,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     private func recordTail(
         token: Int,
         releaseHostTime: UInt64,
+        tailEndHostTime: UInt64,
         deadline: ContinuousClock.Instant,
         bypassAdaptiveTail: Bool
     ) async {
@@ -486,8 +490,9 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         }
         guard keepRecording else { return }
         // 2. Normal mode: record until ~120 ms of quiet or the cap.
-        //    Whisper Mode (`bypassAdaptiveTail`): ignore -52 dBFS quiet frames and record the full
-        //    bounded `tailPaddingMs` cap so trailing quiet syllables are never cut off early.
+        //    Whisper Mode (`bypassAdaptiveTail`): ignore -52 dBFS quiet frames, record through the
+        //    full bounded `tailPaddingMs` cap, then drain up to `maxReleaseDrain` so the final tap
+        //    buffer covering `tailEndHostTime` is never clipped.
         while ContinuousClock.now < deadline, !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(5))
             let done = stream.withLockUnchecked { state in
@@ -496,7 +501,18 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                 if bypassAdaptiveTail { return stopped }
                 return stopped || state.samplesSinceSpeech >= Self.quietToEndTailSamples
             }
-            if done { break }
+            if done { return }
+        }
+        if bypassAdaptiveTail, !Task.isCancelled {
+            let tailDrainDeadline = ContinuousClock.now.advanced(by: maxReleaseDrain)
+            while ContinuousClock.now < tailDrainDeadline, !Task.isCancelled {
+                let drained = stream.withLockUnchecked { state in
+                    !state.streaming || state.streamToken != token || state.muted || state.hitLimit
+                        || state.tailCutToken >= token || state.capturedThroughHostTime >= tailEndHostTime
+                }
+                if drained { break }
+                try? await Task.sleep(for: .milliseconds(2))
+            }
         }
     }
 

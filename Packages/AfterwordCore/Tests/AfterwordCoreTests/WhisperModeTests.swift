@@ -40,6 +40,19 @@ struct WhisperModeTests {
         let longName = String(repeating: "A", count: 120)
         #expect(AudioRouteDiagnostics.sanitize(longName)?.count == AudioRouteDiagnostics.maxLabelLength)
         #expect(AudioRouteDiagnostics.sanitize("   \n\t  ") == nil)
+
+        // Unknown hardware sample rate must stay unknown instead of duplicating tapSampleRate.
+        let webDiag = AudioRouteDiagnostics(
+            surface: "keyboard-webkit",
+            deviceName: nil,
+            transport: "webkit",
+            hardwareSampleRate: nil,
+            tapSampleRate: 48_000,
+            tapChannels: 1,
+            inputLatencyMs: 5.0
+        )
+        #expect(webDiag.logLine.contains("hwSR=unknown"))
+        #expect(webDiag.logLine.contains("tapSR=48000"))
     }
 
     // MARK: - Stage 1 Mac PTT: Preferences, BT Mic Override, Cleanup & Tail
@@ -212,6 +225,11 @@ struct WhisperModeTests {
         }
         #expect(callIndex.withLock { $0 } == 2)
         #expect(stitched == "I whispered this long sentence right across the chunk boundary cleanly")
+
+        // Short repeated words ("go" / "go") across a chunk seam must NOT collapse into one.
+        #expect(WhisperUtteranceDecoder.stitchOverlappingChunks(["ready set go", "go now"]) == "ready set go go now")
+        // CJK no-whitespace chunks deduplicate >= 3 overlapping boundary characters cleanly.
+        #expect(WhisperUtteranceDecoder.stitchOverlappingChunks(["今天天气真的很好", "真的很好我们出去走走"]) == "今天天气真的很好我们出去走走")
     }
 
     // MARK: - Stage 1 iPhone: KeyboardPreferences, Warm Session Routing, silencePeak & Fallback Guard

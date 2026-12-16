@@ -223,6 +223,9 @@ final class TranscriptionCoordinator: ObservableObject {
         self.log = log
         self.onTranscriptSaved = onTranscriptSaved
         self.onQueueChanged = onQueueChanged
+        // Seed installed Parakeet variants synchronously from disk so cold-launch keyboard warm
+        // session handoffs never falsely reject an installed model before async startup completes.
+        self.installedParakeetVariants = self.parakeetStore.installedVariantsForDictation()
 
         #if os(iOS)
         NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)

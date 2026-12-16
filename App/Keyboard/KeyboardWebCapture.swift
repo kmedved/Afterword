@@ -207,7 +207,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
             let label = AudioRouteDiagnostics.sanitize(body["label"] as? String)
             let route = RouteInfo(
                 deviceName: label,
-                hardwareSampleRate: trackRate ?? tapRate,
+                hardwareSampleRate: trackRate,
                 tapSampleRate: tapRate,
                 latencyMs: latencyMs
             )
@@ -399,14 +399,15 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         const trackSettings = (activeTrack && activeTrack.getSettings) ? activeTrack.getSettings() : {};
         const trackLabel = (activeTrack && activeTrack.label) ? String(activeTrack.label) : "";
         const trackRate = typeof trackSettings.sampleRate === "number" ? trackSettings.sampleRate : 0;
-        const latencySec = (typeof ctx.baseLatency === "number" ? ctx.baseLatency : 0)
-          + (typeof ctx.outputLatency === "number" ? ctx.outputLatency : 0);
+        const inputLatencySec = typeof trackSettings.latency === "number" && trackSettings.latency >= 0
+          ? trackSettings.latency
+          : (typeof ctx.baseLatency === "number" && ctx.baseLatency >= 0 ? ctx.baseLatency : -1);
         post({
           type: "started",
           rate: ctx.sampleRate,
           label: trackLabel,
           trackRate,
-          latencyMs: latencySec > 0 ? latencySec * 1000 : -1
+          latencyMs: inputLatencySec >= 0 ? inputLatencySec * 1000 : -1
         });
       } catch (error) {
         if (stale()) return release(s, c);

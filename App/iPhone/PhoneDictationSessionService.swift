@@ -278,7 +278,9 @@ final class PhoneDictationSessionService: ObservableObject {
     /// Ends the warm session; a dictation under way is cancelled.
     func stopWarmSession(reason: String, deactivateAudioSession: Bool = true) {
         guard engine != nil || state != .offline || activeJob != nil else { return }
-        cancelActiveJob()
+        // When yielding the AVAudioSession to library recording/playback (`deactivateAudioSession == false`),
+        // never queue an async alert-preference reset that could race the incoming owner's configuration.
+        cancelActiveJob(resetAlertPreference: deactivateAudioSession)
         closeSession(deactivateAudioSession: deactivateAudioSession)
         state = .offline
         publishSnapshot(signal: true)
@@ -650,8 +652,6 @@ final class PhoneDictationSessionService: ObservableObject {
         openedWithWhisperMode = false
         if deactivateAudioSession {
             deactivateAudioSessionIfUnused()
-        } else {
-            setPrefersNoSystemAlertInterruptions(false)
         }
     }
 
@@ -704,10 +704,14 @@ final class PhoneDictationSessionService: ObservableObject {
                 fail("Afterword is recording", jobID: command.jobID)
                 return
             }
+            if engine != nil, preferences.whisperMode != openedWithWhisperMode {
+                // Reconfigure AVAudioSession category options if Whisper Mode changed while warm.
+                closeEngine(deactivateAudioSession: true)
+            }
             if engine != nil {
                 guard await speechModelReady(jobID: command.jobID) else { return }
             } else {
-                guard await startWarmSession(keepWarm: false, jobID: command.jobID) else { return }
+                guard await startWarmSession(keepWarm: preferences.warmDuration.seconds != nil, jobID: command.jobID) else { return }
             }
             begin(jobID: command.jobID, style: command.style, document: command.document, blocksCleanup: command.blocksCleanup)
         case .stop:
@@ -922,7 +926,7 @@ final class PhoneDictationSessionService: ObservableObject {
                     whisperMode: job.whisperMode,
                     audioSeconds: captured.duration,
                     stopToFieldMs: stopToFieldMs,
-                    result: .typed
+                    result: .held
                 )
                 self.state = self.engine != nil ? .ready : .offline
                 // Names the finished job, so the keyboard ties the result to its own dictation.
@@ -986,14 +990,20 @@ final class PhoneDictationSessionService: ObservableObject {
         )
     }
 
-    /// Keep Warm Off: the session served its one dictation and closes.
+    /// Keep Warm Off (or Whisper Mode toggled mid-dictation): close the idle session so the next
+    /// dictation re-opens with the updated `AVAudioSession` configuration.
     private func closeIfNotKeptWarm() {
-        guard preferences.warmDuration.seconds == nil, activeJob == nil else { return }
+        guard activeJob == nil else { return }
+        if engine != nil, preferences.whisperMode != openedWithWhisperMode {
+            stopWarmSession(reason: "whisper mode changed")
+            return
+        }
+        guard preferences.warmDuration.seconds == nil else { return }
         stopWarmSession(reason: "warm duration off")
     }
 
-    private func cancelActiveJob() {
-        if activeJob?.whisperMode == true {
+    private func cancelActiveJob(resetAlertPreference: Bool = true) {
+        if resetAlertPreference, activeJob?.whisperMode == true {
             setPrefersNoSystemAlertInterruptions(false)
         }
         transcription?.cancel()
@@ -1226,10 +1236,15 @@ final class DictationTapWriter: @unchecked Sendable {
             writeErrors += 1
             return
         }
-        if let channel = buffer.floatChannelData?[0] {
+        if let channels = buffer.floatChannelData {
+            let channelCount = max(1, Int(buffer.format.channelCount))
+            let frameCount = Int(buffer.frameLength)
             var bufferPeak: Float = 0
-            for index in 0..<Int(buffer.frameLength) {
-                bufferPeak = max(bufferPeak, abs(channel[index]))
+            for ch in 0..<channelCount {
+                let samples = channels[ch]
+                for index in 0..<frameCount {
+                    bufferPeak = max(bufferPeak, abs(samples[index]))
+                }
             }
             peak = max(peak, bufferPeak)
             loudest = max(loudest, bufferPeak)

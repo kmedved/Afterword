@@ -130,8 +130,10 @@ public enum WhisperUtteranceDecoder {
         return stitchOverlappingChunks(chunks, maxOverlapWords: configuration.maxOverlapWords)
     }
 
-    /// Joins chunk transcripts from fixed-overlap windows, deduplicating repeated boundary words
-    /// case-insensitively while preserving original casing/punctuation.
+    /// Joins chunk transcripts from fixed-overlap windows, deduplicating repeated boundary phrases
+    /// case-insensitively while preserving original casing/punctuation. Uses multi-word boundary
+    /// matching (or a single non-trivial word >= 5 chars to avoid collapsing short repeated words
+    /// like "go" across a pause) plus a CJK character-overlap fallback when chunks lack whitespace.
     public static func stitchOverlappingChunks(_ chunks: [String], maxOverlapWords: Int = 8) -> String {
         let nonEmpty = chunks
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -139,18 +141,31 @@ public enum WhisperUtteranceDecoder {
         guard let first = nonEmpty.first else { return "" }
         if nonEmpty.count == 1 { return first }
 
-        var accWords = first.split(whereSeparator: \.isWhitespace).map(String.init)
+        var result = first
         for next in nonEmpty.dropFirst() {
+            let accWords = result.split(whereSeparator: \.isWhitespace).map(String.init)
             let nextWords = next.split(whereSeparator: \.isWhitespace).map(String.init)
             guard !nextWords.isEmpty else { continue }
+
+            // CJK / no-whitespace fallback: deduplicate >= 3 overlapping boundary characters.
+            if accWords.count == 1 || nextWords.count == 1,
+               containsCJK(result) && containsCJK(next) {
+                let overlapChars = matchingBoundaryCharCount(suffixOf: result, prefixOf: next, minChars: 3, maxChars: 16)
+                result += String(next.dropFirst(overlapChars))
+                continue
+            }
+
             let overlap = matchingBoundaryWordCount(
                 suffixOf: accWords,
                 prefixOf: nextWords,
                 maxWords: maxOverlapWords
             )
-            accWords.append(contentsOf: nextWords.dropFirst(overlap))
+            let remainder = nextWords.dropFirst(overlap)
+            if !remainder.isEmpty {
+                result += " " + remainder.joined(separator: " ")
+            }
         }
-        return accWords.joined(separator: " ")
+        return result
     }
 
     private static func matchingBoundaryWordCount(
@@ -165,11 +180,44 @@ public enum WhisperUtteranceDecoder {
         for span in stride(from: limit, through: 1, by: -1) {
             let leftSlice = Array(leftNorm.suffix(span))
             let rightSlice = Array(rightNorm.prefix(span))
-            if !leftSlice.contains(""), leftSlice == rightSlice {
+            guard !leftSlice.contains(""), leftSlice == rightSlice else { continue }
+            // Avoid collapsing two genuinely separate short words (e.g. "go" ... "go") at a seam;
+            // require either >= 2 matching words or a single distinctive word (>= 5 characters).
+            if span == 1, leftSlice[0].count < 5 {
+                continue
+            }
+            return span
+        }
+        return 0
+    }
+
+    private static func matchingBoundaryCharCount(
+        suffixOf left: String,
+        prefixOf right: String,
+        minChars: Int,
+        maxChars: Int
+    ) -> Int {
+        let leftChars = Array(left)
+        let rightChars = Array(right)
+        let limit = min(maxChars, leftChars.count, rightChars.count)
+        guard limit >= minChars else { return 0 }
+        for span in stride(from: limit, through: minChars, by: -1) {
+            if Array(leftChars.suffix(span)) == Array(rightChars.prefix(span)) {
                 return span
             }
         }
         return 0
+    }
+
+    private static func containsCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            switch scalar.value {
+            case 0x3040...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0xAC00...0xD7AF:
+                true
+            default:
+                false
+            }
+        }
     }
 
     private static func normalizedWord(_ token: String) -> String {
