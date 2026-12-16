@@ -390,9 +390,7 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
                 mode: .default,
                 options: [.defaultToSpeaker, .allowBluetoothHFP]
             )
-            if hqRequested {
-                try? session.setPrefersNoInterruptionsFromSystemAlerts(true)
-            }
+            try? session.setPrefersNoInterruptionsFromSystemAlerts(hqRequested)
         }
         try session.setActive(true)
         logIOSRouteDiagnostics(session: session, tapFormat: nil, hqRequested: hqRequested)
