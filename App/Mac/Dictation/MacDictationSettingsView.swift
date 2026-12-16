@@ -324,6 +324,20 @@ struct MacDictationSettingsView: View {
                         .help("Load the dictation engine again")
                 }
             }
+            LabeledContent("Active Microphone") {
+                HStack(spacing: 6) {
+                    Text(controller.activeMicrophoneName ?? "System Default")
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if controller.activeMicrophoneIsBluetooth {
+                        MacPill(text: "Bluetooth", symbol: "wave.3.right", tint: .blue)
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Whisper Mode", isOn: $controller.preferences.whisperMode)
+                caption("For very quiet or whispered speech (e.g. close-talk earbuds or AirPods). Bypasses speech-energy gates, records the full release tail, allows Bluetooth headset microphones, and keeps cleanup conservative.")
+            }
             Button("Compare models\u{2026}") {
                 MacSettingsNavigation.shared.requestedFrontierJob = .pushToTalk
                 MacSettingsNavigation.shared.requestedTab = .transcription
@@ -1211,7 +1225,10 @@ struct MacDictationSettingsView: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle("Use Built-in Mic with Bluetooth Headphones", isOn: $controller.preferences.preferBuiltInMicWithBluetooth)
-                    caption("Keeps AirPods and Bluetooth headphones in high-quality audio mode while dictating.")
+                        .disabled(preferences.whisperMode)
+                    caption(preferences.whisperMode
+                        ? "Overridden while Whisper Mode is on so Bluetooth headset microphones can capture quiet speech."
+                        : "Keeps AirPods and Bluetooth headphones in high-quality audio mode while dictating.")
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     LabeledContent("Tail After Release") {

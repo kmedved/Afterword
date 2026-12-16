@@ -380,6 +380,7 @@ enum MacDictationCleanupFactory {
         // available. Never with Edit Mode off (the default: a selection is replaced literally), and
         // never for a terminal-style profile, where a highlighted selection is scrollback.
         let editModeApplies = hasSelectionForEdit
+            && !preferences.whisperMode
             && MacDictationController.allowsEditMode(preferences, bundleID: targetBundleID, isSecure: isSecure)
         if tier == .rulesOnly || tier == .localTagger, editModeApplies,
            FoundationModelsCleanupStage.availabilityDescription().available {

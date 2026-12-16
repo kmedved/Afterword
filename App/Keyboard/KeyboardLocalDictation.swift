@@ -136,6 +136,8 @@ final class KeyboardLocalDictation {
     private var checkpointRecord: KeyboardPendingRecording?
     /// The capture's sample rate, once the page has started.
     private var captureSampleRate: Double?
+    /// Active microphone label reported by WebKit `MediaStreamTrack.label`, when exposed.
+    private var captureDeviceName: String?
     private var livePreview = KeyboardLivePreview()
     /// The live preview's recognizer (`KeyboardLiveSpeechPreview`, iOS 26+).
     private var liveSpeech: AnyObject?
@@ -190,6 +192,7 @@ final class KeyboardLocalDictation {
         capturePeak = 0
         checkpointRecord = nil
         captureSampleRate = nil
+        captureDeviceName = nil
         transcription?.cancel()
         transcription = nil
         let capture = self.capture ?? makeCapture(in: hostView)
@@ -348,8 +351,19 @@ final class KeyboardLocalDictation {
                 "result": capability.isUnavailable ? "unavailable" : "available",
             ]))
             onCaptureAvailabilityChange?()
-        case .started(let sampleRate):
+        case .started(let sampleRate, let route):
             guard phase == .arming || phase == .starting || phase == .recording else { return }
+            captureDeviceName = route.deviceName
+            KeyboardDiagnostics.log.info(AudioRouteDiagnostics(
+                surface: "keyboard-webkit",
+                deviceName: route.deviceName,
+                transport: "webkit",
+                hardwareSampleRate: route.hardwareSampleRate,
+                tapSampleRate: route.tapSampleRate,
+                tapChannels: 1,
+                inputLatencyMs: route.latencyMs,
+                whisperMode: preferences().whisperMode
+            ).logLine)
             if pcm == nil {
                 do {
                     let url = KeyboardCaptureFiles.makeURL()
@@ -726,7 +740,9 @@ final class KeyboardLocalDictation {
                     stopToField: typed ? stoppedAt.map { $0.duration(to: .now) } : nil,
                     audioSeconds: record.seconds,
                     droppedChunks: ledger.droppedChunks,
-                    retried: false
+                    retried: false,
+                    microphoneName: self?.captureDeviceName,
+                    whisperMode: preferences.whisperMode ? true : nil
                 ),
                 bridge: bridge
             )
@@ -817,7 +833,9 @@ final class KeyboardLocalDictation {
             stopToField: Duration?,
             audioSeconds: Double,
             droppedChunks: Int?,
-            retried: Bool
+            retried: Bool,
+            microphoneName: String? = nil,
+            whisperMode: Bool? = nil
         ) -> KeyboardLastDictation {
             let result: KeyboardLastDictation.Result = switch (outcome, settlement) {
             case (.text, .typed): .typed
@@ -835,7 +853,9 @@ final class KeyboardLocalDictation {
                 audioSeconds: audioSeconds,
                 result: result,
                 retried: retried ? true : nil,
-                droppedChunks: droppedChunks
+                droppedChunks: droppedChunks,
+                microphoneName: microphoneName,
+                whisperMode: whisperMode
             )
         }
     }
@@ -924,7 +944,7 @@ final class KeyboardLocalDictation {
             }.value
             formattedCaptured = formatted
             var finalText = formatted
-            let cleanupTier = preferences.hostCleanupTier
+            let cleanupTier = preferences.whisperMode ? .rulesOnly : preferences.hostCleanupTier
             let wantsInKeyboardCleanup = cleanupTier.usesFoundationModels || cleanupTier == .anthropicCloud
                 || cleanupTier == .localTagger
             if !formatted.isEmpty, wantsInKeyboardCleanup {
@@ -1059,12 +1079,18 @@ final class KeyboardLocalDictation {
             let variant = preferences.parakeetVariant
             let parakeet = KeyboardParakeet.shared
             var result = await parakeet.transcribe(url, audioSeconds: audioSeconds, variant: variant)
-            if case .failure(let unavailable) = result, unavailable.reason == KeyboardParakeet.Unavailable.stillLoading,
-               await !KeyboardSpeechEngine.isInstalledNow() {
-                let waitStarted = ContinuousClock.now
-                let ready = try await parakeet.waitForLoad(of: variant, timeout: loadPatience)
-                trace.waited = waitStarted.duration(to: .now)
-                if ready { result = await parakeet.transcribe(url, audioSeconds: audioSeconds, variant: variant) }
+            if case .failure(let unavailable) = result, unavailable.reason == KeyboardParakeet.Unavailable.stillLoading {
+                let appleInstalled = await KeyboardSpeechEngine.isInstalledNow()
+                if KeyboardWhisperFallbackPolicy.shouldWaitForModelLoad(
+                    selectedEngine: .parakeet,
+                    appleSpeechInstalled: appleInstalled,
+                    whisperMode: preferences.whisperMode
+                ) {
+                    let waitStarted = ContinuousClock.now
+                    let ready = try await parakeet.waitForLoad(of: variant, timeout: loadPatience)
+                    trace.waited = waitStarted.duration(to: .now)
+                    if ready { result = await parakeet.transcribe(url, audioSeconds: audioSeconds, variant: variant) }
+                }
             }
             switch result {
             case .success(let transcript):
@@ -1072,17 +1098,31 @@ final class KeyboardLocalDictation {
                 return transcript.text
             case .failure(let unavailable):
                 trace.fallback = unavailable.reason
+                let chosenInstalled = parakeet.isInstalled(variant)
+                if !KeyboardWhisperFallbackPolicy.allowsAppleSpeechFallback(
+                    selectedEngine: .parakeet,
+                    chosenModelInstalled: chosenInstalled,
+                    whisperMode: preferences.whisperMode
+                ) {
+                    throw unavailable
+                }
             }
         case .cohereNano:
             let nano = KeyboardCohereNano.shared
             let verbatim = style == .verbatim
             var result = await nano.transcribe(url, audioSeconds: audioSeconds, verbatim: verbatim)
-            if case .failure(let unavailable) = result, unavailable.reason == KeyboardCohereNano.Unavailable.stillLoading,
-               await !KeyboardSpeechEngine.isInstalledNow() {
-                let waitStarted = ContinuousClock.now
-                let ready = try await nano.waitForLoad(timeout: loadPatience)
-                trace.waited = waitStarted.duration(to: .now)
-                if ready { result = await nano.transcribe(url, audioSeconds: audioSeconds, verbatim: verbatim) }
+            if case .failure(let unavailable) = result, unavailable.reason == KeyboardCohereNano.Unavailable.stillLoading {
+                let appleInstalled = await KeyboardSpeechEngine.isInstalledNow()
+                if KeyboardWhisperFallbackPolicy.shouldWaitForModelLoad(
+                    selectedEngine: .cohereNano,
+                    appleSpeechInstalled: appleInstalled,
+                    whisperMode: preferences.whisperMode
+                ) {
+                    let waitStarted = ContinuousClock.now
+                    let ready = try await nano.waitForLoad(timeout: loadPatience)
+                    trace.waited = waitStarted.duration(to: .now)
+                    if ready { result = await nano.transcribe(url, audioSeconds: audioSeconds, verbatim: verbatim) }
+                }
             }
             switch result {
             case .success(let transcript):
@@ -1090,6 +1130,14 @@ final class KeyboardLocalDictation {
                 return transcript.text
             case .failure(let unavailable):
                 trace.fallback = unavailable.reason
+                let chosenInstalled = nano.canTake()
+                if !KeyboardWhisperFallbackPolicy.allowsAppleSpeechFallback(
+                    selectedEngine: .cohereNano,
+                    chosenModelInstalled: chosenInstalled,
+                    whisperMode: preferences.whisperMode
+                ) {
+                    throw unavailable
+                }
             }
         case .appleSpeech:
             break

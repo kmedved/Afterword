@@ -170,6 +170,15 @@ final class AfterwordStore: ObservableObject {
             guard let self else { return }
             try await self.handleFinalizedCapture(clip)
         }
+        #if os(iOS)
+        capture.prefersHighQualityBluetoothRecording = settings.highQualityBluetoothRecording
+        settings.$highQualityBluetoothRecording
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                self?.capture.prefersHighQualityBluetoothRecording = enabled
+            }
+            .store(in: &cancellables)
+        #endif
         capture.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)

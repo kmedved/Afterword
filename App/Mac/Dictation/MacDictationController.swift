@@ -110,6 +110,10 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var configuredCloudProviders: Set<DictationCloudProvider> = []
     @Published private(set) var foundationModelsStatus: String = "Checking…"
     @Published private(set) var diagnosticSummary = MacDictationDiagnosticCapture.Summary.empty
+    /// Active microphone reported by `MacDictationAudioCapture` (e.g. "AirPods Pro", "MacBook Pro Microphone").
+    @Published private(set) var activeMicrophoneName: String?
+    /// True when the active dictation microphone uses a Bluetooth transport.
+    @Published private(set) var activeMicrophoneIsBluetooth = false
 
     var hasSelectedCloudAPIKey: Bool {
         configuredCloudProviders.contains(preferences.cloudCleanup.model.provider)
@@ -293,6 +297,7 @@ final class MacDictationController: ObservableObject {
         preferences: MacDictationPreferences,
         configuredProviders: Set<DictationCloudProvider>
     ) -> Bool {
+        if preferences.whisperMode { return false }
         let tier = preferences.effectiveCleanupTier
         if tier.usesCloud { return true }
         return tier == .automatic
@@ -500,6 +505,10 @@ final class MacDictationController: ObservableObject {
         audio.onLimitReached = { [weak self] in
             self?.handleLimitReached()
         }
+        audio.onDeviceChange = { [weak self] name, isBluetooth in
+            self?.activeMicrophoneName = name
+            self?.activeMicrophoneIsBluetooth = isBluetooth
+        }
     }
 
     private func applyEnabledState() {
@@ -523,8 +532,10 @@ final class MacDictationController: ObservableObject {
         reloadPersistedState()
         refreshPermissions()
         audio.setKeepWarm(preferences.keepMicrophoneWarm)
-        audio.setPreferBuiltInMicWithBluetooth(preferences.preferBuiltInMicWithBluetooth)
+        audio.setWhisperMode(preferences.whisperMode)
+        audio.setPreferBuiltInMicWithBluetooth(preferences.effectivePreferBuiltInMicWithBluetooth)
         audio.prepare()
+        audio.refreshActiveDeviceInfo()
         updatePasteLastShortcut()
         startHotkeyIfPossible()
         warmEngine()
@@ -637,6 +648,7 @@ final class MacDictationController: ObservableObject {
     // MARK: - Permissions and the hotkey
 
     func refreshPermissions() {
+        audio.refreshActiveDeviceInfo()
         let state = PermissionState(
             accessibility: MacDictationPermissions.isAccessibilityTrusted,
             microphone: MacDictationAudioCapture.authorizationStatus,
@@ -1292,7 +1304,8 @@ final class MacDictationController: ObservableObject {
             locale: dictation.preferences.locale,
             contextualStrings: dictation.preferences.vocabulary.recognitionHints,
             boostingTerms: dictation.preferences.vocabulary.boostingTerms(projectSymbols: projectSymbols),
-            vocabularyBoostingEnabled: dictation.preferences.vocabularyBoostingEnabled
+            vocabularyBoostingEnabled: dictation.preferences.vocabularyBoostingEnabled,
+            whisperMode: dictation.preferences.whisperMode
         )
         dictation.session = Task { @MainActor [weak self] in
             do {
@@ -1479,13 +1492,19 @@ final class MacDictationController: ObservableObject {
         finishingCount += 1
 
         let audio = audio
-        let tailMs = dictation.preferences.effectiveTailPaddingMs
+        let tailPlan = MacWhisperTailPolicy.plan(
+            tailPaddingMs: dictation.preferences.tailPaddingMs,
+            whisperMode: dictation.preferences.whisperMode
+        )
         let previousAudio = audioChain
         let captureDone = Task { @MainActor () -> MacDictationCaptureSummary? in
             await previousAudio?.value
             // The microphone never started: nothing to finish.
             if await dictation.audioStarted?.value != nil { return nil }
-            let summary = await audio.finish(tailMs: tailMs)
+            let summary = await audio.finish(
+                tailMs: tailPlan.tailCapMs,
+                bypassAdaptiveTail: tailPlan.bypassAdaptiveSpeechCutoff
+            )
             dictation.timings.captureEnd = ProcessInfo.processInfo.systemUptime
             return summary
         }
@@ -2192,8 +2211,17 @@ final class MacDictationController: ObservableObject {
         if lockDescriptor >= 0, preferences.keepMicrophoneWarm != oldValue.keepMicrophoneWarm {
             audio.setKeepWarm(preferences.keepMicrophoneWarm)
         }
-        if lockDescriptor >= 0, preferences.preferBuiltInMicWithBluetooth != oldValue.preferBuiltInMicWithBluetooth {
-            audio.setPreferBuiltInMicWithBluetooth(preferences.preferBuiltInMicWithBluetooth)
+        if preferences.whisperMode != oldValue.whisperMode {
+            isCloudCleanupActive = Self.cloudCleanupCanRun(
+                preferences: preferences,
+                configuredProviders: configuredCloudProviders
+            )
+        }
+        if lockDescriptor >= 0,
+           preferences.preferBuiltInMicWithBluetooth != oldValue.preferBuiltInMicWithBluetooth
+            || preferences.whisperMode != oldValue.whisperMode {
+            audio.setWhisperMode(preferences.whisperMode)
+            audio.setPreferBuiltInMicWithBluetooth(preferences.effectivePreferBuiltInMicWithBluetooth)
         }
         if preferences.pasteLastShortcutEnabled != oldValue.pasteLastShortcutEnabled {
             updatePasteLastShortcut()
