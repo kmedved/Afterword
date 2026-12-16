@@ -40,6 +40,10 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         self.log = log
     }
 
+    var isRunning: Bool {
+        server?.isRunning ?? false
+    }
+
     func start() {
         guard server == nil else { return }
         let log = self.log
@@ -122,9 +126,9 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         }
 
         var sessionPrefs = snapshot.preferences
-        if let requestedLocale = request.locale, !requestedLocale.isEmpty {
-            sessionPrefs.localeIdentifier = requestedLocale
-        }
+        // Contract v1: `locale: null` requests automatic language detection (empty identifier),
+        // rather than inheriting a forced Mac dictation locale.
+        sessionPrefs.localeIdentifier = request.locale?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !request.hints.isEmpty {
             // Merge per-request hints ahead of persisted terms without mutating saved preferences.
             sessionPrefs.vocabulary.terms = request.hints + sessionPrefs.vocabulary.terms
@@ -253,12 +257,33 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
 // MARK: - Per-Session Handle
 
 private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandle, @unchecked Sendable {
+    private struct PendingCommit: Sendable {
+        var text: String
+        var rawText: String
+        var formattedText: String
+        var cleanedText: String
+        var engineID: String
+        var model: String?
+        var selectedEngine: String
+        var style: DictationStyle
+        var cleanupOutcome: DictationCleanupOutcome
+        var cleanupMs: Int
+        var appBundleID: String?
+        var appName: String?
+        var audioDurationMs: Int
+        var timings: DictationStageTimings
+        var samples: [Float]
+        var historyAllowedAtStart: Bool
+        var trainingAllowedAtStart: Bool
+    }
+
     private struct State {
         var cancelled = false
         var finished = false
         var lockToken: SharedSpeechSessionLock.Token?
         var partialsTask: Task<Void, Never>?
         var capturedSamples: [Float] = []
+        var pendingCommit: PendingCommit?
     }
 
     let engine: String
@@ -358,6 +383,7 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
             let wasCancelled = s.cancelled
             s.cancelled = true
             s.capturedSamples.removeAll(keepingCapacity: false)
+            s.pendingCommit = nil
             let token = s.lockToken
             s.lockToken = nil
             let partials = s.partialsTask
@@ -475,38 +501,47 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
             throw CancellationError()
         }
 
-        let capturedSamples = state.withLock { s -> [Float] in
-            let out = s.capturedSamples
-            s.capturedSamples.removeAll(keepingCapacity: false)
-            return out
-        }
-
         let formatEnd = ProcessInfo.processInfo.systemUptime
-        if request.captureHistory, !finalText.isEmpty {
-            var timings = DictationStageTimings()
-            timings.keyUp = asrStart
-            timings.captureEnd = asrStart
-            timings.asrStart = asrStart
-            timings.asrEnd = asrEnd
-            timings.formatEnd = formatEnd
-            timings.insertEnd = formatEnd
-            await controller?.recordIPCDictation(
-                text: finalText,
-                rawText: raw,
-                formattedText: formattedText,
-                cleanedText: cleanedText,
-                engineID: resolvedEngineID,
-                model: transcription.model,
-                selectedEngine: sessionPreferences.engine.rawValue,
-                style: style,
-                cleanupOutcome: cleanupOutcome,
-                cleanupMs: cleanupMs,
-                appBundleID: effectiveBundleID,
-                appName: peerAppName,
-                audioDurationMs: transcription.audioDurationMs,
-                timings: timings,
-                samples: capturedSamples
-            )
+        let staged: Bool = state.withLock { s in
+            guard !s.cancelled else {
+                s.capturedSamples.removeAll(keepingCapacity: false)
+                s.pendingCommit = nil
+                return false
+            }
+            let capturedSamples = s.capturedSamples
+            s.capturedSamples.removeAll(keepingCapacity: false)
+            if request.captureHistory, !finalText.isEmpty {
+                var timings = DictationStageTimings()
+                timings.keyUp = asrStart
+                timings.captureEnd = asrStart
+                timings.asrStart = asrStart
+                timings.asrEnd = asrEnd
+                timings.formatEnd = formatEnd
+                timings.insertEnd = formatEnd
+                s.pendingCommit = PendingCommit(
+                    text: finalText,
+                    rawText: raw,
+                    formattedText: formattedText,
+                    cleanedText: cleanedText,
+                    engineID: resolvedEngineID,
+                    model: transcription.model,
+                    selectedEngine: sessionPreferences.engine.rawValue,
+                    style: style,
+                    cleanupOutcome: cleanupOutcome,
+                    cleanupMs: cleanupMs,
+                    appBundleID: effectiveBundleID,
+                    appName: peerAppName,
+                    audioDurationMs: transcription.audioDurationMs,
+                    timings: timings,
+                    samples: capturedSamples,
+                    historyAllowedAtStart: sessionPreferences.historyEnabled,
+                    trainingAllowedAtStart: bufferTrainingAudio
+                )
+            }
+            return true
+        }
+        guard staged else {
+            throw CancellationError()
         }
 
         log.info(
@@ -524,6 +559,38 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
             audioDurationMs: transcription.audioDurationMs,
             asrMs: transcription.finishMs,
             pipelineMs: pipelineMs
+        )
+    }
+
+    func commitDeliveredResult() async {
+        let pending = state.withLock { s -> PendingCommit? in
+            guard !s.cancelled else {
+                s.pendingCommit = nil
+                return nil
+            }
+            let out = s.pendingCommit
+            s.pendingCommit = nil
+            return out
+        }
+        guard let pending else { return }
+        await controller?.recordIPCDictation(
+            text: pending.text,
+            rawText: pending.rawText,
+            formattedText: pending.formattedText,
+            cleanedText: pending.cleanedText,
+            engineID: pending.engineID,
+            model: pending.model,
+            selectedEngine: pending.selectedEngine,
+            style: pending.style,
+            cleanupOutcome: pending.cleanupOutcome,
+            cleanupMs: pending.cleanupMs,
+            appBundleID: pending.appBundleID,
+            appName: pending.appName,
+            audioDurationMs: pending.audioDurationMs,
+            timings: pending.timings,
+            samples: pending.samples,
+            historyAllowedAtStart: pending.historyAllowedAtStart,
+            trainingAllowedAtStart: pending.trainingAllowedAtStart
         )
     }
 

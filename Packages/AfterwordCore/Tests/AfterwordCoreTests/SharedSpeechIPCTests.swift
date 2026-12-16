@@ -159,18 +159,27 @@ struct SharedSpeechIPCServerTests {
         let blockFinishUntilCancelled: Bool
         let partialText: String?
         let cleanupOutcome: DictationCleanupOutcome
+        let beginDelayGate: (@Sendable () async -> Void)?
+        let finishReleaseGate: (@Sendable () async -> Void)?
+        let onEmitPartialClosure: (@Sendable (@escaping @Sendable (String) -> Void) -> Void)?
         private let state = Mutex(State())
 
         init(
             sessionLock: SharedSpeechSessionLock = SharedSpeechSessionLock(),
             finishStarted: (@Sendable () -> Void)? = nil,
             blockFinishUntilCancelled: Bool = false,
+            beginDelayGate: (@Sendable () async -> Void)? = nil,
+            finishReleaseGate: (@Sendable () async -> Void)? = nil,
+            onEmitPartialClosure: (@Sendable (@escaping @Sendable (String) -> Void) -> Void)? = nil,
             partialText: String? = "hello wor",
             cleanupOutcome: DictationCleanupOutcome = .skipped
         ) {
             self.sessionLock = sessionLock
             self.finishStarted = finishStarted
             self.blockFinishUntilCancelled = blockFinishUntilCancelled
+            self.beginDelayGate = beginDelayGate
+            self.finishReleaseGate = finishReleaseGate
+            self.onEmitPartialClosure = onEmitPartialClosure
             self.partialText = partialText
             self.cleanupOutcome = cleanupOutcome
         }
@@ -195,10 +204,14 @@ struct SharedSpeechIPCServerTests {
             peer: SharedSpeechPeerIdentity,
             onPartial: @escaping @Sendable (String) -> Void
         ) async throws -> any SharedSpeechIPCSessionHandle {
+            if let beginDelayGate {
+                await beginDelayGate()
+            }
             guard let token = sessionLock.tryAcquire(.ipc(sessionID: request.id)) else {
                 throw SharedSpeechIPCBackendError.busy("Afterword dictation is busy")
             }
             state.withLock { $0.beginCount += 1 }
+            onEmitPartialClosure?(onPartial)
             return MockHandle(
                 request: request,
                 token: token,
@@ -220,12 +233,20 @@ struct SharedSpeechIPCServerTests {
         }
 
         private final class MockHandle: SharedSpeechIPCSessionHandle, @unchecked Sendable {
+            private struct HandleState {
+                var cancelled = false
+                var emittedPartial = false
+                var token: SharedSpeechSessionLock.Token?
+                var count = 0
+                var pendingHistory: RecordedHistory?
+            }
+
             let engine = "cohere-2.0"
             let engineID = "cohere"
             private let request: SharedSpeechIPCBeginRequest
             private let backend: MockBackend
             private let onPartial: @Sendable (String) -> Void
-            private let state: Mutex<(cancelled: Bool, emittedPartial: Bool, token: SharedSpeechSessionLock.Token?, count: Int)>
+            private let state: Mutex<HandleState>
 
             init(
                 request: SharedSpeechIPCBeginRequest,
@@ -236,7 +257,7 @@ struct SharedSpeechIPCServerTests {
                 self.request = request
                 self.backend = backend
                 self.onPartial = onPartial
-                self.state = Mutex((false, false, token, 0))
+                self.state = Mutex(HandleState(token: token))
             }
 
             func appendAudio(_ samples: [Float]) {
@@ -260,6 +281,9 @@ struct SharedSpeechIPCServerTests {
                     // Suspend deterministically until cancelled (bounded safety timeout).
                     try await Task.sleep(for: .seconds(10))
                 }
+                if let finishReleaseGate = backend.finishReleaseGate {
+                    await finishReleaseGate()
+                }
                 let snapshot = state.withLock { ($0.cancelled, $0.count) }
                 guard !snapshot.0, !Task.isCancelled else {
                     throw CancellationError()
@@ -272,7 +296,11 @@ struct SharedSpeechIPCServerTests {
                 )
                 let text = request.runPipeline ? "Hello world" : raw
                 if request.captureHistory && !text.isEmpty {
-                    backend.recordHistory(RecordedHistory(sessionID: request.id, text: text, sampleCount: snapshot.1))
+                    state.withLock { s in
+                        if !s.cancelled {
+                            s.pendingHistory = RecordedHistory(sessionID: request.id, text: text, sampleCount: snapshot.1)
+                        }
+                    }
                 }
                 return SharedSpeechIPCFinalPayload(
                     text: text,
@@ -286,10 +314,26 @@ struct SharedSpeechIPCServerTests {
                 )
             }
 
+            func commitDeliveredResult() async {
+                let pending = state.withLock { s -> RecordedHistory? in
+                    guard !s.cancelled else {
+                        s.pendingHistory = nil
+                        return nil
+                    }
+                    let out = s.pendingHistory
+                    s.pendingHistory = nil
+                    return out
+                }
+                if let pending {
+                    backend.recordHistory(pending)
+                }
+            }
+
             func cancel() async {
                 let first = state.withLock { s -> Bool in
                     let was = s.cancelled
                     s.cancelled = true
+                    s.pendingHistory = nil
                     return !was
                 }
                 releaseLock()
@@ -552,7 +596,7 @@ struct SharedSpeechIPCServerTests {
     }
 
     @Test("Full loopback E2E: hello, begin, binary audio, partial, finish, final applied & history")
-    func fullLoopbackSessionE2E() throws {
+    func fullLoopbackSessionE2E() async throws {
         let root = try makeShortTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
         let socketURL = root.appendingPathComponent("engine.sock")
@@ -599,6 +643,9 @@ struct SharedSpeechIPCServerTests {
 
         try client.sendJSON(["type": "finish", "id": "req-42"])
         let finalMsg = try client.readJSONLine()
+        // Immediately close after receiving `final` (T3 Tabs's one-connection-per-session flow):
+        // history must STILL commit cleanly.
+        client.close()
         #expect(finalMsg?["type"] as? String == "final")
         #expect(finalMsg?["id"] as? String == "req-42")
         #expect(finalMsg?["text"] as? String == "Hello world")
@@ -606,6 +653,9 @@ struct SharedSpeechIPCServerTests {
         #expect(finalMsg?["engine"] as? String == "cohere-2.0")
         #expect(finalMsg?["applied"] as? [String] == ["vocab", "fillers", "punctuation", "cleanup"])
 
+        for _ in 0..<200 where backend.histories.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(backend.samples(for: "req-42") == chunk1 + chunk2)
         #expect(backend.histories.count == 1)
         #expect(backend.histories.first?.sessionID == "req-42")
@@ -781,6 +831,260 @@ struct SharedSpeechIPCServerTests {
         #expect(lock.currentOwner == nil)
         #expect(backend.histories.isEmpty)
         #expect(backend.cancelledIDs.contains("too-long"))
+    }
+
+    @Test("Rapid packed begin+cancel never leaks active session or lock")
+    func rapidPackedBeginAndCancel() throws {
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socketURL = root.appendingPathComponent("engine.sock")
+        let lock = SharedSpeechSessionLock()
+        let backend = MockBackend(sessionLock: lock, partialText: nil)
+        let server = SharedSpeechIPCServer(
+            configuration: .init(socketURL: socketURL),
+            authorizer: StubAuthorizer(result: .success(allowedPeer)),
+            backend: backend
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = try TestUnixClient(socketURL: socketURL)
+        try client.sendJSON(["type": "hello", "v": 1])
+        #expect(try client.readJSONLine()?["type"] as? String == "hello_ok")
+
+        // Send begin + cancel in a SINGLE write() call so readQueue parses both before the worker
+        // consumes `begin`.
+        var combined = try JSONSerialization.data(
+            withJSONObject: ["type": "begin", "id": "fast-cancel", "sampleRate": 16_000, "captureHistory": true],
+            options: [.sortedKeys]
+        )
+        combined.append(0x0A)
+        combined.append(try JSONSerialization.data(
+            withJSONObject: ["type": "cancel", "id": "fast-cancel"],
+            options: [.sortedKeys]
+        ))
+        combined.append(0x0A)
+        try client.sendRaw(combined)
+
+        let reply = try client.readJSONLine()
+        #expect(reply?["type"] as? String == "cancelled")
+        #expect(reply?["id"] as? String == "fast-cancel")
+        #expect(lock.currentOwner == nil)
+        #expect(backend.beginCount == 0)
+
+        // Immediately begin another session (even reusing the same ID) — must NOT hit busy.
+        try client.sendJSON(["type": "begin", "id": "fast-cancel", "sampleRate": 16_000])
+        #expect(try client.readJSONLine()?["type"] as? String == "begin_ok")
+        try client.sendJSON(["type": "cancel", "id": "fast-cancel"])
+        #expect(try client.readJSONLine()?["type"] as? String == "cancelled")
+        #expect(lock.currentOwner == nil)
+        #expect(backend.histories.isEmpty)
+    }
+
+    @Test("Disconnected clients close server file descriptors without leaking")
+    func disconnectedClientsDoNotLeakFDs() async throws {
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socketURL = root.appendingPathComponent("engine.sock")
+        let server = SharedSpeechIPCServer(
+            configuration: .init(socketURL: socketURL),
+            authorizer: StubAuthorizer(result: .success(allowedPeer)),
+            backend: MockBackend(partialText: nil)
+        )
+        try server.start()
+        defer { server.stop() }
+
+        func openFDCount() -> Int {
+            (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? 0
+        }
+
+        // Warm up once so Dispatch queues / Swift concurrency pools settle.
+        for _ in 0..<2 {
+            let warm = try TestUnixClient(socketURL: socketURL)
+            try warm.sendJSON(["type": "hello", "v": 1])
+            _ = try warm.readJSONLine()
+            warm.close()
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        let baseline = openFDCount()
+
+        for _ in 0..<30 {
+            let client = try TestUnixClient(socketURL: socketURL)
+            try client.sendJSON(["type": "hello", "v": 1])
+            #expect(try client.readJSONLine()?["type"] as? String == "hello_ok")
+            client.close()
+        }
+
+        // Wait for async GCD cancel handlers to close every server-side client FD.
+        var after = openFDCount()
+        for _ in 0..<100 where after > baseline + 4 {
+            try await Task.sleep(for: .milliseconds(20))
+            after = openFDCount()
+        }
+        #expect(after <= baseline + 4, "Expected no FD leak across 30 disconnects (baseline=\(baseline), after=\(after))")
+    }
+
+    @Test("Partials emitted concurrently after finish or cancel never reach the wire")
+    func noPartialsAfterFinalOrCancel() async throws {
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socketURL = root.appendingPathComponent("engine.sock")
+        let capturedPartial = Mutex<(@Sendable (String) -> Void)?>(nil)
+        let backend = MockBackend(
+            onEmitPartialClosure: { callback in
+                capturedPartial.withLock { $0 = callback }
+            },
+            partialText: nil
+        )
+        let server = SharedSpeechIPCServer(
+            configuration: .init(socketURL: socketURL),
+            authorizer: StubAuthorizer(result: .success(allowedPeer)),
+            backend: backend
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = try TestUnixClient(socketURL: socketURL)
+        try client.sendJSON(["type": "hello", "v": 1])
+        _ = try client.readJSONLine()
+        try client.sendJSON(["type": "begin", "id": "p-1"])
+        #expect(try client.readJSONLine()?["type"] as? String == "begin_ok")
+        try client.sendJSON(["type": "finish", "id": "p-1"])
+        #expect(try client.readJSONLine()?["type"] as? String == "final")
+
+        // Attempt to emit stale partials after `final`: must be suppressed completely.
+        capturedPartial.withLock { $0 }?("stale-after-final")
+        try client.sendJSON(["type": "begin", "id": "p-2"])
+        let nextMsg = try client.readJSONLine()
+        #expect(nextMsg?["type"] as? String == "begin_ok")
+        #expect(nextMsg?["id"] as? String == "p-2")
+
+        // Same after `cancel`.
+        try client.sendJSON(["type": "cancel", "id": "p-2"])
+        #expect(try client.readJSONLine()?["type"] as? String == "cancelled")
+        capturedPartial.withLock { $0 }?("stale-after-cancel")
+        try client.sendJSON(["type": "begin", "id": "p-3"])
+        let nextMsg2 = try client.readJSONLine()
+        #expect(nextMsg2?["type"] as? String == "begin_ok")
+        #expect(nextMsg2?["id"] as? String == "p-3")
+    }
+
+    @Test("Oversized audio pipelined while begin is stalled stays bounded and returns limit_exceeded")
+    func boundedAudioBufferingWhenStalled() async throws {
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socketURL = root.appendingPathComponent("engine.sock")
+        let lock = SharedSpeechSessionLock()
+        let (releaseStream, releaseCont) = AsyncStream<Void>.makeStream()
+        let backend = MockBackend(
+            sessionLock: lock,
+            beginDelayGate: {
+                var it = releaseStream.makeAsyncIterator()
+                _ = await it.next()
+            },
+            partialText: nil
+        )
+        let server = SharedSpeechIPCServer(
+            configuration: .init(socketURL: socketURL, maxSessionSamples: 16),
+            authorizer: StubAuthorizer(result: .success(allowedPeer)),
+            backend: backend
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = try TestUnixClient(socketURL: socketURL)
+        try client.sendJSON(["type": "hello", "v": 1])
+        _ = try client.readJSONLine()
+        try client.sendJSON(["type": "begin", "id": "bounded", "captureHistory": true])
+
+        // Pipeline 8 chunks of 8 samples (64 total > max 16) while beginSession is blocked.
+        for _ in 0..<8 {
+            try client.sendAudio(id: "bounded", samples: [Float](repeating: 0.25, count: 8))
+        }
+        releaseCont.yield(())
+
+        let first = try client.readJSONLine()
+        #expect(first?["type"] as? String == "begin_ok")
+        let err = try client.readJSONLine()
+        #expect(err?["type"] as? String == "error")
+        #expect(err?["code"] as? String == "limit_exceeded")
+        #expect(err?["id"] as? String == "bounded")
+        #expect(backend.samples(for: "bounded").count <= 16)
+        #expect(backend.histories.isEmpty)
+        #expect(lock.currentOwner == nil)
+    }
+
+    @Test("Valid socket path near macOS 104-byte sun_path limit binds cleanly with short temp name")
+    func nearLimitSocketPathStartsCleanly() throws {
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Pad directory so `<dir>/engine.sock` is 98 UTF-8 bytes (< 104, would fail with 21-byte temp name).
+        let baseLen = root.path.utf8.count + 1 + "engine.sock".utf8.count
+        let padLen = max(1, 98 - baseLen - 1)
+        let nestedDir = root.appendingPathComponent(String(repeating: "a", count: padLen), isDirectory: true)
+        let socketURL = nestedDir.appendingPathComponent("engine.sock")
+        #expect(socketURL.path.utf8.count == 98)
+
+        let server = SharedSpeechIPCServer(
+            configuration: .init(socketURL: socketURL),
+            authorizer: StubAuthorizer(result: .success(allowedPeer)),
+            backend: MockBackend(partialText: nil)
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = try TestUnixClient(socketURL: socketURL)
+        try client.sendJSON(["type": "hello", "v": 1])
+        #expect(try client.readJSONLine()?["type"] as? String == "hello_ok")
+    }
+
+    @Test("Disconnect right before final write suppresses commitDeliveredResult (zero history)")
+    func disconnectBeforeFinalWriteSkipsCommit() async throws {
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socketURL = root.appendingPathComponent("engine.sock")
+        let lock = SharedSpeechSessionLock()
+        let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+        let (releaseStream, releaseCont) = AsyncStream<Void>.makeStream()
+        let backend = MockBackend(
+            sessionLock: lock,
+            finishStarted: { enteredCont.yield(()) },
+            finishReleaseGate: {
+                var it = releaseStream.makeAsyncIterator()
+                _ = await it.next()
+            },
+            partialText: nil
+        )
+        let server = SharedSpeechIPCServer(
+            configuration: .init(socketURL: socketURL),
+            authorizer: StubAuthorizer(result: .success(allowedPeer)),
+            backend: backend
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = try TestUnixClient(socketURL: socketURL)
+        try client.sendJSON(["type": "hello", "v": 1])
+        _ = try client.readJSONLine()
+        try client.sendJSON(["type": "begin", "id": "drop-before-final", "captureHistory": true])
+        #expect(try client.readJSONLine()?["type"] as? String == "begin_ok")
+        try client.sendAudio(id: "drop-before-final", samples: [0.1, 0.2, 0.3, 0.4])
+        try client.sendJSON(["type": "finish", "id": "drop-before-final"])
+
+        var enteredIt = enteredStream.makeAsyncIterator()
+        _ = await enteredIt.next()
+
+        // Client disconnects while finish() is about to return a completed payload.
+        client.close()
+        try await Task.sleep(for: .milliseconds(50))
+        releaseCont.yield(())
+
+        for _ in 0..<100 where lock.currentOwner != nil || !backend.cancelledIDs.contains("drop-before-final") {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(lock.currentOwner == nil)
+        #expect(backend.histories.isEmpty)
+        #expect(backend.cancelledIDs.contains("drop-before-final"))
     }
 }
 #endif

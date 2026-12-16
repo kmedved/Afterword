@@ -450,7 +450,15 @@ final class MacDictationController: ObservableObject {
     private func startSharedSpeechIPCIfAllowed() {
         let args = ProcessInfo.processInfo.arguments
         let isHeadlessToolRun = args.contains { arg in
-            arg.hasPrefix("--verify-") || arg == "--snapshot-dir" || arg == "--training-nightly" || arg == "--seed-demo"
+            if arg.hasPrefix("--verify-") || arg == "--snapshot-dir" || arg == "--seed-demo" {
+                return true
+            }
+            #if AFTERWORD_OWNER_BUILD
+            if arg == "--training-nightly" {
+                return true
+            }
+            #endif
+            return false
         }
         guard !isHeadlessToolRun else { return }
         if sharedSpeechBridge == nil {
@@ -954,7 +962,9 @@ final class MacDictationController: ObservableObject {
         appName: String?,
         audioDurationMs: Int,
         timings: DictationStageTimings,
-        samples: [Float]
+        samples: [Float],
+        historyAllowedAtStart: Bool,
+        trainingAllowedAtStart: Bool
     ) {
         let entry = DictationHistoryEntry(
             createdAt: Date(),
@@ -976,14 +986,14 @@ final class MacDictationController: ObservableObject {
             audioDurationMs: audioDurationMs,
             finishMs: timings.asrMs ?? 0
         )
-        record(entry, transcription: transcription, historyAllowed: preferences.historyEnabled)
+        record(entry, transcription: transcription, historyAllowed: historyAllowedAtStart)
 
         #if AFTERWORD_OWNER_BUILD
         let isPrivacyBlocked = DictationPrivacyDenyList.isDenied(
             bundleID: appBundleID,
             extraDenied: preferences.deniedCloudBundleIDs
         )
-        if MacTrainingCapture.shared.isCapturing, !isPrivacyBlocked {
+        if trainingAllowedAtStart, MacTrainingCapture.shared.isCapturing, !isPrivacyBlocked {
             var kept = TrainingDictationRecord(
                 capturedAt: entry.createdAt.timeIntervalSince1970,
                 source: .macPushToTalk,
@@ -1894,9 +1904,15 @@ final class MacDictationController: ObservableObject {
         saveLatency()
     }
 
+    /// True when this process owns persisted dictation history/latency — either via the push-to-talk
+    /// ownership flock or, when push-to-talk is disabled, via the single-owner shared-speech IPC flock.
+    private var ownsPersistedDictationState: Bool {
+        lockDescriptor >= 0 || (sharedSpeechBridge?.isRunning == true)
+    }
+
     /// Only the owning copy writes; a standby copy's in-memory history is stale by definition.
     private func saveHistory() {
-        guard lockDescriptor >= 0 else { return }
+        guard ownsPersistedDictationState else { return }
         let snapshot = history
         let url = historyURL
         let log = log
@@ -1912,7 +1928,7 @@ final class MacDictationController: ObservableObject {
     }
 
     private func saveLatency() {
-        guard lockDescriptor >= 0 else { return }
+        guard ownsPersistedDictationState else { return }
         let snapshot = latency
         let url = latencyURL
         let previous = latencySaveTask

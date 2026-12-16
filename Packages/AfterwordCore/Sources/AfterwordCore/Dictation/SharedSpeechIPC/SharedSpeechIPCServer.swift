@@ -61,9 +61,17 @@ public protocol SharedSpeechIPCSessionHandle: Sendable {
     var engine: String { get }
     var engineID: String { get }
     func appendAudio(_ samples: [Float])
+    /// Runs recognition and optional pipeline without persisting history/training yet.
     func finish() async throws -> SharedSpeechIPCFinalPayload
+    /// Persists history/training ONLY after the server has verified the session was not
+    /// cancelled/disconnected and successfully wrote the `final` frame to the client socket.
+    func commitDeliveredResult() async
     /// Idempotent abort: cancels recognition, releases the shared session lock, and writes zero history.
     func cancel() async
+}
+
+public extension SharedSpeechIPCSessionHandle {
+    func commitDeliveredResult() async {}
 }
 
 /// Connects `SharedSpeechIPCServer` to Afterword's dictation engine, pipeline, and lock.
@@ -238,16 +246,15 @@ public final class SharedSpeechIPCServer: @unchecked Sendable {
             throw SharedSpeechIPCServerError.posixFailure("fstatat(\(socketName))", errno)
         }
 
-        // Bind a unique temporary socket inside the 0700 directory, chmod 0600, listen, then atomically
-        // rename onto `engine.sock` so no peer ever observes a looser permission or an ENOENT gap.
-        let suffix = String(UInt32.random(in: 0...UInt32.max), radix: 16)
-        let candidateName = ".e\(getpid())-\(suffix).sock"
-        let tempURL = socketDirURL.appendingPathComponent(candidateName, isDirectory: false)
-        let tempPathBytes = Array(tempURL.path.utf8)
+        // Bind a short temporary socket inside the 0700 directory (shorter than `engine.sock` so any
+        // valid final socket path under macOS's 104-byte sun_path limit fits), validate its inode,
+        // lock permissions to 0600 via symlink-safe fchmodat, listen, then atomically rename onto
+        // `engine.sock` so no peer ever observes a looser permission or an ENOENT gap.
         var addr = sockaddr_un()
         let maxSunPath = MemoryLayout.size(ofValue: addr.sun_path)
-        guard tempPathBytes.count < maxSunPath else {
-            throw SharedSpeechIPCServerError.socketPathTooLong(tempPathBytes.count)
+        let finalPathLen = config.socketURL.path.utf8.count
+        guard finalPathLen < maxSunPath else {
+            throw SharedSpeechIPCServerError.socketPathTooLong(finalPathLen)
         }
 
         listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -256,35 +263,56 @@ public final class SharedSpeechIPCServer: @unchecked Sendable {
         }
         try Self.configureSocketFlags(listenFD, nonBlocking: true)
 
-        addr.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
-            buf.initializeMemory(as: UInt8.self, repeating: 0)
-            for (index, byte) in tempPathBytes.enumerated() {
-                buf[index] = byte
+        var boundCandidateName: String?
+        var lastBindErrno: Int32 = 0
+        for _ in 0..<8 {
+            let suffix = String(format: "%04x", UInt16.random(in: 0...UInt16.max))
+            let candidateName = ".s\(suffix)"
+            let tempURL = socketDirURL.appendingPathComponent(candidateName, isDirectory: false)
+            let tempPathBytes = Array(tempURL.path.utf8)
+            guard tempPathBytes.count < maxSunPath else {
+                throw SharedSpeechIPCServerError.socketPathTooLong(tempPathBytes.count)
+            }
+
+            addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+                buf.initializeMemory(as: UInt8.self, repeating: 0)
+                for (index, byte) in tempPathBytes.enumerated() {
+                    buf[index] = byte
+                }
+            }
+
+            let bindResult = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.bind(listenFD, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            if bindResult == 0 {
+                boundCandidateName = candidateName
+                tempSocketName = candidateName
+                break
+            }
+            lastBindErrno = errno
+            if lastBindErrno != EADDRINUSE {
+                throw SharedSpeechIPCServerError.posixFailure("bind(\(tempURL.path))", lastBindErrno)
             }
         }
-
-        let bindResult = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.bind(listenFD, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard bindResult == 0 else {
-            throw SharedSpeechIPCServerError.posixFailure("bind(\(tempURL.path))", errno)
-        }
-        tempSocketName = candidateName
-
-        guard Darwin.chmod(tempURL.path, 0o600) == 0 else {
-            throw SharedSpeechIPCServerError.posixFailure("chmod(0600)", errno)
-        }
-        guard Darwin.listen(listenFD, 16) == 0 else {
-            throw SharedSpeechIPCServerError.posixFailure("listen", errno)
+        guard let candidateName = boundCandidateName else {
+            throw SharedSpeechIPCServerError.posixFailure("bind(temp socket)", lastBindErrno)
         }
 
         var boundStat = stat()
         guard fstatat(dirFD, candidateName, &boundStat, AT_SYMLINK_NOFOLLOW) == 0,
-              (boundStat.st_mode & S_IFMT) == S_IFSOCK else {
+              (boundStat.st_mode & S_IFMT) == S_IFSOCK,
+              boundStat.st_uid == geteuid() else {
             throw SharedSpeechIPCServerError.posixFailure("fstatat(temp socket)", errno)
+        }
+        guard fchmodat(dirFD, candidateName, 0o600, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw SharedSpeechIPCServerError.posixFailure("fchmodat(0600)", errno)
+        }
+        guard Darwin.listen(listenFD, 16) == 0 else {
+            throw SharedSpeechIPCServerError.posixFailure("listen", errno)
         }
         guard renameat(dirFD, candidateName, dirFD, socketName) == 0 else {
             throw SharedSpeechIPCServerError.posixFailure("renameat(engine.sock)", errno)
@@ -499,6 +527,39 @@ public final class SharedSpeechIPCServer: @unchecked Sendable {
 
 // MARK: - Per-Connection State Machine
 
+/// Reference-counted socket FD wrapper so GCD's DispatchSource cancel handler can capture it
+/// strongly without creating a retain cycle on `ClientConnection` — preventing FD leaks when
+/// `onClosed` drops the last strong reference to `ClientConnection` before cancel completes.
+private final class ManagedFD: Sendable {
+    private let lock: Mutex<Int32>
+
+    init(_ fd: Int32) {
+        self.lock = Mutex(fd)
+    }
+
+    deinit {
+        closeOnce()
+    }
+
+    var rawValue: Int32 {
+        lock.withLock { $0 }
+    }
+
+    func withLockedFD<T>(_ body: (Int32) -> T) -> T {
+        lock.withLock { fd in
+            body(fd)
+        }
+    }
+
+    func closeOnce() {
+        lock.withLock { fd in
+            guard fd >= 0 else { return }
+            Darwin.close(fd)
+            fd = -1
+        }
+    }
+}
+
 private final class ClientConnection: @unchecked Sendable {
     private enum SessionPhase {
         case starting
@@ -508,6 +569,7 @@ private final class ClientConnection: @unchecked Sendable {
 
     private struct SessionSlot {
         let id: String
+        let seq: UInt64
         var phase: SessionPhase
         var handle: (any SharedSpeechIPCSessionHandle)?
         var receivedSamples: Int
@@ -517,8 +579,10 @@ private final class ClientConnection: @unchecked Sendable {
     private struct State {
         var closed = false
         var handshakeComplete = false
+        var nextEventSeq: UInt64 = 0
         var session: SessionSlot?
-        var cancelledIDs: Set<String> = []
+        /// Highest cancel sequence number observed per session ID (guards against rapid begin+cancel races).
+        var latestCancelSeq: [String: UInt64] = [:]
         var pendingCancelTasks: [String: Task<Void, Never>] = [:]
         var rejectedBeginIDs: Set<String> = []
         var readSource: DispatchSourceRead?
@@ -526,10 +590,12 @@ private final class ClientConnection: @unchecked Sendable {
 
     private enum InboundCommand: Sendable {
         case hello(v: Int, client: String?, clientVersion: String?)
-        case begin(SharedSpeechIPCBeginRequest)
-        case audio(id: String, samples: [Float])
-        case finish(id: String)
-        case cancel(id: String)
+        case begin(SharedSpeechIPCBeginRequest, seq: UInt64)
+        case audio(id: String, beginSeq: UInt64, samples: [Float])
+        case audioLimitExceeded(id: String, beginSeq: UInt64)
+        case audioUnknownSession(id: String)
+        case finish(id: String, beginSeq: UInt64?)
+        case cancel(id: String, seq: UInt64)
     }
 
     let id: UUID
@@ -540,9 +606,16 @@ private final class ClientConnection: @unchecked Sendable {
     private let onClosed: @Sendable (UUID) -> Void
     private let readQueue: DispatchQueue
     /// Protects the file descriptor against concurrent writes and close/reuse races.
-    private let fdLock: Mutex<Int32>
+    /// Lock ordering invariant: whenever both `managedFD` and `state` are needed, ALWAYS acquire
+    /// `managedFD` first and `state` second — never `state` then `managedFD`.
+    private let managedFD: ManagedFD
     private let state = Mutex(State())
+    // Owned exclusively by `readQueue`:
     private var parser = SharedSpeechIPCStreamParser()
+    private var readActiveBeginSeqByID: [String: UInt64] = [:]
+    private var readSamplesByID: [String: Int] = [:]
+    private var readLimitExceededIDs: Set<String> = []
+
     private let commandContinuation: AsyncStream<InboundCommand>.Continuation
     private var workerTask: Task<Void, Never>?
 
@@ -556,7 +629,7 @@ private final class ClientConnection: @unchecked Sendable {
         onClosed: @escaping @Sendable (UUID) -> Void
     ) {
         self.id = id
-        self.fdLock = Mutex(fd)
+        self.managedFD = ManagedFD(fd)
         self.peer = peer
         self.backend = backend
         self.maxSessionSamples = maxSessionSamples
@@ -574,14 +647,15 @@ private final class ClientConnection: @unchecked Sendable {
     }
 
     func start() {
-        let fd = fdLock.withLock { $0 }
+        let fd = managedFD.rawValue
         guard fd >= 0 else { return }
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: readQueue)
         source.setEventHandler { [weak self] in
             self?.drainReadableBytes()
         }
-        source.setCancelHandler { [weak self] in
-            self?.closeFileDescriptorOnce()
+        let fdToClose = managedFD
+        source.setCancelHandler {
+            fdToClose.closeOnce()
         }
         let shouldResume = state.withLock { s -> Bool in
             guard !s.closed else { return false }
@@ -602,7 +676,7 @@ private final class ClientConnection: @unchecked Sendable {
     private func drainReadableBytes() {
         var buffer = [UInt8](repeating: 0, count: 16_384)
         while true {
-            let fd = fdLock.withLock { $0 }
+            let fd = managedFD.rawValue
             guard fd >= 0 else { return }
             let count = Darwin.read(fd, &buffer, buffer.count)
             if count > 0 {
@@ -647,32 +721,70 @@ private final class ClientConnection: @unchecked Sendable {
             case let .hello(v, client, clientVersion):
                 commandContinuation.yield(.hello(v: v, client: client, clientVersion: clientVersion))
             case let .begin(request):
-                commandContinuation.yield(.begin(request))
+                let seq = state.withLock { s -> UInt64 in
+                    s.nextEventSeq &+= 1
+                    return s.nextEventSeq
+                }
+                readActiveBeginSeqByID[request.id] = seq
+                readSamplesByID[request.id] = 0
+                readLimitExceededIDs.remove(request.id)
+                commandContinuation.yield(.begin(request, seq: seq))
             case let .finish(id):
-                commandContinuation.yield(.finish(id: id))
+                let beginSeq = readActiveBeginSeqByID.removeValue(forKey: id)
+                readSamplesByID.removeValue(forKey: id)
+                readLimitExceededIDs.remove(id)
+                commandContinuation.yield(.finish(id: id, beginSeq: beginSeq))
             case let .cancel(id):
+                readActiveBeginSeqByID.removeValue(forKey: id)
+                readSamplesByID.removeValue(forKey: id)
+                readLimitExceededIDs.remove(id)
                 // Signal cancellation immediately even if begin() or finish() is currently awaiting async work.
-                markSessionCancelledOutOfBand(id: id)
-                commandContinuation.yield(.cancel(id: id))
+                let cancelSeq = markSessionCancelledOutOfBand(id: id)
+                commandContinuation.yield(.cancel(id: id, seq: cancelSeq))
             case .audioHeader:
                 break
             }
         case let .audioChunk(id, samples):
-            commandContinuation.yield(.audio(id: id, samples: samples))
+            // Bound buffered audio on readQueue so a stalled backend cannot accumulate unbounded memory.
+            guard let beginSeq = readActiveBeginSeqByID[id] else {
+                commandContinuation.yield(.audioUnknownSession(id: id))
+                return
+            }
+            if readLimitExceededIDs.contains(id) {
+                return
+            }
+            let alreadyCancelled = state.withLock { ($0.latestCancelSeq[id] ?? 0) > beginSeq }
+            if alreadyCancelled {
+                return
+            }
+            let updatedTotal = (readSamplesByID[id] ?? 0) + samples.count
+            if updatedTotal > maxSessionSamples {
+                readLimitExceededIDs.insert(id)
+                commandContinuation.yield(.audioLimitExceeded(id: id, beginSeq: beginSeq))
+                return
+            }
+            readSamplesByID[id] = updatedTotal
+            commandContinuation.yield(.audio(id: id, beginSeq: beginSeq, samples: samples))
         }
     }
 
-    private func markSessionCancelledOutOfBand(id: String) {
-        let toCancel: (handle: (any SharedSpeechIPCSessionHandle)?, finishTask: Task<Void, Never>?) = state.withLock { s in
-            s.cancelledIDs.insert(id)
-            guard let session = s.session, session.id == id else {
-                return (nil, nil)
+    private func markSessionCancelledOutOfBand(id: String) -> UInt64 {
+        let result: (
+            cancelSeq: UInt64,
+            handle: (any SharedSpeechIPCSessionHandle)?,
+            finishTask: Task<Void, Never>?
+        ) = state.withLock { s in
+            s.nextEventSeq &+= 1
+            let cancelSeq = s.nextEventSeq
+            s.latestCancelSeq[id] = cancelSeq
+            guard let session = s.session, session.id == id, session.seq < cancelSeq else {
+                return (cancelSeq, nil, nil)
             }
             s.session = nil
-            return (session.handle, session.finishTask)
+            return (cancelSeq, session.handle, session.finishTask)
         }
-        toCancel.finishTask?.cancel()
-        if let handle = toCancel.handle {
+        result.finishTask?.cancel()
+        if let handle = result.handle {
             let cancelTask = Task.detached(priority: .userInitiated) {
                 await handle.cancel()
             }
@@ -680,6 +792,7 @@ private final class ClientConnection: @unchecked Sendable {
                 s.pendingCancelTasks[id] = cancelTask
             }
         }
+        return result.cancelSeq
     }
 
     private func process(_ command: InboundCommand) async {
@@ -701,7 +814,7 @@ private final class ClientConnection: @unchecked Sendable {
             state.withLock { $0.handshakeComplete = true }
             send(.helloOK(v: SharedSpeechIPCProtocol.version, info: info))
 
-        case let .begin(request):
+        case let .begin(request, seq):
             guard state.withLock({ $0.handshakeComplete }) else {
                 shutdown(sendFinalError: .error(
                     id: request.id,
@@ -721,27 +834,50 @@ private final class ClientConnection: @unchecked Sendable {
                 ))
                 return
             }
-            let reserved = state.withLock { s -> Bool in
-                guard !s.closed, s.session == nil else { return false }
-                s.cancelledIDs.remove(request.id)
-                s.rejectedBeginIDs.remove(request.id)
-                s.session = SessionSlot(id: request.id, phase: .starting, handle: nil, receivedSamples: 0, finishTask: nil)
-                return true
+
+            enum ReserveResult {
+                case reserved
+                case preCancelled
+                case closed
+                case busy
             }
-            guard reserved else {
-                _ = state.withLock { $0.rejectedBeginIDs.insert(request.id) }
+            let reserve: ReserveResult = state.withLock { s in
+                guard !s.closed else { return .closed }
+                if (s.latestCancelSeq[request.id] ?? 0) > seq {
+                    return .preCancelled
+                }
+                guard s.session == nil else {
+                    s.rejectedBeginIDs.insert(request.id)
+                    return .busy
+                }
+                s.rejectedBeginIDs.remove(request.id)
+                s.session = SessionSlot(id: request.id, seq: seq, phase: .starting, handle: nil, receivedSamples: 0, finishTask: nil)
+                return .reserved
+            }
+            switch reserve {
+            case .closed, .preCancelled:
+                // Rapid cancel arrived before this begin reserved the session; skip starting the backend
+                // so the queued .cancel command acknowledges cleanly without leaking a session or lock.
+                return
+            case .busy:
                 send(.error(id: request.id, code: .busy, message: "A session is already active on this connection", fatal: false))
                 return
+            case .reserved:
+                break
             }
 
             let sessionID = request.id
             do {
                 let handle = try await backend.beginSession(request: request, peer: peer) { [weak self] partialText in
-                    self?.emitPartial(id: sessionID, text: partialText)
+                    self?.emitPartial(id: sessionID, seq: seq, text: partialText)
                 }
                 let attached = state.withLock { s -> Bool in
-                    guard !s.closed, !s.cancelledIDs.contains(sessionID),
-                          var current = s.session, current.id == sessionID, current.phase == .starting else {
+                    guard !s.closed,
+                          (s.latestCancelSeq[sessionID] ?? 0) < seq,
+                          var current = s.session,
+                          current.id == sessionID,
+                          current.seq == seq,
+                          current.phase == .starting else {
                         return false
                     }
                     current.phase = .streaming
@@ -755,20 +891,26 @@ private final class ClientConnection: @unchecked Sendable {
                     await handle.cancel()
                 }
             } catch let backendError as SharedSpeechIPCBackendError {
-                state.withLock { s in
-                    if s.session?.id == sessionID { s.session = nil }
+                let cancelled = state.withLock { s -> Bool in
+                    if s.session?.id == sessionID, s.session?.seq == seq { s.session = nil }
                     s.rejectedBeginIDs.insert(sessionID)
+                    return s.closed || (s.latestCancelSeq[sessionID] ?? 0) > seq
                 }
-                send(.error(id: sessionID, code: backendError.errorCode, message: backendError.message, fatal: false))
+                if !cancelled {
+                    send(.error(id: sessionID, code: backendError.errorCode, message: backendError.message, fatal: false))
+                }
             } catch {
-                state.withLock { s in
-                    if s.session?.id == sessionID { s.session = nil }
+                let cancelled = state.withLock { s -> Bool in
+                    if s.session?.id == sessionID, s.session?.seq == seq { s.session = nil }
                     s.rejectedBeginIDs.insert(sessionID)
+                    return s.closed || (s.latestCancelSeq[sessionID] ?? 0) > seq
                 }
-                send(.error(id: sessionID, code: .transcriptionFailed, message: error.localizedDescription, fatal: false))
+                if !cancelled {
+                    send(.error(id: sessionID, code: .transcriptionFailed, message: error.localizedDescription, fatal: false))
+                }
             }
 
-        case let .audio(id, samples):
+        case let .audio(id, beginSeq, samples):
             enum AudioAction {
                 case append(any SharedSpeechIPCSessionHandle)
                 case limitExceeded(any SharedSpeechIPCSessionHandle)
@@ -776,15 +918,20 @@ private final class ClientConnection: @unchecked Sendable {
                 case protocolError(String)
             }
             let action: AudioAction = state.withLock { s in
-                if s.closed || s.cancelledIDs.contains(id) || s.rejectedBeginIDs.contains(id) {
+                if s.closed || (s.latestCancelSeq[id] ?? 0) > beginSeq || s.rejectedBeginIDs.contains(id) {
                     return .ignore
                 }
-                guard var current = s.session, current.id == id, current.phase == .streaming, let handle = current.handle else {
+                guard var current = s.session,
+                      current.id == id,
+                      current.seq == beginSeq,
+                      current.phase == .streaming,
+                      let handle = current.handle else {
                     return .protocolError("Received audio for inactive session '\(id)'")
                 }
                 if current.receivedSamples + samples.count > maxSessionSamples {
                     s.session = nil
-                    s.cancelledIDs.insert(id)
+                    s.nextEventSeq &+= 1
+                    s.latestCancelSeq[id] = s.nextEventSeq
                     return .limitExceeded(handle)
                 }
                 current.receivedSamples += samples.count
@@ -808,22 +955,73 @@ private final class ClientConnection: @unchecked Sendable {
                 send(.error(id: id, code: .protocolError, message: reason, fatal: false))
             }
 
-        case let .finish(id):
+        case let .audioLimitExceeded(id, beginSeq):
+            let handleToCancel: (any SharedSpeechIPCSessionHandle)? = state.withLock { s in
+                guard !s.closed,
+                      (s.latestCancelSeq[id] ?? 0) < beginSeq,
+                      !s.rejectedBeginIDs.contains(id),
+                      let current = s.session,
+                      current.id == id,
+                      current.seq == beginSeq,
+                      current.phase == .streaming,
+                      let handle = current.handle else {
+                    return nil
+                }
+                s.session = nil
+                s.nextEventSeq &+= 1
+                s.latestCancelSeq[id] = s.nextEventSeq
+                return handle
+            }
+            if let handleToCancel {
+                await handleToCancel.cancel()
+                send(.error(
+                    id: id,
+                    code: .limitExceeded,
+                    message: "Audio exceeded maximum duration of \(Int(MacDictationPreferences.maxUtteranceSeconds)) seconds",
+                    fatal: false
+                ))
+            }
+
+        case let .audioUnknownSession(id):
+            let shouldError = state.withLock { s -> Bool in
+                if s.closed || s.rejectedBeginIDs.contains(id) {
+                    return false
+                }
+                if s.session == nil, s.latestCancelSeq[id] != nil {
+                    return false
+                }
+                return true
+            }
+            if shouldError {
+                send(.error(id: id, code: .protocolError, message: "Received audio for inactive session '\(id)'", fatal: false))
+            }
+
+        case let .finish(id, beginSeq):
             enum FinishAction {
-                case run(any SharedSpeechIPCSessionHandle)
+                case run(any SharedSpeechIPCSessionHandle, seq: UInt64)
                 case ignore
                 case protocolError(String)
             }
             let action: FinishAction = state.withLock { s in
-                if s.closed || s.cancelledIDs.contains(id) || s.rejectedBeginIDs.contains(id) {
+                if s.closed || s.rejectedBeginIDs.contains(id) {
                     return .ignore
                 }
-                guard var current = s.session, current.id == id, current.phase == .streaming, let handle = current.handle else {
+                if let beginSeq, (s.latestCancelSeq[id] ?? 0) > beginSeq {
+                    return .ignore
+                }
+                if beginSeq == nil, s.session == nil, s.latestCancelSeq[id] != nil {
+                    return .ignore
+                }
+                guard var current = s.session,
+                      current.id == id,
+                      beginSeq == nil || current.seq == beginSeq,
+                      current.phase == .streaming,
+                      let handle = current.handle else {
                     return .protocolError("Received finish for inactive session '\(id)'")
                 }
                 current.phase = .finishing
                 s.session = current
-                return .run(handle)
+                return .run(handle, seq: current.seq)
             }
             switch action {
             case .ignore:
@@ -831,7 +1029,7 @@ private final class ClientConnection: @unchecked Sendable {
             case let .protocolError(reason):
                 send(.error(id: id, code: .protocolError, message: reason, fatal: false))
                 return
-            case let .run(handle):
+            case let .run(handle, sessionSeq):
                 // Run finish asynchronously in a cancellable task so an arriving cancel or socket EOF
                 // can abort it immediately without waiting behind the command loop.
                 let task = Task.detached(priority: .userInitiated) { [weak self] in
@@ -841,19 +1039,11 @@ private final class ClientConnection: @unchecked Sendable {
                     }
                     do {
                         let payload = try await handle.finish()
-                        let stillValid = self.state.withLock { s -> Bool in
-                            guard !s.closed, !s.cancelledIDs.contains(id),
-                                  let current = s.session, current.id == id, current.phase == .finishing else {
-                                return false
-                            }
-                            s.session = nil
-                            return true
-                        }
-                        guard stillValid, !Task.isCancelled else {
+                        guard !Task.isCancelled else {
                             await handle.cancel()
                             return
                         }
-                        self.send(.final(SharedSpeechIPCFinalResponse(
+                        let response = SharedSpeechIPCFinalResponse(
                             id: id,
                             text: payload.text,
                             rawText: payload.rawText,
@@ -863,12 +1053,26 @@ private final class ClientConnection: @unchecked Sendable {
                             audioDurationMs: payload.audioDurationMs,
                             asrMs: payload.asrMs,
                             pipelineMs: payload.pipelineMs
-                        )))
+                        )
+                        // Atomically verify session validity and write `final` under `managedFD` before
+                        // persisting any history/training — cancelled, disconnected, or write-failed
+                        // sessions never commit.
+                        let delivered = self.deliverFinal(id: id, seq: sessionSeq, response: response)
+                        if delivered {
+                            await handle.commitDeliveredResult()
+                        } else {
+                            await handle.cancel()
+                        }
                     } catch is CancellationError {
                         await handle.cancel()
                     } catch let backendError as SharedSpeechIPCBackendError {
                         let stillValid = self.state.withLock { s -> Bool in
-                            guard !s.closed, !s.cancelledIDs.contains(id), s.session?.id == id else { return false }
+                            guard !s.closed,
+                                  (s.latestCancelSeq[id] ?? 0) < sessionSeq,
+                                  s.session?.id == id,
+                                  s.session?.seq == sessionSeq else {
+                                return false
+                            }
                             s.session = nil
                             return true
                         }
@@ -878,7 +1082,12 @@ private final class ClientConnection: @unchecked Sendable {
                         }
                     } catch {
                         let stillValid = self.state.withLock { s -> Bool in
-                            guard !s.closed, !s.cancelledIDs.contains(id), s.session?.id == id else { return false }
+                            guard !s.closed,
+                                  (s.latestCancelSeq[id] ?? 0) < sessionSeq,
+                                  s.session?.id == id,
+                                  s.session?.seq == sessionSeq else {
+                                return false
+                            }
                             s.session = nil
                             return true
                         }
@@ -889,8 +1098,12 @@ private final class ClientConnection: @unchecked Sendable {
                     }
                 }
                 let stored = state.withLock { s -> Bool in
-                    guard !s.closed, !s.cancelledIDs.contains(id),
-                          var current = s.session, current.id == id, current.phase == .finishing else {
+                    guard !s.closed,
+                          (s.latestCancelSeq[id] ?? 0) < sessionSeq,
+                          var current = s.session,
+                          current.id == id,
+                          current.seq == sessionSeq,
+                          current.phase == .finishing else {
                         return false
                     }
                     current.finishTask = task
@@ -902,7 +1115,7 @@ private final class ClientConnection: @unchecked Sendable {
                 }
             }
 
-        case let .cancel(id):
+        case let .cancel(id, _):
             // Wait for any out-of-band handle cancellation to release the shared session lock before
             // acknowledging `cancelled`, so an immediate follow-up `begin` never hits a transient `busy`.
             if let cancelTask = state.withLock({ $0.pendingCancelTasks.removeValue(forKey: id) }) {
@@ -913,18 +1126,61 @@ private final class ClientConnection: @unchecked Sendable {
         }
     }
 
-    private func emitPartial(id: String, text: String) {
-        guard !text.isEmpty else { return }
-        let mayEmit = state.withLock { s in
-            !s.closed && !s.cancelledIDs.contains(id) && s.session?.id == id && s.session?.phase == .streaming
+    private func emitPartial(id: String, seq: UInt64, text: String) {
+        guard !text.isEmpty,
+              let data = try? SharedSpeechIPCServerMessage.partial(id: id, text: text).encodeLine() else {
+            return
         }
-        guard mayEmit else { return }
-        send(.partial(id: id, text: text))
+        // Acquire `managedFD` before checking `state` so no stale partial can interleave after
+        // `deliverFinal` or `.cancelled`.
+        let writeFailed = managedFD.withLockedFD { fd -> Bool in
+            guard fd >= 0 else { return false }
+            let mayEmit = state.withLock { s in
+                !s.closed
+                    && (s.latestCancelSeq[id] ?? 0) < seq
+                    && s.session?.id == id
+                    && s.session?.seq == seq
+                    && s.session?.phase == .streaming
+            }
+            guard mayEmit else { return false }
+            return !SharedSpeechIPCServer.writeAllNonBlocking(fd: fd, data: data)
+        }
+        if writeFailed {
+            shutdown(sendFinalError: nil)
+        }
+    }
+
+    private func deliverFinal(id: String, seq: UInt64, response: SharedSpeechIPCFinalResponse) -> Bool {
+        guard let data = try? SharedSpeechIPCServerMessage.final(response).encodeLine() else {
+            return false
+        }
+        let outcome = managedFD.withLockedFD { fd -> (delivered: Bool, writeFailed: Bool) in
+            guard fd >= 0 else { return (false, false) }
+            let claimed = state.withLock { s -> Bool in
+                guard !s.closed,
+                      (s.latestCancelSeq[id] ?? 0) < seq,
+                      let current = s.session,
+                      current.id == id,
+                      current.seq == seq,
+                      current.phase == .finishing else {
+                    return false
+                }
+                s.session = nil
+                return true
+            }
+            guard claimed else { return (false, false) }
+            let ok = SharedSpeechIPCServer.writeAllNonBlocking(fd: fd, data: data)
+            return (ok, !ok)
+        }
+        if outcome.writeFailed {
+            shutdown(sendFinalError: nil)
+        }
+        return outcome.delivered
     }
 
     private func send(_ message: SharedSpeechIPCServerMessage) {
         guard let data = try? message.encodeLine() else { return }
-        let ok = fdLock.withLock { fd -> Bool in
+        let ok = managedFD.withLockedFD { fd -> Bool in
             guard fd >= 0 else { return false }
             return SharedSpeechIPCServer.writeAllNonBlocking(fd: fd, data: data)
         }
@@ -956,7 +1212,7 @@ private final class ClientConnection: @unchecked Sendable {
         workerTask = nil
 
         if let sendFinalError, let data = try? sendFinalError.encodeLine() {
-            fdLock.withLock { fd in
+            managedFD.withLockedFD { fd in
                 if fd >= 0 {
                     _ = SharedSpeechIPCServer.writeAllNonBlocking(fd: fd, data: data, timeoutMs: 250)
                 }
@@ -970,20 +1226,12 @@ private final class ClientConnection: @unchecked Sendable {
         }
 
         if let source = teardown.source {
-            // Cancel handler closes the FD once GCD confirms no read handler is running.
+            // Cancel handler holds `managedFD` strongly and closes the FD once GCD confirms no read handler is running.
             source.cancel()
         } else {
-            closeFileDescriptorOnce()
+            managedFD.closeOnce()
         }
         onClosed(id)
-    }
-
-    private func closeFileDescriptorOnce() {
-        fdLock.withLock { fd in
-            guard fd >= 0 else { return }
-            Darwin.close(fd)
-            fd = -1
-        }
     }
 }
 #endif
