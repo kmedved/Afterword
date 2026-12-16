@@ -226,7 +226,9 @@ public actor ImportUploadResumeTimer {
         let token = UUID()
         let delay = max(minimumDelay, date.timeIntervalSince(now))
         let sleep = self.sleep
-        let task = Task { [weak self] in
+        // Detached so callers inside a CKSyncEngineDelegate callback (which sets a private
+        // `@TaskLocal` re-entrancy marker) never leak that context into the wake-up action (CBT-50).
+        let task = Task.detached { [weak self] in
             do {
                 try await sleep(delay)
             } catch {

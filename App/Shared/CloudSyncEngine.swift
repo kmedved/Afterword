@@ -350,7 +350,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         let wasPaused = paused
         paused = state.isPausedForUserPurge || state.isPausedForAccountMismatch || isSignedOut
         if paused, let timer = importResumeTimer {
-            Task { await timer.cancel() }
+            Task.detached { await timer.cancel() }
         } else if wasPaused, !paused, importResumeTimer != nil {
             // Signed back in / resumed: a wake-up cancelled by the pause would otherwise leave paced import
             // uploads waiting for an unrelated trigger. The next batch re-holds and reschedules as needed.
@@ -369,7 +369,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             }
             importResumeTimer = timer
         }
-        Task { await timer.schedule(at: date) }
+        // Detached so CKSyncEngineDelegate's private `@TaskLocal` re-entrancy marker never leaks
+        // from `nextRecordZoneChangeBatch` / `handleEvent` into the timer or its wake-up pass (CBT-50).
+        Task.detached { await timer.schedule(at: date) }
     }
 
     private func resumePacedImportUploads() async {
@@ -708,7 +710,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             return result
         }
 
-        let task = Task<Bool, Never> { [weak self] in
+        // Detached so any caller spawned downstream of a CKSyncEngineDelegate callback cannot carry
+        // CloudKit's private `@TaskLocal` delegate marker into `engine.sendChanges()`/`fetchChanges()` (CBT-50).
+        let task = Task<Bool, Never>.detached(priority: Task.currentPriority) { [weak self] in
             guard let self else { return false }
             return await self.runSyncLoop(sendOnly: sendOnly)
         }

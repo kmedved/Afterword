@@ -279,8 +279,10 @@ final class AfterwordStore: ObservableObject {
             // Mac: other Macs' pinned-project symbols feed this Mac's dictation (names only).
             #if os(macOS)
             let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = { [weak self] change in
-                Task { @MainActor [weak self] in
-                    self?.dictation?.applySyncedProjectSymbols(change)
+                Task.detached { [weak self] in
+                    await MainActor.run {
+                        self?.dictation?.applySyncedProjectSymbols(change)
+                    }
                 }
             }
             #else
@@ -293,26 +295,27 @@ final class AfterwordStore: ObservableObject {
                     rootURL: rootURL.appendingPathComponent("CloudKit", isDirectory: true),
                     log: log,
                     onLibraryChanged: { [weak self] in
-                        Task { @MainActor [weak self] in
-                            await self?.refreshLibrary()
-                            #if os(macOS)
-                            self?.transcription?.scheduleDrain()
-                            #endif
+                        Task.detached { [weak self] in
+                            await self?.handleRemoteLibraryChange()
                         }
                     },
                     onStatusChanged: { [weak self] status in
-                        Task { @MainActor [weak self] in
-                            self?.syncStatus = status
+                        Task.detached { [weak self] in
+                            await MainActor.run {
+                                self?.syncStatus = status
+                            }
                         }
                     },
                     onRecordingsRemoved: { [weak self] recordingIDs in
-                        Task { @MainActor [weak self] in
+                        Task.detached { [weak self] in
                             await self?.handleRemoteRemoval(of: recordingIDs)
                         }
                     },
                     onDictationLedgerChanged: { [weak self] ledger in
-                        Task { @MainActor [weak self] in
-                            self?.applyRemoteDictationLedger(ledger)
+                        Task.detached { [weak self] in
+                            await MainActor.run {
+                                self?.applyRemoteDictationLedger(ledger)
+                            }
                         }
                     },
                     onProjectSymbolsChanged: projectSymbolsChanged
@@ -873,6 +876,14 @@ final class AfterwordStore: ObservableObject {
             await self.cloudSync?.markLocalRecordingCreated(id: id)
             #endif
         }
+    }
+
+    /// A remote change (another device) updated library metadata, audio, or transcripts.
+    private func handleRemoteLibraryChange() async {
+        await refreshLibrary()
+        #if os(macOS)
+        transcription?.scheduleDrain()
+        #endif
     }
 
     /// A remote change (another device) trashed, deleted, or tombstoned these recordings.

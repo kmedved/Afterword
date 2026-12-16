@@ -136,6 +136,23 @@ struct ImportUploadResumeTests {
         #expect(await timer.firedCount == 4)
         #expect(await timer.pendingDate == nil)
     }
+
+    /// CBT-50: `CKSyncEngineDelegate` sets a private `@TaskLocal` re-entrancy marker while running callbacks such as
+    /// `nextRecordZoneChangeBatch`. Scheduling the resume timer from inside such a callback must not leak that
+    /// task-local state into the timer's wake-up action (otherwise `CKSyncEngine.sendChanges()` traps on wake).
+    @Test("timer callback does not inherit caller task-local state")
+    func timerDetachesFromCallerTaskLocals() async throws {
+        let clock = FakeClock(now: t0)
+        let observed = BoolRecorder()
+        let timer = ImportUploadResumeTimer(sleep: clock.autoAdvancingSleeper()) {
+            await observed.record(DelegateContextProbe.inDelegateCallback)
+        }
+        await DelegateContextProbe.$inDelegateCallback.withValue(true) {
+            await timer.schedule(at: t0.addingTimeInterval(60), now: t0)
+        }
+        try await waitUntil { await observed.count == 1 }
+        #expect(await observed.values == [false])
+    }
 }
 
 // MARK: - Test doubles
@@ -143,6 +160,16 @@ struct ImportUploadResumeTests {
 private actor Counter {
     private(set) var value = 0
     func increment() { value += 1 }
+}
+
+private enum DelegateContextProbe {
+    @TaskLocal static var inDelegateCallback = false
+}
+
+private actor BoolRecorder {
+    private(set) var values: [Bool] = []
+    var count: Int { values.count }
+    func record(_ value: Bool) { values.append(value) }
 }
 
 /// A clock whose time moves only when a sleeper is released or auto-advances.
