@@ -141,7 +141,10 @@ final class MacDictationController: ObservableObject {
     private let latencyURL: URL
     private let syncedProjectSymbolsURL: URL
     private let sharedSpeechVocabularyURL: URL
+    private let sharedSpeechSocketURL: URL
     private let lockURL: URL
+    private let sharedSessionLock = SharedSpeechSessionLock()
+    private var sharedSpeechBridge: MacSharedSpeechIPCBridge?
     private let diagnostics: MacDictationDiagnosticCapture
     private let audio: MacDictationAudioCapture
     private let vocabularyBooster: MacVocabularyBooster
@@ -200,6 +203,7 @@ final class MacDictationController: ObservableObject {
         self.latencyURL = directory.appendingPathComponent("Latency.json")
         self.syncedProjectSymbolsURL = directory.appendingPathComponent("synced-project-symbols.json")
         self.sharedSpeechVocabularyURL = SharedSpeechExport.macVocabularyFileURL(appSupportRoot: rootURL)
+        self.sharedSpeechSocketURL = SharedSpeechExport.macEngineSocketURL(appSupportRoot: rootURL)
         self.lockURL = directory.appendingPathComponent("hotkey.lock")
         self.diagnostics = MacDictationDiagnosticCapture(
             rootDirectory: rootURL.appendingPathComponent("Diagnostics", isDirectory: true),
@@ -410,8 +414,12 @@ final class MacDictationController: ObservableObject {
         })
         // A quit inside the clipboard-restore delay must still give the user's clipboard back.
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.inserter.settlePendingRestore() }
+            MainActor.assumeIsolated {
+                self?.inserter.settlePendingRestore()
+                self?.stopSharedSpeechIPC()
+            }
         })
+        startSharedSpeechIPCIfAllowed()
         applyEnabledState()
         MacCleanupTaggerService.shared.sync(with: preferences)
         // Even when push-to-talk is disabled on this Mac (e.g. an always-on transcription hub),
@@ -426,6 +434,7 @@ final class MacDictationController: ObservableObject {
 
     /// Tears everything down (app quitting).
     func shutdown() {
+        stopSharedSpeechIPC()
         disable()
         for observer in observers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
@@ -433,6 +442,32 @@ final class MacDictationController: ObservableObject {
             DistributedNotificationCenter.default().removeObserver(observer)
         }
         observers.removeAll()
+    }
+
+    /// Starts the private shared-speech Unix-domain socket (`engine.sock`) unconditionally on launch
+    /// (including silent `open -g -j` launches and Macs where global hotkey is off or Accessibility
+    /// isn't granted), skipped only for headless CLI verifier/snapshot/nightly runs.
+    private func startSharedSpeechIPCIfAllowed() {
+        let args = ProcessInfo.processInfo.arguments
+        let isHeadlessToolRun = args.contains { arg in
+            arg.hasPrefix("--verify-") || arg == "--snapshot-dir" || arg == "--training-nightly" || arg == "--seed-demo"
+        }
+        guard !isHeadlessToolRun else { return }
+        if sharedSpeechBridge == nil {
+            sharedSpeechBridge = MacSharedSpeechIPCBridge(
+                controller: self,
+                sessionLock: sharedSessionLock,
+                transcriber: transcriber,
+                socketURL: sharedSpeechSocketURL,
+                log: log
+            )
+        }
+        sharedSpeechBridge?.start()
+    }
+
+    private func stopSharedSpeechIPC() {
+        sharedSpeechBridge?.stop()
+        sharedSpeechBridge = nil
     }
 
     private func wireCallbacks() {
@@ -504,8 +539,12 @@ final class MacDictationController: ObservableObject {
         warmTask?.cancel()
         warmTask = nil
         audio.shutdown()
-        let transcriber = transcriber
-        Task { await transcriber.unload() }
+        if case .ipc = sharedSessionLock.currentOwner {
+            // Leave the warm engine loaded while an external IPC client is mid-utterance.
+        } else {
+            let transcriber = transcriber
+            Task { await transcriber.unload() }
+        }
         engineStatus = "Not loaded"
         releaseOwnership()
         hud?.invalidate()
@@ -854,6 +893,121 @@ final class MacDictationController: ObservableObject {
         }
     }
 
+    /// Warms the dictation engine for incoming shared-speech IPC clients, even when the global
+    /// push-to-talk hotkey is turned off on this Mac.
+    func warmEngineForIPC() {
+        if warmTask != nil { return }
+        let transcriber = transcriber
+        let engine = preferences.engine
+        let variant = preferences.parakeetVariant
+        let locale = preferences.locale
+        warmTask = Task { @MainActor [weak self] in
+            let installed = await transcriber.installedParakeetVariants()
+            let installedCohere = await transcriber.installedCohereVariants()
+            let cohereBackends = await transcriber.installedCohereBackends()
+            do {
+                try await transcriber.warmUp(engine: engine, parakeetVariant: variant, locale: locale)
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.installedParakeetVariants = installed
+                self.installedCohereVariants = installedCohere
+                self.installedCohereBackends = cohereBackends
+                self.warmTask = nil
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.installedParakeetVariants = installed
+            self.installedCohereVariants = installedCohere
+            self.installedCohereBackends = cohereBackends
+            self.engineStatus = await transcriber.status()
+            self.warmTask = nil
+        }
+    }
+
+    func ipcSessionSnapshot() -> MacSharedSpeechIPCBridge.SessionSnapshot {
+        #if AFTERWORD_OWNER_BUILD
+        let trainingCapturing = MacTrainingCapture.shared.isCapturing
+        #else
+        let trainingCapturing = false
+        #endif
+        return MacSharedSpeechIPCBridge.SessionSnapshot(
+            preferences: preferences,
+            projectSymbols: projectSymbols,
+            hasSelectedCloudAPIKey: hasSelectedCloudAPIKey,
+            transcriber: transcriber,
+            isTrainingCapturing: trainingCapturing
+        )
+    }
+
+    func recordIPCDictation(
+        text: String,
+        rawText: String,
+        formattedText: String,
+        cleanedText: String,
+        engineID: String,
+        model: String?,
+        selectedEngine: String,
+        style: DictationStyle,
+        cleanupOutcome: DictationCleanupOutcome,
+        cleanupMs: Int,
+        appBundleID: String?,
+        appName: String?,
+        audioDurationMs: Int,
+        timings: DictationStageTimings,
+        samples: [Float]
+    ) {
+        let entry = DictationHistoryEntry(
+            createdAt: Date(),
+            text: text,
+            rawText: rawText,
+            engineID: engineID,
+            model: model,
+            style: style,
+            appBundleID: appBundleID,
+            appName: appName,
+            audioDurationMs: audioDurationMs,
+            insertion: .accessibility,
+            timings: timings
+        )
+        let transcription = MacDictationTranscription(
+            rawText: rawText,
+            engineID: engineID,
+            model: model,
+            audioDurationMs: audioDurationMs,
+            finishMs: timings.asrMs ?? 0
+        )
+        record(entry, transcription: transcription, historyAllowed: preferences.historyEnabled)
+
+        #if AFTERWORD_OWNER_BUILD
+        let isPrivacyBlocked = DictationPrivacyDenyList.isDenied(
+            bundleID: appBundleID,
+            extraDenied: preferences.deniedCloudBundleIDs
+        )
+        if MacTrainingCapture.shared.isCapturing, !isPrivacyBlocked {
+            var kept = TrainingDictationRecord(
+                capturedAt: entry.createdAt.timeIntervalSince1970,
+                source: .macPushToTalk,
+                rawText: rawText
+            )
+            kept.selectedEngine = selectedEngine
+            kept.actualEngine = engineID
+            kept.style = style.rawValue
+            kept.audioSeconds = Double(audioDurationMs) / 1_000
+            kept.sampleRate = 16_000
+            kept.formattedText = formattedText
+            kept.cleanedText = cleanedText
+            kept.insertedText = text
+            kept.cleanupStatus = cleanupOutcome.rawValue
+            kept.cleanupMs = cleanupMs
+            kept.delivery = "ipc"
+            kept.appBundleID = appBundleID
+            kept.totalMs = timings.releaseToInsertMs
+            kept.levels = MacDictationDiagnosticCapture.trainingLevels(samples)
+            MacTrainingCapture.shared.keep(kept, samples: samples)
+        }
+        #endif
+    }
+
     private func warmEngine(force: Bool = false) {
         guard preferences.isEnabled else { return }
         if !force, warmTask != nil { return }
@@ -1047,6 +1201,13 @@ final class MacDictationController: ObservableObject {
 
     private func startCapture(keyDownAt: TimeInterval) {
         guard preferences.isEnabled, lockDescriptor >= 0 else { return }
+        guard let sessionToken = sharedSessionLock.acquireOrReplaceHotkey() else {
+            _ = machine.handle(.reset)
+            isLatched = false
+            log.info("Dictation hotkey skipped: shared-speech IPC session is active")
+            fail("Dictation busy in another app")
+            return
+        }
         if let previous = capturing {
             // Shouldn't happen (the machine starts one capture at a time); never leak a microphone.
             discard(previous)
@@ -1055,11 +1216,13 @@ final class MacDictationController: ObservableObject {
         case .authorized:
             break
         case .notDetermined:
+            sharedSessionLock.release(sessionToken)
             _ = machine.handle(.reset)
             fail("Allow microphone access, then try again")
             Task { @MainActor [weak self] in await self?.requestMicrophone() }
             return
         default:
+            sharedSessionLock.release(sessionToken)
             _ = machine.handle(.reset)
             fail("Allow Afterword to use the microphone in System Settings → Privacy & Security")
             return
@@ -1075,7 +1238,8 @@ final class MacDictationController: ObservableObject {
             generation: generation,
             epoch: ownershipEpoch,
             preferences: preferences,
-            captureDiagnosticSamples: captureDiagSamples
+            captureDiagnosticSamples: captureDiagSamples,
+            sessionLockToken: sessionToken
         )
         dictation.timings.keyDown = keyDownAt
         capturing = dictation
@@ -1234,6 +1398,10 @@ final class MacDictationController: ObservableObject {
     private func discard(_ dictation: Dictation) {
         dictation.isDiscarded = true
         dictation.sink.close()
+        if let token = dictation.sessionLockToken {
+            dictation.sessionLockToken = nil
+            sharedSessionLock.release(token)
+        }
         if capturing === dictation {
             capturing = nil
             isMuted = false
@@ -1329,6 +1497,10 @@ final class MacDictationController: ObservableObject {
         defer {
             finishingCount -= 1
             dictation.sink.close()
+            if let token = dictation.sessionLockToken {
+                dictation.sessionLockToken = nil
+                sharedSessionLock.release(token)
+            }
         }
         let prefs = dictation.preferences
         // The insertion target is wherever focus is at release (toggle users may click into the
@@ -2299,6 +2471,7 @@ private final class Dictation {
     let preferences: MacDictationPreferences
     /// The frontmost app's process at the release instant.
     var releaseProcessID: pid_t?
+    var sessionLockToken: SharedSpeechSessionLock.Token?
     let sink: DictationForwardingSink
     var timings = DictationStageTimings()
     var isMuted = false
@@ -2313,11 +2486,13 @@ private final class Dictation {
         generation: UInt64,
         epoch: UInt64,
         preferences: MacDictationPreferences,
-        captureDiagnosticSamples: Bool = false
+        captureDiagnosticSamples: Bool = false,
+        sessionLockToken: SharedSpeechSessionLock.Token? = nil
     ) {
         self.generation = generation
         self.epoch = epoch
         self.preferences = preferences
+        self.sessionLockToken = sessionLockToken
         self.sink = DictationForwardingSink(captureDiagnosticSamples: captureDiagnosticSamples)
     }
 }

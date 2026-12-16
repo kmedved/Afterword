@@ -108,6 +108,7 @@ public struct DictationAppProfiles: Codable, Equatable, Sendable {
     public static let builtInDefaults: [String: DictationAppProfile] = [
         // AI prompt boxes & IDEs
         "com.t3tools.t3code": .prompt,
+        "local.t3tabs.desktop": .prompt,
         "com.anthropic.claudefordesktop": .prompt,
         "com.openai.codex": .prompt,
         "com.apple.dt.Xcode": .prompt,

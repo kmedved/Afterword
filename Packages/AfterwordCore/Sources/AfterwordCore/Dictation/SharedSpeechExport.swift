@@ -21,9 +21,12 @@ public enum SharedSpeechExport {
     public static let parakeetRelativePath = "Library/Application Support/models/parakeet"
     /// Relative path inside the shared-speech iOS App Group for personal vocabulary JSON.
     public static let vocabularyRelativePath = "Library/Application Support/vocabulary.json"
-    /// Subfolder inside Mac `Application Support/Afterword` holding the read-only vocabulary mirror.
+    /// Subfolder inside Mac `Application Support/Afterword` holding the read-only vocabulary mirror
+    /// and the private shared-speech Unix-domain socket.
     public static let macSharedSpeechFolderName = "shared-speech"
     public static let vocabularyFilename = "vocabulary.json"
+    public static let engineSocketFilename = "engine.sock"
+    public static let engineSocketLockFilename = "engine.sock.lock"
     /// Completion marker written last inside every mirrored Parakeet model folder.
     public static let completeMarkerName = ".afterword-complete"
 
@@ -61,6 +64,18 @@ public enum SharedSpeechExport {
         appSupportRoot
             .appendingPathComponent(macSharedSpeechFolderName, isDirectory: true)
             .appendingPathComponent(vocabularyFilename, isDirectory: false)
+    }
+
+    public static func macEngineSocketURL(appSupportRoot: URL) -> URL {
+        appSupportRoot
+            .appendingPathComponent(macSharedSpeechFolderName, isDirectory: true)
+            .appendingPathComponent(engineSocketFilename, isDirectory: false)
+    }
+
+    public static func macEngineSocketLockURL(appSupportRoot: URL) -> URL {
+        appSupportRoot
+            .appendingPathComponent(macSharedSpeechFolderName, isDirectory: true)
+            .appendingPathComponent(engineSocketLockFilename, isDirectory: false)
     }
 
     // MARK: - Vocabulary Mirror
