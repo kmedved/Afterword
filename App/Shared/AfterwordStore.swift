@@ -279,8 +279,8 @@ final class AfterwordStore: ObservableObject {
             // Mac: other Macs' pinned-project symbols feed this Mac's dictation (names only).
             #if os(macOS)
             let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = { [weak self] change in
-                Task.detached { [weak self] in
-                    await MainActor.run {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
                         self?.dictation?.applySyncedProjectSymbols(change)
                     }
                 }
@@ -295,25 +295,29 @@ final class AfterwordStore: ObservableObject {
                     rootURL: rootURL.appendingPathComponent("CloudKit", isDirectory: true),
                     log: log,
                     onLibraryChanged: { [weak self] in
-                        Task.detached { [weak self] in
-                            await self?.handleRemoteLibraryChange()
+                        DispatchQueue.main.async {
+                            Task { @MainActor [weak self] in
+                                await self?.handleRemoteLibraryChange()
+                            }
                         }
                     },
                     onStatusChanged: { [weak self] status in
-                        Task.detached { [weak self] in
-                            await MainActor.run {
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
                                 self?.syncStatus = status
                             }
                         }
                     },
                     onRecordingsRemoved: { [weak self] recordingIDs in
-                        Task.detached { [weak self] in
-                            await self?.handleRemoteRemoval(of: recordingIDs)
+                        DispatchQueue.main.async {
+                            Task { @MainActor [weak self] in
+                                await self?.handleRemoteRemoval(of: recordingIDs)
+                            }
                         }
                     },
                     onDictationLedgerChanged: { [weak self] ledger in
-                        Task.detached { [weak self] in
-                            await MainActor.run {
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
                                 self?.applyRemoteDictationLedger(ledger)
                             }
                         }
