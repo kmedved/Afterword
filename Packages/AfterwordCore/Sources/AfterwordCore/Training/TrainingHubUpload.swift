@@ -208,6 +208,9 @@ public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unche
     private var eventsCompletion: (() -> Void)?
     /// Called on the session's queue once an upload is answered (or fails).
     public var onFinish: (@Sendable () -> Void)?
+    /// Another process's session (the app filing the keyboard's answers): let go of it once its
+    /// events are in, since only one process at a time may hold a background session.
+    public var releasesAfterEvents = false
 
     public init(store: TrainingStore, configuration: URLSessionConfiguration) {
         self.store = store
@@ -333,6 +336,10 @@ public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unche
         let completion = lock.withLock {
             let completion = eventsCompletion
             eventsCompletion = nil
+            if releasesAfterEvents, sessionStorage === session {
+                session.finishTasksAndInvalidate()
+                sessionStorage = nil
+            }
             return completion
         }
         // UIKit's handler isn't Sendable; it is only ever called once, on the main queue.

@@ -527,6 +527,10 @@ http://127.0.0.1:<port>`: reachable only inside the tailnet, never Funnel. It re
 and 8443 (in use on the hub) and an HTTPS port `tailscale serve` already sends elsewhere.
 `--dry-run` prints every file and command and changes nothing.
 
+**Update the hub's Mac app before the iPhones.** A Mac build from before DEC-44 can't read
+`ios-warm-session` dictations, so its sweep would take their clips for orphans and delete them
+after the phone, trusting the receipt, has deleted its own copy.
+
 ### Pairing (nothing to do on the phone)
 
 At the next home pull after `install-listener`, the hub mints a token for that phone
@@ -578,7 +582,8 @@ anything deleted (the ledger refuses purged ids, and a `generation` going backwa
   snapshot and never leave.
 
 The hub keeps diagnostics apart from training data, in `TrainingVault/diagnostics/<device id>/`,
-the latest copy of each file, for **7 days**; **Delete Everything on the hub** removes them.
+the latest copy of each file, for **7 days**; Delete Everything on the hub (from its Settings or
+`serve delete-hub`) removes them.
 `pulls.jsonl` records each upload as `tailnet:<device id>` (transport `https`); the spike counts
 home pulls only.
 
