@@ -65,6 +65,8 @@ public enum TrainingCapture {
 /// Where a dictation came from.
 public enum TrainingSource: String, Codable, Sendable {
     case iosKeyboard = "ios-keyboard"
+    /// Dictated in the app's Warm Session (or Whisper Mode) and inserted by the keyboard (DEC-44).
+    case iosWarmSession = "ios-warm-session"
     case macPushToTalk = "mac-ptt"
 }
 

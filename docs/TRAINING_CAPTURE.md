@@ -9,7 +9,9 @@ reports, and proposed fixes scored "fixes N / breaks M". Nothing it proposes is 
 automatically ([Nightly analysis](#nightly-analysis-phase-2)). **DEC-15** makes one Mac the
 **hub** for every device: it pulls the iPhones over `devicectl` as before, and every other Mac
 hands its own push-to-talk dictations to it over a restricted SSH key
-([Macs hand off to the hub](#macs-hand-off-to-the-hub-dec-15)). The hub is whichever Mac runs
+([Macs hand off to the hub](#macs-hand-off-to-the-hub-dec-15)). **DEC-44** lets an iPhone away
+from home send to the hub too, over HTTPS on the tailnet, with the home pull kept as the backstop
+([iPhones send over the tailnet](#iphones-send-over-the-tailnet-dec-44)). The hub is whichever Mac runs
 `training-pull.py`'s agents (today M5 Hub); this document still calls it the Studio in places.
 
 ## Who gets it
@@ -40,6 +42,7 @@ hands its own push-to-talk dictations to it over a restricted SSH key
 | | Where it comes from | Kept |
 | --- | --- | --- |
 | Keyboard dictation | `KeyboardLocalDictation` (in-keyboard engines), typed into the field it started in | WAV (moved, never copied), raw → formatted → cleaned → **actually inserted** text, engine and cleanup details, non-PII field traits |
+| Warm Session dictation | `PhoneDictationSessionService` (the app's Warm Session, Whisper Mode included), typed by the keyboard into the field it started in (`source: "ios-warm-session"`, DEC-44) | the app's WAV (moved, never copied, at the microphone's rate), raw → formatted → cleaned → **actually inserted** text, engine, cleanup outcome, `promptMode: "whisper"` in Whisper Mode, non-PII field traits |
 | Dictation outcome | `DictationOutcomeTracker` (`AfterwordKeyboardKit`) | `unchanged`, `edited` (the dictation's final text only), `undone`, `redictated`, `unknown` |
 | Keyboard typing | `TypingLogger`'s word decisions and corrections (`typing.jsonl`) | **every** word's decision with its taps, the word before it, the text before the cursor (what the typing model read, up to 400 characters) and what the strip showed; every autocorrection, undo (strip, Backspace, retroactive, erase-and-retype), hand fix, retype, strip pick and kept-typed pick; and `autocorrect_kept` for each autocorrection still in the field when it was sent, left or hidden (DEC-22) |
 | Keyboard keystrokes | `TypingKeystrokeRecorder` (`keystrokes.jsonl`) | every event the typing log sees, in stretches of one field's typing: the key map, each touch (position, time, radius, key, the key under it), every edit, what the strip showed, each word's decision with the text before the cursor, the field's text when the stretch began, whenever it changed, and as it was left, and the field's traits; in **every** field the keys type in, passwords and keys included (DEC-22) |
@@ -55,8 +58,9 @@ finalized — `KeyboardCapturePolicy`): secure fields; every literal field (`Key
 type `TypingJournal` refuses to learn from (passwords, codes, usernames, emails, URLs, phone
 numbers, postal addresses, every payment-card field); search fields (`.webSearch`, Return = Search,
 Go, Google, Yahoo or Route); number and phone pads; terminal-like fields; unknown traits; a field or
-document that changed while dictating; dictations held for Paste (not typed into their field); and
-recordings retried in a later keyboard (their field is unknown). On the Mac: secure inputs, a
+document that changed while dictating; dictations held for Paste (not typed into their field);
+recordings retried in a later keyboard (their field is unknown); and Warm Session dictations the
+keyboard didn't start, or didn't type in by itself (their clip, held in `.warm/`, is dropped). On the Mac: secure inputs, a
 target that changed between key-down and release, Afterword itself, and every app on
 `DictationPrivacyDenyList`.
 
@@ -97,7 +101,9 @@ unless the keyboard saw it still in place.
 
 - **iPhone · Settings › Keyboard › Training Capture:** Keep Dictations for Training (on by
   default), Pause, Keep For, Include Everything I Type, counts and size, oldest capture and the
-  next deletion, "Collected by Mac Studio …", Forget Last Dictation, Delete Everything.
+  next deletion, "Collected by Mac Studio …", **Away From Home** (the hub it's paired with, when
+  it last sent, the last error, **Send to Hub Now**; DEC-44), Forget Last Dictation, Delete
+  Everything.
 - **Keyboard:** a tray in the recording panel while this dictation will be kept; **tap it** to
   keep this one out (it turns into an empty tray). Settings › Forget Last Dictation removes one
   already kept.
@@ -115,7 +121,8 @@ unless the keyboard saw it still in place.
 
 Forget Last and Delete Everything write a content-free tombstone first (if it can't be written,
 nothing is deleted and Settings says so), then delete locally at once; the next pull applies the
-tombstone to the Studio's copy (a Mac that hands off does so a few seconds later). After Delete
+tombstone to the Studio's copy (a Mac that hands off does so a few seconds later, and a paired
+iPhone sends it over the tailnet at once). After Delete
 Everything, nothing captured at or before it is kept, even if it was still buffered in the
 keyboard (typing is written in batches) when it ran.
 
@@ -131,7 +138,11 @@ Training/
   .lock                     flock(2) shared by the keyboard and the app
   device.json               written by the app and the keyboard
   tombstones.jsonl          forget markers (no content)
-  collected.json            written ONLY by the Studio (devicectl copy to); read-only on the phone
+  collected.json            the hub's receipt: from the home pull (devicectl copy to) or a tailnet upload's answer
+  hub.json                  where to send over the tailnet, and this phone's token: written ONLY by the hub's home pull (DEC-44)
+  upload.json               how the last tailnet upload went (Settings; what changed since)
+  .upload/                  deflated archives on their way to the hub; deleted once answered, or after 7 hours
+  .warm/<job id>.wav|.json  a Warm Session clip until the keyboard says where its text went; 1 hour at most
   2026-12-12/
     dictations.jsonl
     outcomes.jsonl          written into the dictation's capture-day folder
@@ -490,6 +501,97 @@ hub's reports list every device with its last collection, flagging any older tha
   written, everything in its folder but `device.json` goes). Every later receipt carries
   `purgeBefore`, so each iPhone and Mac deletes everything captured before it the next time it
   is collected.
+
+## iPhones send over the tailnet (DEC-44)
+
+The home `devicectl` pull reaches an iPhone only on the home network. Away from home, an iPhone
+with Tailscale on sends its store to the hub itself, over HTTPS inside the tailnet: the keyboard
+and the app each upload in a background `URLSession`, so an upload outlives the keyboard closing
+and waits out a lift or a tunnel. The hub files it with the same `handoff` as a Mac (tombstones and
+generations first, the hash-only ledger, the window and `purgeBefore`) and answers with the
+receipt, which the phone saves; the phone then deletes the audio the receipt lists, exactly as
+after a home pull. The hourly home pull stays: it is the backstop, and it is how a phone is paired.
+
+### Setup (once, on the hub)
+
+```bash
+python3 scripts/training-pull.py install-listener [--port 8765] [--https-port 10000] [--dry-run]
+python3 scripts/training-pull.py uninstall-listener [--https-port 10000]
+```
+
+`install-listener` copies the tool to `TrainingVault/bin/`, writes `TrainingVault/hub/http.json`
+(`https://<the hub's Tailscale name>:<https port>`), installs a KeepAlive LaunchAgent
+(`com.kmedved.afterword.training-listener`, `serve-http` on `127.0.0.1:<port>`, logs in
+`TrainingVault/logs/listener.log`), and runs `tailscale serve --bg --https=<https port>
+http://127.0.0.1:<port>`: reachable only inside the tailnet, never Funnel. It refuses ports 443
+and 8443 (in use on the hub) and an HTTPS port `tailscale serve` already sends elsewhere.
+`--dry-run` prints every file and command and changes nothing.
+
+### Pairing (nothing to do on the phone)
+
+At the next home pull after `install-listener`, the hub mints a token for that phone
+(`secrets.token_urlsafe(32)`), keeps only its SHA-256 in `TrainingVault/hub/tokens.json`
+(0600), and copies `hub.json` onto the phone next to `collected.json`:
+
+```json
+{"schema":"afterword.training.hub-endpoint","v":1,"url":"https://<hub>.ts.net:10000",
+ "token":"<secret>","deviceID":"<this phone's device id>","hubName":"M5 Hub","updatedAt":1765560000.0}
+```
+
+A token is bound to one device id: an upload whose `device.json` names another device is refused,
+and the phone ignores a `hub.json` that names another device. Each later home pull checks the
+phone's copy and writes a new token only when it is missing, stale or for another address. Only
+home pulls (`devicectl`) provision; an upload never does. The token never appears in a log or a
+reply.
+
+### What goes, and when
+
+| Endpoint | Body | Answer |
+| --- | --- | --- |
+| `POST /v1/handoff` | the store as a ustar archive, raw-DEFLATE compressed (`X-Afterword-Encoding: deflate`) | `{"ok","receipt","ingested","reasons"}`, the same as a Mac's SSH handoff |
+| `POST /v1/diagnostics` | `keyboard.log`, `keyboard.prev.log`, `afterword.log`, `afterword.prev.log`, `last-dictation.json` (timings and engines, never text), flat | `{"ok","files"}` |
+| `GET /v1/ping` | — | `{"ok","hub","deviceID"}` |
+
+Every request carries `Authorization: Bearer <token>`. An upload holds `device.json`,
+`tombstones.jsonl`, every day folder still holding audio (not yet collected), and every day whose
+records changed since the last snapshot the hub accepted (two minutes' slack). **Send to Hub
+Now** and the first upload to a hub send every day. The hub never deletes a record because an
+upload left it out, so a partial upload is always safe, and one arriving late can't bring back
+anything deleted (the ledger refuses purged ids, and a `generation` going backwards is refused).
+
+- **Keyboard:** a minute after it keeps a dictation (Warm Session ones too), or as it closes if
+  sooner; as it closes, typing alone when nothing went for an hour. It sends the keyboard's logs
+  and `last-dictation.json` with it, at most every 15 minutes.
+- **App:** when it opens, ten seconds after a Warm Session dictation, at once after **Forget Last
+  Dictation** or **Delete Everything**, and on **Send to Hub Now** (Settings › Keyboard ›
+  Training Capture › Away From Home, which also shows the hub, when it last sent, and why the
+  last one failed). It sends the app's log too. When iOS ends the keyboard before an answer
+  comes back, iOS wakes the app for it and the app files the receipt.
+- One upload at a time: another isn't started while one sent in the last 10 minutes is still out,
+  except by Forget, Delete Everything and Send to Hub Now.
+- **Cellular is fine** (about 2–10 MB a day: the day's keystrokes and dictation audio);
+  **Low Data Mode waits** until it's off or the phone is on Wi-Fi
+  (`allowsConstrainedNetworkAccess = false`). An upload gives up after 6 hours; the next trigger
+  sends again.
+- **Receipt-gated:** the phone deletes a clip only when the hub's receipt for this exact device and
+  generation lists it, the same rule as the home pull. Expired records are swept before every
+  snapshot and never leave.
+
+The hub keeps diagnostics apart from training data, in `TrainingVault/diagnostics/<device id>/`,
+the latest copy of each file, for **7 days**; **Delete Everything on the hub** removes them.
+`pulls.jsonl` records each upload as `tailnet:<device id>` (transport `https`); the spike counts
+home pulls only.
+
+### Warm Session clips
+
+The app's Warm Session (and Whisper Mode) used to delete its WAV as soon as it was transcribed.
+In a personal build, when capture is on and the dictation didn't start in a search or URL field,
+the app moves it to `.warm/<job id>.wav` with a draft record before it publishes the text. The
+keyboard that started the job keeps it (`source: "ios-warm-session"`, through `appendDictation`,
+so the WAV is moved again, never copied) only when the text went in by itself, into the field it
+started in, which still passes `KeyboardCapturePolicy`, and the tray wasn't tapped; it then tracks
+the outcome like any keyboard dictation. Otherwise the clip is dropped at once, and anything left
+in `.warm/` (a keyboard iOS ended meanwhile) is deleted after an hour. A hold on 中 is never kept.
 
 ## Nightly analysis (Phase 2)
 

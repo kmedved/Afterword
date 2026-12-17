@@ -417,6 +417,7 @@ public enum TrainingReportBuilder {
     private static func sourceName(_ source: String) -> String {
         switch source {
         case TrainingSource.iosKeyboard.rawValue: "iPhone keyboard"
+        case TrainingSource.iosWarmSession.rawValue: "iPhone Warm Session"
         case TrainingSource.macPushToTalk.rawValue: "Mac push-to-talk"
         default: source
         }

@@ -795,6 +795,9 @@ final class PhoneDictationSessionService: ObservableObject {
     private func finish() {
         guard let job = activeJob, state == .recording else { return }
         let stoppedAt = ContinuousClock.now
+        #if AFTERWORD_OWNER_BUILD
+        let startedAt = recordingStartedAt ?? Date()
+        #endif
         let captured = writer.end()
         if job.whisperMode {
             setPrefersNoSystemAlertInterruptions(false)
@@ -851,6 +854,9 @@ final class PhoneDictationSessionService: ObservableObject {
             // published; until then it stays the active job, so nothing starts beside it.
             guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
             var formatted: String?
+            #if AFTERWORD_OWNER_BUILD
+            var training: TrainingDictationRecord?
+            #endif
             if case .success(let raw) = outcome {
                 // Formatting is pure string work; keep it off the main actor.
                 formatted = await Task.detached(priority: .userInitiated) {
@@ -863,6 +869,17 @@ final class PhoneDictationSessionService: ObservableObject {
                     )
                 }.value
                 guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
+                #if AFTERWORD_OWNER_BUILD
+                var record = TrainingDictationRecord(capturedAt: startedAt.timeIntervalSince1970, source: .iosWarmSession, rawText: raw)
+                record.selectedEngine = preferences.warmEngine.rawValue
+                record.actualEngine = preferences.warmEngine.rawValue
+                record.promptMode = job.whisperMode ? "whisper" : nil
+                record.style = job.style.rawValue
+                record.audioSeconds = captured.duration
+                record.formattedText = formatted
+                record.cleanupTier = cleanupTier.rawValue
+                training = record
+                #endif
                 // Opt-in text-only cleanup, here in the host app only; any failure keeps the
                 // formatter's text.
                 // Never in a field that keeps dictation as heard (logins, URLs, search, terminals)
@@ -894,6 +911,11 @@ final class PhoneDictationSessionService: ObservableObject {
                     }
                     self.lastCleanupOutcome = cleaned.outcome
                     self.log.info("Keyboard dictation cleanup (\(cleanupTier.rawValue)): \(cleaned.outcome.rawValue) in \(cleaned.milliseconds) ms")
+                    #if AFTERWORD_OWNER_BUILD
+                    training?.cleanedText = formatted
+                    training?.cleanupStatus = cleaned.outcome.rawValue
+                    training?.cleanupMs = cleaned.milliseconds
+                    #endif
                 }
             }
             self.transcription = nil
@@ -916,9 +938,24 @@ final class PhoneDictationSessionService: ObservableObject {
                     self.fail("No speech heard", jobID: job.id)
                     break
                 }
+                #if AFTERWORD_OWNER_BUILD
+                // Training Capture: the clip waits (moved, not deleted) for the keyboard to say the
+                // text went into a field capture allows; never from a search or URL field.
+                if !job.blocksCleanup, var record = training {
+                    record.totalMs = stopToFieldMs
+                    PhoneTrainingCapture.stageWarm(record, audio: captured.url, jobID: job.id)
+                }
+                #endif
                 self.bridge?.publishResult(
                     KeyboardResult(jobID: job.id, text: text, style: job.style, source: .warmSession, document: job.document)
                 )
+                #if AFTERWORD_OWNER_BUILD
+                // By then the keyboard has kept (or dropped) the clip: what changed goes to the hub.
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(10))
+                    PhoneTrainingCapture.send()
+                }
+                #endif
                 self.recordWarmTelemetry(
                     engine: preferences.warmEngine,
                     parakeetVariant: preferences.parakeetVariant,

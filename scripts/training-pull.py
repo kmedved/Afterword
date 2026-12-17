@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Afterword Training Capture on the hub (M5 Hub, the collector): collect iPhones' Training folders by
-`devicectl` and the Macs' push-to-talk captures by SSH handoff (`serve`, a restricted key's forced command set up
-by `authorize-mac`) into the vault, run the nightly analysis (through the Afterword Mac app), read the reports,
-and approve text-only test cases.
+`devicectl` and by their own uploads over the tailnet (`serve-http`, a loopback listener behind `tailscale serve`,
+installed by `install-listener`; each phone's token is handed to it by a devicectl pull), and the Macs' push-to-talk
+captures by SSH handoff (`serve`, a restricted key's forced command set up by `authorize-mac`) into the vault, run
+the nightly analysis (through the Afterword Mac app), read the reports, and approve text-only test cases.
 
 The format is specified in docs/TRAINING_CAPTURE.md. Stdlib only; runs under `/usr/bin/python3 -I`.
 """
@@ -13,12 +14,18 @@ import contextlib
 import datetime
 import fcntl
 import hashlib
+import hmac
+import http
+import http.client
+import http.server
 import io
+import ipaddress
 import json
 import math
 import os
 import plistlib
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -29,8 +36,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
+import urllib.parse
+import zlib
 
 LABEL = "com.kmedved.afterword.training-pull"
 NIGHTLY_LABEL = "com.kmedved.afterword.training-nightly"
@@ -64,9 +74,37 @@ TRAINING_KEY_COMMENT = "afterword-training:"
 PUBKEY_RE = re.compile(r"\A[A-Za-z0-9+/]+={0,2}\Z")
 # The last `<key type> <base64> [comment]` on an authorized_keys line (options, if any, come first).
 AUTH_KEY_RE = re.compile(r"\A.*(?:\A|\s)((?:ssh|ecdsa|sk)-\S+)\s+([A-Za-z0-9+/]+={0,2})(?:[ \t]+(.*?))?\s*\Z")
+# A handoff's label in pulls.jsonl (`<via>:<deviceID>`), its transport, and the refusal when the credential it came
+# with belongs to another device. Neither is the devicectl spike.
+HANDOFF_VIA = {"mac": ("ssh", "this key belongs to another Mac"),
+               "tailnet": ("https", "this token belongs to another device")}
+# iPhones over the tailnet (DEC-44): a loopback HTTP listener that `tailscale serve` fronts with HTTPS (never public).
+LISTENER_LABEL = "com.kmedved.afterword.training-listener"
+HUB_DIR = "hub"
+TOKENS_FILE, TOKENS_SCHEMA = "tokens.json", "afterword.training.hub-tokens"
+HTTP_FILE, HTTP_SCHEMA = "http.json", "afterword.training.hub-http"
+ENDPOINT_SCHEMA = "afterword.training.hub-endpoint"  # the phone's `Training/hub.json`
+DEFAULT_LISTEN_PORT, DEFAULT_HTTPS_PORT = 8765, 10000
+RESERVED_HTTPS_PORTS = (443, 8443)  # served on the hub by other things
+TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+ROUTES = {"/v1/handoff": "POST", "/v1/diagnostics": "POST", "/v1/ping": "GET"}
+DRAIN_LIMIT = 16 << 20  # a refused body this small is read first, so the client gets the reply, not a reset
+DIAGNOSTICS_DIR = "diagnostics"
+DIAGNOSTICS_FILES = ("keyboard.log", "keyboard.prev.log", "afterword.log", "afterword.prev.log", "last-dictation.json")
+DIAGNOSTICS_MAX_FILE = 8 << 20
+DIAGNOSTICS_KEEP = 7 * DAY
 
 
 class PullError(Exception):
+    pass
+
+
+class TooLarge(PullError):
+    pass
+
+
+class TimedOut(PullError):
     pass
 
 
@@ -425,6 +463,8 @@ class Vault:
 # ---------------------------------------------------------------------------------------------- devicectl
 
 class Devicectl:
+    provisions_endpoint = True  # a pull also hands the phone the tailnet listener's address and its token
+
     def __init__(self, device, group, transfer_timeout=600):
         self.device, self.group, self.transfer_timeout = device, group, transfer_timeout
 
@@ -583,6 +623,10 @@ def pull_locked(vault, dev, now, rec, refresh=None):
             receipt_path = os.path.join(dev_dir, "collected.json")
             atomic_write(receipt_path, json.dumps(receipt, sort_keys=True).encode("utf-8"))
         dev.copy_to(receipt_path, PHONE_DIR + "/collected.json")
+        if getattr(dev, "provisions_endpoint", False):
+            endpoint = provision_endpoint(vault, dev, src, dev_id, now)
+            if endpoint is not None:
+                rec["endpoint"] = endpoint
         sweep_locked(vault, now)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -776,6 +820,7 @@ def sweep_locked(vault, now):
         return is_num(o.get("capturedAt")) and o["capturedAt"] > floors.get(o.get("deviceID"), vault_floor)
 
     filter_jsonl(vault.p("ledger.jsonl"), keep_ledger)
+    sweep_diagnostics(vault, now)
     filter_jsonl(vault.p("pulls.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     filter_jsonl(vault.p("nightly.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     sweep_reports(vault, now, vault_floor)
@@ -788,6 +833,23 @@ def sweep_locked(vault, now):
             items.sort(key=lambda f: f.get("approvedAt") if is_num(f.get("approvedAt")) else -math.inf, reverse=True)
             fx["fixtures"] = items[:cap]
             atomic_write(fixtures_path, json.dumps(fx, sort_keys=True).encode("utf-8"))
+
+
+def sweep_diagnostics(vault, now):
+    """A phone's diagnostics files go 7 days after they arrived (mtime), and its folder once empty. Never follows a
+    link: one is judged, and removed, itself."""
+    root = vault.p(DIAGNOSTICS_DIR)
+    for name in os.listdir(root) if is_dir(root) else []:
+        folder = os.path.join(root, name)
+        entries = [os.path.join(folder, n) for n in os.listdir(folder)] if is_dir(folder) else [folder]
+        for path in entries:
+            with contextlib.suppress(OSError):
+                if now - os.lstat(path).st_mtime > DIAGNOSTICS_KEEP:
+                    remove_path(path)
+        if is_dir(folder):
+            with contextlib.suppress(OSError):
+                if not os.listdir(folder):
+                    os.rmdir(folder)
 
 
 def live_source_keys(vault, now):
@@ -1132,13 +1194,13 @@ def spike(pulls, days, now):
 
 
 def status(vault, days, now=None, out=sys.stdout):
-    """Prints the spike for each phone pulled (by --device; Mac handoffs aren't the spike) and returns the best
-    verdict."""
+    """Prints the spike for each phone pulled (by --device; handoffs, a Mac's over SSH or a phone's over the tailnet,
+    aren't the spike) and returns the best verdict."""
     now = time.time() if now is None else now
     pulls = [o for _, o, term in jsonl(read_bytes(vault.p("pulls.jsonl"))) if term and o]
     by_device = {}
     for p in pulls:
-        if not str(p.get("device") or "").startswith("mac:"):
+        if not str(p.get("device") or "").startswith(tuple(f"{via}:" for via in HANDOFF_VIA)):
             by_device.setdefault(str(p.get("device") or "?"), []).append(p)
     cols = ["attempts", "ok", "xcodeClosed", "network", "locked", "qualifying"]
     results = {}
@@ -1201,15 +1263,15 @@ class TimedReader:
             else:
                 left = self.end - self.clock()
                 if left <= 0:
-                    raise PullError("the upload took too long")
+                    raise TimedOut("the upload took too long")
                 if not select.select([self.fd], [], [], min(self.idle, left))[0]:
-                    raise PullError("the upload took too long" if left <= self.idle else "the upload stalled")
+                    raise TimedOut("the upload took too long" if left <= self.idle else "the upload stalled")
                 chunk = os.read(self.fd, want)
             if not chunk:
                 break
             self.total += len(chunk)
             if self.total > self.max_bytes:
-                raise PullError("the upload is too large")
+                raise TooLarge("the upload is too large")
             out += chunk
         return bytes(out)
 
@@ -1239,12 +1301,19 @@ def allowed_entry(parts):
 
 
 def receive_upload(stream, dest, limits=None):
-    """Writes the store layout from an uncompressed tar stream (`bsdtar -c -f - -C <store> .`) into `dest`, an
-    empty folder. Any unsafe member (absolute, `..`, NUL or backslash, deeper than 3, a link, device or fifo)
-    refuses the whole upload. Never uses tarfile's extraction."""
+    """Writes the store layout from an uncompressed tar stream of a store (a Mac's `bsdtar -c -f - -C <store> .`, or
+    the iPhone's own ustar writer) into `dest`, an empty folder; other names are skipped."""
+    receive_tar(stream, dest, lambda parts, kind: allowed_entry(parts) == kind, limits)
+
+
+def receive_tar(stream, dest, accept, limits=None):
+    """Writes the members `accept(parts, kind)` keeps (True; False skips one; a PullError refuses the upload) from an
+    uncompressed tar stream into `dest`, an empty folder, and returns their paths. Any unsafe member (absolute, `..`,
+    NUL or backslash, deeper than 3, a link, device or fifo), or a stream without its end marker, refuses the whole
+    upload. Never uses tarfile's extraction."""
     lim = dict(HANDOFF_LIMITS, **(limits or {}))
     reader = TimedReader(stream, lim["idle"], lim["deadline"], lim["max_bytes"])
-    count = 0
+    count, written = 0, []
     try:
         with tarfile.open(fileobj=reader, mode="r|") as tf:
             for m in tf:
@@ -1258,13 +1327,13 @@ def receive_upload(stream, dest, limits=None):
                     kind = "file"
                 else:
                     raise PullError("unsafe archive entry")
-                if allowed_entry(parts) != kind:
+                if not accept(parts, kind):
                     continue
                 if kind == "dir":
                     ensure_dir(dest, *parts)
                     continue
                 if m.size > lim["max_file"]:
-                    raise PullError("a file in the upload is too large")
+                    raise TooLarge("a file in the upload is too large")
                 parent = ensure_dir(dest, *parts[:-1])
                 try:
                     fd = os.open(os.path.join(parent, parts[-1]), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -1283,36 +1352,43 @@ def receive_upload(stream, dest, limits=None):
                         raise PullError("the upload was cut short")
                     out.flush()
                     os.fsync(out.fileno())
+                written.append("/".join(parts))
             # tarfile ends quietly at end of input, even mid-archive (a dropped connection between two entries, or
             # inside a header). A whole archive has its end marker (two zero blocks) after the last entry.
             end = tf.offset
             while reader.read(1 << 16):
                 pass
-            if reader.total < end + 2 * tarfile.BLOCKSIZE:
+            if reader.total < end + 2 * tarfile.BLOCKSIZE:  # exactly the two blocks is whole: no record padding
                 raise PullError("the upload was cut short")
     except tarfile.TarError:
         raise PullError("the upload is not a readable archive")
+    return written
 
 
 class Upload:
-    """The transport for a Mac's handoff: its store, already received over SSH, filed by the same `pull` as a phone."""
+    """The transport for a handoff (a Mac's over SSH, an iPhone's over the tailnet): its store, already received,
+    filed by the same `pull` as a phone."""
+    provisions_endpoint = False
 
-    def __init__(self, folder):
-        self.folder, self.receipt = folder, None
+    def __init__(self, folder, transport="ssh"):
+        self.folder, self.transport, self.receipt = folder, transport, None
 
     def copy_from(self, rel, dest):
         os.rename(self.folder, dest)  # .handoff and .staging are both in the vault: one file system
         return True
 
     def copy_to(self, src, rel):
-        self.receipt = read_bytes(src)  # answered in the same SSH connection; the Mac saves it
+        self.receipt = read_bytes(src)  # answered on the same connection; the device saves it
 
     def probe(self):
-        return {"transport": "ssh", "unattended": False, "xcodeRunning": None}
+        return {"transport": self.transport, "unattended": False, "xcodeRunning": None}
 
 
-def handoff(vault, stream, device=None, now=None, clock=time.time, limits=None):
-    """Receives a Mac's store from `stream` (outside the vault lock), then files it with `pull`. (exit code, reply)."""
+def handoff(vault, stream, device=None, now=None, clock=time.time, limits=None, via="mac"):
+    """Receives a device's store from `stream` (outside the vault lock), then files it with `pull` as
+    `<via>:<deviceID>`: a Mac's over SSH ("mac") or an iPhone's over the tailnet ("tailnet"). Only adds what it carries,
+    so a partial store (some days) is fine. (exit code, reply)."""
+    transport, not_yours = HANDOFF_VIA[via]
     os.makedirs(vault.root, exist_ok=True)
     exclude_from_backup(vault.root)
     tmp = tempfile.mkdtemp(dir=ensure_dir(vault.root, HANDOFF_DIR))
@@ -1327,12 +1403,12 @@ def handoff(vault, stream, device=None, now=None, clock=time.time, limits=None):
         # Exactly, not case-insensitively: the ledger keys records by this string, so another spelling of the same
         # id would get past the hub's record of what it already ingested or purged.
         if device is not None and dev_id != device:
-            raise PullError("this key belongs to another Mac")
+            raise PullError(not_yours)
         local = vault.local_device_id()
         if local is not None and dev_id.lower() == local.lower():
             raise PullError("this is the hub's own capture; it is kept in place")
-        upload = Upload(src)
-        rec = pull(vault, upload, f"mac:{dev_id}", now=now, clock=clock)
+        upload = Upload(src, transport)
+        rec = pull(vault, upload, f"{via}:{dev_id}", now=now, clock=clock)
         if not rec["ok"]:
             return 1, {"ok": False, "error": rec["error"]}
         receipt = None
@@ -1442,7 +1518,8 @@ def delete_store_in_place(dev_dir, now):
 def delete_hub(vault, now=None):
     """Delete Everything on the hub (the twin of the Mac app's TrainingVault.deleteEverything): refuse everything
     captured until now (written first: if it can't be, nothing is deleted), delete the hub's own capture in place, and
-    every other device's folder, the test cases, the reports and any leftover copy. Returns purgeBefore."""
+    every other device's folder, the test cases, the reports, the phones' diagnostics and any leftover copy. Returns
+    purgeBefore. The tailnet pairings (`hub/`) stay: they aren't training data."""
     now = time.time() if now is None else now
     os.makedirs(vault.root, exist_ok=True)
     with flocked(vault.p(".lock")):
@@ -1469,7 +1546,7 @@ def delete_hub(vault, now=None):
                 remove_path(os.path.join(devroot, name))
         with flocked(vault.p(FIXTURES_LOCK)):
             remove_path(vault.p("fixtures"))
-        for folder in ("reports", STAGING_DIR, HANDOFF_DIR):
+        for folder in ("reports", DIAGNOSTICS_DIR, STAGING_DIR, HANDOFF_DIR):
             remove_path(vault.p(folder))
     return s["purgeBefore"]
 
@@ -1577,6 +1654,510 @@ def authorize_mac(vault, text, authorized_keys=None, dry_run=False, out=sys.stdo
         code, reply = 1, {"ok": False, "error": content_free(e)}
     print(json.dumps(reply, sort_keys=True), file=out, flush=True)
     return code
+
+
+# ---------------------------------------------------------------------------------------------- hub: iPhones over the tailnet
+
+def hub_dir(vault):
+    """`<vault>/hub` (0700): the tailnet pairings and the listener's address."""
+    os.makedirs(vault.root, exist_ok=True)
+    path = ensure_dir(vault.root, HUB_DIR)
+    os.chmod(path, 0o700)
+    return path
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def load_tokens(vault):
+    """{deviceID: {"sha256", "createdAt"}} from `hub/tokens.json`: one token per phone, kept only as its hash."""
+    obj = read_json(vault.p(HUB_DIR, TOKENS_FILE)) or {}
+    devices = obj.get("devices") if obj.get("schema") == TOKENS_SCHEMA else None
+    return {dev_id: entry for dev_id, entry in (devices.items() if isinstance(devices, dict) else [])
+            if is_uuid(dev_id) and isinstance(entry, dict) and isinstance(entry.get("sha256"), str)
+            and SHA256_RE.match(entry["sha256"])}
+
+
+def save_token(vault, dev_id, token, now):
+    """Pairs `token` (its hash) with this phone, replacing its previous one. Callers hold the vault lock."""
+    folder = hub_dir(vault)
+    devices = load_tokens(vault)
+    devices[dev_id] = {"sha256": token_hash(token), "createdAt": now}
+    atomic_write(os.path.join(folder, TOKENS_FILE), json.dumps(
+        {"schema": TOKENS_SCHEMA, "v": 1, "devices": devices}, sort_keys=True).encode("utf-8"))
+
+
+def mint_token(vault, dev_id, now=None):
+    token = secrets.token_urlsafe(32)
+    save_token(vault, dev_id, token, time.time() if now is None else now)
+    return token
+
+
+def token_device(vault, authorization):
+    """The phone an `Authorization: Bearer <token>` header belongs to, or None."""
+    if not isinstance(authorization, str):
+        return None
+    scheme, _, token = authorization.strip().partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token or len(token) > 512:
+        return None
+    digest, found = token_hash(token), None
+    for dev_id, entry in load_tokens(vault).items():
+        if hmac.compare_digest(entry["sha256"], digest):
+            found = dev_id
+    return found
+
+
+def http_config(url, port, https_port, now):
+    return {"schema": HTTP_SCHEMA, "v": 1, "url": url, "port": port, "httpsPort": https_port, "updatedAt": now}
+
+
+def load_http_config(vault):
+    """`hub/http.json` (written by install-listener), or None: without it no phone is given an address."""
+    obj = read_json(vault.p(HUB_DIR, HTTP_FILE))
+    if obj and obj.get("schema") == HTTP_SCHEMA and isinstance(obj.get("url"), str) and obj["url"].startswith("https://"):
+        return obj
+    return None
+
+
+def endpoint_valid(phone, dev_id, url, tokens):
+    """Whether a phone's `hub.json` still gets it in: this phone's, the current address, a token the hub knows."""
+    entry, token = tokens.get(dev_id), (phone or {}).get("token")
+    return bool(phone and phone.get("schema") == ENDPOINT_SCHEMA and phone.get("deviceID") == dev_id
+                and phone.get("url") == url and isinstance(token, str) and entry is not None
+                and hmac.compare_digest(entry["sha256"], token_hash(token)))
+
+
+def provision_endpoint(vault, dev, src, dev_id, now):
+    """After a devicectl pull: hands the phone the listener's address and its own token (`Training/hub.json`) unless
+    the copy it has (`src/hub.json`) still works. None with no listener installed, else "ok", "provisioned" or
+    "error: ..."; never raises (the pull goes on). The token goes only to the phone, and its hash to tokens.json."""
+    try:
+        conf = load_http_config(vault)
+        if conf is None:
+            return None
+        if endpoint_valid(read_json(os.path.join(src, "hub.json")), dev_id, conf["url"], load_tokens(vault)):
+            return "ok"
+        token = secrets.token_urlsafe(32)
+        body = {"schema": ENDPOINT_SCHEMA, "v": 1, "url": conf["url"], "token": token, "deviceID": dev_id,
+                "hubName": hub_name(), "updatedAt": now}
+        tmp = tempfile.mkdtemp(dir=os.path.dirname(src))
+        try:
+            path = os.path.join(tmp, "hub.json")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(json.dumps(body, sort_keys=True).encode("utf-8"))
+            dev.copy_to(path, PHONE_DIR + "/hub.json")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        save_token(vault, dev_id, token, now)  # once the phone has it: a failed copy leaves its old token working
+        return "provisioned"
+    except Exception as e:
+        return "error: " + content_free(e)
+
+
+def inflate(src, out, max_bytes, step=1 << 20):
+    """Raw DEFLATE (RFC 1951: no zlib or gzip header) from the file `src` into `out`, at most `max_bytes`: the whole
+    stream and nothing after it."""
+    d, total = zlib.decompressobj(-15), 0
+    try:
+        with open(src, "rb") as inp:
+            while True:
+                chunk = inp.read(1 << 16)
+                if not chunk:
+                    break
+                if d.eof:
+                    raise PullError("the upload was cut short")  # bytes after the end of the stream
+                data = chunk
+                while True:  # `step` at a time: a small body can inflate to a lot
+                    piece = d.decompress(data, step)
+                    total += len(piece)
+                    if total > max_bytes:
+                        raise TooLarge("the upload is too large")
+                    out.write(piece)
+                    if d.eof or (not d.unconsumed_tail and len(piece) < step):
+                        break
+                    data = d.unconsumed_tail
+    except zlib.error:
+        raise PullError("the upload is not deflate data")
+    if not d.eof or d.unused_data:
+        raise PullError("the upload was cut short")
+
+
+def diagnostics_entry(parts, kind):
+    """receive_tar's rule for a diagnostics upload: flat files with known names (`.` itself is fine)."""
+    if kind == "dir" and not parts:
+        return False
+    if kind == "file" and len(parts) == 1 and parts[0] in DIAGNOSTICS_FILES:
+        return True
+    raise PullError("not a diagnostics file")
+
+
+def store_diagnostics(vault, stream, dev_id, limits=None):
+    """Receives a phone's diagnostics files (a tar stream) outside the vault lock, then puts each in
+    `diagnostics/<deviceID>/`, replacing its older copy in one rename, under the lock. Returns their names."""
+    os.makedirs(vault.root, exist_ok=True)
+    exclude_from_backup(vault.root)
+    tmp = tempfile.mkdtemp(dir=ensure_dir(vault.root, HANDOFF_DIR))
+    try:
+        names = receive_tar(stream, tmp, diagnostics_entry, dict(limits or {}, max_file=DIAGNOSTICS_MAX_FILE))
+        with flocked(vault.p(".lock")):
+            folder = ensure_dir(vault.root, DIAGNOSTICS_DIR, dev_id)
+            for path in (vault.p(DIAGNOSTICS_DIR), folder):
+                os.chmod(path, 0o700)
+            for name in names:
+                os.replace(os.path.join(tmp, name), os.path.join(folder, name))
+            fsync_dir(folder)
+        return sorted(names)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def http_status(e):
+    return 413 if isinstance(e, TooLarge) else 408 if isinstance(e, TimedOut) else 400
+
+
+def content_length(headers):
+    """The request's Content-Length: None when there is none."""
+    raw = headers.get("Content-Length")
+    if raw is None:
+        return None
+    if not re.fullmatch(r"[0-9]{1,15}", raw.strip()):
+        raise PullError("bad Content-Length")
+    return int(raw.strip())
+
+
+class HubServer(http.server.ThreadingHTTPServer):
+    """The tailnet listener: plain HTTP on the loopback, which `tailscale serve` fronts with HTTPS. `now` fixes the
+    clock for tests; `log` gets one content-free line per request."""
+    daemon_threads = True
+
+    def __init__(self, vault, address=("127.0.0.1", DEFAULT_LISTEN_PORT), limits=None, now=None, log=None):
+        self.vault, self.now = vault, now
+        self.limits = dict(HANDOFF_LIMITS, **(limits or {}))
+        self.log, self.log_lock = log if log is not None else sys.stderr, threading.Lock()
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(address, HubRequestHandler)
+
+
+class HubRequestHandler(http.server.BaseHTTPRequestHandler):
+    """`GET /v1/ping`, `POST /v1/handoff` (a phone's store, as a tar) and `POST /v1/diagnostics` (its logs), each with
+    `Authorization: Bearer <token>`; the body may be raw DEFLATE (`X-Afterword-Encoding: deflate`). Every reply is one
+    JSON object. One request per connection (HTTP/1.0)."""
+    server_version = "AfterwordHub/1"
+    sys_version = ""
+
+    def setup(self):
+        self.timeout = self.server.limits["idle"]  # every read and write on the connection
+        super().setup()
+        self.started, self.route, self.device_id, self.received, self.body_pending = time.monotonic(), "-", None, 0, False
+
+    def log_message(self, format, *args):
+        pass  # the stock line carries the client's request line: `reply` logs a content-free one
+
+    def send_error(self, code, message=None, explain=None):
+        """What the stock parser refuses (a malformed request, an unknown method), as JSON like everything else."""
+        self.close_connection = True
+        try:
+            phrase = http.HTTPStatus(code).phrase.lower()
+        except ValueError:
+            phrase = "error"
+        self.reply(code, {"ok": False, "error": phrase})
+
+    def do_GET(self):
+        self.started = time.monotonic()
+        self.body_pending = "Content-Length" in self.headers
+        path = urllib.parse.urlsplit(self.path).path
+        self.route = path if path in ROUTES else "-"
+        try:
+            code, obj = self.answer(path)
+        except Exception as e:  # never a record's text, a path or a token
+            code, obj = 500, {"ok": False, "error": content_free(e)}
+        self.reply(code, obj)
+
+    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_GET
+
+    def answer(self, path):
+        want = ROUTES.get(path)
+        if want is None:
+            return 404, {"ok": False, "error": "not found"}
+        if self.command != want:
+            return 405, {"ok": False, "error": "method not allowed"}
+        dev = token_device(self.server.vault, self.headers.get("Authorization"))
+        if dev is None:
+            return 401, {"ok": False, "error": "not authorized"}
+        self.device_id = dev
+        if path == "/v1/ping":
+            return 200, {"ok": True, "hub": hub_name(), "deviceID": dev}
+        return self.upload(path, dev)
+
+    def upload(self, path, dev):
+        lim, vault = self.server.limits, self.server.vault
+        try:
+            length = None if "Transfer-Encoding" in self.headers else content_length(self.headers)
+        except PullError as e:
+            self.body_pending = False
+            return 400, {"ok": False, "error": str(e)}
+        if length is None:
+            self.body_pending = False
+            return 411, {"ok": False, "error": "Content-Length is required"}
+        if length > lim["max_bytes"]:
+            return 413, {"ok": False, "error": "the upload is too large"}
+        encoding = (self.headers.get("X-Afterword-Encoding") or "identity").strip().lower()
+        if encoding not in ("identity", "deflate"):
+            return 400, {"ok": False, "error": "unknown X-Afterword-Encoding"}
+        os.makedirs(vault.root, exist_ok=True)
+        folder, temps = ensure_dir(vault.root, HANDOFF_DIR), []
+        try:
+            fd, body = tempfile.mkstemp(dir=folder, prefix="body-")  # 0600
+            temps.append(body)
+            with os.fdopen(fd, "wb") as out:
+                self.receive(length, out, lim["deadline"])
+            plain = body
+            if encoding == "deflate":
+                fd, plain = tempfile.mkstemp(dir=folder, prefix="plain-")
+                temps.append(plain)
+                with os.fdopen(fd, "wb") as out:
+                    inflate(body, out, lim["max_bytes"])
+            with open(plain, "rb") as f:
+                if path == "/v1/handoff":
+                    code, reply = handoff(vault, f, device=dev, now=self.server.now, limits=lim, via="tailnet")
+                    return (200 if code == 0 else 422), reply
+                return 200, {"ok": True, "files": store_diagnostics(vault, f, dev, lim)}
+        except PullError as e:
+            return http_status(e), {"ok": False, "error": str(e)}
+        finally:
+            for temp in temps:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp)
+
+    def receive(self, length, out, deadline):
+        """The body into `out`: each read waits at most the idle limit (the socket's timeout), all of it `deadline`."""
+        self.body_pending = False
+        end = time.monotonic() + deadline
+        while self.received < length:
+            if time.monotonic() > end:
+                raise TimedOut("the upload took too long")
+            try:
+                chunk = self.rfile.read1(min(length - self.received, 1 << 16))
+            except socket.timeout:
+                raise TimedOut("the upload stalled")
+            except OSError:
+                chunk = b""
+            if not chunk:
+                raise PullError("the upload was cut short")
+            out.write(chunk)
+            self.received += len(chunk)
+
+    def drain(self):
+        """Reads (and drops) a small body that was refused unread, so the client gets the reply, not a reset."""
+        self.body_pending = False
+        with contextlib.suppress(OSError, PullError):
+            left = content_length(self.headers) or 0
+            if left > DRAIN_LIMIT:
+                return
+            while left > 0:
+                chunk = self.rfile.read1(min(left, 1 << 16))
+                if not chunk:
+                    break
+                left -= len(chunk)
+                self.received += len(chunk)
+
+    def reply(self, code, obj):
+        if self.body_pending:
+            self.drain()
+        body = dump_line(obj)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            self.close_connection = True  # the client went away
+        method = self.command if self.command in ("GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS") else "-"
+        line = (f"{utc_iso(time.time())} {method} {self.route} {code} {self.received}B "
+                f"{(self.device_id or '-')[:8]} {int((time.monotonic() - self.started) * 1000)}ms\n")
+        with self.server.log_lock, contextlib.suppress(Exception):
+            self.server.log.write(line)
+            self.server.log.flush()
+
+
+def serve_http(vault, port=None, bind="127.0.0.1", log=None):
+    """Runs the tailnet listener (the LaunchAgent's command) until it is stopped. Loopback only: `tailscale serve` is
+    the only way in."""
+    log = log if log is not None else sys.stderr
+    try:
+        loopback = ipaddress.ip_address(bind).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        raise PullError("--bind must be a loopback address: `tailscale serve` is the only way in")
+    if port is None:
+        conf = load_http_config(vault) or {}
+        port = conf["port"] if is_int(conf.get("port")) else DEFAULT_LISTEN_PORT
+    os.makedirs(vault.root, exist_ok=True)
+    exclude_from_backup(vault.root)
+    srv = HubServer(vault, (bind, port), log=log)
+    print(f"{utc_iso(time.time())} listening on {bind}:{srv.server_address[1]} for {vault.root}", file=log, flush=True)
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+    return 0
+
+
+def find_tailscale():
+    return shutil.which("tailscale") or (TAILSCALE_APP if os.access(TAILSCALE_APP, os.X_OK) else None)
+
+
+def tailscale_json(tailscale, args, run):
+    """A read-only `tailscale <args>` query's JSON object."""
+    what = "tailscale " + " ".join(args)
+    try:
+        r = run([tailscale, *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise PullError(f"{what}: {content_free(e)}")
+    if r.returncode != 0:
+        raise PullError(f"{what} failed: {(r.stderr or r.stdout or '').strip()[-300:]}")
+    try:
+        obj = json.loads((r.stdout or "").strip() or "{}")
+    except ValueError:
+        obj = None
+    if not isinstance(obj, dict):
+        raise PullError(f"{what} printed something unexpected")
+    return obj
+
+
+def tailnet_name(status_obj):
+    name = str((status_obj.get("Self") or {}).get("DNSName") or "").rstrip(".")
+    if not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", name):
+        raise PullError("`tailscale status` gives this Mac no DNS name (is Tailscale up, with MagicDNS on?)")
+    return name
+
+
+def serve_conflict(config, https_port, port):
+    """Why `tailscale serve` can't put the listener on this HTTPS port (something else has it, or it is open to the
+    Internet), or None. Already ours is fine."""
+    ours = (f"http://127.0.0.1:{port}", f"http://127.0.0.1:{port}/")
+    tcp = config.get("TCP") if isinstance(config.get("TCP"), dict) else {}
+    entry = tcp.get(str(https_port))
+    if entry is not None and not (isinstance(entry, dict) and entry.get("HTTPS")):
+        return f"port {https_port} is already served by something else"
+    web = config.get("Web") if isinstance(config.get("Web"), dict) else {}
+    for host, site in web.items():
+        if str(host).endswith(f":{https_port}"):
+            handlers = (site or {}).get("Handlers") if isinstance(site, dict) else None
+            if not isinstance(handlers, dict) or any(
+                    path != "/" or not isinstance(h, dict) or h.get("Proxy") not in ours for path, h in handlers.items()):
+                return f"port {https_port} is already served by something else"
+    public = config.get("AllowFunnel") if isinstance(config.get("AllowFunnel"), dict) else {}
+    if any(str(host).endswith(f":{https_port}") and on for host, on in public.items()):
+        return f"port {https_port} is open to the public Internet; turn that off first"
+    return None
+
+
+def check_https_port(https_port):
+    if not 0 < https_port < 65536:
+        raise PullError(f"--https-port {https_port} is not a port")
+    if https_port in RESERVED_HTTPS_PORTS:
+        raise PullError(f"--https-port {https_port} is used on the hub by other services; pick another "
+                        f"(default {DEFAULT_HTTPS_PORT})")
+
+
+def listener_plan(vault, port, https_port, tailscale, url=None, home=None, now=None):
+    """The listener's LaunchAgent, `hub/http.json` and every command, for install-listener and uninstall-listener."""
+    home = home or os.path.expanduser("~")
+    script, log = vault.p("bin", "training-pull.py"), vault.p("logs", "listener.log")
+    plist_path = os.path.join(home, "Library", "LaunchAgents", f"{LISTENER_LABEL}.plist")
+    domain = f"gui/{os.getuid()}"
+    return {"script": script, "plist_path": plist_path,
+            "plist": {"Label": LISTENER_LABEL,
+                      "ProgramArguments": ["/usr/bin/python3", "-I", script, "serve-http", "--vault", vault.root,
+                                           "--port", str(port)],
+                      "RunAtLoad": True, "KeepAlive": True, "StandardOutPath": log, "StandardErrorPath": log},
+            "http_path": vault.p(HUB_DIR, HTTP_FILE),
+            "http": http_config(url, port, https_port, now) if url else None,
+            "bootout": ["launchctl", "bootout", f"{domain}/{LISTENER_LABEL}"],
+            "bootstrap": ["launchctl", "bootstrap", domain, plist_path],
+            "serve": [tailscale, "serve", "--bg", f"--https={https_port}", f"http://127.0.0.1:{port}"],
+            "serve_off": [tailscale, "serve", f"--https={https_port}", "off"]}
+
+
+def install_listener(vault, port=DEFAULT_LISTEN_PORT, https_port=DEFAULT_HTTPS_PORT, dry_run=False, out=sys.stdout,
+                     home=None, run=subprocess.run, tailscale=None, now=None):
+    """Puts the listener on the tailnet: a KeepAlive LaunchAgent running `serve-http` on 127.0.0.1:<port>, `tailscale
+    serve` (tailnet only) on https://<this Mac's tailnet name>:<https_port>, and `hub/http.json`, written last, which
+    makes the next devicectl pull hand each phone the address and its token. `--dry-run` only reads."""
+    if not 0 < port < 65536:
+        raise PullError(f"--port {port} is not a port")
+    check_https_port(https_port)
+    tailscale = tailscale or find_tailscale()
+    if not tailscale:
+        raise PullError(f"no tailscale CLI on PATH or at {TAILSCALE_APP}")
+    name = tailnet_name(tailscale_json(tailscale, ["status", "--json"], run))
+    conflict = serve_conflict(tailscale_json(tailscale, ["serve", "status", "--json"], run), https_port, port)
+    if conflict:
+        raise PullError(f"tailscale serve: {conflict}")
+    now = time.time() if now is None else now
+    plan = listener_plan(vault, port, https_port, tailscale, f"https://{name}:{https_port}", home, now)
+    if dry_run:
+        print(f"# would copy {os.path.abspath(__file__)} -> {plan['script']}", file=out)
+        print(f"# would write {plan['plist_path']}:\n{plistlib.dumps(plan['plist']).decode()}", file=out)
+        print("# would run: " + shlex.join(plan["bootout"]) + " (failure ignored)", file=out)
+        print("# would run: " + shlex.join(plan["bootstrap"]), file=out)
+        print("# would run: " + shlex.join(plan["serve"]), file=out)
+        print(f"# would write {plan['http_path']}:\n{json.dumps(plan['http'], indent=2, sort_keys=True)}", file=out)
+        return plan
+    install_script(vault)
+    ensure_dir(vault.root, "logs")
+    os.makedirs(os.path.dirname(plan["plist_path"]), exist_ok=True)
+    atomic_write(plan["plist_path"], plistlib.dumps(plan["plist"]))
+    run(plan["bootout"], capture_output=True)
+    for cmd in (plan["bootstrap"], plan["serve"]):
+        r = run(cmd, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise PullError(f"{shlex.join(cmd)} failed: {(r.stderr or r.stdout or '').strip()[-300:]}")
+    hub_dir(vault)
+    atomic_write(plan["http_path"], json.dumps(plan["http"], sort_keys=True).encode("utf-8"))
+    print(f"Installed {LISTENER_LABEL} on 127.0.0.1:{port}, served on the tailnet at {plan['http']['url']}; "
+          f"log {plan['plist']['StandardOutPath']}. Each iPhone gets the address and its token at its next pull.",
+          file=out)
+    return plan
+
+
+def uninstall_listener(vault, https_port=None, dry_run=False, out=sys.stdout, home=None, run=subprocess.run,
+                       tailscale=None):
+    """Turns `tailscale serve` off on the listener's port, removes the LaunchAgent and `hub/http.json` (so pulls stop
+    handing out the address). The vault and the pairings (tokens.json) stay."""
+    conf = load_http_config(vault) or {}
+    if https_port is None:
+        https_port = conf["httpsPort"] if is_int(conf.get("httpsPort")) else DEFAULT_HTTPS_PORT
+    check_https_port(https_port)
+    port = conf["port"] if is_int(conf.get("port")) else DEFAULT_LISTEN_PORT
+    plan = listener_plan(vault, port, https_port, tailscale or find_tailscale() or "tailscale", home=home)
+    if dry_run:
+        for cmd in (plan["serve_off"], plan["bootout"]):
+            print("# would run: " + shlex.join(cmd), file=out)
+        print(f"# would remove {plan['plist_path']} and {plan['http_path']}", file=out)
+        return plan
+    try:
+        r = run(plan["serve_off"], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            print(f"tailscale serve off failed (turn it off by hand): {(r.stderr or r.stdout or '').strip()[-300:]}",
+                  file=out)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"tailscale serve off failed (turn it off by hand): {content_free(e)}", file=out)
+    run(plan["bootout"], capture_output=True)
+    for path in (plan["plist_path"], plan["http_path"]):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+    print(f"Removed {LISTENER_LABEL} and its tailnet address (the vault and pairings are untouched).", file=out)
+    return plan
 
 
 # ---------------------------------------------------------------------------------------------- agent & config
@@ -2458,6 +3039,9 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(self.ask(["handoff"], self.mac_tar())[0], 0)
         for folder in ("fixtures", "reports", STAGING_DIR, HANDOFF_DIR):
             open(os.path.join(ensure_dir(self.vault.root, folder), "x"), "w").close()
+        open(os.path.join(ensure_dir(self.vault.root, DIAGNOSTICS_DIR, uid(5)), "keyboard.log"), "w").close()
+        phone_token = mint_token(self.vault, uid(5), NOW)
+        self.write_http_json("https://m5-hub.tail1234.ts.net:10000")
         code, r = self.ask(["delete-hub"], now=NOW)
         self.assertEqual((code, r), (0, {"ok": True, "purgeBefore": NOW}))
         s = read_json(self.vault.p("settings.json"))
@@ -2468,8 +3052,10 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(parse_tombstones(read_bytes(os.path.join(own, "tombstones.jsonl"))),
                          [{"all": True, "generation": 4, "at": NOW}])
         self.assertEqual(list_days(own), [])
-        for folder in ("fixtures", "reports", STAGING_DIR, HANDOFF_DIR):
+        for folder in ("fixtures", "reports", DIAGNOSTICS_DIR, STAGING_DIR, HANDOFF_DIR):
             self.assertFalse(os.path.exists(self.vault.p(folder)), folder)
+        self.assertEqual(token_device(self.vault, f"Bearer {phone_token}"), uid(5))  # pairings aren't training data
+        self.assertIsNotNone(load_http_config(self.vault))
         code, r = self.ask(["handoff"], self.mac_tar(), now=NOW + 10)  # the Mac's copy from before it
         self.assertEqual(code, 0, r)
         self.assertEqual(self.ids(), [])
@@ -2602,6 +3188,389 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(os.listdir(self.vault.p(STAGING_DIR)), [])
         self.assertEqual(os.listdir(handoff_dir), ["fresh"])
 
+    # the hub: iPhones over the tailnet
+    def phone_tar(self, days=None, root=None):
+        """The store as the iPhone's uploader sends it: ustar, no `./`, dirs with a trailing slash, only `days` (all
+        when None), and exactly the two zero blocks at the end (no record padding)."""
+        root, out = root or self.train, bytearray()
+
+        def add(name, data=None):
+            info = tarfile.TarInfo(name)
+            info.mtime, info.mode = int(NOW), 0o700 if data is None else 0o600
+            if data is None:
+                info.type = tarfile.DIRTYPE
+            else:
+                info.size = len(data)
+            out.extend(info.tobuf(format=tarfile.USTAR_FORMAT))
+            if data:
+                out.extend(data + bytes(-len(data) % tarfile.BLOCKSIZE))
+        for name in STORE_FILES:
+            if is_file(os.path.join(root, name)):
+                add(name, read_bytes(os.path.join(root, name)))
+        for day, _, path in list_days(root):
+            if days is not None and day not in days:
+                continue
+            add(day + "/")
+            for fname in DAY_FILES:
+                if is_file(os.path.join(path, fname)):
+                    add(f"{day}/{fname}", read_bytes(os.path.join(path, fname)))
+            if is_dir(os.path.join(path, "audio")):
+                add(f"{day}/audio/")
+                for name in sorted(os.listdir(os.path.join(path, "audio"))):
+                    add(f"{day}/audio/{name}", read_bytes(os.path.join(path, "audio", name)))
+        return bytes(out + bytes(2 * tarfile.BLOCKSIZE))
+
+    @staticmethod
+    def deflate(data):
+        c = zlib.compressobj(9, zlib.DEFLATED, -15)
+        return c.compress(data) + c.flush()
+
+    def hub_server(self, limits=None):
+        self.http_log = io.StringIO()
+        srv = HubServer(self.vault, ("127.0.0.1", 0), limits=dict({"idle": 5.0}, **(limits or {})), now=NOW,
+                        log=self.http_log)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            srv.shutdown()
+            srv.server_close()
+            thread.join(5)
+        self.addCleanup(stop)
+        return srv.server_address[1]
+
+    def call(self, port, method, path, body=None, token=None, headers=None, deflated=False):
+        h = dict(headers or {})
+        if token is not None:
+            h["Authorization"] = f"Bearer {token}"
+        if deflated:
+            h["X-Afterword-Encoding"] = "deflate"
+        if body is not None:
+            h.setdefault("Content-Type", "application/octet-stream")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+        try:
+            conn.request(method, path, body=body, headers=h)
+            r = conn.getresponse()
+            data = r.read()
+            self.assertEqual(r.getheader("Content-Type"), "application/json")
+            return r.status, json.loads(data)
+        finally:
+            conn.close()
+
+    def raw_call(self, port, head, body=b""):
+        """Sends a request as written, then closes our side: a body shorter than its Content-Length ends early."""
+        with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
+            s.sendall(head.encode() + body)
+            s.shutdown(socket.SHUT_WR)
+            data = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        head_part, _, payload = data.partition(b"\r\n\r\n")
+        return int(head_part.split(b" ", 2)[1]), json.loads(payload)
+
+    def write_http_json(self, url):
+        hub_dir(self.vault)
+        atomic_write(self.vault.p(HUB_DIR, HTTP_FILE), json.dumps(http_config(url, 8765, 10000, NOW)).encode())
+
+    def test_tokens_mint_verify_rotate(self):
+        a, b = mint_token(self.vault, DEV, NOW), mint_token(self.vault, uid(5), NOW + 1)
+        self.assertGreaterEqual(len(a), 43)
+        self.assertEqual(token_device(self.vault, f"Bearer {a}"), DEV)
+        self.assertEqual(token_device(self.vault, f" bearer  {b} "), uid(5))
+        for bad in (None, "", a, f"Basic {a}", "Bearer ", f"Bearer {a}x", f"Bearer {a[:-1]}", "Bearer " + "x" * 600):
+            self.assertIsNone(token_device(self.vault, bad), bad)
+        c = mint_token(self.vault, DEV, NOW + 2)  # a new token replaces the old one
+        self.assertIsNone(token_device(self.vault, f"Bearer {a}"))
+        self.assertEqual((token_device(self.vault, f"Bearer {c}"), token_device(self.vault, f"Bearer {b}")), (DEV, uid(5)))
+        path = self.vault.p(HUB_DIR, TOKENS_FILE)
+        raw = read_bytes(path)
+        for t in (a, b, c):
+            self.assertNotIn(t.encode(), raw)  # only hashes
+        self.assertEqual(json.loads(raw), {"schema": TOKENS_SCHEMA, "v": 1, "devices": {
+            DEV: {"sha256": token_hash(c), "createdAt": NOW + 2}, uid(5): {"sha256": token_hash(b), "createdAt": NOW + 1}}})
+        self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.lstat(self.vault.p(HUB_DIR)).st_mode), 0o700)
+        atomic_write(path, json.dumps({"schema": TOKENS_SCHEMA, "v": 1, "devices": {
+            "not-a-device": {"sha256": token_hash(a)}, uid(6): {"sha256": "short"}}}).encode())
+        self.assertEqual(load_tokens(self.vault), {})
+        self.assertIsNone(token_device(self.vault, f"Bearer {a}"))
+
+    def test_pull_provisions_the_tailnet_endpoint(self):
+        self.assertTrue(Devicectl.provisions_endpoint)
+        self.assertFalse(Upload.provisions_endpoint)
+        self.dev.provisions_endpoint = True
+        phone_json = os.path.join(self.train, "hub.json")
+        self.dictation(1, NOW - DAY)
+        rec = self.pull()  # no listener installed: nothing to hand out
+        self.assertNotIn("endpoint", rec)
+        self.assertFalse(os.path.exists(phone_json))
+        url = "https://m5-hub.tail1234.ts.net:10000"
+        self.write_http_json(url)
+        copies, copy_to = [], self.dev.copy_to
+
+        def watched(src, rel):
+            copies.append((rel, stat.S_IMODE(os.lstat(src).st_mode)))
+            copy_to(src, rel)
+        self.dev.copy_to = watched
+        rec = self.pull()
+        self.assertEqual(rec["endpoint"], "provisioned")
+        self.assertIn((PHONE_DIR + "/hub.json", 0o600), copies)
+        phone = read_json(phone_json)
+        token = phone.pop("token")
+        self.assertEqual(phone, {"schema": ENDPOINT_SCHEMA, "v": 1, "url": url, "deviceID": DEV, "hubName": "Test Hub",
+                                 "updatedAt": NOW})
+        self.assertEqual(token_device(self.vault, f"Bearer {token}"), DEV)
+        self.assertNotIn(token, read_bytes(self.vault.p("pulls.jsonl")).decode())
+        self.assertNotIn(token.encode(), read_bytes(self.vault.p(HUB_DIR, TOKENS_FILE)))
+        self.assertEqual([n for n in os.listdir(self.vault.p(STAGING_DIR))], [])
+        before = read_bytes(phone_json)
+        self.assertEqual(self.pull()["endpoint"], "ok")  # the phone's copy still works: left alone
+        self.assertEqual(read_bytes(phone_json), before)
+        self.write_http_json(url.replace("10000", "10001"))  # the address changed
+        self.assertEqual(self.pull()["endpoint"], "provisioned")
+        renewed = read_json(phone_json)
+        self.assertEqual(renewed["url"], url.replace("10000", "10001"))
+        self.assertIsNone(token_device(self.vault, f"Bearer {token}"))
+        self.assertEqual(token_device(self.vault, f"Bearer {renewed['token']}"), DEV)
+        for change in ({"token": "stale"}, {"deviceID": uid(5)}, {"schema": "x"}):
+            with open(phone_json, "w") as f:
+                json.dump(dict(renewed, **change), f)
+            self.assertEqual(self.pull()["endpoint"], "provisioned", change)
+            renewed = read_json(phone_json)
+            self.assertEqual(token_device(self.vault, f"Bearer {renewed['token']}"), DEV)
+        working = renewed["token"]
+        os.unlink(phone_json)
+
+        def failing(src, rel):
+            if rel.endswith("/hub.json"):
+                raise PullError("devicectl copy to failed: no route")
+            copy_to(src, rel)
+        self.dev.copy_to = failing
+        rec = self.pull()  # the pull still succeeds, and the phone's old token keeps working
+        self.assertEqual((rec["ok"], rec["endpoint"]), (True, "error: devicectl copy to failed: no route"))
+        self.assertEqual(token_device(self.vault, f"Bearer {working}"), DEV)
+        self.assertTrue(is_file(os.path.join(self.train, "collected.json")))
+        self.assertEqual(self.ask(["handoff"], self.mac_tar())[0], 0)  # an upload is never provisioned
+        pulls = [o for _, o, _ in jsonl(read_bytes(self.vault.p("pulls.jsonl")))]
+        self.assertEqual(pulls[-1]["device"], f"mac:{DEV}")
+        self.assertNotIn("endpoint", pulls[-1])
+
+    def test_tailnet_handoff_over_http(self):
+        a = self.dictation(1, NOW - 2 * DAY)
+        self.typing(2, NOW - 2 * DAY)
+        token = mint_token(self.vault, DEV, NOW)
+        port = self.hub_server()
+        self.assertEqual(self.call(port, "GET", "/v1/ping", token=token),
+                         (200, {"ok": True, "hub": "Test Hub", "deviceID": DEV}))
+        code, r = self.call(port, "POST", "/v1/handoff", self.deflate(self.phone_tar()), token, deflated=True)
+        self.assertEqual(code, 200, r)
+        self.assertEqual(r["receipt"]["audioIDs"], [a])
+        self.assertEqual((r["receipt"]["deviceID"], r["receipt"]["collectorName"]), (DEV, "Test Hub"))
+        self.assertEqual((r["ingested"]["dictation"], r["ingested"]["typing"], r["ingested"]["audio"]), (1, 1, 1))
+        b = self.dictation(3, NOW - DAY)  # the next upload carries only the new day
+        code, r = self.call(port, "POST", "/v1/handoff", self.deflate(self.phone_tar(days={utc_day(NOW - DAY)})),
+                            token, deflated=True)
+        self.assertEqual(code, 200, r)
+        self.assertEqual((r["receipt"]["audioIDs"], r["ingested"]["dictation"]), ([b], 1))
+        self.assertEqual(self.ids(), sorted([a, b]))
+        self.assertEqual(self.ids("typing.jsonl"), [uid(2)])
+        self.assertTrue(is_file(self.vault.p("devices", DEV, utc_day(NOW - 2 * DAY), "audio", f"{a}.wav")))
+        c = self.dictation(4, NOW - 0.5 * DAY)  # not compressed
+        code, r = self.call(port, "POST", "/v1/handoff", self.phone_tar(days={utc_day(NOW - 0.5 * DAY)}), token)
+        self.assertEqual((code, r["receipt"]["audioIDs"]), (200, [c]), r)
+        self.assertEqual(self.ids(), sorted([a, b, c]))
+        self.assertEqual(read_json(self.vault.p("devices", DEV, "collected.json")), r["receipt"])
+        pulls = [o for _, o, _ in jsonl(read_bytes(self.vault.p("pulls.jsonl")))]
+        self.assertEqual({(p["device"], p["transport"]) for p in pulls}, {(f"tailnet:{DEV}", "https")})
+        buf = io.StringIO()
+        self.assertEqual(status(self.vault, 5, NOW, out=buf)["devices"], {"(none)": spike([], 5, NOW)})
+        self.assertNotIn("tailnet:", buf.getvalue())
+        self.assertEqual(os.listdir(self.vault.p(HANDOFF_DIR)), [])
+        log = self.http_log.getvalue()
+        self.assertEqual(len(log.splitlines()), 4)
+        self.assertIn(f"POST /v1/handoff 200 ", log)
+        self.assertIn(f" {DEV[:8]} ", log)
+        for secret in (token, "secret", DEV):
+            self.assertNotIn(secret, log)
+
+    def test_tailnet_refusals(self):
+        self.dictation(1, NOW - DAY)
+        token = mint_token(self.vault, DEV, NOW)
+        port = self.hub_server(limits={"idle": 2.0})
+        tar = self.phone_tar()
+        for headers in ({}, {"Authorization": "Bearer nope"}, {"Authorization": token}, {"Authorization": f"Basic {token}"}):
+            self.assertEqual(self.call(port, "POST", "/v1/handoff", tar, headers=headers),
+                             (401, {"ok": False, "error": "not authorized"}), headers)
+        self.assertEqual(self.call(port, "GET", "/v1/ping")[0], 401)
+        self.assertEqual(self.call(port, "GET", "/v1/other", token=token), (404, {"ok": False, "error": "not found"}))
+        self.assertEqual(self.call(port, "GET", "/v1/handoff", token=token)[0], 405)
+        self.assertEqual(self.call(port, "PUT", "/v1/handoff", b"x", token=token)[0], 405)
+        head = f"POST /v1/handoff HTTP/1.1\r\nHost: hub\r\nAuthorization: Bearer {token}\r\n"
+        self.assertEqual(self.raw_call(port, head + "\r\n"), (411, {"ok": False, "error": "Content-Length is required"}))
+        self.assertEqual(self.raw_call(port, head + f"Content-Length: {len(tar)}\r\n\r\n", tar[:-100]),
+                         (400, {"ok": False, "error": "the upload was cut short"}))
+        self.assertEqual(self.raw_call(port, head + "Content-Length: -1\r\n\r\n")[0], 400)
+        self.assertEqual(self.raw_call(port, "BREW /v1/handoff HTTP/1.1\r\n\r\n")[0], 501)
+        z = self.deflate(tar)
+        for body in (z[:len(z) // 2], z + b"more"):
+            self.assertEqual(self.call(port, "POST", "/v1/handoff", body, token, deflated=True),
+                             (400, {"ok": False, "error": "the upload was cut short"}))
+        self.assertEqual(self.call(port, "POST", "/v1/handoff", b"\xff" * 64, token, deflated=True)[0], 400)
+        self.assertEqual(self.call(port, "POST", "/v1/handoff", tar, token, {"X-Afterword-Encoding": "gzip"})[0], 400)
+        code, r = self.call(port, "POST", "/v1/handoff", tar[:len(tar) - 1024], token)  # whole body, no end marker
+        self.assertEqual((code, r["error"]), (422, "the upload was cut short"))
+        self.assertEqual(self.ids(), [])
+        small = self.hub_server(limits={"max_bytes": 4096})
+        self.assertEqual(self.call(small, "POST", "/v1/handoff", tar, token)[0], 413)
+        self.assertEqual(self.call(small, "POST", "/v1/handoff", self.deflate(bytes(8192)), token, deflated=True)[0], 413)
+        with open(os.path.join(self.train, "device.json"), "w") as f:  # another phone's store with this phone's token
+            json.dump({"schema": "afterword.training.device", "v": 1, "deviceID": uid(600), "generation": 1}, f)
+        code, r = self.call(port, "POST", "/v1/handoff", self.phone_tar(), token)
+        self.assertEqual((code, r), (422, {"ok": False, "error": "this token belongs to another device"}))
+        self.assertFalse(os.path.exists(self.vault.p("devices")))
+        self.assertFalse(os.path.exists(self.vault.p("pulls.jsonl")))
+        self.assertEqual(os.listdir(self.vault.p(HANDOFF_DIR)), [])
+        self.assertNotIn(token, self.http_log.getvalue())
+
+    def diag_tar(self, members, end=True):
+        out = bytearray()
+        for name, data, kind in members:
+            info = tarfile.TarInfo(name)
+            info.type = kind
+            if kind == tarfile.SYMTYPE:
+                info.linkname = "/etc/passwd"
+            info.size = len(data or b"")
+            out.extend(info.tobuf(format=tarfile.USTAR_FORMAT))
+            if data:
+                out.extend(data + bytes(-len(data) % tarfile.BLOCKSIZE))
+        return bytes(out + (bytes(2 * tarfile.BLOCKSIZE) if end else b""))
+
+    def test_tailnet_diagnostics(self):
+        token = mint_token(self.vault, DEV, NOW)
+        port = self.hub_server()
+        f, d = tarfile.REGTYPE, tarfile.DIRTYPE
+        tar = self.diag_tar([("./", None, d), ("./keyboard.log", b"typed words here", f),
+                             ("last-dictation.json", b'{"text": "said words"}', f)])
+        self.assertEqual(self.call(port, "POST", "/v1/diagnostics", self.deflate(tar), token, deflated=True),
+                         (200, {"ok": True, "files": ["keyboard.log", "last-dictation.json"]}))
+        folder = self.vault.p(DIAGNOSTICS_DIR, DEV)
+        self.assertEqual(read_bytes(os.path.join(folder, "keyboard.log")), b"typed words here")
+        for path, mode in ((self.vault.p(DIAGNOSTICS_DIR), 0o700), (folder, 0o700),
+                           (os.path.join(folder, "keyboard.log"), 0o600),
+                           (os.path.join(folder, "last-dictation.json"), 0o600)):
+            self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), mode, path)
+        self.assertEqual(self.call(port, "POST", "/v1/diagnostics", self.diag_tar([("keyboard.log", b"newer", f)]),
+                                   token), (200, {"ok": True, "files": ["keyboard.log"]}))
+        self.assertEqual(read_bytes(os.path.join(folder, "keyboard.log")), b"newer")
+        self.assertTrue(is_file(os.path.join(folder, "last-dictation.json")))  # not in this upload: kept
+        refused = [[("../x", b"x", f)], [("keyboard.log", b"x", f), ("notes.txt", b"x", f)], [("logs/", None, d)],
+                   [("logs/keyboard.log", b"x", f)], [("/keyboard.log", b"x", f)], [("keyboard.log", None, tarfile.SYMTYPE)],
+                   [("keyboard.log", b"a", f), ("keyboard.log", b"b", f)], [("..", None, d)]]
+        for members in refused:
+            code, r = self.call(port, "POST", "/v1/diagnostics", self.diag_tar(members), token)
+            self.assertEqual((code, r["ok"]), (400, False), members)
+            self.assertEqual(read_bytes(os.path.join(folder, "keyboard.log")), b"newer", members)
+        self.assertEqual(self.call(port, "POST", "/v1/diagnostics", self.diag_tar([("afterword.log", b"x", f)], end=False),
+                                   token), (400, {"ok": False, "error": "the upload was cut short"}))
+        big = self.diag_tar([("afterword.log", bytes(DIAGNOSTICS_MAX_FILE + 1), f)])
+        self.assertEqual(self.call(port, "POST", "/v1/diagnostics", self.deflate(big), token, deflated=True)[0], 413)
+        self.assertEqual(sorted(os.listdir(folder)), ["keyboard.log", "last-dictation.json"])
+        self.assertEqual(self.call(port, "POST", "/v1/diagnostics", tar)[0], 401)
+        self.assertEqual(os.listdir(self.vault.p(HANDOFF_DIR)), [])
+        log = self.http_log.getvalue()
+        self.assertNotIn("words", log)
+        self.assertNotIn(token, log)
+
+    def test_sweep_expires_diagnostics(self):
+        os.makedirs(self.vault.root)
+        mine, other = ensure_dir(self.vault.root, DIAGNOSTICS_DIR, DEV), ensure_dir(self.vault.root, DIAGNOSTICS_DIR, uid(5))
+        outside = os.path.join(self.tmp.name, "outside.log")
+        open(outside, "w").close()
+        for path, age in ((os.path.join(mine, "keyboard.log"), DAY), (os.path.join(mine, "afterword.log"), 8 * DAY),
+                          (os.path.join(other, "keyboard.log"), 8 * DAY)):
+            open(path, "w").close()
+            os.utime(path, (NOW - age, NOW - age))
+        link = os.path.join(mine, "last-dictation.json")
+        os.symlink(outside, link)
+        os.utime(link, (NOW - 8 * DAY, NOW - 8 * DAY), follow_symlinks=False)
+        sweep(self.vault, now=NOW)
+        self.assertEqual(os.listdir(self.vault.p(DIAGNOSTICS_DIR)), [DEV])
+        self.assertEqual(os.listdir(mine), ["keyboard.log"])
+        self.assertTrue(is_file(outside))
+
+    def test_install_listener(self):
+        home, ts, calls = os.path.join(self.tmp.name, "home"), "/fake/tailscale", []
+        served = {"config": {}}
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            out = ""
+            if cmd[1:] == ["status", "--json"]:
+                out = json.dumps({"Self": {"DNSName": "m5-hub.tail1234.ts.net.", "HostName": "M5 Hub"}})
+            elif cmd[1:] == ["serve", "status", "--json"]:
+                out = json.dumps(served["config"])
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        def install(https_port=10000, dry=True, out=None):
+            return install_listener(self.vault, 8765, https_port, dry_run=dry, out=out or io.StringIO(), home=home,
+                                    run=fake_run, tailscale=ts, now=NOW)
+        buf = io.StringIO()
+        plan = install(out=buf)
+        text = buf.getvalue()
+        self.assertIn("<key>KeepAlive</key>\n\t<true/>", text)
+        self.assertIn("--https=10000", text)
+        self.assertIn("https://m5-hub.tail1234.ts.net:10000", text)
+        self.assertNotIn("funnel", text.lower())
+        self.assertEqual(plan["plist"]["ProgramArguments"], ["/usr/bin/python3", "-I", self.vault.p("bin", "training-pull.py"),
+                                                             "serve-http", "--vault", self.vault.root, "--port", "8765"])
+        self.assertEqual((plan["plist"]["RunAtLoad"], plan["plist"]["StandardOutPath"]),
+                         (True, self.vault.p("logs", "listener.log")))
+        self.assertEqual(plan["serve"], [ts, "serve", "--bg", "--https=10000", "http://127.0.0.1:8765"])
+        self.assertEqual(calls, [[ts, "status", "--json"], [ts, "serve", "status", "--json"]])  # only read
+        self.assertFalse(os.path.exists(home) or os.path.exists(self.vault.root))
+        for port in RESERVED_HTTPS_PORTS:
+            with self.assertRaises(PullError):
+                install(https_port=port)
+        site = "m5-hub.tail1234.ts.net:10000"
+        for config in ({"TCP": {"10000": {"HTTPS": True}}, "Web": {site: {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}}},
+                       {"TCP": {"10000": {"TCPForward": "127.0.0.1:22"}}},
+                       {"TCP": {"10000": {"HTTPS": True}}, "Web": {site: {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"},
+                                                                                       "/x": {"Path": "/tmp"}}}}},
+                       {"TCP": {"10000": {"HTTPS": True}}, "Web": {site: {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}}},
+                        "AllowFunnel": {site: True}}):
+            served["config"] = config
+            with self.assertRaises(PullError, msg=config):
+                install()
+        self.assertFalse(os.path.exists(home) or os.path.exists(self.vault.root))
+        served["config"] = {"TCP": {"10000": {"HTTPS": True}, "443": {"HTTPS": True}},
+                            "Web": {site: {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}},
+                                    "m5-hub.tail1234.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}}}
+        calls.clear()  # already ours (installed before): installs again; every command is faked
+        install(dry=False)
+        self.assertEqual(calls[2:], [plan["bootout"], plan["bootstrap"], plan["serve"]])
+        self.assertEqual(read_json(self.vault.p(HUB_DIR, HTTP_FILE)),
+                         {"schema": HTTP_SCHEMA, "v": 1, "url": "https://m5-hub.tail1234.ts.net:10000", "port": 8765,
+                          "httpsPort": 10000, "updatedAt": NOW})
+        self.assertEqual(stat.S_IMODE(os.lstat(self.vault.p(HUB_DIR, HTTP_FILE)).st_mode), 0o600)
+        self.assertEqual(plistlib.loads(read_bytes(plan["plist_path"])), plan["plist"])
+        self.assertTrue(is_file(self.vault.p("bin", "training-pull.py")))
+        calls.clear()
+        buf = io.StringIO()
+        uninstall_listener(self.vault, dry_run=True, out=buf, home=home, run=fake_run, tailscale=ts)
+        self.assertEqual(calls, [])
+        self.assertIn(f"{ts} serve --https=10000 off", buf.getvalue())
+        uninstall_listener(self.vault, out=io.StringIO(), home=home, run=fake_run, tailscale=ts)
+        self.assertEqual(calls, [plan["serve_off"], plan["bootout"]])
+        self.assertFalse(os.path.lexists(plan["plist_path"]) or os.path.lexists(self.vault.p(HUB_DIR, HTTP_FILE)))
+        with self.assertRaises(PullError):
+            uninstall_listener(self.vault, https_port=443, dry_run=True, out=io.StringIO(), home=home, run=fake_run,
+                               tailscale=ts)
+        with self.assertRaises(PullError):
+            serve_http(self.vault, 0, "0.0.0.0", log=io.StringIO())
+
 
 def self_test():
     global _HUB_NAME
@@ -2616,8 +3585,8 @@ def self_test():
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="training-pull.py", description="Afterword Training Capture on the hub "
-                                 "(M5 Hub): collect iPhones by devicectl and Macs by SSH handoff into the vault, "
-                                 "analyse, report (docs/TRAINING_CAPTURE.md).")
+                                 "(M5 Hub): collect iPhones by devicectl and over the tailnet, and Macs by SSH "
+                                 "handoff, into the vault, analyse, report (docs/TRAINING_CAPTURE.md).")
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--vault", help=f"vault folder (default: $AFTERWORD_TRAINING_VAULT or {DEFAULT_VAULT})")
     sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
@@ -2666,6 +3635,21 @@ def main(argv=None):
     sv = sub.add_parser("serve", parents=[common],
                         help="answer one request from a Mac's restricted key ($SSH_ORIGINAL_COMMAND; the forced command)")
     sv.add_argument("--device", help="the Mac this key belongs to (its handoffs must carry this device id)")
+    il = sub.add_parser("install-listener", parents=[common],
+                        help="let iPhones hand off over the tailnet: a loopback listener (LaunchAgent) behind "
+                             "`tailscale serve`")
+    il.add_argument("--port", type=int, default=DEFAULT_LISTEN_PORT,
+                    help=f"loopback port of the listener (default {DEFAULT_LISTEN_PORT})")
+    il.add_argument("--https-port", type=int, default=DEFAULT_HTTPS_PORT,
+                    help=f"tailnet HTTPS port (default {DEFAULT_HTTPS_PORT}; not 443 or 8443)")
+    il.add_argument("--dry-run", action="store_true", help="print the plist, http.json and commands; change nothing")
+    ul = sub.add_parser("uninstall-listener", parents=[common],
+                        help="stop the tailnet listener and its `tailscale serve` (keeps the vault and pairings)")
+    ul.add_argument("--https-port", type=int, help=f"(default: the installed one, else {DEFAULT_HTTPS_PORT})")
+    ul.add_argument("--dry-run", action="store_true", help="print the commands; change nothing")
+    sh = sub.add_parser("serve-http", parents=[common], help="run the tailnet listener (the LaunchAgent's command)")
+    sh.add_argument("--port", type=int, help=f"(default: hub/http.json's, else {DEFAULT_LISTEN_PORT})")
+    sh.add_argument("--bind", default="127.0.0.1", help="loopback address to listen on (default 127.0.0.1)")
     sub.add_parser("self-test", help="run the offline unit tests")
     args = ap.parse_args(argv)
 
@@ -2686,6 +3670,17 @@ def main(argv=None):
         return serve(vault, request, sys.stdin.buffer, sys.stdout.buffer, device=args.device)
     if args.cmd == "authorize-mac":
         return authorize_mac(vault, sys.stdin.read(65536), args.authorized_keys, args.dry_run)
+    try:
+        if args.cmd == "serve-http":
+            return serve_http(vault, args.port, args.bind)
+        if args.cmd == "install-listener":
+            install_listener(vault, args.port, args.https_port, args.dry_run)
+            return 0
+        if args.cmd == "uninstall-listener":
+            uninstall_listener(vault, args.https_port, args.dry_run)
+            return 0
+    except PullError as e:
+        raise SystemExit(str(e))
     if args.cmd == "nightly":
         group = resolve_app_group(args.app_group) if args.device else None
         rec = nightly(vault, args.device, group, app=args.app, weekly=args.weekly,

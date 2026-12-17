@@ -69,6 +69,8 @@ public final class KeyboardDictationDelivery {
         public var finishedJobID: String?
         /// That job was the handoff (the keyboard forgets it).
         public var finishedHandoff = false
+        /// That job's result went in by itself, as this poll's first `insert`.
+        public var finishedJobInserted = false
         /// Results and held dictations that went in by themselves.
         public var insertedIDs: [String] = []
 
@@ -122,6 +124,7 @@ public final class KeyboardDictationDelivery {
                         if bridge.claimResult(result.id) {
                             insert(result.text, result.style)
                             report.insertedIDs.append(result.id)
+                            report.finishedJobInserted = true
                         }
                     } else {
                         offeredResultIDs.insert(result.id)

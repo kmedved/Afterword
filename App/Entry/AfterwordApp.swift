@@ -67,6 +67,9 @@ struct AfterwordApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         Task { await store.handleSceneBecameActive() }
+                        #if AFTERWORD_OWNER_BUILD
+                        PhoneTrainingCapture.appBecameActive()
+                        #endif
                     } else if phase == .background {
                         // Release idle ML models (hundreds of MB) so a suspended app isn't the first jetsam victim.
                         Task { await store.transcription?.unloadAllCachedModels() }
@@ -118,6 +121,19 @@ final class AfterwordAppDelegate: NSObject, UIApplicationDelegate {
         }
         return true
     }
+
+    #if AFTERWORD_OWNER_BUILD
+    /// Answers to Training Capture's tailnet uploads, the app's or the keyboard's (DEC-44).
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        if !PhoneTrainingCapture.handleBackgroundEvents(identifier: identifier, completion: completionHandler) {
+            completionHandler()
+        }
+    }
+    #endif
 }
 #elseif os(watchOS)
 final class AfterwordAppDelegate: NSObject, WKApplicationDelegate {

@@ -88,6 +88,10 @@ final class KeyboardViewController: UIInputViewController {
     /// The field an in-keyboard dictation started in, for the second privacy check (diagnostics,
     /// and Training Capture in personal builds) as it finishes.
     private var captureStart: (traits: KeyboardFieldTraits, document: UUID?)?
+    #if AFTERWORD_OWNER_BUILD
+    /// The field a warm-session dictation started in, for the same check before its clip is kept.
+    private var warmCaptureStart: (job: String, traits: KeyboardFieldTraits, document: UUID?)?
+    #endif
 
     // MARK: - Lifecycle
 
@@ -904,6 +908,11 @@ final class KeyboardViewController: UIInputViewController {
         warmJobID = job
         warmJobSentAt = Date().timeIntervalSince1970
         warmJobDocument = currentDocument
+        #if AFTERWORD_OWNER_BUILD
+        warmCaptureStart = (job, KeyboardFieldTraits(textDocumentProxy), currentDocument)
+        // A hold on 中 turns this dictation into Mandarin: nothing to learn from.
+        KeyboardTrainingHooks.skipsCurrentDictation = model.translatesNextDictation
+        #endif
         bridge.send(
             .start, jobID: job, style: model.style, sentAt: warmJobSentAt, document: warmJobDocument,
             blocksCleanup: isSearchOrURLTarget
@@ -934,6 +943,10 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         Self.handoffJob = (job, document)
+        #if AFTERWORD_OWNER_BUILD
+        warmCaptureStart = (job, KeyboardFieldTraits(textDocumentProxy), document)
+        KeyboardTrainingHooks.skipsCurrentDictation = model.translatesNextDictation
+        #endif
         let request = KeyboardLaunchRequest.startRecording(jobID: job, requestedAt: now, style: model.style)
         let opening = ContainingAppOpener.open(request.url, from: self) { [weak self] opened in
             // iOS can still decline (another app in front, a Focus filter): say so plainly.
@@ -1023,10 +1036,14 @@ final class KeyboardViewController: UIInputViewController {
             handoffJobID: handoff?.id,
             handoffDocument: handoff?.document
         )
+        var inserted: [String] = []
         let report = delivery.poll(bridge: bridge, context: context, at: now) { [weak self] text, style in
-            self?.host?.insertDictation(text, style: style)
+            inserted.append(self?.host?.insertDictation(text, style: style) ?? "")
         }
         if let job = report.finishedJobID {
+            #if AFTERWORD_OWNER_BUILD
+            settleWarmTraining(job: job, inserted: report.finishedJobInserted ? inserted.first : nil)
+            #endif
             if report.finishedHandoff { Self.handoffJob = nil }
             settledJobIDs.insert(job)
             if job == warmJobID { settleWarmJob() }
@@ -1034,6 +1051,30 @@ final class KeyboardViewController: UIInputViewController {
         let text = delivery.offer?.text
         if model.offeredDictation != text { model.offeredDictation = text }
     }
+
+    #if AFTERWORD_OWNER_BUILD
+    /// Keeps the warm session's clip for a dictation this keyboard started (`docs/TRAINING_CAPTURE.md`)
+    /// only if its text went in by itself, into the field it started in, which still passes the
+    /// privacy check, and the tray wasn't tapped; otherwise the app's staged clip is dropped.
+    private func settleWarmTraining(job: String, inserted: String?) {
+        guard let capture = KeyboardTrainingCapture.shared else { return }
+        let start = warmCaptureStart?.job == job ? warmCaptureStart : nil
+        warmCaptureStart = nil
+        let allowed = start.map {
+            KeyboardCapturePolicy.allowsFinishedCapture(
+                started: $0.traits, startedIn: $0.document,
+                finished: KeyboardFieldTraits(textDocumentProxy), finishedIn: currentDocument
+            )
+        } ?? false
+        guard let inserted, !inserted.isEmpty, allowed, !KeyboardTrainingHooks.skipsCurrentDictation else {
+            capture.discardWarmDictation(jobID: job)
+            return
+        }
+        if let kept = capture.keepWarmDictation(jobID: job, inserted: inserted, fieldTraits: nonPIIFieldTraitsSummary, typingModelState: typingModelState) {
+            host?.trackDictationOutcome(id: kept.id, capturedAt: kept.capturedAt)
+        }
+    }
+    #endif
 
     /// The strip's saved-recording notice: Retry while a recording is kept to try again.
     private func syncSavedRecording(bridge: KeyboardBridge) {
