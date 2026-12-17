@@ -243,13 +243,11 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         // iOS delays touches near the screen's side edges in a keyboard's window while it waits
-        // for system gestures; the edge keys would lag. Skip UIKit's system gate recognizers,
-        // which warn on `delaysTouchesBegan` changes.
-        for recognizer in view.window?.gestureRecognizers ?? [] {
-            let className = String(describing: type(of: recognizer))
-            guard !className.contains("SystemGestureGate") else { continue }
-            recognizer.delaysTouchesBegan = false
-        }
+        // for system gestures; the edge keys would lag. Every recognizer, the system gate's
+        // included, as Hex does (CBT-57): skipping the gate to spare a console warning left the
+        // delay in place (the Duo's edge taps arrived up to 104 ms late, shift's p90 84 ms
+        // against 26 ms for the other keys, in Training Capture's keystrokes).
+        view.window?.gestureRecognizers?.forEach { $0.delaysTouchesBegan = false }
         host?.keyboardDidAppear()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isShown else { return }
