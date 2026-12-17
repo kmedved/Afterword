@@ -12,13 +12,14 @@ word is replayed with only what the keyboard learned from earlier words (test, t
 scorecard is also reported for the later half alone.
 
 Nothing private leaves the vault: the episodes file (typed text and its context) is written under
-`TrainingVault/.replay/<random>/` (mode 0700, excluded from backups like the vault), read by the
-simulator test, and deleted when the run ends. The test writes aggregate counts only.
+`TrainingVault/.replay/<random>/` (mode 0600, excluded from backups like the vault), read by the
+simulator test, and deleted when the run ends, on SIGTERM / SIGHUP / Ctrl-C too; anything a killed run
+left there is deleted by the next run. Only records the vault still keeps are read (its window, a
+purge, the device's current generation). The test writes aggregate counts only.
 
 Usage (on the hub, Xcode app closed; xcodebuild only):
   python3 -I scripts/typing-replay.py run [--vault PATH] [--device ID] [--typing-lm ZIP]
       [--simulator "iPhone 17"] [--keep]
-  python3 -I scripts/typing-replay.py label --out FILE   # episodes only (for debugging; delete it after)
 """
 import argparse
 import datetime
@@ -28,6 +29,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -60,16 +62,32 @@ def lev(a, b):
     return d[-1][-1]
 
 
-def retention_cutoff(vault, device_dir):
-    days = []
-    for path in (os.path.join(vault, "settings.json"), os.path.join(device_dir, "device.json")):
-        try:
-            value = json.load(open(path)).get("retentionDays")
-            if isinstance(value, (int, float)) and value > 0:
-                days.append(value)
-        except (OSError, ValueError):
-            pass
-    return time.time() - min(days or [21]) * 86400
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            value = json.load(handle)
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def device_floor(vault, device_dir):
+    """What the vault still keeps for a device, as `training-pull.py`'s `device_floor` reads it: records
+    captured at or before the returned time are expired or purged, and older generations are forgotten."""
+    settings = read_json(os.path.join(vault, "settings.json"))
+    device = read_json(os.path.join(device_dir, "device.json"))
+    receipt = read_json(os.path.join(device_dir, "collected.json"))
+    days = [d for d in (number(settings.get("retentionDays")), number(device.get("retentionDays")),
+                        number(receipt.get("studioRetentionDays"))) if d and d > 0]
+    floor = time.time() - min(days or [21]) * 86400
+    for purge in (number(settings.get("purgeBefore")), number(receipt.get("purgeBefore"))):
+        if purge is not None:
+            floor = max(floor, purge)
+    return floor, number(device.get("generation")) or 0
 
 
 def load_stretches(vault, device):
@@ -78,14 +96,16 @@ def load_stretches(vault, device):
         devices = [d for d in devices if os.path.basename(d) == device]
     stretches = []
     for device_dir in devices:
-        cutoff = retention_cutoff(vault, device_dir)
+        floor, generation = device_floor(vault, device_dir)
         for path in sorted(glob.glob(os.path.join(device_dir, "*", "keystrokes.jsonl"))):
             with open(path, encoding="utf-8") as handle:
                 for line in handle:
                     if not line.strip():
                         continue
                     record = json.loads(line)
-                    if record.get("schema") != "afterword.training.keystrokes" or record.get("capturedAt", 0) < cutoff:
+                    if (record.get("schema") != "afterword.training.keystrokes"
+                            or (number(record.get("capturedAt")) or 0) <= floor
+                            or (number(record.get("generation")) or 0) < generation):
                         continue
                     stretches.append(record)
     stretches.sort(key=lambda r: r["capturedAt"])
@@ -101,7 +121,7 @@ def snapshots_by_document(stretches):
         snaps = docs.setdefault(doc, [])
         snaps.append((base, si, -1, (record.get("start") or {}).get("before", ""), "start"))
         for ei, event in enumerate(record["events"]):
-            if event["kind"] == "word_decision":
+            if event["kind"] == "word_decision" and isinstance(event.get("ctx"), str):
                 snaps.append((base + event["dt"] / 1000, si, ei, event["ctx"], "ctx"))
             elif event["kind"] == "text" and "before" in event:
                 snaps.append((base + event["dt"] / 1000, si, ei, event["before"], "text"))
@@ -125,9 +145,15 @@ def locate(prefix, text):
     return at + len(anchor)
 
 
-def final_text(snaps, after, prefix, tokens):
-    """What the word read as in the last later view that still shows it, or None."""
+def final_text(snaps, after, prefix, typed, live):
+    """What the word read as in the last later view that still shows it, or None.
+
+    The reading takes as many of the view's words (one to three) as best cover the letters typed,
+    so a run split by hand ("ofthe" -> "of the") is read whole. After a short prefix (the start of
+    a field, or a few characters) a later view may be another message in the same compose field:
+    one whose word doesn't resemble what was typed or committed ends the search."""
     final = None
+    letters = norm(typed).replace(" ", "")
     for (ts, si, ei, text, kind) in snaps:
         if (ts, si, ei) <= after:
             continue
@@ -138,11 +164,16 @@ def final_text(snaps, after, prefix, tokens):
         words = re.findall(r"\S+", rest)
         if not words:
             continue
-        match = re.match(r"\s*" + r"\s+".join([r"\S+"] * min(tokens, len(words))), rest)
+        count = min(range(1, min(3, len(words)) + 1),
+                    key=lambda n: (lev(norm(" ".join(words[:n])).replace(" ", ""), letters), n))
+        reading = " ".join(words[:count])
+        if len(prefix) < 12 and min(lev(norm(reading), norm(typed)), lev(norm(reading), norm(live))) > max(3, len(letters) // 2):
+            break
+        match = re.match(r"\s*" + r"\s+".join([r"\S+"] * count), rest)
         # A context view ending in the word is its own retyping, not where it ended up.
         if not match or (kind == "ctx" and match.end() >= len(rest)):
             continue
-        final = " ".join(words[:tokens])
+        final = reading
     return final
 
 
@@ -177,8 +208,8 @@ def label(stretches):
                 if layout is None or layout.get("posture") != "cover" or layout.get("split"):
                     skip("not the folded cover screen")
                     continue
-                ctx, typed, taps = event["ctx"], event["typed"], event.get("taps") or []
-                if not ctx.endswith(typed) or len(taps) != len(typed) or not typed.isalpha():
+                ctx, typed, taps = event.get("ctx"), event.get("typed") or "", event.get("taps") or []
+                if not isinstance(ctx, str) or not typed or not ctx.endswith(typed) or len(taps) != len(typed) or not typed.isalpha():
                     skip("taps don't cover the word")
                     continue
                 if event.get("src") != "space" or not last_touch or last_touch.get("key") != "space":
@@ -187,8 +218,7 @@ def label(stretches):
                 before = ctx[: len(ctx) - len(typed)]
                 live = event.get("replacement") or typed
                 stamp = record["capturedAt"] + event["dt"] / 1000
-                tokens = live.count(" ") + 1
-                final = final_text(docs[doc], (stamp, si, ei), before, tokens)
+                final = final_text(docs[doc], (stamp, si, ei), before, typed, live)
                 if final is None:
                     kind_ = "unresolved"
                 else:
@@ -257,7 +287,8 @@ def print_results(path):
             s = config[split]
             print(f"{config['name']:<28}{split:<9}{s['words']:>6}{s['taps']:>6}{s['tapError']:>8.1%} "
                   f"{s['missed']:>7.1f}{s['wrongFix']:>9.1f}{s['undone']:>8.1f}{s['wrong']:>7.1f}{config['p95ms']:>8.1f}")
-    print("\nper 100 scored words; tap err over words typed letter-for-letter")
+    print("\nper 100 scored words; tap err over words typed letter-for-letter; "
+          "previous word changed by the replay: " + ", ".join(f"{c['name']} {c.get('changedPreviousWord', 0)}" for c in data["configs"]))
     for config in data["configs"][1:]:
         for split in ("holdout", "all"):
             p = config["pairedVsBaseline"][split]
@@ -265,7 +296,24 @@ def print_results(path):
                   f"taps {p['tapsFixed']} fixed, {p['tapsBroken']} broken")
 
 
+def sweep_leftovers(vault):
+    """Episodes a killed run left behind: the next run removes them before writing its own."""
+    for leftover in glob.glob(os.path.join(vault, ".replay", "*")):
+        shutil.rmtree(leftover, ignore_errors=True)
+
+
+def end_on_signals():
+    """SIGTERM / SIGHUP end the run through its `finally`, so the episodes are deleted then too."""
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+
+
 def run(args):
+    end_on_signals()
+    if not args.keep:
+        sweep_leftovers(args.vault)
     stretches = load_stretches(args.vault, args.device)
     episodes, skipped = label(stretches)
     summary(episodes, skipped)
@@ -305,24 +353,15 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "label"):
-        p = sub.add_parser(name)
-        p.add_argument("--vault", default=DEFAULT_VAULT)
-        p.add_argument("--device", help="vault device id (default: every device with keystrokes)")
-        if name == "run":
-            p.add_argument("--typing-lm", help="HexTypingLM-38M-v1-fp16.zip, to replay with Smart context autocorrect on")
-            p.add_argument("--simulator", default="iPhone 17")
-            p.add_argument("--results", help="also copy the aggregate results JSON here")
-            p.add_argument("--keep", action="store_true", help="keep the scratch episodes (delete them yourself)")
-        else:
-            p.add_argument("--out", required=True)
-    args = parser.parse_args()
-    if args.command == "label":
-        episodes, skipped = label(load_stretches(args.vault, args.device))
-        summary(episodes, skipped)
-        write_episodes(args.out, episodes, skipped)
-    else:
-        run(args)
+    p = sub.add_parser("run")
+    p.add_argument("--vault", default=DEFAULT_VAULT)
+    p.add_argument("--device", help="vault device id (default: every device with keystrokes)")
+    p.add_argument("--typing-lm", help="HexTypingLM-38M-v1-fp16.zip, to replay with Smart context autocorrect on")
+    p.add_argument("--simulator", default="iPhone 17")
+    p.add_argument("--results", help="also copy the aggregate results JSON (counts only) here")
+    p.add_argument("--keep", action="store_true",
+                   help="keep the scratch episodes under the vault's .replay/ (the next run deletes them)")
+    run(parser.parse_args())
 
 
 if __name__ == "__main__":

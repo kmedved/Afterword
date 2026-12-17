@@ -85,7 +85,7 @@ final class FullKeyboardEngine {
     ///
     /// Afterword (CBT-57 / DEC-47): 12 pt and 0.5 nats a point, from Hex's 5 and 0.8. Replaying the
     /// owner's real Duo taps (`scripts/typing-replay.py`, later half held out) took wrong-key taps
-    /// from 9.0% to 5.7% (11 taps fixed, none broken); 15 pt added nothing and 0.4 nats a point
+    /// from 8.7% to 5.5% (11 taps fixed, none broken); 15 pt added nothing and 0.4 nats a point
     /// broke a deliberate tap. Still anchored: a deeper claim costs more odds, so a key's middle
     /// always types it (12 pt from each border leaves the middle 20 of a 43.5 pt pitch untouched).
     var letterReach: CGFloat = 12

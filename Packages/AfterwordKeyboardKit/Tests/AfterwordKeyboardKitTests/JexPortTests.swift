@@ -223,6 +223,19 @@ final class JexPortTests: XCTestCase {
         XCTAssertEqual(field.text, "cat the x")
     }
 
+    /// CBT-57: the next-letter odds reach 12 pt into a key; a literal field (here a username with
+    /// the default autocorrection trait) still types the key the finger came down on.
+    func testALiteralFieldTypesTheKeyUnderTheFingerWhateverTheLetterOdds() throws {
+        engine.letterOdds = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let x = try XCTUnwrap(engine.layout.key(.character("x")))
+        let point = CGPoint(x: x.hitFrame.maxX - 8, y: x.frame.midY)
+        field.contentType = .username
+        touch += 1
+        engine.touchBegan(id: touch, at: point)
+        engine.touchEnded(id: touch, at: point)
+        XCTAssertEqual(field.text, "x")
+    }
+
     func testAPullDoesNothingInALiteralFieldOrMidSwipe() throws {
         try type("teh ")
         field.secure = true

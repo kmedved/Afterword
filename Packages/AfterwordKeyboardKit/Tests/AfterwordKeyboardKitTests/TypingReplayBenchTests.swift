@@ -61,6 +61,9 @@ final class TypingReplayBenchTests: XCTestCase {
         var tapWrong: [Bool]?
         var typedMatches = false
         var committedMatches = false
+        /// The keys or autocorrect changed the text before this word (the last word's repair):
+        /// the word is still scored, read from the end of the field.
+        var changedBefore = false
         var micros: Double = 0
     }
 
@@ -178,7 +181,9 @@ final class TypingReplayBenchTests: XCTestCase {
                     keyboard.plane.began(id: touch, sample: KeyTouchSample(point: point, timestamp: clock))
                     keyboard.plane.ended(id: touch, sample: KeyTouchSample(point: point, timestamp: clock + 0.05))
                 }
-                let typed = buffer.text.hasPrefix(word.before) ? String(buffer.text.dropFirst(word.before.count)) : nil
+                let typed: String? = buffer.text.hasPrefix(word.before)
+                    ? String(buffer.text.dropFirst(word.before.count))
+                    : Self.lastWords(buffer.text, count: 1)
                 touch += 1
                 clock += 0.16
                 let space = CGPoint(x: word.space[0], y: word.space[1])
@@ -186,9 +191,10 @@ final class TypingReplayBenchTests: XCTestCase {
                 keyboard.plane.ended(id: touch, sample: KeyTouchSample(point: space, timestamp: clock + 0.05))
                 result.micros = (CFAbsoluteTimeGetCurrent() - started) * 1_000_000
                 RunLoop.main.run(until: Date().addingTimeInterval(typingLM == nil ? 0.002 : 0.02))
-                let committed: String? = buffer.text.hasPrefix(word.before)
-                    ? String(buffer.text.dropFirst(word.before.count)).trimmingCharacters(in: .whitespaces)
-                    : nil
+                result.changedBefore = !buffer.text.hasPrefix(word.before)
+                let committed: String? = result.changedBefore
+                    ? Self.lastWords(buffer.text, count: (word.label ?? word.live).split(separator: " ").count)
+                    : String(buffer.text.dropFirst(word.before.count)).trimmingCharacters(in: .whitespaces)
                 result.typedMatches = typed.map { $0.lowercased() == word.typed.lowercased() } ?? false
                 result.committedMatches = committed.map { Self.normalized($0) == Self.normalized(word.live) } ?? false
                 if let label = word.label, ["kept", "fixed", "missed", "wrongFix", "undone"].contains(word.labelKind),
@@ -210,6 +216,11 @@ final class TypingReplayBenchTests: XCTestCase {
             }
         }
         return out
+    }
+
+    static func lastWords(_ text: String, count: Int) -> String? {
+        let words = text.split(whereSeparator: \.isWhitespace)
+        return words.isEmpty ? nil : words.suffix(max(1, count)).joined(separator: " ")
     }
 
     @MainActor
@@ -274,6 +285,7 @@ final class TypingReplayBenchTests: XCTestCase {
                 "all": card(rows, only: nil),
                 "p95ms": micros.isEmpty ? 0 : micros[min(micros.count - 1, Int(Double(micros.count) * 0.95))] / 1000,
                 "pairedVsBaseline": ["holdout": paired(holdout.sorted()), "all": paired(scoredIndices)],
+                "changedPreviousWord": rows.filter(\.changedBefore).count,
             ])
         }
         let main = results[0]

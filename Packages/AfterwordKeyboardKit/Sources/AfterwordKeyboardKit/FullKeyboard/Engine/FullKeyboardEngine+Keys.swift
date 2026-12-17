@@ -151,6 +151,9 @@ extension FullKeyboardEngine {
     func key(at point: CGPoint) -> KeyboardKey? {
         let point = pointOnKeys(point)
         guard let stock = layout.hitTest(point) else { return nil }
+        // Afterword: a credential, handle or code field types the key under the finger, whatever
+        // its autocorrection trait says: neither your centres nor the next-letter odds move it.
+        guard !needsLiteralText else { return stock }
         let key = personalKey(at: point, stock: stock) ?? stock
         guard key.character != nil, !key.isNumberRow, let model = letterOdds, layerState.layer == .letters,
               field.takesWords, autocorrect.isEnabled, target.autocorrectionType != .no,
