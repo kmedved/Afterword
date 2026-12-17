@@ -72,6 +72,8 @@ enum PhoneTrainingCapture {
             configuration: TrainingHubUploader.backgroundConfiguration(identifier: identifier, appGroup: KeyboardKitStorage.appGroup)
         )
         uploader.onFinish = { Task { @MainActor in PhoneTrainingCapture.onFinish?() } }
+        // The keyboard's session is the keyboard's: the app only files the answers iOS woke it for.
+        uploader.releasesAfterEvents = identifier == TrainingHubUploader.keyboardSessionID
         uploaders[identifier] = uploader
         return uploader
     }

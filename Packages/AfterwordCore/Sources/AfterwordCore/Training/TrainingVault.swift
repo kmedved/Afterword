@@ -315,7 +315,8 @@ public final class TrainingVault: @unchecked Sendable {
             for id in deviceIDs() where id != localID {
                 try? fileManager.removeItem(at: devicesRoot.appendingPathComponent(id, isDirectory: true))
             }
-            for folder in [Self.fixturesFolderName, Self.reportsFolderName, Self.stagingFolderName, Self.handoffFolderName] {
+            // `diagnostics/`: the iPhones' logs sent over the tailnet (DEC-44).
+            for folder in [Self.fixturesFolderName, Self.reportsFolderName, Self.stagingFolderName, Self.handoffFolderName, "diagnostics"] {
                 try? fileManager.removeItem(at: root.appendingPathComponent(folder, isDirectory: true))
             }
         }
