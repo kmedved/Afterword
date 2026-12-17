@@ -448,8 +448,8 @@ final class FullKeyboardView: UIView {
     /// way up, so the size classes alone can't tell its postures apart.
     private func syncPosture() {
         guard let screen = window?.windowScene?.screen ?? window?.screen else { return }
-        let size = screen.bounds.size
-        let posture = KeyboardPosture.current(screenSize: size, isFoldable: Self.isFoldable)
+        let size = Self.simulatedFoldableScreen ?? screen.bounds.size
+        let posture = KeyboardPosture.current(screenSize: size, isFoldable: Self.simulatedFoldableScreen != nil || Self.isFoldable)
         let inset = posture == .phone ? 0 : max(0, (size.width - bounds.width) / 2)
         let phoneSize = KeyboardPhoneSize.current(screenSize: size)
         let pad = Self.isPad ? KeyboardPadPlacement.current(screenSize: size, keyboardWidth: bounds.width) : nil
@@ -481,6 +481,10 @@ final class FullKeyboardView: UIView {
 
     /// An iPad (the keyboard runs as an iPad keyboard even though the app is iPhone-only).
     static let isPad = UIDevice.current.userInterfaceIdiom == .pad
+
+    /// Afterword (CBT-57): the real-tap replay bench (`TypingReplayBenchTests`) sets the Duo's
+    /// screen here so its keys land where the recorded taps were; nil everywhere else.
+    static var simulatedFoldableScreen: CGSize?
 
     /// The iPhone Duo (`KeyboardPosture.foldableModels`), read once per process.
     static let isFoldable: Bool = {

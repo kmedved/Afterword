@@ -144,6 +144,10 @@ Keep these when merging Hex again (they are small edits inside upstream files):
   dictation, why dictation can't start), Undo dictation, a status line, the clipboard chips, or while
   the recording panel and its Live Word Preview cover the strip (`holdsStill`); the view also checks
   `showsRecording`, and the engine refuses under `needsLiteralText`.
+- **Wider anchored letter odds (CBT-57 / DEC-47):** `letterReach` 12 pt and `letterOddsPerPoint` 0.5
+  in `Engine/FullKeyboardEngine.swift` (Hex: 5 and 0.8), measured on the owner's real Duo taps by
+  `TypingReplayBenchTests` (docs/DECISIONS.md §25). `FullKeyboardView.simulatedFoldableScreen` is
+  that bench's seam for the Duo's screen.
 - **Hold space to dictate waits its turn:** `mayHoldSpaceDictate` (`FullKeyboardEngine.swift`, set in
   `FullKeyboardView.swift`) leaves the hold to the trackpad while a dictation is starting, recording
   or transcribing, so a second dictation never replaces the warm job the first one's Done stops.
