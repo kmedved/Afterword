@@ -674,6 +674,17 @@ CBT-15's diagnosis of the owner's "thenautocror act" found the decoder couldn't 
 
 ---
 
+### 24. Training Capture Off Home Wi-Fi: iPhones Push Over the Tailnet (CBT-52 / CBT-53, DEC-44, 2026-12-17)
+
+The owner asked that Training Capture "sync without being on home wifi", on the same tailnet. Evidence on M5 Hub: hourly `devicectl` pulls succeed only over `localNetwork` at home (the 2026-12-17 11:46 pull failed while the phone was out: "not able to fulfill the requested usage"), Tailscale 1.102.4 with MagicDNS and `tailscale serve` already fronting two local services on 443/8443, and the iPhone's measured volume (2026-12-13 to 12-16: 3.4–8.9 MB of audio a day, keystrokes up to 1.6 MB). The design pass (with the warm CBT-09 Fable and Carbon panelists) recommended Option 1; the owner approved it with every default. The workflow is in [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md#iphones-send-over-the-tailnet-dec-44).
+
+- **Push over HTTPS inside the tailnet, home pull kept:** a stdlib `ThreadingHTTPServer` on `127.0.0.1`, fronted by `tailscale serve` on its own port (10000, never Funnel, never 443/8443), hands each upload to the same `handoff` a Mac's SSH upload uses, so tombstones, generations, the hash-only ledger, the window, `purgeBefore` and the receipt are unchanged. Diagnostics go to a separate folder kept 7 days.
+- **Zero-setup pairing:** the home `devicectl` pull writes `hub.json` (URL and a per-phone bearer token bound to the phone's device id) onto the phone; the hub keeps only the token's SHA-256. No QR code, no typing, no shared secret across devices.
+- **Background `URLSession` from the keyboard and the app:** survives the keyboard closing and dead zones; iOS wakes the app for answers the keyboard didn't live to see. Only changed days and uncollected audio go, as a raw-DEFLATE ustar written by a small pure-Swift writer (`TrainingArchive`). Cellular allowed; Low Data Mode waits.
+- **Receipt-gated cleanup, Delete Everything at once:** the phone deletes audio only on a receipt for its exact device id and generation; Forget and Delete Everything start an upload immediately.
+- **Warm Session / Whisper Mode clips kept:** held (moved, not deleted) until the keyboard confirms the text went into an allowed field, then kept as `ios-warm-session`; otherwise dropped.
+- **Rejected:** a private CloudKit training zone (dictation audio in iCloud, where no device enforces the window; DEC-11 declined it); SSH from the phone (no client, key handling in a keyboard extension); a public Funnel endpoint; waking the hub to pull over the tailnet (`devicectl` can't reach a phone off the local network).
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

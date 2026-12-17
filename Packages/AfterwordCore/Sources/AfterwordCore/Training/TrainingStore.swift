@@ -18,6 +18,16 @@ public final class TrainingStore: @unchecked Sendable {
     public static let keystrokesFileName = "keystrokes.jsonl"
     public static let audioFolderName = "audio"
     public static let derivedFolderName = "derived"
+    /// Where the hub's home pull says to send this store over the tailnet (`TrainingHubEndpoint`).
+    public static let hubEndpointFileName = "hub.json"
+    /// How the last tailnet upload went (`TrainingHubUploadStatus`).
+    public static let uploadStatusFileName = "upload.json"
+    /// Archives on their way to the hub, deleted once answered (or after `uploadKeepSeconds`).
+    static let uploadFolderName = ".upload"
+    /// Warm Session clips waiting for the keyboard to say whether they went into an allowed field.
+    static let warmFolderName = ".warm"
+    static let uploadKeepSeconds: Double = 7 * 3_600
+    static let warmKeepSeconds: Double = 3_600
     static let lockFileName = ".lock"
 
     public struct Summary: Equatable, Sendable {
@@ -104,24 +114,31 @@ public final class TrainingStore: @unchecked Sendable {
     /// Copies what the hub collects (`device.json`, `tombstones.jsonl` and each day's records
     /// and audio; never `derived/`, the receipt or the lock) into `destination`, a folder that
     /// must not exist yet, under the lock so no capture or forget is half-copied. On APFS the
-    /// audio is cloned, not duplicated. Returns false (and leaves nothing) on any failure.
-    public func exportSnapshot(to destination: URL) -> Bool {
+    /// audio is cloned, not duplicated. With `changedSince`, a day goes only when one of its
+    /// record files changed after that moment or it still holds audio (not yet collected): the
+    /// hub never deletes a record because an upload left it out. Returns false (and leaves
+    /// nothing) on any failure.
+    public func exportSnapshot(to destination: URL, changedSince: Double? = nil) -> Bool {
         withLock(orElse: false) {
             guard readDevice() != nil, !fileManager.fileExists(atPath: destination.path),
                   (try? fileManager.createDirectory(at: destination, withIntermediateDirectories: false)) != nil else { return false }
+            let recordFiles = [Self.dictationsFileName, Self.outcomesFileName, Self.typingFileName, Self.keystrokesFileName]
             do {
                 for name in [Self.deviceFileName, Self.tombstonesFileName] {
                     let source = root.appendingPathComponent(name)
                     if isRegularFile(source) { try fileManager.copyItem(at: source, to: destination.appendingPathComponent(name)) }
                 }
                 for day in dayFolders() {
+                    let audio = audioFiles(in: day).filter(isRegularFile)
+                    if let changedSince, audio.isEmpty, !recordFiles.contains(where: { modified(day.appendingPathComponent($0)) > changedSince }) {
+                        continue
+                    }
                     let copy = destination.appendingPathComponent(day.lastPathComponent, isDirectory: true)
                     try fileManager.createDirectory(at: copy, withIntermediateDirectories: false)
-                    for name in [Self.dictationsFileName, Self.outcomesFileName, Self.typingFileName, Self.keystrokesFileName] {
+                    for name in recordFiles {
                         let source = day.appendingPathComponent(name)
                         if isRegularFile(source) { try fileManager.copyItem(at: source, to: copy.appendingPathComponent(name)) }
                     }
-                    let audio = audioFiles(in: day).filter(isRegularFile)
                     if !audio.isEmpty {
                         let audioCopy = copy.appendingPathComponent(Self.audioFolderName, isDirectory: true)
                         try fileManager.createDirectory(at: audioCopy, withIntermediateDirectories: false)
@@ -157,6 +174,92 @@ public final class TrainingStore: @unchecked Sendable {
         }
     }
 
+    // MARK: Tailnet upload (DEC-44)
+
+    /// The hub's endpoint, only when it names this device exactly.
+    public func hubEndpoint() -> TrainingHubEndpoint? {
+        withLock(orElse: nil) {
+            guard let info = readDevice(), let endpoint: TrainingHubEndpoint = readJSON(root.appendingPathComponent(Self.hubEndpointFileName)),
+                  endpoint.isUsable, endpoint.deviceID == info.deviceID else { return nil }
+            return endpoint
+        }
+    }
+
+    public func uploadStatus() -> TrainingHubUploadStatus {
+        withLock(orElse: TrainingHubUploadStatus()) {
+            readJSON(root.appendingPathComponent(Self.uploadStatusFileName)) ?? TrainingHubUploadStatus()
+        }
+    }
+
+    @discardableResult
+    public func updateUploadStatus(_ change: (inout TrainingHubUploadStatus) -> Void) -> TrainingHubUploadStatus? {
+        withLock(orElse: nil) {
+            var status: TrainingHubUploadStatus = readJSON(root.appendingPathComponent(Self.uploadStatusFileName)) ?? TrainingHubUploadStatus()
+            change(&status)
+            guard let data = try? Self.encoder.encode(status), write(data, to: root.appendingPathComponent(Self.uploadStatusFileName)) else { return nil }
+            return status
+        }
+    }
+
+    /// The folder archives wait in on their way to the hub (created on demand).
+    func uploadFolder() -> URL? {
+        withLock(orElse: nil) {
+            let folder = root.appendingPathComponent(Self.uploadFolderName, isDirectory: true)
+            return ensureDirectory(folder) ? folder : nil
+        }
+    }
+
+    // MARK: Warm Session clips
+
+    /// Holds a finished Warm Session clip (moved, never copied) and its record until the keyboard
+    /// says whether the text went into a field capture allows. Only while capturing; otherwise,
+    /// or on any failure, `audio` stays the caller's. Returns whether it was staged.
+    @discardableResult
+    public func stageWarmDictation(_ record: TrainingDictationRecord, audio: URL, jobID: String) -> Bool {
+        guard TrainingCapture.isValidID(jobID), let data = try? Self.encoder.encode(record) else { return false }
+        return withLock(orElse: false) {
+            guard readDevice()?.isCapturing == true, TrainingCapture.isValidID(record.id) else { return false }
+            let folder = root.appendingPathComponent(Self.warmFolderName, isDirectory: true)
+            let wav = folder.appendingPathComponent("\(jobID).wav")
+            guard ensureDirectory(folder), (try? fileManager.moveItem(at: audio, to: wav)) != nil else { return false }
+            protect(wav)
+            guard write(data, to: folder.appendingPathComponent("\(jobID).json")) else {
+                try? fileManager.moveItem(at: wav, to: audio)
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Keeps a staged Warm Session dictation as `appendDictation` would, after `change` fills in
+    /// what the keyboard knows (what went in, the field). Whatever happens, nothing stays staged.
+    @discardableResult
+    public func keepStagedWarm(jobID: String, _ change: (inout TrainingDictationRecord) -> Void) -> TrainingDictationRecord? {
+        guard TrainingCapture.isValidID(jobID) else { return nil }
+        return withLock(orElse: nil) {
+            let folder = root.appendingPathComponent(Self.warmFolderName, isDirectory: true)
+            let wav = folder.appendingPathComponent("\(jobID).wav")
+            let json = folder.appendingPathComponent("\(jobID).json")
+            defer {
+                try? fileManager.removeItem(at: json)
+                try? fileManager.removeItem(at: wav)
+            }
+            guard var record: TrainingDictationRecord = readJSON(json) else { return nil }
+            change(&record)
+            return appendDictationLocked(record, audio: isRegularFile(wav) ? wav : nil)
+        }
+    }
+
+    /// Drops a staged Warm Session clip (it went nowhere capture allows, or the tray was tapped).
+    public func discardStagedWarm(jobID: String) {
+        guard TrainingCapture.isValidID(jobID) else { return }
+        withLock(orElse: ()) {
+            let folder = root.appendingPathComponent(Self.warmFolderName, isDirectory: true)
+            try? fileManager.removeItem(at: folder.appendingPathComponent("\(jobID).json"))
+            try? fileManager.removeItem(at: folder.appendingPathComponent("\(jobID).wav"))
+        }
+    }
+
     // MARK: Capture
 
     /// Keeps one dictation: moves `audio` (never copies it) into the record's day folder, then
@@ -165,30 +268,32 @@ public final class TrainingStore: @unchecked Sendable {
     /// left for the caller to discard. Returns the kept record.
     @discardableResult
     public func appendDictation(_ record: TrainingDictationRecord, audio: URL?) -> TrainingDictationRecord? {
-        withLock(orElse: nil) {
-            guard let info = readDevice(), info.isCapturing, TrainingCapture.isValidID(record.id),
-                  record.capturedAt > lastDeleteEverything() else { return nil }
-            var record = record
-            record.generation = info.generation
-            record.audioFile = nil
-            let day = dayFolder(for: record.capturedAt)
-            guard ensureDirectory(day) else { return nil }
-            if let audio {
-                let audioDir = day.appendingPathComponent(Self.audioFolderName, isDirectory: true)
-                let destination = audioDir.appendingPathComponent("\(record.id).wav")
-                if ensureDirectory(audioDir), (try? fileManager.moveItem(at: audio, to: destination)) != nil {
-                    protect(destination)
-                    record.audioFile = "\(Self.audioFolderName)/\(record.id).wav"
-                }
+        withLock(orElse: nil) { appendDictationLocked(record, audio: audio) }
+    }
+
+    private func appendDictationLocked(_ record: TrainingDictationRecord, audio: URL?) -> TrainingDictationRecord? {
+        guard let info = readDevice(), info.isCapturing, TrainingCapture.isValidID(record.id),
+              record.capturedAt > lastDeleteEverything() else { return nil }
+        var record = record
+        record.generation = info.generation
+        record.audioFile = nil
+        let day = dayFolder(for: record.capturedAt)
+        guard ensureDirectory(day) else { return nil }
+        if let audio {
+            let audioDir = day.appendingPathComponent(Self.audioFolderName, isDirectory: true)
+            let destination = audioDir.appendingPathComponent("\(record.id).wav")
+            if ensureDirectory(audioDir), (try? fileManager.moveItem(at: audio, to: destination)) != nil {
+                protect(destination)
+                record.audioFile = "\(Self.audioFolderName)/\(record.id).wav"
             }
-            guard append([record], to: day.appendingPathComponent(Self.dictationsFileName)) else {
-                if let file = record.audioFile, let audio {
-                    try? fileManager.moveItem(at: day.appendingPathComponent(file), to: audio)
-                }
-                return nil
-            }
-            return record
         }
+        guard append([record], to: day.appendingPathComponent(Self.dictationsFileName)) else {
+            if let file = record.audioFile, let audio {
+                try? fileManager.moveItem(at: day.appendingPathComponent(file), to: audio)
+            }
+            return nil
+        }
+        return record
     }
 
     /// Records a dictation's outcome in its capture-day folder, only while capturing (not paused)
@@ -307,6 +412,9 @@ public final class TrainingStore: @unchecked Sendable {
             for day in dayFolders() {
                 try? fileManager.removeItem(at: day)
             }
+            for name in [Self.warmFolderName, Self.uploadFolderName] {
+                try? fileManager.removeItem(at: root.appendingPathComponent(name, isDirectory: true))
+            }
             return true
         }
     }
@@ -357,6 +465,8 @@ public final class TrainingStore: @unchecked Sendable {
                 removeDerived(in: day) { !dictations.contains($0) }
             }
 
+            removeOld(in: root.appendingPathComponent(Self.warmFolderName, isDirectory: true), before: now.timeIntervalSince1970 - Self.warmKeepSeconds)
+            removeOld(in: root.appendingPathComponent(Self.uploadFolderName, isDirectory: true), before: now.timeIntervalSince1970 - Self.uploadKeepSeconds)
             if let storageCapBytes {
                 result.cappedBytes = enforceCap(storageCapBytes)
             }
@@ -597,6 +707,19 @@ public final class TrainingStore: @unchecked Sendable {
     /// A regular file itself (not a symlink, not a folder).
     private func isRegularFile(_ url: URL) -> Bool {
         (try? fileManager.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType == .typeRegular
+    }
+
+    /// When a file last changed (`-infinity` when it isn't there).
+    private func modified(_ url: URL) -> Double {
+        ((try? fileManager.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? -.infinity
+    }
+
+    /// Deletes the files in `folder` last changed before `cutoff`.
+    private func removeOld(in folder: URL, before cutoff: Double) {
+        for name in (try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? [] {
+            let url = folder.appendingPathComponent(name)
+            if modified(url) < cutoff { try? fileManager.removeItem(at: url) }
+        }
     }
 
     private func audioFiles(in day: URL) -> [URL] {
@@ -884,7 +1007,8 @@ public final class TrainingStore: @unchecked Sendable {
     }
 
     private func directorySize(_ url: URL) -> Int64 {
-        guard let enumerator = fileManager.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { return 0 }
+        // Hidden folders (`.upload`, `.warm`) hold passing copies, not what the cap is for.
+        guard let enumerator = fileManager.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsHiddenFiles]) else { return 0 }
         var total: Int64 = 0
         for case let file as URL in enumerator {
             let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])

@@ -168,7 +168,7 @@ echo "[OK] scripts/asr-bench unit tests: $(grep -E '^Ran ' "$LOGS/asr-bench-test
 
 # The stores and the nightly analysis live in AfterwordCore. The `afterword` CLI links all of it:
 # build it both ways and check the Training Capture code is in the personal build only.
-TRAINING_MARKERS='afterword\.training\.|TrainingStore|TrainingNightly|TrainingAttributor|TrainingCandidates|collectorName|hubHost'
+TRAINING_MARKERS='afterword\.training\.|TrainingStore|TrainingNightly|TrainingAttributor|TrainingCandidates|TrainingHubUploader|training-upload|ios-warm-session|collectorName|hubHost'
 for mode in personal distribution; do
   flags=()
   [[ "$mode" == distribution ]] && flags=(-Xswiftc -DAFTERWORD_DISTRIBUTION)

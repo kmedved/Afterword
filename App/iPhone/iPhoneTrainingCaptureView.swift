@@ -15,6 +15,9 @@ struct iPhoneTrainingCaptureView: View {
     @State private var summary = TrainingStore.Summary()
     @State private var confirmsDelete = false
     @State private var notice: String?
+    @State private var endpoint: TrainingHubEndpoint?
+    @State private var upload = TrainingHubUploadStatus()
+    @State private var sendNotice: String?
 
     private var enrolled: Bool { device?.enrolled ?? false }
     private var days: Int { device?.retentionDays ?? TrainingCapture.defaultRetentionDays }
@@ -70,11 +73,38 @@ struct iPhoneTrainingCaptureView: View {
                     LabeledContent("Collected by Mac", value: summary.lastCollectedAt?.formatted(.relative(presentation: .named)) ?? "Not yet")
                 }
                 Section {
+                    LabeledContent("Hub", value: endpoint.map { $0.hubName ?? "Paired" } ?? "Not paired yet")
+                    if let sent = upload.lastSuccessAt {
+                        LabeledContent("Last Sent", value: Date(timeIntervalSince1970: sent).formatted(.relative(presentation: .named)))
+                    }
+                    if let error = upload.lastError {
+                        Text(error).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Button("Send to Hub Now") {
+                        sendNotice = "Sending…"
+                        PhoneTrainingCapture.send(full: true, force: true) { outcome in
+                            sendNotice = switch outcome {
+                            case .started: "Sending. It finishes in the background, even if you leave."
+                            case .notPaired: "Not paired yet: this iPhone pairs at its next pull at home."
+                            case .busy, .nothingToSend: nil
+                            case .failed(let message): message
+                            }
+                            reload()
+                        }
+                    }
+                    .disabled(endpoint == nil)
+                } header: {
+                    Text("Away From Home")
+                } footer: {
+                    Text(sendNotice ?? "Over Tailscale, kept dictations go to your hub Mac a minute after you dictate, and typing at most hourly, over Wi-Fi or cellular (not in Low Data Mode). At home the hub's hourly pull still collects everything. Audio leaves this iPhone only once the hub confirms it has it.")
+                }
+                Section {
                     Button("Forget Last Dictation") {
                         let forgot = store?.forgetLastDictation()
                         notice = forgot != nil ? "Forgot your last dictation."
                             : summary.dictations == 0 ? "No kept dictation to forget."
                             : "Couldn't forget it, so nothing was removed. Try again."
+                        if forgot != nil { PhoneTrainingCapture.send(force: true) }
                         reload()
                     }
                     .disabled(summary.dictations == 0)
@@ -86,13 +116,19 @@ struct iPhoneTrainingCaptureView: View {
         }
         .navigationTitle("Training Capture")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear(perform: reload)
+        .onAppear {
+            reload()
+            PhoneTrainingCapture.onFinish = { reload() }
+        }
+        .onDisappear { PhoneTrainingCapture.onFinish = nil }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in reload() }
         .confirmationDialog("Delete All Training Data?", isPresented: $confirmsDelete, titleVisibility: .visible) {
             Button("Delete Everything", role: .destructive) {
-                notice = store?.deleteEverything() == true
-                    ? "Deleted. Your Mac deletes its copy at its next pull."
+                let deleted = store?.deleteEverything() == true
+                notice = deleted
+                    ? "Deleted. Your hub deletes its copy as soon as it hears from this iPhone."
                     : "Couldn't delete, so nothing was removed. Try again."
+                if deleted { PhoneTrainingCapture.send(force: true) }
                 reload()
             }
             Button("Cancel", role: .cancel) {}
@@ -110,6 +146,8 @@ struct iPhoneTrainingCaptureView: View {
     private func reload() {
         device = store?.device()
         summary = device == nil ? TrainingStore.Summary() : (store?.summary() ?? TrainingStore.Summary())
+        endpoint = store?.hubEndpoint()
+        upload = store?.uploadStatus() ?? TrainingHubUploadStatus()
     }
 }
 #endif
