@@ -69,7 +69,8 @@ HANDOFF_LIMITS = {"idle": 120.0, "deadline": 30 * 60.0, "max_bytes": 2 << 30, "m
                   "max_members": 100000}
 HANDOFF_STALE = 3600.0  # a `.handoff` entry this old is no upload in progress (one gives up after 30 min)
 # The keyboard's real-tap replay bench (`typing-replay.py`) keeps its episodes (typed text) here only for a run of a
-# few minutes; one a killed or `--keep` run left goes with the next sweep after an hour, and with Delete Everything.
+# few minutes, and `listen-auto` the copy of the clip it is sending; one a killed or `--keep` run left goes with the
+# next sweep after an hour, and with Delete Everything.
 REPLAY_DIR = ".replay"
 REPLAY_STALE = 3600.0
 STORE_FILES = ("device.json", "tombstones.jsonl")
@@ -109,6 +110,38 @@ ALERT_MIN = {"fallback": 2, "rejected": 3, "gap": 1}  # dictations within ALERT_
 GAP_SECONDS = 0.1  # exact-zero samples inside a clip this long are lost audio (TrainingClipHealth.gapSeconds)
 NOISY_FLOOR_DBFS = -50.0  # TrainingClipHealth.noisyFloorDBFS
 LISTEN_SCHEMA, LISTEN_SUFFIX = "afterword.training.listen", "listen.json"
+# Scheduled blind listening (CBT-69, DEC-56): `listen-auto`, hourly from its own LaunchAgent, sends each flagged clip
+# nobody has heard yet to an audio-capable model. LISTENERS go in order, the next taking over while one is out of
+# usage: (name kept in listen.json, Codex model). Only `gpt-6.3-astra` hears audio here (asked the same way,
+# gpt-6.2-sol and gpt-6.1-terra answer that they can't, 2026-12-18); there is one Codex account and no Gemini CLI.
+LISTEN_LABEL = "com.kmedved.afterword.training-listen"
+LISTENERS = (("codex:gpt-6.3-astra", "gpt-6.3-astra"),)
+LISTEN_STATE = "listen-state.json"  # which listener is out of usage until when, failed tries per clip id; no words
+LISTEN_DAYS = 7.0  # clips captured this recently (a phone away from home hands its clips in late)
+LISTEN_MAX = 20  # clips per run
+LISTEN_MAX_SECONDS = 180.0  # longer clips aren't sent (the listener is handed the whole clip at once)
+LISTEN_TIMEOUT = 300
+LISTEN_TRIES = 3  # a clip that failed this often isn't sent again
+LISTEN_BLOCK = 3600.0  # how long a listener out of usage rests when it doesn't say
+USAGE_RE = re.compile(r"usage limit|rate.?limit|quota|too many requests|\b429\b|insufficient.?credits", re.I)
+HEAR_PY = "import base64, sys\nprint(base64.b64encode(open(sys.argv[1], 'rb').read()).decode())\n"
+LISTEN_PROMPT = (
+    "Run `python3 hear.py clip.wav`: it prints clip.wav, a short dictation recorded on a phone or a Mac, as base64 so "
+    "you can listen to it. Work from the audio alone: you are told nothing else about it, and don't open any other "
+    "file. Answer with:\n"
+    "- heard: true only if you actually listened to the audio.\n"
+    "- transcript: exactly what was said, verbatim, with restarts, repeated words and hesitations (um, uh). Write "
+    "[word] for a word you heard but aren't certain of, and [...] for speech you can't make out (any length). Empty "
+    "if there is no speech.\n"
+    "- defects: what is wrong with the audio itself, each with its time in the clip (\"cuts out 1.2-2.9 s\", "
+    "\"wind throughout\", \"muffled\", \"starts mid-word\"); empty if nothing.\n"
+    "- notes: anything else about the audio, briefly.\n"
+    "If you can't actually hear it, answer heard: false with an empty transcript.")
+LISTEN_OUTPUT_SCHEMA = {"type": "object", "additionalProperties": False,
+                        "required": ["heard", "transcript", "defects", "notes"],
+                        "properties": {"heard": {"type": "boolean"}, "transcript": {"type": "string"},
+                                       "defects": {"type": "array", "items": {"type": "string"}},
+                                       "notes": {"type": "string"}}}
 NOTIFY_TITLE = "Afterword Training"
 ENGINE_NAMES = {"apple-speech": "Apple Speech", "cohere-nano": "Cohere Nano", "cohere2B": "Cohere 2.0 (2B)",
                 "cohere-2b": "Cohere 2.0 (2B)", "parakeet": "Parakeet", "none": "no engine"}
@@ -1331,6 +1364,130 @@ def listen_record(vault, rid, listener, body, now=None):
     raise PullError("no kept dictation has that id (expired or forgotten?)")
 
 
+def usage_retry_after(text):
+    """Seconds until a listener out of usage may be tried again, from its own message ("try again in 2 hours 5
+    minutes"), else LISTEN_BLOCK."""
+    m = re.search(r"try again in ([^.\n]*)", text, re.I)
+    units = {"d": DAY, "h": 3600.0, "m": 60.0, "s": 1.0}
+    secs = sum(float(n) * units[u[0].lower()] for n, u in re.findall(r"(\d+(?:\.\d+)?)\s*(day|hour|hr|h\b|minute|min|"
+                                                                      r"m\b|second|sec|s\b)", m.group(1), re.I)) if m else 0
+    return secs if secs > 0 else LISTEN_BLOCK
+
+
+def hear_clip(vault, clip, model, codex, run=subprocess.run, timeout=LISTEN_TIMEOUT):
+    """One flagged clip to a Codex model, blind: a 24 kHz copy under a neutral name in a scratch folder under
+    `.replay` (removed here, else by the next sweep or Delete Everything). Returns (the JSON to keep or None, why it
+    failed or None, seconds the listener is out of usage or None)."""
+    d = tempfile.mkdtemp(prefix="listen-", dir=ensure_dir(vault.root, REPLAY_DIR))
+    try:
+        wav, out = os.path.join(d, "clip.wav"), os.path.join(d, "heard.json")
+        r = run(["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@24000", "-c", "1", clip["audio"], wav],
+                capture_output=True, timeout=120)
+        if r.returncode != 0:
+            return None, "the audio didn't convert", None
+        with open(os.path.join(d, "hear.py"), "w") as f:
+            f.write(HEAR_PY)
+        with open(os.path.join(d, "schema.json"), "w") as f:
+            json.dump(LISTEN_OUTPUT_SCHEMA, f)
+        cmd = [codex, "exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only",
+               "-C", d, "-m", model, "--output-schema", os.path.join(d, "schema.json"), "-o", out, LISTEN_PROMPT]
+        try:
+            p = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None, f"no answer in {timeout} s", None
+        except OSError as e:
+            return None, f"couldn't start {codex}: {e.strerror}", None
+        if p.returncode != 0:
+            said = (p.stderr or "") + "\n" + (p.stdout or "")
+            if USAGE_RE.search(said):
+                return None, "out of usage", usage_retry_after(said)
+            errors = [line.strip()[:200] for line in said.splitlines() if re.match(r"\s*(ERROR|error)\b", line)]
+            return None, f"codex exit {p.returncode}" + (f": {errors[-1]}" if errors else ""), None
+        heard = read_json(out)
+        if not isinstance(heard, dict):
+            return None, "no answer", None
+        if heard.get("heard") is not True:
+            return None, "couldn't hear the audio", None
+        return json.dumps({k: heard.get(k) for k in ("transcript", "defects", "notes")}), None, None
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_run=False, now=None,
+                run=subprocess.run, clock=time.time, out=sys.stdout):
+    """Scheduled blind listening (CBT-69, DEC-56): every flagged clip nobody has heard yet goes to the first
+    listener in LISTENERS that isn't out of usage, and what it heard is kept beside the dictation (`listen_record`),
+    so it expires with it. A listener out of usage rests until the time it gave (else an hour) and the next one takes
+    over; with none left the clips wait for the next run. Prints one line per run: counts, the listeners used and
+    any out of usage, never the words."""
+    started = clock()
+    now = started if now is None else now
+    rec = {"at": now, "listeners": [], "queued": 0, "heard": 0, "failed": 0, "skipped": 0, "outOfUsage": {}}
+    codex = codex or shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
+    os.makedirs(vault.root, exist_ok=True)
+    fd = os.open(vault.p(".listen.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            rec["note"] = "another run is listening"
+            print(json.dumps(rec, sort_keys=True), file=out, flush=True)
+            return rec
+        state = read_json(vault.p(LISTEN_STATE)) or {}
+        blocked = {k: v for k, v in (state.get("outOfUsage") or {}).items()
+                   if isinstance(v, dict) and is_num(v.get("until")) and v["until"] > now}
+        tries = {k: v for k, v in (state.get("tries") or {}).items() if is_int(v)}
+        queue = listen_queue(vault, days, now)
+        rec["queued"] = len(queue)
+        todo = []
+        for clip in queue:
+            if tries.get(clip["id"], 0) >= LISTEN_TRIES or (is_num(clip["seconds"]) and clip["seconds"] > LISTEN_MAX_SECONDS):
+                rec["skipped"] += 1
+            else:
+                todo.append(clip)
+        todo = todo[:max_clips]
+        for clip in todo:
+            while True:
+                listener = next(((name, model) for name, model in LISTENERS if name not in blocked), None)
+                if listener is None:
+                    rec["note"] = "every listener is out of usage; the clips wait for a later run"
+                    break
+                if dry_run:
+                    print(f"# would send {clip['id']} ({clip['device']}, {clip['local']}, "
+                          f"{', '.join(clip['flags'])}) to {listener[0]}", file=out)
+                    break
+                body, why, rest = hear_clip(vault, clip, listener[1], codex, run)
+                if rest is not None:
+                    blocked[listener[0]] = {"until": now + (clock() - started) + rest, "reason": why}
+                    continue  # the same clip, to the next listener
+                if listener[0] not in rec["listeners"]:
+                    rec["listeners"].append(listener[0])
+                if body is not None:
+                    try:
+                        listen_record(vault, clip["id"], listener[0], body, now=now + (clock() - started))
+                        rec["heard"] += 1
+                        tries.pop(clip["id"], None)
+                        break
+                    except PullError as e:
+                        why = str(e)
+                rec["failed"] += 1
+                tries[clip["id"]] = tries.get(clip["id"], 0) + 1
+                rec.setdefault("errors", []).append(why)
+                break
+            if "note" in rec:
+                break
+        rec["outOfUsage"] = {k: round(v["until"]) for k, v in blocked.items()}
+        if not dry_run:
+            live = {clip["id"] for clip in queue}
+            atomic_write(vault.p(LISTEN_STATE), json.dumps(
+                {"schema": "afterword.training.listen-state", "v": 1, "outOfUsage": blocked,
+                 "tries": {k: v for k, v in tries.items() if k in live}}, sort_keys=True).encode("utf-8"))
+    finally:
+        os.close(fd)
+    print(json.dumps(rec, sort_keys=True), file=out, flush=True)
+    return rec
+
+
 def latest_report(vault, kind="daily", now=None):
     """The newest report of `kind` that may still be read (checked against what is kept now, whether or not a
     sweep has run since), or None."""
@@ -2536,6 +2693,60 @@ def uninstall_listener(vault, https_port=None, dry_run=False, out=sys.stdout, ho
     return plan
 
 
+def listen_agent_plan(vault, interval, codex, home=None):
+    """The scheduled blind-listening LaunchAgent (`listen-auto` every `interval` seconds and at load)."""
+    home = home or os.path.expanduser("~")
+    script, log = vault.p("bin", "training-pull.py"), vault.p("logs", "listen.log")
+    plist_path = os.path.join(home, "Library", "LaunchAgents", f"{LISTEN_LABEL}.plist")
+    domain = f"gui/{os.getuid()}"
+    return {"script": script, "plist_path": plist_path,
+            "plist": {"Label": LISTEN_LABEL,
+                      "ProgramArguments": ["/usr/bin/python3", "-I", script, "listen-auto", "--vault", vault.root,
+                                           "--codex", codex],
+                      "EnvironmentVariables": {"PATH": f"{os.path.dirname(codex)}:/usr/bin:/bin:/usr/sbin:/sbin"},
+                      "StartInterval": int(interval), "RunAtLoad": True, "ProcessType": "Background",
+                      "StandardOutPath": log, "StandardErrorPath": log},
+            "bootout": ["launchctl", "bootout", f"{domain}/{LISTEN_LABEL}"],
+            "print": ["launchctl", "print", f"{domain}/{LISTEN_LABEL}"],
+            "bootstrap": ["launchctl", "bootstrap", domain, plist_path]}
+
+
+def install_listen_agent(vault, interval=3600, codex=None, dry_run=False, out=sys.stdout, home=None,
+                         run=subprocess.run, sleep=time.sleep, wait=LISTENER_RESTART_WAIT):
+    codex = os.path.abspath(os.path.expanduser(codex or shutil.which("codex") or "~/.local/bin/codex"))
+    if not os.access(codex, os.X_OK):
+        raise PullError(f"no Codex CLI at {codex} (pass --codex)")
+    plan = listen_agent_plan(vault, interval, codex, home)
+    if dry_run:
+        print(f"# would copy {os.path.abspath(__file__)} -> {plan['script']}", file=out)
+        print(f"# would write {plan['plist_path']}:\n{plistlib.dumps(plan['plist']).decode()}", file=out)
+        print("# would run: " + shlex.join(plan["bootout"]) + " (failure ignored), then " + shlex.join(plan["bootstrap"]),
+              file=out)
+        return plan
+    install_script(vault)
+    ensure_dir(vault.root, "logs")
+    os.makedirs(os.path.dirname(plan["plist_path"]), exist_ok=True)
+    atomic_write(plan["plist_path"], plistlib.dumps(plan["plist"]))
+    restart_listener(plan, None, run, probe=lambda _: True, sleep=sleep, wait=wait)
+    print(f"Installed {LISTEN_LABEL}: flagged clips go to {', then '.join(n for n, _ in LISTENERS)} every "
+          f"{interval}s; log {plan['plist']['StandardOutPath']}. Turn it off with: "
+          f"python3 {shlex.quote(plan['script'])} uninstall-listen-agent", file=out)
+    return plan
+
+
+def uninstall_listen_agent(dry_run=False, out=sys.stdout, home=None, run=subprocess.run):
+    plan = listen_agent_plan(Vault(DEFAULT_VAULT), 3600, "codex", home)
+    if dry_run:
+        print("# would run: " + shlex.join(plan["bootout"]) + f"\n# would remove {plan['plist_path']}", file=out)
+        return plan
+    run(plan["bootout"], capture_output=True)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(plan["plist_path"])
+    print(f"Removed {LISTEN_LABEL}: no clip is sent to a listener any more (what was heard stays, and expires with "
+          f"its clip).", file=out)
+    return plan
+
+
 # ---------------------------------------------------------------------------------------------- agent & config
 
 def resolve_app_group(arg, repo=None):
@@ -3146,6 +3357,61 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(check_alerts(self.vault, now=NOW, dry_run=True), [])
         sweep_alerts(self.vault.p(ALERTS), lambda o: NOW - 250)
         self.assertEqual([o["kind"] for _, o, _ in jsonl(read_bytes(self.vault.p(ALERTS)))], ["rejected", "gap"])
+
+    def test_listen_auto_hears_flagged_clips_blind_and_rests_a_listener_out_of_usage(self):
+        now = round(time.time())  # listen_record checks the window against the clock
+        for n in (1, 2, 3):
+            at = now - 300 + n
+            self.dictation(n, at)
+            self.put("outcomes.jsonl", {"schema": "afterword.training.outcome", "v": 1, "id": uid(n),
+                                        "capturedAt": at, "observedAt": at + 5, "outcome": "undone"}, at)
+        self.pull(now=now)
+        answers = [{"heard": True, "transcript": "send it [now] [...]", "defects": ["cuts out 0.5-1.0 s"],
+                    "notes": ""},
+                   "usage",
+                   {"heard": False, "transcript": "", "defects": [], "notes": "I can't hear audio."},
+                   {"heard": True, "transcript": "fine", "defects": [], "notes": "quiet"}]
+        sent = []
+
+        def fake(cmd, **kw):
+            if cmd[0] == "/usr/bin/afconvert":
+                shutil.copyfile(cmd[-2], cmd[-1])
+                return subprocess.CompletedProcess(cmd, 0)
+            self.assertEqual(kw.get("stdin"), subprocess.DEVNULL)  # else codex waits for more input
+            folder = cmd[cmd.index("-C") + 1]
+            self.assertEqual(sorted(os.listdir(folder)), ["clip.wav", "hear.py", "schema.json"])  # blind
+            sent.append(cmd[cmd.index("-m") + 1])
+            a = answers.pop(0)
+            if a == "usage":
+                return subprocess.CompletedProcess(cmd, 1, "", "ERROR: You've hit your usage limit. Try again in "
+                                                   "2 hours 30 minutes.")
+            with open(cmd[cmd.index("-o") + 1], "w") as f:
+                json.dump(a, f)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        out = io.StringIO()
+        rec = listen_auto(self.vault, codex="codex", now=now, run=fake, out=out)
+        self.assertEqual((rec["queued"], rec["heard"], rec["failed"]), (3, 1, 0))  # newest first; then out of usage
+        self.assertEqual(rec["outOfUsage"], {"codex:gpt-6.3-astra": round(now + 9000)})
+        self.assertIn("every listener is out of usage", rec["note"])
+        path = os.path.join(self.vault.p("devices", DEV, utc_day(now - 297), "derived"), f"{uid(3)}.{LISTEN_SUFFIX}")
+        heard = read_json(path)
+        self.assertEqual((heard["listener"], heard["transcript"], heard["defects"]),
+                         ("codex:gpt-6.3-astra", "send it [now] [...]", ["cuts out 0.5-1.0 s"]))
+        self.assertNotIn("heard", heard)
+        self.assertNotIn("secret", out.getvalue())  # the log line: counts only
+        # Still out of usage an hour later: nothing is sent.
+        rec = listen_auto(self.vault, codex="codex", now=now + 3600, run=fake, out=io.StringIO())
+        self.assertEqual((rec["heard"], rec["failed"], len(sent)), (0, 0, 2))
+        # Back: a listener that can't hear fails the clip (tried again later), the next clip is heard.
+        rec = listen_auto(self.vault, codex="codex", now=now + 9001, run=fake, out=io.StringIO())
+        self.assertEqual((rec["queued"], rec["heard"], rec["failed"], rec["outOfUsage"]), (2, 1, 1, {}))
+        self.assertEqual(rec["errors"], ["couldn't hear the audio"])
+        self.assertEqual(read_json(self.vault.p(LISTEN_STATE))["tries"], {uid(2): 1})
+        self.assertEqual(os.listdir(self.vault.p(REPLAY_DIR)), [])  # every copy of the audio went
+        # What was heard expires with its clip.
+        sweep(self.vault, now=now + 22 * DAY)
+        self.assertFalse(os.path.exists(path))
 
     def test_promote_keeps_text_only_under_the_cap(self):
         self.settings(fixtureCap=2)
@@ -4062,6 +4328,21 @@ def main(argv=None):
     ls.add_argument("--days", type=float, default=2.0, help="clips captured in the last N days (default 2)")
     ls.add_argument("--record", metavar="ID", help="keep what a listener heard in this clip (JSON on stdin)")
     ls.add_argument("--listener", help="who listened (a model name), with --record")
+    la = sub.add_parser("listen-auto", parents=[common],
+                        help="send flagged clips nobody has heard yet to an audio-capable model and keep what it "
+                             "heard (the listen agent's command)")
+    la.add_argument("--days", type=float, default=LISTEN_DAYS, help=f"clips captured in the last N days (default "
+                    f"{LISTEN_DAYS:g})")
+    la.add_argument("--max", type=int, default=LISTEN_MAX, help=f"most clips this run (default {LISTEN_MAX})")
+    la.add_argument("--codex", help="Codex CLI (default: on PATH, else ~/.local/bin/codex)")
+    la.add_argument("--dry-run", action="store_true", help="print what would be sent; send and keep nothing")
+    ila = sub.add_parser("install-listen-agent", parents=[common],
+                         help="listen to flagged clips by themselves: run listen-auto hourly (LaunchAgent)")
+    ila.add_argument("--interval", type=int, default=3600, help="seconds between runs (default 3600)")
+    ila.add_argument("--codex", help="Codex CLI (default: on PATH, else ~/.local/bin/codex)")
+    ila.add_argument("--dry-run", action="store_true", help="print the plist and commands; change nothing")
+    ula = sub.add_parser("uninstall-listen-agent", help="stop listening by itself (keeps what was heard)")
+    ula.add_argument("--dry-run", action="store_true", help="print the commands; change nothing")
     r = sub.add_parser("report", parents=[common], help="print the newest daily (or weekly) report")
     r.add_argument("--weekly", action="store_true", help="the weekly report")
     c = sub.add_parser("cases", parents=[common], help="list dictations that can become test cases")
@@ -4113,6 +4394,9 @@ def main(argv=None):
     if args.cmd == "uninstall-agent":
         uninstall_agent(args.dry_run)
         return 0
+    if args.cmd == "uninstall-listen-agent":
+        uninstall_listen_agent(args.dry_run)
+        return 0
     vault = Vault(args.vault or os.environ.get("AFTERWORD_TRAINING_VAULT") or DEFAULT_VAULT)
     if args.cmd == "serve":
         if args.device is not None and not is_uuid(args.device):
@@ -4133,6 +4417,11 @@ def main(argv=None):
             return 0
         if args.cmd == "uninstall-listener":
             uninstall_listener(vault, args.https_port, args.dry_run)
+            return 0
+        if args.cmd == "install-listen-agent":
+            if args.interval < 60:
+                raise SystemExit("--interval must be at least 60 seconds")
+            install_listen_agent(vault, args.interval, args.codex, args.dry_run)
             return 0
     except PullError as e:
         raise SystemExit(str(e))
@@ -4156,6 +4445,9 @@ def main(argv=None):
         for clip in listen_queue(vault, args.days):
             print(json.dumps(clip, sort_keys=True), flush=True)
         return 0
+    if args.cmd == "listen-auto":
+        rec = listen_auto(vault, args.codex, max(0.0, args.days), max(0, args.max), args.dry_run)
+        return 1 if rec["failed"] and not rec["heard"] else 0
     if args.cmd == "report":
         path = latest_report(vault, "weekly" if args.weekly else "daily")
         if not path:
