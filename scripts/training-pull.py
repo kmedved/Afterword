@@ -842,8 +842,7 @@ def sweep_locked(vault, now):
     filter_jsonl(vault.p("pulls.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     filter_jsonl(vault.p("nightly.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     with flocked(vault.p(ALERTS_LOCK)):  # never between an alert's read and its append
-        filter_jsonl(vault.p(ALERTS), lambda o: is_num(o.get("upTo"))
-                     and o["upTo"] > floors.get(o.get("deviceID"), vault_floor))
+        sweep_alerts(vault.p(ALERTS), lambda o: floors.get(o.get("deviceID"), vault_floor))
     sweep_reports(vault, now, vault_floor)
 
     fixtures_path = vault.p("fixtures", "fixtures.json")
@@ -931,6 +930,27 @@ def report_live(m, now, floor, live):
     return ((expires is None or (is_num(expires) and expires > now)) and m["generatedAt"] > floor
             and all(isinstance(r, dict) and f"{r.get('kind', 'dictation')}/{r.get('deviceID')}/{r.get('id')}"
                     in live for r in m["sources"]))
+
+
+ALERT_WATERMARK = ("deviceID", "kind", "upTo", "notified", "at")
+
+
+def sweep_alerts(path, floor_of):
+    """Each alert goes with the captures it covers (`floor_of(alert)`, its device's floor): all of it once its newest
+    one has expired; once its first has, all but its watermark (device, kind, the newest capture covered, whether it
+    was notified), which the alert check needs so it never counts the captures still kept again."""
+    if not is_file(path):
+        return
+    lines = jsonl(read_bytes(path))
+    kept = []
+    for raw, o, term in lines:
+        if not (term and o and is_num(o.get("upTo"))) or o["upTo"] <= floor_of(o):
+            continue
+        if not (is_num(o.get("firstCapturedAt")) and o["firstCapturedAt"] > floor_of(o)) and set(o) - set(ALERT_WATERMARK):
+            raw = dump_line({k: o[k] for k in ALERT_WATERMARK if k in o})
+        kept.append(raw)
+    if kept != [raw for raw, _, _ in lines]:
+        rewrite_lines(path, kept)
 
 
 def filter_jsonl(path, keep):
@@ -1157,10 +1177,11 @@ def find_alerts(vault, now, notified_up_to):
             burst = bursts([o["capturedAt"] for o in hits], need)
             if burst is None or (up_to is not None and hits[burst[1]]["capturedAt"] - up_to < ALERT_COOLDOWN):
                 continue
-            covered = hits[burst[0]:burst[1] + 1]
+            # Every hit since the burst began (any after it too, so none is counted again by a later alert), out of
+            # every dictation since then: one lost clip reads against the ones that came through.
+            covered = hits[burst[0]:]
             first, last = covered[0]["capturedAt"], covered[-1]["capturedAt"]
-            # Out of every dictation since the burst began, so one lost clip reads against the ones that came through.
-            count = sum(1 for o in hits if o["capturedAt"] >= first)
+            count = len(covered)
             total = sum(1 for o, _ in items if o["capturedAt"] >= first)
             engines = count_by(engine_name(o.get("actualEngine")) for o in covered)
             selected = count_by(o.get("selectedEngine") for o in covered if isinstance(o.get("selectedEngine"), str))
@@ -3066,6 +3087,15 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual([o["kind"] for _, o, _ in jsonl(log)], ["fallback", "rejected", "gap"])
         self.assertNotIn(b"secret", log)
         self.assertEqual(check_alerts(self.vault, now=NOW, dry_run=True), [])
+        # Swept with what they cover: once the first capture expired only the watermark stays, and it still keeps
+        # the captures after it from alerting again; once the newest expired, nothing.
+        sweep_alerts(self.vault.p(ALERTS), lambda o: NOW - 400)
+        swept = [o for _, o, _ in jsonl(read_bytes(self.vault.p(ALERTS)))]
+        self.assertEqual([sorted(o) for o in swept][0], sorted(ALERT_WATERMARK))
+        self.assertEqual(len(swept), 3)
+        self.assertEqual(check_alerts(self.vault, now=NOW, dry_run=True), [])
+        sweep_alerts(self.vault.p(ALERTS), lambda o: NOW - 250)
+        self.assertEqual([o["kind"] for _, o, _ in jsonl(read_bytes(self.vault.p(ALERTS)))], ["rejected", "gap"])
 
     def test_promote_keeps_text_only_under_the_cap(self):
         self.settings(fixtureCap=2)

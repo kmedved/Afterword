@@ -320,7 +320,7 @@ public enum TrainingAttributor {
             spans = editedSpans(record, inserted: inserted, final: final, references: refs, isCommonWord: isCommonWord)
         case .undone, .redictated, .unknown, .unchanged:
             // Kept as typed is not proof it was right: on the street the owner sends it as it is.
-            spans = inferredMisses(record, references: refs)
+            spans = inferredMisses(record, inserted: inserted, references: refs)
             inferred = !spans.isEmpty
         }
 
@@ -450,9 +450,11 @@ public enum TrainingAttributor {
 
     /// With no edit to go by (undone, re-dictated, no outcome, or kept as typed): the engine's
     /// text was probably wrong when the Studio's independent engines agree with each other and
-    /// not with it, as a whole or in short spans.
+    /// not with it, as a whole or in short spans, and what was typed (`inserted`) missed too: a
+    /// slip the dictionary or cleanup already put right never reached the owner.
     private static func inferredMisses(
         _ record: TrainingDictationRecord,
+        inserted: String,
         references: [(engine: String, text: String)]
     ) -> [TrainingAttributedSpan] {
         // Rates leave out hesitations: one engine writing "um" that another drops is no miss.
@@ -475,12 +477,15 @@ public enum TrainingAttributor {
             evidence: independent.count >= 2 ? "references-agree" : "reference:\(best.engine)",
             words: max(TrainingText.distance(spoken(record.rawText), spoken(best.text)), 1)
         )
-        guard independent.count >= 2 else { return rate >= 0.34 ? [whole] : [] }
+        let typedRate = errorRate(inserted, reference: best.text)
+        guard independent.count >= 2 else { return rate >= 0.34 && typedRate >= 0.34 ? [whole] : [] }
         let others = independent.filter { $0.engine != best.engine }
-        if rate >= 0.2, others.allSatisfy({ errorRate($0.text, reference: best.text) <= 0.15 }) {
+        if rate >= 0.2, typedRate >= 0.2, others.allSatisfy({ errorRate($0.text, reference: best.text) <= 0.15 }) {
             return [whole]
         }
+        let typed = spoken(inserted)
         return agreedSpans(record.rawText, best: best.text, others: others.map(\.text))
+            .filter { !TrainingText.contains(typed, spoken($0.expected)) }
     }
 
     /// Short spans (up to four words) every independent engine heard the same way, at the same
