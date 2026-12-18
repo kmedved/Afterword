@@ -514,7 +514,7 @@ struct CaptureChunkQueueTests {
         #expect(page.dropped == 0)
     }
 
-    @Test("The page's loss meter counts muted zeros across buffers and time with no buffer, never the warm-up or the stop")
+    @Test("The page's loss meter counts muted zeros across buffers and time with no buffer, never a late callback, the warm-up or the stop")
     func lossMeter() throws {
         let context = try #require(JSContext())
         context.evaluateScript(KeyboardCaptureLossMeter.script)
@@ -532,20 +532,27 @@ struct CaptureChunkQueueTests {
         m.buffer(buf(0, 4096), 768);      // ...for a whole buffer...
         m.buffer(buf(0, 1024), 1024);     // ...and back: one run of 7,168 zeros
         m.buffer(buf(100, 900), 1280);    // 50 ms of zeros: too short to count
-        m.buffer(buf(0, 0), 3536);        // suspended 2 s: no buffer came
-        m.halt(3700);                     // a closed context rebuilt...
-        m.resume(4000);                   // ...with no processor between
-        m.buffer(buf(0, 0), 4256);
-        m.end(4300);
+        m.buffer(buf(0, 0), 1836);        // a callback 300 ms late (the main thread busy)...
+        m.buffer(buf(0, 0), 1840);        // ...and the one that caught up: nothing lost
+        m.buffer(buf(0, 0), 4048);        // suspended 2 s: no buffer came
+        m.buffer(buf(0, 0), 4768);        // a closed context rebuilt, with no processor for 464 ms
+        m.end(4800);
         m.buffer(buf(1000, 4096), 9000);  // the stop's flush, late: neither a gap nor a run inside
         var r = m.result();
+        var late = makeAfterwordLossMeter(16000, 4096);
+        late.buffer(buf(0, 0), 0);
+        late.buffer(buf(0, 0), 256);
+        late.buffer(buf(0, 0), 700);      // the last callback 188 ms late: within the allowance
+        late.end(720);
+        var l = late.result();
         """)
         #expect(context.exception == nil)
         let zero = context.evaluateScript("r.zeroSeconds").toDouble()
         let missing = context.evaluateScript("r.missingSeconds").toDouble()
         #expect(abs(zero - 7168.0 / 16000) < 1e-9)
-        // (3536 - 1280 - 256) + (3700 - 3536) + (4000 - 3700) ms.
-        #expect(abs(missing - 2.464) < 1e-9)
+        // (2000 + 464) ms, less one buffer's allowance for a late last callback.
+        #expect(abs(missing - 2.208) < 1e-9)
+        #expect(context.evaluateScript("l.missingSeconds").toDouble() == 0)
     }
 
     @Test("Audio an interruption took marks the capture incomplete; without \"stopped\", all-zero chunks between sounds count")

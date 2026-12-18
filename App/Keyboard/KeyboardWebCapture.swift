@@ -282,13 +282,8 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     const track = () => stream && stream.getAudioTracks()[0];
     function listen(t) {
       t.onmute = () => { if (t === track()) mutedAt = Date.now(); };
-      // Back by itself: no longer muted, and a retry waiting out its backoff isn't needed.
-      t.onunmute = () => {
-        if (t !== track()) return;
-        mutedAt = 0;
-        nextReopen = 0;
-        backoff = 1000;
-      };
+      // Back by itself: no longer muted (the backoff starts over once real audio comes).
+      t.onunmute = () => { if (t === track()) mutedAt = 0; };
     }
     function makeNode(c) {
       const n = c.createScriptProcessor(4096, 1, 1);
@@ -303,6 +298,8 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
           pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
         }
         if (meter) meter.buffer(pcm, performance.now());
+        // Real audio: the microphone works, so a later interruption's reopens start over.
+        if (peak > 0) { nextReopen = 0; backoff = 1000; }
         const bytes = new Uint8Array(pcm.buffer);
         let binary = "";
         for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
@@ -314,8 +311,8 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     // Another sound (a notification, an alarm, a call, another app's audio) can suspend the
     // context and mute or end the track. Every 250 ms, and at once when the context changes state:
     // resume a context that isn't running, rebuild one that closed, then reopen the microphone for
-    // a track that ended or stayed muted 300 ms. Only failed reopens back off (1, 2, 4, then every
-    // 8 s); one that brings the microphone back, or the track coming back by itself, starts over.
+    // a track that ended or stayed muted 300 ms. Reopens back off (1, 2, 4, then every 8 s) until
+    // real audio (a buffer that isn't all zeros) comes again, which starts over.
     function heal() {
       if (!running || !ctx) return;
       if (ctx.state === "closed") {
@@ -342,8 +339,6 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         await c.resume();
         if (start !== generation || !running) return release(null, c);
         try { node && node.disconnect(); source && source.disconnect(); } catch (e) {}
-        // No processor from here until the new one is connected: all of it is lost.
-        if (meter) meter.halt(performance.now());
         if (!track() || track().readyState === "ended") {
           const s = await navigator.mediaDevices.getUserMedia(constraints);
           if (start !== generation || !running) return release(s, c);
@@ -357,7 +352,6 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         node = makeNode(ctx);
         source.connect(node);
         node.connect(ctx.destination);
-        if (meter) meter.resume(performance.now());
         mutedAt = Date.now();
       } catch (error) {
         if (start !== generation) return;
@@ -372,10 +366,16 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     async function reopen() {
       reopening = true;
       const start = generation;
-      let recovered = false;
+      let kept = false;
       try {
         const s = await navigator.mediaDevices.getUserMedia(constraints);
         if (start !== generation || !running) return release(s);
+        const t = track();
+        // The microphone came back by itself while this waited: it stays, the new one goes.
+        if (t && t.readyState === "live" && !t.muted) {
+          kept = true;
+          return release(s);
+        }
         const old = stream;
         try { source.disconnect(); } catch (e) {}
         stream = s;
@@ -383,17 +383,15 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         source.connect(node);
         listen(track());
         mutedAt = Date.now();
-        recovered = !track().muted;
         release(old);
       } catch (error) {
       } finally {
-        // A stop (and maybe a new start) since this began owns the state now.
+        // A stop (and maybe a new start) since this began owns the state now. A new microphone
+        // isn't proof of audio (it can come back muted, or silent): the next reopen waits out the
+        // backoff unless real audio arrives first.
         if (start === generation) {
           reopening = false;
-          if (recovered) {
-            nextReopen = 0;
-            backoff = 1000;
-          } else {
+          if (!kept) {
             nextReopen = Date.now() + backoff;
             backoff = Math.min(8000, backoff * 2);
           }

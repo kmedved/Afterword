@@ -306,13 +306,21 @@ final class KeyboardLocalDictation {
             // text settles into `KeyboardHeldDictation` before iOS suspends the disappearing extension.
             KeyboardFoundationCleanup.DeadlineGate.abortActiveForHide()
             // Hidden right after Stop, while the page still flushes: nothing has saved its record
-            // yet (`finishCapture` does, up to `maxFlushWait` later), so it's saved now and the WAV
-            // finished within `hideFlushDeadline`, like a hide mid-dictation.
+            // yet (`finishCapture` does, up to `maxFlushWait` later), so it's saved now, and the WAV
+            // finished once the page has had its time to hand over the last buffer (cut short, the
+            // end of what was said would be lost).
             if !isFinishing {
                 checkpoint()
-                scheduleStopFallback(after: Self.hideFlushDeadline, waitsForArrivals: false)
+                let sinceStop = lastStoppedAt.map { Self.seconds($0.duration(to: .now)) } ?? 0
+                scheduleStopFallback(after: max(Self.hideFlushDeadline, pageFlushTime + 0.1 - sinceStop), waitsForArrivals: false)
             }
         }
+    }
+
+    /// How long after Stop the page hands over its last buffer (`afterwordStop`'s flush: one
+    /// 4,096-sample buffer at the capture's rate, and a margin).
+    private var pageFlushTime: TimeInterval {
+        max(0.25, 4096 / (captureSampleRate ?? 48_000) + 0.1)
     }
 
     /// Saves the dictation's `KeyboardPendingRecording` now, before its WAV is finished: if iOS
@@ -420,6 +428,15 @@ final class KeyboardLocalDictation {
             if phase == .transcribing { finishCapture(stop: "page") }
         case .failed(let message):
             Logger.keyboard.error("in-keyboard capture failed: \(message, privacy: .public)")
+            if phase == .transcribing {
+                // Failed after Stop, while the page still flushed: what arrived is transcribed,
+                // marked incomplete (its last buffer may be gone); its "stopped" never comes.
+                if !isFinishing {
+                    captureEndedEarly = true
+                    finishCapture(stop: "capture failed")
+                }
+                return
+            }
             if isCommitted, phase == .recording, let pcm, pcm.duration >= Self.minDuration {
                 // The capture failed mid-dictation (a closed context it couldn't rebuild): what was
                 // already captured is transcribed, as when the page's process ends, marked incomplete.

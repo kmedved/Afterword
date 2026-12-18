@@ -139,10 +139,13 @@ public final class KeyboardDictationDelivery {
         if let held = bridge.heldDictation {
             switch held.delivery(in: context.currentDocument, at: now) {
             case .insert where context.isShown:
-                // By id: a newer held dictation written since it was read stays.
-                bridge.clearHeldDictation(id: held.id)
-                insert(held.text, held.style)
-                report.insertedIDs.append(held.id)
+                // By id: a newer held dictation written since it was read stays. Typed only once
+                // it's gone from disk, so no other keyboard can type it too (one that can't be
+                // cleared now is tried again at the next poll).
+                if bridge.clearHeldDictation(id: held.id) {
+                    insert(held.text, held.style)
+                    report.insertedIDs.append(held.id)
+                }
             case .insert, .offer:
                 if next == nil { next = Offer(held) }
             case .expired:
@@ -163,7 +166,9 @@ public final class KeyboardDictationDelivery {
         if offer.held {
             switch bridge.heldDictation?.id {
             case offer.id?:
-                bridge.clearHeldDictation(id: offer.id)
+                // Not cleared (another keyboard took it, or the file can't be removed): not typed
+                // here, so it can't go in twice.
+                guard bridge.clearHeldDictation(id: offer.id) else { return false }
             case nil:
                 // Another keyboard typed it already.
                 return false

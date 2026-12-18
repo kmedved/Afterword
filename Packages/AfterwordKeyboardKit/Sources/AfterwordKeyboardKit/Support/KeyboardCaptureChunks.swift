@@ -58,10 +58,13 @@ public enum KeyboardCaptureChunkQueue {
 ///   run before the first sound (the microphone opening) or still open at Stop isn't counted, as
 ///   the hub's clip-health check counts silence only inside a clip.
 /// - `missingSeconds`: capture time that never became a buffer, estimated from the clock: a
-///   suspended context stops calling the processor. A gap between two buffers of more than twice
-///   a buffer's length adds the gap less one buffer; the time a closed context's rebuild had no
-///   processor counts in full (`halt` to `resume`). Nothing counts before the first buffer
-///   (setup) or after Stop (`end`: the last buffer's flush and the drain).
+///   suspended context stops calling the processor, and a closed one being rebuilt has none. Each
+///   buffer's lateness (when it came, less the audio before it) stays level while nothing is
+///   lost, whatever the callbacks' jitter (a late one and those that catch up after it come back
+///   to it); every stretch with no buffer raises it for good. Missing is the last buffer's
+///   lateness over the least, less one buffer's allowance for a late last callback, plus a
+///   stretch with no buffer still open at Stop (more than two buffers, less one). Nothing counts
+///   before the first buffer (setup) or after Stop (`end`: the last buffer's flush and the drain).
 ///
 /// The two never overlap: zeros are samples written, missing time is time with none.
 public enum KeyboardCaptureLossMeter {
@@ -71,45 +74,37 @@ public enum KeyboardCaptureLossMeter {
     public static let lossThreshold: Double = 0.1
 
     /// `makeAfterwordLossMeter(rate, bufferSize)`: `buffer(pcm, now)` (an `Int16Array` handed over
-    /// at `now`, in milliseconds), `halt(now)`, `resume(now)`, `end(now)`, `result()`
+    /// at `now`, in milliseconds), `end(now)`, `result()`
     /// (`{ zeroSeconds, missingSeconds }`). No timers, so it runs the same in a test's JavaScript context.
     public static let script = """
     function makeAfterwordLossMeter(rate, bufferSize) {
       const minRun = Math.max(1, Math.round(rate * \(minimumZeroRun)));
       const bufferMs = bufferSize / rate * 1000;
-      let zeroRun = 0, heard = false, zeros = 0, missingMs = 0;
-      let lastAt = null, haltedAt = null, ended = false;
+      let zeroRun = 0, heard = false, zeros = 0;
+      let frames = 0, earliest = null, latest = null, lastAt = null, tailMs = 0, ended = false;
       return {
         buffer(pcm, now) {
+          if (ended) return;
           for (let i = 0; i < pcm.length; i++) {
             if (pcm[i] === 0) { zeroRun++; continue; }
             if (zeroRun) { if (heard && zeroRun >= minRun) zeros += zeroRun; zeroRun = 0; }
             heard = true;
           }
-          if (ended || haltedAt !== null) return;
-          if (lastAt !== null && now - lastAt > 2 * bufferMs) missingMs += now - lastAt - bufferMs;
+          const lateness = now - frames / rate * 1000;
+          frames += pcm.length;
+          earliest = earliest === null ? lateness : Math.min(earliest, lateness);
+          latest = lateness;
           lastAt = now;
-        },
-        halt(now) {
-          if (ended || haltedAt !== null) return;
-          if (lastAt !== null) missingMs += Math.max(0, now - lastAt);
-          haltedAt = now;
-        },
-        resume(now) {
-          if (ended || haltedAt === null) return;
-          if (lastAt !== null) { missingMs += Math.max(0, now - haltedAt); lastAt = now; }
-          haltedAt = null;
         },
         end(now) {
           if (ended) return;
-          if (haltedAt !== null) {
-            if (lastAt !== null) missingMs += Math.max(0, now - haltedAt);
-          } else if (lastAt !== null && now - lastAt > 2 * bufferMs) {
-            missingMs += now - lastAt - bufferMs;
-          }
           ended = true;
+          if (lastAt !== null && now - lastAt > 2 * bufferMs) tailMs = now - lastAt - bufferMs;
         },
-        result() { return { zeroSeconds: zeros / rate, missingSeconds: missingMs / 1000 }; },
+        result() {
+          const insideMs = latest === null ? 0 : Math.max(0, latest - earliest - bufferMs);
+          return { zeroSeconds: zeros / rate, missingSeconds: (insideMs + tailMs) / 1000 };
+        },
       };
     }
     """
