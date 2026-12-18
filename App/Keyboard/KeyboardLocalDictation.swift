@@ -69,6 +69,9 @@ final class KeyboardLocalDictation {
     var onOutcome: ((Outcome) -> Bool)?
     /// A finished dictation's text was held for Paste dictation (the controller reads the bridge).
     var onHeld: (() -> Void)?
+    /// A dictation was transcribed by another engine than the one chosen: the strip says which
+    /// ("Dictated with Apple Speech" over "Cohere Nano isn't ready yet"), so a fallback is never silent.
+    var onFallback: ((KeyboardFallbackNotice) -> Void)?
     /// The live preview's words (nil: the waveform alone).
     var onLivePreview: ((String?) -> Void)?
     /// Where a finished dictation's text is held when no keyboard is left to type it, and the
@@ -637,6 +640,9 @@ final class KeyboardLocalDictation {
             if let self {
                 self.transcription = nil
                 self.finishIdle()
+                if case .text = outcome, let notice = Self.fallbackNotice(finished) {
+                    self.onFallback?(notice)
+                }
                 self.finishedFieldAllowsCapture = false
                 typed = self.onOutcome?(outcome) ?? false
                 finishedAllowsCapture = self.finishedFieldAllowsCapture
@@ -863,6 +869,17 @@ final class KeyboardLocalDictation {
     /// Writes Settings' "Last dictation" (`last-dictation.json` beside the bridge; never text).
     static func recordTelemetry(_ entry: KeyboardLastDictation, bridge: KeyboardBridge?) {
         KeyboardLastDictationTelemetry.record(entry, bridge: bridge)
+    }
+
+    /// The strip's notice for a dictation another engine took: nil when the chosen one did.
+    static func fallbackNotice(_ finished: Finished) -> KeyboardFallbackNotice? {
+        guard let reason = finished.fallback, finished.engineID != "none" else { return nil }
+        let chosen = finished.selectedLabel ?? "The chosen engine"
+        let notReady = reason.hasPrefix("set aside") || reason.contains("loading") || reason.contains("memory")
+        return KeyboardFallbackNotice(
+            title: "Dictated with \(finished.engineLabel)",
+            detail: notReady ? "\(chosen) isn't ready yet" : "\(chosen): \(reason)"
+        )
     }
 
     /// The engine as Settings names it ("Cohere Nano", "Parakeet V2", "Apple Speech").

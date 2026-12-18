@@ -28,6 +28,17 @@ public enum KeyboardDictationBlock: Equatable, Sendable {
     }
 }
 
+/// A dictation another engine took: "Dictated with Apple Speech" over why.
+public struct KeyboardFallbackNotice: Equatable, Sendable {
+    public let title: String
+    public let detail: String
+
+    public init(title: String, detail: String) {
+        self.title = title
+        self.detail = detail
+    }
+}
+
 /// Which dictation starts when a finger lands on the Dictate key.
 public enum KeyboardDictationTapRoute: Equatable, Sendable {
     /// Full Access is off: the strip says so, with Open Setup.
@@ -73,6 +84,9 @@ public final class KeyboardDictationModel: ObservableObject {
     /// A recording the keyboard couldn't transcribe yet, kept to try again: the strip offers
     /// Retry (and ✕) until it's transcribed or dismissed.
     @Published public var savedRecording: KeyboardSavedRecording?
+    /// The last dictation was transcribed by another engine than the one chosen ("Dictated with
+    /// Apple Speech" over why): shown in the strip, with ✕, so a fallback is never silent.
+    @Published public var fallbackNotice: KeyboardFallbackNotice?
     /// Input loudness in dBFS while recording (about -62 silent).
     public var liveLoudnessDB: Float = -62
     /// The words said so far, while a live preview runs (`KeyboardLivePreview`); nil shows the

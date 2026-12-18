@@ -644,6 +644,9 @@ final class AfterwordStore: ObservableObject {
         transcription?.scheduleDrain()
         #if os(iOS)
         await ingestSharedInboxIfNeeded()
+        if let transcription {
+            Task { await transcription.prewarmCohereNanoForKeyboard() }
+        }
         #endif
         let syncedRecently = lastLaunchSyncAt.map { Date().timeIntervalSince($0) < 15 } ?? false
         if !DemoSeedService.shouldSeedOnLaunch && !syncedRecently {

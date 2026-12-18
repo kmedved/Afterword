@@ -939,7 +939,7 @@ final class FullKeyboardView: UIView {
         // "Translating…" and a translation's Undo take the strip from the words.
         if translationStatus != nil || translationResult != nil { suggestions = [] }
         let fullAccessHint = showsFullAccessHint && !model.hasFullAccess
-        let notice = dictationBlockNotice ?? allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? savedRecordingNotice ?? translationNotice ?? modelNotice
+        let notice = dictationBlockNotice ?? allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? savedRecordingNotice ?? fallbackStripNotice ?? translationNotice ?? modelNotice
         stripView.update(
             suggestions: suggestions,
             showsUndo: lastDictation != nil && translationResult == nil,
@@ -985,7 +985,17 @@ final class FullKeyboardView: UIView {
             model.onDismissSavedRecording?()
             return refreshStrip()
         }
+        if fallbackStripNotice != nil {
+            model.fallbackNotice = nil
+            return refreshStrip()
+        }
         if translationNotice != nil { hideTranslationNotice() }
+    }
+
+    /// The last dictation went to another engine than the one chosen: which, and why, with ✕.
+    var fallbackStripNotice: KeyboardStripNotice? {
+        guard model.hasFullAccess, let fallback = model.fallbackNotice else { return nil }
+        return KeyboardStripNotice(title: fallback.title, detail: fallback.detail, button: "", dismissible: true)
     }
 
     /// A dictation that didn't go in by itself (it finished after the keyboard hid, or in
@@ -1216,7 +1226,7 @@ final class FullKeyboardView: UIView {
         let bar = CGRect(x: 0, y: appliedLift, width: bounds.width, height: m.stripTop + m.stripHeight)
         guard bar.contains(point), !showsRecording, emojiPanel == nil, clipboardPanel == nil, styleMenu == nil,
               !(showsFullAccessHint && !model.hasFullAccess), vocabularyNotice == nil, stoppedNotice == nil, translationNotice == nil,
-              modelNotice == nil
+              modelNotice == nil, fallbackStripNotice == nil
         else { return false }
         return model.stagePhase == .idle || model.stagePhase == .failed
     }

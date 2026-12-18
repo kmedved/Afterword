@@ -87,6 +87,8 @@ final class TranscriptionCoordinator: ObservableObject {
     /// Cohere Nano's runtime for warm-session dictations: loaded at the first one and kept until
     /// another model loads (`prepareMemory`) or a memory warning.
     private var cohereNanoRuntime: CohereNanoRuntime?
+    /// `prewarmCohereNanoForKeyboard` is loading Nano once for the keyboard.
+    private var isPrewarmingCohereNano = false
     #endif
     @Published private(set) var isWorkerRunning = false
 
@@ -344,6 +346,40 @@ final class TranscriptionCoordinator: ObservableObject {
         return try await Task.detached(priority: .userInitiated) {
             try runtime.transcribe(audioURL: audioURL)
         }.value
+    }
+
+    /// After an install, the first Cohere Nano load compiles it for the Neural Engine (minutes on
+    /// an iPhone Duo). The keyboard used to do that itself and, closed mid-compile twice, set
+    /// Nano aside for a day with Apple Speech taking every dictation (CBT-51). So the first time
+    /// Afterword comes forward on a new build, it loads Nano once here, then lets it go, and the
+    /// keyboard forgets any load it set aside. Skipped while anything else uses a model.
+    func prewarmCohereNanoForKeyboard() async {
+        let defaults = CohereNanoModelStore.sharedDefaults
+        let stampKey = "cohereNano.prewarmedBuild"
+        guard !isPrewarmingCohereNano, CohereNanoKeyboardPolicy.isEligible(),
+              let installed = CohereNanoModelStore.installed(),
+              let executable = Bundle.main.executableURL,
+              let built = (try? executable.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        else { return }
+        let stamp = "\(Int(built.timeIntervalSince1970)) \(installed.directory.lastPathComponent)"
+        guard defaults?.string(forKey: stampKey) != stamp,
+              activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil,
+              !isDownloadingAnyModel, !isWarmDictationRunning, cohereNanoRuntime == nil,
+              CohereNanoKeyboardPolicy.hasRoomToLoadInApp(available: CohereNanoModelStore.availableMemory)
+        else { return }
+        isPrewarmingCohereNano = true
+        defer { isPrewarmingCohereNano = false }
+        let started = Date()
+        do {
+            _ = try await Task.detached(priority: .utility) {
+                try CohereNanoRuntime(installed: installed)
+            }.value
+            defaults?.set(stamp, forKey: stampKey)
+            CohereNanoModelStore.keyboardLoadGuard()?.forget()
+            log.info(String(format: "Cohere Nano prewarmed for the keyboard in %.1f s", Date().timeIntervalSince(started)))
+        } catch {
+            log.warning("Cohere Nano prewarm failed: \(error.localizedDescription)")
+        }
     }
 
     /// Downloads Cohere Nano into the App Group (verified, unpacked, compiled for the Neural

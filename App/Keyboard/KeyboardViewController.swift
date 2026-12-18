@@ -55,6 +55,7 @@ final class KeyboardViewController: UIInputViewController {
     private var dictateAwaitsAssetCheck = false
     private var lastFullAccessReport: TimeInterval = 0
     private var failureClear: DispatchWorkItem?
+    private var fallbackClear: DispatchWorkItem?
     /// The speech model's warm-up waiting for the typing model's load to finish (`warmUpEngine`).
     private var engineWarmUpRetry: DispatchWorkItem?
     /// A dictation handed to Afterword by opening it, and its field; its result goes in on
@@ -160,6 +161,7 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillAppear(animated)
         isShown = true
         inKeyboardUnavailable = false
+        KeyboardCohereNano.shared.keyboardWillShow()
         reportFullAccess(force: true)
         reloadPreferences()
         // Opt-in diagnostics past their 7 days are deleted, whether or not they're still on.
@@ -306,6 +308,7 @@ final class KeyboardViewController: UIInputViewController {
         // A load held back for the typing model's won't happen now that the keyboard hides.
         KeyboardParakeet.shared.cancelQueuedLoad()
         KeyboardCohereNano.shared.cancelQueuedLoad()
+        KeyboardCohereNano.shared.keyboardWillHide()
         host?.keyboardWillDisappear()
         #if AFTERWORD_OWNER_BUILD
         KeyboardTrainingCapture.shared?.keyboardWillDisappear()
@@ -563,6 +566,7 @@ final class KeyboardViewController: UIInputViewController {
             return self.finishLocal(outcome)
         }
         dictation.onHeld = { [weak self] in self?.syncDictation() }
+        dictation.onFallback = { [weak self] notice in self?.showFallbackNotice(notice) }
         dictation.onLivePreview = { [weak self] text in self?.model.livePreviewText = text }
         dictation.heldDictationBridge = { [weak self] in self?.bridge }
         dictation.onCaptureUnavailable = { [weak self] in self?.inKeyboardUnavailable = true }
@@ -700,6 +704,18 @@ final class KeyboardViewController: UIInputViewController {
             settleWarmJob()
             setPhase(.idle)
         }
+    }
+
+    /// "Dictated with Apple Speech" over why, for a few seconds (or until ✕).
+    private func showFallbackNotice(_ notice: KeyboardFallbackNotice) {
+        model.fallbackNotice = notice
+        fallbackClear?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.model.fallbackNotice == notice else { return }
+            self.model.fallbackNotice = nil
+        }
+        fallbackClear = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: work)
     }
 
     private func showFailure(_ message: String) {

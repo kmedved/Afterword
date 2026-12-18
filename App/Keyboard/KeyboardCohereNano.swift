@@ -96,6 +96,20 @@ final class KeyboardCohereNano {
         isQueued = false
     }
 
+    /// The keyboard hid with a load under way. iOS may end the hidden keyboard before a first
+    /// compile after an install finishes (minutes), and that isn't a load that ended the keyboard:
+    /// it mustn't count toward setting the model aside (CBT-51).
+    func keyboardWillHide() {
+        guard loadTask != nil else { return }
+        CohereNanoModelStore.keyboardLoadGuard()?.end(loaded: false)
+    }
+
+    /// The keyboard is back with that load still under way: it counts again if it ends the keyboard.
+    func keyboardWillShow() {
+        guard loadTask != nil else { return }
+        CohereNanoModelStore.keyboardLoadGuard()?.begin()
+    }
+
     /// Waits up to `timeout` for a load under way (or queued) to finish. Returns whether the
     /// model is loaded then. Used when a dictation has nothing else to take it (Apple Speech's
     /// model isn't installed) and the alternative is losing what was said.
