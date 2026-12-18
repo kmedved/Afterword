@@ -738,6 +738,16 @@ for it. The process below needs no labelling from him.
   capture times, engine names and the capture's own reasons, never the words), kept only while
   the captures it counts are inside the window and removed by Delete Everything.
   `training-pull.py check [--now <unix time>] [--dry-run]` runs it by hand or replays a past moment.
+- **In T3 Code too (CBT-72, DEC-61):** the owner is never at the hub, so each alert is also sent,
+  word for word, as a message to the PM thread in T3 Code (`t3 thread send`, which queues behind a
+  busy turn), and the PM relays it. `hub/t3.json` names the thread. An alert T3 has taken is
+  marked `"t3": true` in `alerts.jsonl` and never sent again; one T3 didn't take (server down) is
+  tried again at every check for a day. Turning it on sends the last day's alerts it hasn't had.
+
+  ```bash
+  python3 scripts/training-pull.py alerts-to-t3 --thread <T3 thread id> [--t3 ~/.local/bin/t3]
+  python3 scripts/training-pull.py alerts-to-t3 --off   # back to the hub's notifications only
+  ```
 - **Nightly**: the report gains a one-line summary, which is also posted as the night's notification
   ("7 dictations · 4 fell back to another engine (…) · 4 undone or re-dictated · 1 probably misheard ·
   5 noisy · 1 with audio lost mid-clip · 7 on a Bluetooth headset mic"), and a **Clip Health**

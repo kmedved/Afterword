@@ -143,6 +143,13 @@ LISTEN_OUTPUT_SCHEMA = {"type": "object", "additionalProperties": False,
                                        "defects": {"type": "array", "items": {"type": "string"}},
                                        "notes": {"type": "string"}}}
 NOTIFY_TITLE = "Afterword Training"
+# Clip-health alerts in T3 Code too (CBT-72, DEC-61): the owner is never at the hub, so each alert is also sent as a
+# message to a T3 Code thread with the `t3` CLI (`t3 thread send`; queued behind a busy turn, nothing interrupted).
+# `hub/t3.json` names the thread; `alerts-to-t3` writes or removes it. An alert T3 hasn't taken is tried again at
+# every check for a day after it was raised, then left (it stays in alerts.jsonl and was posted on the hub).
+T3_FILE, T3_SCHEMA = "t3.json", "afterword.training.hub-t3"
+T3_RESEND = DAY
+T3_TIMEOUT = 60
 ENGINE_NAMES = {"apple-speech": "Apple Speech", "cohere-nano": "Cohere Nano", "cohere2B": "Cohere 2.0 (2B)",
                 "cohere-2b": "Cohere 2.0 (2B)", "parakeet": "Parakeet", "none": "no engine"}
 
@@ -1274,12 +1281,81 @@ def check_alerts(vault, now=None, dry_run=False):
         for alert in alerts:
             alert["notified"] = bool(NOTIFIER(NOTIFY_TITLE, alert["message"]))
             append_lines(vault.p(ALERTS), [dump_line(dict(alert, at=now))])
+        send_alerts_to_t3(vault, now)
         return alerts
 
     if dry_run:
         return run()
     with flocked(vault.p(ALERTS_LOCK)):
         return run()
+
+
+def load_t3_target(vault):
+    """`hub/t3.json` ({"thread", "t3"}), or None: alerts then stay on the hub."""
+    c = read_json(vault.p(HUB_DIR, T3_FILE))
+    ok = isinstance(c, dict) and isinstance(c.get("thread"), str) and c["thread"] and isinstance(c.get("t3"), str)
+    return c if ok else None
+
+
+def t3_send(target, text):
+    """Messages the T3 Code thread; True once the server took it."""
+    try:
+        r = subprocess.run([target["t3"], "thread", "send", target["thread"], "-"], input=text, capture_output=True,
+                           text=True, timeout=T3_TIMEOUT)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+T3_SENDER = t3_send
+
+
+def send_alerts_to_t3(vault, now):
+    """Sends every alert of the last day T3 Code hasn't taken yet, oldest first, and marks each one it took (`t3`),
+    so none goes twice. Stops at the first refusal (T3 down: the rest wait for the next check). Holds the alerts
+    lock (the caller's). Returns how many went."""
+    target = load_t3_target(vault)
+    path = vault.p(ALERTS)
+    if not target or not is_file(path):
+        return 0
+    lines, out, sent = jsonl(read_bytes(path)), [], 0
+    for i, (raw, o, term) in enumerate(lines):
+        if (term and o and isinstance(o.get("message"), str) and o.get("t3") is not True
+                and is_num(o.get("at")) and o["at"] > now - T3_RESEND):
+            text = (f"{NOTIFY_TITLE} clip-health alert from the hub ({hub_name()}), "
+                    f"{local_time(o['at'], now)}:\n\n{o['message']}")
+            if not T3_SENDER(target, text):
+                out += [r for r, _, _ in lines[i:]]
+                break
+            raw = dump_line(dict(o, t3=True))
+            sent += 1
+        out.append(raw)
+    if sent:
+        rewrite_lines(path, out)
+    return sent
+
+
+def alerts_to_t3(vault, thread=None, t3=None, off=False, out=sys.stdout):
+    """Turns T3 Code delivery on (naming the thread) and sends the last day's alerts it hasn't had, or off."""
+    path = vault.p(HUB_DIR, T3_FILE)
+    if off:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        print("Clip-health alerts go to the hub's notifications only.", file=out)
+        return 0
+    if not thread:
+        raise PullError("--thread needs the T3 Code thread id (or pass --off)")
+    t3 = os.path.abspath(os.path.expanduser(t3 or shutil.which("t3") or "~/.local/bin/t3"))
+    if not os.access(t3, os.X_OK):
+        raise PullError(f"no t3 CLI at {t3} (pass --t3)")
+    hub_dir(vault)
+    atomic_write(path, json.dumps({"schema": T3_SCHEMA, "v": 1, "thread": thread, "t3": t3, "at": time.time()},
+                                  sort_keys=True).encode("utf-8"))
+    with flocked(vault.p(ALERTS_LOCK)):
+        sent = send_alerts_to_t3(vault, time.time())
+    print(f"Clip-health alerts now also go to T3 Code thread {thread} ({t3} thread send); sent {sent} from the last "
+          f"day. Off: training-pull.py alerts-to-t3 --off", file=out)
+    return sent
 
 
 def listen_queue(vault, days=2.0, now=None):
@@ -3413,6 +3489,37 @@ class TrainingPullTests(unittest.TestCase):
         sweep(self.vault, now=now + 22 * DAY)
         self.assertFalse(os.path.exists(path))
 
+    def test_alerts_go_to_t3_once_and_wait_while_it_is_down(self):
+        sent, up = [], [True]
+        globals()["T3_SENDER"] = lambda target, text: up[0] and not sent.append((target["thread"], text))
+        self.addCleanup(lambda: globals().__setitem__("T3_SENDER", t3_send))
+        fell = {"selectedEngine": "Cohere Nano", "actualEngine": "apple-speech", "fallbackReason": "still loading"}
+        self.dictation(1, NOW - 600, extra=fell)
+        self.dictation(2, NOW - 300, extra=fell)
+        self.pull()  # no T3 thread named: the hub's notification only
+        self.assertEqual((len(self.notified), sent), (1, []))
+        hub_dir(self.vault)
+        atomic_write(self.vault.p(HUB_DIR, T3_FILE), json.dumps({"thread": "pm", "t3": "t3"}).encode())
+        with flocked(self.vault.p(ALERTS_LOCK)):  # turned on: the day's alerts T3 hasn't had go now, once
+            self.assertEqual(send_alerts_to_t3(self.vault, NOW), 1)
+            self.assertEqual(send_alerts_to_t3(self.vault, NOW), 0)
+        self.assertEqual(sent[0][0], "pm")
+        self.assertIn(self.notified[0], sent[0][1])
+        self.assertNotIn("secret", sent[0][1])
+        up[0] = False  # T3 down when the next alert is raised: it waits for the next check
+        for n in (5, 6, 7):
+            at = NOW - 200 + n
+            self.dictation(n, at)
+            self.put("outcomes.jsonl", {"schema": "afterword.training.outcome", "v": 1, "id": uid(n),
+                                        "capturedAt": at, "observedAt": at + 5, "outcome": "undone"}, at)
+        self.pull()
+        self.assertEqual((len(self.notified), len(sent)), (2, 1))
+        up[0] = True
+        self.pull(now=NOW + 60)
+        self.assertEqual(len(sent), 2)
+        self.assertIn("were undone or re-dictated", sent[1][1])
+        self.assertEqual([o.get("t3") for _, o, _ in jsonl(read_bytes(self.vault.p(ALERTS)))], [True, True])
+
     def test_promote_keeps_text_only_under_the_cap(self):
         self.settings(fixtureCap=2)
         a = self.vault_dictation(1, NOW - 300, "edited", "Afterword rocks")
@@ -4323,6 +4430,11 @@ def main(argv=None):
                         help="raise clip-health alerts now (also runs after every pull and handoff)")
     ck.add_argument("--now", type=float, help="as if at this Unix time (replay a past day)")
     ck.add_argument("--dry-run", action="store_true", help="print the alerts; notify and record nothing")
+    at3 = sub.add_parser("alerts-to-t3", parents=[common],
+                         help="also send clip-health alerts to a T3 Code thread (and the last day's now), or stop")
+    at3.add_argument("--thread", help="T3 Code thread id to message")
+    at3.add_argument("--t3", help="t3 CLI (default: on PATH, else ~/.local/bin/t3)")
+    at3.add_argument("--off", action="store_true", help="stop sending alerts to T3 Code")
     ls = sub.add_parser("listen", parents=[common],
                         help="list flagged clips for a blind listener (paths and flags only), or keep what it heard")
     ls.add_argument("--days", type=float, default=2.0, help="clips captured in the last N days (default 2)")
@@ -4444,6 +4556,12 @@ def main(argv=None):
             return 0
         for clip in listen_queue(vault, args.days):
             print(json.dumps(clip, sort_keys=True), flush=True)
+        return 0
+    if args.cmd == "alerts-to-t3":
+        try:
+            alerts_to_t3(vault, args.thread, args.t3, args.off)
+        except PullError as e:
+            raise SystemExit(str(e))
         return 0
     if args.cmd == "listen-auto":
         rec = listen_auto(vault, args.codex, max(0.0, args.days), max(0, args.max), args.dry_run)
