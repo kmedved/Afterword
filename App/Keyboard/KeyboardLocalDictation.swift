@@ -211,7 +211,7 @@ final class KeyboardLocalDictation {
         let capture = self.capture ?? makeCapture(in: hostView)
         capture.attach(to: hostView)
         phase = .arming
-        capture.start()
+        capture.start(preferIPhoneMic: KeyboardMicrophoneSetting.prefersIPhoneMic)
         return true
     }
 
@@ -383,6 +383,14 @@ final class KeyboardLocalDictation {
                 inputLatencyMs: route.latencyMs,
                 whisperMode: preferences().whisperMode
             ).logLine)
+            if let pinned = route.pinnedDevice {
+                // "Use iPhone Mic with AirPods" (CBT-71): what the page asked WebKit for, by name.
+                KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("mic:", [
+                    "prefer": "iPhone",
+                    "pinned": pinned.isEmpty ? "none found" : pinned,
+                    "inputs": route.inputs ?? "?",
+                ]))
+            }
             if pcm == nil {
                 do {
                     let url = KeyboardCaptureFiles.makeURL()
