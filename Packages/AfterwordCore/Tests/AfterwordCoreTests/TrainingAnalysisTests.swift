@@ -145,6 +145,9 @@ struct TrainingAttributionTests {
         #expect(same.attribution.spans.first?.evidence == "reference:parakeet")
         let weak = analyzed(record("meet at the cafe now"), .undone, references: ["parakeet": "meet at the cafe"])
         #expect(!weak.attribution.inferred && weak.attribution.spans.isEmpty)
+        // A hesitation one engine writes and the other drops is no miss.
+        let um = analyzed(record("um hello"), .unchanged, references: ["parakeet": "hello"])
+        #expect(um.attribution.spans.isEmpty)
     }
 }
 

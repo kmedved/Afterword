@@ -842,7 +842,8 @@ def sweep_locked(vault, now):
     filter_jsonl(vault.p("pulls.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     filter_jsonl(vault.p("nightly.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     with flocked(vault.p(ALERTS_LOCK)):  # never between an alert's read and its append
-        filter_jsonl(vault.p(ALERTS), lambda o: is_num(o.get("upTo")) and o["upTo"] > vault_floor)
+        filter_jsonl(vault.p(ALERTS), lambda o: is_num(o.get("upTo"))
+                     and o["upTo"] > floors.get(o.get("deviceID"), vault_floor))
     sweep_reports(vault, now, vault_floor)
 
     fixtures_path = vault.p("fixtures", "fixtures.json")
@@ -1158,7 +1159,9 @@ def find_alerts(vault, now, notified_up_to):
                 continue
             covered = hits[burst[0]:burst[1] + 1]
             first, last = covered[0]["capturedAt"], covered[-1]["capturedAt"]
-            total = sum(1 for o, _ in items if first <= o["capturedAt"] <= last)
+            # Out of every dictation since the burst began, so one lost clip reads against the ones that came through.
+            count = sum(1 for o in hits if o["capturedAt"] >= first)
+            total = sum(1 for o, _ in items if o["capturedAt"] >= first)
             engines = count_by(engine_name(o.get("actualEngine")) for o in covered)
             selected = count_by(o.get("selectedEngine") for o in covered if isinstance(o.get("selectedEngine"), str))
             used = ", ".join(e for e, _ in sorted(engines.items(), key=lambda kv: (-kv[1], kv[0])))
@@ -1167,7 +1170,7 @@ def find_alerts(vault, now, notified_up_to):
                 reasons = count_by(fallback_reason(o) for o in covered)
                 chosen = max(selected, key=selected.get) if selected else "the chosen engine"
                 top = max(reasons, key=reasons.get)
-                message = (f"{name}: {len(covered)} of {total} dictations since {since} ran on {used}, not {chosen} "
+                message = (f"{name}: {count} of {total} dictations since {since} ran on {used}, not {chosen} "
                            f"({top}).")
             elif kind == "gap":
                 reasons = {}
@@ -1176,12 +1179,12 @@ def find_alerts(vault, now, notified_up_to):
                 dropped = sum(1 for o in covered if is_int(o.get("droppedChunks")) and o["droppedChunks"] > 0)
                 lost = [f"up to {silent:.1f} s of digital silence inside"] if silent else []
                 lost += [f"up to {missing:.1f} s never recorded"] if missing else []
-                message = (f"{name}: {len(covered)} of {total} dictations since {since} lost audio mid-clip "
+                message = (f"{name}: {count} of {total} dictations since {since} lost audio mid-clip "
                            f"({'; '.join(lost)}; {dropped} reported dropped chunks; {used}).")
             else:
                 reasons = {}
-                message = f"{name}: {len(covered)} of {total} dictations since {since} were undone or re-dictated ({used})."
-            alerts.append({"deviceID": dev, "device": name, "kind": kind, "count": len(covered), "of": total,
+                message = f"{name}: {count} of {total} dictations since {since} were undone or re-dictated ({used})."
+            alerts.append({"deviceID": dev, "device": name, "kind": kind, "count": count, "of": total,
                            "firstCapturedAt": first, "upTo": last, "engines": engines,
                            "selected": selected, "reasons": reasons, "message": message})
     return alerts
@@ -3050,7 +3053,7 @@ class TrainingPullTests(unittest.TestCase):
                                         "capturedAt": at, "observedAt": at + 5, "outcome": "undone"}, at)
         self.pull()
         self.assertEqual(len(self.notified), 2)
-        self.assertIn("3 of 3 dictations since", self.notified[1])
+        self.assertIn("3 of 4 dictations since", self.notified[1])  # dictation 4 came after the burst began
         self.assertIn("were undone or re-dictated", self.notified[1])
         # Audio the capture measured as lost (an interruption) alerts even with nothing dropped.
         self.dictation(8, NOW - 30, extra={"zeroSeconds": 1.7, "missingSeconds": 2.1, "droppedChunks": 0})

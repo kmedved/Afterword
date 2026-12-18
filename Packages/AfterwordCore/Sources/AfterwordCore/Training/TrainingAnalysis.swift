@@ -455,22 +455,29 @@ public enum TrainingAttributor {
         _ record: TrainingDictationRecord,
         references: [(engine: String, text: String)]
     ) -> [TrainingAttributedSpan] {
+        // Rates leave out hesitations: one engine writing "um" that another drops is no miss.
+        func spoken(_ text: String) -> [String] { TrainingText.words(text).filter { !TrainingText.fillers.contains($0) } }
+        func errorRate(_ hypothesis: String, reference: String) -> Double {
+            let ref = spoken(reference), hyp = spoken(hypothesis)
+            guard !ref.isEmpty else { return hyp.isEmpty ? 0 : 1 }
+            return Double(TrainingText.distance(hyp, ref)) / Double(ref.count)
+        }
         let own = record.actualEngine.map(engineKey)
-        let independent = references.filter { engineKey($0.engine) != own && !TrainingText.words($0.text).isEmpty }
+        let independent = references.filter { engineKey($0.engine) != own && !spoken($0.text).isEmpty }
         guard let best = independent.min(by: {
-            TrainingText.errorRate(record.rawText, reference: $0.text) < TrainingText.errorRate(record.rawText, reference: $1.text)
+            errorRate(record.rawText, reference: $0.text) < errorRate(record.rawText, reference: $1.text)
         }) else { return [] }
-        let rate = TrainingText.errorRate(record.rawText, reference: best.text)
+        let rate = errorRate(record.rawText, reference: best.text)
         let whole = TrainingAttributedSpan(
             bucket: .asrMiss,
             produced: record.rawText,
             expected: best.text,
             evidence: independent.count >= 2 ? "references-agree" : "reference:\(best.engine)",
-            words: max(TrainingText.distance(TrainingText.words(record.rawText), TrainingText.words(best.text)), 1)
+            words: max(TrainingText.distance(spoken(record.rawText), spoken(best.text)), 1)
         )
         guard independent.count >= 2 else { return rate >= 0.34 ? [whole] : [] }
         let others = independent.filter { $0.engine != best.engine }
-        if rate >= 0.2, others.allSatisfy({ TrainingText.errorRate($0.text, reference: best.text) <= 0.15 }) {
+        if rate >= 0.2, others.allSatisfy({ errorRate($0.text, reference: best.text) <= 0.15 }) {
             return [whole]
         }
         return agreedSpans(record.rawText, best: best.text, others: others.map(\.text))
