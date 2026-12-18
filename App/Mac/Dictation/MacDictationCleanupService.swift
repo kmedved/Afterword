@@ -192,7 +192,7 @@ struct CloudCleanupStage: DictationCleanupStage, Sendable {
     init(
         config: DictationCloudCleanupConfig,
         extraDeniedBundleIDs: [String],
-        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String? = { MacKeychainStore.loadAPIKey(for: $0) },
+        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String? = { MacKeychainKeyCache.shared.key(for: $0) },
         client: CloudCleanupClient = CloudCleanupClient()
     ) {
         self.config = config
@@ -369,7 +369,7 @@ enum MacDictationCleanupFactory {
             return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
         }
         let hasCloudKey = hasConfiguredCloudKey
-            ?? MacKeychainStore.hasAPIKey(for: preferences.cloudCleanup.model.provider)
+            ?? MacKeychainKeyCache.shared.configuredProviders.contains(preferences.cloudCleanup.model.provider)
         var tier = preferences.resolvedCleanupTier(
             forBundleID: targetBundleID,
             windowTitle: targetWindowTitle,
