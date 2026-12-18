@@ -158,6 +158,9 @@ final class TypingReplayBenchTests: XCTestCase {
 
         var touch = 0
         var clock = 1000.0
+        // The engine's own timers (Adaptive touch's word window, the last word's repair window) run
+        // on the replay's clock, so a pause between stretches is a pause there too.
+        engine.clock = { clock }
         var out: [WordResult] = []
         for stretch in episodes.stretches {
             // A keyboard appearance: a new session, and the decoder reads what the journal learned.

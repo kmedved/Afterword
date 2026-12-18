@@ -68,6 +68,10 @@ STAGING_DIR = ".staging"
 HANDOFF_LIMITS = {"idle": 120.0, "deadline": 30 * 60.0, "max_bytes": 2 << 30, "max_file": 512 << 20,
                   "max_members": 100000}
 HANDOFF_STALE = 3600.0  # a `.handoff` entry this old is no upload in progress (one gives up after 30 min)
+# The keyboard's real-tap replay bench (`typing-replay.py`) keeps its episodes (typed text) here only for a run of a
+# few minutes; one a killed or `--keep` run left goes with the next sweep after an hour, and with Delete Everything.
+REPLAY_DIR = ".replay"
+REPLAY_STALE = 3600.0
 STORE_FILES = ("device.json", "tombstones.jsonl")
 DAY_FILES = tuple(fname for _, fname in KINDS)
 TRAINING_KEY_COMMENT = "afterword-training:"
@@ -793,6 +797,12 @@ def sweep_locked(vault, now):
         path = os.path.join(handoff, name)
         with contextlib.suppress(OSError):
             if now - os.lstat(path).st_mtime > HANDOFF_STALE:
+                remove_path(path)
+    replay = vault.p(REPLAY_DIR)
+    for name in os.listdir(replay) if is_dir(replay) else []:
+        path = os.path.join(replay, name)
+        with contextlib.suppress(OSError):
+            if now - os.lstat(path).st_mtime > REPLAY_STALE:
                 remove_path(path)
     vault_floor, _ = vault.floor(now)
     floors = {}
@@ -1546,7 +1556,7 @@ def delete_hub(vault, now=None):
                 remove_path(os.path.join(devroot, name))
         with flocked(vault.p(FIXTURES_LOCK)):
             remove_path(vault.p("fixtures"))
-        for folder in ("reports", DIAGNOSTICS_DIR, STAGING_DIR, HANDOFF_DIR):
+        for folder in ("reports", DIAGNOSTICS_DIR, STAGING_DIR, HANDOFF_DIR, REPLAY_DIR):
             remove_path(vault.p(folder))
     return s["purgeBefore"]
 
