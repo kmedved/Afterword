@@ -306,21 +306,12 @@ final class KeyboardLocalDictation {
             // text settles into `KeyboardHeldDictation` before iOS suspends the disappearing extension.
             KeyboardFoundationCleanup.DeadlineGate.abortActiveForHide()
             // Hidden right after Stop, while the page still flushes: nothing has saved its record
-            // yet (`finishCapture` does, up to `maxFlushWait` later), so it's saved now, and the WAV
-            // finished once the page has had its time to hand over the last buffer (cut short, the
-            // end of what was said would be lost).
-            if !isFinishing {
-                checkpoint()
-                let sinceStop = lastStoppedAt.map { Self.seconds($0.duration(to: .now)) } ?? 0
-                scheduleStopFallback(after: max(Self.hideFlushDeadline, pageFlushTime + 0.1 - sinceStop), waitsForArrivals: false)
-            }
+            // yet (`finishCapture` does, up to `maxFlushWait` later), so it's saved now. Stop's own
+            // wait goes on (for the last buffer and every chunk still queued): cut short, the end
+            // of what was said would be lost, and if iOS ends the keyboard first, the next one
+            // mends and transcribes the WAV.
+            if !isFinishing { checkpoint() }
         }
-    }
-
-    /// How long after Stop the page hands over its last buffer (`afterwordStop`'s flush: one
-    /// 4,096-sample buffer at the capture's rate, and a margin).
-    private var pageFlushTime: TimeInterval {
-        max(0.25, 4096 / (captureSampleRate ?? 48_000) + 0.1)
     }
 
     /// Saves the dictation's `KeyboardPendingRecording` now, before its WAV is finished: if iOS

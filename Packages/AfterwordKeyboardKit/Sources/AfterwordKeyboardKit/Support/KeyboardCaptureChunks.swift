@@ -61,10 +61,11 @@ public enum KeyboardCaptureChunkQueue {
 ///   suspended context stops calling the processor, and a closed one being rebuilt has none. Each
 ///   buffer's lateness (when it came, less the audio before it) stays level while nothing is
 ///   lost, whatever the callbacks' jitter (a late one and those that catch up after it come back
-///   to it); every stretch with no buffer raises it for good. Missing is the last buffer's
-///   lateness over the least, less one buffer's allowance for a late last callback, plus a
-///   stretch with no buffer still open at Stop (more than two buffers, less one). Nothing counts
-///   before the first buffer (setup) or after Stop (`end`: the last buffer's flush and the drain).
+///   to it); every stretch with no buffer raises it for good. Missing is the lesser of the last
+///   two buffers' lateness over the least (one late last callback isn't a loss), plus a stretch
+///   with no buffer still open at Stop (more than two buffers, less one). No time counts before
+///   the first buffer (setup) or after Stop (`end`: the last buffer's flush and the drain); the
+///   flushed buffer's samples still count toward the zeros.
 ///
 /// The two never overlap: zeros are samples written, missing time is time with none.
 public enum KeyboardCaptureLossMeter {
@@ -81,18 +82,19 @@ public enum KeyboardCaptureLossMeter {
       const minRun = Math.max(1, Math.round(rate * \(minimumZeroRun)));
       const bufferMs = bufferSize / rate * 1000;
       let zeroRun = 0, heard = false, zeros = 0;
-      let frames = 0, earliest = null, latest = null, lastAt = null, tailMs = 0, ended = false;
+      let frames = 0, earliest = null, latest = null, previous = null, lastAt = null, tailMs = 0, ended = false;
       return {
         buffer(pcm, now) {
-          if (ended) return;
           for (let i = 0; i < pcm.length; i++) {
             if (pcm[i] === 0) { zeroRun++; continue; }
             if (zeroRun) { if (heard && zeroRun >= minRun) zeros += zeroRun; zeroRun = 0; }
             heard = true;
           }
+          if (ended) return;
           const lateness = now - frames / rate * 1000;
           frames += pcm.length;
           earliest = earliest === null ? lateness : Math.min(earliest, lateness);
+          previous = latest;
           latest = lateness;
           lastAt = now;
         },
@@ -102,7 +104,8 @@ public enum KeyboardCaptureLossMeter {
           if (lastAt !== null && now - lastAt > 2 * bufferMs) tailMs = now - lastAt - bufferMs;
         },
         result() {
-          const insideMs = latest === null ? 0 : Math.max(0, latest - earliest - bufferMs);
+          const settled = previous === null ? latest : Math.min(previous, latest);
+          const insideMs = settled === null ? 0 : Math.max(0, settled - earliest);
           return { zeroSeconds: zeros / rate, missingSeconds: (insideMs + tailMs) / 1000 };
         },
       };

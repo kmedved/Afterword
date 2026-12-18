@@ -536,23 +536,34 @@ struct CaptureChunkQueueTests {
         m.buffer(buf(0, 0), 1840);        // ...and the one that caught up: nothing lost
         m.buffer(buf(0, 0), 4048);        // suspended 2 s: no buffer came
         m.buffer(buf(0, 0), 4768);        // a closed context rebuilt, with no processor for 464 ms
-        m.end(4800);
+        m.buffer(buf(0, 0), 5024);
+        m.end(5050);
         m.buffer(buf(1000, 4096), 9000);  // the stop's flush, late: neither a gap nor a run inside
         var r = m.result();
         var late = makeAfterwordLossMeter(16000, 4096);
         late.buffer(buf(0, 0), 0);
         late.buffer(buf(0, 0), 256);
-        late.buffer(buf(0, 0), 700);      // the last callback 188 ms late: within the allowance
+        late.buffer(buf(0, 0), 700);      // the last callback 188 ms late: no loss
         late.end(720);
         var l = late.result();
+        var brief = makeAfterwordLossMeter(16000, 4096);
+        brief.buffer(buf(0, 0), 0);
+        brief.buffer(buf(0, 0), 456);     // suspended 200 ms...
+        brief.buffer(buf(0, 0), 712);     // ...and steady after it
+        brief.buffer(buf(2048, 4096), 968);
+        brief.end(1000);
+        brief.buffer(buf(0, 2048), 1224); // the flush ends a muted run begun before Stop: it counts
+        var s = brief.result();
         """)
         #expect(context.exception == nil)
         let zero = context.evaluateScript("r.zeroSeconds").toDouble()
         let missing = context.evaluateScript("r.missingSeconds").toDouble()
         #expect(abs(zero - 7168.0 / 16000) < 1e-9)
-        // (2000 + 464) ms, less one buffer's allowance for a late last callback.
-        #expect(abs(missing - 2.208) < 1e-9)
+        // 2000 + 464 ms.
+        #expect(abs(missing - 2.464) < 1e-9)
         #expect(context.evaluateScript("l.missingSeconds").toDouble() == 0)
+        #expect(abs(context.evaluateScript("s.missingSeconds").toDouble() - 0.2) < 1e-9)
+        #expect(abs(context.evaluateScript("s.zeroSeconds").toDouble() - 4096.0 / 16000) < 1e-9)
     }
 
     @Test("Audio an interruption took marks the capture incomplete; without \"stopped\", all-zero chunks between sounds count")
