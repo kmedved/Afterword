@@ -93,9 +93,23 @@ final class LoginItemService: ObservableObject {
         }
         refreshStatus()
         guard !Self.isRunningUnderAgent else { return false }
-        // launchd starts the agent's copy (or, if one is already running, leaves it be); this one quits.
-        let kick = Self.launchctl(["kickstart", "\(Self.domain)/\(Self.label)"])
-        return kick == 0
+        // The agent's copy may already be running: loading the agent with Launch at Login on starts
+        // it at once, and `kickstart` then fails as "already running". Two copies must never run
+        // together (both sync with CloudKit, which traps), so this one quits whenever the agent's
+        // copy is running, and otherwise asks launchd to start it first.
+        if Self.agentIsRunning { return true }
+        _ = Self.launchctl(["kickstart", "\(Self.domain)/\(Self.label)"])
+        for _ in 0..<20 {
+            if Self.agentIsRunning { return true }
+            usleep(100_000)
+        }
+        return false
+    }
+
+    /// launchd is running the agent's copy of the app now.
+    static var agentIsRunning: Bool {
+        guard let output = launchctlOutput(["print", "\(domain)/\(label)"]) else { return false }
+        return output.split(separator: "\n").contains { $0.trimmingCharacters(in: .whitespaces) == "state = running" }
     }
 
     /// Writes the agent's plist when it changed, and loads it unless it already is. A loaded job is
@@ -130,6 +144,23 @@ final class LoginItemService: ObservableObject {
             _ = Self.launchctl(["bootstrap", Self.domain, url.path])
         } else if !loaded {
             _ = Self.launchctl(["bootstrap", Self.domain, url.path])
+        }
+    }
+
+    private static func launchctlOutput(_ arguments: [String]) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return process.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil
+        } catch {
+            return nil
         }
     }
 
