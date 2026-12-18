@@ -59,6 +59,12 @@ final class KeyboardLocalDictation {
     /// As the keyboard hides mid-dictation, its record is saved at once and its WAV closed this
     /// soon after, so a screen lock or an app switch that ends the keyboard can't lose it.
     static let hideFlushDeadline: TimeInterval = 0.1
+    /// The strip's notice for a dictation whose capture lost audio to an interruption (another
+    /// app's audio, a call, a failed write): the text may miss words.
+    static let interruptionNotice = KeyboardFallbackNotice(
+        title: "Audio was interrupted",
+        detail: "Check the text or dictate again"
+    )
 
     var onPhaseChange: ((Phase) -> Void)?
     /// Input loudness in dBFS while recording.
@@ -133,6 +139,9 @@ final class KeyboardLocalDictation {
     private(set) var lastStoppedAt: ContinuousClock.Instant?
     /// This capture's numbered chunks: whether every one the page made reached the WAV.
     private var chunks = KeyboardCaptureChunkLedger()
+    /// The capture itself ended the dictation mid-recording (it failed, or its process ended):
+    /// whatever was said after that is lost.
+    private var captureEndedEarly = false
     /// When the latest chunk arrived (Stop waits on while they still do).
     private var lastChunkAt: ContinuousClock.Instant?
     /// The record saved as the keyboard hid mid-dictation (`checkpoint`), reused as it finishes.
@@ -193,6 +202,7 @@ final class KeyboardLocalDictation {
         isCommitted = false
         isFinishing = false
         capturePeak = 0
+        captureEndedEarly = false
         checkpointRecord = nil
         captureSampleRate = nil
         captureDeviceName = nil
@@ -295,6 +305,12 @@ final class KeyboardLocalDictation {
             // Abort any in-flight cloud/on-device cleanup wait immediately so the already-transcribed
             // text settles into `KeyboardHeldDictation` before iOS suspends the disappearing extension.
             KeyboardFoundationCleanup.DeadlineGate.abortActiveForHide()
+            // Hidden right after Stop, while the page still flushes: nothing has saved its record
+            // yet (`finishCapture` does, up to `maxFlushWait` later), so it's saved now. Stop's own
+            // wait goes on (for the last buffer and every chunk still queued): cut short, the end
+            // of what was said would be lost, and if iOS ends the keyboard first, the next one
+            // mends and transcribes the WAV.
+            if !isFinishing { checkpoint() }
         }
     }
 
@@ -393,15 +409,39 @@ final class KeyboardLocalDictation {
             lastChunkAt = .now
             // A chunk already written (a repeat) never goes in twice.
             guard chunks.accept(sequence: sequence) else { return }
+            chunks.written(peak: peak, seconds: Double(data.count / 2) / max(1, pcm.sampleRate))
             pcm.append(data)
             capturePeak = max(capturePeak, peak)
             onLoudness?(20 * log10(max(peak, 0.000_8)))
             feedLivePreview(data)
-        case .stopped(let lastSequence, let dropped):
-            chunks.stopped(lastSequence: lastSequence, dropped: dropped)
+        case .stopped(let lastSequence, let dropped, let zeroSeconds, let missingSeconds):
+            chunks.stopped(lastSequence: lastSequence, dropped: dropped, zeroSeconds: zeroSeconds, missingSeconds: missingSeconds)
             if phase == .transcribing { finishCapture(stop: "page") }
         case .failed(let message):
             Logger.keyboard.error("in-keyboard capture failed: \(message, privacy: .public)")
+            if phase == .transcribing {
+                // Failed after Stop, while the page still flushed: what arrived is transcribed,
+                // marked incomplete (its last buffer may be gone); its "stopped" never comes.
+                if !isFinishing {
+                    captureEndedEarly = true
+                    finishCapture(stop: "capture failed")
+                }
+                return
+            }
+            if isCommitted, phase == .recording, let pcm, pcm.duration >= Self.minDuration {
+                // The capture failed mid-dictation (a closed context it couldn't rebuild): what was
+                // already captured is transcribed, as when the page's process ends, marked incomplete.
+                // Its microphone is released; its "stopped" never comes (the page stopped running).
+                capture?.stop()
+                durationLimit?.cancel()
+                durationLimit = nil
+                phase = .transcribing
+                lastStoppedAt = .now
+                captureEndedEarly = true
+                freezeLivePreview()
+                finishCapture(stop: "capture failed")
+                return
+            }
             let line = Self.captureAvailability.isUnavailable
                 ? KeyboardCaptureAvailability.lockdownLine
                 : "The microphone isn't available in the keyboard"
@@ -415,6 +455,7 @@ final class KeyboardLocalDictation {
                 durationLimit?.cancel()
                 durationLimit = nil
                 phase = .transcribing
+                captureEndedEarly = true
                 freezeLivePreview()
                 finishCapture(stop: "process ended")
             } else if phase != .idle {
@@ -572,11 +613,17 @@ final class KeyboardLocalDictation {
         let sampleRate = captureSampleRate
         // Stop to the page's last buffer (the fallback when the page never answers).
         let flush = stoppedAt.map { Self.seconds($0.duration(to: .now)) }
+        // Audio an interruption took (`KeyboardCaptureLossMeter`), a write that failed, or a
+        // capture that ended the dictation itself: the capture is incomplete, and the strip says so.
         let capture = KeyboardTranscriptionContext.Capture(
             stop: stop,
             chunks: ledger.received,
             droppedChunks: ledger.droppedChunks,
-            complete: ledger.isComplete
+            complete: ledger.isComplete && pcm.writeErrors == 0,
+            zeroSeconds: ledger.zeroSeconds,
+            missingSeconds: ledger.missingSeconds,
+            writeErrors: pcm.writeErrors,
+            interrupted: ledger.lostAudio || pcm.writeErrors > 0 || captureEndedEarly
         )
         let context = KeyboardTranscriptionContext(
             peak: capturePeak,
@@ -617,7 +664,7 @@ final class KeyboardLocalDictation {
                     engineID: "none", engineLabel: "No engine",
                     selectedEngineLabel: Self.selectedEngineLabel(preferences), fallbackReason: "short of memory",
                     audioSeconds: record.seconds, result: .kept, droppedChunks: ledger.droppedChunks
-                ),
+                ).noting(capture),
                 bridge: bridge
             )
             finishIdle()
@@ -647,6 +694,8 @@ final class KeyboardLocalDictation {
                 typed = self.onOutcome?(outcome) ?? false
                 finishedAllowsCapture = self.finishedFieldAllowsCapture
                 self.finishedFieldAllowsCapture = false
+                // Audio was lost: said over any fallback's notice, since the text may miss words.
+                if capture.interrupted, case .text = outcome { self.onFallback?(Self.interruptionNotice) }
                 #if AFTERWORD_OWNER_BUILD
                 trainingInsertion = self.trainingInsertion
                 self.trainingInsertion = nil
@@ -749,7 +798,7 @@ final class KeyboardLocalDictation {
                     retried: false,
                     microphoneName: self?.captureDeviceName,
                     whisperMode: preferences.whisperMode ? true : nil
-                ),
+                ).noting(capture),
                 bridge: bridge
             )
         }
@@ -784,7 +833,9 @@ final class KeyboardLocalDictation {
         kept.sampleRate = sampleRate.map { Int($0.rounded()) }
         kept.chunks = ledger.received
         kept.droppedChunks = ledger.droppedChunks
-        kept.captureComplete = ledger.isComplete
+        kept.captureComplete = context.capture?.complete ?? ledger.isComplete
+        kept.zeroSeconds = context.capture.map { KeyboardTranscriptionContext.Capture.rounded($0.zeroSeconds) }
+        kept.missingSeconds = context.capture?.missingSeconds.map(KeyboardTranscriptionContext.Capture.rounded)
         kept.levels = finished.levels.map {
             TrainingAudioLevels(peakDBFS: $0.peakDBFS, rmsDBFS: $0.rmsDBFS, activeP90DBFS: $0.activeP90DBFS, noiseFloorDBFS: $0.noiseFloorDBFS)
         }
@@ -1077,6 +1128,9 @@ final class KeyboardLocalDictation {
                 ("chunks", String(capture.chunks)),
                 ("chunksDropped", capture.droppedChunks > 0 ? String(capture.droppedChunks) : nil),
                 ("capture", capture.complete ? "complete" : "incomplete"),
+                ("zeroSec", capture.zeroSeconds > 0 ? KeyboardDiagnosticsLine.seconds(capture.zeroSeconds) : nil),
+                ("missingSec", capture.missingSeconds.flatMap { $0 > 0 ? KeyboardDiagnosticsLine.seconds($0) : nil }),
+                ("writeErrors", capture.writeErrors > 0 ? String(capture.writeErrors) : nil),
             ]
         }
         KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("dictation:", fields + KeyboardParakeet.memory().fields))
@@ -1212,17 +1266,43 @@ extension Logger {
     static let keyboard = Logger(subsystem: "Afterword.Keyboard", category: "dictation")
 }
 
+extension KeyboardLastDictation {
+    /// With what the capture lost, as numbers (never text): Settings says "audio incomplete".
+    func noting(_ capture: KeyboardTranscriptionContext.Capture) -> KeyboardLastDictation {
+        var entry = self
+        if capture.interrupted { entry.captureIncomplete = true }
+        if capture.zeroSeconds > 0 { entry.zeroSeconds = KeyboardTranscriptionContext.Capture.rounded(capture.zeroSeconds) }
+        if let missing = capture.missingSeconds, missing > 0 {
+            entry.missingSeconds = KeyboardTranscriptionContext.Capture.rounded(missing)
+        }
+        return entry
+    }
+}
+
 /// What a dictation's diagnostics line says beside its engine: how loud the capture got, the
 /// typing model's state as it finished, and whether the capture was complete (never text).
 struct KeyboardTranscriptionContext: Sendable {
     /// How the capture ended, from `KeyboardCaptureChunkLedger`.
     struct Capture: Sendable {
-        /// "page" (its "stopped"), "fallback", "hide", or "process ended".
+        /// "page" (its "stopped"), "fallback", "hide", "process ended", or "capture failed".
         let stop: String
         let chunks: Int
         let droppedChunks: Int
-        /// The page confirmed its end and no chunk was lost.
+        /// The page confirmed its end, no chunk was lost, no write failed, and an interruption
+        /// took less than 100 ms.
         let complete: Bool
+        /// Exact zeros inside the capture, and capture time that never arrived (nil: not measured),
+        /// in seconds (`KeyboardCaptureLossMeter`).
+        var zeroSeconds: Double = 0
+        var missingSeconds: Double?
+        /// Chunks the WAV couldn't take.
+        var writeErrors = 0
+        /// Audio was lost (an interruption of 100 ms or more, a failed write, or a capture that
+        /// ended the dictation itself): the strip says so, and Settings' Last dictation.
+        var interrupted = false
+
+        /// Seconds to the millisecond, as the training record keeps them.
+        static func rounded(_ seconds: Double) -> Double { (seconds * 1000).rounded() / 1000 }
     }
 
     /// The loudest sample in dBFS ("-23"), nil when unknown (a retried recording).

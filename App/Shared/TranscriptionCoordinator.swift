@@ -384,8 +384,9 @@ final class TranscriptionCoordinator: ObservableObject {
             _ = try await Task.detached(priority: .utility) {
                 try await CohereNanoInstaller.install(progress: onProgress, preparing: onPreparing)
             }.value
-            // The keyboard may try a load it set aside, with this copy.
+            // The keyboard may try a load (or a transcription) it set aside, with this copy.
             CohereNanoModelStore.keyboardLoadGuard()?.forget()
+            CohereNanoModelStore.keyboardTranscriptionGuard()?.forget()
             log.info("Cohere Nano installed in the App Group")
         } catch {
             let isNetwork = error is URLError || {

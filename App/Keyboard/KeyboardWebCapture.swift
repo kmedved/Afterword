@@ -112,9 +112,10 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         case started(sampleRate: Double, route: RouteInfo)
         /// One PCM chunk, numbered from 1 per capture (`KeyboardCaptureChunkLedger`).
         case samples(Data, peak: Float, sequence: Int?)
-        /// The page sent everything it held: its last chunk's number, and how many it dropped
-        /// over its cap (`KeyboardCaptureChunkQueue`).
-        case stopped(lastSequence: Int?, dropped: Int?)
+        /// The page sent everything it held: its last chunk's number, how many it dropped over its
+        /// cap (`KeyboardCaptureChunkQueue`), and the seconds an interruption turned to exact zeros
+        /// or kept from arriving at all (`KeyboardCaptureLossMeter`).
+        case stopped(lastSequence: Int?, dropped: Int?, zeroSeconds: Double?, missingSeconds: Double?)
         /// What the page found WebKit able to do, as it loads (Hex #3765): Lockdown Mode leaves
         /// the keyboard with no microphone at all (`KeyboardCaptureAvailability`).
         case capability(KeyboardWebCaptureCapability)
@@ -161,8 +162,8 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         webView.evaluateJavaScript("afterwordStart()")
     }
 
-    /// Stops after the page flushes the buffer its processor still holds (at most 250 ms) and
-    /// sends every chunk still waiting, then "stopped".
+    /// Stops after the page flushes the buffer its processor still holds (at most one buffer at
+    /// the capture's rate, and 250 ms or more) and sends every chunk still waiting, then "stopped".
     func stop() {
         startWhenLoaded = false
         webView.evaluateJavaScript("afterwordStop()")
@@ -221,7 +222,12 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
             guard let encoded = body["data"] as? String, let data = Data(base64Encoded: encoded) else { return }
             onEvent?(.samples(data, peak: Float((body["peak"] as? Double) ?? 0), sequence: sequence))
         case "stopped":
-            onEvent?(.stopped(lastSequence: body["last"] as? Int, dropped: body["dropped"] as? Int))
+            onEvent?(.stopped(
+                lastSequence: body["last"] as? Int,
+                dropped: body["dropped"] as? Int,
+                zeroSeconds: body["zeroSeconds"] as? Double,
+                missingSeconds: body["missingSeconds"] as? Double
+            ))
         case "capability":
             onEvent?(.capability(KeyboardWebCaptureCapability(
                 hasGetUserMedia: (body["mic"] as? Bool) ?? false,
@@ -240,11 +246,14 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     // A stop waiting for the buffer the processor still holds, and its end, which a new start waits for.
     let flushed = null, stopping = null;
     let constraints = null, mutedAt = 0, reopening = false, nextReopen = 0, backoff = 1000;
+    // What an interruption costs this capture (zeros, and time no buffer came), for "stopped".
+    let meter = null;
     const post = (m) => webkit.messageHandlers.afterword.postMessage(m);
     // Lockdown Mode leaves WebKit without getUserMedia and the Web Audio API, which no keyboard
     // API reports: the page says so once as it loads (Hex #3765), before any start.
     post({ type: "capability", mic: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia), audio: typeof AudioContext !== "undefined" });
     \(KeyboardCaptureChunkQueue.script)
+    \(KeyboardCaptureLossMeter.script)
     // PCM chunks posted but not acknowledged by the keyboard (at most \(maxUnackedChunks)), and
     // those waiting for room (at most \(maxPendingChunks), about 87 s; past that each one dropped
     // is counted and reported with "stopped").
@@ -273,6 +282,8 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     const track = () => stream && stream.getAudioTracks()[0];
     function listen(t) {
       t.onmute = () => { if (t === track()) mutedAt = Date.now(); };
+      // Back by itself: no longer muted (the backoff starts over once real audio comes).
+      t.onunmute = () => { if (t === track()) mutedAt = 0; };
     }
     function makeNode(c) {
       const n = c.createScriptProcessor(4096, 1, 1);
@@ -286,6 +297,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
           peak = Math.max(peak, Math.abs(v));
           pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
         }
+        if (meter) meter.buffer(pcm, performance.now());
+        // Real audio: the microphone works, so a later interruption's reopens start over.
+        if (peak > 0) { nextReopen = 0; backoff = 1000; }
         const bytes = new Uint8Array(pcm.buffer);
         let binary = "";
         for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
@@ -294,10 +308,11 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
       };
       return n;
     }
-    // Another sound (a notification, an alarm, a call) can suspend the context and mute or end
-    // the track. Every 250 ms: resume a context that isn't running, rebuild one that closed,
-    // then reopen the microphone for a track that ended or stayed muted 3 s, backing off 1, 2,
-    // 4, then every 8 s.
+    // Another sound (a notification, an alarm, a call, another app's audio) can suspend the
+    // context and mute or end the track. Every 250 ms, and at once when the context changes state:
+    // resume a context that isn't running, rebuild one that closed, then reopen the microphone for
+    // a track that ended or stayed muted 300 ms. Reopens back off (1, 2, 4, then every 8 s) until
+    // real audio (a buffer that isn't all zeros) comes again, which starts over.
     function heal() {
       if (!running || !ctx) return;
       if (ctx.state === "closed") {
@@ -310,7 +325,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
       }
       const t = track();
       const ended = !t || t.readyState === "ended";
-      if (!ended && !(t.muted && Date.now() - mutedAt >= 3000)) return;
+      if (!ended && !(t.muted && Date.now() - mutedAt >= 300)) return;
       if (reopening || Date.now() < nextReopen) return;
       reopen();
     }
@@ -332,6 +347,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
           listen(track());
         }
         ctx = c;
+        ctx.onstatechange = () => heal();
         source = ctx.createMediaStreamSource(stream);
         node = makeNode(ctx);
         source.connect(node);
@@ -343,15 +359,23 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         if (revive) { clearInterval(revive); revive = null; }
         post({ type: "error", message: "audio context closed: " + ((error && error.message) || String(error)) });
       } finally {
-        reopening = false;
+        // A stop (and maybe a new start) since this began owns the state now.
+        if (start === generation) reopening = false;
       }
     }
     async function reopen() {
       reopening = true;
       const start = generation;
+      let kept = false;
       try {
         const s = await navigator.mediaDevices.getUserMedia(constraints);
         if (start !== generation || !running) return release(s);
+        const t = track();
+        // The microphone came back by itself while this waited: it stays, the new one goes.
+        if (t && t.readyState === "live" && !t.muted) {
+          kept = true;
+          return release(s);
+        }
         const old = stream;
         try { source.disconnect(); } catch (e) {}
         stream = s;
@@ -359,13 +383,19 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         source.connect(node);
         listen(track());
         mutedAt = Date.now();
-        if (!track().muted) backoff = 1000;
         release(old);
       } catch (error) {
       } finally {
-        reopening = false;
-        nextReopen = Date.now() + backoff;
-        backoff = Math.min(8000, backoff * 2);
+        // A stop (and maybe a new start) since this began owns the state now. A new microphone
+        // isn't proof of audio (it can come back muted, or silent): the next reopen waits out the
+        // backoff unless real audio arrives first.
+        if (start === generation) {
+          reopening = false;
+          if (!kept) {
+            nextReopen = Date.now() + backoff;
+            backoff = Math.min(8000, backoff * 2);
+          }
+        }
       }
     }
     async function afterwordStart() {
@@ -389,6 +419,8 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         mutedAt = Date.now();
         sequence = 0;
         chunks.reset();
+        meter = makeAfterwordLossMeter(rate, 4096);
+        ctx.onstatechange = () => heal();
         listen(track());
         source = ctx.createMediaStreamSource(stream);
         node = makeNode(ctx);
@@ -417,18 +449,23 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
       }
     }
     // The processor hands audio over 4,096 samples at a time, so at a stop it still holds the
-    // end of what was said: wait for that buffer (at most 250 ms) before releasing the microphone.
+    // end of what was said: wait for that buffer (one buffer at the capture's rate and a margin,
+    // never less than 250 ms: 356 ms at 16 kHz, 612 ms at 8 kHz) before releasing the microphone.
     async function afterwordStop() {
       generation++;
       const wasRunning = running;
       running = false;
       if (revive) { clearInterval(revive); revive = null; }
+      // Loss is counted up to the stop; the flush and the drain below aren't a gap.
+      const lost = wasRunning ? meter : null;
+      if (lost) lost.end(performance.now());
       if (flushed) flushed();
       let done = () => {};
       if (wasRunning) stopping = new Promise((resolve) => (done = resolve));
       if (wasRunning && node && ctx && ctx.state === "running") {
+        const flushMs = Math.max(250, Math.ceil(4096 / (rate || 48000) * 1000) + 100);
         await new Promise((resolve) => {
-          const timer = setTimeout(() => flushed && flushed(), 250);
+          const timer = setTimeout(() => flushed && flushed(), flushMs);
           flushed = () => { clearTimeout(timer); flushed = null; resolve(); };
         });
       }
@@ -442,7 +479,15 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
       // Everything still waiting goes before "stopped", so the recording keeps its end; "stopped"
       // names the last chunk and how many were dropped, so the keyboard knows it has them all.
       await drainChunks();
-      if (wasRunning) post({ type: "stopped", last: sequence, dropped: chunks.dropped() });
+      const loss = lost ? lost.result() : null;
+      if (lost) meter = null;
+      if (wasRunning) post({
+        type: "stopped",
+        last: sequence,
+        dropped: chunks.dropped(),
+        zeroSeconds: loss ? loss.zeroSeconds : null,
+        missingSeconds: loss ? loss.missingSeconds : null
+      });
       if (wasRunning) stopping = null;
       done();
     }

@@ -34,7 +34,9 @@ public enum KeyboardPendingRecordingStore {
 
     /// A dictation starts transcribing (or is checkpointed as the keyboard hides): its record
     /// takes the place of any older one, whose WAV goes unless it's being transcribed now. Calling
-    /// it again for the same record updates it (its final length).
+    /// it again for the same record updates it (its final length). The new record is saved before
+    /// the older WAV goes: a keyboard ended between the two leaves an unrecorded WAV for the sweep,
+    /// never the new recording unrecorded. A save that didn't take (read back) keeps the older WAV.
     public static func begin(
         _ record: KeyboardPendingRecording,
         bridge: KeyboardBridge?,
@@ -43,11 +45,12 @@ public enum KeyboardPendingRecordingStore {
         inFlight.insert(record.id)
         KeyboardCaptureFiles.protect(fileURL(for: record, in: directory))
         guard let bridge else { return }
-        if let older = bridge.pendingRecording, older.id != record.id, !inFlight.contains(older.id) {
+        let older = bridge.pendingRecording
+        bridge.setPendingRecording(record)
+        if let older, older.id != record.id, !inFlight.contains(older.id), bridge.pendingRecording?.id == record.id {
             KeyboardCaptureFiles.discard(fileURL(for: older, in: directory))
             log("replaced", older)
         }
-        bridge.setPendingRecording(record)
     }
 
     /// Its transcription ended without text to hold. Kept: the record stays (marked as

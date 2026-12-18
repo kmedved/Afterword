@@ -115,8 +115,9 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge)
         // Any other WAV a keyboard iOS terminated mid-dictation left behind (speech) goes right
         // away. Only unprotected files: one an earlier controller in this process is still
-        // capturing or transcribing is never touched.
-        KeyboardCaptureFiles.sweepStale()
+        // capturing or transcribing is never touched. Without the App Group (Full Access off) the
+        // pending recording's record can't be read, so its WAV can't be told apart: none go.
+        if bridge != nil { KeyboardCaptureFiles.sweepStale() }
         if #available(iOS 26.0, *) {
             KeyboardSpeechEngine.log = { KeyboardDiagnostics.log.info($0) }
         }

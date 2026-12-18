@@ -100,16 +100,28 @@ final class KeyboardCohereNano {
     /// again (26–231 s on the iPhone Duo), and it carries on while the hidden keyboard's process
     /// lives. iOS may end that process before it finishes, and that isn't a load that ended the
     /// keyboard: it mustn't count toward setting the model aside (CBT-51). The next show starts
-    /// the load again, so Nano comes back with ordinary use.
+    /// the load again, so Nano comes back with ordinary use. The same goes for a transcription
+    /// under way (a dictation stopped just before the keyboard hid): iOS ending the hidden
+    /// keyboard mid-decode isn't a decode that ended it. One that really does still counts, since
+    /// the saved recording's retry runs while the keyboard is shown.
     func keyboardWillHide() {
-        guard loadTask != nil else { return }
-        CohereNanoModelStore.keyboardLoadGuard()?.end(loaded: false)
+        if loadTask != nil {
+            CohereNanoModelStore.keyboardLoadGuard()?.end(loaded: false)
+        }
+        if isTranscribing {
+            CohereNanoModelStore.keyboardTranscriptionGuard()?.end(loaded: false)
+        }
     }
 
-    /// The keyboard is back with that load still under way: it counts again if it ends the keyboard.
+    /// The keyboard is back with that load (or transcription) still under way: it counts again if
+    /// it ends the keyboard.
     func keyboardWillShow() {
-        guard loadTask != nil else { return }
-        CohereNanoModelStore.keyboardLoadGuard()?.begin()
+        if loadTask != nil {
+            CohereNanoModelStore.keyboardLoadGuard()?.begin()
+        }
+        if isTranscribing {
+            CohereNanoModelStore.keyboardTranscriptionGuard()?.begin()
+        }
     }
 
     /// Waits up to `timeout` for a load under way (or queued) to finish. Returns whether the
@@ -143,6 +155,7 @@ final class KeyboardCohereNano {
         if !notedLaunch {
             notedLaunch = true
             CohereNanoModelStore.keyboardLoadGuard()?.noteLaunch()
+            CohereNanoModelStore.keyboardTranscriptionGuard()?.noteLaunch()
         }
         guard Self.isEligible else {
             state = .unavailable(reason: "needs an 8 GB iPhone")
@@ -166,6 +179,10 @@ final class KeyboardCohereNano {
         if loads.isSetAside {
             state = .unavailable(reason: "set aside after the keyboard closed while loading")
             return note("cohere-nano: set aside after two loads ended the keyboard")
+        }
+        if CohereNanoModelStore.keyboardTranscriptionGuard()?.isSetAside == true {
+            state = .unavailable(reason: "set aside after the keyboard closed while transcribing")
+            return note("cohere-nano: set aside after two transcriptions ended the keyboard")
         }
         if memoryWarned || memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
             state = .unavailable(reason: "memory warning")
@@ -287,7 +304,15 @@ final class KeyboardCohereNano {
             return .failure(Unavailable(reason: "short of memory for \(Int(audioSeconds.rounded())) s"))
         }
         isTranscribing = true
+        // Marked as running like a load (Hex #3708, as Parakeet does), in a guard of its own: a
+        // decode that ends the keyboard stays marked, the next keyboard counts it, and two in a
+        // row set the model aside for a day, so the recording's retry goes to Apple Speech
+        // instead of ending every keyboard that tries it.
+        let runs = CohereNanoModelStore.keyboardTranscriptionGuard()
+        runs?.begin()
+        var ranOK = false
         defer {
+            runs?.end(loaded: ranOK)
             isTranscribing = false
             if let reason = releaseAfterTranscription {
                 releaseAfterTranscription = nil
@@ -300,6 +325,7 @@ final class KeyboardCohereNano {
             let text = try await Task.detached(priority: .userInitiated) {
                 try runtime.transcribe(audioURL: url, verbatim: verbatim)
             }.value
+            ranOK = true
             let after = Self.memory()
             KeyboardDiagnostics.log.info(String(
                 format: "cohere-nano: dictation transcribe=%.2f s audio=%.1f s before %@ after %@",

@@ -108,6 +108,10 @@ final class KeyboardParakeet {
         queuedVariant = nil
         guard let store else { return note("parakeet: no App Group") }
         if loadedVariant == variant || state == .loading(variant: variant) { return }
+        // Another variant loaded goes now: each path below that can't load `variant` sets the
+        // state to it, after which the loaded model could never be released (and Cohere Nano,
+        // seeing nothing held, would load beside it).
+        if loadedVariant != nil { release(reason: "model changed") }
         let loads = SharedSpeechModels.parakeetLoadGuard(variant: variant)
         let runs = SharedSpeechModels.parakeetTranscriptionGuard(variant: variant)
         if notedLaunch.insert(variant).inserted {
@@ -137,7 +141,6 @@ final class KeyboardParakeet {
             return note("parakeet: \(variant) not loaded, short of memory \(memory)")
         }
         loadTask?.cancel()
-        if loadedVariant != nil { release(reason: "model changed") }
         state = .loading(variant: variant)
         KeyboardDiagnostics.log.info("parakeet: loading \(variant) \(memory)")
         let started = Date()

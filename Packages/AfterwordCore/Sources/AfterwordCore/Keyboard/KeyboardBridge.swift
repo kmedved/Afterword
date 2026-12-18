@@ -346,6 +346,22 @@ public final class KeyboardBridge: @unchecked Sendable {
         }
     }
 
+    /// Forgets the held dictation if it is still `id` (a newer one is left alone), checked and
+    /// removed under the cross-process file lock, like `clearPendingRecording(id:)`. Returns
+    /// whether it went (false when it couldn't be removed: it's still held).
+    @discardableResult
+    public func clearHeldDictation(id: String) -> Bool {
+        withExclusiveAccess(onLockFailure: { false }) {
+            guard let current: KeyboardHeldDictation = unlockedRead(.heldDictation), current.id == id else { return false }
+            do {
+                try FileManager.default.removeItem(at: url(for: .heldDictation))
+            } catch {
+                return false
+            }
+            return true
+        }
+    }
+
     // MARK: Pending recording (keyboard -> next keyboard)
 
     /// The recording a keyboard is transcribing or couldn't transcribe (`KeyboardPendingRecording`):

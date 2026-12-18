@@ -32,6 +32,13 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
     public var retried: Bool?
     /// PCM chunks the capture lost (0 for a complete one).
     public var droppedChunks: Int?
+    /// The capture lost audio (an interruption of 100 ms or more, or a write that failed): the
+    /// text may miss words.
+    public var captureIncomplete: Bool?
+    /// Seconds of exact zeros inside the capture, and of capture time that never arrived, when
+    /// an interruption took any.
+    public var zeroSeconds: Double?
+    public var missingSeconds: Double?
     /// Active microphone/port label (e.g. "AirPods Pro", "iPhone Microphone"), when known.
     public var microphoneName: String?
     /// True when recorded with opt-in Whisper Mode enabled.
@@ -88,7 +95,7 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
             parts.append(Self.describe(milliseconds: stopToFieldMs))
         }
         if retried == true { parts.append("retried") }
-        if let droppedChunks, droppedChunks > 0 { parts.append("audio incomplete") }
+        if (droppedChunks ?? 0) > 0 || captureIncomplete == true { parts.append("audio incomplete") }
         return parts.joined(separator: " · ")
     }
 
