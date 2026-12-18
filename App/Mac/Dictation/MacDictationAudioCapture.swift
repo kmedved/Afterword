@@ -45,8 +45,9 @@ struct MacDictationCaptureSummary: Sendable, Equatable {
 /// - Device policy: with `preferBuiltInMicWithBluetooth`, when the default output is Bluetooth
 ///   and the default input is that headset, it records from the built-in microphone instead so
 ///   AirPods don't drop to the hands-free profile.
-/// - Rebuilds itself on `AVAudioEngineConfigurationChange` / default-device changes; reports a
-///   mid-capture loss through `onInterruption`.
+/// - Rebuilds itself on default-device changes. On `AVAudioEngineConfigurationChange` it lets the
+///   hardware go and builds again when next needed (rebuilding at once can loop); a change
+///   mid-capture is reported through `onInterruption`.
 /// - DEBUG only: with `AFTERWORD_DICTATION_FIXTURE=/path/to/audio` set, `begin` streams that file
 ///   (16 kHz mono, real-time paced, then silence) instead of the microphone, for automated tests,
 ///   and the microphone hardware is never prepared or started (not even with Keep Warm).
@@ -722,6 +723,13 @@ final class MacDictationAudioCapture: @unchecked Sendable {
 
     private func engineConfigurationChanged() {
         guard !isShutDown else { return }
+        // Still running: nothing was lost, and the tap converts whatever format now arrives. A
+        // press on a microphone chosen by device (the built-in one beside AirPods) gets this
+        // notification about 35 ms after starting, with the audio still flowing (CBT-74).
+        if engine?.isRunning == true {
+            log.info("Dictation microphone configuration changed; still running")
+            return
+        }
         let (wasStreaming, callback) = stream.withLockUnchecked { state -> (Bool, (@MainActor @Sendable (String) -> Void)?) in
             guard state.streaming else { return (false, nil) }
             state.endStream()
@@ -735,8 +743,14 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                 }
             }
         }
+        // Never rebuilt from here: a new engine's own setup can post this notification again, so
+        // rebuilding at once loops. Preparing the input flips AirPods to the hands-free profile
+        // and back; on the Mac Studio a USB microphone then did it about 9 times a second for
+        // hours (CBT-74). The hardware goes now; the next press or default-device change builds a
+        // fresh engine (with Keep Warm, it keeps running again from the next press).
         needsRebuild = true
-        routeDidChange(reason: "engine configuration changed")
+        tearDownEngine()
+        log.info("Dictation microphone released (engine configuration changed); rebuilt when next needed")
     }
 
     /// Default input/output changed (or the preference did): rebuild now when idle, else after.
