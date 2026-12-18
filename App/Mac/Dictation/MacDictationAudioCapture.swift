@@ -42,9 +42,12 @@ struct MacDictationCaptureSummary: Sendable, Equatable {
 ///   the new `begin` (its first audio arrives through the pre-roll ring, not a cold start).
 /// - `shutdown()` fences the hardware: until `prepare()` is called again, nothing (a late
 ///   cancel or finish, a route change, `setKeepWarm`) builds or starts the engine.
-/// - Device policy: with `preferBuiltInMicWithBluetooth`, when the default output is Bluetooth
-///   and the default input is that headset, it records from the built-in microphone instead so
-///   AirPods don't drop to the hands-free profile.
+/// - Device policy: a connected USB microphone comes first when the default input isn't one (not
+///   in Whisper Mode): it's opened alone through an input-only HAL unit, never the default input,
+///   so AirPods set as the system default stay as they are (CBT-80). Otherwise, with
+///   `preferBuiltInMicWithBluetooth`, when the default output is Bluetooth and the default input
+///   is that headset, it records from the built-in microphone instead so AirPods don't drop to the
+///   hands-free profile.
 /// - Rebuilds itself on default-device changes. On `AVAudioEngineConfigurationChange` it lets the
 ///   hardware go and builds again when next needed (rebuilding at once can loop); a change
 ///   mid-capture is reported through `onInterruption`.
@@ -98,7 +101,11 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     private let stream = OSAllocatedUnfairLock(uncheckedState: StreamState())
 
     // Engine state: `engineQueue` only.
-    private var engine: AVAudioEngine?
+    private var engine: (any MacDictationMicInput)?
+    /// The USB microphone the last build chose (`pinnedMicrophone()`), opened or not: a device-list
+    /// change rebuilds only when this choice changes (engine builds add and remove their own
+    /// aggregate devices, so rebuilding on every list change could loop).
+    private var pinChoice: AudioDeviceID?
     private var engineDeviceName: String?
     private var engineDeviceID: AudioDeviceID?
     private var engineTapFormat: AVAudioFormat?
@@ -186,6 +193,9 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         engineQueue.async { [self] in
             guard whisperMode != enabled else { return }
             whisperMode = enabled
+            if pinnedMicrophone() != pinChoice {
+                routeDidChange(reason: "Whisper Mode changed")
+            }
             publishActiveDeviceSnapshot()
         }
     }
@@ -567,6 +577,16 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         guard Self.defaultDevice(kAudioHardwarePropertyDefaultInputDevice) != nil else {
             throw CaptureError.noInputDevice
         }
+        let pinned = pinnedMicrophone()
+        pinChoice = pinned
+        if let pinned {
+            do {
+                try openPinnedMicrophone(pinned)
+                return
+            } catch {
+                log.warning("Dictation could not open the USB microphone (\(error.localizedDescription)); recording from the default input")
+            }
+        }
         let engine = AVAudioEngine()
         let input = engine.inputNode
 
@@ -592,16 +612,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         MacDictationAudioCapture.installTap(on: input, bufferSize: bufferSize, converter: MacDictationTapConverter(), capture: self)
         engine.prepare()
 
-        self.engine = engine
-        engineDeviceID = deviceID
-        engineDeviceName = deviceID.flatMap(Self.deviceName)
-        engineTapFormat = format
-        needsRebuild = false
-        tapBufferLogged = false
-        stream.withLockUnchecked { state in
-            state.clearPreroll()
-            state.tapBufferMs = nil
-        }
+        adopt(MacDictationEngineInput(engine: engine), deviceID: deviceID, format: format)
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
@@ -615,6 +626,33 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         notifyDeviceChange(name: engineDeviceName, isBluetooth: deviceID.map(Self.isBluetooth) ?? false)
     }
 
+    /// Opens `device` alone through an input-only HAL unit, prepared but not started.
+    private func openPinnedMicrophone(_ device: AudioDeviceID) throws {
+        let converter = MacDictationTapConverter()
+        let input = try MacDictationDeviceInput(device: device) { [weak self] buffer, hostTime in
+            guard let self else { return }
+            Self.deliver(buffer, hostTime: hostTime, converter: converter, capture: self)
+        }
+        adopt(input, deviceID: device, format: input.format)
+        let name = engineDeviceName ?? "unnamed"
+        log.info("Dictation microphone prepared (\(Int(input.format.sampleRate)) Hz, \(input.format.channelCount) ch, USB microphone \"\(name)\" opened by device, not the default input)")
+        logRouteDiagnostics(deviceID: device, tapFormat: input.format)
+        notifyDeviceChange(name: engineDeviceName, isBluetooth: false)
+    }
+
+    private func adopt(_ input: any MacDictationMicInput, deviceID: AudioDeviceID?, format: AVAudioFormat) {
+        engine = input
+        engineDeviceID = deviceID
+        engineDeviceName = deviceID.flatMap(Self.deviceName)
+        engineTapFormat = format
+        needsRebuild = false
+        tapBufferLogged = false
+        stream.withLockUnchecked { state in
+            state.clearPreroll()
+            state.tapBufferMs = nil
+        }
+    }
+
     /// Installed from a nonisolated static so the tap block never inherits actor isolation.
     private static func installTap(
         on input: AVAudioInputNode,
@@ -624,17 +662,25 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     ) {
         input.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [weak capture] buffer, when in
             guard let capture else { return }
-            let rate = buffer.format.sampleRate
-            let seconds = rate > 0 ? Double(buffer.frameLength) / rate : 0
-            // Host time just past this buffer's last sample: what the release drain waits for.
-            let capturedThrough = when.isHostTimeValid
-                ? when.hostTime &+ AVAudioTime.hostTime(forSeconds: seconds)
-                : mach_absolute_time()
-            converter.convert(buffer) { samples in
-                capture.process(samples)
-            }
-            capture.markCaptured(throughHostTime: capturedThrough, bufferMs: seconds * 1_000)
+            deliver(buffer, hostTime: when.isHostTimeValid ? when.hostTime : nil, converter: converter, capture: capture)
         }
+    }
+
+    /// One captured buffer (audio thread): `hostTime` is its first sample's, when known.
+    private static func deliver(
+        _ buffer: AVAudioPCMBuffer,
+        hostTime: UInt64?,
+        converter: MacDictationTapConverter,
+        capture: MacDictationAudioCapture
+    ) {
+        let rate = buffer.format.sampleRate
+        let seconds = rate > 0 ? Double(buffer.frameLength) / rate : 0
+        // Host time just past this buffer's last sample: what the release drain waits for.
+        let capturedThrough = hostTime.map { $0 &+ AVAudioTime.hostTime(forSeconds: seconds) } ?? mach_absolute_time()
+        converter.convert(buffer) { samples in
+            capture.process(samples)
+        }
+        capture.markCaptured(throughHostTime: capturedThrough, bufferMs: seconds * 1_000)
     }
 
     private func tearDownEngine() {
@@ -643,8 +689,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             self.configurationObserver = nil
         }
         guard let engine else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        engine.tearDown()
         self.engine = nil
         engineDeviceID = nil
         engineDeviceName = nil
@@ -710,8 +755,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     /// Stops the microphone but keeps the graph prepared so the next press starts fast.
     private func stopEngineKeepingPrepared() {
         guard let engine, engine.isRunning else { return }
-        engine.stop()
-        engine.prepare()
+        engine.stopKeepingPrepared()
         stream.withLockUnchecked { $0.clearPreroll() }
     }
 
@@ -798,6 +842,27 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                 deviceListeners.append((address, block))
             }
         }
+        // A USB microphone plugged in or out doesn't change the defaults.
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.microphonesChanged()
+        }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, engineQueue, block) == noErr {
+            deviceListeners.append((address, block))
+        }
+    }
+
+    /// The device list changed (on `engineQueue`): rebuild only when the USB microphone choice did.
+    private func microphonesChanged() {
+        dispatchPrecondition(condition: .onQueue(engineQueue))
+        guard !isShutDown, !usesFixture else { return }
+        let pinned = pinnedMicrophone()
+        guard pinned != pinChoice else { return }
+        routeDidChange(reason: pinned == nil ? "USB microphone gone" : "USB microphone connected")
     }
 
     private func removeListeners() {
@@ -1023,6 +1088,8 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         let resolved: AudioDeviceID?
         if let engineDeviceID {
             resolved = engineDeviceID
+        } else if let pinned = pinnedMicrophone() {
+            resolved = pinned
         } else if preferBuiltInMicWithBluetooth, let builtIn = Self.builtInMicrophoneForBluetoothRoute() {
             resolved = builtIn
         } else {
@@ -1087,6 +1154,20 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         return name.takeRetainedValue() as String
     }
 
+    /// The USB microphone push-to-talk records from instead of the default input (CBT-80), or nil:
+    /// none connected, the default input already is one (the engine records it as before), or
+    /// Whisper Mode (it wants the headset's own microphone).
+    private func pinnedMicrophone() -> AudioDeviceID? {
+        guard !whisperMode else { return nil }
+        let defaultInput = Self.defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
+        if let defaultInput, Self.transportType(of: defaultInput) == kAudioDeviceTransportTypeUSB {
+            return nil
+        }
+        return Self.allDevices().first { device in
+            Self.transportType(of: device) == kAudioDeviceTransportTypeUSB && Self.hasInputStreams(device)
+        }
+    }
+
     /// The built-in microphone when the default output and input are both Bluetooth, else nil.
     private static func builtInMicrophoneForBluetoothRoute() -> AudioDeviceID? {
         guard let output = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice), isBluetooth(output),
@@ -1121,6 +1202,185 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             UInt32(MemoryLayout<AudioDeviceID>.size)
         )
         return status == noErr
+    }
+}
+
+// MARK: - Microphone sources (engineQueue)
+
+/// What the push-to-talk microphone records from: the default input's `AVAudioEngine`, or one
+/// USB microphone opened by device. Called on the capture's `engineQueue` only.
+private protocol MacDictationMicInput: AnyObject {
+    var isRunning: Bool { get }
+    func start() throws
+    /// Stops the microphone but stays ready to start fast.
+    func stopKeepingPrepared()
+    /// Stops and lets the hardware go.
+    func tearDown()
+}
+
+private final class MacDictationEngineInput: MacDictationMicInput {
+    let engine: AVAudioEngine
+
+    init(engine: AVAudioEngine) {
+        self.engine = engine
+    }
+
+    var isRunning: Bool { engine.isRunning }
+
+    func start() throws {
+        try engine.start()
+    }
+
+    func stopKeepingPrepared() {
+        engine.stop()
+        engine.prepare()
+    }
+
+    func tearDown() {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+    }
+}
+
+/// One microphone opened by device through an input-only HAL unit (CBT-80). `AVAudioEngine` always
+/// opens the default input first: on the Mac Studio, with AirPods as the default, switching its
+/// input to the USB microphone flipped the AirPods to hands-free and back, took 1.7 to 3 s, and kept
+/// the AirPods' 24 kHz format on the 48 kHz device, so the engine wouldn't start (-10868). This
+/// unit opens only the chosen device and never an output.
+private final class MacDictationDeviceInput: MacDictationMicInput, @unchecked Sendable {
+    /// Called on the HAL I/O thread with each buffer and its first sample's host time, when known.
+    typealias BufferHandler = @Sendable (AVAudioPCMBuffer, UInt64?) -> Void
+
+    let format: AVAudioFormat
+    private let unit: AudioUnit
+    /// Rendered into on the I/O thread only.
+    private let buffer: AVAudioPCMBuffer
+    private let onBuffer: BufferHandler
+
+    init(device: AudioDeviceID, onBuffer: @escaping BufferHandler) throws {
+        let (unit, format) = try Self.openInputUnit(device: device)
+        var maxFrames: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        _ = AudioUnitGetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, &size)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: max(maxFrames, 8_192)) else {
+            AudioComponentInstanceDispose(unit)
+            throw MacDictationAudioCapture.CaptureError.engineFailed("could not allocate the capture buffer")
+        }
+        self.unit = unit
+        self.format = format
+        self.buffer = buffer
+        self.onBuffer = onBuffer
+        // From here a throw runs `deinit`, which disposes the unit.
+        var callback = AURenderCallbackStruct(
+            inputProc: { refCon, flags, timeStamp, _, frames, _ in
+                Unmanaged<MacDictationDeviceInput>.fromOpaque(refCon).takeUnretainedValue()
+                    .render(flags: flags, timeStamp: timeStamp, frames: frames)
+            },
+            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+        )
+        try Self.check(
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size)),
+            "install the input callback"
+        )
+        try Self.check(AudioUnitInitialize(unit), "prepare the microphone")
+    }
+
+    deinit {
+        AudioOutputUnitStop(unit)
+        AudioUnitUninitialize(unit)
+        AudioComponentInstanceDispose(unit)
+    }
+
+    var isRunning: Bool {
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioUnitGetProperty(unit, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global, 0, &running, &size) == noErr else {
+            return false
+        }
+        return running != 0
+    }
+
+    func start() throws {
+        try Self.check(AudioOutputUnitStart(unit), "start the microphone")
+    }
+
+    func stopKeepingPrepared() {
+        AudioOutputUnitStop(unit)
+    }
+
+    func tearDown() {
+        // Returns once the I/O thread is out of the callback; `deinit` disposes the unit.
+        AudioOutputUnitStop(unit)
+    }
+
+    private func render(
+        flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+        timeStamp: UnsafePointer<AudioTimeStamp>,
+        frames: UInt32
+    ) -> OSStatus {
+        guard frames > 0, frames <= buffer.frameCapacity else { return noErr }
+        buffer.frameLength = frames
+        let status = AudioUnitRender(unit, flags, timeStamp, 1, frames, buffer.mutableAudioBufferList)
+        guard status == noErr else { return status }
+        let stamp = timeStamp.pointee
+        onBuffer(buffer, stamp.mFlags.contains(.hostTimeValid) ? stamp.mHostTime : nil)
+        return noErr
+    }
+
+    /// An initialized-ready HAL unit with input on `device` and no output, delivering Float32
+    /// non-interleaved at the device's own rate and channel count (the tap converter downmixes).
+    private static func openInputUnit(device: AudioDeviceID) throws -> (AudioUnit, AVAudioFormat) {
+        var description = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        guard let component = AudioComponentFindNext(nil, &description) else {
+            throw MacDictationAudioCapture.CaptureError.engineFailed("no HAL audio unit")
+        }
+        var created: AudioUnit?
+        try check(AudioComponentInstanceNew(component, &created), "open the HAL audio unit")
+        guard let unit = created else {
+            throw MacDictationAudioCapture.CaptureError.engineFailed("no HAL audio unit")
+        }
+        do {
+            let flagSize = UInt32(MemoryLayout<UInt32>.size)
+            var enable: UInt32 = 1
+            try check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &enable, flagSize), "enable input")
+            var disable: UInt32 = 0
+            try check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &disable, flagSize), "disable output")
+            var deviceID = device
+            try check(
+                AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size)),
+                "select the microphone"
+            )
+            var hardware = AudioStreamBasicDescription()
+            var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            try check(AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hardware, &size), "read the microphone format")
+            guard hardware.mSampleRate > 0, hardware.mChannelsPerFrame > 0,
+                  let format = AVAudioFormat(
+                      commonFormat: .pcmFormatFloat32,
+                      sampleRate: hardware.mSampleRate,
+                      channels: AVAudioChannelCount(hardware.mChannelsPerFrame),
+                      interleaved: false
+                  ) else {
+                throw MacDictationAudioCapture.CaptureError.noInputDevice
+            }
+            var client = format.streamDescription.pointee
+            try check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &client, size), "set the capture format")
+            return (unit, format)
+        } catch {
+            AudioComponentInstanceDispose(unit)
+            throw error
+        }
+    }
+
+    private static func check(_ status: OSStatus, _ step: String) throws {
+        guard status == noErr else {
+            throw MacDictationAudioCapture.CaptureError.engineFailed("could not \(step) (\(status))")
+        }
     }
 }
 

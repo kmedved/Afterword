@@ -79,9 +79,16 @@ logged as a one-line summary (never the text).
   first word isn't lost. An always-running microphone would keep the menu-bar mic indicator on and
   hold Bluetooth headsets in their low-quality hands-free profile. **Keep microphone warm** is an
   option (with a ~200 ms pre-roll) for users who prefer instant start.
+- **USB microphone first (CBT-80).** When a USB microphone is connected and the system default
+  input is something else (say AirPods), push-to-talk records from the USB microphone, opened alone
+  through an input-only HAL unit (`MacDictationDeviceInput`). `AVAudioEngine` can't do this: it
+  opens the default input first, and on the Mac Studio switching it to the USB mic flipped the
+  AirPods to hands-free, took 1.7–3 s and left a format the engine couldn't start with. Whisper Mode
+  keeps the headset mic. Other apps, including T3's mic button through the shared-speech socket,
+  still use the system default.
 - **Built-in mic with Bluetooth output (default on).** Recording from AirPods drops their playback to
-  the hands-free profile and costs most of a second; when the output is Bluetooth, dictation records
-  from the built-in microphone.
+  the hands-free profile and costs most of a second; when the output is Bluetooth (and no USB
+  microphone is connected), dictation records from the built-in microphone.
 - **Phrase decoding for Parakeet.** FluidAudio pads any clip up to 15 s to a full window, and longer
   clips run several windows. Decoding closed phrases while the user is still talking bounds the work
   after release to one window regardless of utterance length, and gives the HUD a live preview.
