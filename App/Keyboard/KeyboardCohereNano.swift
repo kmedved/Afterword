@@ -97,8 +97,8 @@ final class KeyboardCohereNano {
     }
 
     /// The keyboard hid with a load under way. After an install, the first load compiles Nano
-    /// again, which runs only while the keyboard is on screen (about 26 s on the iPhone Duo). iOS
-    /// may end the hidden keyboard before it finishes, and that isn't a load that ended the
+    /// again (26–231 s on the iPhone Duo), and it carries on while the hidden keyboard's process
+    /// lives. iOS may end that process before it finishes, and that isn't a load that ended the
     /// keyboard: it mustn't count toward setting the model aside (CBT-51). The next show starts
     /// the load again, so Nano comes back with ordinary use.
     func keyboardWillHide() {
