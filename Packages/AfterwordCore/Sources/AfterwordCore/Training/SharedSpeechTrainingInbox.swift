@@ -57,7 +57,7 @@ extension SharedSpeechTrainingInbox {
         public var v = 1
         /// A UUID string (letters, digits and `-`).
         public var id: String
-        /// When recording started, in seconds since 1970.
+        /// When the recording ended, in seconds since 1970 (as the keyboard's clips are stamped).
         public var capturedAt: Double
         /// `<id>.wav` beside this file.
         public var audioFile: String
