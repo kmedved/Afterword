@@ -148,6 +148,13 @@ final class AfterwordAppDelegate: NSObject, WKApplicationDelegate {
 @MainActor
 final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
     private var lastActivationRefresh: Date?
+    /// The LaunchAgent's supervisor watches this copy (CBT-90).
+    private var isSupervised = false
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // A normal Quit: the supervisor leaves the app closed (a crash or a kill never gets here).
+        if isSupervised { LoginItemService.markCleanQuit() }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if ProcessInfo.processInfo.arguments.contains("--register-login-item") {
@@ -161,12 +168,12 @@ final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
             exit(0)
         }
         #if !DEBUG
-        // Restart after a crash (CBT-90): launchd can only restart a copy it started, so a plain
-        // launch it didn't make (Finder, `open`, an old login item) hands over to the LaunchAgent and
-        // quits before anything starts. Never for a run with `--` options (the nightly, verifiers).
+        // Restart after a crash (CBT-90): the LaunchAgent's supervisor watches this copy and opens it
+        // again unless it quits normally. Never for a run with `--` options (the nightly, verifiers).
         let plainLaunch = !ProcessInfo.processInfo.arguments.dropFirst().contains { $0.hasPrefix("--") }
-        if plainLaunch, !DemoSeedService.shouldSeedOnLaunch, LoginItemService().adoptLaunch() {
-            exit(0)
+        if plainLaunch, !DemoSeedService.shouldSeedOnLaunch {
+            LoginItemService().adoptLaunch()
+            isSupervised = true
         }
         #endif
         AfterwordStore.shared.startServices()

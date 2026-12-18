@@ -6,21 +6,24 @@ import ServiceManagement
 
 /// Launch at Login, and restart after a crash (CBT-90, DEC-75: "yes to auto-restart").
 ///
-/// A per-user LaunchAgent (`~/Library/LaunchAgents/com.kmedved.afterword.mac.agent.plist`) runs this
-/// app. launchd starts it again whenever it ends any way other than a normal Quit (a crash, or a
-/// kill): `KeepAlive` › `SuccessfulExit = false`. Quit exits with status 0, so it stays closed.
-/// `RunAtLoad` is Launch at Login. The agent is always installed (auto-restart is on for every Mac);
-/// the switch only decides whether it also starts at login.
-///
-/// launchd can only restart a process it started. So a launch it didn't make (Finder, `open`, a
-/// login item from an older build) hands itself over at once: it asks launchd to start the agent
-/// and quits (`adoptLaunch`). The old `SMAppService.mainApp` login item is moved over to the agent,
-/// so the app never starts twice at login.
+/// A per-user LaunchAgent (`~/Library/LaunchAgents/com.kmedved.afterword.mac.agent.plist`) runs a
+/// small supervisor script, never the app's binary itself: CloudKit traps in a copy of the app that
+/// launchd starts directly (measured on the hub: every such launch crashed within 4 s), so the
+/// script opens the app through LaunchServices (`open -W -a`) and waits until it exits.
+/// - A normal Quit leaves a marker (`cleanQuitMarkerURL`, written in `applicationWillTerminate`):
+///   the script exits 0, and launchd leaves it closed (`KeepAlive` › `SuccessfulExit = false`).
+/// - A crash or a kill leaves none: the script exits 1, and launchd runs it again (10 s throttle),
+///   which opens the app again.
+/// - `RunAtLoad` is Launch at Login. The agent itself is always installed, so every Mac restarts.
+/// - A copy opened any other way (Finder, `open`) starts the supervisor if it isn't running;
+///   `open -W` then waits on that same copy, so two copies never run.
+/// The old `SMAppService.mainApp` login item is moved over to the agent, so the app never starts
+/// twice at login.
 @MainActor
 final class LoginItemService: ObservableObject {
     static let label = "com.kmedved.afterword.mac.agent"
     private static let launchAtLoginKey = "afterword.launchAtLogin"
-    /// Seconds launchd waits before starting a job that just ended (its default, kept explicit).
+    /// Seconds launchd waits before running a job that just ended (its default, kept explicit).
     static let throttleSeconds = 10
 
     @Published private(set) var isEnabled: Bool = false
@@ -42,12 +45,16 @@ final class LoginItemService: ObservableObject {
             .appendingPathComponent("\(label).plist")
     }
 
-    private static var domain: String { "gui/\(getuid())" }
-
-    /// This process is the one the agent started (launchd names its jobs in `XPC_SERVICE_NAME`).
-    static var isRunningUnderAgent: Bool {
-        ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == label
+    private static var supportURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Afterword/LaunchAgent", isDirectory: true)
     }
+
+    static var scriptURL: URL { supportURL.appendingPathComponent("supervise.sh") }
+    /// Written when the app quits normally; removed as it launches.
+    static var cleanQuitMarkerURL: URL { supportURL.appendingPathComponent("clean-quit") }
+
+    private static var domain: String { "gui/\(getuid())" }
 
     private var launchAtLogin: Bool {
         get { defaults.bool(forKey: Self.launchAtLoginKey) }
@@ -73,13 +80,13 @@ final class LoginItemService: ObservableObject {
     }
 
     /// At every launch of the app, before anything else: moves an old login item over, installs or
-    /// refreshes the agent, and hands a launch the agent didn't make over to it. Returns true when
-    /// this process should quit because launchd is starting the app.
-    func adoptLaunch() -> Bool {
+    /// refreshes the agent, and makes sure the supervisor watches this copy.
+    func adoptLaunch() {
         // After a crash AppKit asks, before the app even finishes launching, whether to reopen its
         // windows; on an unattended Mac a restarted copy waited on that alert for good (the hub,
         // CBT-90). Afterword doesn't restore window state, so it never asks.
         defaults.set(true, forKey: "ApplePersistenceIgnoreState")
+        try? FileManager.default.removeItem(at: Self.cleanQuitMarkerURL)
         // The old login item becomes the agent's Launch at Login, and is removed so the app never
         // starts twice at login.
         if defaults.object(forKey: Self.launchAtLoginKey) == nil {
@@ -92,41 +99,52 @@ final class LoginItemService: ObservableObject {
             try installAgent()
         } catch {
             lastError = error.localizedDescription
-            refreshStatus()
-            return false
         }
         refreshStatus()
-        guard !Self.isRunningUnderAgent else { return false }
-        // The agent's copy may already be running: loading the agent with Launch at Login on starts
-        // it at once, and `kickstart` then fails as "already running". Two copies must never run
-        // together (both sync with CloudKit, which traps), so this one quits whenever the agent's
-        // copy is running, and otherwise asks launchd to start it first.
-        if Self.agentIsRunning { return true }
-        _ = Self.launchctl(["kickstart", "\(Self.domain)/\(Self.label)"])
-        for _ in 0..<20 {
-            if Self.agentIsRunning { return true }
-            usleep(100_000)
+        // Opened some other way: the supervisor starts and attaches to this copy (`open -W`).
+        if !Self.supervisorIsRunning {
+            Self.launchctl(["kickstart", "\(Self.domain)/\(Self.label)"])
         }
-        return false
     }
 
-    /// launchd is running the agent's copy of the app now.
-    static var agentIsRunning: Bool {
+    /// A normal Quit (`applicationWillTerminate`): the supervisor leaves the app closed.
+    static func markCleanQuit() {
+        try? FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: cleanQuitMarkerURL.path, contents: Data())
+    }
+
+    static var supervisorIsRunning: Bool {
         guard let output = launchctlOutput(["print", "\(domain)/\(label)"]) else { return false }
         return output.split(separator: "\n").contains { $0.trimmingCharacters(in: .whitespaces) == "state = running" }
     }
 
-    /// Writes the agent's plist when it changed, and loads it unless it already is. A loaded job is
-    /// never unloaded here while it may be running this very process: its new `RunAtLoad` takes
-    /// effect at the next login.
+    /// Writes the supervisor script and the agent's plist when they changed, and loads the agent
+    /// unless it already is (a changed `RunAtLoad` takes effect at the next login).
     private func installAgent() throws {
-        guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath().path else {
-            throw CocoaError(.fileNoSuchFile)
+        let appPath = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+        let fm = FileManager.default
+        try fm.createDirectory(at: Self.supportURL, withIntermediateDirectories: true)
+        // `open -W` waits for this app to exit, even when it was already open. Exit 0 only after a
+        // normal Quit, so launchd opens it again after anything else.
+        let script = """
+        #!/bin/sh
+        # Afterword's supervisor (CBT-90): opens the app and waits; launchd runs this again unless the
+        # app quit normally.
+        app="$1"; marker="$2"
+        rm -f "$marker"
+        /usr/bin/open -W -a "$app" --args -ApplePersistenceIgnoreState YES
+        [ -f "$marker" ] && exit 0
+        exit 1
+
+        """
+        let scriptData = Data(script.utf8)
+        if (try? Data(contentsOf: Self.scriptURL)) != scriptData {
+            try scriptData.write(to: Self.scriptURL, options: .atomic)
         }
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: Self.scriptURL.path)
         let plist: [String: Any] = [
             "Label": Self.label,
-            // `-ApplePersistenceIgnoreState YES`: never the "reopen windows?" alert after a crash.
-            "ProgramArguments": [executable, "-ApplePersistenceIgnoreState", "YES"],
+            "ProgramArguments": ["/bin/sh", Self.scriptURL.path, appPath, Self.cleanQuitMarkerURL.path],
             "RunAtLoad": launchAtLogin,
             "KeepAlive": ["SuccessfulExit": false],
             "LimitLoadToSessionType": "Aqua",
@@ -136,19 +154,19 @@ final class LoginItemService: ObservableObject {
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         let url = Self.plistURL
         let existing = try? Data(contentsOf: url)
-        let oldProgram = existing.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
-            .flatMap { ($0["ProgramArguments"] as? [String])?.first }
+        let oldApp = existing.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
+            .flatMap { ($0["ProgramArguments"] as? [String]).flatMap { $0.count > 2 ? $0[2] : nil } }
         if existing != data {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
         }
         let loaded = Self.launchctl(["print", "\(Self.domain)/\(Self.label)"]) == 0
-        if loaded, oldProgram != nil, oldProgram != executable, !Self.isRunningUnderAgent {
-            // The app moved: the loaded job still points at the old copy, and isn't running this one.
-            _ = Self.launchctl(["bootout", "\(Self.domain)/\(Self.label)"])
-            _ = Self.launchctl(["bootstrap", Self.domain, url.path])
+        if loaded, existing != data, oldApp != appPath, !Self.supervisorIsRunning {
+            // An older agent (another app path, or the earlier one that ran the binary): reload it.
+            Self.launchctl(["bootout", "\(Self.domain)/\(Self.label)"])
+            Self.launchctl(["bootstrap", Self.domain, url.path])
         } else if !loaded {
-            _ = Self.launchctl(["bootstrap", Self.domain, url.path])
+            Self.launchctl(["bootstrap", Self.domain, url.path])
         }
     }
 
