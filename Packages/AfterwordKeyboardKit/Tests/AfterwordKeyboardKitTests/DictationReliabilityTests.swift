@@ -554,6 +554,19 @@ struct CaptureChunkQueueTests {
         brief.end(1000);
         brief.buffer(buf(0, 2048), 1224); // the flush ends a muted run begun before Stop: it counts
         var s = brief.result();
+        var caught = makeAfterwordLossMeter(16000, 4096);
+        caught.buffer(buf(0, 0), 0);
+        caught.buffer(buf(0, 0), 256);
+        caught.buffer(buf(0, 0), 632);    // two callbacks 120 ms late at the end...
+        caught.buffer(buf(0, 0), 888);
+        caught.end(900);
+        caught.buffer(buf(0, 0), 1024);   // ...and the flush on time: they caught up
+        var c = caught.result();
+        var last = makeAfterwordLossMeter(16000, 4096);
+        for (let t = 0; t <= 768; t += 256) last.buffer(buf(0, 0), t);
+        last.buffer(buf(0, 0), 3024);     // suspended 2 s, one buffer after it, then Stop
+        last.end(3100);
+        var g = last.result();
         """)
         #expect(context.exception == nil)
         let zero = context.evaluateScript("r.zeroSeconds").toDouble()
@@ -564,6 +577,8 @@ struct CaptureChunkQueueTests {
         #expect(context.evaluateScript("l.missingSeconds").toDouble() == 0)
         #expect(abs(context.evaluateScript("s.missingSeconds").toDouble() - 0.2) < 1e-9)
         #expect(abs(context.evaluateScript("s.zeroSeconds").toDouble() - 4096.0 / 16000) < 1e-9)
+        #expect(context.evaluateScript("c.missingSeconds").toDouble() == 0)
+        #expect(abs(context.evaluateScript("g.missingSeconds").toDouble() - 2.0) < 1e-9)
     }
 
     @Test("Audio an interruption took marks the capture incomplete; without \"stopped\", all-zero chunks between sounds count")
