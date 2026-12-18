@@ -166,7 +166,7 @@ public struct MicCalibrationResult: Codable, Equatable, Sendable {
     public var clip: MicCalibrationClipID
     /// What went into the field ("" when nothing was heard).
     public var text: String
-    /// Dictate press to the first audio (nil when no audio arrived).
+    /// Dictate key's touch-down to the first audio heard (nil when no audio arrived).
     public var startDelayMs: Int?
     public var audioSeconds: Double?
     public var p90DBFS: Double?
@@ -205,21 +205,13 @@ public struct MicCalibrationResult: Codable, Equatable, Sendable {
     }
 }
 
-/// Small marks the keyboard leaves for the app's screen: audio arriving (shows "Speak now") and
-/// the keyboard being up (otherwise the screen asks for the globe key).
+/// The mark the keyboard leaves for the app's screen: the keyboard being up (otherwise the screen
+/// asks for the globe key). Nothing waits for a cue: he speaks as he taps (CBT-78).
 public enum MicCalibrationMarks {
-    static let audioKey = "calibration.audio"
     static let shownKey = "calibration.keyboardShownAt"
     static let hiddenKey = "calibration.keyboardHiddenAt"
-
-    public static func audioArrived(_ clip: MicCalibrationClipID, defaults: UserDefaults? = KeyboardKitStorage.defaults) {
-        guard let data = try? JSONEncoder().encode(clip) else { return }
-        defaults?.set(data, forKey: audioKey)
-    }
-
-    public static func lastAudio(defaults: UserDefaults? = KeyboardKitStorage.defaults) -> MicCalibrationClipID? {
-        defaults?.data(forKey: audioKey).flatMap { try? JSONDecoder().decode(MicCalibrationClipID.self, from: $0) }
-    }
+    /// "Speak now"'s mark, from the build that waited for it.
+    static let retiredAudioKey = "calibration.audio"
 
     public static func keyboard(shown: Bool, defaults: UserDefaults? = KeyboardKitStorage.defaults) {
         defaults?.set(Date().timeIntervalSince1970, forKey: shown ? shownKey : hiddenKey)
@@ -233,7 +225,7 @@ public enum MicCalibrationMarks {
     }
 
     public static func clear(defaults: UserDefaults? = KeyboardKitStorage.defaults) {
-        for key in [audioKey, MicCalibrationResult.key] { defaults?.removeObject(forKey: key) }
+        for key in [retiredAudioKey, MicCalibrationResult.key] { defaults?.removeObject(forKey: key) }
     }
 }
 

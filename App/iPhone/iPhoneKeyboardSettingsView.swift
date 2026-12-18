@@ -1241,7 +1241,6 @@ final class MicCalibrationModel: ObservableObject {
     @Published private(set) var report: MicCalibrationReport?
     @Published private(set) var roundIndex = 0
     @Published private(set) var sentenceIndex = 0
-    @Published private(set) var speakNow = false
     @Published private(set) var keyboardIsUp = true
     @Published private(set) var lastClip: MicCalibrationClip?
     @Published private(set) var status: String?
@@ -1339,7 +1338,6 @@ final class MicCalibrationModel: ObservableObject {
         MicCalibrationSession(run: report.run, place: report.place, round: roundIndex + 1, mode: mode,
                               sentence: sentenceIndex, reference: sentence).save()
         sessionSavedAt = Date()
-        speakNow = false
     }
 
     private var clipID: MicCalibrationClipID? {
@@ -1351,10 +1349,6 @@ final class MicCalibrationModel: ObservableObject {
         // A long pause mustn't let the round's setup lapse in the keyboard.
         if Date().timeIntervalSince(sessionSavedAt) > 30 { saveSession() }
         keyboardIsUp = MicCalibrationMarks.keyboardIsUp(since: runStartedAt)
-        if !speakNow, MicCalibrationMarks.lastAudio() == clipID {
-            speakNow = true
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-        }
         guard !isAdvancing, let result = MicCalibrationResult.latest(), result.clip == clipID else { return }
         let counts = MicCalibrationScoring.wordErrors(reference: sentence, hypothesis: result.text)
         record(MicCalibrationClip(sentence: sentenceIndex, text: result.text, errors: counts.errors, words: counts.words,
@@ -1447,7 +1441,7 @@ struct MicCalibrationView: View {
                 Button("Start", systemImage: "play.fill") { model.start() }
                     .buttonStyle(.borderedProminent)
             } footer: {
-                Text("Keep your AirPods in. You'll read \(MicCalibration.sentences.count) short sentences three times: with the AirPods mic, the iPhone mic, then Whisper Mode, each set up for you. Tap Dictate on the Afterword keyboard for each one and speak when it says Speak now. About 6–8 minutes. Your settings stay as they are unless you tap Apply at the end.")
+                Text("Keep your AirPods in. You'll read \(MicCalibration.sentences.count) short sentences three times: with the AirPods mic, the iPhone mic, then Whisper Mode, each set up for you. Tap Dictate on the Afterword keyboard for each one and read it straight away: there's nothing to wait for. About 6–8 minutes. Your settings stay as they are unless you tap Apply at the end.")
             }
             ForEach(MicCalibrationPlace.allCases) { place in
                 if let report = MicCalibrationReport.latest(place) {
@@ -1471,12 +1465,8 @@ struct MicCalibrationView: View {
                 if !model.keyboardIsUp {
                     Label("Switch to the Afterword keyboard with the 🌐 key.", systemImage: "globe")
                         .foregroundStyle(.orange)
-                } else if model.speakNow {
-                    Label("Speak now", systemImage: "waveform")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(.green)
                 } else {
-                    Label("Tap Dictate, then wait for Speak now.", systemImage: "mic")
+                    Label("Tap Dictate and read it straight away.", systemImage: "mic")
                         .foregroundStyle(.secondary)
                 }
             }

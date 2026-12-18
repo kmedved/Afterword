@@ -110,6 +110,11 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         /// ("" when it found none), and every input WebKit listed (CBT-71).
         var pinnedDevice: String?
         var inputs: String?
+        /// The page's own clock (ms since 1970) as `afterwordStart` began, as `getUserMedia`
+        /// answered, and as the audio context was running and connected (CBT-78).
+        var pageStartAt: Double?
+        var microphoneAt: Double?
+        var contextAt: Double?
     }
 
     enum Event {
@@ -138,7 +143,8 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
 
     var onEvent: ((Event) -> Void)?
     private let webView: WKWebView
-    private var isLoaded = false
+    /// The page has loaded: a start goes straight to `getUserMedia` (CBT-78).
+    private(set) var isLoaded = false
     private var startWhenLoaded = false
     private var preferIPhoneMic = false
 
@@ -219,7 +225,10 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
                 tapSampleRate: tapRate,
                 latencyMs: latencyMs,
                 pinnedDevice: (body["pinned"] as? String).map { AudioRouteDiagnostics.sanitize($0) ?? "" },
-                inputs: AudioRouteDiagnostics.sanitize(body["inputs"] as? String)
+                inputs: AudioRouteDiagnostics.sanitize(body["inputs"] as? String),
+                pageStartAt: body["t0"] as? Double,
+                microphoneAt: body["tMic"] as? Double,
+                contextAt: body["tCtx"] as? Double
             )
             onEvent?(.started(sampleRate: tapRate, route: route))
         case "pcm":
@@ -422,6 +431,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
       return { id: mic ? mic.deviceId : null, label: mic ? mic.label : "", all: inputs.map((d) => d.label || "?").join(" | ") };
     }
     async function afterwordStart(preferIPhone) {
+      const t0 = Date.now();
       while (stopping) await stopping;
       if (running) return;
       running = true;
@@ -465,6 +475,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
             }
           }
         }
+        const tMic = Date.now();
         c = new AudioContext();
         await c.resume();
         if (stale()) return release(s, c);
@@ -497,7 +508,10 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
           trackRate,
           latencyMs: inputLatencySec >= 0 ? inputLatencySec * 1000 : -1,
           pinned,
-          inputs
+          inputs,
+          t0,
+          tMic,
+          tCtx: Date.now()
         });
       } catch (error) {
         if (stale()) return release(s, c);

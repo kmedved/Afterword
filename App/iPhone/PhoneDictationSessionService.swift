@@ -76,8 +76,8 @@ final class PhoneDictationSessionService: ObservableObject {
         engine: WarmSessionEngine, parakeetVariant: String
     )?
     private var recordingStartedAt: Date?
-    /// Mic Calibration (CBT-75): the round's sentence for the dictation under way, the press
-    /// (the keyboard's start command) to recording, and the AirPods link quality last seen.
+    /// Mic Calibration (CBT-75): the round's sentence for the dictation under way, the keyboard's
+    /// tap (its start command's `sentAt`) to recording, and the AirPods link quality last seen.
     private var calibrationJob: (jobID: String, session: MicCalibrationSession, startDelayMs: Int?)?
     private var startCommandAt: Date?
     private var lastHQBluetooth: Bool?
@@ -704,7 +704,8 @@ final class PhoneDictationSessionService: ObservableObject {
     private func handle(_ command: KeyboardCommand) async {
         switch command.kind {
         case .start:
-            startCommandAt = Date()
+            // The keyboard's own clock at its tap: the start's delay includes the trip here (CBT-78).
+            startCommandAt = Date(timeIntervalSince1970: min(command.sentAt, Date().timeIntervalSince1970))
             guard WarmDictationPolicy.startDecision(
                 activeJobID: activeJob?.id,
                 requestedJobID: command.jobID,
@@ -775,11 +776,11 @@ final class PhoneDictationSessionService: ObservableObject {
         }
         activeJob = (jobID, style, document, blocksCleanup, micName, whisperMode, preferences.warmEngine, preferences.parakeetVariant)
         recordingStartedAt = Date()
-        calibrationJob = MicCalibrationSession.current().map { session in
-            (jobID, session, startCommandAt.map { Int((Date().timeIntervalSince($0) * 1_000).rounded()) })
-        }
-        // The warm session's microphone is already running: audio is arriving from here.
-        if let calibrationJob { MicCalibrationMarks.audioArrived(calibrationJob.session.clipID) }
+        let fromTapMs = startCommandAt.map { Int((Date().timeIntervalSince($0) * 1_000).rounded()) }
+        startCommandAt = nil
+        // The warm microphone is already running: recording starts as the command lands (CBT-78).
+        log.info("Keyboard dictation recording \(fromTapMs.map { "\($0) ms" } ?? "?") after the keyboard's tap (mic \(micName ?? "?"))")
+        calibrationJob = MicCalibrationSession.current().map { session in (jobID, session, fromTapMs) }
         state = .recording
         // Fast Local loads while the user speaks (a no-op once loaded, or on another tier).
         if !blocksCleanup, !whisperMode { PhoneDictationCleanup.prepareLocalTaggerIfSelected() }

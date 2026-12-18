@@ -198,7 +198,9 @@ it ignore it.
 
 `mode` is the round's mic setup: `airpods` (the AirPods' call mic, as everyday), `iphone-mic` (the
 iPhone's own microphone by device) or `whisper` (Whisper Mode's warm session with high-quality
-Bluetooth). `startDelayMs` runs from the Dictate press to the first audio. `lowBandDB` is the
+Bluetooth). `startDelayMs` runs from the Dictate key's touch-down to the first audio heard (the
+first chunk's arrival less its length; for Whisper Mode, from the keyboard's tap to the warm session
+recording). `lowBandDB` is the
 80–150 Hz band over the 300–3,000 Hz band. The AirPods' call mic lifts the low end (+12 to +21 dB,
 against +5 to +8 on the iPhone), so `micBySound` judges the mic from the sound rather than WebKit's
 device label. The nightly analysis skips these clips. On the hub, `training-pull.py calibration`
