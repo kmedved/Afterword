@@ -42,12 +42,8 @@ struct MacDictationCaptureSummary: Sendable, Equatable {
 ///   the new `begin` (its first audio arrives through the pre-roll ring, not a cold start).
 /// - `shutdown()` fences the hardware: until `prepare()` is called again, nothing (a late
 ///   cancel or finish, a route change, `setKeepWarm`) builds or starts the engine.
-/// - Device policy: a connected USB microphone comes first when the default input isn't one (not
-///   in Whisper Mode): it's opened alone through an input-only HAL unit, never the default input,
-///   so AirPods set as the system default stay as they are (CBT-80). Otherwise, with
-///   `preferBuiltInMicWithBluetooth`, when the default output is Bluetooth and the default input
-///   is that headset, it records from the built-in microphone instead so AirPods don't drop to the
-///   hands-free profile.
+/// - If the input is a Bluetooth headset, prefer the Mac's built-in mic. Keep the
+///   dedicated USB path (CBT-80) on desktops without a built-in microphone.
 /// - Rebuilds itself on default-device changes. On `AVAudioEngineConfigurationChange` it lets the
 ///   hardware go and builds again when next needed (rebuilding at once can loop); a change
 ///   mid-capture is reported through `onInterruption`.
@@ -102,7 +98,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
 
     // Engine state: `engineQueue` only.
     private var engine: (any MacDictationMicInput)?
-    /// The USB microphone the last build chose (`pinnedMicrophone()`), opened or not: a device-list
+    /// The microphone the last build chose (`pinnedMicrophone()`), opened or not: a device-list
     /// change rebuilds only when this choice changes (engine builds add and remove their own
     /// aggregate devices, so rebuilding on every list change could loop).
     private var pinChoice: AudioDeviceID?
@@ -111,8 +107,6 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     private var engineTapFormat: AVAudioFormat?
     private var needsRebuild = false
     private var keepWarm = false
-    private var preferBuiltInMicWithBluetooth = true
-    private var whisperMode = false
     /// The `StreamState.shutdownGeneration` the last `prepare()` saw. The hardware may be used
     /// only while they match: `shutdown()` bumps the generation synchronously, so even work already
     /// queued when Dictation was turned off (a late cancel or finish, a route change) can't build
@@ -180,27 +174,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         }
     }
 
-    func setPreferBuiltInMicWithBluetooth(_ prefer: Bool) {
-        engineQueue.async { [self] in
-            guard preferBuiltInMicWithBluetooth != prefer else { return }
-            preferBuiltInMicWithBluetooth = prefer
-            routeDidChange(reason: "device preference changed")
-            publishActiveDeviceSnapshot()
-        }
-    }
-
-    func setWhisperMode(_ enabled: Bool) {
-        engineQueue.async { [self] in
-            guard whisperMode != enabled else { return }
-            whisperMode = enabled
-            if pinnedMicrophone() != pinChoice {
-                routeDidChange(reason: "Whisper Mode changed")
-            }
-            publishActiveDeviceSnapshot()
-        }
-    }
-
-    /// Queries the effective input device (respecting `preferBuiltInMicWithBluetooth`) off-main and
+    /// Queries the effective input device off-main and
     /// publishes `(deviceName, isBluetooth)` to `onDeviceChange` so Settings/HUD stay current even
     /// before the first capture.
     func refreshActiveDeviceInfo() {
@@ -339,11 +313,9 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     /// Adaptive tail, capped at `tailMs` from the call. First lets the audio captured up to the
     /// call (the release) arrive from the tap and be analyzed (at most `maxReleaseDrain`), then
     /// stops at once if its last ~100 ms are below the speech threshold, otherwise keeps capturing
-    /// until ~120 ms of quiet or the cap. When `bypassAdaptiveTail` is `true` (Whisper Mode),
-    /// bypasses `MacDictationSpeechDetector` early cutoffs and records the full bounded `tailMs`.
-    /// Then stops streaming (and the engine, unless keepWarm or a new press is on its way). Ends
-    /// only streams begun before this call.
-    func finish(tailMs: Int, bypassAdaptiveTail: Bool = false) async -> MacDictationCaptureSummary {
+    /// until ~120 ms of quiet relative to this recording's noise floor or the cap.
+    /// Stops only streams begun before this call.
+    func finish(tailMs: Int) async -> MacDictationCaptureSummary {
         let releaseHostTime = mach_absolute_time()
         let clampedTailMs = min(max(tailMs, 0), 2_000)
         // The cap counts from release.
@@ -371,8 +343,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                 token: tailToken,
                 releaseHostTime: releaseHostTime,
                 tailEndHostTime: tailEndHostTime,
-                deadline: deadline,
-                bypassAdaptiveTail: bypassAdaptiveTail
+                deadline: deadline
             )
         }
         let summary = stream.withLockUnchecked { state -> MacDictationCaptureSummary in
@@ -467,8 +438,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         token: Int,
         releaseHostTime: UInt64,
         tailEndHostTime: UInt64,
-        deadline: ContinuousClock.Instant,
-        bypassAdaptiveTail: Bool
+        deadline: ContinuousClock.Instant
     ) async {
         // 1. The tap delivers whole buffers after the fact: wait until audio captured up to the
         //    release has been analyzed, so a final syllable in the last buffer isn't judged by the
@@ -480,7 +450,6 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                 guard state.streaming, state.streamToken == token, !state.muted, !state.hitLimit,
                       state.tailCutToken < token else { return false }
                 guard state.capturedThroughHostTime >= releaseHostTime else { return nil }
-                if bypassAdaptiveTail { return true }
                 return state.samplesSinceSpeech < Self.quietToStopNowSamples
             }
             if let verdict {
@@ -492,7 +461,6 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                 keepRecording = stream.withLockUnchecked { state in
                     guard state.streaming, state.streamToken == token, !state.muted, !state.hitLimit,
                           state.tailCutToken < token else { return false }
-                    if bypassAdaptiveTail { return true }
                     return state.samplesSinceSpeech < Self.quietToStopNowSamples
                 }
                 break
@@ -500,21 +468,17 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             try? await Task.sleep(for: .milliseconds(2))
         }
         guard keepRecording else { return }
-        // 2. Normal mode: record until ~120 ms of quiet or the cap.
-        //    Whisper Mode (`bypassAdaptiveTail`): ignore -52 dBFS quiet frames, record through the
-        //    full bounded `tailPaddingMs` cap, then drain up to `maxReleaseDrain` so the final tap
-        //    buffer covering `tailEndHostTime` is never clipped.
+        // 2. Stop after ~120 ms of quiet. If the cap wins, drain the last tap buffer.
         while ContinuousClock.now < deadline, !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(5))
             let done = stream.withLockUnchecked { state in
                 let stopped = !state.streaming || state.streamToken != token || state.muted || state.hitLimit
                     || state.tailCutToken >= token
-                if bypassAdaptiveTail { return stopped }
                 return stopped || state.samplesSinceSpeech >= Self.quietToEndTailSamples
             }
             if done { return }
         }
-        if bypassAdaptiveTail, !Task.isCancelled {
+        if !Task.isCancelled {
             let tailDrainDeadline = ContinuousClock.now.advanced(by: maxReleaseDrain)
             while ContinuousClock.now < tailDrainDeadline, !Task.isCancelled {
                 let drained = stream.withLockUnchecked { state in
@@ -584,17 +548,17 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                 try openPinnedMicrophone(pinned)
                 return
             } catch {
-                log.warning("Dictation could not open the USB microphone (\(error.localizedDescription)); recording from the default input")
+                log.warning("Dictation could not open the selected microphone (\(error.localizedDescription)), trying the system audio engine")
             }
         }
         let engine = AVAudioEngine()
         let input = engine.inputNode
 
         var deviceID = Self.currentDevice(of: input)
-        if preferBuiltInMicWithBluetooth, let builtIn = Self.builtInMicrophoneForBluetoothRoute() {
+        if let builtIn = Self.builtInMicrophoneForBluetoothRoute() {
             if Self.setCurrentDevice(builtIn, on: input) {
                 deviceID = builtIn
-                log.info("Dictation records from the built-in microphone (Bluetooth output)")
+                log.info("Dictation records from the built-in microphone (Bluetooth headset)")
             } else {
                 log.warning("Dictation could not switch to the built-in microphone")
             }
@@ -635,7 +599,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         }
         adopt(input, deviceID: device, format: input.format)
         let name = engineDeviceName ?? "unnamed"
-        log.info("Dictation microphone prepared (\(Int(input.format.sampleRate)) Hz, \(input.format.channelCount) ch, USB microphone \"\(name)\" opened by device, not the default input)")
+        log.info("Dictation microphone prepared (\(Int(input.format.sampleRate)) Hz, \(input.format.channelCount) ch, microphone \"\(name)\" opened directly)")
         logRouteDiagnostics(deviceID: device, tapFormat: input.format)
         notifyDeviceChange(name: engineDeviceName, isBluetooth: false)
     }
@@ -856,13 +820,13 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         }
     }
 
-    /// The device list changed (on `engineQueue`): rebuild only when the USB microphone choice did.
+    /// The device list changed (on `engineQueue`): rebuild only when the microphone choice did.
     private func microphonesChanged() {
         dispatchPrecondition(condition: .onQueue(engineQueue))
         guard !isShutDown, !usesFixture else { return }
         let pinned = pinnedMicrophone()
         guard pinned != pinChoice else { return }
-        routeDidChange(reason: pinned == nil ? "USB microphone gone" : "USB microphone connected")
+        routeDidChange(reason: "preferred microphone changed")
     }
 
     private func removeListeners() {
@@ -1077,8 +1041,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             tapChannels: tapFormat.map { Int($0.channelCount) },
             inputLatencyMs: resolvedDevice.flatMap { Self.inputLatencyMs(of: $0, sampleRate: hwRate) },
             ioBufferMs: stream.withLockUnchecked { $0.tapBufferMs },
-            whisperMode: whisperMode,
-            preferBuiltInWithBluetooth: preferBuiltInMicWithBluetooth
+            preferBuiltInWithBluetooth: true
         )
         log.info(diag.logLine)
     }
@@ -1090,8 +1053,6 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             resolved = engineDeviceID
         } else if let pinned = pinnedMicrophone() {
             resolved = pinned
-        } else if preferBuiltInMicWithBluetooth, let builtIn = Self.builtInMicrophoneForBluetoothRoute() {
-            resolved = builtIn
         } else {
             resolved = Self.defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
         }
@@ -1154,11 +1115,10 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         return name.takeRetainedValue() as String
     }
 
-    /// The USB microphone push-to-talk records from instead of the default input (CBT-80), or nil:
-    /// none connected, the default input already is one (the engine records it as before), or
-    /// Whisper Mode (it wants the headset's own microphone).
+    /// Open the built-in mic directly before Core Audio can wake the headset's call
+    /// profile. On Macs without one, keep the dedicated USB microphone policy.
     private func pinnedMicrophone() -> AudioDeviceID? {
-        guard !whisperMode else { return nil }
+        if let builtIn = Self.builtInMicrophoneForBluetoothRoute() { return builtIn }
         let defaultInput = Self.defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
         if let defaultInput, Self.transportType(of: defaultInput) == kAudioDeviceTransportTypeUSB {
             return nil
@@ -1168,10 +1128,9 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         }
     }
 
-    /// The built-in microphone when the default output and input are both Bluetooth, else nil.
+    /// A Bluetooth input can switch a headset to hands-free even when playback is elsewhere.
     private static func builtInMicrophoneForBluetoothRoute() -> AudioDeviceID? {
-        guard let output = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice), isBluetooth(output),
-              let input = defaultDevice(kAudioHardwarePropertyDefaultInputDevice), isBluetooth(input) else {
+        guard let input = defaultDevice(kAudioHardwarePropertyDefaultInputDevice), isBluetooth(input) else {
             return nil
         }
         return allDevices().first { device in
@@ -1208,7 +1167,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
 // MARK: - Microphone sources (engineQueue)
 
 /// What the push-to-talk microphone records from: the default input's `AVAudioEngine`, or one
-/// USB microphone opened by device. Called on the capture's `engineQueue` only.
+/// built-in or USB microphone opened by device. Called on the capture's `engineQueue` only.
 private protocol MacDictationMicInput: AnyObject {
     var isRunning: Bool { get }
     func start() throws
@@ -1655,16 +1614,15 @@ private final class MacDictationTapConverter: @unchecked Sendable {
     }
 }
 
-// MARK: - Speech detection (shared with the phrase segmenter)
+// MARK: - Release tail
 
-/// Frame-level speech/quiet classifier with an adaptive noise floor: a 20 ms frame is speech when
-/// its RMS is ~12 dB over the tracked floor (clamped to -52...-30 dBFS). The floor follows quiet
-/// frames down at once and rises slowly (~1.5 dB/s) through speech.
+/// A 20 ms frame above the local floor keeps the release tail open. A fixed lower bound
+/// here would cut off soft endings on quiet mics. This never filters the captured PCM.
 struct MacDictationSpeechDetector: Sendable {
     static let frameSamples = 320
     private(set) var noiseFloorDB: Float = -60
 
-    var thresholdDB: Float { min(max(noiseFloorDB + 12, -52), -30) }
+    var thresholdDB: Float { min(noiseFloorDB + 8, -30) }
 
     static func decibels(meanSquare: Float) -> Float {
         guard meanSquare > 1e-12 else { return -120 }

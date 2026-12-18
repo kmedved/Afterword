@@ -175,9 +175,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     /// Keep the microphone engine running between dictations (instant start, but the mic indicator
     /// stays on and Bluetooth headsets stay in their hands-free profile).
     public var keepMicrophoneWarm: Bool = false
-    /// When the output is a Bluetooth device, record from the built-in microphone instead, so
-    /// AirPods don't drop to the hands-free profile.
-    public var preferBuiltInMicWithBluetooth: Bool = true
     /// Longest tail recorded after release so the last word isn't clipped (clamped 0...500). The
     /// tail is adaptive: it ends early once the input has been quiet ~120 ms.
     public var tailPaddingMs: Int = 250
@@ -206,11 +203,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     /// the selection. Off by default: a stray selection must never turn a dictation into an LLM
     /// rewrite unless the user opted in.
     public var editModeEnabled: Bool = false
-    /// Opt-in Whisper Mode (DEC-42 Tier 1): bypasses energy VAD gates (-44.4 dBFS / -52 dBFS) and
-    /// adaptive tail early cutoff, decodes the whole utterance on release (keeping -60 dBFS digital
-    /// silence protection), allows Bluetooth headset microphone capture, and keeps cleanup conservative.
-    /// Strictly OFF by default so normal dictation is unchanged.
-    public var whisperMode: Bool = false
 
     public init() {}
 
@@ -228,7 +220,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         case insertion
         case restoreClipboard
         case keepMicrophoneWarm
-        case preferBuiltInMicWithBluetooth
         case tailPaddingMs
         case historyEnabled
         case historyRetentionDays
@@ -243,7 +234,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         case activeCustomModeID
         case deniedCloudBundleIDs
         case editModeEnabled
-        case whisperMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -270,7 +260,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         if let v: MacInsertionMethod = choice(.insertion) { insertion = v }
         if let v: Bool = value(.restoreClipboard) { restoreClipboard = v }
         if let v: Bool = value(.keepMicrophoneWarm) { keepMicrophoneWarm = v }
-        if let v: Bool = value(.preferBuiltInMicWithBluetooth) { preferBuiltInMicWithBluetooth = v }
         if let v: Int = value(.tailPaddingMs) { tailPaddingMs = v }
         if let v: Bool = value(.historyEnabled) { historyEnabled = v }
         if let v: Int = value(.historyRetentionDays) { historyRetentionDays = v }
@@ -285,7 +274,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         if let v: UUID = value(.activeCustomModeID) { activeCustomModeID = v }
         if let v: [String] = value(.deniedCloudBundleIDs) { deniedCloudBundleIDs = v }
         if let v: Bool = value(.editModeEnabled) { editModeEnabled = v }
-        if let v: Bool = value(.whisperMode) { whisperMode = v }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -303,7 +291,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         try container.encode(insertion, forKey: .insertion)
         try container.encode(restoreClipboard, forKey: .restoreClipboard)
         try container.encode(keepMicrophoneWarm, forKey: .keepMicrophoneWarm)
-        try container.encode(preferBuiltInMicWithBluetooth, forKey: .preferBuiltInMicWithBluetooth)
         try container.encode(tailPaddingMs, forKey: .tailPaddingMs)
         try container.encode(historyEnabled, forKey: .historyEnabled)
         try container.encode(historyRetentionDays, forKey: .historyRetentionDays)
@@ -318,7 +305,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         try container.encode(activeCustomModeID, forKey: .activeCustomModeID)
         try container.encode(deniedCloudBundleIDs, forKey: .deniedCloudBundleIDs)
         try container.encode(editModeEnabled, forKey: .editModeEnabled)
-        try container.encode(whisperMode, forKey: .whisperMode)
     }
 
     public var activeCustomMode: DictationCustomMode? {
@@ -360,9 +346,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         windowTitle: String? = nil,
         hasConfiguredCloudKey: Bool = false
     ) -> DictationCleanupTier {
-        // Whisper Mode keeps cleanup strictly conservative (deterministic rules/vocabulary only)
-        // so low-confidence whispered words are never dropped or rewritten by taggers or LLMs.
-        if whisperMode { return .rulesOnly }
         let rawTier: DictationCleanupTier
         var chosenForThisApp = false
         if let modeTier = activeCustomMode?.cleanupTier {
@@ -406,16 +389,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     /// `tailPaddingMs` clamped to 0...500. Settings no longer offers it (CBT-86): the tail is
     /// adaptive, ending once the input has been quiet, so only this cap is fixed.
     public var effectiveTailPaddingMs: Int { min(max(tailPaddingMs, 0), 500) }
-
-    /// Automatic (CBT-86): with Bluetooth headphones as the output, record from another microphone
-    /// (the built-in one) whenever the Mac has one. Measured: switching AirPods to their mic took
-    /// 1.7–3 s on the Studio (the first words lost) and drops them to call quality, and their call
-    /// mic is 24 kHz and muffled (CBT-65/71). Only Whisper Mode asks for the headset mic, so
-    /// close-talk microphones (AirPods, Voicebuds) can hear whispers. A Mac without another
-    /// microphone uses the headset's. The stored `preferBuiltInMicWithBluetooth` is no longer read.
-    public var effectivePreferBuiltInMicWithBluetooth: Bool {
-        !whisperMode
-    }
 
     /// Automatic keep-warm (CBT-86): keep the microphone running between dictations only when its
     /// cold starts are slow (median press-to-first-audio over `slowColdStartMs` across the last

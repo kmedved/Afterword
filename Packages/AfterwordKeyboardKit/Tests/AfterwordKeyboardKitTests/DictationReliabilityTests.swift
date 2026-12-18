@@ -677,6 +677,63 @@ struct DictationProtectedTermsTests {
         #expect(plain.text == "Let's file it in because")
     }
 }
+@Suite("Automatic dictation microphone")
+struct AutomaticMicrophoneTests {
+    @Test("Only the calibrated headset is eligible, until a dropout or a new comparison")
+    func headsetHistory() throws {
+        let suite = "microphone-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func choice(_ name: String) -> KeyboardMicrophoneSetting.Choice {
+            KeyboardMicrophoneSetting.choose(headset: name, defaults: defaults)
+        }
+        #expect(choice("A").preferIPhone)
+        #expect(MicCalibration.rounds == [.airPods, .iPhoneMic])
+        let rounds = MicCalibration.rounds.map { mode in
+            var round = MicCalibrationRound(mode: mode)
+            round.clips = MicCalibration.sentences.indices.map {
+                MicCalibrationClip(sentence: $0, text: "Speech", errors: mode == .iPhoneMic ? 1 : 0,
+                                   words: 10, broken: nil, result: nil)
+            }
+            return round
+        }
+        var report = MicCalibrationReport(run: "test", place: .home, headset: "A", startedAt: 1, rounds: rounds)
+        report.save(defaults: defaults)
+        #expect(!choice("A").preferIPhone)
+        #expect(choice("B").preferIPhone)
+        choice("A").noteDropout(now: Date(timeIntervalSince1970: 2), defaults: defaults)
+        #expect(choice("A").reason == "headset-dropout")
+        #expect(choice("A").preferIPhone)
+        report.startedAt = 3
+        report.save(defaults: defaults)
+        #expect(!choice("A").preferIPhone)
+        report.rounds[1].clips.removeLast()
+        #expect(report.winner == nil)
+    }
+
+    @Test("A contiguous 40 ms of exact zeros disables the headset, including across buffers")
+    func zeroRuns() {
+        for rate in [16_000, 24_000, 48_000] {
+            var detector = KeyboardHeadsetDropout()
+            let short = [Int16](repeating: 0, count: rate / 25 - 1)
+            for buffer in [short, [1], short] {
+                buffer.withUnsafeBufferPointer { detector.observe($0, sampleRate: Double(rate)) }
+                #expect(!detector.detected)
+            }
+            [Int16(0)].withUnsafeBufferPointer { detector.observe($0, sampleRate: Double(rate)) }
+            #expect(detector.detected)
+            var warm = KeyboardHeadsetDropout()
+            let soft = [Float](repeating: 0.000_01, count: rate / 25)
+            soft.withUnsafeBufferPointer { warm.observe($0, sampleRate: Double(rate)) }
+            #expect(!warm.detected)
+            [Float](repeating: 0, count: rate / 25).withUnsafeBufferPointer {
+                warm.observe($0, sampleRate: Double(rate))
+            }
+            #expect(warm.detected)
+        }
+    }
+}
+
 
 // MARK: - UX: Last dictation
 
@@ -695,7 +752,7 @@ struct LastDictationTelemetryTests {
         let json = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         #expect(Set(json.keys).isSubset(of: [
             "engineID", "engineLabel", "selectedEngineLabel", "fallbackReason", "stopToFieldMs",
-            "audioSeconds", "result", "retried", "droppedChunks", "microphoneName", "whisperMode", "at",
+            "audioSeconds", "result", "retried", "droppedChunks", "microphoneName", "at",
             "captureIncomplete", "zeroSeconds", "missingSeconds",
         ]))
         let permissions = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
@@ -727,8 +784,8 @@ struct LastDictationTelemetryTests {
         #expect(interrupted.summary == "Cohere Nano · 410 ms · audio incomplete")
         #expect(KeyboardLastDictation(
             engineID: "cohere-nano", engineLabel: "Cohere Nano", stopToFieldMs: 340,
-            result: .typed, microphoneName: "AirPods Pro", whisperMode: true
-        ).summary == "Cohere Nano · AirPods Pro · Whisper · 340 ms")
+            result: .typed, microphoneName: "AirPods Pro"
+        ).summary == "Cohere Nano · AirPods Pro · 340 ms")
     }
 }
 

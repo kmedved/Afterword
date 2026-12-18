@@ -376,18 +376,12 @@ struct MacDictationHUDView: View {
                     secondary("Release Space to resume")
                 } else {
                     title("Listening")
-                    if controller.preferences.whisperMode {
-                        whisperBadge
-                    }
                     if controller.isLatched {
                         MacDictationHUDKeyHint(prefix: "Tap", key: hotkeySymbol, suffix: "to stop")
                     }
                 }
-                case .transcribing:
+            case .transcribing:
                 title(controller.isEditModeActive ? "Rewriting…" : "Transcribing…")
-                if controller.preferences.whisperMode {
-                    whisperBadge
-                }
                 if controller.isCloudCleanupActive {
                     Label("Cloud", systemImage: "icloud.fill")
                         .font(.system(size: 10, weight: .semibold))
@@ -490,26 +484,11 @@ struct MacDictationHUDView: View {
 
     // MARK: Values
 
-    private var whisperBadge: some View {
-        Label("Whisper", systemImage: "waveform.path.ecg")
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.teal)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(Color.teal.opacity(0.2)))
-    }
-
-    /// "T3 Code · Cohere 2.0 (2B)" (includes style only when non-default so default dictations stay quiet;
-    /// includes active microphone when Whisper Mode is on so AirPods/Bluetooth vs built-in mic is visible).
+    /// Include the style only when it differs from the default.
     private func contextLine(prefix: String?, includesApp: Bool) -> String {
         var parts: [String] = []
         if let prefix { parts.append(prefix) }
         if includesApp, let app = controller.targetAppName, !app.isEmpty { parts.append(app) }
-        if controller.preferences.whisperMode,
-           let mic = controller.activeMicrophoneName,
-           !mic.isEmpty {
-            parts.append(mic)
-        }
         if controller.activeStyle != controller.preferences.style || controller.activeStyle != .clean {
             parts.append(controller.activeStyle.displayName)
         }

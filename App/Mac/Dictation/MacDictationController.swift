@@ -306,7 +306,6 @@ final class MacDictationController: ObservableObject {
         preferences: MacDictationPreferences,
         configuredProviders: Set<DictationCloudProvider>
     ) -> Bool {
-        if preferences.whisperMode { return false }
         let tier = preferences.effectiveCleanupTier
         if tier.usesCloud { return true }
         return tier == .automatic
@@ -584,8 +583,6 @@ final class MacDictationController: ObservableObject {
             coldStartsMs: recentColdStartsMs, inputIsBluetooth: activeMicrophoneIsBluetooth
         )
         audio.setKeepWarm(isMicrophoneKeptWarm)
-        audio.setWhisperMode(preferences.whisperMode)
-        audio.setPreferBuiltInMicWithBluetooth(preferences.effectivePreferBuiltInMicWithBluetooth)
         audio.prepare()
         audio.refreshActiveDeviceInfo()
         updatePasteLastShortcut()
@@ -1358,8 +1355,7 @@ final class MacDictationController: ObservableObject {
             locale: dictation.preferences.locale,
             contextualStrings: dictation.preferences.vocabulary.recognitionHints,
             boostingTerms: dictation.preferences.vocabulary.boostingTerms(projectSymbols: projectSymbols),
-            vocabularyBoostingEnabled: dictation.preferences.vocabularyBoostingEnabled,
-            whisperMode: dictation.preferences.whisperMode
+            vocabularyBoostingEnabled: dictation.preferences.vocabularyBoostingEnabled
         )
         dictation.session = Task { @MainActor [weak self] in
             do {
@@ -1546,19 +1542,12 @@ final class MacDictationController: ObservableObject {
         finishingCount += 1
 
         let audio = audio
-        let tailPlan = MacWhisperTailPolicy.plan(
-            tailPaddingMs: dictation.preferences.tailPaddingMs,
-            whisperMode: dictation.preferences.whisperMode
-        )
         let previousAudio = audioChain
         let captureDone = Task { @MainActor () -> MacDictationCaptureSummary? in
             await previousAudio?.value
             // The microphone never started: nothing to finish.
             if await dictation.audioStarted?.value != nil { return nil }
-            let summary = await audio.finish(
-                tailMs: tailPlan.tailCapMs,
-                bypassAdaptiveTail: tailPlan.bypassAdaptiveSpeechCutoff
-            )
+            let summary = await audio.finish(tailMs: dictation.preferences.effectiveTailPaddingMs)
             dictation.timings.captureEnd = ProcessInfo.processInfo.systemUptime
             return summary
         }
@@ -2269,16 +2258,6 @@ final class MacDictationController: ObservableObject {
         // A standby copy never touches the microphone (the owner applies these on taking over).
         if preferences.keepMicrophoneWarm != oldValue.keepMicrophoneWarm {
             applyKeepWarm()
-        }
-        if preferences.whisperMode != oldValue.whisperMode {
-            isCloudCleanupActive = Self.cloudCleanupCanRun(
-                preferences: preferences,
-                configuredProviders: configuredCloudProviders
-            )
-        }
-        if lockDescriptor >= 0, preferences.whisperMode != oldValue.whisperMode {
-            audio.setWhisperMode(preferences.whisperMode)
-            audio.setPreferBuiltInMicWithBluetooth(preferences.effectivePreferBuiltInMicWithBluetooth)
         }
         if preferences.pasteLastShortcutEnabled != oldValue.pasteLastShortcutEnabled {
             updatePasteLastShortcut()

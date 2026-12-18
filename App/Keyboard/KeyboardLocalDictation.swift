@@ -159,7 +159,7 @@ final class KeyboardLocalDictation {
     private var committedAt: ContinuousClock.Instant?
     private var firstAudioAt: ContinuousClock.Instant?
     private var pageWasReady = false
-    private var preferredIPhoneMic = false
+    private var microphone = KeyboardMicrophoneSetting.choose(headset: nil)
     private var startRoute: KeyboardWebCapture.RouteInfo?
     private var startLogged = false
     private var livePreview = KeyboardLivePreview()
@@ -232,10 +232,10 @@ final class KeyboardLocalDictation {
         pageWasReady = capture.isLoaded
         capture.attach(to: hostView)
         phase = .arming
-        preferredIPhoneMic = MicCalibration.prefersIPhoneMic(
-            session: calibration, everyday: KeyboardMicrophoneSetting.prefersIPhoneMic
+        microphone = KeyboardMicrophoneSetting.choose(
+            headset: KeyboardMicrophoneSetting.connectedHeadset, calibration: calibration?.mode
         )
-        capture.start(preferIPhoneMic: preferredIPhoneMic)
+        capture.start(preferIPhoneMic: microphone.preferIPhone)
         return true
     }
 
@@ -409,11 +409,10 @@ final class KeyboardLocalDictation {
                 hardwareSampleRate: route.hardwareSampleRate,
                 tapSampleRate: route.tapSampleRate,
                 tapChannels: 1,
-                inputLatencyMs: route.latencyMs,
-                whisperMode: preferences().whisperMode
+                inputLatencyMs: route.latencyMs
             ).logLine)
             if let pinned = route.pinnedDevice {
-                // "Use iPhone Mic with AirPods" (CBT-71): what the page asked WebKit for, by name.
+                // What the page asked WebKit for, by name.
                 KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("mic:", [
                     "prefer": "iPhone",
                     "pinned": pinned.isEmpty ? "none found" : pinned,
@@ -454,7 +453,7 @@ final class KeyboardLocalDictation {
                 firstAudioAt = armedAt.map { max($0, heard) } ?? heard
                 logStartTimeline()
             }
-            pcm.append(data)
+            pcm.append(data, checkHeadset: microphone.usesHeadset)
             capturePeak = max(capturePeak, peak)
             onLoudness?(20 * log10(max(peak, 0.000_8)))
             feedLivePreview(data)
@@ -530,7 +529,8 @@ final class KeyboardLocalDictation {
             ("micOpen", page(startRoute?.microphoneAt)),
             ("contextRunning", page(startRoute?.contextAt)),
             ("device", captureDeviceName ?? "?"),
-            ("prefer", preferredIPhoneMic ? "iPhone" : "default"),
+            ("prefer", microphone.preference),
+            ("reason", microphone.reason),
         ]
         if let calibration { fields.append(("calibration", "round\(calibration.round)")) }
         KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("start:", fields))
@@ -673,6 +673,7 @@ final class KeyboardLocalDictation {
         }
         self.pcm = nil
         pcm.close()
+        if pcm.dropout.detected { microphone.noteDropout() }
         let url = pcm.url
         let ledger = chunks
         guard pcm.duration >= Self.minDuration else {
@@ -783,15 +784,19 @@ final class KeyboardLocalDictation {
             if let self {
                 self.transcription = nil
                 self.finishIdle()
-                if case .text = outcome, let notice = Self.fallbackNotice(finished) {
-                    self.onFallback?(notice)
-                }
                 self.finishedFieldAllowsCapture = false
                 typed = self.onOutcome?(outcome) ?? false
                 finishedAllowsCapture = self.finishedFieldAllowsCapture
                 self.finishedFieldAllowsCapture = false
-                // Audio was lost: said over any fallback's notice, since the text may miss words.
-                if capture.interrupted, case .text = outcome { self.onFallback?(Self.interruptionNotice) }
+                if case .text = outcome {
+                    if let notice = Self.fallbackNotice(finished) {
+                        self.onFallback?(capture.interrupted
+                            ? KeyboardFallbackNotice(title: "Audio interrupted · \(finished.engineLabel)", detail: notice.detail)
+                            : notice)
+                    } else if capture.interrupted {
+                        self.onFallback?(Self.interruptionNotice)
+                    }
+                }
                 #if AFTERWORD_OWNER_BUILD
                 trainingInsertion = self.trainingInsertion
                 self.trainingInsertion = nil
@@ -892,8 +897,7 @@ final class KeyboardLocalDictation {
                     audioSeconds: record.seconds,
                     droppedChunks: ledger.droppedChunks,
                     retried: false,
-                    microphoneName: self?.captureDeviceName,
-                    whisperMode: preferences.whisperMode ? true : nil
+                    microphoneName: self?.captureDeviceName
                 ).noting(capture),
                 bridge: bridge
             )
@@ -987,8 +991,7 @@ final class KeyboardLocalDictation {
             audioSeconds: Double,
             droppedChunks: Int?,
             retried: Bool,
-            microphoneName: String? = nil,
-            whisperMode: Bool? = nil
+            microphoneName: String? = nil
         ) -> KeyboardLastDictation {
             let result: KeyboardLastDictation.Result = switch (outcome, settlement) {
             case (.text, .typed): .typed
@@ -1007,8 +1010,7 @@ final class KeyboardLocalDictation {
                 result: result,
                 retried: retried ? true : nil,
                 droppedChunks: droppedChunks,
-                microphoneName: microphoneName,
-                whisperMode: whisperMode
+                microphoneName: microphoneName
             )
         }
     }
@@ -1022,7 +1024,7 @@ final class KeyboardLocalDictation {
     static func fallbackNotice(_ finished: Finished) -> KeyboardFallbackNotice? {
         guard let reason = finished.fallback, finished.engineID != "none" else { return nil }
         let chosen = finished.selectedLabel ?? "The chosen engine"
-        let notReady = reason.hasPrefix("set aside") || reason.contains("loading") || reason.contains("memory")
+        let notReady = reason.hasPrefix("set aside") || reason.contains("loading") || reason == "not loaded" || reason.contains("memory")
         return KeyboardFallbackNotice(
             title: "Dictated with \(finished.engineLabel)",
             detail: notReady ? "\(chosen) isn't ready yet" : "\(chosen): \(reason)"
@@ -1108,7 +1110,7 @@ final class KeyboardLocalDictation {
             }.value
             formattedCaptured = formatted
             var finalText = formatted
-            let cleanupTier = preferences.whisperMode ? .rulesOnly : preferences.hostCleanupTier
+            let cleanupTier = preferences.hostCleanupTier
             let wantsInKeyboardCleanup = cleanupTier.usesFoundationModels || cleanupTier == .anthropicCloud
                 || cleanupTier == .localTagger
             if !formatted.isEmpty, wantsInKeyboardCleanup {
@@ -1248,11 +1250,7 @@ final class KeyboardLocalDictation {
             var result = await parakeet.transcribe(url, audioSeconds: audioSeconds, variant: variant)
             if case .failure(let unavailable) = result, unavailable.reason == KeyboardParakeet.Unavailable.stillLoading {
                 let appleInstalled = await KeyboardSpeechEngine.isInstalledNow()
-                if KeyboardWhisperFallbackPolicy.shouldWaitForModelLoad(
-                    selectedEngine: .parakeet,
-                    appleSpeechInstalled: appleInstalled,
-                    whisperMode: preferences.whisperMode
-                ) {
+                if !appleInstalled {
                     let waitStarted = ContinuousClock.now
                     let ready = try await parakeet.waitForLoad(of: variant, timeout: loadPatience)
                     trace.waited = waitStarted.duration(to: .now)
@@ -1265,14 +1263,6 @@ final class KeyboardLocalDictation {
                 return transcript.text
             case .failure(let unavailable):
                 trace.fallback = unavailable.reason
-                let chosenInstalled = parakeet.isInstalled(variant)
-                if !KeyboardWhisperFallbackPolicy.allowsAppleSpeechFallback(
-                    selectedEngine: .parakeet,
-                    chosenModelInstalled: chosenInstalled,
-                    whisperMode: preferences.whisperMode
-                ) {
-                    throw unavailable
-                }
             }
         case .cohereNano:
             let nano = KeyboardCohereNano.shared
@@ -1280,11 +1270,7 @@ final class KeyboardLocalDictation {
             var result = await nano.transcribe(url, audioSeconds: audioSeconds, verbatim: verbatim)
             if case .failure(let unavailable) = result, unavailable.reason == KeyboardCohereNano.Unavailable.stillLoading {
                 let appleInstalled = await KeyboardSpeechEngine.isInstalledNow()
-                if KeyboardWhisperFallbackPolicy.shouldWaitForModelLoad(
-                    selectedEngine: .cohereNano,
-                    appleSpeechInstalled: appleInstalled,
-                    whisperMode: preferences.whisperMode
-                ) {
+                if !appleInstalled {
                     let waitStarted = ContinuousClock.now
                     let ready = try await nano.waitForLoad(timeout: loadPatience)
                     trace.waited = waitStarted.duration(to: .now)
@@ -1297,14 +1283,6 @@ final class KeyboardLocalDictation {
                 return transcript.text
             case .failure(let unavailable):
                 trace.fallback = unavailable.reason
-                let chosenInstalled = nano.canTake()
-                if !KeyboardWhisperFallbackPolicy.allowsAppleSpeechFallback(
-                    selectedEngine: .cohereNano,
-                    chosenModelInstalled: chosenInstalled,
-                    whisperMode: preferences.whisperMode
-                ) {
-                    throw unavailable
-                }
             }
         case .appleSpeech:
             break
@@ -1925,7 +1903,7 @@ enum KeyboardPendingRecordings {
         bridge: KeyboardBridge?,
         preferences: KeyboardPreferences,
         typingState: String,
-        settled: @escaping @MainActor (KeyboardPendingRecordingStore.Settlement) -> Void
+        settled: @escaping @MainActor (KeyboardFallbackNotice?) -> Void
     ) -> Bool {
         let context = KeyboardTranscriptionContext(peak: nil, typingState: typingState)
         let box = Box()
@@ -1947,7 +1925,11 @@ enum KeyboardPendingRecordings {
                         bridge: bridge
                     )
                 }
-                settled(settlement)
+                if let finished = box.finished, case .text = finished.outcome {
+                    settled(KeyboardLocalDictation.fallbackNotice(finished))
+                } else {
+                    settled(nil)
+                }
             }
         )
         return task != nil

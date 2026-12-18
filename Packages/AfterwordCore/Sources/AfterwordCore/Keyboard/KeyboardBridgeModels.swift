@@ -456,11 +456,6 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     /// Settings › Keyboard › Translation: the 中 key (off by default) and how it translates.
     /// Missing in older files, it reads as the defaults (off).
     public var translation: KeyboardTranslationSettings
-    /// Opt-in Whisper Mode (DEC-42 Tier 1): routes dictation through the host Warm Session with
-    /// iOS 26+ high-quality Bluetooth headset capture, lowers silence rejection to -60 dBFS, and
-    /// prevents silent fallback to Apple Speech when Cohere Nano or Parakeet is installed.
-    /// Strictly OFF by default so normal keyboard dictation is unchanged.
-    public var whisperMode: Bool
 
     public init(
         style: DictationStyle = .clean,
@@ -477,8 +472,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         vocabulary: DictationVocabulary = DictationVocabulary(),
         hostCleanupTier: DictationCleanupTier = .localTagger,
         hostCloudModel: DictationCloudModel = .gemini35FlashLite,
-        translation: KeyboardTranslationSettings = .default,
-        whisperMode: Bool = false
+        translation: KeyboardTranslationSettings = .default
     ) {
         self.style = style
         self.captureMode = captureMode
@@ -495,14 +489,13 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         self.hostCleanupTier = hostCleanupTier
         self.hostCloudModel = hostCloudModel
         self.translation = translation
-        self.whisperMode = whisperMode
     }
 
     public static let `default` = KeyboardPreferences()
 
     private enum CodingKeys: String, CodingKey {
         case style, captureMode, warmDuration, warmEngine, parakeetVariant, autocorrect, swipeTyping, haptics
-        case autoCapitalization, formatting, vocabulary, hostCleanupTier, hostCloudModel, translation, whisperMode
+        case autoCapitalization, formatting, vocabulary, hostCleanupTier, hostCloudModel, translation
         case automaticEngine
     }
 
@@ -529,7 +522,6 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         let rawCloudModel = (try? container.decodeIfPresent(String.self, forKey: .hostCloudModel)) ?? nil
         hostCloudModel = rawCloudModel.flatMap(DictationCloudModel.init(rawValue:)) ?? defaults.hostCloudModel
         translation = value(.translation, defaults.translation)
-        whisperMode = value(.whisperMode, defaults.whisperMode)
     }
 }
 

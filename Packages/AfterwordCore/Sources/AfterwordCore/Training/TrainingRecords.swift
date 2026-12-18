@@ -65,7 +65,7 @@ public enum TrainingCapture {
 /// Where a dictation came from.
 public enum TrainingSource: String, Codable, Sendable {
     case iosKeyboard = "ios-keyboard"
-    /// Dictated in the app's Warm Session (or Whisper Mode) and inserted by the keyboard (DEC-44).
+    /// Dictated in the app's Warm Session and inserted by the keyboard (DEC-44).
     case iosWarmSession = "ios-warm-session"
     case macPushToTalk = "mac-ptt"
     /// Dictated in T3 Tabs on the iPhone and handed over through the shared-speech training inbox
@@ -207,7 +207,7 @@ public struct TrainingCalibrationTag: Codable, Equatable, Sendable {
     public var place: String
     /// 1-based round within the run.
     public var round: Int
-    /// `airpods`, `iphone-mic` or `whisper`.
+    /// `airpods`, `iphone-mic` or the historical `whisper` round.
     public var mode: String
     /// 0-based sentence within the round.
     public var sentence: Int
@@ -219,7 +219,7 @@ public struct TrainingCalibrationTag: Codable, Equatable, Sendable {
     public var lowBandDB: Double?
     /// `airpods` or `iphone`, judged from the sound.
     public var micBySound: String?
-    /// Whisper Mode: whether the AirPods' high-quality Bluetooth link was on.
+    /// Historical third round. Whether the high-quality Bluetooth link was on.
     public var hqBluetooth: Bool?
 
     public init(run: String, place: String, round: Int, mode: String, sentence: Int, reference: String) {

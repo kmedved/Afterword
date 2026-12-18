@@ -22,6 +22,7 @@ final class KeyboardPCMFile {
     /// Frames that reached the file (a failed write never counts toward the duration).
     private(set) var frames: AVAudioFramePosition = 0
     private(set) var writeErrors = 0
+    private(set) var dropout = KeyboardHeadsetDropout()
 
     init(url: URL, sampleRate: Double) throws {
         self.url = url
@@ -32,13 +33,16 @@ final class KeyboardPCMFile {
         file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true)
     }
 
-    func append(_ data: Data) {
+    func append(_ data: Data, checkHeadset: Bool) {
         let count = data.count / 2
         guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else { return }
         buffer.frameLength = AVAudioFrameCount(count)
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress, let target = buffer.int16ChannelData?[0] else { return }
             memcpy(target, base, count * 2)
+            if checkHeadset {
+                dropout.observe(UnsafeBufferPointer(start: target, count: count), sampleRate: format.sampleRate)
+            }
         }
         guard let file else { return }
         do {
@@ -106,7 +110,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         var hardwareSampleRate: Double?
         var tapSampleRate: Double
         var latencyMs: Double?
-        /// With Settings' "Use iPhone Mic with AirPods": the input the page asked for by name
+        /// When requesting the iPhone microphone: the input the page asked for by name
         /// ("" when it found none), and every input WebKit listed (CBT-71).
         var pinnedDevice: String?
         var inputs: String?
@@ -416,8 +420,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         }
       }
     }
-    // The iPhone's own microphone among the inputs WebKit lists (labels appear once a
-    // microphone has been granted, so this runs after the first open), and every label.
+    // WebKit may hide input labels until the first microphone grant.
     const pinnedTo = (id) => Object.assign({}, audio, { deviceId: { exact: id } });
     function rememberedMic() {
       try { return localStorage.getItem("afterword.iPhoneMic") || null; } catch (e) { return null; }
@@ -430,6 +433,11 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
       const mic = inputs.find((d) => /iphone|built-in/i.test(d.label || ""));
       return { id: mic ? mic.deviceId : null, label: mic ? mic.label : "", all: inputs.map((d) => d.label || "?").join(" | ") };
     }
+    // Cache an already visible iPhone input while the page loads. No mic request, audio
+    // sample or lookup to await at touch-down. An initial grant can populate it below.
+    if (!rememberedMic() && navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+      iPhoneMicrophone().then((mic) => { if (mic.id && !running) rememberMic(mic.id); }).catch(() => {});
+    }
     async function afterwordStart(preferIPhone) {
       const t0 = Date.now();
       while (stopping) await stopping;
@@ -440,7 +448,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
       const stale = () => start !== generation;
       let s = null, c = null, opened = { audio }, pinned = null, inputs = null;
       try {
-        // "Use iPhone Mic with AirPods": straight to the iPhone's own microphone once its device
+        // Go straight to the iPhone's own microphone once its device
         // is known, never the AirPods first. Opening those and then switching took about 2 s, and
         // every sentence lost its start (CBT-71 round 2).
         const known = preferIPhone ? rememberedMic() : null;
@@ -467,10 +475,13 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
             inputs = mic.all;
             if (mic.id) {
               rememberMic(mic.id);
-              release(s);
-              s = null;
-              s = await navigator.mediaDevices.getUserMedia({ audio: pinnedTo(mic.id) });
-              if (stale()) return release(s);
+              const current = s.getAudioTracks()[0];
+              if (!current || current.getSettings().deviceId !== mic.id) {
+                release(s);
+                s = null;
+                s = await navigator.mediaDevices.getUserMedia({ audio: pinnedTo(mic.id) });
+                if (stale()) return release(s);
+              }
               opened = { audio: pinnedTo(mic.id) };
             }
           }
@@ -497,6 +508,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         const activeTrack = track();
         const trackSettings = (activeTrack && activeTrack.getSettings) ? activeTrack.getSettings() : {};
         const trackLabel = (activeTrack && activeTrack.label) ? String(activeTrack.label) : "";
+        if (!preferIPhone && trackSettings.deviceId && /iphone|built-in/i.test(trackLabel)) {
+          rememberMic(trackSettings.deviceId);
+        }
         const trackRate = typeof trackSettings.sampleRate === "number" ? trackSettings.sampleRate : 0;
         const inputLatencySec = typeof trackSettings.latency === "number" && trackSettings.latency >= 0
           ? trackSettings.latency
