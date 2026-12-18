@@ -107,6 +107,8 @@ extension SharedSpeechTrainingInbox {
         clip.audioFile = "\(clip.id).wav"
         if clip.audioSeconds == nil { clip.audioSeconds = Double(samples.count) / sampleRate }
         try fileManager.createDirectory(at: inbox, withIntermediateDirectories: true)
+        // Already delivered (a retry): leave the first, complete copy alone.
+        if fileManager.fileExists(atPath: inbox.appendingPathComponent("\(clip.id).json").path) { return true }
         let wav = inbox.appendingPathComponent(clip.audioFile)
         do {
             try writeWAV(samples, to: wav)
@@ -229,8 +231,11 @@ extension SharedSpeechTrainingInbox {
             if store.appendDictation(record, audio: audio) != nil {
                 result.imported += 1
                 try? fileManager.removeItem(at: json)
+            } else if store.isAfterLastDeleteEverything(clip.capturedAt) {
+                // The write failed (a full disk): the store put the WAV back, so try again next time.
+                result.failed += 1
             } else {
-                // Not keepable (captured before the last Delete Everything, or the write failed).
+                // Captured before the last Delete Everything: never kept.
                 result.failed += 1
                 discard()
             }

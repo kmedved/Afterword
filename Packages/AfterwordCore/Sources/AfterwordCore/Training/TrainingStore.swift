@@ -667,6 +667,12 @@ public final class TrainingStore: @unchecked Sendable {
         capturedAt > windowFloor(now: now, override: nil, extraPurge: nil).floor
     }
 
+    /// Whether a capture made at `capturedAt` came after the last Delete Everything (so the store
+    /// would still keep it).
+    public func isAfterLastDeleteEverything(_ capturedAt: Double) -> Bool {
+        capturedAt > lastDeleteEverything()
+    }
+
     /// Anything captured at or before the returned moment is outside the window (or purged).
     private func windowFloor(now: Date, override: Int?, extraPurge: Double?) -> (floor: Double, days: Int) {
         let receipt = readReceipt()
