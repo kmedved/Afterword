@@ -89,6 +89,7 @@ TOKENS_FILE, TOKENS_SCHEMA = "tokens.json", "afterword.training.hub-tokens"
 HTTP_FILE, HTTP_SCHEMA = "http.json", "afterword.training.hub-http"
 ENDPOINT_SCHEMA = "afterword.training.hub-endpoint"  # the phone's `Training/hub.json`
 DEFAULT_LISTEN_PORT, DEFAULT_HTTPS_PORT = 8765, 10000
+LISTENER_RESTART_WAIT = 30.0  # for launchd to let the old listener go and the new one to answer (KeepAlive retries in 10 s)
 RESERVED_HTTPS_PORTS = (443, 8443)  # served on the hub by other things
 TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -2419,13 +2420,51 @@ def listener_plan(vault, port, https_port, tailscale, url=None, home=None, now=N
             "http_path": vault.p(HUB_DIR, HTTP_FILE),
             "http": http_config(url, port, https_port, now) if url else None,
             "bootout": ["launchctl", "bootout", f"{domain}/{LISTENER_LABEL}"],
+            "print": ["launchctl", "print", f"{domain}/{LISTENER_LABEL}"],
             "bootstrap": ["launchctl", "bootstrap", domain, plist_path],
             "serve": [tailscale, "serve", "--bg", f"--https={https_port}", f"http://127.0.0.1:{port}"],
             "serve_off": [tailscale, "serve", f"--https={https_port}", "off"]}
 
 
+def listener_answers(port):
+    """Whether anything answers HTTP on 127.0.0.1:<port> (any status: the listener refuses a request with no token)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("GET", "/v1/ping")
+        conn.getresponse().read()
+        return True
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def restart_listener(plan, port, run, probe=listener_answers, sleep=time.sleep, wait=LISTENER_RESTART_WAIT):
+    """Replaces the running listener with the plist's. `launchctl bootout` can return before launchd has let the old
+    job go, and a bootstrap then fails (error 5, Input/output error): this waits until launchd no longer knows the
+    label, retries a failed bootstrap, then waits until the new listener answers on loopback, all within `wait`
+    seconds. Raises PullError otherwise, so a listener that isn't up is never reported installed."""
+    deadline = time.monotonic() + wait
+    run(plan["bootout"], capture_output=True)
+    while run(plan["print"], capture_output=True).returncode == 0 and time.monotonic() < deadline:
+        sleep(0.2)
+    while True:
+        r = run(plan["bootstrap"], capture_output=True, text=True, timeout=60)
+        if r.returncode == 0:
+            break
+        if time.monotonic() >= deadline:
+            raise PullError(f"{shlex.join(plan['bootstrap'])} failed: {(r.stderr or r.stdout or '').strip()[-300:]}")
+        sleep(0.5)
+    while not probe(port):
+        if time.monotonic() >= deadline:
+            raise PullError(f"{LISTENER_LABEL} is loaded but nothing answers on 127.0.0.1:{port} after {wait:.0f} s "
+                            f"(see {plan['plist']['StandardOutPath']})")
+        sleep(0.2)
+
+
 def install_listener(vault, port=DEFAULT_LISTEN_PORT, https_port=DEFAULT_HTTPS_PORT, dry_run=False, out=sys.stdout,
-                     home=None, run=subprocess.run, tailscale=None, now=None):
+                     home=None, run=subprocess.run, tailscale=None, now=None, probe=listener_answers, sleep=time.sleep,
+                     wait=LISTENER_RESTART_WAIT):
     """Puts the listener on the tailnet: a KeepAlive LaunchAgent running `serve-http` on 127.0.0.1:<port>, `tailscale
     serve` (tailnet only) on https://<this Mac's tailnet name>:<https_port>, and `hub/http.json`, written last, which
     makes the next devicectl pull hand each phone the address and its token. `--dry-run` only reads."""
@@ -2444,8 +2483,10 @@ def install_listener(vault, port=DEFAULT_LISTEN_PORT, https_port=DEFAULT_HTTPS_P
     if dry_run:
         print(f"# would copy {os.path.abspath(__file__)} -> {plan['script']}", file=out)
         print(f"# would write {plan['plist_path']}:\n{plistlib.dumps(plan['plist']).decode()}", file=out)
-        print("# would run: " + shlex.join(plan["bootout"]) + " (failure ignored)", file=out)
-        print("# would run: " + shlex.join(plan["bootstrap"]), file=out)
+        print("# would run: " + shlex.join(plan["bootout"]) + " (failure ignored), then wait until launchd lets it go",
+              file=out)
+        print("# would run: " + shlex.join(plan["bootstrap"]) + f" (retried until it takes), then wait until "
+              f"127.0.0.1:{port} answers (at most {wait:.0f} s in all, else fail)", file=out)
         print("# would run: " + shlex.join(plan["serve"]), file=out)
         print(f"# would write {plan['http_path']}:\n{json.dumps(plan['http'], indent=2, sort_keys=True)}", file=out)
         return plan
@@ -2453,11 +2494,10 @@ def install_listener(vault, port=DEFAULT_LISTEN_PORT, https_port=DEFAULT_HTTPS_P
     ensure_dir(vault.root, "logs")
     os.makedirs(os.path.dirname(plan["plist_path"]), exist_ok=True)
     atomic_write(plan["plist_path"], plistlib.dumps(plan["plist"]))
-    run(plan["bootout"], capture_output=True)
-    for cmd in (plan["bootstrap"], plan["serve"]):
-        r = run(cmd, capture_output=True, text=True, timeout=60)
-        if r.returncode != 0:
-            raise PullError(f"{shlex.join(cmd)} failed: {(r.stderr or r.stdout or '').strip()[-300:]}")
+    restart_listener(plan, port, run, probe, sleep, wait)
+    r = run(plan["serve"], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise PullError(f"{shlex.join(plan['serve'])} failed: {(r.stderr or r.stdout or '').strip()[-300:]}")
     hub_dir(vault)
     atomic_write(plan["http_path"], json.dumps(plan["http"], sort_keys=True).encode("utf-8"))
     print(f"Installed {LISTENER_LABEL} on 127.0.0.1:{port}, served on the tailnet at {plan['http']['url']}; "
@@ -3889,19 +3929,29 @@ class TrainingPullTests(unittest.TestCase):
     def test_install_listener(self):
         home, ts, calls = os.path.join(self.tmp.name, "home"), "/fake/tailscale", []
         served = {"config": {}}
+        # launchd still knows the old listener once after bootout; the first bootstrap hits that race (error 5).
+        launchd = {"print": [0], "bootstrap": [5], "answers": [False]}
 
         def fake_run(cmd, **kw):
             calls.append(list(cmd))
             out = ""
+            if cmd[:2] in (["launchctl", "print"], ["launchctl", "bootstrap"]):
+                pending = launchd[cmd[1]]
+                code = pending.pop(0) if pending else (113 if cmd[1] == "print" else 0)
+                return subprocess.CompletedProcess(cmd, code, stdout="", stderr="Bootstrap failed: 5: Input/output error"
+                                                   if code == 5 else "")
             if cmd[1:] == ["status", "--json"]:
                 out = json.dumps({"Self": {"DNSName": "m5-hub.tail1234.ts.net.", "HostName": "M5 Hub"}})
             elif cmd[1:] == ["serve", "status", "--json"]:
                 out = json.dumps(served["config"])
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
-        def install(https_port=10000, dry=True, out=None):
+        def answers(port):
+            return launchd["answers"].pop(0) if launchd["answers"] else True
+
+        def install(https_port=10000, dry=True, out=None, wait=LISTENER_RESTART_WAIT):
             return install_listener(self.vault, 8765, https_port, dry_run=dry, out=out or io.StringIO(), home=home,
-                                    run=fake_run, tailscale=ts, now=NOW)
+                                    run=fake_run, tailscale=ts, now=NOW, probe=answers, sleep=lambda s: None, wait=wait)
         buf = io.StringIO()
         plan = install(out=buf)
         text = buf.getvalue()
@@ -3935,13 +3985,24 @@ class TrainingPullTests(unittest.TestCase):
                                     "m5-hub.tail1234.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}}}
         calls.clear()  # already ours (installed before): installs again; every command is faked
         install(dry=False)
-        self.assertEqual(calls[2:], [plan["bootout"], plan["bootstrap"], plan["serve"]])
+        self.assertEqual(calls[2:], [plan["bootout"], plan["print"], plan["print"], plan["bootstrap"], plan["bootstrap"],
+                                     plan["serve"]])
         self.assertEqual(read_json(self.vault.p(HUB_DIR, HTTP_FILE)),
                          {"schema": HTTP_SCHEMA, "v": 1, "url": "https://m5-hub.tail1234.ts.net:10000", "port": 8765,
                           "httpsPort": 10000, "updatedAt": NOW})
         self.assertEqual(stat.S_IMODE(os.lstat(self.vault.p(HUB_DIR, HTTP_FILE)).st_mode), 0o600)
         self.assertEqual(plistlib.loads(read_bytes(plan["plist_path"])), plan["plist"])
         self.assertTrue(is_file(self.vault.p("bin", "training-pull.py")))
+        # A listener that never comes up fails loudly: no tailscale serve, no hub/http.json written.
+        os.unlink(self.vault.p(HUB_DIR, HTTP_FILE))
+        for stuck in ({"bootstrap": [5] * 3}, {"answers": [False] * 3}):
+            launchd.update(stuck)
+            calls.clear()
+            with self.assertRaises(PullError):
+                install(dry=False, wait=0)
+            self.assertNotIn(plan["serve"], calls)
+            launchd.update({"bootstrap": [], "answers": []})
+        self.assertFalse(os.path.lexists(self.vault.p(HUB_DIR, HTTP_FILE)))
         calls.clear()
         buf = io.StringIO()
         uninstall_listener(self.vault, dry_run=True, out=buf, home=home, run=fake_run, tailscale=ts)
