@@ -58,7 +58,7 @@ public struct TrainingReportGroup: Codable, Equatable, Sendable {
         }
         if TrainingClipHealth.isNoisy(record) { noisy = (noisy ?? 0) + 1 }
         if TrainingClipHealth.isIncomplete(record) { incomplete = (incomplete ?? 0) + 1 }
-        if item.gapSeconds != nil { gaps = (gaps ?? 0) + 1 }
+        if item.gapSeconds != nil || TrainingClipHealth.measuredLoss(record) != nil { gaps = (gaps ?? 0) + 1 }
         if let microphone = item.microphone { microphones = (microphones ?? [:]).merging([microphone: 1], uniquingKeysWith: +) }
         if attribution.outcome == .unchanged, attribution.inferred { keptProbableMisses = (keptProbableMisses ?? 0) + 1 }
         for (engine, rate) in attribution.referenceErrorRates {
@@ -103,8 +103,17 @@ public enum TrainingClipHealth {
         return floor > noisyFloorDBFS
     }
 
+    /// Captured short: chunks lost, or the capture said it was incomplete for a reason other than
+    /// an interruption it measured (that counts as audio lost mid-clip instead).
     public static func isIncomplete(_ record: TrainingDictationRecord) -> Bool {
-        record.captureComplete == false || (record.droppedChunks ?? 0) > 0
+        (record.captureComplete == false && measuredLoss(record) == nil) || (record.droppedChunks ?? 0) > 0
+    }
+
+    /// The audio the capture itself measured as lost to an interruption (`zeroSeconds` +
+    /// `missingSeconds`), when at least `gapSeconds`; nil otherwise or when it didn't measure.
+    public static func measuredLoss(_ record: TrainingDictationRecord) -> Double? {
+        let lost = max(0, record.zeroSeconds ?? 0) + max(0, record.missingSeconds ?? 0)
+        return lost >= gapSeconds ? lost : nil
     }
 
     /// One line for a notification: "7 dictations · 4 fell back (set aside …) · 4 undone or
@@ -422,7 +431,7 @@ public enum TrainingReportBuilder {
                 if let kept = group.keptProbableMisses, kept > 0 { parts.append("\(kept) kept as typed but probably misheard") }
                 if let noisy = group.noisy, noisy > 0 { parts.append("\(noisy) noisy (noise floor above \(Int(TrainingClipHealth.noisyFloorDBFS)) dBFS)") }
                 if let incomplete = group.incomplete, incomplete > 0 { parts.append("\(incomplete) captured short (dropped chunks or incomplete)") }
-                if let gaps = group.gaps, gaps > 0 { parts.append("\(gaps) with audio lost mid-clip (digital silence inside the clip, whatever the chunk count says)") }
+                if let gaps = group.gaps, gaps > 0 { parts.append("\(gaps) with audio lost mid-clip (digital silence inside the clip, or time the capture never recorded, whatever the chunk count says)") }
                 if let microphones = group.microphones, !microphones.isEmpty {
                     let names = microphones.sorted { $0.key < $1.key }.map { "\($0.key == "bluetooth" ? "Bluetooth headset" : "built-in") ×\($0.value)" }
                     parts.append("microphone by its sound: \(names.joined(separator: ", "))")
@@ -507,12 +516,13 @@ public enum TrainingReportBuilder {
         if !report.trend.isEmpty {
             lines.append("## Trend")
             lines.append("")
-            lines.append("| Day (UTC) | Keyboard dictations | Keyboard error rate | Mac dictations | Mac probably misheard | Autocorrections | Undone |")
-            lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+            lines.append("| Day (UTC) | Keyboard dictations | Keyboard error rate | Warm Session dictations | Warm Session error rate | Mac dictations | Mac probably misheard | Autocorrections | Undone |")
+            lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
             for point in report.trend.suffix(28) {
                 let keyboard = point.sources[TrainingSource.iosKeyboard.rawValue] ?? TrainingReportGroup()
+                let warm = point.sources[TrainingSource.iosWarmSession.rawValue] ?? TrainingReportGroup()
                 let mac = point.sources[TrainingSource.macPushToTalk.rawValue] ?? TrainingReportGroup()
-                lines.append("| \(point.day) | \(keyboard.dictations) | \(percent(keyboard.errorRate)) | \(mac.dictations) | \(mac.probableMisses) | \(point.typing.corrections["autocorrect", default: 0]) | \(point.typing.corrections["autocorrect_undo", default: 0]) |")
+                lines.append("| \(point.day) | \(keyboard.dictations) | \(percent(keyboard.errorRate)) | \(warm.dictations) | \(percent(warm.errorRate)) | \(mac.dictations) | \(mac.probableMisses) | \(point.typing.corrections["autocorrect", default: 0]) | \(point.typing.corrections["autocorrect_undo", default: 0]) |")
             }
             lines.append("")
         }

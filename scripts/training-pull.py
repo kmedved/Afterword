@@ -1107,6 +1107,19 @@ def local_time(ts, now):
     return clock_part if t.date() == datetime.datetime.fromtimestamp(now).date() else t.strftime("%b %-d, ") + clock_part
 
 
+def lost_audio(vault, dev, o):
+    """(seconds of exact zeros inside the clip, seconds never recorded) when either is at least GAP_SECONDS, else
+    None. The zeros are the longer of the hub's own scan of the audio and what the capture measured (`zeroSeconds`);
+    the time never recorded only the capture can know (`missingSeconds`)."""
+    path = audio_path(vault, dev, o)
+    silent = max((internal_silence(path) if path else None) or 0.0,
+                 o["zeroSeconds"] if is_num(o.get("zeroSeconds")) else 0.0)
+    missing = o["missingSeconds"] if is_num(o.get("missingSeconds")) else 0.0
+    silent = silent if silent >= GAP_SECONDS else 0.0
+    missing = missing if missing >= GAP_SECONDS else 0.0
+    return (silent, missing) if silent or missing else None
+
+
 def count_by(values):
     out = {}
     for v in values:
@@ -1132,10 +1145,9 @@ def find_alerts(vault, now, notified_up_to):
                 hits = [o for o, _ in items if fallback_reason(o)]
             elif kind == "gap":
                 for o, _ in items:
-                    path = audio_path(vault, dev, o)
-                    gap = internal_silence(path) if path else None
-                    if gap:
-                        gaps[o["id"]] = gap
+                    lost = lost_audio(vault, dev, o)
+                    if lost:
+                        gaps[o["id"]] = lost
                 hits = [o for o, _ in items if o["id"] in gaps]
             else:
                 hits = [o for o, oc in items if (oc or {}).get("outcome") in ("undone", "redictated")]
@@ -1159,10 +1171,13 @@ def find_alerts(vault, now, notified_up_to):
                            f"({top}).")
             elif kind == "gap":
                 reasons = {}
-                longest = max(gaps[o["id"]] for o in covered)
+                silent = max(gaps[o["id"]][0] for o in covered)
+                missing = max(gaps[o["id"]][1] for o in covered)
                 dropped = sum(1 for o in covered if is_int(o.get("droppedChunks")) and o["droppedChunks"] > 0)
-                message = (f"{name}: {len(covered)} of {total} dictations since {since} lost audio mid-clip (up to "
-                           f"{longest:.1f} s of digital silence inside; {dropped} reported dropped chunks; {used}).")
+                lost = [f"up to {silent:.1f} s of digital silence inside"] if silent else []
+                lost += [f"up to {missing:.1f} s never recorded"] if missing else []
+                message = (f"{name}: {len(covered)} of {total} dictations since {since} lost audio mid-clip "
+                           f"({'; '.join(lost)}; {dropped} reported dropped chunks; {used}).")
             else:
                 reasons = {}
                 message = f"{name}: {len(covered)} of {total} dictations since {since} were undone or re-dictated ({used})."
@@ -3037,8 +3052,15 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(len(self.notified), 2)
         self.assertIn("3 of 3 dictations since", self.notified[1])
         self.assertIn("were undone or re-dictated", self.notified[1])
+        # Audio the capture measured as lost (an interruption) alerts even with nothing dropped.
+        self.dictation(8, NOW - 30, extra={"zeroSeconds": 1.7, "missingSeconds": 2.1, "droppedChunks": 0})
+        self.pull()
+        self.assertEqual(len(self.notified), 3)
+        self.assertIn("1 of 1 dictations since", self.notified[2])
+        self.assertIn("up to 1.7 s of digital silence inside; up to 2.1 s never recorded; 0 reported dropped",
+                      self.notified[2])
         log = read_bytes(self.vault.p(ALERTS))
-        self.assertEqual([o["kind"] for _, o, _ in jsonl(log)], ["fallback", "rejected"])
+        self.assertEqual([o["kind"] for _, o, _ in jsonl(log)], ["fallback", "rejected", "gap"])
         self.assertNotIn(b"secret", log)
         self.assertEqual(check_alerts(self.vault, now=NOW, dry_run=True), [])
 

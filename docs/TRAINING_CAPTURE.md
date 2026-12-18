@@ -181,6 +181,11 @@ in, and the Studio drops every record from an older generation once it sees a ne
 `delivery`: `typed` (went into the field) on the iPhone, `accessibility` or `paste` on the Mac.
 `insertedText` is what actually went into the field after contextual spacing and casing.
 `audioFile` is null when no audio was kept.
+`zeroSeconds` and `missingSeconds` (absent when the capture didn't measure them) are the audio the
+capture lost to an interruption, such as another app taking the audio session: seconds of exact-zero
+samples written inside the clip (runs of 100 ms or more), and seconds of capture time that never
+reached the file (estimated from the clock against the audio written). Either one at 0.1 s or more
+makes `captureComplete` false.
 
 #### `outcomes.jsonl`
 
@@ -676,11 +681,12 @@ its proposals.
 
    Proposal kinds:
    - dictionary replacements (`DictationReplacement`), applied through `DictationVocabulary`;
-   - dictionary terms, applied through `SoundAlikeSpelling`;
+   - dictionary terms, applied through `SoundAlikeSpelling` (only capitalized words of letters,
+     the ones it applies in prose; anything else stays a replacement);
    - cleanup filler rules;
    - "leave this cleanup engine's text as formatted" (its rules or prompt over-edit);
    - typing "stop correcting X to Y" (decoder allowlist);
-   - engine comparisons per source.
+   - engine comparisons per source (only engines other than the one that ran).
 
    A ⚠ marks a replacement made only of ordinary words. **Nothing is applied**: try a proposal in
    Settings (dictionary, cleanup) or code (typing), then watch the next reports.
@@ -723,7 +729,9 @@ for it. The process below needs no labelling from him.
     "short of memory"…), so an install that wipes Nano's compiled cache is caught too;
   - **rejected**: 3 or more within an hour undone or re-dictated;
   - **gap**: a clip with 100 ms or more of exact-zero samples inside it (a live microphone never
-    gives that: the mic was suspended upstream), whatever `droppedChunks` and `captureComplete` say.
+    gives that: the mic was suspended upstream), whatever `droppedChunks` and `captureComplete` say,
+    or one whose capture measured audio lost to an interruption (`zeroSeconds`, `missingSeconds`;
+    only the capture can know about time that never reached the file).
 
   At most one alert per device and kind per 6 hours of captures; a phone catching up with
   several bursts at once gets one alert covering them all. Each goes to `alerts.jsonl` (counts,

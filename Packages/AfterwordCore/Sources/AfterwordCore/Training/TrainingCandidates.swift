@@ -209,7 +209,10 @@ public enum TrainingCandidates {
                           heard != TrainingText.words(meant) else { continue }
                     note(Draft(kind: .replacement, from: heard.joined(separator: " "), to: meant), item.ref)
                     let meantTokens = meant.split(separator: " ").map(String.init)
-                    if meantTokens.count == 1, TrainingAttributor.isTerm(meant, isCommonWord: isCommonWord) {
+                    // Only a term the dictionary would apply in prose (a capitalized word of letters,
+                    // as `SoundAlikeSpelling` takes it); others stay a replacement, which always applies.
+                    if meantTokens.count == 1, TrainingAttributor.isTerm(meant, isCommonWord: isCommonWord),
+                       meant.count >= 3, meant.allSatisfy(\.isLetter), meant.first?.isUppercase == true {
                         note(Draft(kind: .dictionaryTerm, from: nil, to: meant), item.ref)
                     }
                 case .cleanupUnderEdit:
@@ -224,7 +227,9 @@ public enum TrainingCandidates {
                     continue
                 }
             }
-            for entry in item.references?.texts ?? [] where item.expected != nil {
+            // Another engine than the one that ran: the same engine re-run on the Studio is no proposal.
+            let ran = item.record.actualEngine.map(TrainingAttributor.engineKey)
+            for entry in item.references?.texts ?? [] where item.expected != nil && TrainingAttributor.engineKey(entry.engine) != ran {
                 note(Draft(kind: .engine, from: entry.engine, to: nil, source: item.record.source.rawValue), item.ref, quotes: false)
             }
         }
