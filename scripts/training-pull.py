@@ -98,6 +98,19 @@ DIAGNOSTICS_DIR = "diagnostics"
 DIAGNOSTICS_FILES = ("keyboard.log", "keyboard.prev.log", "afterword.log", "afterword.prev.log", "last-dictation.json")
 DIAGNOSTICS_MAX_FILE = 8 << 20
 DIAGNOSTICS_KEEP = 7 * DAY
+# Clip-health alerts (DEC-51): raised after every pull and handoff from what each dictation's own record says (the
+# chosen engine didn't take it; it was undone or re-dictated), posted as a Mac notification, logged in alerts.jsonl.
+ALERTS, ALERTS_LOCK = "alerts.jsonl", ".alerts.lock"
+ALERT_LOOKBACK = 2 * DAY  # a phone that was away hands its clips in late; they still count
+ALERT_WINDOW = 3600.0
+ALERT_COOLDOWN = 6 * 3600.0  # at most one alert per device and kind per 6 hours of captures
+ALERT_MIN = {"fallback": 2, "rejected": 3, "gap": 1}  # dictations within ALERT_WINDOW that raise each kind
+GAP_SECONDS = 0.1  # exact-zero samples inside a clip this long are lost audio (TrainingClipHealth.gapSeconds)
+NOISY_FLOOR_DBFS = -50.0  # TrainingClipHealth.noisyFloorDBFS
+LISTEN_SCHEMA, LISTEN_SUFFIX = "afterword.training.listen", "listen.json"
+NOTIFY_TITLE = "Afterword Training"
+ENGINE_NAMES = {"apple-speech": "Apple Speech", "cohere-nano": "Cohere Nano", "cohere2B": "Cohere 2.0 (2B)",
+                "cohere-2b": "Cohere 2.0 (2B)", "parakeet": "Parakeet", "none": "no engine"}
 
 
 class PullError(Exception):
@@ -585,6 +598,11 @@ def pull(vault, dev, device_arg, now=None, clock=time.time):
         finally:
             rec["durationSec"] = round(clock() - started, 3)
             append_lines(vault.p("pulls.jsonl"), [dump_line(rec)])
+    # Every ingest (and every hourly run, which also covers the hub's own captures) checks for trouble at once.
+    try:
+        check_alerts(vault, now=refresh())
+    except Exception as e:  # an alert must never fail a pull
+        print(f"[alerts] {type(e).__name__}: {e}", file=sys.stderr)
     return rec
 
 
@@ -833,6 +851,8 @@ def sweep_locked(vault, now):
     sweep_diagnostics(vault, now)
     filter_jsonl(vault.p("pulls.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     filter_jsonl(vault.p("nightly.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
+    with flocked(vault.p(ALERTS_LOCK)):  # never between an alert's read and its append
+        sweep_alerts(vault.p(ALERTS), lambda o: floors.get(o.get("deviceID"), vault_floor))
     sweep_reports(vault, now, vault_floor)
 
     fixtures_path = vault.p("fixtures", "fixtures.json")
@@ -922,6 +942,27 @@ def report_live(m, now, floor, live):
                     in live for r in m["sources"]))
 
 
+ALERT_WATERMARK = ("deviceID", "kind", "upTo", "notified", "at")
+
+
+def sweep_alerts(path, floor_of):
+    """Each alert goes with the captures it covers (`floor_of(alert)`, its device's floor): all of it once its newest
+    one has expired; once its first has, all but its watermark (device, kind, the newest capture covered, whether it
+    was notified), which the alert check needs so it never counts the captures still kept again."""
+    if not is_file(path):
+        return
+    lines = jsonl(read_bytes(path))
+    kept = []
+    for raw, o, term in lines:
+        if not (term and o and is_num(o.get("upTo"))) or o["upTo"] <= floor_of(o):
+            continue
+        if not (is_num(o.get("firstCapturedAt")) and o["firstCapturedAt"] > floor_of(o)) and set(o) - set(ALERT_WATERMARK):
+            raw = dump_line({k: o[k] for k in ALERT_WATERMARK if k in o})
+        kept.append(raw)
+    if kept != [raw for raw, _, _ in lines]:
+        rewrite_lines(path, kept)
+
+
 def filter_jsonl(path, keep):
     if not is_file(path):
         return
@@ -998,12 +1039,295 @@ def nightly(vault, devices, group, app=None, weekly=None, retranscribe=True, max
                         rec[key] = result[key]
                 rec["reports"] = [os.path.basename(r) for r in result.get("reports") or [] if isinstance(r, str)]
                 rec["notes"] = [n for n in result.get("notes") or [] if isinstance(n, str)]
+                summary = result.get("summary")
+                if isinstance(summary, str) and summary:  # counts and the captures' own reasons, never words
+                    rec["summary"] = summary
+                    rec["notified"] = bool(NOTIFIER(f"{NOTIFY_TITLE}, last 24 hours", summary))
         except (OSError, subprocess.SubprocessError) as e:
             rec["error"] = f"{type(e).__name__}: {e}"
     rec["durationSec"] = round(clock() - started, 3) if now is None else 0.0
     if is_dir(vault.root):
         append_lines(vault.p("nightly.jsonl"), [dump_line(rec)])
     return rec
+
+
+# ---------------------------------------------------------------------------------------------- clip-health alerts
+
+def osascript_notify(title, message):
+    """A Mac notification from the logged-in session (the agents and the listener run there). True if posted."""
+    try:
+        p = subprocess.run(["/usr/bin/osascript", "-e", "on run argv", "-e",
+                            "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run",
+                            title, message], capture_output=True, timeout=15)
+        return p.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+NOTIFIER = osascript_notify
+
+
+def fallback_reason(o):
+    r = o.get("fallbackReason")
+    return r.strip() if isinstance(r, str) and r.strip() else None
+
+
+def internal_silence(path):
+    """Seconds of the longest run of exact-zero samples inside a 16-bit PCM WAV (not at its start or end), when at
+    least GAP_SECONDS: audio lost mid-capture whatever the chunk count says. None otherwise."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(64 << 20)
+    except OSError:
+        return None
+    if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return None
+    off, rate, channels, bits = 12, 0, 0, 0
+    while off + 8 <= len(data):
+        cid, size = data[off:off + 4], struct.unpack("<I", data[off + 4:off + 8])[0]
+        body = off + 8
+        if cid == b"fmt " and body + 16 <= len(data):
+            fmt, channels, rate = struct.unpack("<HHI", data[body:body + 8])
+            bits = struct.unpack("<H", data[body + 14:body + 16])[0]
+            if fmt != 1:
+                return None
+        elif cid == b"data":
+            if not (rate and channels and bits == 16):
+                return None
+            pcm, frame = data[body:min(body + size, len(data))], 2 * channels
+            pcm = pcm[:len(pcm) - len(pcm) % frame]
+            need = max(1, int(GAP_SECONDS * rate))
+            longest = 0
+            for m in re.finditer(rb"\x00+", pcm):
+                start, end = m.start(), m.end()
+                start += (-start) % frame  # the whole frames inside the run of zero bytes
+                end -= end % frame
+                if end - start >= need * frame and start > 0 and end < len(pcm):
+                    longest = max(longest, (end - start) // frame)
+            return longest / rate if longest >= need else None
+        off = body + size + (size & 1)
+    return None
+
+
+def audio_path(vault, dev, o):
+    path = vault.p("devices", dev, utc_day(o["capturedAt"]), "audio", f"{o['id']}.wav")
+    return path if o.get("audioFile") == f"audio/{o['id']}.wav" and is_file(path) else None
+
+
+def engine_name(e):
+    return ENGINE_NAMES.get(e, e) if isinstance(e, str) and e else "?"
+
+
+def bursts(times, need, window=ALERT_WINDOW):
+    """In sorted capture times: (first index, last index) of the oldest and of the newest `need` within `window`
+    seconds of each other, the oldest widened back over every earlier one less than `window` before the next (the
+    whole run of trouble). None if there is none. A phone catching up can bring several at once; one alert covers
+    them all."""
+    found = [j for j in range(need - 1, len(times)) if times[j] - times[j - need + 1] <= window]
+    if not found:
+        return None
+    i = found[0] - need + 1
+    while i > 0 and times[i] - times[i - 1] <= window:
+        i -= 1
+    return i, found[-1]
+
+
+def local_time(ts, now):
+    t = datetime.datetime.fromtimestamp(ts)
+    clock_part = t.strftime("%-I:%M %p")
+    return clock_part if t.date() == datetime.datetime.fromtimestamp(now).date() else t.strftime("%b %-d, ") + clock_part
+
+
+def lost_audio(vault, dev, o):
+    """(seconds of exact zeros inside the clip, seconds never recorded) when either is at least GAP_SECONDS, else
+    None. The zeros are the longer of the hub's own scan of the audio and what the capture measured (`zeroSeconds`);
+    the time never recorded only the capture can know (`missingSeconds`)."""
+    path = audio_path(vault, dev, o)
+    silent = max((internal_silence(path) if path else None) or 0.0,
+                 o["zeroSeconds"] if is_num(o.get("zeroSeconds")) else 0.0)
+    missing = o["missingSeconds"] if is_num(o.get("missingSeconds")) else 0.0
+    silent = silent if silent >= GAP_SECONDS else 0.0
+    missing = missing if missing >= GAP_SECONDS else 0.0
+    return (silent, missing) if silent or missing else None
+
+
+def count_by(values):
+    out = {}
+    for v in values:
+        out[v] = out.get(v, 0) + 1
+    return out
+
+
+def find_alerts(vault, now, notified_up_to):
+    """The alerts the vault's last ALERT_LOOKBACK of dictations raise now. `notified_up_to[(deviceID, kind)]` is the
+    newest capture the last notified alert of that kind covered: anything up to it is never counted again, and a new
+    alert needs a burst at least ALERT_COOLDOWN of captures later."""
+    by_dev = {}
+    for dev, o, outcome in kept_dictations(vault, now):
+        if now - ALERT_LOOKBACK < o["capturedAt"] <= now:
+            by_dev.setdefault(dev, []).append((o, outcome))
+    alerts = []
+    for dev, items in sorted(by_dev.items()):
+        items.sort(key=lambda t: t[0]["capturedAt"])
+        name = (read_json(vault.p("devices", dev, "device.json")) or {}).get("name") or "A device"
+        for kind, need in ALERT_MIN.items():
+            gaps = {}
+            if kind == "fallback":
+                hits = [o for o, _ in items if fallback_reason(o)]
+            elif kind == "gap":
+                for o, _ in items:
+                    lost = lost_audio(vault, dev, o)
+                    if lost:
+                        gaps[o["id"]] = lost
+                hits = [o for o, _ in items if o["id"] in gaps]
+            else:
+                hits = [o for o, oc in items if (oc or {}).get("outcome") in ("undone", "redictated")]
+            up_to = notified_up_to.get((dev, kind))
+            hits = [o for o in hits if up_to is None or o["capturedAt"] > up_to]
+            burst = bursts([o["capturedAt"] for o in hits], need)
+            if burst is None or (up_to is not None and hits[burst[1]]["capturedAt"] - up_to < ALERT_COOLDOWN):
+                continue
+            # Every hit since the burst began (any after it too, so none is counted again by a later alert), out of
+            # every dictation since then: one lost clip reads against the ones that came through.
+            covered = hits[burst[0]:]
+            first, last = covered[0]["capturedAt"], covered[-1]["capturedAt"]
+            count = len(covered)
+            total = sum(1 for o, _ in items if o["capturedAt"] >= first)
+            engines = count_by(engine_name(o.get("actualEngine")) for o in covered)
+            selected = count_by(o.get("selectedEngine") for o in covered if isinstance(o.get("selectedEngine"), str))
+            used = ", ".join(e for e, _ in sorted(engines.items(), key=lambda kv: (-kv[1], kv[0])))
+            since = local_time(first, now)
+            if kind == "fallback":
+                reasons = count_by(fallback_reason(o) for o in covered)
+                chosen = max(selected, key=selected.get) if selected else "the chosen engine"
+                top = max(reasons, key=reasons.get)
+                message = (f"{name}: {count} of {total} dictations since {since} ran on {used}, not {chosen} "
+                           f"({top}).")
+            elif kind == "gap":
+                reasons = {}
+                silent = max(gaps[o["id"]][0] for o in covered)
+                missing = max(gaps[o["id"]][1] for o in covered)
+                dropped = sum(1 for o in covered if is_int(o.get("droppedChunks")) and o["droppedChunks"] > 0)
+                lost = [f"up to {silent:.1f} s of digital silence inside"] if silent else []
+                lost += [f"up to {missing:.1f} s never recorded"] if missing else []
+                message = (f"{name}: {count} of {total} dictations since {since} lost audio mid-clip "
+                           f"({'; '.join(lost)}; {dropped} reported dropped chunks; {used}).")
+            else:
+                reasons = {}
+                message = f"{name}: {count} of {total} dictations since {since} were undone or re-dictated ({used})."
+            alerts.append({"deviceID": dev, "device": name, "kind": kind, "count": count, "of": total,
+                           "firstCapturedAt": first, "upTo": last, "engines": engines,
+                           "selected": selected, "reasons": reasons, "message": message})
+    return alerts
+
+
+def check_alerts(vault, now=None, dry_run=False):
+    """Raises clip-health alerts now: a Mac notification and a line in alerts.jsonl each (counts and the captures' own
+    reasons, never what was said). Runs after every pull and handoff; `dry_run` only returns them."""
+    now = time.time() if now is None else now
+    if not is_dir(vault.p("devices")):
+        return []
+
+    def run():
+        notified = {}
+        for _, o, term in jsonl(read_bytes(vault.p(ALERTS))):
+            if term and o and o.get("notified") and is_num(o.get("upTo")):
+                key = (o.get("deviceID"), o.get("kind"))
+                notified[key] = max(notified.get(key, -math.inf), o["upTo"])
+        alerts = find_alerts(vault, now, notified)
+        if dry_run:
+            return alerts
+        for alert in alerts:
+            alert["notified"] = bool(NOTIFIER(NOTIFY_TITLE, alert["message"]))
+            append_lines(vault.p(ALERTS), [dump_line(dict(alert, at=now))])
+        return alerts
+
+    if dry_run:
+        return run()
+    with flocked(vault.p(ALERTS_LOCK)):
+        return run()
+
+
+def listen_queue(vault, days=2.0, now=None):
+    """Flagged clips no listener has heard yet, newest first, for an audio-capable agent to hear blind: where the
+    audio is and why it was flagged, never what any engine wrote, what was edited or what the owner remembers."""
+    now = time.time() if now is None else now
+    out = []
+    for dev, o, outcome in kept_dictations(vault, now):
+        if o["capturedAt"] <= now - days * DAY:
+            continue
+        path = audio_path(vault, dev, o)
+        if not path:
+            continue
+        derived = vault.p("devices", dev, utc_day(o["capturedAt"]), "derived")
+        heard = read_json(os.path.join(derived, f"{o['id']}.{LISTEN_SUFFIX}"))
+        if heard and heard.get("generation") == o.get("generation"):
+            continue
+        flags = []
+        if fallback_reason(o):
+            flags.append("fallback")
+        if (outcome or {}).get("outcome") in ("undone", "redictated"):
+            flags.append((outcome or {}).get("outcome"))
+        gap = internal_silence(path)
+        if gap:
+            flags.append(f"gap {gap:.1f} s")
+        floor_db = (o.get("levels") or {}).get("noiseFloorDBFS")
+        if is_num(floor_db) and floor_db > NOISY_FLOOR_DBFS:
+            flags.append("noisy")
+        if o.get("captureComplete") is False or (is_int(o.get("droppedChunks")) and o["droppedChunks"] > 0):
+            flags.append("captured short")
+        attr = read_json(os.path.join(derived, f"{o['id']}.attr.json"))
+        if attr and attr.get("inferred") is True:
+            flags.append("engines disagree")
+        if not flags:
+            continue
+        dj = read_json(vault.p("devices", dev, "device.json")) or {}
+        out.append({"id": o["id"], "deviceID": dev, "device": dj.get("name") or "A device",
+                    "capturedAt": o["capturedAt"], "local": local_time(o["capturedAt"], now), "audio": path,
+                    "seconds": o.get("audioSeconds"), "sampleRate": o.get("sampleRate"), "flags": flags})
+    return out
+
+
+def listen_record(vault, rid, listener, body, now=None):
+    """Keeps what a listener heard in clip `rid` (JSON: transcript, defects, notes) as `derived/<id>.listen.json`
+    beside the dictation, so it expires and is forgotten with it. Returns the path."""
+    now = time.time() if now is None else now
+    if not is_uuid(rid):
+        raise PullError("--record needs a dictation id")
+    if not (isinstance(listener, str) and 0 < len(listener) <= 100):
+        raise PullError("--listener needs a name")
+    try:
+        heard = json.loads(body)
+    except ValueError:
+        raise PullError("the listener's JSON doesn't parse")
+    transcript, defects, notes = heard.get("transcript"), heard.get("defects", []), heard.get("notes")
+    if not (isinstance(transcript, str) and len(transcript) <= 20000):
+        raise PullError("transcript must be text")
+    if not (isinstance(defects, list) and len(defects) <= 50 and all(isinstance(d, str) and len(d) <= 500 for d in defects)):
+        raise PullError("defects must be a list of short texts")
+    if notes is not None and not (isinstance(notes, str) and len(notes) <= 2000):
+        raise PullError("notes must be text")
+    with flocked(vault.p(".lock")):
+        for dev, o, _ in kept_dictations(vault, now):
+            if o["id"] != rid:
+                continue
+            dev_dir = vault.p("devices", dev)
+            with flocked(os.path.join(dev_dir, ".lock")):
+                # The hub's own Forget takes only this lock: check again, now, that it is still kept.
+                now = max(now, time.time())
+                if not any(d == dev and k["id"] == rid and k.get("generation") == o.get("generation")
+                           for d, k, _ in kept_dictations(vault, now)):
+                    break
+                derived = ensure_dir(dev_dir, utc_day(o["capturedAt"]), "derived")
+                path = os.path.join(derived, f"{rid}.{LISTEN_SUFFIX}")
+                record = {"schema": LISTEN_SCHEMA, "v": 1, "id": rid, "capturedAt": o["capturedAt"],
+                          "generation": o["generation"], "at": now, "listener": listener, "transcript": transcript,
+                          "defects": defects}
+                if notes:
+                    record["notes"] = notes
+                atomic_write(path, json.dumps(record, sort_keys=True).encode("utf-8"))
+                return path
+    raise PullError("no kept dictation has that id (expired or forgotten?)")
 
 
 def latest_report(vault, kind="daily", now=None):
@@ -1558,6 +1882,8 @@ def delete_hub(vault, now=None):
             remove_path(vault.p("fixtures"))
         for folder in ("reports", DIAGNOSTICS_DIR, STAGING_DIR, HANDOFF_DIR, REPLAY_DIR):
             remove_path(vault.p(folder))
+        with flocked(vault.p(ALERTS_LOCK)):
+            remove_path(vault.p(ALERTS))
     return s["purgeBefore"]
 
 
@@ -2342,8 +2668,11 @@ class TrainingPullTests(unittest.TestCase):
         os.makedirs(self.train)
         self.dev = FakeDevice(self.phone)
         self.device(generation=1)
+        self.notified = []
+        globals()["NOTIFIER"] = lambda title, message: self.notified.append(message) or True
 
     def tearDown(self):
+        globals()["NOTIFIER"] = osascript_notify
         self.tmp.cleanup()
 
     # phone fixtures
@@ -2358,12 +2687,12 @@ class TrainingPullTests(unittest.TestCase):
         with open(os.path.join(d, fname), "ab") as f:
             f.write(json.dumps(obj).encode() + (b"\n" if newline else b""))
 
-    def dictation(self, n, at, gen=1, wav=b"ok", audio_file=None, newline=True):
+    def dictation(self, n, at, gen=1, wav=b"ok", audio_file=None, newline=True, extra=None):
         rid = uid(n)
         af = audio_file or (f"audio/{rid}.wav" if wav is not None else None)
         self.put("dictations.jsonl", {"schema": "afterword.training.dictation", "v": 1, "id": rid,
                                       "capturedAt": at, "generation": gen, "rawText": f"secret {n}",
-                                      "audioFile": af}, at, newline)
+                                      "audioFile": af, **(extra or {})}, at, newline)
         if wav is not None:
             os.makedirs(os.path.join(self.train, utc_day(at), "audio"), exist_ok=True)
             with open(os.path.join(self.train, utc_day(at), "audio", f"{rid}.wav"), "wb") as f:
@@ -2731,6 +3060,52 @@ class TrainingPullTests(unittest.TestCase):
                 json.dump({"schema": "afterword.training.device", "v": 1, "deviceID": dev, "generation": gen,
                            "retentionDays": 21}, f)
         return rid
+
+    def test_alerts_at_ingest_once_per_burst_and_never_the_words(self):
+        fell = {"selectedEngine": "Cohere Nano", "actualEngine": "apple-speech",
+                "fallbackReason": "set aside after the keyboard closed while loading"}
+        self.dictation(1, NOW - 7200, extra=fell)  # one alone (a model still loading) is no alert
+        self.pull()
+        self.assertEqual(self.notified, [])
+        self.dictation(2, NOW - 600, extra=fell)
+        self.dictation(3, NOW - 300, extra=fell)
+        self.pull()
+        self.assertEqual(len(self.notified), 1)
+        self.assertIn("2 of 2 dictations since", self.notified[0])
+        self.assertIn("ran on Apple Speech, not Cohere Nano (set aside after the keyboard closed while loading)",
+                      self.notified[0])
+        self.dictation(4, NOW - 60, extra=fell)  # the same trouble within 6 hours of captures: no second alert
+        self.pull()
+        self.assertEqual(len(self.notified), 1)
+        for n in (5, 6, 7):
+            at = NOW - 200 + n
+            self.dictation(n, at)
+            self.put("outcomes.jsonl", {"schema": "afterword.training.outcome", "v": 1, "id": uid(n),
+                                        "capturedAt": at, "observedAt": at + 5, "outcome": "undone"}, at)
+        self.pull()
+        self.assertEqual(len(self.notified), 2)
+        self.assertIn("3 of 4 dictations since", self.notified[1])  # dictation 4 came after the burst began
+        self.assertIn("were undone or re-dictated", self.notified[1])
+        # Audio the capture measured as lost (an interruption) alerts even with nothing dropped.
+        self.dictation(8, NOW - 30, extra={"zeroSeconds": 1.7, "missingSeconds": 2.1, "droppedChunks": 0})
+        self.pull()
+        self.assertEqual(len(self.notified), 3)
+        self.assertIn("1 of 1 dictations since", self.notified[2])
+        self.assertIn("up to 1.7 s of digital silence inside; up to 2.1 s never recorded; 0 reported dropped",
+                      self.notified[2])
+        log = read_bytes(self.vault.p(ALERTS))
+        self.assertEqual([o["kind"] for _, o, _ in jsonl(log)], ["fallback", "rejected", "gap"])
+        self.assertNotIn(b"secret", log)
+        self.assertEqual(check_alerts(self.vault, now=NOW, dry_run=True), [])
+        # Swept with what they cover: once the first capture expired only the watermark stays, and it still keeps
+        # the captures after it from alerting again; once the newest expired, nothing.
+        sweep_alerts(self.vault.p(ALERTS), lambda o: NOW - 400)
+        swept = [o for _, o, _ in jsonl(read_bytes(self.vault.p(ALERTS)))]
+        self.assertEqual([sorted(o) for o in swept][0], sorted(ALERT_WATERMARK))
+        self.assertEqual(len(swept), 3)
+        self.assertEqual(check_alerts(self.vault, now=NOW, dry_run=True), [])
+        sweep_alerts(self.vault.p(ALERTS), lambda o: NOW - 250)
+        self.assertEqual([o["kind"] for _, o, _ in jsonl(read_bytes(self.vault.p(ALERTS)))], ["rejected", "gap"])
 
     def test_promote_keeps_text_only_under_the_cap(self):
         self.settings(fixtureCap=2)
@@ -3617,6 +3992,15 @@ def main(argv=None):
     w.add_argument("--no-weekly", dest="weekly", action="store_false", help="no weekly report (default: Sundays)")
     n.add_argument("--no-retranscribe", action="store_true", help="analyse with the transcripts already made")
     n.add_argument("--max-clips", type=int, help="most clips to re-transcribe this run (newest first)")
+    ck = sub.add_parser("check", parents=[common],
+                        help="raise clip-health alerts now (also runs after every pull and handoff)")
+    ck.add_argument("--now", type=float, help="as if at this Unix time (replay a past day)")
+    ck.add_argument("--dry-run", action="store_true", help="print the alerts; notify and record nothing")
+    ls = sub.add_parser("listen", parents=[common],
+                        help="list flagged clips for a blind listener (paths and flags only), or keep what it heard")
+    ls.add_argument("--days", type=float, default=2.0, help="clips captured in the last N days (default 2)")
+    ls.add_argument("--record", metavar="ID", help="keep what a listener heard in this clip (JSON on stdin)")
+    ls.add_argument("--listener", help="who listened (a model name), with --record")
     r = sub.add_parser("report", parents=[common], help="print the newest daily (or weekly) report")
     r.add_argument("--weekly", action="store_true", help="the weekly report")
     c = sub.add_parser("cases", parents=[common], help="list dictations that can become test cases")
@@ -3697,6 +4081,20 @@ def main(argv=None):
                       retranscribe=not args.no_retranscribe, max_clips=args.max_clips)
         print(json.dumps(rec, sort_keys=True), flush=True)
         return 0 if rec["ok"] and all(p["ok"] for p in rec["pulls"]) else 1
+    if args.cmd == "check":
+        for alert in check_alerts(vault, now=args.now, dry_run=args.dry_run):
+            print(json.dumps(alert, sort_keys=True), flush=True)
+        return 0
+    if args.cmd == "listen":
+        if args.record:
+            try:
+                print(listen_record(vault, args.record, args.listener, sys.stdin.read(1 << 20)))
+            except PullError as e:
+                raise SystemExit(str(e))
+            return 0
+        for clip in listen_queue(vault, args.days):
+            print(json.dumps(clip, sort_keys=True), flush=True)
+        return 0
     if args.cmd == "report":
         path = latest_report(vault, "weekly" if args.weekly else "daily")
         if not path:

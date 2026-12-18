@@ -153,6 +153,12 @@ public struct TrainingDictationRecord: Codable, Equatable, Sendable {
     public var chunks: Int?
     public var droppedChunks: Int?
     public var captureComplete: Bool?
+    /// Audio lost while the microphone was interrupted, measured by the capture itself (nil when
+    /// it didn't measure): seconds of exact-zero samples written inside the clip (runs of 100 ms
+    /// or more), and seconds of capture time that never reached the file (estimated from the
+    /// clock against the audio written). Either above zero makes `captureComplete` false.
+    public var zeroSeconds: Double?
+    public var missingSeconds: Double?
     public var levels: TrainingAudioLevels?
     public var rawText: String
     public var formattedText: String?

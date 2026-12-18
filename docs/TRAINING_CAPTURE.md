@@ -181,6 +181,11 @@ in, and the Studio drops every record from an older generation once it sees a ne
 `delivery`: `typed` (went into the field) on the iPhone, `accessibility` or `paste` on the Mac.
 `insertedText` is what actually went into the field after contextual spacing and casing.
 `audioFile` is null when no audio was kept.
+`zeroSeconds` and `missingSeconds` (absent when the capture didn't measure them) are the audio the
+capture lost to an interruption, such as another app taking the audio session: seconds of exact-zero
+samples written inside the clip (runs of 100 ms or more), and seconds of capture time that never
+reached the file (estimated from the clock against the audio written). Either one at 0.1 s or more
+makes `captureComplete` false.
 
 #### `outcomes.jsonl`
 
@@ -652,30 +657,36 @@ its proposals.
      - **cleanup over-edit**: cleanup removed words the user put back;
      - **cleanup under-edit**: the user deleted hesitations (um, uh…) or a stutter;
      - **reworded**: the user changed what they said. It is listed but excluded from error rates.
-   - **unchanged**: no mistakes (counts toward the reviewed words).
-   - **undone / re-dictated / unknown** (every Mac dictation): no edit to go by. Only the Studio
-     engines *independent* of the one that made the text count; Cohere 2B doesn't check Cohere 2B.
-     It is reported separately as **probably misheard**, never mixed into the error rates, when:
+   - **unchanged / undone / re-dictated / unknown** (every Mac dictation): no edit to go by.
+     Kept as typed is not proof it was right: on the street the owner sends what came out. Only
+     the Studio engines *independent* of the one that made the text count; Cohere 2B doesn't
+     check Cohere 2B. It is **probably misheard** when:
      - with two or more, they agree with each other (within 15 %) and miss what went in by 20 % or more;
+     - with two or more, they all heard a short span (up to four words, with the same
+       neighbours) the same way and the engine used heard it differently ("Passing, does this"
+       where both heard "Testing, does this"); a hesitation one writes and another drops never counts;
      - with only one (a Mac dictation made by Cohere 2B has only Parakeet), it misses what went in by a third or more.
 
      Its evidence says which (`references-agree` or `reference:<engine>`). Probable misses never
-     feed proposals.
+     feed proposals. A dictation kept as typed that is probably misheard counts its misheard
+     words in the error rate and is no longer a "must not change" case or the yardstick for
+     engine comparisons (it used to be both, so the engine that ran could never lose).
 4. **Propose** fixes from the window's misses and typing, each scored **fixes N / breaks M**: the
    number of cases it moves closer to, and further from, what was wanted, on
    - your edits (what you changed them to),
-   - the dictations you kept as typed (must not change),
+   - the dictations you kept as typed (must not change, unless probably misheard),
    - the approved test cases,
    - the G2 bench's 40 reference sentences (`scripts/dictation-g2-corpus.tsv`; must not change),
    - and, for typing, the autocorrections you undid against the ones you kept.
 
    Proposal kinds:
    - dictionary replacements (`DictationReplacement`), applied through `DictationVocabulary`;
-   - dictionary terms, applied through `SoundAlikeSpelling`;
+   - dictionary terms, applied through `SoundAlikeSpelling` (only capitalized words of letters,
+     the ones it applies in prose; anything else stays a replacement);
    - cleanup filler rules;
    - "leave this cleanup engine's text as formatted" (its rules or prompt over-edit);
    - typing "stop correcting X to Y" (decoder allowlist);
-   - engine comparisons per source.
+   - engine comparisons per source (only engines other than the one that ran).
 
    A ⚠ marks a replacement made only of ordinary words. **Nothing is applied**: try a proposal in
    Settings (dictionary, cleanup) or code (typing), then watch the next reports.
@@ -700,3 +711,64 @@ lock. Every change to the test cases, from the Mac or the pull tool, holds `.fix
 removal or a lower cap is never undone by a promotion running at the same moment.
 
 A run whose report can't be written exits non-zero, and `nightly.jsonl` records it as a failure.
+
+## Clip health, alerts and blind listening (DEC-51)
+
+The owner learned the Duo keyboard was transcribing badly only by noticing it: four street
+dictations had run on Apple Speech because Cohere Nano was set aside, and the reports had no line
+for it. The process below needs no labelling from him.
+
+**Runs by itself:**
+
+- **At every ingest** (each `devicectl` pull, Mac SSH handoff and tailnet upload, and every hourly
+  run, which also covers the hub's own captures), `training-pull.py` checks the last 48 hours of
+  captures per device and posts a Mac notification (`osascript`, so it shows as Script Editor's;
+  allow it in System Settings › Notifications the first time) for:
+  - **fallback**: 2 or more dictations within an hour that the chosen engine didn't take
+    (`fallbackReason` set: "set aside after the keyboard closed while loading", "still loading",
+    "short of memory"…), so an install that wipes Nano's compiled cache is caught too;
+  - **rejected**: 3 or more within an hour undone or re-dictated;
+  - **gap**: a clip with 100 ms or more of exact-zero samples inside it (a live microphone never
+    gives that: the mic was suspended upstream), whatever `droppedChunks` and `captureComplete` say,
+    or one whose capture measured audio lost to an interruption (`zeroSeconds`, `missingSeconds`;
+    only the capture can know about time that never reached the file).
+
+  At most one alert per device and kind per 6 hours of captures; a phone catching up with
+  several bursts at once gets one alert covering them all. Each goes to `alerts.jsonl` (counts,
+  capture times, engine names and the capture's own reasons, never the words), kept only while
+  the captures it counts are inside the window and removed by Delete Everything.
+  `training-pull.py check [--now <unix time>] [--dry-run]` runs it by hand or replays a past moment.
+- **Nightly**: the report gains a one-line summary, which is also posted as the night's notification
+  ("7 dictations · 4 fell back to another engine (…) · 4 undone or re-dictated · 1 probably misheard ·
+  5 noisy · 1 with audio lost mid-clip · 7 on a Bluetooth headset mic"), and a **Clip Health**
+  section per source: fallbacks by reason and the engines that ran, kept-but-probably-misheard,
+  noisy (noise floor above −50 dBFS), captured short (dropped chunks or incomplete), audio lost
+  mid-clip, and the microphone each clip sounds like. The microphone is read from the audio, not
+  from the keyboard's label (WebKit calls AirPods "iPhone Microphone"): a headset's Bluetooth call
+  link cuts the sound off near 10.7 kHz, so 11–11.9 kHz sits 15 dB or more below 9.3–10.3 kHz
+  (measured: phone mic −7 to +2 dB, AirPods −28 to −51 dB). The Studio's transcripts resample
+  each clip to 16 kHz with `AVAudioConverter` (`MacDictationAudioFile.read16kMono`); another
+  resampler can shift Nano's output slightly.
+
+**Needs an agent invoked (today by hand):** blind listening. An audio-capable agent (Codex
+`gpt-6.3-astra` listened to the 2026-12-17 clips) hears flagged clips before it sees any engine's
+text, the owner's edits or what he remembers:
+
+```bash
+# Flagged clips nobody has heard yet: id, device, time, the WAV's path, flags. No text.
+python3 scripts/training-pull.py listen [--days 2]
+# What the listener heard, kept beside the dictation (expires and is forgotten with it)
+python3 scripts/training-pull.py listen --record <id> --listener <model> <<< '{"transcript": "…", "defects": ["…"], "notes": "…"}'
+```
+
+Give the listener only the audio (copies under neutral names keep it blind) and ask for a verbatim
+transcript with restarts and hesitations, `[word]` for anything not certain, `[...]` for speech it
+can't make out, and the audio's own defects with times. The next nightly scores each engine on the
+words heard for certain only (uncertain words and inaudible stretches count for nothing), reports
+how much was unscorable, and sorts each clip's trouble into **capture** (audio measurably lost: a
+gap or a short capture; the noise the listener describes is shown beside the clip, not counted as
+lost audio), **fallback**, **recognition** (what ran, before cleanup) and **cleanup** (what went in
+is worse than what ran), in a **Listened (Blind)** section with each engine's error
+rate on audible words pooled across the clips. `derived/<id>.listen.json` holds the transcript, so
+it follows the dictation's window, Forget and Delete Everything like every derived file; nothing is
+kept longer and no new service is added.

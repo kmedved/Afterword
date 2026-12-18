@@ -61,6 +61,9 @@ public enum TrainingNightly {
         public var attributed = 0
         public var candidates = 0
         public var reports: [String] = []
+        /// The daily report's one-line clip health summary (`TrainingClipHealth.summary`), which
+        /// `scripts/training-pull.py nightly` posts as a notification. Counts only.
+        public var summary: String?
         public var notes: [String] = []
         /// What went wrong badly enough that the run didn't do its job (a report it couldn't write).
         public var errors: [String] = []
@@ -210,7 +213,12 @@ public enum TrainingNightly {
             }
             guard written else { continue }
             analyzed.append(TrainingAnalyzedDictation(
-                deviceID: entry.deviceID, record: record, outcome: entry.item.outcome, references: refs, attribution: attribution
+                deviceID: entry.deviceID, record: record, outcome: entry.item.outcome, references: refs, attribution: attribution,
+                gapSeconds: entry.item.audioURL.flatMap { TrainingClipHealth.internalSilence(wav: $0) },
+                listening: entry.store.readDerived(
+                    TrainingListening.self, id: record.id, capturedAt: record.capturedAt, suffix: TrainingListening.fileSuffix
+                ).flatMap { $0.generation == record.generation ? $0 : nil },
+                microphone: entry.item.audioURL.flatMap { TrainingClipHealth.microphone(wav: $0) }
             ))
         }
         let typing = vault.liveTyping(now: now)
@@ -247,6 +255,7 @@ public enum TrainingNightly {
             )
             if let url = vault.writeReport(report, markdown: TrainingReportBuilder.markdown(report), now: clock()) {
                 result.reports.append(url.path)
+                if kind == "daily" { result.summary = report.summary }
                 log("[training] wrote \(url.path)")
             } else {
                 failed.append(kind)

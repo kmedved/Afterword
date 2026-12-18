@@ -21,6 +21,19 @@ public struct TrainingReportGroup: Codable, Equatable, Sendable {
     public var engines: [String: Int] = [:]
     public var referenceErrorSum: [String: Double] = [:]
     public var referenceCount: [String: Int] = [:]
+    /// Clip health (`TrainingClipHealth`; nil in older trend lines). Dictations the chosen engine
+    /// didn't take, by the reason recorded; captured with a loud noise floor; captured short
+    /// (dropped chunks or not complete); kept as typed though the Studio's engines agree it was
+    /// misheard.
+    public var fellBack: Int?
+    public var fallbackReasons: [String: Int]?
+    public var noisy: Int?
+    public var incomplete: Int?
+    public var keptProbableMisses: Int?
+    /// Clips with digital silence inside them (`TrainingClipHealth.internalSilence`).
+    public var gaps: Int?
+    /// Clips by the microphone they sound like (`TrainingClipHealth.microphone`).
+    public var microphones: [String: Int]?
 
     public init() {}
 
@@ -38,6 +51,16 @@ public struct TrainingReportGroup: Codable, Equatable, Sendable {
         dictations += 1
         outcomes[attribution.outcome.rawValue, default: 0] += 1
         if let engine = attribution.engine { engines[engine, default: 0] += 1 }
+        let record = item.record
+        if let reason = TrainingClipHealth.fallbackReason(record) {
+            fellBack = (fellBack ?? 0) + 1
+            fallbackReasons = (fallbackReasons ?? [:]).merging([reason: 1], uniquingKeysWith: +)
+        }
+        if TrainingClipHealth.isNoisy(record) { noisy = (noisy ?? 0) + 1 }
+        if TrainingClipHealth.isIncomplete(record) { incomplete = (incomplete ?? 0) + 1 }
+        if item.gapSeconds != nil || TrainingClipHealth.measuredLoss(record) != nil { gaps = (gaps ?? 0) + 1 }
+        if let microphone = item.microphone { microphones = (microphones ?? [:]).merging([microphone: 1], uniquingKeysWith: +) }
+        if attribution.outcome == .unchanged, attribution.inferred { keptProbableMisses = (keptProbableMisses ?? 0) + 1 }
         for (engine, rate) in attribution.referenceErrorRates {
             referenceErrorSum[engine, default: 0] += rate
             referenceCount[engine, default: 0] += 1
@@ -58,6 +81,70 @@ public struct TrainingReportGroup: Codable, Equatable, Sendable {
         case .undone, .redictated:
             if attribution.inferred { rejectedProbableMisses += 1 }
         }
+    }
+}
+
+/// What a dictation's own record says went wrong before anyone looks at the words: the chosen
+/// engine didn't take it, the street was loud, or the capture came up short. Read at every hub
+/// ingest by `scripts/training-pull.py` (urgent alerts) and nightly here (the report's summary).
+public enum TrainingClipHealth {
+    /// A noise floor louder than this (dBFS) counts as noisy. Quiet rooms measure −60 to −120;
+    /// street and elevator clips −27 to −52.
+    public static let noisyFloorDBFS = -50.0
+
+    /// Why the chosen engine didn't take it (recorded by the capture), or nil if it did.
+    public static func fallbackReason(_ record: TrainingDictationRecord) -> String? {
+        guard let reason = record.fallbackReason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty else { return nil }
+        return reason
+    }
+
+    public static func isNoisy(_ record: TrainingDictationRecord) -> Bool {
+        guard let floor = record.levels?.noiseFloorDBFS else { return false }
+        return floor > noisyFloorDBFS
+    }
+
+    /// Captured short: chunks lost, or the capture said it was incomplete for a reason other than
+    /// an interruption it measured (that counts as audio lost mid-clip instead).
+    public static func isIncomplete(_ record: TrainingDictationRecord) -> Bool {
+        (record.captureComplete == false && measuredLoss(record) == nil) || (record.droppedChunks ?? 0) > 0
+    }
+
+    /// The audio the capture itself measured as lost to an interruption (`zeroSeconds` +
+    /// `missingSeconds`), when at least `gapSeconds`; nil otherwise or when it didn't measure.
+    public static func measuredLoss(_ record: TrainingDictationRecord) -> Double? {
+        let lost = max(0, record.zeroSeconds ?? 0) + max(0, record.missingSeconds ?? 0)
+        return lost >= gapSeconds ? lost : nil
+    }
+
+    /// One line for a notification: "7 dictations · 4 fell back (set aside …) · 4 undone or
+    /// re-dictated · 4 noisy · 1 kept but probably misheard". Counts and the capture's own
+    /// reasons only, never the words.
+    public static func summary(_ groups: [String: TrainingReportGroup]) -> String {
+        let all = groups.values
+        let dictations = all.reduce(0) { $0 + $1.dictations }
+        guard dictations > 0 else { return "No dictations collected." }
+        var parts = ["\(dictations) dictation\(dictations == 1 ? "" : "s")"]
+        let fellBack = all.reduce(0) { $0 + ($1.fellBack ?? 0) }
+        if fellBack > 0 {
+            let reasons = all.reduce(into: [String: Int]()) { out, group in
+                for (reason, count) in group.fallbackReasons ?? [:] { out[reason, default: 0] += count }
+            }
+            let top = reasons.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.first?.key
+            parts.append("\(fellBack) fell back to another engine" + (top.map { " (\($0))" } ?? ""))
+        }
+        let rejected = all.reduce(0) { $0 + $1.outcomes["undone", default: 0] + $1.outcomes["redictated", default: 0] }
+        if rejected > 0 { parts.append("\(rejected) undone or re-dictated") }
+        let misheard = all.reduce(0) { $0 + ($1.keptProbableMisses ?? 0) + $1.probableMisses + $1.rejectedProbableMisses }
+        if misheard > 0 { parts.append("\(misheard) probably misheard") }
+        let noisy = all.reduce(0) { $0 + ($1.noisy ?? 0) }
+        if noisy > 0 { parts.append("\(noisy) noisy") }
+        let incomplete = all.reduce(0) { $0 + ($1.incomplete ?? 0) }
+        if incomplete > 0 { parts.append("\(incomplete) captured short") }
+        let gaps = all.reduce(0) { $0 + ($1.gaps ?? 0) }
+        if gaps > 0 { parts.append("\(gaps) with audio lost mid-clip") }
+        let bluetooth = all.reduce(0) { $0 + ($1.microphones?["bluetooth"] ?? 0) }
+        if bluetooth > 0 { parts.append("\(bluetooth) on a Bluetooth headset mic") }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -163,6 +250,11 @@ public struct TrainingReport: Codable, Equatable, Sendable {
     public var notes: [String]
     /// Every device the vault holds and when the hub last collected it (nil in older reports).
     public var devices: [TrainingReportDevice]? = nil
+    /// `TrainingClipHealth.summary` for the period (nil in older reports): the nightly's one-line
+    /// notification.
+    public var summary: String? = nil
+    /// Clips a listener heard blind, scored on what was audible (nil in older reports).
+    public var listened: [TrainingListenedClip]? = nil
 
     public var fileStem: String {
         "\(kind)-\(TrainingCapture.dayFolderName(for: Date(timeIntervalSince1970: generatedAt)))"
@@ -243,9 +335,12 @@ public enum TrainingReportBuilder {
             .flatMap { item in item.attribution.inferred ? item.attribution.spans.map { miss(item, $0) } : [] }
             .sorted { ($0.words, $0.ref.capturedAt) > ($1.words, $1.ref.capturedAt) }
 
+        let listened = inPeriod.compactMap { item in item.listening.map { TrainingListenedClip.make(item, listening: $0) } }
+            .sorted { ($0.ref.capturedAt, $0.ref.id) < ($1.ref.capturedAt, $1.ref.id) }
+
         let shownMisses = Array(misses.prefix(maxMisses))
         let shownProbable = Array(probable.prefix(maxProbableMisses))
-        let sources = Set(shownMisses.map(\.ref) + shownProbable.map(\.ref) + candidates.flatMap(\.sources))
+        let sources = Set(shownMisses.map(\.ref) + shownProbable.map(\.ref) + candidates.flatMap(\.sources) + listened.map(\.ref))
             .sorted { ($0.capturedAt, $0.id) < ($1.capturedAt, $1.id) }
         let expiresAt = sources.compactMap(expiry).min()
 
@@ -263,7 +358,9 @@ public enum TrainingReportBuilder {
             probableMisses: shownProbable,
             candidates: candidates,
             notes: notes,
-            devices: devices.isEmpty ? nil : devices
+            devices: devices.isEmpty ? nil : devices,
+            summary: TrainingClipHealth.summary(groups),
+            listened: listened.isEmpty ? nil : listened
         )
     }
 
@@ -281,6 +378,10 @@ public enum TrainingReportBuilder {
         lines.append("Nothing here is applied automatically.")
         for note in report.notes { lines.append("- \(note)") }
         lines.append("")
+        if let summary = report.summary {
+            lines.append("**\(summary)**")
+            lines.append("")
+        }
 
         if let devices = report.devices, !devices.isEmpty {
             lines.append("## Devices")
@@ -310,8 +411,73 @@ public enum TrainingReportBuilder {
         }
         if report.groups.isEmpty { lines.append("| (no dictations) | 0 | | | | | | | | | | |") }
         lines.append("")
-        lines.append("Mistake columns count words. The error rate covers only dictations whose outcome is known (edited or kept as typed); Mac dictations have no outcome.")
+        lines.append("Mistake columns count words. The error rate covers only dictations whose outcome is known (edited or kept as typed); a dictation kept as typed that the Studio's engines agree was misheard counts its misheard words. Mac dictations have no outcome.")
         lines.append("")
+
+        let health = report.groups.filter { group in
+            [group.value.fellBack, group.value.noisy, group.value.incomplete, group.value.keptProbableMisses, group.value.gaps,
+             group.value.microphones?["bluetooth"]].contains { ($0 ?? 0) > 0 }
+        }
+        if !health.isEmpty {
+            lines.append("## Clip Health")
+            lines.append("")
+            for (source, group) in health.sorted(by: { $0.key < $1.key }) {
+                var parts: [String] = []
+                if let fellBack = group.fellBack, fellBack > 0 {
+                    let reasons = (group.fallbackReasons ?? [:]).sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map { "\($0.key) ×\($0.value)" }
+                    let used = group.engines.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map { "\($0.key) ×\($0.value)" }
+                    parts.append("\(fellBack) of \(group.dictations) didn't run on the chosen engine (\(reasons.joined(separator: ", "))); engines used: \(used.joined(separator: ", "))")
+                }
+                if let kept = group.keptProbableMisses, kept > 0 { parts.append("\(kept) kept as typed but probably misheard") }
+                if let noisy = group.noisy, noisy > 0 { parts.append("\(noisy) noisy (noise floor above \(Int(TrainingClipHealth.noisyFloorDBFS)) dBFS)") }
+                if let incomplete = group.incomplete, incomplete > 0 { parts.append("\(incomplete) captured short (dropped chunks or incomplete)") }
+                if let gaps = group.gaps, gaps > 0 { parts.append("\(gaps) with audio lost mid-clip (digital silence inside the clip, or time the capture never recorded, whatever the chunk count says)") }
+                if let microphones = group.microphones, !microphones.isEmpty {
+                    let names = microphones.sorted { $0.key < $1.key }.map { "\($0.key == "bluetooth" ? "Bluetooth headset" : "built-in") ×\($0.value)" }
+                    parts.append("microphone by its sound: \(names.joined(separator: ", "))")
+                }
+                lines.append("- \(sourceName(source)): \(parts.joined(separator: "; ")).")
+            }
+            lines.append("")
+        }
+
+        if let listened = report.listened, !listened.isEmpty {
+            lines.append("## Listened (Blind)")
+            lines.append("")
+            lines.append("An agent listened to these clips before seeing any engine's text, your edits or what you remember. Engines are scored only on the words it heard for certain; uncertain words and inaudible stretches count for nothing.")
+            lines.append("")
+            var pooled: [String: TrainingAudibleScore] = [:]
+            for clip in listened {
+                for (engine, score) in clip.scores {
+                    pooled[engine, default: TrainingAudibleScore(errors: 0, words: 0)].errors += score.errors
+                    pooled[engine, default: TrainingAudibleScore(errors: 0, words: 0)].words += score.words
+                }
+            }
+            let order = ["used", "inserted"] + pooled.keys.filter { $0 != "used" && $0 != "inserted" }.sorted()
+            lines.append("| Engine | Errors / audible words | Word error rate (audible) |")
+            lines.append("| --- | ---: | ---: |")
+            for engine in order {
+                guard let score = pooled[engine] else { continue }
+                let name = engine == "used" ? "What ran (before cleanup)" : engine == "inserted" ? "What went in (after cleanup)" : engine
+                lines.append("| \(name) | \(score.errors) / \(score.words) | \(percent(score.rate)) |")
+            }
+            let uncertain = listened.reduce(0) { $0 + $1.uncertainWords }
+            let inaudible = listened.reduce(0) { $0 + $1.inaudibleStretches }
+            let audible = listened.reduce(0) { $0 + $1.audibleWords }
+            lines.append("")
+            lines.append("Unscorable: \(uncertain) uncertain word\(uncertain == 1 ? "" : "s") and \(inaudible) inaudible stretch\(inaudible == 1 ? "" : "es"), against \(audible) words heard for certain.")
+            lines.append("")
+            for clip in listened {
+                let scores = clip.scores.sorted { $0.key < $1.key }.map { "\($0.key) \(percent($0.value.rate))" }
+                var line = "- \(sourceName(clip.source)) · \(clip.engine ?? "?") · \(stamp(clip.ref.capturedAt)) · \(clip.kinds.isEmpty ? "no trouble heard" : clip.kinds.joined(separator: ", "))"
+                line += " · \(clip.audibleWords) audible words, \(clip.uncertainWords) uncertain, \(clip.inaudibleStretches) inaudible: \(scores.joined(separator: ", "))"
+                if let gap = clip.gapSeconds { line += String(format: " · %.1f s of digital silence inside", gap) }
+                if !clip.defects.isEmpty { line += " · heard: \(clip.defects.joined(separator: "; "))" }
+                if let reason = clip.fallbackReason { line += " · fell back: \(reason)" }
+                lines.append(line)
+            }
+            lines.append("")
+        }
 
         let unknown = report.groups.filter { $0.value.unknown > 0 || $0.value.rejectedProbableMisses > 0 }
         if !unknown.isEmpty {
@@ -350,12 +516,13 @@ public enum TrainingReportBuilder {
         if !report.trend.isEmpty {
             lines.append("## Trend")
             lines.append("")
-            lines.append("| Day (UTC) | Keyboard dictations | Keyboard error rate | Mac dictations | Mac probably misheard | Autocorrections | Undone |")
-            lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+            lines.append("| Day (UTC) | Keyboard dictations | Keyboard error rate | Warm Session dictations | Warm Session error rate | Mac dictations | Mac probably misheard | Autocorrections | Undone |")
+            lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
             for point in report.trend.suffix(28) {
                 let keyboard = point.sources[TrainingSource.iosKeyboard.rawValue] ?? TrainingReportGroup()
+                let warm = point.sources[TrainingSource.iosWarmSession.rawValue] ?? TrainingReportGroup()
                 let mac = point.sources[TrainingSource.macPushToTalk.rawValue] ?? TrainingReportGroup()
-                lines.append("| \(point.day) | \(keyboard.dictations) | \(percent(keyboard.errorRate)) | \(mac.dictations) | \(mac.probableMisses) | \(point.typing.corrections["autocorrect", default: 0]) | \(point.typing.corrections["autocorrect_undo", default: 0]) |")
+                lines.append("| \(point.day) | \(keyboard.dictations) | \(percent(keyboard.errorRate)) | \(warm.dictations) | \(percent(warm.errorRate)) | \(mac.dictations) | \(mac.probableMisses) | \(point.typing.corrections["autocorrect", default: 0]) | \(point.typing.corrections["autocorrect_undo", default: 0]) |")
             }
             lines.append("")
         }
@@ -386,7 +553,7 @@ public enum TrainingReportBuilder {
         if report.candidates.isEmpty {
             lines.append("None yet: proposals need edited dictations or undone autocorrections.")
         } else {
-            lines.append("Scored against your edits, the dictations you kept as typed (must not change), the approved test cases, and the G2 bench's reference sentences (must not change). Nothing is applied.")
+            lines.append("Scored against your edits, the dictations you kept as typed (must not change, unless probably misheard), the approved test cases, and the G2 bench's reference sentences (must not change). Nothing is applied.")
             lines.append("")
             lines.append("| Proposal | Seen | Fixes | Breaks | By suite |")
             lines.append("| --- | ---: | ---: | ---: | --- |")

@@ -318,13 +318,10 @@ public enum TrainingAttributor {
             let final = outcome?.finalText ?? inserted
             expectedText = final
             spans = editedSpans(record, inserted: inserted, final: final, references: refs, isCommonWord: isCommonWord)
-        case .undone, .redictated, .unknown:
-            if let span = inferredMiss(record, references: refs) {
-                spans = [span]
-                inferred = true
-            }
-        case .unchanged:
-            break
+        case .undone, .redictated, .unknown, .unchanged:
+            // Kept as typed is not proof it was right: on the street the owner sends it as it is.
+            spans = inferredMisses(record, inserted: inserted, references: refs)
+            inferred = !spans.isEmpty
         }
 
         var rates: [String: Double] = [:]
@@ -451,33 +448,112 @@ public enum TrainingAttributor {
 
     // MARK: Inferred
 
-    /// With no edit to go by: the engine's text was probably wrong when the Studio's independent
-    /// engines agree with each other and not with it.
-    private static func inferredMiss(
+    /// With no edit to go by (undone, re-dictated, no outcome, or kept as typed): the engine's
+    /// text was probably wrong when the Studio's independent engines agree with each other and
+    /// not with it, as a whole or in short spans, and what was typed (`inserted`) missed too: a
+    /// slip the dictionary or cleanup already put right never reached the owner.
+    private static func inferredMisses(
         _ record: TrainingDictationRecord,
+        inserted: String,
         references: [(engine: String, text: String)]
-    ) -> TrainingAttributedSpan? {
-        let own = record.actualEngine.map(engineKey)
-        let independent = references.filter { engineKey($0.engine) != own && !TrainingText.words($0.text).isEmpty }
-        guard let best = independent.min(by: {
-            TrainingText.errorRate(record.rawText, reference: $0.text) < TrainingText.errorRate(record.rawText, reference: $1.text)
-        }) else { return nil }
-        let rate = TrainingText.errorRate(record.rawText, reference: best.text)
-        if independent.count >= 2 {
-            let others = independent.filter { $0.engine != best.engine }
-            let agree = others.allSatisfy { TrainingText.errorRate($0.text, reference: best.text) <= 0.15 }
-            guard agree, rate >= 0.2 else { return nil }
-        } else {
-            guard rate >= 0.34 else { return nil }
+    ) -> [TrainingAttributedSpan] {
+        // Rates leave out hesitations: one engine writing "um" that another drops is no miss.
+        func spoken(_ text: String) -> [String] { TrainingText.words(text).filter { !TrainingText.fillers.contains($0) } }
+        func errorRate(_ hypothesis: String, reference: String) -> Double {
+            let ref = spoken(reference), hyp = spoken(hypothesis)
+            guard !ref.isEmpty else { return hyp.isEmpty ? 0 : 1 }
+            return Double(TrainingText.distance(hyp, ref)) / Double(ref.count)
         }
-        let size = TrainingText.distance(TrainingText.words(record.rawText), TrainingText.words(best.text))
-        return TrainingAttributedSpan(
+        let own = record.actualEngine.map(engineKey)
+        let independent = references.filter { engineKey($0.engine) != own && !spoken($0.text).isEmpty }
+        guard let best = independent.min(by: {
+            errorRate(record.rawText, reference: $0.text) < errorRate(record.rawText, reference: $1.text)
+        }) else { return [] }
+        let rate = errorRate(record.rawText, reference: best.text)
+        let whole = TrainingAttributedSpan(
             bucket: .asrMiss,
             produced: record.rawText,
             expected: best.text,
             evidence: independent.count >= 2 ? "references-agree" : "reference:\(best.engine)",
-            words: max(size, 1)
+            words: max(TrainingText.distance(spoken(record.rawText), spoken(best.text)), 1)
         )
+        let typedRate = errorRate(inserted, reference: best.text)
+        guard independent.count >= 2 else { return rate >= 0.34 && typedRate >= 0.34 ? [whole] : [] }
+        let others = independent.filter { $0.engine != best.engine }
+        if rate >= 0.2, typedRate >= 0.2, others.allSatisfy({ errorRate($0.text, reference: best.text) <= 0.15 }) {
+            return [whole]
+        }
+        return agreedSpans(record.rawText, best: best.text, others: others.map(\.text), typed: inserted)
+    }
+
+    /// Short spans (up to four words) every independent engine heard the same way, at the same
+    /// place with the same neighbours, and the engine used heard differently: "Passing, does this"
+    /// where both heard "Testing, does this". Agreement is read off each engine's alignment to the
+    /// best one, so a phrase said twice can't vouch for the other time. Hesitations one engine
+    /// writes and another drops never count, nor a span `typed` (what went in) has right at
+    /// that place, aligned the same way.
+    private static func agreedSpans(_ raw: String, best: String, others: [String], typed: String) -> [TrainingAttributedSpan] {
+        let heard = TrainingText.words(raw), reference = TrainingText.words(best)
+        func matched(_ text: String) -> Set<Int> {
+            Set(alignment(reference, TrainingText.words(text)).compactMap { $0.a != nil && $0.b != nil ? $0.a : nil })
+        }
+        let agreed = others.map(matched)
+        let typedRight = matched(typed)
+        var spans: [TrainingAttributedSpan] = []
+        var removed: [String] = [], added: [Int] = []
+        func flush() {
+            defer { removed = []; added = [] }
+            guard let low = added.min(), let high = added.max(), added.count <= 4, removed.count <= 4,
+                  !added.allSatisfy({ TrainingText.fillers.contains(reference[$0]) }) else { return }
+            let neighbours = [low - 1, high + 1].filter { reference.indices.contains($0) }
+            guard !neighbours.isEmpty else { return }
+            let needed = Array(low...high) + neighbours
+            guard agreed.allSatisfy({ set in needed.allSatisfy(set.contains) }),
+                  !(low...high).allSatisfy(typedRight.contains) else { return }
+            spans.append(TrainingAttributedSpan(
+                bucket: .asrMiss,
+                produced: removed.joined(separator: " "),
+                expected: (low...high).map { reference[$0] }.joined(separator: " "),
+                evidence: "references-agree",
+                words: max(removed.count, high - low + 1)
+            ))
+        }
+        for step in alignment(heard, reference) {
+            switch (step.a, step.b) {
+            case (_?, _?): flush()
+            case let (i?, nil): removed.append(heard[i])
+            case let (nil, j?): added.append(j)
+            default: break
+            }
+        }
+        flush()
+        return spans
+    }
+
+    /// A longest-common-subsequence alignment of `a` and `b`: matched pairs, and indices only one
+    /// side has.
+    static func alignment(_ a: [String], _ b: [String]) -> [(a: Int?, b: Int?)] {
+        let n = a.count, m = b.count
+        var lcs = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
+        if n > 0, m > 0 {
+            for i in stride(from: n - 1, through: 0, by: -1) {
+                for j in stride(from: m - 1, through: 0, by: -1) {
+                    lcs[i][j] = a[i] == b[j] ? lcs[i + 1][j + 1] + 1 : max(lcs[i + 1][j], lcs[i][j + 1])
+                }
+            }
+        }
+        var out: [(a: Int?, b: Int?)] = []
+        var i = 0, j = 0
+        while i < n || j < m {
+            if i < n, j < m, a[i] == b[j] {
+                out.append((i, j)); i += 1; j += 1
+            } else if j == m || (i < n && lcs[i + 1][j] >= lcs[i][j + 1]) {
+                out.append((i, nil)); i += 1
+            } else {
+                out.append((nil, j)); j += 1
+            }
+        }
+        return out
     }
 
     /// `Cohere 2B`, `cohere-2b` and `cohere2B` are the same engine.

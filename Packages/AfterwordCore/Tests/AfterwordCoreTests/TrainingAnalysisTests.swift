@@ -145,6 +145,21 @@ struct TrainingAttributionTests {
         #expect(same.attribution.spans.first?.evidence == "reference:parakeet")
         let weak = analyzed(record("meet at the cafe now"), .undone, references: ["parakeet": "meet at the cafe"])
         #expect(!weak.attribution.inferred && weak.attribution.spans.isEmpty)
+        // A hesitation one engine writes and the other drops is no miss.
+        let um = analyzed(record("um hello"), .unchanged, references: ["parakeet": "hello"])
+        #expect(um.attribution.spans.isEmpty)
+        // A slip the dictionary put right before it was typed never reached the owner.
+        let fixed = analyzed(record("meet at the kafe", formatted: "Meet at the cafe."), .unchanged,
+                             references: ["cohere-2b": "meet at the cafe", "parakeet": "Meet at the cafe."])
+        #expect(fixed.attribution.spans.isEmpty)
+        let span = analyzed(record("so meat at the cafe and then the long walk home", formatted: "So meat at the cafe and then the long walk home."), nil,
+                            references: ["cohere-2b": "so meet at the cafe and then the long walk home", "parakeet": "so meet at the cafe and then the long walk home"])
+        #expect(span.attribution.spans.map(\.expected) == ["meet"])
+        // The typed text's own "meet" earlier on doesn't vouch for the one it got wrong.
+        let twice = analyzed(record("we meet on friday and meat again on sunday after the long weekend away"), .unchanged,
+                             references: ["cohere-2b": "we meet on friday and meet again on sunday after the long weekend away",
+                                          "parakeet": "we meet on friday and meet again on sunday after the long weekend away"])
+        #expect(twice.attribution.spans.map(\.expected) == ["meet"])
     }
 }
 

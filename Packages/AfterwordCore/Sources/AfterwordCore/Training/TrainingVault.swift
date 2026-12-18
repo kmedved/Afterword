@@ -102,6 +102,8 @@ public final class TrainingVault: @unchecked Sendable {
     /// Held briefly around every change to the test cases (here and by `training-pull.py`), never
     /// for a whole pull, so Settings can change them while a pull runs.
     static let fixturesLockFileName = ".fixtures.lock"
+    /// Held by `training-pull.py` from reading the clip-health alerts to appending new ones.
+    static let alertsLockFileName = ".alerts.lock"
 
     public struct DeviceSummary: Equatable, Sendable, Identifiable {
         public var id: String { deviceID }
@@ -327,6 +329,11 @@ public final class TrainingVault: @unchecked Sendable {
                            Self.replayFolderName, "diagnostics"] {
                 try? fileManager.removeItem(at: root.appendingPathComponent(folder, isDirectory: true))
             }
+            // `alerts.jsonl`: the hub's clip-health alerts (capture times, counts; DEC-51). Under its
+            // lock, so an alert check under way can't append to it after it's gone.
+            withFileLock(Self.alertsLockFileName) {
+                try? fileManager.removeItem(at: root.appendingPathComponent("alerts.jsonl"))
+            }
         }
     }
 
@@ -342,6 +349,16 @@ public final class TrainingVault: @unchecked Sendable {
     func withVaultLock<T>(_ body: () -> T) -> T {
         guard fileManager.fileExists(atPath: root.path) else { return body() }
         let descriptor = open(root.appendingPathComponent(Self.lockFileName).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { return body() }
+        defer { close(descriptor) }
+        while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
+        defer { _ = flock(descriptor, LOCK_UN) }
+        return body()
+    }
+
+    /// Runs `body` holding the `flock` on the vault file `name` (unlocked if it can't be opened).
+    private func withFileLock<T>(_ name: String, _ body: () -> T) -> T {
+        let descriptor = open(root.appendingPathComponent(name).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { return body() }
         defer { close(descriptor) }
         while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
