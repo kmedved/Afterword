@@ -69,7 +69,12 @@ final class PhoneDictationSessionService: ObservableObject {
     private var expiryTimer: Timer?
     private var interruptionObserver: NSObjectProtocol?
     private var configurationObserver: NSObjectProtocol?
-    private var activeJob: (id: String, style: DictationStyle, document: UUID?, blocksCleanup: Bool, microphoneName: String?, whisperMode: Bool)?
+    /// The dictation under way, with the engine (and Parakeet variant) `begin` checked: Stop
+    /// transcribes with those, whatever Settings says by then.
+    private var activeJob: (
+        id: String, style: DictationStyle, document: UUID?, blocksCleanup: Bool, microphoneName: String?, whisperMode: Bool,
+        engine: WarmSessionEngine, parakeetVariant: String
+    )?
     private var recordingStartedAt: Date?
     private var transcription: Task<Void, Never>?
     /// The last queued keyboard command handled (`KeyboardBridge.commands(after:)`).
@@ -760,7 +765,7 @@ final class PhoneDictationSessionService: ObservableObject {
         if whisperMode {
             setPrefersNoSystemAlertInterruptions(true)
         }
-        activeJob = (jobID, style, document, blocksCleanup, micName, whisperMode)
+        activeJob = (jobID, style, document, blocksCleanup, micName, whisperMode, preferences.warmEngine, preferences.parakeetVariant)
         recordingStartedAt = Date()
         state = .recording
         // Fast Local loads while the user speaks (a no-op once loaded, or on another tier).
@@ -810,8 +815,8 @@ final class PhoneDictationSessionService: ObservableObject {
             if let captured { try? FileManager.default.removeItem(at: captured.url) }
             activeJob = nil
             recordWarmTelemetry(
-                engine: preferences.warmEngine,
-                parakeetVariant: preferences.parakeetVariant,
+                engine: job.engine,
+                parakeetVariant: job.parakeetVariant,
                 microphoneName: job.microphoneName,
                 whisperMode: job.whisperMode,
                 audioSeconds: captured?.duration ?? 0,
@@ -827,8 +832,8 @@ final class PhoneDictationSessionService: ObservableObject {
             try? FileManager.default.removeItem(at: captured.url)
             activeJob = nil
             recordWarmTelemetry(
-                engine: preferences.warmEngine,
-                parakeetVariant: preferences.parakeetVariant,
+                engine: job.engine,
+                parakeetVariant: job.parakeetVariant,
                 microphoneName: job.microphoneName,
                 whisperMode: true,
                 audioSeconds: captured.duration,
@@ -849,7 +854,9 @@ final class PhoneDictationSessionService: ObservableObject {
                 backgroundTask.end()
             }
             guard let self else { return }
-            let outcome = await self.transcribe(captured.url, engine: preferences.warmEngine, hints: preferences.vocabulary.recognitionHints)
+            let outcome = await self.transcribe(
+                captured.url, engine: job.engine, parakeetVariant: job.parakeetVariant, hints: preferences.vocabulary.recognitionHints
+            )
             // Still this session's job (not cancelled, nor replaced) at every step until it's
             // published; until then it stays the active job, so nothing starts beside it.
             guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
@@ -871,8 +878,10 @@ final class PhoneDictationSessionService: ObservableObject {
                 guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
                 #if AFTERWORD_OWNER_BUILD
                 var record = TrainingDictationRecord(capturedAt: startedAt.timeIntervalSince1970, source: .iosWarmSession, rawText: raw)
-                record.selectedEngine = preferences.warmEngine.rawValue
-                record.actualEngine = preferences.warmEngine.rawValue
+                record.selectedEngine = job.engine.rawValue
+                record.actualEngine = job.engine.rawValue
+                // A write that failed left a gap in the clip: it's still transcribed, marked incomplete.
+                if captured.hadWriteErrors { record.captureComplete = false }
                 record.promptMode = job.whisperMode ? "whisper" : nil
                 record.style = job.style.rawValue
                 record.audioSeconds = captured.duration
@@ -927,13 +936,14 @@ final class PhoneDictationSessionService: ObservableObject {
             case .success:
                 guard let text = formatted, !text.isEmpty else {
                     self.recordWarmTelemetry(
-                        engine: preferences.warmEngine,
-                        parakeetVariant: preferences.parakeetVariant,
+                        engine: job.engine,
+                        parakeetVariant: job.parakeetVariant,
                         microphoneName: job.microphoneName,
                         whisperMode: job.whisperMode,
                         audioSeconds: captured.duration,
                         stopToFieldMs: nil,
-                        result: .nothingHeard
+                        result: .nothingHeard,
+                        captureIncomplete: captured.hadWriteErrors
                     )
                     self.fail("No speech heard", jobID: job.id)
                     break
@@ -957,26 +967,28 @@ final class PhoneDictationSessionService: ObservableObject {
                 }
                 #endif
                 self.recordWarmTelemetry(
-                    engine: preferences.warmEngine,
-                    parakeetVariant: preferences.parakeetVariant,
+                    engine: job.engine,
+                    parakeetVariant: job.parakeetVariant,
                     microphoneName: job.microphoneName,
                     whisperMode: job.whisperMode,
                     audioSeconds: captured.duration,
                     stopToFieldMs: stopToFieldMs,
-                    result: .held
+                    result: .held,
+                    captureIncomplete: captured.hadWriteErrors
                 )
                 self.state = self.engine != nil ? .ready : .offline
                 // Names the finished job, so the keyboard ties the result to its own dictation.
                 self.publishSnapshot(signal: true, jobID: job.id)
             case .failure(let message):
                 self.recordWarmTelemetry(
-                    engine: preferences.warmEngine,
-                    parakeetVariant: preferences.parakeetVariant,
+                    engine: job.engine,
+                    parakeetVariant: job.parakeetVariant,
                     microphoneName: job.microphoneName,
                     whisperMode: job.whisperMode,
                     audioSeconds: captured.duration,
                     stopToFieldMs: nil,
-                    result: .failed
+                    result: .failed,
+                    captureIncomplete: captured.hadWriteErrors
                 )
                 self.fail(message, jobID: job.id)
             }
@@ -998,7 +1010,8 @@ final class PhoneDictationSessionService: ObservableObject {
         whisperMode: Bool,
         audioSeconds: Double,
         stopToFieldMs: Int?,
-        result: KeyboardLastDictation.Result
+        result: KeyboardLastDictation.Result,
+        captureIncomplete: Bool = false
     ) {
         let engineID: String
         let engineLabel: String
@@ -1013,18 +1026,18 @@ final class PhoneDictationSessionService: ObservableObject {
             engineID = "apple-speech"
             engineLabel = WarmSessionEngine.appleSpeech.displayName
         }
-        KeyboardLastDictationTelemetry.record(
-            KeyboardLastDictation(
-                engineID: engineID,
-                engineLabel: engineLabel,
-                stopToFieldMs: stopToFieldMs,
-                audioSeconds: audioSeconds,
-                result: result,
-                microphoneName: microphoneName,
-                whisperMode: whisperMode ? true : nil
-            ),
-            bridge: bridge
+        var entry = KeyboardLastDictation(
+            engineID: engineID,
+            engineLabel: engineLabel,
+            stopToFieldMs: stopToFieldMs,
+            audioSeconds: audioSeconds,
+            result: result,
+            microphoneName: microphoneName,
+            whisperMode: whisperMode ? true : nil
         )
+        // A write that failed (numbers only, never text): Settings says "audio incomplete".
+        if captureIncomplete { entry.captureIncomplete = true }
+        KeyboardLastDictationTelemetry.record(entry, bridge: bridge)
     }
 
     /// Keep Warm Off (or Whisper Mode toggled mid-dictation): close the idle session so the next
@@ -1057,7 +1070,7 @@ final class PhoneDictationSessionService: ObservableObject {
         case failure(String)
     }
 
-    private func transcribe(_ url: URL, engine: WarmSessionEngine, hints: [String]) async -> TranscriptionOutcome {
+    private func transcribe(_ url: URL, engine: WarmSessionEngine, parakeetVariant: String, hints: [String]) async -> TranscriptionOutcome {
         let locale = Locale(identifier: "en_US")
         do {
             switch engine {
@@ -1070,7 +1083,7 @@ final class PhoneDictationSessionService: ObservableObject {
                 return .success(transcript.plainText)
             case .parakeet:
                 // The keyboard's Parakeet model, the same one the keyboard loads in-process.
-                let transcript = try await transcribeWithParakeet(url, locale, preferences.parakeetVariant)
+                let transcript = try await transcribeWithParakeet(url, locale, parakeetVariant)
                 return .success(transcript.plainText)
             case .cohereNano:
                 // The same model the keyboard loads in-process; English, whatever `locale` says.

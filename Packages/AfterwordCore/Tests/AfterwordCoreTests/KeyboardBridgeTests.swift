@@ -73,6 +73,21 @@ struct KeyboardBridgeTests {
         #expect(reader.fullAccessReport == KeyboardBridge.FullAccessReport(isOn: true, at: 50))
     }
 
+    @Test("A held dictation is cleared by its id only: a newer one written since stays")
+    func heldClearByID() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let read = KeyboardHeldDictation(text: "Read before.", document: nil, style: .clean)
+        let newer = KeyboardHeldDictation(text: "Written since.", document: nil, style: .clean)
+        bridge.setHeldDictation(read)
+        bridge.setHeldDictation(newer)
+        #expect(!bridge.clearHeldDictation(id: read.id))
+        #expect(bridge.heldDictation == newer)
+        #expect(bridge.clearHeldDictation(id: newer.id))
+        #expect(bridge.heldDictation == nil)
+        #expect(!bridge.clearHeldDictation(id: newer.id))
+    }
+
     @Test("A result is pending until one keyboard claims it, and is never claimed twice")
     func resultClaim() throws {
         let (bridge, directory) = try makeBridge()

@@ -139,6 +139,13 @@ enum CohereNanoModelStore {
         sharedDefaults.map { KeyboardModelLoadGuard(model: "keyboardCohereNano", defaults: $0) }
     }
 
+    /// The keyboard's crash-loop guard for transcribing with this model (Hex #3708), like
+    /// Parakeet's. Kept apart from the load guard: a load that finishes clears its own record, so
+    /// sharing one would let each reload wipe out the transcription that ended the keyboard before it.
+    static func keyboardTranscriptionGuard() -> KeyboardModelLoadGuard? {
+        sharedDefaults.map { KeyboardModelLoadGuard(model: "keyboardCohereNano.transcription", defaults: $0) }
+    }
+
     private static func isDirectory(_ url: URL, _ fm: FileManager) -> Bool {
         var isFolder: ObjCBool = false
         return fm.fileExists(atPath: url.path, isDirectory: &isFolder) && isFolder.boolValue

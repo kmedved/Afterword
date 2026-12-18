@@ -143,6 +143,7 @@ final class KeyboardCohereNano {
         if !notedLaunch {
             notedLaunch = true
             CohereNanoModelStore.keyboardLoadGuard()?.noteLaunch()
+            CohereNanoModelStore.keyboardTranscriptionGuard()?.noteLaunch()
         }
         guard Self.isEligible else {
             state = .unavailable(reason: "needs an 8 GB iPhone")
@@ -166,6 +167,10 @@ final class KeyboardCohereNano {
         if loads.isSetAside {
             state = .unavailable(reason: "set aside after the keyboard closed while loading")
             return note("cohere-nano: set aside after two loads ended the keyboard")
+        }
+        if CohereNanoModelStore.keyboardTranscriptionGuard()?.isSetAside == true {
+            state = .unavailable(reason: "set aside after the keyboard closed while transcribing")
+            return note("cohere-nano: set aside after two transcriptions ended the keyboard")
         }
         if memoryWarned || memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
             state = .unavailable(reason: "memory warning")
@@ -287,7 +292,15 @@ final class KeyboardCohereNano {
             return .failure(Unavailable(reason: "short of memory for \(Int(audioSeconds.rounded())) s"))
         }
         isTranscribing = true
+        // Marked as running like a load (Hex #3708, as Parakeet does), in a guard of its own: a
+        // decode that ends the keyboard stays marked, the next keyboard counts it, and two in a
+        // row set the model aside for a day, so the recording's retry goes to Apple Speech
+        // instead of ending every keyboard that tries it.
+        let runs = CohereNanoModelStore.keyboardTranscriptionGuard()
+        runs?.begin()
+        var ranOK = false
         defer {
+            runs?.end(loaded: ranOK)
             isTranscribing = false
             if let reason = releaseAfterTranscription {
                 releaseAfterTranscription = nil
@@ -300,6 +313,7 @@ final class KeyboardCohereNano {
             let text = try await Task.detached(priority: .userInitiated) {
                 try runtime.transcribe(audioURL: url, verbatim: verbatim)
             }.value
+            ranOK = true
             let after = Self.memory()
             KeyboardDiagnostics.log.info(String(
                 format: "cohere-nano: dictation transcribe=%.2f s audio=%.1f s before %@ after %@",

@@ -139,13 +139,14 @@ public final class KeyboardDictationDelivery {
         if let held = bridge.heldDictation {
             switch held.delivery(in: context.currentDocument, at: now) {
             case .insert where context.isShown:
-                bridge.setHeldDictation(nil)
+                // By id: a newer held dictation written since it was read stays.
+                bridge.clearHeldDictation(id: held.id)
                 insert(held.text, held.style)
                 report.insertedIDs.append(held.id)
             case .insert, .offer:
                 if next == nil { next = Offer(held) }
             case .expired:
-                bridge.setHeldDictation(nil)
+                bridge.clearHeldDictation(id: held.id)
             }
         }
         offer = next
@@ -162,7 +163,7 @@ public final class KeyboardDictationDelivery {
         if offer.held {
             switch bridge.heldDictation?.id {
             case offer.id?:
-                bridge.setHeldDictation(nil)
+                bridge.clearHeldDictation(id: offer.id)
             case nil:
                 // Another keyboard typed it already.
                 return false
@@ -184,7 +185,7 @@ public final class KeyboardDictationDelivery {
         self.offer = nil
         offeredResultIDs.remove(offer.id)
         if offer.held {
-            if bridge.heldDictation?.id == offer.id { bridge.setHeldDictation(nil) }
+            bridge.clearHeldDictation(id: offer.id)
         } else {
             bridge.claimResult(offer.id)
         }

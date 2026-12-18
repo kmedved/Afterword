@@ -313,6 +313,27 @@ struct PendingRecordingDurabilityTests {
         #expect(bridge.pendingRecording == nil)
     }
 
+    @Test("A newer recording's record is saved before the older one's WAV goes")
+    func beginSavesNewerFirst() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (older, olderWAV) = try makeRecording(in: directory, bridge: bridge)
+        let audio = olderWAV.deletingLastPathComponent()
+        let newer = KeyboardPendingRecording(fileName: KeyboardCaptureFiles.makeURL(in: audio).lastPathComponent, document: nil, style: .clean, seconds: 2)
+        var savedWhenOlderWent: String?
+        let log = KeyboardPendingRecordingStore.log
+        KeyboardPendingRecordingStore.log = { action, record in
+            if action == "replaced", record.id == older.id { savedWhenOlderWent = bridge.pendingRecording?.id }
+        }
+        defer { KeyboardPendingRecordingStore.log = log }
+
+        KeyboardPendingRecordingStore.begin(newer, bridge: bridge, directory: audio)
+        #expect(savedWhenOlderWent == newer.id)
+        #expect(!FileManager.default.fileExists(atPath: olderWAV.path))
+        #expect(bridge.pendingRecording?.id == newer.id)
+        KeyboardPendingRecordingStore.end(newer, bridge: bridge, keep: false, directory: audio)
+    }
+
     @Test("A recording checkpointed as the keyboard hid survives the next keyboard's sweep")
     func checkpointSurvivesSweep() throws {
         let (bridge, directory) = try makeBridge()
@@ -493,6 +514,67 @@ struct CaptureChunkQueueTests {
         #expect(page.dropped == 0)
     }
 
+    @Test("The page's loss meter counts muted zeros across buffers and time with no buffer, never the warm-up or the stop")
+    func lossMeter() throws {
+        let context = try #require(JSContext())
+        context.evaluateScript(KeyboardCaptureLossMeter.script)
+        // 16 kHz: a buffer is 256 ms, and a run of zeros counts from 1,600 samples (100 ms).
+        context.evaluateScript("""
+        var m = makeAfterwordLossMeter(16000, 4096);
+        function buf(zeroFrom, zeroTo) {
+          const a = new Int16Array(4096);
+          for (let i = 0; i < 4096; i++) a[i] = (i >= zeroFrom && i < zeroTo) ? 0 : (i % 2 ? 90 : -90);
+          return a;
+        }
+        m.buffer(buf(0, 4096), 0);        // the microphone opening: zeros before any sound
+        m.buffer(buf(0, 0), 256);
+        m.buffer(buf(2048, 4096), 512);   // muted mid-buffer...
+        m.buffer(buf(0, 4096), 768);      // ...for a whole buffer...
+        m.buffer(buf(0, 1024), 1024);     // ...and back: one run of 7,168 zeros
+        m.buffer(buf(100, 900), 1280);    // 50 ms of zeros: too short to count
+        m.buffer(buf(0, 0), 3536);        // suspended 2 s: no buffer came
+        m.halt(3700);                     // a closed context rebuilt...
+        m.resume(4000);                   // ...with no processor between
+        m.buffer(buf(0, 0), 4256);
+        m.end(4300);
+        m.buffer(buf(1000, 4096), 9000);  // the stop's flush, late: neither a gap nor a run inside
+        var r = m.result();
+        """)
+        #expect(context.exception == nil)
+        let zero = context.evaluateScript("r.zeroSeconds").toDouble()
+        let missing = context.evaluateScript("r.missingSeconds").toDouble()
+        #expect(abs(zero - 7168.0 / 16000) < 1e-9)
+        // (3536 - 1280 - 256) + (3700 - 3536) + (4000 - 3700) ms.
+        #expect(abs(missing - 2.464) < 1e-9)
+    }
+
+    @Test("Audio an interruption took marks the capture incomplete; without \"stopped\", all-zero chunks between sounds count")
+    func ledgerLostAudio() {
+        var ledger = KeyboardCaptureChunkLedger()
+        ledger.written(peak: 0, seconds: 0.256)
+        ledger.written(peak: 0.2, seconds: 0.256)
+        ledger.written(peak: 0, seconds: 0.256)
+        ledger.written(peak: 0, seconds: 0.256)
+        ledger.written(peak: 0.3, seconds: 0.256)
+        ledger.written(peak: 0, seconds: 0.256)
+        // The warm-up's zero chunk and the trailing one don't count; the two between sounds do.
+        #expect(abs(ledger.zeroSeconds - 0.512) < 1e-9)
+        #expect(ledger.missingSeconds == nil)
+        #expect(ledger.lostAudio)
+
+        // The page's own measure takes over once its "stopped" comes.
+        ledger.stopped(lastSequence: nil, dropped: 0, zeroSeconds: 0.05, missingSeconds: 0.02)
+        #expect(ledger.zeroSeconds == 0.05)
+        #expect(!ledger.lostAudio)
+        #expect(ledger.isComplete)
+
+        var suspended = KeyboardCaptureChunkLedger()
+        suspended.stopped(lastSequence: nil, dropped: 0, zeroSeconds: 0, missingSeconds: 2.1)
+        #expect(suspended.droppedChunks == 0)
+        #expect(suspended.lostAudio)
+        #expect(!suspended.isComplete)
+    }
+
     @Test("The ledger never writes a chunk twice, and counts a gap and a missing tail once")
     func ledgerGapsAndTail() {
         var ledger = KeyboardCaptureChunkLedger()
@@ -581,6 +663,7 @@ struct LastDictationTelemetryTests {
         #expect(Set(json.keys).isSubset(of: [
             "engineID", "engineLabel", "selectedEngineLabel", "fallbackReason", "stopToFieldMs",
             "audioSeconds", "result", "retried", "droppedChunks", "microphoneName", "whisperMode", "at",
+            "captureIncomplete", "zeroSeconds", "missingSeconds",
         ]))
         let permissions = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
         #expect(permissions == 0o600)
@@ -605,6 +688,10 @@ struct LastDictationTelemetryTests {
             == "Cohere Nano · 1.3 s · audio incomplete")
         #expect(KeyboardLastDictation(engineID: "cohere-nano", engineLabel: "Cohere Nano", result: .held, retried: true).summary
             == "Cohere Nano · retried")
+        var interrupted = KeyboardLastDictation(engineID: "cohere-nano", engineLabel: "Cohere Nano", stopToFieldMs: 410, result: .typed, droppedChunks: 0)
+        interrupted.captureIncomplete = true
+        interrupted.zeroSeconds = 1.725
+        #expect(interrupted.summary == "Cohere Nano · 410 ms · audio incomplete")
         #expect(KeyboardLastDictation(
             engineID: "cohere-nano", engineLabel: "Cohere Nano", stopToFieldMs: 340,
             result: .typed, microphoneName: "AirPods Pro", whisperMode: true
