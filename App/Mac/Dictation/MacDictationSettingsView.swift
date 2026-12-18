@@ -867,19 +867,6 @@ struct MacDictationSettingsView: View {
         }
     }
 
-    private var tailPaddingBinding: Binding<Double> {
-        Binding(
-            get: { Double(controller.preferences.effectiveTailPaddingMs) },
-            set: { newValue in
-                let snapped = Int((newValue / 25).rounded()) * 25
-                let clamped = min(max(snapped, 0), 500)
-                if clamped != controller.preferences.tailPaddingMs {
-                    controller.preferences.tailPaddingMs = clamped
-                }
-            }
-        )
-    }
-
     // MARK: - Personal Dictionary
 
     private var dictionarySection: some View {
@@ -1007,9 +994,13 @@ struct MacDictationSettingsView: View {
 
             if controller.resolvedEngineChoice.engine == .parakeet || controller.isVocabularyBoostInstalled {
                 VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Acoustic Vocabulary Boosting (Parakeet)", isOn: $controller.preferences.vocabularyBoostingEnabled)
-                        .help(ModelGuide.Helper.vocabularyBooster.useWhen)
-                        .disabled(!controller.isVocabularyBoostInstalled)
+                    LabeledContent("Acoustic Vocabulary Boosting (Parakeet)") {
+                        Text(controller.isVocabularyBoostInstalled
+                             ? (controller.resolvedEngineChoice.engine == .parakeet ? "On" : "On with Parakeet")
+                             : "Off until the model is downloaded")
+                            .foregroundStyle(.secondary)
+                    }
+                    .help(ModelGuide.Helper.vocabularyBooster.useWhen)
                     HStack(spacing: 8) {
                         Text("Booster Model")
                             .font(.callout)
@@ -1044,7 +1035,7 @@ struct MacDictationSettingsView: View {
                     if let error = controller.vocabularyBoostError {
                         warning(error)
                     }
-                    caption("Improves recognition of custom dictionary words and project symbols when using Parakeet. Skipped automatically on ordinary prose.")
+                    caption("Automatic: on whenever the model is installed. Improves recognition of custom dictionary words and project symbols when using Parakeet. Skipped automatically on ordinary prose.")
                 }
                 .padding(.vertical, 2)
             }
@@ -1220,28 +1211,24 @@ struct MacDictationSettingsView: View {
                 Toggle("Show Floating Pill (HUD)", isOn: $controller.preferences.showsHUD)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Keep Microphone Warm", isOn: $controller.preferences.keepMicrophoneWarm)
-                    caption("Starts instantly, but keeps the mic indicator on and AirPods in call quality. Off, the mic starts when you press the hotkey.")
+                    LabeledContent("Microphone Warm Between Dictations") {
+                        Text(controller.isMicrophoneKeptWarm ? "On" : "Off").foregroundStyle(.secondary)
+                    }
+                    caption(controller.coldStartSummary)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Use Built-in Mic with Bluetooth Headphones", isOn: $controller.preferences.preferBuiltInMicWithBluetooth)
-                        .disabled(preferences.whisperMode)
+                    LabeledContent("Microphone with Bluetooth Headphones") {
+                        Text(preferences.whisperMode ? "Headset mic" : "This Mac's mic").foregroundStyle(.secondary)
+                    }
                     caption(preferences.whisperMode
-                        ? "Overridden while Whisper Mode is on so Bluetooth headset microphones can capture quiet speech."
-                        : "Keeps AirPods and Bluetooth headphones in high-quality audio mode while dictating.")
+                        ? "Whisper Mode records with the headset's microphone so it can hear quiet speech."
+                        : "Automatic: records with this Mac's own microphone when it has one, so AirPods stay in high-quality audio and nothing waits for their call mic.")
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     LabeledContent("Tail After Release") {
-                        HStack(spacing: 10) {
-                            Slider(value: tailPaddingBinding, in: 0...500, step: 25)
-                                .frame(minWidth: 160, maxWidth: 220)
-                            Text("\(preferences.effectiveTailPaddingMs) ms")
-                                .font(.callout.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .frame(width: 54, alignment: .trailing)
-                        }
+                        Text("Up to \(preferences.effectiveTailPaddingMs) ms").foregroundStyle(.secondary)
                     }
-                    caption("Brief adaptive tail after releasing the hotkey so your final word isn't clipped.")
+                    caption("Automatic: keeps listening briefly after you release the hotkey and stops as soon as you've gone quiet, so your final word isn't clipped.")
                 }
 
                 Toggle("Keep Dictation History", isOn: $controller.preferences.historyEnabled)

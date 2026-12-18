@@ -77,8 +77,9 @@ logged as a one-line summary (never the text).
 - **Start-on-press, not always-on.** The engine is built and `prepare()`d ahead of time and started
   on the key press; samples captured before the recognition session attaches are buffered, so the
   first word isn't lost. An always-running microphone would keep the menu-bar mic indicator on and
-  hold Bluetooth headsets in their low-quality hands-free profile. **Keep microphone warm** is an
-  option (with a ~200 ms pre-roll) for users who prefer instant start.
+  hold Bluetooth headsets in their low-quality hands-free profile. Keeping the microphone warm is
+  automatic (CBT-86): only when its cold starts are slow (median press-to-first-audio over 300 ms
+  across the last few dictations) and it isn't a Bluetooth headset.
 - **USB microphone first (CBT-80).** When a USB microphone is connected and the system default
   input is something else (say AirPods), push-to-talk records from the USB microphone, opened alone
   through an input-only HAL unit (`MacDictationDeviceInput`). `AVAudioEngine` can't do this: it
@@ -86,14 +87,15 @@ logged as a one-line summary (never the text).
   AirPods to hands-free, took 1.7–3 s and left a format the engine couldn't start with. Whisper Mode
   keeps the headset mic. Other apps, including T3's mic button through the shared-speech socket,
   still use the system default.
-- **Built-in mic with Bluetooth output (default on).** Recording from AirPods drops their playback to
+- **Built-in mic with Bluetooth output (automatic).** Recording from AirPods drops their playback to
   the hands-free profile and costs most of a second; when the output is Bluetooth (and no USB
-  microphone is connected), dictation records from the built-in microphone.
+  microphone is connected), dictation records from the built-in microphone whenever the Mac has
+  one. Only Whisper Mode asks for the headset mic. There is no switch (CBT-86).
 - **Phrase decoding for Parakeet.** FluidAudio pads any clip up to 15 s to a full window, and longer
   clips run several windows. Decoding closed phrases while the user is still talking bounds the work
   after release to one window regardless of utterance length, and gives the HUD a live preview.
 - **Adaptive tail.** At release, stop immediately if the last ~100 ms are already quiet, otherwise
-  record until ~120 ms of quiet, capped at the preference (250 ms default).
+  record until ~120 ms of quiet, capped at 250 ms (no longer a setting, CBT-86).
 - **Accessibility is the only prompt.** The active event tap (needed to swallow Space while muting),
   synthetic ⌘V, and AX insertion all need Accessibility. macOS ties the grant to the code signature:
   the unsigned `CODE_SIGNING_ALLOWED=NO` build type-checks but can't hold it, and re-signing with a

@@ -68,3 +68,40 @@ public enum CohereNanoKeyboardPolicy {
         totalCost > 0 && neuralCost / totalCost >= 0.5
     }
 }
+
+/// The keyboard's Automatic engine (CBT-86), like the Mac's: the best engine already installed for
+/// this iPhone, so a dictation never waits on a download, and the best one to download on Wi-Fi.
+public enum KeyboardAutomaticEngine {
+    public struct Choice: Equatable, Sendable {
+        public var engine: WarmSessionEngine
+        public var parakeetVariant: String
+
+        public init(engine: WarmSessionEngine, parakeetVariant: String) {
+            self.engine = engine
+            self.parakeetVariant = parakeetVariant
+        }
+    }
+
+    /// What Automatic downloads on an unmetered network: Cohere Nano where the keyboard can hold it
+    /// (the keyboard bench's best, docs/DECISIONS.md §10), else Parakeet's keyboard default.
+    public static func target(nanoEligible: Bool) -> Choice {
+        Choice(engine: nanoEligible ? .cohereNano : .parakeet, parakeetVariant: ParakeetModelCatalog.keyboardDefault)
+    }
+
+    /// Cohere Nano when it can run here and is installed; else an installed Parakeet (the one
+    /// already chosen, then the keyboard default, then the catalog's first installed); else
+    /// Apple Speech, until a download finishes.
+    public static func resolve(
+        nanoEligible: Bool,
+        nanoInstalled: Bool,
+        installedParakeet: Set<String>,
+        preferredParakeet: String
+    ) -> Choice {
+        if nanoEligible, nanoInstalled { return Choice(engine: .cohereNano, parakeetVariant: preferredParakeet) }
+        let ordered = [preferredParakeet, ParakeetModelCatalog.keyboardDefault] + ParakeetModelCatalog.presets.map(\.id)
+        if let variant = ordered.first(where: installedParakeet.contains) {
+            return Choice(engine: .parakeet, parakeetVariant: variant)
+        }
+        return Choice(engine: .appleSpeech, parakeetVariant: preferredParakeet)
+    }
+}

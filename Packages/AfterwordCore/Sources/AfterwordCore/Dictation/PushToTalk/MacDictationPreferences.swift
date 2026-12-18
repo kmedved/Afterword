@@ -403,13 +403,30 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         return .foundationModels
     }
 
-    /// `tailPaddingMs` clamped to 0...500.
+    /// `tailPaddingMs` clamped to 0...500. Settings no longer offers it (CBT-86): the tail is
+    /// adaptive, ending once the input has been quiet, so only this cap is fixed.
     public var effectiveTailPaddingMs: Int { min(max(tailPaddingMs, 0), 500) }
 
-    /// Effective Bluetooth built-in-mic override: bypassed while Whisper Mode is on so close-talk
-    /// Bluetooth headset microphones (e.g. AirPods / Voicebuds) can capture whispered speech.
+    /// Automatic (CBT-86): with Bluetooth headphones as the output, record from another microphone
+    /// (the built-in one) whenever the Mac has one. Measured: switching AirPods to their mic took
+    /// 1.7–3 s on the Studio (the first words lost) and drops them to call quality, and their call
+    /// mic is 24 kHz and muffled (CBT-65/71). Only Whisper Mode asks for the headset mic, so
+    /// close-talk microphones (AirPods, Voicebuds) can hear whispers. A Mac without another
+    /// microphone uses the headset's. The stored `preferBuiltInMicWithBluetooth` is no longer read.
     public var effectivePreferBuiltInMicWithBluetooth: Bool {
-        whisperMode ? false : preferBuiltInMicWithBluetooth
+        !whisperMode
+    }
+
+    /// Automatic keep-warm (CBT-86): keep the microphone running between dictations only when its
+    /// cold starts are slow (median press-to-first-audio over `slowColdStartMs` across the last
+    /// few dictations) and it isn't a Bluetooth headset, which a running mic would hold in call
+    /// quality. `keepMicrophoneWarm` (benches only now) still forces it.
+    public static let slowColdStartMs = 300
+
+    public static func automaticKeepWarm(coldStartsMs: [Int], inputIsBluetooth: Bool) -> Bool {
+        guard !inputIsBluetooth, coldStartsMs.count >= 3 else { return false }
+        let sorted = coldStartsMs.sorted()
+        return sorted[sorted.count / 2] > slowColdStartMs
     }
 
     /// `historyRetentionDays` clamped to 1...365, in seconds.
