@@ -352,8 +352,7 @@ private struct MacTranscriptionSettings: View {
     private var enhancementSettings: some View {
         let quality = settings.effectiveDenoiseQuality
         let transcription = store.transcription
-        let showDenoiseDetails = settings.denoiseBeforeTranscription
-            || transcription?.installedDenoiseQualities.isEmpty == false
+        let showDenoiseDetails = transcription?.installedDenoiseQualities.isEmpty == false
             || transcription?.downloadingDenoiseQuality != nil
         let showDiarizerDetails = settings.diarizeDuringTranscription
             || transcription?.isDiarizerInstalled == true
@@ -361,9 +360,9 @@ private struct MacTranscriptionSettings: View {
 
         Section("Audio Enhancement & Speakers") {
             VStack(alignment: .leading, spacing: 4) {
-                Toggle("Clean Background Noise", isOn: $settings.denoiseBeforeTranscription)
+                LabeledContent("Clean Background Noise", value: "Automatic")
                     .help(ModelGuide.Helper.noiseCleaner.useWhen)
-                Text("Reduces wind, fan, and room noise on a temporary copy before transcribing. Your original recording stays untouched. \(ModelGuide.Helper.noiseCleaner.useWhen)")
+                Text("Automatic: cleans a temporary copy before transcribing when the recording is noisy and the engine is Parakeet, the only one it measurably helps (Cohere 2B gained nothing; Nano and Whisper got worse). Your original recording stays untouched.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

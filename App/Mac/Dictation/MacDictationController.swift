@@ -114,6 +114,12 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var activeMicrophoneName: String?
     /// True when the active dictation microphone uses a Bluetooth transport.
     @Published private(set) var activeMicrophoneIsBluetooth = false
+    /// Automatic keep-warm (CBT-86): the last few cold starts, press to first audio, in ms.
+    @Published private(set) var recentColdStartsMs: [Int] = []
+    /// The microphone runs between dictations now (automatic, or forced by a bench).
+    @Published private(set) var isMicrophoneKeptWarm = false
+    /// A capture started cold and hasn't delivered audio yet: when it began.
+    private var coldStartBegan: ContinuousClock.Instant?
 
     var hasSelectedCloudAPIKey: Bool {
         configuredCloudProviders.contains(preferences.cloudCleanup.model.provider)
@@ -213,14 +219,17 @@ final class MacDictationController: ObservableObject {
             rootDirectory: rootURL.appendingPathComponent("Diagnostics", isDirectory: true),
             defaults: defaults
         )
-        let preferences = MacDictationPreferences.load(from: defaults)
-        self.preferences = preferences
-        self.machine = PushToTalkMachine(configuration: preferences.machineConfiguration)
-        self.audio = MacDictationAudioCapture(log: log)
+        var preferences = MacDictationPreferences.load(from: defaults)
         let boosterRoot = rootURL
             .appendingPathComponent("Models", isDirectory: true)
             .appendingPathComponent("VocabularyBoost", isDirectory: true)
         let booster = MacVocabularyBooster(modelsRootURL: boosterRoot, log: log)
+        // Acoustic Vocabulary Boosting decides itself (CBT-86): on whenever its model is installed.
+        // It only ever runs with Parakeet and only when the dictionary or pinned projects give it words.
+        preferences.vocabularyBoostingEnabled = booster.isInstalled()
+        self.preferences = preferences
+        self.machine = PushToTalkMachine(configuration: preferences.machineConfiguration)
+        self.audio = MacDictationAudioCapture(log: log)
         self.vocabularyBooster = booster
         self.isVocabularyBoostInstalled = booster.isInstalled()
         self.transcriber = MacDictationTranscriber(
@@ -326,6 +335,9 @@ final class MacDictationController: ObservableObject {
             preferences.cloudCleanup.model = reconciled
         }
     }
+
+    /// The CTC booster only helps Parakeet: with Cohere or Apple Speech it isn't loaded at all.
+    private var boosterServesEngine: Bool { resolvedEngineChoice.engine == .parakeet }
 
     /// Effective engine and Parakeet variant after resolving `.automatic` against installed models.
     var resolvedEngineChoice: (engine: MacDictationEngineChoice, parakeetVariant: String) {
@@ -497,7 +509,12 @@ final class MacDictationController: ObservableObject {
             self.refreshPermissions()
         }
         audio.onLevel = { [weak self] level in
-            self?.level = level
+            guard let self else { return }
+            self.level = level
+            if let began = self.coldStartBegan {
+                self.coldStartBegan = nil
+                self.recordColdStart(Int((ContinuousClock.now - began) / .milliseconds(1)))
+            }
         }
         audio.onInterruption = { [weak self] reason in
             self?.handleAudioInterruption(reason)
@@ -506,9 +523,41 @@ final class MacDictationController: ObservableObject {
             self?.handleLimitReached()
         }
         audio.onDeviceChange = { [weak self] name, isBluetooth in
-            self?.activeMicrophoneName = name
-            self?.activeMicrophoneIsBluetooth = isBluetooth
+            guard let self else { return }
+            let changed = self.activeMicrophoneName != name || self.activeMicrophoneIsBluetooth != isBluetooth
+            self.activeMicrophoneName = name
+            self.activeMicrophoneIsBluetooth = isBluetooth
+            // Another microphone starts at its own speed: measure it afresh.
+            if changed { self.recentColdStartsMs = [] }
+            self.applyKeepWarm()
         }
+    }
+
+    /// Keeps the microphone running between dictations only when cold starts are slow and it isn't
+    /// a Bluetooth headset (`MacDictationPreferences.automaticKeepWarm`). A standby copy never
+    /// touches the microphone.
+    private func applyKeepWarm() {
+        let warm = preferences.keepMicrophoneWarm || MacDictationPreferences.automaticKeepWarm(
+            coldStartsMs: recentColdStartsMs, inputIsBluetooth: activeMicrophoneIsBluetooth
+        )
+        guard warm != isMicrophoneKeptWarm else { return }
+        isMicrophoneKeptWarm = warm
+        guard lockDescriptor >= 0 else { return }
+        audio.setKeepWarm(warm)
+        log.info("Dictation microphone \(warm ? "kept warm" : "starts on press") (cold starts \(recentColdStartsMs) ms)")
+    }
+
+    private func recordColdStart(_ ms: Int) {
+        recentColdStartsMs = Array((recentColdStartsMs + [max(0, ms)]).suffix(5))
+        applyKeepWarm()
+    }
+
+    /// What Settings says about the automatic keep-warm.
+    var coldStartSummary: String {
+        let base = "Automatic: the microphone starts when you press the hotkey, and stays on between dictations only if it starts slowly (over \(MacDictationPreferences.slowColdStartMs) ms) and isn't a Bluetooth headset."
+        guard !recentColdStartsMs.isEmpty else { return base }
+        let sorted = recentColdStartsMs.sorted()
+        return base + " Recently it started in about \(sorted[sorted.count / 2]) ms."
     }
 
     private func applyEnabledState() {
@@ -531,7 +580,10 @@ final class MacDictationController: ObservableObject {
         }
         reloadPersistedState()
         refreshPermissions()
-        audio.setKeepWarm(preferences.keepMicrophoneWarm)
+        isMicrophoneKeptWarm = preferences.keepMicrophoneWarm || MacDictationPreferences.automaticKeepWarm(
+            coldStartsMs: recentColdStartsMs, inputIsBluetooth: activeMicrophoneIsBluetooth
+        )
+        audio.setKeepWarm(isMicrophoneKeptWarm)
         audio.setWhisperMode(preferences.whisperMode)
         audio.setPreferBuiltInMicWithBluetooth(preferences.effectivePreferBuiltInMicWithBluetooth)
         audio.prepare()
@@ -1283,6 +1335,8 @@ final class MacDictationController: ObservableObject {
         let audio = audio
         let sink = dictation.sink
         let previousAudio = audioChain
+        // A cold start is timed from here to its first audio (automatic keep-warm, CBT-86).
+        coldStartBegan = isMicrophoneKeptWarm ? nil : .now
         dictation.audioStarted = Task { @MainActor in
             await previousAudio?.value
             do {
@@ -2036,7 +2090,7 @@ final class MacDictationController: ObservableObject {
         let changed = combined != projectSymbols
         if changed { projectSymbols = combined }
         guard changed || warmBoosterIfUnchanged else { return }
-        if preferences.isEnabled, preferences.vocabularyBoostingEnabled {
+        if preferences.isEnabled, preferences.vocabularyBoostingEnabled, boosterServesEngine {
             let terms = preferences.vocabulary.boostingTerms(projectSymbols: combined)
             let booster = vocabularyBooster
             Task.detached(priority: .utility) { await booster.warmUp(terms: terms) }
@@ -2122,7 +2176,12 @@ final class MacDictationController: ObservableObject {
                     self?.vocabularyBoostDownloadProgress = fraction
                 }
             }
-            if preferences.vocabularyBoostingEnabled {
+            isVocabularyBoostInstalled = vocabularyBooster.isInstalled()
+            // Automatic (CBT-86): an installed booster is on.
+            if preferences.vocabularyBoostingEnabled != isVocabularyBoostInstalled {
+                preferences.vocabularyBoostingEnabled = isVocabularyBoostInstalled
+            }
+            if preferences.vocabularyBoostingEnabled, boosterServesEngine {
                 let terms = preferences.vocabulary.boostingTerms(projectSymbols: projectSymbols)
                 await vocabularyBooster.warmUp(terms: terms)
             }
@@ -2137,8 +2196,8 @@ final class MacDictationController: ObservableObject {
         do {
             try await vocabularyBooster.removeModel()
             isVocabularyBoostInstalled = vocabularyBooster.isInstalled()
-            if !isVocabularyBoostInstalled, preferences.vocabularyBoostingEnabled {
-                preferences.vocabularyBoostingEnabled = false
+            if preferences.vocabularyBoostingEnabled != isVocabularyBoostInstalled {
+                preferences.vocabularyBoostingEnabled = isVocabularyBoostInstalled
             }
         } catch {
             vocabularyBoostError = "Could not remove model: \(error.localizedDescription)"
@@ -2181,7 +2240,7 @@ final class MacDictationController: ObservableObject {
         if preferences.vocabularyBoostingEnabled != oldValue.vocabularyBoostingEnabled
             || preferences.vocabulary != oldValue.vocabulary {
             isVocabularyBoostInstalled = vocabularyBooster.isInstalled()
-            if preferences.vocabularyBoostingEnabled && isVocabularyBoostInstalled {
+            if preferences.vocabularyBoostingEnabled && isVocabularyBoostInstalled && boosterServesEngine {
                 let terms = preferences.vocabulary.boostingTerms(projectSymbols: projectSymbols)
                 let booster = vocabularyBooster
                 Task.detached(priority: .utility) { await booster.warmUp(terms: terms) }
@@ -2208,8 +2267,8 @@ final class MacDictationController: ObservableObject {
             }
         }
         // A standby copy never touches the microphone (the owner applies these on taking over).
-        if lockDescriptor >= 0, preferences.keepMicrophoneWarm != oldValue.keepMicrophoneWarm {
-            audio.setKeepWarm(preferences.keepMicrophoneWarm)
+        if preferences.keepMicrophoneWarm != oldValue.keepMicrophoneWarm {
+            applyKeepWarm()
         }
         if preferences.whisperMode != oldValue.whisperMode {
             isCloudCleanupActive = Self.cloudCleanupCanRun(
@@ -2217,9 +2276,7 @@ final class MacDictationController: ObservableObject {
                 configuredProviders: configuredCloudProviders
             )
         }
-        if lockDescriptor >= 0,
-           preferences.preferBuiltInMicWithBluetooth != oldValue.preferBuiltInMicWithBluetooth
-            || preferences.whisperMode != oldValue.whisperMode {
+        if lockDescriptor >= 0, preferences.whisperMode != oldValue.whisperMode {
             audio.setWhisperMode(preferences.whisperMode)
             audio.setPreferBuiltInMicWithBluetooth(preferences.effectivePreferBuiltInMicWithBluetooth)
         }

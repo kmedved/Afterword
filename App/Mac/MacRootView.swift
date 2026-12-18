@@ -1849,13 +1849,17 @@ private struct MacTranscriptionBar: View {
 
             Divider()
 
-            Toggle(
-                "Clean Background Noise First",
-                isOn: Binding(
-                    get: { store.settings.denoiseBeforeTranscription },
-                    set: { store.settings.denoiseBeforeTranscription = $0 }
-                )
-            )
+            Button {
+                Task {
+                    await store.requestRetranscription(
+                        recordingID: recording.id,
+                        engineID: defaultID,
+                        denoiseOverride: true
+                    )
+                }
+            } label: {
+                Label("Transcribe Again, Cleaning Noise First", systemImage: "waveform.badge.minus")
+            }
 
             if let selectedTranscript {
                 Button("Identify Speakers", systemImage: "person.2") {

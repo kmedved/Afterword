@@ -428,6 +428,10 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public var captureMode: KeyboardCaptureMode
     public var warmDuration: WarmSessionDuration
     public var warmEngine: WarmSessionEngine
+    /// Automatic engine (CBT-86, on by default): the app sets `warmEngine` (and `parakeetVariant`)
+    /// to the best engine installed for this iPhone (`KeyboardAutomaticEngine`) and downloads the
+    /// best one on Wi-Fi. Picking an engine in Settings turns it off. Missing in older files: on.
+    public var automaticEngine: Bool
     /// The Parakeet model keyboard dictation uses (in the keyboard, or in the warm session) when
     /// `warmEngine` is `.parakeet`. The keyboard loads it only once Afterword has downloaded it.
     public var parakeetVariant: String
@@ -463,6 +467,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         captureMode: KeyboardCaptureMode = .automatic,
         warmDuration: WarmSessionDuration = .fifteenMinutes,
         warmEngine: WarmSessionEngine = CohereNanoKeyboardPolicy.recommendedEngine(),
+        automaticEngine: Bool = true,
         parakeetVariant: String = ParakeetModelCatalog.keyboardDefault,
         autocorrect: Bool = true,
         swipeTyping: Bool = true,
@@ -479,6 +484,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         self.captureMode = captureMode
         self.warmDuration = warmDuration
         self.warmEngine = warmEngine
+        self.automaticEngine = automaticEngine
         self.parakeetVariant = parakeetVariant
         self.autocorrect = autocorrect
         self.swipeTyping = swipeTyping
@@ -497,6 +503,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case style, captureMode, warmDuration, warmEngine, parakeetVariant, autocorrect, swipeTyping, haptics
         case autoCapitalization, formatting, vocabulary, hostCleanupTier, hostCloudModel, translation, whisperMode
+        case automaticEngine
     }
 
     public init(from decoder: Decoder) throws {
@@ -509,6 +516,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         captureMode = value(.captureMode, defaults.captureMode)
         warmDuration = value(.warmDuration, defaults.warmDuration)
         warmEngine = value(.warmEngine, defaults.warmEngine)
+        automaticEngine = value(.automaticEngine, defaults.automaticEngine)
         let variant = value(.parakeetVariant, defaults.parakeetVariant)
         parakeetVariant = ParakeetModelCatalog.preset(for: variant) == nil ? defaults.parakeetVariant : variant
         autocorrect = value(.autocorrect, defaults.autocorrect)

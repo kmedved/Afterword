@@ -103,8 +103,6 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var newFrom = ""
     @State private var newTo = ""
     @State private var microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
-    @State private var livePreview = KeyboardLivePreviewSetting.isEnabled
-    @State private var iPhoneMicWithAirPods = KeyboardMicrophoneSetting.prefersIPhoneMic
     @State private var warmCleanupTier = PhoneDictationCleanup.tier
     @ObservedObject private var fastLocal = PhoneCleanupTaggerInstaller.shared
     @State private var warmCloudModel = PhoneDictationCleanup.cloudConfig.model
@@ -275,6 +273,7 @@ struct iPhoneKeyboardSettingsView: View {
     private var dictationSection: some View {
         Section {
             let engines = keyboardEngineList
+            automaticEngineRow
             ForEach(engines.visible.filter { keyboardOffers($0.ref) }) { choice in
                 keyboardEngineRow(choice, list: engines)
             }
@@ -300,26 +299,24 @@ struct iPhoneKeyboardSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             lastDictationRow
-            Toggle("Live preview while dictating", isOn: $livePreview)
-                .onChange(of: livePreview) { _, on in
-                    KeyboardLivePreviewSetting.isEnabled = on
-                    KeyboardBridgeSignal.preferences.post()
-                }
             VStack(alignment: .leading, spacing: 4) {
-                Toggle("Use iPhone Mic with AirPods", isOn: $iPhoneMicWithAirPods)
-                    .onChange(of: iPhoneMicWithAirPods) { _, on in
-                        KeyboardMicrophoneSetting.prefersIPhoneMic = on
-                    }
-                Text("Dictation in the keyboard records with the iPhone's own microphone even while AirPods or other Bluetooth headphones are connected, instead of their call mic. Mic Calibration measures whether it helps.")
+                LabeledContent("Live preview while dictating", value: "Automatic")
+                Text("Shows your words as you speak whenever the keyboard has the memory to spare.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                LabeledContent("Microphone with AirPods", value: "Automatic")
+                Text(Self.microphoneSummary)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             NavigationLink {
                 MicCalibrationView(session: store.dictationSession) { winner in
-                    // Apply: the winning setup becomes the everyday one, and only on that tap.
-                    KeyboardMicrophoneSetting.prefersIPhoneMic = winner == .iPhoneMic
-                    iPhoneMicWithAirPods = winner == .iPhoneMic
+                    // The microphone follows the results by itself (CBT-86); Apply is only for
+                    // Whisper Mode, which stays its own choice (DEC-74).
                     model.binding(\.whisperMode).wrappedValue = winner == .whisperMode
                     KeyboardBridgeSignal.preferences.post()
                 }
@@ -331,6 +328,15 @@ struct iPhoneKeyboardSettingsView: View {
         } footer: {
             Text("\(model.preferences.style.shortDescription) Dictation runs directly inside the keyboard on iOS 26+ (falling back to Apple Speech while a model loads or over 35 s with Cohere Nano). With Apple Foundation Models on, cleanup runs on-device and automatically skips search/URL fields and 1–2 word replies.")
         }
+    }
+
+    /// What the automatic microphone choice uses at each place (CBT-86).
+    static var microphoneSummary: String {
+        let places = MicCalibrationPlace.allCases.map { place -> String in
+            let mode = MicCalibrationReport.latest(place)?.automaticMode
+            return "\(place.title): \(mode.map { $0 == .iPhoneMic ? "iPhone mic" : "AirPods mic" } ?? "AirPods mic, not calibrated")"
+        }
+        return "Mic Calibration decides by itself: on Wi-Fi it uses your Home results, elsewhere your Outdoors results. " + places.joined(separator: " · ") + "."
     }
 
     // MARK: - Engine list
@@ -376,10 +382,46 @@ struct iPhoneKeyboardSettingsView: View {
         )
     }
 
+    /// Automatic (CBT-86, the default): the best engine installed for this iPhone, chosen by
+    /// Afterword (`AfterwordStore.resolveAutomaticKeyboardEngine`).
+    private var automaticEngineRow: some View {
+        let isSelected = model.preferences.automaticEngine
+        return Button {
+            model.update { $0.automaticEngine = true }
+            if let coordinator = store.transcription, let bridge = model.bridge {
+                store.resolveAutomaticKeyboardEngine(bridge: bridge, coordinator: coordinator)
+                model.reload()
+            }
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? keyboardTint : Color.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Automatic")
+                        .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                        .foregroundStyle(.primary)
+                    Text(isSelected
+                         ? "Using \(selectedKeyboardRef.shortName): the best engine installed on this iPhone. Afterword downloads a better one on Wi-Fi and switches by itself."
+                         : "Let Afterword pick the best engine installed on this iPhone.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
     private func keyboardEngineRow(_ choice: ModelChoice, list: ModelChoiceList) -> some View {
-        let isSelected = choice.ref == selectedKeyboardRef
+        let isSelected = !model.preferences.automaticEngine && choice.ref == selectedKeyboardRef
         return Button {
             model.update { preferences in
+                // An engine picked here is kept: Automatic is off until chosen again.
+                preferences.automaticEngine = false
                 switch choice.ref.engine {
                 case CohereModelCatalog.engineID: preferences.warmEngine = .cohereNano
                 case ParakeetModelCatalog.engineID:
@@ -433,16 +475,13 @@ struct iPhoneKeyboardSettingsView: View {
     private var advancedSection: some View {
         Section {
             DisclosureGroup(isExpanded: $showsAdvanced) {
-                Picker("Capture Mode", selection: model.binding(\.captureMode)) {
-                    ForEach(KeyboardCaptureMode.allCases) { mode in
-                        Text(mode.displayName).tag(mode)
-                    }
-                }
-                Picker("Keep Warm", selection: model.binding(\.warmDuration)) {
-                    ForEach(WarmSessionDuration.allCases) { duration in
-                        Text(duration.title).tag(duration)
-                    }
-                }
+                // Automatic (CBT-86): the keyboard records by itself and turns to Afterword's warm
+                // session only when it can't (or for Whisper Mode), which stays warm 15 minutes.
+                LabeledContent("Capture", value: "Automatic")
+                Text("Dictation records in the keyboard. When it can't (or with Whisper Mode), Afterword records it and keeps the microphone ready for 15 minutes after each use.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     warmStatusBadge
                     Spacer()
@@ -1441,7 +1480,7 @@ struct MicCalibrationView: View {
                 Button("Start", systemImage: "play.fill") { model.start() }
                     .buttonStyle(.borderedProminent)
             } footer: {
-                Text("Keep your AirPods in. You'll read \(MicCalibration.sentences.count) short sentences three times: with the AirPods mic, the iPhone mic, then Whisper Mode, each set up for you. Tap Dictate on the Afterword keyboard for each one and read it straight away: there's nothing to wait for. About 6–8 minutes. Your settings stay as they are unless you tap Apply at the end.")
+                Text("Keep your AirPods in. You'll read \(MicCalibration.sentences.count) short sentences three times: with the AirPods mic, the iPhone mic, then Whisper Mode, each set up for you. Tap Dictate on the Afterword keyboard for each one and read it straight away: there's nothing to wait for. About 6–8 minutes. The microphone then follows your results by itself.")
             }
             ForEach(MicCalibrationPlace.allCases) { place in
                 if let report = MicCalibrationReport.latest(place) {
@@ -1493,15 +1532,22 @@ struct MicCalibrationView: View {
         Form {
             if let report = model.report {
                 Section("This run · \(report.place.title)") { summary(report) }
-                if let winner = report.winner {
+                if let mic = report.automaticMode {
                     Section {
-                        Button(applied == winner ? "Applied" : "Apply \(winner.title)", systemImage: "checkmark.circle") {
-                            apply(winner)
-                            applied = winner
-                        }
-                        .disabled(applied == winner)
+                        LabeledContent("Microphone with AirPods", value: mic.title)
                     } footer: {
-                        Text("Makes \(winner.title) your everyday keyboard setup. Clips also go to your hub, which scores them again with Cohere 2B.")
+                        Text("Used by itself from now on \(report.place == .home ? "on Wi-Fi" : "away from Wi-Fi"): nothing to apply. Clips also go to your hub, which scores them again with Cohere 2B.")
+                    }
+                }
+                if report.winner == .whisperMode {
+                    Section {
+                        Button(applied == .whisperMode ? "Applied" : "Turn On Whisper Mode", systemImage: "checkmark.circle") {
+                            apply(.whisperMode)
+                            applied = .whisperMode
+                        }
+                        .disabled(applied == .whisperMode)
+                    } footer: {
+                        Text("Whisper Mode scored best here. It stays your choice.")
                     }
                 }
             }
