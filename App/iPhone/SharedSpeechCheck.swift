@@ -9,7 +9,8 @@ import Foundation
 ///   space before and after (an APFS clone costs about nothing; a real copy costs Nano's size);
 /// - transcription: using only the shared group and AfterwordCore's public API, loads Cohere Nano
 ///   from `models/cohere-nano-v1`, transcribes every `check/<run>/clips/*.wav`, and formats each
-///   with `formatting.json`, `vocabulary.json` and the shared word lists, the way T3 Tabs will.
+///   with `formatting.json`, `vocabulary.json` and the shared word lists, the way T3 Tabs will,
+///   then deletes the clips (copies of the owner's recordings).
 enum SharedSpeechCheck {
     static var run: String? {
         guard let value = ProcessInfo.processInfo.environment["AFTERWORD_SHARED_SPEECH_CHECK"],
@@ -121,6 +122,8 @@ enum SharedSpeechCheck {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try encoder.encode(report).write(to: folder.appendingPathComponent("result.json"), options: .atomic)
             log.info("Shared-speech check \(run) finished: \(report.clips.count) clips")
+            // The clips are copies of the owner's recordings, in a group another app reads.
+            try? FileManager.default.removeItem(at: clipsFolder)
         } catch {
             log.warning("Shared-speech check \(run) couldn't write its result: \(error.localizedDescription)")
         }
