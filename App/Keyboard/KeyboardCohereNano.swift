@@ -100,16 +100,28 @@ final class KeyboardCohereNano {
     /// again (26–231 s on the iPhone Duo), and it carries on while the hidden keyboard's process
     /// lives. iOS may end that process before it finishes, and that isn't a load that ended the
     /// keyboard: it mustn't count toward setting the model aside (CBT-51). The next show starts
-    /// the load again, so Nano comes back with ordinary use.
+    /// the load again, so Nano comes back with ordinary use. The same goes for a transcription
+    /// under way (a dictation stopped just before the keyboard hid): iOS ending the hidden
+    /// keyboard mid-decode isn't a decode that ended it. One that really does still counts, since
+    /// the saved recording's retry runs while the keyboard is shown.
     func keyboardWillHide() {
-        guard loadTask != nil else { return }
-        CohereNanoModelStore.keyboardLoadGuard()?.end(loaded: false)
+        if loadTask != nil {
+            CohereNanoModelStore.keyboardLoadGuard()?.end(loaded: false)
+        }
+        if isTranscribing {
+            CohereNanoModelStore.keyboardTranscriptionGuard()?.end(loaded: false)
+        }
     }
 
-    /// The keyboard is back with that load still under way: it counts again if it ends the keyboard.
+    /// The keyboard is back with that load (or transcription) still under way: it counts again if
+    /// it ends the keyboard.
     func keyboardWillShow() {
-        guard loadTask != nil else { return }
-        CohereNanoModelStore.keyboardLoadGuard()?.begin()
+        if loadTask != nil {
+            CohereNanoModelStore.keyboardLoadGuard()?.begin()
+        }
+        if isTranscribing {
+            CohereNanoModelStore.keyboardTranscriptionGuard()?.begin()
+        }
     }
 
     /// Waits up to `timeout` for a load under way (or queued) to finish. Returns whether the
