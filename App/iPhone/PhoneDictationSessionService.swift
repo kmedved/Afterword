@@ -523,8 +523,8 @@ final class PhoneDictationSessionService: ObservableObject {
         if #available(iOS 26.0, *), let btExt = inputPort?.bluetoothMicrophoneExtension {
             hqSupported = btExt.highQualityRecording.isSupported
             hqEnabled = btExt.highQualityRecording.isEnabled
-            lastHQBluetooth = hqEnabled
         }
+        lastHQBluetooth = hqEnabled
         let diag = AudioRouteDiagnostics(
             surface: "iphone-warm",
             deviceName: inputPort?.portName,

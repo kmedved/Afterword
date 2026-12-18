@@ -77,6 +77,8 @@ public enum MicCalibration {
         guard let session else { return preferences }
         var effective = preferences
         effective.whisperMode = session.mode == .whisperMode
+        // Rounds 1-2 test the keyboard's own capture, even where the everyday mode is Warm Session.
+        effective.captureMode = .automatic
         effective.hostCleanupTier = .rulesOnly
         if session.mode == .whisperMode, effective.warmDuration.seconds == nil {
             effective.warmDuration = .fifteenMinutes
@@ -88,7 +90,8 @@ public enum MicCalibration {
 // MARK: - The run, shared with the keyboard
 
 /// The sentence being read now. Written by the app before every sentence; read by the keyboard
-/// at the Dictate press. A run left behind (the app ended mid-way) stops counting after 10 minutes.
+/// at the Dictate press, and refreshed every 30 s while the run goes on. The app clears it whenever
+/// it leaves the front; a run left behind by a crash stops counting after 2 minutes.
 public struct MicCalibrationSession: Codable, Equatable, Sendable {
     public var run: String
     public var place: MicCalibrationPlace
@@ -99,7 +102,7 @@ public struct MicCalibrationSession: Codable, Equatable, Sendable {
     public var updatedAt: Double
 
     public static let key = "calibration.session"
-    public static let staleAfter: TimeInterval = 10 * 60
+    public static let staleAfter: TimeInterval = 2 * 60
 
     public init(run: String, place: MicCalibrationPlace, round: Int, mode: MicCalibrationMode, sentence: Int, reference: String, updatedAt: Double = Date().timeIntervalSince1970) {
         self.run = run
@@ -355,11 +358,11 @@ public struct MicCalibrationReport: Codable, Equatable, Sendable {
     /// half the sentences; within 2 points, the quicker start.
     public var winner: MicCalibrationMode? {
         let eligible = rounds.filter { !$0.captureProblem && $0.scored.count * 2 >= MicCalibration.sentences.count && $0.wordErrorRate != nil }
-        return eligible.min { a, b in
-            let (wa, wb) = (a.wordErrorRate ?? 1, b.wordErrorRate ?? 1)
-            if abs(wa - wb) > 0.02 { return wa < wb }
-            return (a.medianStartDelayMs ?? .max) < (b.medianStartDelayMs ?? .max)
-        }?.mode
+        guard let best = eligible.compactMap(\.wordErrorRate).min() else { return nil }
+        return eligible
+            .filter { ($0.wordErrorRate ?? 1) <= best + 0.02 }
+            .min { ($0.medianStartDelayMs ?? .max) < ($1.medianStartDelayMs ?? .max) }?
+            .mode
     }
 
     static func key(_ place: MicCalibrationPlace) -> String { "calibration.report.\(place.rawValue)" }

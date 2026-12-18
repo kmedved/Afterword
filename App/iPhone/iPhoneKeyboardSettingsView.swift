@@ -1253,6 +1253,7 @@ final class MicCalibrationModel: ObservableObject {
     private var sessionSavedAt = Date.distantPast
     private var startedWarmSession = false
     private var isAdvancing = false
+    private var lifecycle: [NSObjectProtocol] = []
 
     init(session: PhoneDictationSessionService?) {
         dictationSession = session
@@ -1272,6 +1273,22 @@ final class MicCalibrationModel: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
+        // Only while Afterword is in front: in any other app the keyboard dictates as every day,
+        // and nothing there is tagged as a calibration sentence.
+        let center = NotificationCenter.default
+        lifecycle = [
+            center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
+                MicCalibrationSession.clear()
+                KeyboardBridgeSignal.preferences.post()
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.stage == .running else { return }
+                    self.saveSession()
+                    KeyboardBridgeSignal.preferences.post()
+                }
+            },
+        ]
         Task { await beginRound(0) }
     }
 
@@ -1332,7 +1349,7 @@ final class MicCalibrationModel: ObservableObject {
     private func poll() {
         guard stage == .running, let clipID else { return }
         // A long pause mustn't let the round's setup lapse in the keyboard.
-        if Date().timeIntervalSince(sessionSavedAt) > 60 { saveSession() }
+        if Date().timeIntervalSince(sessionSavedAt) > 30 { saveSession() }
         keyboardIsUp = MicCalibrationMarks.keyboardIsUp(since: runStartedAt)
         if !speakNow, MicCalibrationMarks.lastAudio() == clipID {
             speakNow = true
@@ -1351,11 +1368,11 @@ final class MicCalibrationModel: ObservableObject {
         report?.rounds[round].clips.append(clip)
         lastClip = clip
         Task { @MainActor in
-            // A moment to see what went in, then the next sentence. Results stay ignored until
-            // the next sentence (or round) is set up, so one result is never counted twice.
+            // The next sentence is published at once, so a quick next press is tagged with it,
+            // never with the one just scored. Results stay ignored until it's set up, so one
+            // result is never counted twice. The field keeps what went in: clearing it would
+            // read as undoing the dictation.
             defer { self.isAdvancing = false }
-            // The field keeps what went in: clearing it would read as undoing the dictation.
-            try? await Task.sleep(for: .milliseconds(700))
             guard self.stage == .running, self.roundIndex == round, let current = self.report?.rounds[round] else { return }
             if current.brokenCount >= MicCalibration.brokenClipsToStop {
                 self.report?.rounds[round].captureProblem = true
@@ -1381,6 +1398,8 @@ final class MicCalibrationModel: ObservableObject {
     private func finish() {
         timer?.invalidate()
         timer = nil
+        lifecycle.forEach(NotificationCenter.default.removeObserver)
+        lifecycle = []
         report?.finishedAt = Date().timeIntervalSince1970
         report?.save()
         MicCalibrationSession.clear()

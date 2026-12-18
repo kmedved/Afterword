@@ -1156,9 +1156,17 @@ def hub_2b(day, rid):
     return None
 
 
+def calibration_text(o):
+    """What went into the field, as the phone scored it (its result is the dictation's final text)."""
+    for key in ("insertedText", "cleanedText", "formattedText", "rawText"):
+        if isinstance(o.get(key), str):
+            return o[key]
+    return ""
+
+
 def calibration_broken(o, tag):
     """The phone's own rule (MicCalibrationScoring.brokenReason): nothing came back, a late start, or far too short."""
-    if not calibration_words(o.get("rawText")):
+    if not calibration_words(calibration_text(o)):
         return "nothing came back"
     if is_int(tag.get("startDelayMs")) and tag["startDelayMs"] > CALIBRATION_LATE_MS:
         return "late start"
@@ -1179,14 +1187,21 @@ def calibration_summary(clips):
     """Per run, per round: word error rates against the shown sentence (the phone's live text and the hub's 2B),
     the start delay, which mic the sound points to, and the clips the phone's rule calls broken."""
     runs = {}
+    seen = set()
     for c in sorted(clips, key=lambda c: c["record"]["capturedAt"]):
         tag, o = c["tag"], c["record"]
+        # One clip per sentence, the first, as on the phone (a second press for the same sentence isn't scored).
+        key = (tag["run"], tag["round"], tag["sentence"])
+        if key in seen:
+            continue
+        seen.add(key)
         run = runs.setdefault(tag["run"], {"run": tag["run"], "place": tag.get("place"), "deviceID": c["deviceID"],
                                            "startedAt": o["capturedAt"], "rounds": {}, "sources": []})
-        run["sources"].append({"kind": "dictation", "deviceID": c["deviceID"], "id": o["id"]})
+        # `capturedAt` too: the Mac's report sweep reads sources as TrainingSourceRef and drops a report without it.
+        run["sources"].append({"kind": "dictation", "deviceID": c["deviceID"], "id": o["id"], "capturedAt": o["capturedAt"]})
         rnd = run["rounds"].setdefault(tag["round"], {"round": tag["round"], "mode": tag["mode"], "clips": []})
         two_b = hub_2b(c["day"], o["id"])
-        live = word_errors(tag["reference"], o.get("rawText"))
+        live = word_errors(tag["reference"], calibration_text(o))
         rnd["clips"].append({
             "id": o["id"], "sentence": tag["sentence"], "words": live[1], "liveErrors": live[0],
             "hub2bErrors": word_errors(tag["reference"], two_b)[0] if two_b is not None else None,
