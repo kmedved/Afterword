@@ -163,6 +163,7 @@ final class KeyboardViewController: UIInputViewController {
         isShown = true
         inKeyboardUnavailable = false
         KeyboardCohereNano.shared.keyboardWillShow()
+        if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: true) }
         reportFullAccess(force: true)
         reloadPreferences()
         // Opt-in diagnostics past their 7 days are deleted, whether or not they're still on.
@@ -310,6 +311,7 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardParakeet.shared.cancelQueuedLoad()
         KeyboardCohereNano.shared.cancelQueuedLoad()
         KeyboardCohereNano.shared.keyboardWillHide()
+        if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: false) }
         host?.keyboardWillDisappear()
         #if AFTERWORD_OWNER_BUILD
         KeyboardTrainingCapture.shared?.keyboardWillDisappear()
@@ -548,7 +550,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func reloadPreferences() {
-        preferences = KeyboardKitPreferences.current
+        // While Mic Calibration runs a round, its mode decides Whisper Mode and cleanup (CBT-75).
+        preferences = MicCalibration.effective(KeyboardKitPreferences.current, session: MicCalibrationSession.current())
     }
 
     private func makeLocalDictation() -> KeyboardLocalDictation {

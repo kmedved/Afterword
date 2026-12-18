@@ -196,6 +196,10 @@ public enum TrainingNightly {
         var analyzed: [TrainingAnalyzedDictation] = []
         for entry in vault.liveDictations(now: now) {
             let record = entry.item.record
+            // Mic Calibration clips are read sentences, some from setups tested to fail: they're
+            // scored against the sentence (`training-pull.py calibration`), never in the daily
+            // analysis, its trends or its proposals (CBT-75).
+            guard record.calibration == nil else { continue }
             let refs = entry.store.readDerived(
                 TrainingReferenceTranscripts.self, id: record.id, capturedAt: record.capturedAt, suffix: TrainingReferenceTranscripts.fileSuffix
             )

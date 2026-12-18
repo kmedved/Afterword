@@ -409,6 +409,13 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     }
     // The iPhone's own microphone among the inputs WebKit lists (labels appear once a
     // microphone has been granted, so this runs after the first open), and every label.
+    const pinnedTo = (id) => Object.assign({}, audio, { deviceId: { exact: id } });
+    function rememberedMic() {
+      try { return localStorage.getItem("afterword.iPhoneMic") || null; } catch (e) { return null; }
+    }
+    function rememberMic(id) {
+      try { if (id) { localStorage.setItem("afterword.iPhoneMic", id); } else { localStorage.removeItem("afterword.iPhoneMic"); } } catch (e) {}
+    }
     async function iPhoneMicrophone() {
       const inputs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
       const mic = inputs.find((d) => /iphone|built-in/i.test(d.label || ""));
@@ -423,22 +430,39 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
       const stale = () => start !== generation;
       let s = null, c = null, opened = { audio }, pinned = null, inputs = null;
       try {
-        s = await navigator.mediaDevices.getUserMedia({ audio });
-        if (stale()) return release(s);
-        // "Use iPhone Mic with AirPods": open again, asking for the iPhone's microphone by its
-        // device, so WebKit routes to it rather than a connected Bluetooth headset (CBT-71).
-        if (preferIPhone) {
-          const mic = await iPhoneMicrophone();
+        // "Use iPhone Mic with AirPods": straight to the iPhone's own microphone once its device
+        // is known, never the AirPods first. Opening those and then switching took about 2 s, and
+        // every sentence lost its start (CBT-71 round 2).
+        const known = preferIPhone ? rememberedMic() : null;
+        if (known) {
+          s = await navigator.mediaDevices.getUserMedia({ audio: pinnedTo(known) }).catch(() => null);
           if (stale()) return release(s);
-          pinned = mic.label;
-          inputs = mic.all;
-          if (mic.id) {
-            const pinnedAudio = Object.assign({}, audio, { deviceId: { exact: mic.id } });
-            release(s);
-            s = null;
-            s = await navigator.mediaDevices.getUserMedia({ audio: pinnedAudio });
+          if (s) {
+            opened = { audio: pinnedTo(known) };
+            const t = s.getAudioTracks()[0];
+            pinned = (t && t.label) || "remembered";
+          } else {
+            rememberMic(null);
+          }
+        }
+        if (!s) {
+          s = await navigator.mediaDevices.getUserMedia({ audio });
+          if (stale()) return release(s);
+          // The first time (or after the remembered device went away): find the iPhone's
+          // microphone among the inputs, remember it, and open it by its device.
+          if (preferIPhone) {
+            const mic = await iPhoneMicrophone();
             if (stale()) return release(s);
-            opened = { audio: pinnedAudio };
+            pinned = mic.label;
+            inputs = mic.all;
+            if (mic.id) {
+              rememberMic(mic.id);
+              release(s);
+              s = null;
+              s = await navigator.mediaDevices.getUserMedia({ audio: pinnedTo(mic.id) });
+              if (stale()) return release(s);
+              opened = { audio: pinnedTo(mic.id) };
+            }
           }
         }
         c = new AudioContext();

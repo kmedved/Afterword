@@ -76,6 +76,11 @@ final class PhoneDictationSessionService: ObservableObject {
         engine: WarmSessionEngine, parakeetVariant: String
     )?
     private var recordingStartedAt: Date?
+    /// Mic Calibration (CBT-75): the round's sentence for the dictation under way, the press
+    /// (the keyboard's start command) to recording, and the AirPods link quality last seen.
+    private var calibrationJob: (jobID: String, session: MicCalibrationSession, startDelayMs: Int?)?
+    private var startCommandAt: Date?
+    private var lastHQBluetooth: Bool?
     private var transcription: Task<Void, Never>?
     /// The last queued keyboard command handled (`KeyboardBridge.commands(after:)`).
     private var lastCommandID: String?
@@ -179,8 +184,9 @@ final class PhoneDictationSessionService: ObservableObject {
         }
     }
 
+    /// The keyboard's preferences, with a running Mic Calibration round's mode on top (CBT-75).
     var preferences: KeyboardPreferences {
-        bridge?.preferences ?? .default
+        MicCalibration.effective(bridge?.preferences ?? .default, session: MicCalibrationSession.current())
     }
 
     // MARK: - Launch requests
@@ -517,6 +523,7 @@ final class PhoneDictationSessionService: ObservableObject {
         if #available(iOS 26.0, *), let btExt = inputPort?.bluetoothMicrophoneExtension {
             hqSupported = btExt.highQualityRecording.isSupported
             hqEnabled = btExt.highQualityRecording.isEnabled
+            lastHQBluetooth = hqEnabled
         }
         let diag = AudioRouteDiagnostics(
             surface: "iphone-warm",
@@ -697,6 +704,7 @@ final class PhoneDictationSessionService: ObservableObject {
     private func handle(_ command: KeyboardCommand) async {
         switch command.kind {
         case .start:
+            startCommandAt = Date()
             guard WarmDictationPolicy.startDecision(
                 activeJobID: activeJob?.id,
                 requestedJobID: command.jobID,
@@ -767,6 +775,11 @@ final class PhoneDictationSessionService: ObservableObject {
         }
         activeJob = (jobID, style, document, blocksCleanup, micName, whisperMode, preferences.warmEngine, preferences.parakeetVariant)
         recordingStartedAt = Date()
+        calibrationJob = MicCalibrationSession.current().map { session in
+            (jobID, session, startCommandAt.map { Int((Date().timeIntervalSince($0) * 1_000).rounded()) })
+        }
+        // The warm session's microphone is already running: audio is arriving from here.
+        if let calibrationJob { MicCalibrationMarks.audioArrived(calibrationJob.session.clipID) }
         state = .recording
         // Fast Local loads while the user speaks (a no-op once loaded, or on another tier).
         if !blocksCleanup, !whisperMode { PhoneDictationCleanup.prepareLocalTaggerIfSelected() }
@@ -811,7 +824,21 @@ final class PhoneDictationSessionService: ObservableObject {
         recordingStartedAt = nil
         publishSnapshot(signal: true)
         let preferences = preferences
+        // Mic Calibration: measured before transcription, reported (with the text) once it's out.
+        let calibration = calibrationJob?.jobID == job.id ? calibrationJob : nil
+        calibrationJob = nil
+        let calibrationResult: MicCalibrationResult? = calibration.map { calibration in
+            let lowBand = captured.flatMap { MicCalibrationSoundProfile.lowBandDB(audioURL: $0.url) }
+            return MicCalibrationResult(
+                clip: calibration.session.clipID, text: "", startDelayMs: calibration.startDelayMs,
+                audioSeconds: captured?.duration,
+                p90DBFS: captured.flatMap { DictationAudioLevels.measure(audioURL: $0.url)?.activeP90DBFS },
+                lowBandDB: lowBand, micBySound: MicCalibrationSoundProfile.micBySound(lowBandDB: lowBand),
+                hqBluetooth: lastHQBluetooth, engine: preferences.warmEngine.rawValue
+            )
+        }
         guard let captured, captured.duration >= WarmDictationPolicy.minimumDuration else {
+            calibrationResult?.save()
             if let captured { try? FileManager.default.removeItem(at: captured.url) }
             activeJob = nil
             recordWarmTelemetry(
@@ -829,6 +856,7 @@ final class PhoneDictationSessionService: ObservableObject {
         }
         // Whisper Mode keeps the -60 dBFS digital-silence guard (`1e-3`) consistently across engines.
         if job.whisperMode, WarmDictationPolicy.isSilent(loudestPeak: captured.loudestPeak, whisperMode: true) {
+            calibrationResult?.save()
             try? FileManager.default.removeItem(at: captured.url)
             activeJob = nil
             recordWarmTelemetry(
@@ -935,6 +963,7 @@ final class PhoneDictationSessionService: ObservableObject {
             switch outcome {
             case .success:
                 guard let text = formatted, !text.isEmpty else {
+                    calibrationResult?.save()
                     self.recordWarmTelemetry(
                         engine: job.engine,
                         parakeetVariant: job.parakeetVariant,
@@ -951,14 +980,21 @@ final class PhoneDictationSessionService: ObservableObject {
                 #if AFTERWORD_OWNER_BUILD
                 // Training Capture: the clip waits (moved, not deleted) for the keyboard to say the
                 // text went into a field capture allows; never from a search or URL field.
+                var heard = calibrationResult
+                heard?.text = text
                 if !job.blocksCleanup, var record = training {
                     record.totalMs = stopToFieldMs
+                    record.calibration = calibration?.session.trainingTag(heard)
                     PhoneTrainingCapture.stageWarm(record, audio: captured.url, jobID: job.id)
                 }
+                #else
+                var heard = calibrationResult
+                heard?.text = text
                 #endif
                 self.bridge?.publishResult(
                     KeyboardResult(jobID: job.id, text: text, style: job.style, source: .warmSession, document: job.document)
                 )
+                heard?.save()
                 #if AFTERWORD_OWNER_BUILD
                 // By then the keyboard has kept (or dropped) the clip: what changed goes to the hub.
                 Task { @MainActor in
@@ -980,6 +1016,7 @@ final class PhoneDictationSessionService: ObservableObject {
                 // Names the finished job, so the keyboard ties the result to its own dictation.
                 self.publishSnapshot(signal: true, jobID: job.id)
             case .failure(let message):
+                calibrationResult?.save()
                 self.recordWarmTelemetry(
                     engine: job.engine,
                     parakeetVariant: job.parakeetVariant,

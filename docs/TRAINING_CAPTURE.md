@@ -186,6 +186,25 @@ capture lost to an interruption, such as another app taking the audio session: s
 samples written inside the clip (runs of 100 ms or more), and seconds of capture time that never
 reached the file (estimated from the clock against the audio written). Either one at 0.1 s or more
 makes `captureComplete` false.
+`calibration` appears only on Mic Calibration dictations (Settings › Keyboard & Dictation › Mic
+Calibration, CBT-75) and is optional: records without it read as before, and readers that don't know
+it ignore it.
+
+```json
+"calibration":{"run":"<uuid>","place":"home","round":2,"mode":"iphone-mic","sentence":3,
+ "reference":"Please pick up milk, eggs, and a loaf of bread.","startDelayMs":420,
+ "lowBandDB":6.8,"micBySound":"iphone","hqBluetooth":null}
+```
+
+`mode` is the round's mic setup: `airpods` (the AirPods' call mic, as everyday), `iphone-mic` (the
+iPhone's own microphone by device) or `whisper` (Whisper Mode's warm session with high-quality
+Bluetooth). `startDelayMs` runs from the Dictate press to the first audio. `lowBandDB` is the
+80–150 Hz band over the 300–3,000 Hz band. The AirPods' call mic lifts the low end (+12 to +21 dB,
+against +5 to +8 on the iPhone), so `micBySound` judges the mic from the sound rather than WebKit's
+device label. The nightly analysis skips these clips. On the hub, `training-pull.py calibration`
+scores them per round against `reference`, both the phone's text and a Cohere 2B re-transcription,
+in `reports/calibration-<run>.{json,md}`. Every pull does this for new runs, and calibration clips
+never raise an alert or go to blind listening.
 
 #### `outcomes.jsonl`
 

@@ -150,6 +150,11 @@ final class KeyboardLocalDictation {
     private var captureSampleRate: Double?
     /// Active microphone label reported by WebKit `MediaStreamTrack.label`, when exposed.
     private var captureDeviceName: String?
+    /// Mic Calibration's sentence when this dictation was pressed (CBT-75), the press, and the
+    /// first audio after it.
+    private var calibration: MicCalibrationSession?
+    private var armedAt: ContinuousClock.Instant?
+    private var firstAudioAt: ContinuousClock.Instant?
     private var livePreview = KeyboardLivePreview()
     /// The live preview's recognizer (`KeyboardLiveSpeechPreview`, iOS 26+).
     private var liveSpeech: AnyObject?
@@ -208,10 +213,15 @@ final class KeyboardLocalDictation {
         captureDeviceName = nil
         transcription?.cancel()
         transcription = nil
+        calibration = MicCalibrationSession.current()
+        armedAt = .now
+        firstAudioAt = nil
         let capture = self.capture ?? makeCapture(in: hostView)
         capture.attach(to: hostView)
         phase = .arming
-        capture.start(preferIPhoneMic: KeyboardMicrophoneSetting.prefersIPhoneMic)
+        capture.start(preferIPhoneMic: MicCalibration.prefersIPhoneMic(
+            session: calibration, everyday: KeyboardMicrophoneSetting.prefersIPhoneMic
+        ))
         return true
     }
 
@@ -418,6 +428,11 @@ final class KeyboardLocalDictation {
             // A chunk already written (a repeat) never goes in twice.
             guard chunks.accept(sequence: sequence) else { return }
             chunks.written(peak: peak, seconds: Double(data.count / 2) / max(1, pcm.sampleRate))
+            if firstAudioAt == nil {
+                firstAudioAt = .now
+                // Mic Calibration's screen shows "Speak now" only once audio is arriving.
+                if let calibration { MicCalibrationMarks.audioArrived(calibration.clipID) }
+            }
             pcm.append(data)
             capturePeak = max(capturePeak, peak)
             onLoudness?(20 * log10(max(peak, 0.000_8)))
@@ -482,6 +497,14 @@ final class KeyboardLocalDictation {
     }
 
     private func deliver(_ outcome: Outcome) {
+        // A Mic Calibration dictation that ended before transcription still reports back, so its
+        // screen counts it as broken and moves on.
+        if let calibration {
+            let startDelayMs = armedAt.flatMap { armed in
+                firstAudioAt.map { Int((Self.seconds(armed.duration(to: $0)) * 1_000).rounded()) }
+            }
+            MicCalibrationResult(clip: calibration.clipID, text: "", startDelayMs: startDelayMs).save()
+        }
         _ = onOutcome?(outcome)
     }
 
@@ -619,6 +642,10 @@ final class KeyboardLocalDictation {
         let document = jobDocument
         let stoppedAt = lastStoppedAt
         let sampleRate = captureSampleRate
+        let calibration = self.calibration
+        let startDelayMs = armedAt.flatMap { armed in
+            firstAudioAt.map { Int((Self.seconds(armed.duration(to: $0)) * 1_000).rounded()) }
+        }
         // Stop to the page's last buffer (the fallback when the page never answers).
         let flush = stoppedAt.map { Self.seconds($0.duration(to: .now)) }
         // Audio an interruption took (`KeyboardCaptureLossMeter`), a write that failed, or a
@@ -687,6 +714,18 @@ final class KeyboardLocalDictation {
                 return
             }
             let outcome = finished.outcome
+            // Mic Calibration: measured before the WAV moves, reported once the text is in.
+            let calibrationResult = calibration.map { session -> MicCalibrationResult in
+                let levels = finished.levels ?? DictationAudioLevels.measure(audioURL: url)
+                let lowBand = MicCalibrationSoundProfile.lowBandDB(audioURL: url)
+                var text = ""
+                if case .text(let said, _) = outcome { text = said }
+                return MicCalibrationResult(
+                    clip: session.clipID, text: text, startDelayMs: startDelayMs, audioSeconds: record.seconds,
+                    p90DBFS: levels?.activeP90DBFS, lowBandDB: lowBand,
+                    micBySound: MicCalibrationSoundProfile.micBySound(lowBandDB: lowBand), engine: finished.engineID
+                )
+            }
             var typed = false
             var finishedAllowsCapture = false
             #if AFTERWORD_OWNER_BUILD
@@ -732,13 +771,12 @@ final class KeyboardLocalDictation {
                     #if AFTERWORD_OWNER_BUILD
                     // Training first: the WAV is moved into its day folder, never copied.
                     if typed, !keepsNothing, let trainingInsertion, let training = KeyboardTrainingCapture.shared {
-                        let kept = training.keepDictation(
-                            Self.trainingRecord(
-                                record: record, finished: finished, context: context, ledger: ledger,
-                                sampleRate: sampleRate, inserted: trainingInsertion
-                            ),
-                            audio: wavURL
+                        var keptRecord = Self.trainingRecord(
+                            record: record, finished: finished, context: context, ledger: ledger,
+                            sampleRate: sampleRate, inserted: trainingInsertion
                         )
+                        keptRecord.calibration = calibration?.trainingTag(calibrationResult)
+                        let kept = training.keepDictation(keptRecord, audio: wavURL)
                         keptForTraining = kept
                         if kept?.audioFile != nil { return }
                     }
@@ -753,6 +791,7 @@ final class KeyboardLocalDictation {
             #if AFTERWORD_OWNER_BUILD
             if let keptForTraining { self?.onTrainingKept?(keptForTraining) }
             #endif
+            calibrationResult?.save()
             if KeyboardDiagnosticCapture.shared.isActive, !keepsNothing {
                 let deliveryName: String = switch settlement {
                 case .typed: "typed"
