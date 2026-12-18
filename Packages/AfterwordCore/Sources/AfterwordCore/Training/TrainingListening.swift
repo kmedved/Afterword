@@ -101,7 +101,9 @@ public enum TrainingAudible {
                 }
             }
         }
-        return TrainingAudibleScore(errors: cost[n][m], words: heard.filter(\.isCertain).count)
+        let words = heard.filter(\.isCertain).count
+        // Nothing heard for certain: nothing to score (extra words alone are no evidence).
+        return TrainingAudibleScore(errors: words > 0 ? cost[n][m] : 0, words: words)
     }
 }
 

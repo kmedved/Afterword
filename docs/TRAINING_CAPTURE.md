@@ -725,10 +725,11 @@ for it. The process below needs no labelling from him.
   - **gap**: a clip with 100 ms or more of exact-zero samples inside it (a live microphone never
     gives that: the mic was suspended upstream), whatever `droppedChunks` and `captureComplete` say.
 
-  At most one alert per device and kind per 6 hours of captures. Each goes to `alerts.jsonl`
-  (counts, engine names and the capture's own reasons, never the words; kept 90 days like
-  `pulls.jsonl`). `training-pull.py check [--now <unix time>] [--dry-run]` runs it by hand or
-  replays a past moment.
+  At most one alert per device and kind per 6 hours of captures; a phone catching up with
+  several bursts at once gets one alert covering them all. Each goes to `alerts.jsonl` (counts,
+  capture times, engine names and the capture's own reasons, never the words), kept only while
+  the captures it counts are inside the window and removed by Delete Everything.
+  `training-pull.py check [--now <unix time>] [--dry-run]` runs it by hand or replays a past moment.
 - **Nightly**: the report gains a one-line summary, which is also posted as the night's notification
   ("7 dictations · 4 fell back to another engine (…) · 4 undone or re-dictated · 1 probably misheard ·
   5 noisy · 1 with audio lost mid-clip · 7 on a Bluetooth headset mic"), and a **Clip Health**

@@ -841,7 +841,8 @@ def sweep_locked(vault, now):
     sweep_diagnostics(vault, now)
     filter_jsonl(vault.p("pulls.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     filter_jsonl(vault.p("nightly.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
-    filter_jsonl(vault.p(ALERTS), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
+    with flocked(vault.p(ALERTS_LOCK)):  # never between an alert's read and its append
+        filter_jsonl(vault.p(ALERTS), lambda o: is_num(o.get("upTo")) and o["upTo"] > vault_floor)
     sweep_reports(vault, now, vault_floor)
 
     fixtures_path = vault.p("fixtures", "fixtures.json")
@@ -1066,9 +1067,9 @@ def internal_silence(path):
             pcm = pcm[:len(pcm) - len(pcm) % frame]
             need = max(1, int(GAP_SECONDS * rate))
             longest = 0
-            for m in re.finditer(rb"(?:\x00\x00)+", pcm):
+            for m in re.finditer(rb"\x00+", pcm):
                 start, end = m.start(), m.end()
-                start += (-start) % frame  # whole frames only
+                start += (-start) % frame  # the whole frames inside the run of zero bytes
                 end -= end % frame
                 if end - start >= need * frame and start > 0 and end < len(pcm):
                     longest = max(longest, (end - start) // frame)
@@ -1086,16 +1087,18 @@ def engine_name(e):
     return ENGINE_NAMES.get(e, e) if isinstance(e, str) and e else "?"
 
 
-def newest_burst(times, need, window=ALERT_WINDOW):
-    """In sorted capture times, the newest `need` within `window` seconds, widened back over every earlier one less
-    than `window` before the next (the whole run of trouble): (first index, last index), or None."""
-    for j in range(len(times) - 1, need - 2, -1):
-        if times[j] - times[j - need + 1] <= window:
-            i = j - need + 1
-            while i > 0 and times[i] - times[i - 1] <= window:
-                i -= 1
-            return i, j
-    return None
+def bursts(times, need, window=ALERT_WINDOW):
+    """In sorted capture times: (first index, last index) of the oldest and of the newest `need` within `window`
+    seconds of each other, the oldest widened back over every earlier one less than `window` before the next (the
+    whole run of trouble). None if there is none. A phone catching up can bring several at once; one alert covers
+    them all."""
+    found = [j for j in range(need - 1, len(times)) if times[j] - times[j - need + 1] <= window]
+    if not found:
+        return None
+    i = found[0] - need + 1
+    while i > 0 and times[i] - times[i - 1] <= window:
+        i -= 1
+    return i, found[-1]
 
 
 def local_time(ts, now):
@@ -1138,7 +1141,7 @@ def find_alerts(vault, now, notified_up_to):
                 hits = [o for o, oc in items if (oc or {}).get("outcome") in ("undone", "redictated")]
             up_to = notified_up_to.get((dev, kind))
             hits = [o for o in hits if up_to is None or o["capturedAt"] > up_to]
-            burst = newest_burst([o["capturedAt"] for o in hits], need)
+            burst = bursts([o["capturedAt"] for o in hits], need)
             if burst is None or (up_to is not None and hits[burst[1]]["capturedAt"] - up_to < ALERT_COOLDOWN):
                 continue
             covered = hits[burst[0]:burst[1] + 1]
@@ -1261,6 +1264,11 @@ def listen_record(vault, rid, listener, body, now=None):
                 continue
             dev_dir = vault.p("devices", dev)
             with flocked(os.path.join(dev_dir, ".lock")):
+                # The hub's own Forget takes only this lock: check again, now, that it is still kept.
+                now = max(now, time.time())
+                if not any(d == dev and k["id"] == rid and k.get("generation") == o.get("generation")
+                           for d, k, _ in kept_dictations(vault, now)):
+                    break
                 derived = ensure_dir(dev_dir, utc_day(o["capturedAt"]), "derived")
                 path = os.path.join(derived, f"{rid}.{LISTEN_SUFFIX}")
                 record = {"schema": LISTEN_SCHEMA, "v": 1, "id": rid, "capturedAt": o["capturedAt"],
@@ -1825,6 +1833,8 @@ def delete_hub(vault, now=None):
             remove_path(vault.p("fixtures"))
         for folder in ("reports", DIAGNOSTICS_DIR, STAGING_DIR, HANDOFF_DIR):
             remove_path(vault.p(folder))
+        with flocked(vault.p(ALERTS_LOCK)):
+            remove_path(vault.p(ALERTS))
     return s["purgeBefore"]
 
 

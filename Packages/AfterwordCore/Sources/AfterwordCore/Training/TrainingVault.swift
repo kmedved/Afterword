@@ -319,6 +319,8 @@ public final class TrainingVault: @unchecked Sendable {
             for folder in [Self.fixturesFolderName, Self.reportsFolderName, Self.stagingFolderName, Self.handoffFolderName, "diagnostics"] {
                 try? fileManager.removeItem(at: root.appendingPathComponent(folder, isDirectory: true))
             }
+            // `alerts.jsonl`: the hub's clip-health alerts (capture times, counts; DEC-51).
+            try? fileManager.removeItem(at: root.appendingPathComponent("alerts.jsonl"))
         }
     }
 

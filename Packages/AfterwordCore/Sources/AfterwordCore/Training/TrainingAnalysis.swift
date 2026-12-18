@@ -476,26 +476,70 @@ public enum TrainingAttributor {
         return agreedSpans(record.rawText, best: best.text, others: others.map(\.text))
     }
 
-    /// Short spans (up to four words) every independent engine heard the same way, with the same
-    /// neighbours, and the engine used heard differently: "Passing, does this" where both heard
-    /// "Testing, does this". Hesitations one engine writes and another drops never count.
+    /// Short spans (up to four words) every independent engine heard the same way, at the same
+    /// place with the same neighbours, and the engine used heard differently: "Passing, does this"
+    /// where both heard "Testing, does this". Agreement is read off each engine's alignment to the
+    /// best one, so a phrase said twice can't vouch for the other time. Hesitations one engine
+    /// writes and another drops never count.
     private static func agreedSpans(_ raw: String, best: String, others: [String]) -> [TrainingAttributedSpan] {
-        let otherWords = others.map(TrainingText.words)
-        return TrainingText.hunks(TrainingText.words(raw), TrainingText.words(best)).compactMap { hunk in
-            guard !hunk.added.isEmpty, hunk.added.count <= 4, hunk.removed.count <= 4,
-                  !hunk.added.allSatisfy({ TrainingText.fillers.contains($0) }) else { return nil }
-            let pattern = hunk.before + hunk.added + hunk.after
-            guard pattern.count >= 2, otherWords.allSatisfy({
-                TrainingText.contains($0, pattern, atStart: hunk.before.isEmpty, atEnd: hunk.after.isEmpty)
-            }) else { return nil }
-            return TrainingAttributedSpan(
-                bucket: .asrMiss,
-                produced: hunk.removed.joined(separator: " "),
-                expected: hunk.added.joined(separator: " "),
-                evidence: "references-agree",
-                words: max(hunk.removed.count, hunk.added.count)
-            )
+        let heard = TrainingText.words(raw), reference = TrainingText.words(best)
+        let agreed: [Set<Int>] = others.map { other in
+            Set(alignment(reference, TrainingText.words(other)).compactMap { $0.a != nil && $0.b != nil ? $0.a : nil })
         }
+        var spans: [TrainingAttributedSpan] = []
+        var removed: [String] = [], added: [Int] = []
+        func flush() {
+            defer { removed = []; added = [] }
+            guard let low = added.min(), let high = added.max(), added.count <= 4, removed.count <= 4,
+                  !added.allSatisfy({ TrainingText.fillers.contains(reference[$0]) }) else { return }
+            let neighbours = [low - 1, high + 1].filter { reference.indices.contains($0) }
+            guard !neighbours.isEmpty else { return }
+            let needed = Array(low...high) + neighbours
+            guard agreed.allSatisfy({ set in needed.allSatisfy(set.contains) }) else { return }
+            spans.append(TrainingAttributedSpan(
+                bucket: .asrMiss,
+                produced: removed.joined(separator: " "),
+                expected: (low...high).map { reference[$0] }.joined(separator: " "),
+                evidence: "references-agree",
+                words: max(removed.count, high - low + 1)
+            ))
+        }
+        for step in alignment(heard, reference) {
+            switch (step.a, step.b) {
+            case (_?, _?): flush()
+            case let (i?, nil): removed.append(heard[i])
+            case let (nil, j?): added.append(j)
+            default: break
+            }
+        }
+        flush()
+        return spans
+    }
+
+    /// A longest-common-subsequence alignment of `a` and `b`: matched pairs, and indices only one
+    /// side has.
+    static func alignment(_ a: [String], _ b: [String]) -> [(a: Int?, b: Int?)] {
+        let n = a.count, m = b.count
+        var lcs = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
+        if n > 0, m > 0 {
+            for i in stride(from: n - 1, through: 0, by: -1) {
+                for j in stride(from: m - 1, through: 0, by: -1) {
+                    lcs[i][j] = a[i] == b[j] ? lcs[i + 1][j + 1] + 1 : max(lcs[i + 1][j], lcs[i][j + 1])
+                }
+            }
+        }
+        var out: [(a: Int?, b: Int?)] = []
+        var i = 0, j = 0
+        while i < n || j < m {
+            if i < n, j < m, a[i] == b[j] {
+                out.append((i, j)); i += 1; j += 1
+            } else if j == m || (i < n && lcs[i + 1][j] >= lcs[i][j + 1]) {
+                out.append((i, nil)); i += 1
+            } else {
+                out.append((nil, j)); j += 1
+            }
+        }
+        return out
     }
 
     /// `Cohere 2B`, `cohere-2b` and `cohere2B` are the same engine.
