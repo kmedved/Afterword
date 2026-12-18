@@ -76,6 +76,10 @@ final class LoginItemService: ObservableObject {
     /// refreshes the agent, and hands a launch the agent didn't make over to it. Returns true when
     /// this process should quit because launchd is starting the app.
     func adoptLaunch() -> Bool {
+        // After a crash AppKit asks, before the app even finishes launching, whether to reopen its
+        // windows; on an unattended Mac a restarted copy waited on that alert for good (the hub,
+        // CBT-90). Afterword doesn't restore window state, so it never asks.
+        defaults.set(true, forKey: "ApplePersistenceIgnoreState")
         // The old login item becomes the agent's Launch at Login, and is removed so the app never
         // starts twice at login.
         if defaults.object(forKey: Self.launchAtLoginKey) == nil {
@@ -121,7 +125,8 @@ final class LoginItemService: ObservableObject {
         }
         let plist: [String: Any] = [
             "Label": Self.label,
-            "ProgramArguments": [executable],
+            // `-ApplePersistenceIgnoreState YES`: never the "reopen windows?" alert after a crash.
+            "ProgramArguments": [executable, "-ApplePersistenceIgnoreState", "YES"],
             "RunAtLoad": launchAtLogin,
             "KeepAlive": ["SuccessfulExit": false],
             "LimitLoadToSessionType": "Aqua",
