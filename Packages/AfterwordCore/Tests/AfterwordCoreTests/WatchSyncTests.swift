@@ -144,8 +144,42 @@ struct WatchSyncTests {
 
         let outcome = try await inbox.commitTakenFile(durableFileURL: source, metadata: metadata)
         #expect(outcome.acknowledgment.audioSHA256 == manifest.audioSHA256)
+        // The retry still reports the audio the first attempt stored, so the iPhone records its upload.
+        #expect(outcome.disposition == .attachedToExistingRecording)
         let reopened = try WatchInboxHandler(repository: repo, ledgerFileURL: ledger)
         #expect(await reopened.ledgerEntry(for: manifest.id)?.audioSHA256 == manifest.audioSHA256)
+    }
+
+    @Test("A retry after a new Watch recording was saved but its ledger write failed reports it as new")
+    func watchInboxRetryAfterLedgerFailureReportsNew() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("library"))
+        let ledger = root.appendingPathComponent("ledger.json")
+        let inbox = try WatchInboxHandler(repository: repo, ledgerFileURL: ledger)
+        let audio = Data(repeating: 0x3B, count: 128)
+        let source = root.appendingPathComponent("taken.aac")
+        try audio.write(to: source)
+        let manifest = RecordingManifest(
+            id: UUID(), createdAt: Date(), sourceDevice: .appleWatch, audioFilename: "audio.aac",
+            durationMs: 1_000, audioByteCount: Int64(audio.count), audioSHA256: AudioDigest.sha256Hex(data: audio)
+        )
+        let metadata = WatchTransferMetadata(manifest: manifest)
+
+        try FileManager.default.createDirectory(at: ledger, withIntermediateDirectories: false)
+        await #expect(throws: (any Error).self) {
+            _ = try await inbox.commitTakenFile(durableFileURL: source, metadata: metadata)
+        }
+        #expect(try await repo.loadRecording(id: manifest.id)?.hasLocalAudio == true)
+        try FileManager.default.removeItem(at: ledger)
+
+        let retry = try await inbox.commitTakenFile(durableFileURL: source, metadata: metadata)
+        #expect(retry.disposition == .committedNew)
+        #expect(await inbox.ledgerEntry(for: manifest.id) != nil)
+
+        // Once ledgered, a later delivery is a true duplicate.
+        let duplicate = try await inbox.commitTakenFile(durableFileURL: source, metadata: metadata)
+        #expect(duplicate.disposition == .deduplicatedMatchingDigest)
     }
 
     @Test("WatchInboxHandler refuses corrupt audio, deduplicates matching retries, and blocks resurrection after purge")

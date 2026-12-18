@@ -245,6 +245,18 @@ struct TranslationEditTests {
         #expect(field.text == "On my way")
     }
 
+    @Test("A dictation in a field that refuses Chinese gets its English back, for the Insert offer")
+    func rejectingFieldDictation() {
+        let field = Field("Earlier. On my way ")
+        field.rejectsNonASCII = true
+        let applied = KeyboardTranslationEdit.applyToDictation(
+            "在路上了", inserted: "On my way ", before: "Earlier. ", after: "", document: field.document,
+            engine: .cloud(.sonnet55), target: field
+        )
+        #expect(applied == nil)
+        #expect(field.text == "Earlier. On my way ")
+    }
+
     @Test("Undo refuses once the field moved on or is another field")
     func undoGuards() {
         let field = Field("On my way")
@@ -288,6 +300,20 @@ struct TranslateKeyTests {
         keyboard.undoTranslation()
         #expect(buffer.text == "Running 10 min late, save me a seat!")
         #expect(keyboard.translationStripState == nil)
+    }
+
+    @Test("Turning Translation off while one is on its way drops it and clears the busy state")
+    func turnedOffMidFlight() async {
+        let translator = StubTranslator(chinese: "在路上了")
+        translator.delay = .milliseconds(150)
+        let (keyboard, buffer) = keyboard("On my way", translator: translator)
+        keyboard.translateKeyTapped()
+        #expect(keyboard.translation.isBusy)
+        keyboard.translation.settingsOverride = .default
+        keyboard.syncTranslationSettings()
+        #expect(!keyboard.translation.isBusy)
+        try? await Task.sleep(for: .milliseconds(400))
+        #expect(buffer.text == "On my way")
     }
 
     @Test("Apple Foundation Models' translation is marked On-device beside Undo")

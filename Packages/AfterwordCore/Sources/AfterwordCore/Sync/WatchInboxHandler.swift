@@ -55,6 +55,10 @@ public actor WatchInboxHandler {
     private let repository: FileRecordingRepository
     private let ledgerFileURL: URL
     private var ledgerByID: [UUID: WatchIngestLedgerEntry]
+    /// Recordings whose audio this handler stored but whose ledger entry then failed to write. The retry of that
+    /// intake finds the recording already saved and reports the audio as stored again, so the iPhone still records
+    /// the upload and refreshes the library. (After a relaunch, the sync engine's launch scan finds the upload.)
+    private var storedAwaitingLedger: [UUID: WatchReceiveOutcome.Disposition] = [:]
 
     public init(
         repository: FileRecordingRepository,
@@ -195,9 +199,12 @@ public actor WatchInboxHandler {
                 id: manifest.id,
                 candidateSourceURL: durableFileURL
             )
-            let disposition: WatchReceiveOutcome.Disposition = repaired ? .attachedToExistingRecording : .deduplicatedMatchingDigest
+            let disposition: WatchReceiveOutcome.Disposition = repaired
+                ? .attachedToExistingRecording
+                : storedAwaitingLedger[manifest.id] ?? .deduplicatedMatchingDigest
             try appendLedgerEntry(
-                WatchIngestLedgerEntry(recordingId: manifest.id, audioSHA256: actualDigest, ingestedAt: now)
+                WatchIngestLedgerEntry(recordingId: manifest.id, audioSHA256: actualDigest, ingestedAt: now),
+                storedAudio: disposition == .deduplicatedMatchingDigest ? nil : disposition
             )
             return WatchReceiveOutcome(
                 recordingId: manifest.id,
@@ -213,7 +220,8 @@ public actor WatchInboxHandler {
             audioSourceURL: durableFileURL
         )
         try appendLedgerEntry(
-            WatchIngestLedgerEntry(recordingId: manifest.id, audioSHA256: actualDigest, ingestedAt: now)
+            WatchIngestLedgerEntry(recordingId: manifest.id, audioSHA256: actualDigest, ingestedAt: now),
+            storedAudio: .committedNew
         )
 
         return WatchReceiveOutcome(
@@ -224,7 +232,21 @@ public actor WatchInboxHandler {
         )
     }
 
-    private func appendLedgerEntry(_ entry: WatchIngestLedgerEntry) throws {
+    /// `storedAudio`: how this intake stored the audio just before, remembered if the ledger write fails.
+    private func appendLedgerEntry(
+        _ entry: WatchIngestLedgerEntry,
+        storedAudio: WatchReceiveOutcome.Disposition? = nil
+    ) throws {
+        do {
+            try writeLedger(adding: entry)
+            storedAwaitingLedger[entry.recordingId] = nil
+        } catch {
+            if let storedAudio { storedAwaitingLedger[entry.recordingId] = storedAudio }
+            throw error
+        }
+    }
+
+    private func writeLedger(adding entry: WatchIngestLedgerEntry) throws {
         var updated = ledgerByID
         updated[entry.recordingId] = entry
         let sorted = updated.values.sorted { lhs, rhs in

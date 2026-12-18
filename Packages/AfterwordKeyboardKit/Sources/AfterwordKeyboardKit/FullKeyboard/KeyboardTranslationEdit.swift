@@ -238,6 +238,11 @@ enum KeyboardTranslationEdit {
         let trailing = String(inserted.reversed().prefix(while: \.isWhitespace).reversed())
         for _ in 0..<(core.count + trailing.count) { target.deleteBackward() }
         target.insertText(translation + trailing)
+        // A field that refused the Chinese gets the English back, and the caller offers Insert.
+        guard TranslationFieldSnapshot(target).before.hasSuffix(translation + trailing) else {
+            target.insertText(core + trailing)
+            return nil
+        }
         return TranslationApplied(
             kind: .dictation, original: core, translation: translation, trailing: trailing,
             document: document, after: after, cursorBack: 0, engine: engine

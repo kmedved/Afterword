@@ -444,7 +444,7 @@ final class TranscriptionCoordinator: ObservableObject {
         #endif
         await refreshEnhancementModelState()
 
-        let selectedVariant = settings.effectiveWhisperModelVariant
+        let selectedVariant = whisperVariantInUse
         let whisperEngine = WhisperKitTranscriptionEngine(
             modelVariant: selectedVariant,
             modelStore: modelStore,
@@ -457,7 +457,7 @@ final class TranscriptionCoordinator: ObservableObject {
             }
         )
 
-        let selectedParakeetVariant = settings.effectiveParakeetModelVariant
+        let selectedParakeetVariant = parakeetVariantInUse
         let parakeetEngine = ParakeetTranscriptionEngine(
             modelVariant: selectedParakeetVariant,
             modelStore: parakeetStore,
@@ -474,7 +474,7 @@ final class TranscriptionCoordinator: ObservableObject {
         }
         engines.append(parakeetEngine)
         #if os(macOS)
-        let selectedCohereVariant = settings.effectiveCohereModelVariant
+        let selectedCohereVariant = cohereVariantInUse
         let cohereEngine = CohereTranscriptionEngine(
             modelVariant: selectedCohereVariant,
             modelStore: cohereStore,
@@ -515,6 +515,42 @@ final class TranscriptionCoordinator: ObservableObject {
             return AfterwordFormatters.appleSpeechEngineID
         }
         return ParakeetModelCatalog.engineID
+    }
+
+    /// The model variant each engine runs. In Automatic, a selected variant that isn't installed gives way
+    /// to the best installed one (catalog order), so an engine Automatic picked because some variant is
+    /// installed never downloads a different one. Explicit engine choices keep the selected variant.
+    private var whisperVariantInUse: String {
+        variantInUse(
+            selected: settings.effectiveWhisperModelVariant,
+            installed: installedWhisperVariants,
+            catalogOrder: WhisperModelCatalog.presets.map(\.id)
+        )
+    }
+
+    private var parakeetVariantInUse: String {
+        variantInUse(
+            selected: settings.effectiveParakeetModelVariant,
+            installed: installedParakeetVariants,
+            catalogOrder: ParakeetModelCatalog.presets.map(\.id)
+        )
+    }
+
+    #if os(macOS)
+    private var cohereVariantInUse: String {
+        variantInUse(
+            selected: settings.effectiveCohereModelVariant,
+            installed: installedCohereVariants,
+            catalogOrder: CohereModelCatalog.presets.map(\.id)
+        )
+    }
+    #endif
+
+    private func variantInUse(selected: String, installed: Set<String>, catalogOrder: [String]) -> String {
+        guard settings.defaultEngineID == AfterwordSettings.automaticEngineID, !installed.contains(selected) else {
+            return selected
+        }
+        return catalogOrder.first(where: installed.contains) ?? selected
     }
 
     private func refreshEnhancementModelState() async {
@@ -813,9 +849,13 @@ final class TranscriptionCoordinator: ObservableObject {
     /// The model automatic work would use for `engineID` now; a hub upgrades transcripts from weaker models.
     private func preferredModel(forEngineID engineID: String) -> String? {
         switch engineID {
-        case WhisperModelCatalog.engineID: return settings.effectiveWhisperModelVariant
-        case ParakeetModelCatalog.engineID: return settings.effectiveParakeetModelVariant
+        case WhisperModelCatalog.engineID: return whisperVariantInUse
+        case ParakeetModelCatalog.engineID: return parakeetVariantInUse
+        #if os(macOS)
+        case CohereModelCatalog.engineID: return cohereVariantInUse
+        #else
         case CohereModelCatalog.engineID: return settings.effectiveCohereModelVariant
+        #endif
         default: return nil
         }
     }

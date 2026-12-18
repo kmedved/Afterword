@@ -422,7 +422,7 @@ final class MacTextInserter {
             includePrivacyMarkers: !remoteViewer
         )
         guard pasteboard.writeObjects([item]) else {
-            if let snapshot { snapshot.restore(to: pasteboard) }
+            if let snapshot { snapshot.restore(to: pasteboard, log: log) }
             throw InsertionError.failed("Couldn't write to the clipboard")
         }
         var ourChangeCount = pasteboard.changeCount
@@ -433,7 +433,7 @@ final class MacTextInserter {
             } catch {
                 if let snapshot, restoreClipboard,
                    PasteboardMarker.holdsOurPaste(pasteboard, changeCount: ourChangeCount, remoteEchoText: text) {
-                    snapshot.restore(to: pasteboard)
+                    snapshot.restore(to: pasteboard, log: log)
                 }
                 throw InsertionError.failed("Insertion cancelled")
             }
@@ -443,7 +443,7 @@ final class MacTextInserter {
                 } catch {
                     if let snapshot, restoreClipboard,
                        PasteboardMarker.holdsOurPaste(pasteboard, changeCount: ourChangeCount, remoteEchoText: text) {
-                        snapshot.restore(to: pasteboard)
+                        snapshot.restore(to: pasteboard, log: log)
                     }
                     throw error
                 }
@@ -494,7 +494,7 @@ final class MacTextInserter {
             log.info("Dictation insert: clipboard changed after paste; not restoring")
             return
         }
-        pending.snapshot.restore(to: pasteboard)
+        pending.snapshot.restore(to: pasteboard, log: log)
     }
 
     private static let commandFlags = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x0000_0008)
@@ -694,18 +694,24 @@ private struct PasteboardSnapshot: Sendable {
 
     /// Puts the items back exactly: the same items, types, and bytes, with nothing added (a
     /// marker on the restored copy would make clipboard managers ignore the user's own clipboard).
+    /// A refused write is tried once more, then logged: the clipboard was left empty.
     @MainActor
-    func restore(to pasteboard: NSPasteboard) {
-        pasteboard.clearContents()
-        guard !items.isEmpty else { return }
-        let restored = items.map { entries in
-            let item = NSPasteboardItem()
-            for entry in entries {
-                item.setData(entry.data, forType: entry.type)
+    func restore(to pasteboard: NSPasteboard, log: AppLog) {
+        for attempt in 1...2 {
+            pasteboard.clearContents()
+            guard !items.isEmpty else { return }
+            let restored = items.map { entries in
+                let item = NSPasteboardItem()
+                for entry in entries {
+                    item.setData(entry.data, forType: entry.type)
+                }
+                return item
             }
-            return item
+            if pasteboard.writeObjects(restored) { return }
+            if attempt == 2 {
+                log.warning("Dictation insert: couldn't restore the clipboard (\(items.count) items); it was left empty")
+            }
         }
-        pasteboard.writeObjects(restored)
     }
 }
 

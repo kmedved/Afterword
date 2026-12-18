@@ -12,7 +12,7 @@ import UIKit
 @MainActor
 public enum KeyboardCapturePolicy {
     /// Return keys of search boxes and address bars.
-    static let searchReturnKeys: Set<UIReturnKeyType> = [.search, .google, .yahoo, .go, .route]
+    static let searchReturnKeys = KeyboardFieldPolicy.searchReturnKeys.union([.go])
 
     /// Whether anything typed or dictated in a field with these traits may be kept. Unknown
     /// traits (nil) never qualify.

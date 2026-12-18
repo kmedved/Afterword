@@ -529,26 +529,24 @@ public actor FileRecordingRepository {
 
     /// Permanently purges audio and transcripts while retaining a stripped tombstone manifest
     /// so stale uploads or late transcripts cannot resurrect the UUID.
+    ///
+    /// The tombstone is written first, so a crash before the files go leaves a fenced UUID, never a live
+    /// manifest without its audio. Leftover files are never served (a tombstone has no audio URL), and
+    /// any later purge of the same ID removes everything in its folder but the manifest.
     @discardableResult
     public func purgeToTombstone(id: UUID, at date: Date = Date()) throws -> RecordingManifest {
         guard let manifest = try loadManifest(for: id) else {
             throw RecordingRepositoryError.recordingNotFound(id)
         }
-        let fm = FileManager.default
-        if manifest.hasSafeAudioFilename {
-            let audioURL = layout.audioURL(for: id, filename: manifest.audioFilename)
-            if fm.fileExists(atPath: audioURL.path) {
-                try fm.removeItem(at: audioURL)
-            }
-        }
-        let transcriptsDir = layout.transcriptsDirectoryURL(for: id)
-        if fm.fileExists(atPath: transcriptsDir.path) {
-            try fm.removeItem(at: transcriptsDir)
-        }
-
         let tombstone = manifest.strippedTombstone(deletedAt: manifest.deletedAt ?? date)
         let data = try AfterwordJSONCoding.makeEncoder().encode(tombstone)
         try data.write(to: layout.manifestURL(for: id), options: [.atomic])
+
+        let fm = FileManager.default
+        let entries = try fm.contentsOfDirectory(at: layout.recordingDirectoryURL(for: id), includingPropertiesForKeys: nil)
+        for entry in entries where entry.lastPathComponent != RecordingStoreLayout.manifestFilename {
+            try fm.removeItem(at: entry)
+        }
         return tombstone
     }
 

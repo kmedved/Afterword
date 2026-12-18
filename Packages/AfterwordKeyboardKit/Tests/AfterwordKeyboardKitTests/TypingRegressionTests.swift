@@ -167,7 +167,10 @@ final class TypingRegressionTests: XCTestCase {
         }
         XCTAssertTrue(blocks(KeyboardFieldTraits(isSecureTextEntry: true)))
         XCTAssertTrue(blocks(KeyboardFieldTraits(autocorrectionType: .no, autocapitalizationType: UITextAutocapitalizationType.none)))
-        XCTAssertTrue(blocks(KeyboardFieldTraits(returnKeyType: .search)))
+        for key in [UIReturnKeyType.search, .google, .yahoo, .route] {
+            XCTAssertTrue(blocks(KeyboardFieldTraits(returnKeyType: key)), "return key \(key.rawValue)")
+        }
+        XCTAssertFalse(blocks(KeyboardFieldTraits(autocorrectionType: .default, returnKeyType: .go)))
         XCTAssertTrue(blocks(KeyboardFieldTraits(autocorrectionType: .no, returnKeyType: .go)))
         // Ordinary prose fields stay open to cleanup and to the keys' corrections.
         let prose = KeyboardFieldTraits(
