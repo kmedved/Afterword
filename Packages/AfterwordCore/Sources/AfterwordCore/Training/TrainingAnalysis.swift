@@ -483,21 +483,22 @@ public enum TrainingAttributor {
         if rate >= 0.2, typedRate >= 0.2, others.allSatisfy({ errorRate($0.text, reference: best.text) <= 0.15 }) {
             return [whole]
         }
-        let typed = spoken(inserted)
-        return agreedSpans(record.rawText, best: best.text, others: others.map(\.text))
-            .filter { !TrainingText.contains(typed, spoken($0.expected)) }
+        return agreedSpans(record.rawText, best: best.text, others: others.map(\.text), typed: inserted)
     }
 
     /// Short spans (up to four words) every independent engine heard the same way, at the same
     /// place with the same neighbours, and the engine used heard differently: "Passing, does this"
     /// where both heard "Testing, does this". Agreement is read off each engine's alignment to the
     /// best one, so a phrase said twice can't vouch for the other time. Hesitations one engine
-    /// writes and another drops never count.
-    private static func agreedSpans(_ raw: String, best: String, others: [String]) -> [TrainingAttributedSpan] {
+    /// writes and another drops never count, nor a span `typed` (what went in) has right at
+    /// that place, aligned the same way.
+    private static func agreedSpans(_ raw: String, best: String, others: [String], typed: String) -> [TrainingAttributedSpan] {
         let heard = TrainingText.words(raw), reference = TrainingText.words(best)
-        let agreed: [Set<Int>] = others.map { other in
-            Set(alignment(reference, TrainingText.words(other)).compactMap { $0.a != nil && $0.b != nil ? $0.a : nil })
+        func matched(_ text: String) -> Set<Int> {
+            Set(alignment(reference, TrainingText.words(text)).compactMap { $0.a != nil && $0.b != nil ? $0.a : nil })
         }
+        let agreed = others.map(matched)
+        let typedRight = matched(typed)
         var spans: [TrainingAttributedSpan] = []
         var removed: [String] = [], added: [Int] = []
         func flush() {
@@ -507,7 +508,8 @@ public enum TrainingAttributor {
             let neighbours = [low - 1, high + 1].filter { reference.indices.contains($0) }
             guard !neighbours.isEmpty else { return }
             let needed = Array(low...high) + neighbours
-            guard agreed.allSatisfy({ set in needed.allSatisfy(set.contains) }) else { return }
+            guard agreed.allSatisfy({ set in needed.allSatisfy(set.contains) }),
+                  !(low...high).allSatisfy(typedRight.contains) else { return }
             spans.append(TrainingAttributedSpan(
                 bucket: .asrMiss,
                 produced: removed.joined(separator: " "),

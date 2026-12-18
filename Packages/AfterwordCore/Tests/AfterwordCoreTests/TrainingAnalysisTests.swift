@@ -155,6 +155,11 @@ struct TrainingAttributionTests {
         let span = analyzed(record("so meat at the cafe and then the long walk home", formatted: "So meat at the cafe and then the long walk home."), nil,
                             references: ["cohere-2b": "so meet at the cafe and then the long walk home", "parakeet": "so meet at the cafe and then the long walk home"])
         #expect(span.attribution.spans.map(\.expected) == ["meet"])
+        // The typed text's own "meet" earlier on doesn't vouch for the one it got wrong.
+        let twice = analyzed(record("we meet on friday and meat again on sunday after the long weekend away"), .unchanged,
+                             references: ["cohere-2b": "we meet on friday and meet again on sunday after the long weekend away",
+                                          "parakeet": "we meet on friday and meet again on sunday after the long weekend away"])
+        #expect(twice.attribution.spans.map(\.expected) == ["meet"])
     }
 }
 
