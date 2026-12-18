@@ -750,9 +750,34 @@ for it. The process below needs no labelling from him.
   each clip to 16 kHz with `AVAudioConverter` (`MacDictationAudioFile.read16kMono`); another
   resampler can shift Nano's output slightly.
 
-**Needs an agent invoked (today by hand):** blind listening. An audio-capable agent (Codex
-`gpt-6.3-astra` listened to the 2026-12-17 clips) hears flagged clips before it sees any engine's
-text, the owner's edits or what he remembers:
+**Hourly, by itself (CBT-69, DEC-56):** blind listening. An audio-capable model hears each flagged
+clip (fallback, undone or re-dictated, a gap, noisy, captured short, engines disagree) captured in
+the last 7 days that nobody has heard yet, before it sees any engine's text, the owner's edits or
+what he remembers. The owner chose this knowing the clips go to the model's provider; the
+transcripts still stay in the vault and expire with their clip.
+
+```bash
+# On the hub, once: run `listen-auto` hourly and at login (LaunchAgent com.kmedved.afterword.training-listen,
+# log TrainingVault/logs/listen.log: one line per run, counts and the listener used, never the words)
+python3 scripts/training-pull.py install-listen-agent [--interval 3600] [--codex ~/.local/bin/codex]
+# The off switch: no clip is sent any more (what was heard stays, and expires with its clip)
+python3 "$HOME/Library/Application Support/Afterword/TrainingVault/bin/training-pull.py" uninstall-listen-agent
+# By hand: what would go now, or send it now
+python3 scripts/training-pull.py listen-auto [--days 7] [--max 20] [--dry-run]
+```
+
+Each clip goes alone, as a 24 kHz copy named `clip.wav` in a scratch folder under `.replay/`
+(removed as soon as it's heard, else by the next sweep or Delete Everything), to `codex exec -m
+gpt-6.3-astra` (read-only sandbox, stdin closed, a JSON schema for the answer). `LISTENERS` in
+`training-pull.py` is the order models are tried in: a listener out of usage (its error says
+usage limit, rate limit, quota or 429) rests until the time it gives, else an hour, recorded in
+`listen-state.json`, and the next one takes over; with none left the clips wait for a later run.
+Today there is only one: asked the same way, `gpt-6.2-sol` and `gpt-6.1-terra` answer that they
+can't hear audio, there is one Codex account, and no Gemini CLI on the hub. An answer that says it
+didn't hear the audio, or that doesn't parse, is a failed try; a clip is tried at most 3 times.
+Clips over 3 minutes aren't sent. An empty queue calls no model.
+
+The same steps by hand, for another listener:
 
 ```bash
 # Flagged clips nobody has heard yet: id, device, time, the WAV's path, flags. No text.
@@ -771,4 +796,5 @@ lost audio), **fallback**, **recognition** (what ran, before cleanup) and **clea
 is worse than what ran), in a **Listened (Blind)** section with each engine's error
 rate on audible words pooled across the clips. `derived/<id>.listen.json` holds the transcript, so
 it follows the dictation's window, Forget and Delete Everything like every derived file; nothing is
-kept longer and no new service is added.
+kept longer on the hub. The clip itself does leave it: the scheduled listener sends it to the model's
+provider (OpenAI, for Codex).
