@@ -91,6 +91,10 @@ public final class TrainingVault: @unchecked Sendable {
     public static let handoffFolderName = ".handoff"
     /// A handoff still in `.handoff` after this long was cut short.
     public static let staleHandoffSeconds: TimeInterval = 60 * 60
+    /// The keyboard's real-tap replay bench (`scripts/typing-replay.py`): its episodes, typed
+    /// text, live here only for a run; one still here after `staleHandoffSeconds` was left by a
+    /// killed or `--keep` run.
+    public static let replayFolderName = ".replay"
     /// A Mac's restricted SSH key for handing off to the hub (`hub/id_ed25519`).
     public static let hubFolderName = "hub"
     /// Held by the pull tool for a whole pull; sweeps and Delete Everything wait for it.
@@ -283,6 +287,9 @@ public final class TrainingVault: @unchecked Sendable {
         // No pull runs while the vault's lock is held, so its scratch copy is a leftover; a
         // handoff receives into `.handoff` without the lock, so only stale ones go.
         removeContents(of: root.appendingPathComponent(Self.stagingFolderName, isDirectory: true)) { _ in true }
+        removeContents(of: root.appendingPathComponent(Self.replayFolderName, isDirectory: true)) { modified in
+            modified.map { now.timeIntervalSince($0) > Self.staleHandoffSeconds } ?? true
+        }
         removeContents(of: root.appendingPathComponent(Self.handoffFolderName, isDirectory: true)) { modified in
             modified.map { now.timeIntervalSince($0) > Self.staleHandoffSeconds } ?? true
         }
@@ -316,7 +323,8 @@ public final class TrainingVault: @unchecked Sendable {
                 try? fileManager.removeItem(at: devicesRoot.appendingPathComponent(id, isDirectory: true))
             }
             // `diagnostics/`: the iPhones' logs sent over the tailnet (DEC-44).
-            for folder in [Self.fixturesFolderName, Self.reportsFolderName, Self.stagingFolderName, Self.handoffFolderName, "diagnostics"] {
+            for folder in [Self.fixturesFolderName, Self.reportsFolderName, Self.stagingFolderName, Self.handoffFolderName,
+                           Self.replayFolderName, "diagnostics"] {
                 try? fileManager.removeItem(at: root.appendingPathComponent(folder, isDirectory: true))
             }
         }

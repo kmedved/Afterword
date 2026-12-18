@@ -14,7 +14,7 @@ scorecard is also reported for the later half alone.
 Nothing private leaves the vault: the episodes file (typed text and its context) is written under
 `TrainingVault/.replay/<random>/` (mode 0600, excluded from backups like the vault), read by the
 simulator test, and deleted when the run ends, on SIGTERM / SIGHUP / Ctrl-C too; anything a killed run
-left there is deleted by the next run. Only records the vault still keeps are read (its window, a
+left there is deleted by the next run, by the vault's hourly sweep once it is an hour old, and by Delete Everything. Only records the vault still keeps are read (its window, a
 purge, the device's current generation). The test writes aggregate counts only.
 
 Usage (on the hub, Xcode app closed; xcodebuild only):
@@ -360,7 +360,8 @@ def main():
     p.add_argument("--simulator", default="iPhone 17")
     p.add_argument("--results", help="also copy the aggregate results JSON (counts only) here")
     p.add_argument("--keep", action="store_true",
-                   help="keep the scratch episodes under the vault's .replay/ (the next run deletes them)")
+                   help="keep the scratch episodes under the vault's .replay/ (the next run, the vault's hourly sweep "
+                        "after an hour, or Delete Everything deletes them)")
     run(parser.parse_args())
 
 
