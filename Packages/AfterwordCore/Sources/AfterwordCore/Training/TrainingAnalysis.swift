@@ -318,13 +318,10 @@ public enum TrainingAttributor {
             let final = outcome?.finalText ?? inserted
             expectedText = final
             spans = editedSpans(record, inserted: inserted, final: final, references: refs, isCommonWord: isCommonWord)
-        case .undone, .redictated, .unknown:
-            if let span = inferredMiss(record, references: refs) {
-                spans = [span]
-                inferred = true
-            }
-        case .unchanged:
-            break
+        case .undone, .redictated, .unknown, .unchanged:
+            // Kept as typed is not proof it was right: on the street the owner sends it as it is.
+            spans = inferredMisses(record, references: refs)
+            inferred = !spans.isEmpty
         }
 
         var rates: [String: Double] = [:]
@@ -451,33 +448,54 @@ public enum TrainingAttributor {
 
     // MARK: Inferred
 
-    /// With no edit to go by: the engine's text was probably wrong when the Studio's independent
-    /// engines agree with each other and not with it.
-    private static func inferredMiss(
+    /// With no edit to go by (undone, re-dictated, no outcome, or kept as typed): the engine's
+    /// text was probably wrong when the Studio's independent engines agree with each other and
+    /// not with it, as a whole or in short spans.
+    private static func inferredMisses(
         _ record: TrainingDictationRecord,
         references: [(engine: String, text: String)]
-    ) -> TrainingAttributedSpan? {
+    ) -> [TrainingAttributedSpan] {
         let own = record.actualEngine.map(engineKey)
         let independent = references.filter { engineKey($0.engine) != own && !TrainingText.words($0.text).isEmpty }
         guard let best = independent.min(by: {
             TrainingText.errorRate(record.rawText, reference: $0.text) < TrainingText.errorRate(record.rawText, reference: $1.text)
-        }) else { return nil }
+        }) else { return [] }
         let rate = TrainingText.errorRate(record.rawText, reference: best.text)
-        if independent.count >= 2 {
-            let others = independent.filter { $0.engine != best.engine }
-            let agree = others.allSatisfy { TrainingText.errorRate($0.text, reference: best.text) <= 0.15 }
-            guard agree, rate >= 0.2 else { return nil }
-        } else {
-            guard rate >= 0.34 else { return nil }
-        }
-        let size = TrainingText.distance(TrainingText.words(record.rawText), TrainingText.words(best.text))
-        return TrainingAttributedSpan(
+        let whole = TrainingAttributedSpan(
             bucket: .asrMiss,
             produced: record.rawText,
             expected: best.text,
             evidence: independent.count >= 2 ? "references-agree" : "reference:\(best.engine)",
-            words: max(size, 1)
+            words: max(TrainingText.distance(TrainingText.words(record.rawText), TrainingText.words(best.text)), 1)
         )
+        guard independent.count >= 2 else { return rate >= 0.34 ? [whole] : [] }
+        let others = independent.filter { $0.engine != best.engine }
+        if rate >= 0.2, others.allSatisfy({ TrainingText.errorRate($0.text, reference: best.text) <= 0.15 }) {
+            return [whole]
+        }
+        return agreedSpans(record.rawText, best: best.text, others: others.map(\.text))
+    }
+
+    /// Short spans (up to four words) every independent engine heard the same way, with the same
+    /// neighbours, and the engine used heard differently: "Passing, does this" where both heard
+    /// "Testing, does this". Hesitations one engine writes and another drops never count.
+    private static func agreedSpans(_ raw: String, best: String, others: [String]) -> [TrainingAttributedSpan] {
+        let otherWords = others.map(TrainingText.words)
+        return TrainingText.hunks(TrainingText.words(raw), TrainingText.words(best)).compactMap { hunk in
+            guard !hunk.added.isEmpty, hunk.added.count <= 4, hunk.removed.count <= 4,
+                  !hunk.added.allSatisfy({ TrainingText.fillers.contains($0) }) else { return nil }
+            let pattern = hunk.before + hunk.added + hunk.after
+            guard pattern.count >= 2, otherWords.allSatisfy({
+                TrainingText.contains($0, pattern, atStart: hunk.before.isEmpty, atEnd: hunk.after.isEmpty)
+            }) else { return nil }
+            return TrainingAttributedSpan(
+                bucket: .asrMiss,
+                produced: hunk.removed.joined(separator: " "),
+                expected: hunk.added.joined(separator: " "),
+                evidence: "references-agree",
+                words: max(hunk.removed.count, hunk.added.count)
+            )
+        }
     }
 
     /// `Cohere 2B`, `cohere-2b` and `cohere2B` are the same engine.

@@ -91,29 +91,42 @@ public struct TrainingAnalyzedDictation: Sendable {
     public var outcome: TrainingOutcomeRecord?
     public var references: TrainingReferenceTranscripts?
     public var attribution: TrainingAttribution
+    /// Seconds of digital silence inside the clip (`TrainingClipHealth.internalSilence`).
+    public var gapSeconds: Double?
+    /// What a listener heard in the clip, blind (`TrainingListening`).
+    public var listening: TrainingListening?
+    /// The microphone it sounds like (`TrainingClipHealth.microphone`).
+    public var microphone: String?
 
     public init(
         deviceID: String,
         record: TrainingDictationRecord,
         outcome: TrainingOutcomeRecord?,
         references: TrainingReferenceTranscripts?,
-        attribution: TrainingAttribution
+        attribution: TrainingAttribution,
+        gapSeconds: Double? = nil,
+        listening: TrainingListening? = nil,
+        microphone: String? = nil
     ) {
         self.deviceID = deviceID
         self.record = record
         self.outcome = outcome
         self.references = references
         self.attribution = attribution
+        self.gapSeconds = gapSeconds
+        self.listening = listening
+        self.microphone = microphone
     }
 
     public var ref: TrainingSourceRef { TrainingSourceRef(deviceID: deviceID, id: record.id, capturedAt: record.capturedAt) }
     public var inserted: String { record.insertedText ?? record.cleanedText ?? record.formattedText ?? record.rawText }
 
-    /// What it should have been, when the owner showed it: their edit, or the text they kept.
+    /// What it should have been, when the owner showed it: their edit, or the text they kept
+    /// (unless the Studio's engines agree it was misheard: kept is not proof it was right).
     public var expected: String? {
         switch attribution.outcome {
         case .edited: outcome?.finalText
-        case .unchanged: inserted
+        case .unchanged: attribution.inferred ? nil : inserted
         default: nil
         }
     }
@@ -155,7 +168,8 @@ public enum TrainingCandidates {
                       item.attribution.spans.contains(where: \.bucket.isError) else { continue }
                 cases.append(TrainingScoringCase(suite: editsSuite, input: item.inserted, expected: final))
             case .unchanged:
-                cases.append(TrainingScoringCase(suite: acceptedSuite, input: item.inserted, expected: item.inserted))
+                guard let kept = item.expected else { continue }
+                cases.append(TrainingScoringCase(suite: acceptedSuite, input: item.inserted, expected: kept))
             default:
                 continue
             }
