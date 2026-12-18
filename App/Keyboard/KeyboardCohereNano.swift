@@ -96,9 +96,11 @@ final class KeyboardCohereNano {
         isQueued = false
     }
 
-    /// The keyboard hid with a load under way. iOS may end the hidden keyboard before a first
-    /// compile after an install finishes (minutes), and that isn't a load that ended the keyboard:
-    /// it mustn't count toward setting the model aside (CBT-51).
+    /// The keyboard hid with a load under way. After an install, the first load compiles Nano
+    /// again, which runs only while the keyboard is on screen (about 26 s on the iPhone Duo). iOS
+    /// may end the hidden keyboard before it finishes, and that isn't a load that ended the
+    /// keyboard: it mustn't count toward setting the model aside (CBT-51). The next show starts
+    /// the load again, so Nano comes back with ordinary use.
     func keyboardWillHide() {
         guard loadTask != nil else { return }
         CohereNanoModelStore.keyboardLoadGuard()?.end(loaded: false)
