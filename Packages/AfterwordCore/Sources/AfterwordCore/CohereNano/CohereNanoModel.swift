@@ -66,6 +66,9 @@ public enum CohereNanoModel {
     public static let archiveEntries = [encoderPackageName, decoderPackageName] + requiredFiles
 
     public struct Installed: Equatable, Sendable {
+        /// The release this folder holds (its `.complete` marker: the release's checksum). A caller
+        /// that keeps a runner loaded reloads only when this changes.
+        public let version: String
         public let directory: URL
         public let encoder: URL
         public let decoder: URL
@@ -92,6 +95,7 @@ public enum CohereNanoModel {
             return nil
         }
         return Installed(
+            version: release.sha256,
             directory: directory,
             encoder: encoder,
             decoder: decoder,
