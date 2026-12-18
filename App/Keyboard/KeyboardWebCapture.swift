@@ -106,6 +106,10 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         var hardwareSampleRate: Double?
         var tapSampleRate: Double
         var latencyMs: Double?
+        /// With Settings' "Use iPhone Mic with AirPods": the input the page asked for by name
+        /// ("" when it found none), and every input WebKit listed (CBT-71).
+        var pinnedDevice: String?
+        var inputs: String?
     }
 
     enum Event {
@@ -135,6 +139,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     private let webView: WKWebView
     private var isLoaded = false
     private var startWhenLoaded = false
+    private var preferIPhoneMic = false
 
     init(host: UIView) {
         let configuration = WKWebViewConfiguration()
@@ -152,13 +157,15 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         webView.loadHTMLString(Self.page, baseURL: Self.baseURL)
     }
 
-    /// Opens the microphone (once the page has loaded) and starts posting PCM.
-    func start() {
+    /// Opens the microphone (once the page has loaded) and starts posting PCM. `preferIPhoneMic`
+    /// asks WebKit for the iPhone's own microphone by name, even with AirPods connected (CBT-71).
+    func start(preferIPhoneMic: Bool = false) {
+        self.preferIPhoneMic = preferIPhoneMic
         guard isLoaded else {
             startWhenLoaded = true
             return
         }
-        webView.evaluateJavaScript("afterwordStart()")
+        webView.evaluateJavaScript("afterwordStart(\(preferIPhoneMic))")
     }
 
     /// Stops after the page flushes the buffer its processor still holds (at most 250 ms) and
@@ -188,7 +195,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         isLoaded = true
         if startWhenLoaded {
             startWhenLoaded = false
-            start()
+            start(preferIPhoneMic: preferIPhoneMic)
         }
     }
 
@@ -209,7 +216,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
                 deviceName: label,
                 hardwareSampleRate: trackRate,
                 tapSampleRate: tapRate,
-                latencyMs: latencyMs
+                latencyMs: latencyMs,
+                pinnedDevice: (body["pinned"] as? String).map { AudioRouteDiagnostics.sanitize($0) ?? "" },
+                inputs: AudioRouteDiagnostics.sanitize(body["inputs"] as? String)
             )
             onEvent?(.started(sampleRate: tapRate, route: route))
         case "pcm":
@@ -368,24 +377,47 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         backoff = Math.min(8000, backoff * 2);
       }
     }
-    async function afterwordStart() {
+    // The iPhone's own microphone among the inputs WebKit lists (labels appear once a
+    // microphone has been granted, so this runs after the first open), and every label.
+    async function iPhoneMicrophone() {
+      const inputs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
+      const mic = inputs.find((d) => /iphone|built-in/i.test(d.label || ""));
+      return { id: mic ? mic.deviceId : null, label: mic ? mic.label : "", all: inputs.map((d) => d.label || "?").join(" | ") };
+    }
+    async function afterwordStart(preferIPhone) {
       while (stopping) await stopping;
       if (running) return;
       running = true;
       // A stop while this start waits makes it stale: it releases what it opened.
       const start = ++generation;
       const stale = () => start !== generation;
-      let s = null, c = null;
+      let s = null, c = null, opened = { audio }, pinned = null, inputs = null;
       try {
         s = await navigator.mediaDevices.getUserMedia({ audio });
         if (stale()) return release(s);
+        // "Use iPhone Mic with AirPods": open again, asking for the iPhone's microphone by its
+        // device, so WebKit routes to it rather than a connected Bluetooth headset (CBT-71).
+        if (preferIPhone) {
+          const mic = await iPhoneMicrophone();
+          if (stale()) return release(s);
+          pinned = mic.label;
+          inputs = mic.all;
+          if (mic.id) {
+            const pinnedAudio = Object.assign({}, audio, { deviceId: { exact: mic.id } });
+            release(s);
+            s = null;
+            s = await navigator.mediaDevices.getUserMedia({ audio: pinnedAudio });
+            if (stale()) return release(s);
+            opened = { audio: pinnedAudio };
+          }
+        }
         c = new AudioContext();
         await c.resume();
         if (stale()) return release(s, c);
         stream = s;
         ctx = c;
         rate = ctx.sampleRate;
-        constraints = { audio };
+        constraints = opened;
         mutedAt = Date.now();
         sequence = 0;
         chunks.reset();
@@ -407,7 +439,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
           rate: ctx.sampleRate,
           label: trackLabel,
           trackRate,
-          latencyMs: inputLatencySec >= 0 ? inputLatencySec * 1000 : -1
+          latencyMs: inputLatencySec >= 0 ? inputLatencySec * 1000 : -1,
+          pinned,
+          inputs
         });
       } catch (error) {
         if (stale()) return release(s, c);

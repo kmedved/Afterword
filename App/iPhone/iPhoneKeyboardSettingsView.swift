@@ -104,6 +104,7 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var newTo = ""
     @State private var microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
     @State private var livePreview = KeyboardLivePreviewSetting.isEnabled
+    @State private var iPhoneMicWithAirPods = KeyboardMicrophoneSetting.prefersIPhoneMic
     @State private var warmCleanupTier = PhoneDictationCleanup.tier
     @ObservedObject private var fastLocal = PhoneCleanupTaggerInstaller.shared
     @State private var warmCloudModel = PhoneDictationCleanup.cloudConfig.model
@@ -304,6 +305,16 @@ struct iPhoneKeyboardSettingsView: View {
                     KeyboardLivePreviewSetting.isEnabled = on
                     KeyboardBridgeSignal.preferences.post()
                 }
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Use iPhone Mic with AirPods", isOn: $iPhoneMicWithAirPods)
+                    .onChange(of: iPhoneMicWithAirPods) { _, on in
+                        KeyboardMicrophoneSetting.prefersIPhoneMic = on
+                    }
+                Text("Dictation in the keyboard records with the iPhone's own microphone even while AirPods or other Bluetooth headphones are connected, instead of their call mic. Under test.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         } header: {
             Text("Dictation")
         } footer: {
