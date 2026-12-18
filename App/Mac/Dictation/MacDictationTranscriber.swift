@@ -1382,6 +1382,13 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
     private let feeder: LiveTranscriptionFeeder
     private let session: LiveTranscriptionSession
     private let shared: Shared
+    private let decode: Decode
+    /// The whole utterance, while it fits one model window (`wholeLimit` samples): at release it is
+    /// decoded once and that text is used. The live segments are the preview. Their pause commits
+    /// can cut a soft final sentence off, which then has too little loud speech to be decoded at all
+    /// (CBT-87: "The text should appear where you click" lost on the MacBook Air at input volume 27).
+    private let whole = OSAllocatedUnfairLock(uncheckedState: (samples: [Float](), overflowed: false))
+    private let wholeLimit: Int
 
     init(
         variant: String,
@@ -1390,6 +1397,8 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
         decode: @escaping Decode
     ) {
         self.variant = variant
+        self.decode = decode
+        self.wholeLimit = Int(configuration.maxSegmentSeconds * Double(configuration.sampleRate))
         let (partials, partialsContinuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
         self.partials = partials
         self.partialsContinuation = partialsContinuation
@@ -1418,6 +1427,16 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
 
     func append(_ samples: [Float]) {
         guard !samples.isEmpty, shared.acceptsAudio else { return }
+        let limit = wholeLimit
+        whole.withLockUnchecked { state in
+            guard !state.overflowed else { return }
+            if state.samples.count + samples.count > limit {
+                state.overflowed = true
+                state.samples = []
+            } else {
+                state.samples.append(contentsOf: samples)
+            }
+        }
         feeder.push(samples)
     }
 
@@ -1440,11 +1459,22 @@ final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unch
         }
         do {
             let summary = try await session.finish()
+            var text = summary.fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+            // One window holds the whole utterance: decode it whole (CBT-87). Longer ones keep the
+            // live segments, stitched as before.
+            let utterance = whole.withLockUnchecked { state -> [Float]? in
+                defer { state.samples = [] }
+                return state.overflowed || state.samples.isEmpty ? nil : state.samples
+            }
+            if let utterance, !shared.isCancelled {
+                let wholeText = try await decode(utterance, false).text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !wholeText.isEmpty { text = wholeText }
+            }
             partialsContinuation.finish()
             shared.end()
             if shared.isCancelled { throw CancellationError() }
             return MacDictationTranscription(
-                rawText: summary.fullText.trimmingCharacters(in: .whitespacesAndNewlines),
+                rawText: text,
                 engineID: CohereModelCatalog.engineID,
                 model: variant,
                 audioDurationMs: Int((Double(totalSamples) / 16.0).rounded()),

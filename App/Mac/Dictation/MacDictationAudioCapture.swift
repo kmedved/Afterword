@@ -48,9 +48,11 @@ struct MacDictationCaptureSummary: Sendable, Equatable {
 ///   `preferBuiltInMicWithBluetooth`, when the default output is Bluetooth and the default input
 ///   is that headset, it records from the built-in microphone instead so AirPods don't drop to the
 ///   hands-free profile.
-/// - Rebuilds itself on default-device changes. On `AVAudioEngineConfigurationChange` it lets the
-///   hardware go and builds again when next needed (rebuilding at once can loop); a change
-///   mid-capture is reported through `onInterruption`.
+/// - Rebuilds itself on default-device changes, once per burst (CBT-88). On
+///   `AVAudioEngineConfigurationChange` it lets the hardware go and builds again when next needed
+///   (rebuilding at once can loop); a change mid-capture is reported through `onInterruption`.
+///   Engines it lets go of are stopped, reset and kept alive, never freed: CoreAudio can still
+///   call into a replaced engine, which crashed Afterword on the Mac Studio (CBT-88).
 /// - DEBUG only: with `AFTERWORD_DICTATION_FIXTURE=/path/to/audio` set, `begin` streams that file
 ///   (16 kHz mono, real-time paced, then silence) instead of the microphone, for automated tests,
 ///   and the microphone hardware is never prepared or started (not even with Keep Warm).
@@ -122,6 +124,16 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     private var listenersInstalled = false
     private var configurationObserver: NSObjectProtocol?
     private var deviceListeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+    /// Engines this capture let go of, kept alive (stopped and reset, so they hold no hardware)
+    /// instead of freed. Freeing one let CoreAudio call into it later: on the Mac Studio an
+    /// `AVAudioIOUnit` property listener fired 51 s after its engine was replaced, as AirPods
+    /// changed the default devices, and crashed Afterword (CBT-88). Bounded by `maxRetiredEngines`.
+    private var retiredEngines: [any MacDictationMicInput] = []
+    static let maxRetiredEngines = 256
+    /// A burst of default input/output changes (AirPods connecting changes both, sometimes
+    /// twice) rebuilds once, this long after the last one (CBT-88).
+    static let routeChangeSettle: DispatchTimeInterval = .milliseconds(500)
+    private var routeChangeGeneration = 0
     #if DEBUG
     /// `AFTERWORD_DICTATION_FIXTURE`, read once: when set, the microphone is never touched.
     private let fixturePath: String?
@@ -690,6 +702,9 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         }
         guard let engine else { return }
         engine.tearDown()
+        // Never freed: a listener CoreAudio still holds can call into it later (CBT-88).
+        retiredEngines.append(engine)
+        if retiredEngines.count > Self.maxRetiredEngines { retiredEngines.removeFirst() }
         self.engine = nil
         engineDeviceID = nil
         engineDeviceName = nil
@@ -797,6 +812,22 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         log.info("Dictation microphone released (engine configuration changed); rebuilt when next needed")
     }
 
+    /// A default input or output change marks the engine for rebuild, and the new one is built once
+    /// the burst settles (`routeChangeSettle`), not once per change. A press meanwhile builds it
+    /// itself (`needsRebuild`).
+    private func defaultDeviceChanged(reason: String) {
+        dispatchPrecondition(condition: .onQueue(engineQueue))
+        guard !isShutDown, !usesFixture else { return }
+        guard engine != nil || needsRebuild else { return }
+        needsRebuild = true
+        routeChangeGeneration += 1
+        let generation = routeChangeGeneration
+        engineQueue.asyncAfter(deadline: .now() + Self.routeChangeSettle) { [weak self] in
+            guard let self, self.routeChangeGeneration == generation, self.needsRebuild else { return }
+            self.routeDidChange(reason: reason)
+        }
+    }
+
     /// Default input/output changed (or the preference did): rebuild now when idle, else after.
     private func routeDidChange(reason: String) {
         dispatchPrecondition(condition: .onQueue(engineQueue))
@@ -834,7 +865,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             )
             let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                 // Delivered on `engineQueue`.
-                self?.routeDidChange(reason: selector == kAudioHardwarePropertyDefaultInputDevice
+                self?.defaultDeviceChanged(reason: selector == kAudioHardwarePropertyDefaultInputDevice
                     ? "default input changed" : "default output changed")
             }
             let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, engineQueue, block)
@@ -1239,6 +1270,8 @@ private final class MacDictationEngineInput: MacDictationMicInput {
     func tearDown() {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        // Kept alive afterwards (`retiredEngines`), so it must not hold the hardware.
+        engine.reset()
     }
 }
 
