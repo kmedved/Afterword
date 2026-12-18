@@ -163,6 +163,7 @@ final class KeyboardViewController: UIInputViewController {
         isShown = true
         inKeyboardUnavailable = false
         KeyboardCohereNano.shared.keyboardWillShow()
+        if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: true) }
         reportFullAccess(force: true)
         reloadPreferences()
         // Opt-in diagnostics past their 7 days are deleted, whether or not they're still on.
@@ -256,6 +257,7 @@ final class KeyboardViewController: UIInputViewController {
             guard let self, self.isShown else { return }
             self.syncGlobeKey()
             self.reprobeCaptureIfBlocked()
+            self.prepareCaptureIfUseful()
         }
         #if AFTERWORD_BENCH
         KeyboardBench.runIfRequested { [weak self] marker in self?.textDocumentProxy.insertText(marker) }
@@ -310,6 +312,7 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardParakeet.shared.cancelQueuedLoad()
         KeyboardCohereNano.shared.cancelQueuedLoad()
         KeyboardCohereNano.shared.keyboardWillHide()
+        if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: false) }
         host?.keyboardWillDisappear()
         #if AFTERWORD_OWNER_BUILD
         KeyboardTrainingCapture.shared?.keyboardWillDisappear()
@@ -480,7 +483,7 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - Wiring
 
     private func configureModel() {
-        model.onDictateKeyPress = { [weak self] _ in self?.dictateKeyPressed() }
+        model.onDictateKeyPress = { [weak self] at in self?.dictateKeyPressed(at: at) }
         model.onDictateKeyAbandon = { [weak self] in
             guard let self else { return }
             if self.dictateAwaitsAssetCheck {
@@ -548,7 +551,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func reloadPreferences() {
-        preferences = KeyboardKitPreferences.current
+        // While Mic Calibration runs a round, its mode decides Whisper Mode and cleanup (CBT-75).
+        preferences = MicCalibration.effective(KeyboardKitPreferences.current, session: MicCalibrationSession.current())
     }
 
     private func makeLocalDictation() -> KeyboardLocalDictation {
@@ -735,11 +739,22 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - Dictate key
 
     /// Touch-down: in-keyboard capture opens the microphone now so the first words aren't lost.
-    private func dictateKeyPressed() {
+    /// `at`: the touch's own time (wall clock), where the start's timeline begins.
+    private func dictateKeyPressed(at: TimeInterval) {
         guard model.route == .inKeyboard, warmJobID == nil, speechAssets == .ready else { return }
+        let pressedAt = ContinuousClock.now - .milliseconds(Int((max(0, min(1, Date().timeIntervalSince1970 - at)) * 1_000).rounded()))
         // Where the keyboard's memory is tight, the typing model makes room before capture opens.
         host?.typingModelYieldsForDictation()
-        _ = makeLocalDictation().arm()
+        _ = makeLocalDictation().arm(pressedAt: pressedAt)
+    }
+
+    /// The capture page loads as the keyboard appears, after its first frame, without the
+    /// microphone (Hex #2089), wherever a Dictate tap would record here: the first press then
+    /// opens the microphone at once instead of waiting for the page to load (CBT-78).
+    private func prepareCaptureIfUseful() {
+        guard supportsInKeyboardCapture, hasFullAccess, allowsInKeyboardCapture, !inKeyboardBlocked,
+              !model.isWarmAvailable, localDictation?.isActive != true else { return }
+        makeLocalDictation().prepareCapture()
     }
 
     /// With Lockdown Mode's verdict kept, the microphone never arms here, so the capture page
@@ -748,7 +763,7 @@ final class KeyboardViewController: UIInputViewController {
     private func reprobeCaptureIfBlocked() {
         guard captureBlockedHere, hasFullAccess, allowsInKeyboardCapture, supportsInKeyboardCapture,
               localDictation?.isVisible != true else { return }
-        makeLocalDictation().probeCaptureAvailability()
+        makeLocalDictation().prepareCapture()
     }
 
     /// A tap: the route table in `KeyboardDictationRoute` decides.

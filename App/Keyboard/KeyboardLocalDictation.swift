@@ -150,6 +150,18 @@ final class KeyboardLocalDictation {
     private var captureSampleRate: Double?
     /// Active microphone label reported by WebKit `MediaStreamTrack.label`, when exposed.
     private var captureDeviceName: String?
+    /// Mic Calibration's sentence when this dictation was pressed (CBT-75).
+    private var calibration: MicCalibrationSession?
+    /// The start's timeline (CBT-78): the press (touch-down), the tap, and when the first audio
+    /// was heard (its first chunk's arrival less the chunk's length), logged once as `start:`.
+    private var armedAt: ContinuousClock.Instant?
+    private var armedWallMs: Double?
+    private var committedAt: ContinuousClock.Instant?
+    private var firstAudioAt: ContinuousClock.Instant?
+    private var pageWasReady = false
+    private var preferredIPhoneMic = false
+    private var startRoute: KeyboardWebCapture.RouteInfo?
+    private var startLogged = false
     private var livePreview = KeyboardLivePreview()
     /// The live preview's recognizer (`KeyboardLiveSpeechPreview`, iOS 26+).
     private var liveSpeech: AnyObject?
@@ -194,9 +206,10 @@ final class KeyboardLocalDictation {
 
     // MARK: - Starting
 
-    /// Opens the microphone ahead of a tap. Returns false where memory is short.
+    /// Opens the microphone ahead of a tap. Returns false where memory is short. `pressedAt`: the
+    /// Dictate key's touch-down, where the start's timeline begins.
     @discardableResult
-    func arm() -> Bool {
+    func arm(pressedAt: ContinuousClock.Instant = .now) -> Bool {
         if phase != .idle { return true }
         guard captureMemory.isAllowed, let hostView else { return false }
         isCommitted = false
@@ -208,10 +221,21 @@ final class KeyboardLocalDictation {
         captureDeviceName = nil
         transcription?.cancel()
         transcription = nil
+        calibration = MicCalibrationSession.current()
+        armedAt = pressedAt
+        armedWallMs = (Date().timeIntervalSince1970 - Self.seconds(pressedAt.duration(to: .now))) * 1_000
+        committedAt = nil
+        firstAudioAt = nil
+        startRoute = nil
+        startLogged = false
         let capture = self.capture ?? makeCapture(in: hostView)
+        pageWasReady = capture.isLoaded
         capture.attach(to: hostView)
         phase = .arming
-        capture.start()
+        preferredIPhoneMic = MicCalibration.prefersIPhoneMic(
+            session: calibration, everyday: KeyboardMicrophoneSetting.prefersIPhoneMic
+        )
+        capture.start(preferIPhoneMic: preferredIPhoneMic)
         return true
     }
 
@@ -225,6 +249,8 @@ final class KeyboardLocalDictation {
         self.blocksCapture = blocksCapture
         self.fieldTraits = fieldTraits
         isCommitted = true
+        committedAt = .now
+        logStartTimeline()
         phase = pcm == nil ? .starting : .recording
         let limit = DispatchWorkItem { [weak self] in self?.stop() }
         durationLimit = limit
@@ -346,19 +372,21 @@ final class KeyboardLocalDictation {
         return capture
     }
 
+    /// Loads the capture page ahead of the first Dictate press, without the microphone (Hex #2089):
+    /// no `getUserMedia`, no audio context, no orange dot. Loaded at the press instead, the page
+    /// held every keyboard's first dictation back before the microphone could even be asked
+    /// (CBT-78). Also how a keyboard holding Lockdown Mode's verdict, which never arms the
+    /// microphone, learns that the microphone came back: the page's probe runs as it loads.
+    func prepareCapture() {
+        guard capture == nil, phase == .idle, captureMemory.isAllowed, let hostView else { return }
+        _ = makeCapture(in: hostView)
+    }
+
     /// Whether WebKit can open the microphone here, as the capture page last found it, kept in the
     /// App Group between keyboards (Hex #3765): Lockdown Mode turns it off.
     static let captureAvailability = KeyboardCaptureAvailability(
         defaults: KeyboardBridge.appGroupIdentifier().flatMap { UserDefaults(suiteName: $0) }
     )
-
-    /// A keyboard that kept Lockdown Mode's verdict never arms the microphone, so it would never
-    /// learn that the microphone came back: this loads the capture page alone (nothing starts),
-    /// and its probe records what WebKit can do now.
-    func probeCaptureAvailability() {
-        guard capture == nil, phase == .idle, captureMemory.isAllowed, let hostView else { return }
-        _ = makeCapture(in: hostView)
-    }
 
     private func handle(_ event: KeyboardWebCapture.Event) {
         switch event {
@@ -373,6 +401,7 @@ final class KeyboardLocalDictation {
         case .started(let sampleRate, let route):
             guard phase == .arming || phase == .starting || phase == .recording else { return }
             captureDeviceName = route.deviceName
+            if startRoute == nil { startRoute = route }
             KeyboardDiagnostics.log.info(AudioRouteDiagnostics(
                 surface: "keyboard-webkit",
                 deviceName: route.deviceName,
@@ -383,6 +412,14 @@ final class KeyboardLocalDictation {
                 inputLatencyMs: route.latencyMs,
                 whisperMode: preferences().whisperMode
             ).logLine)
+            if let pinned = route.pinnedDevice {
+                // "Use iPhone Mic with AirPods" (CBT-71): what the page asked WebKit for, by name.
+                KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("mic:", [
+                    "prefer": "iPhone",
+                    "pinned": pinned.isEmpty ? "none found" : pinned,
+                    "inputs": route.inputs ?? "?",
+                ]))
+            }
             if pcm == nil {
                 do {
                     let url = KeyboardCaptureFiles.makeURL()
@@ -410,6 +447,13 @@ final class KeyboardLocalDictation {
             // A chunk already written (a repeat) never goes in twice.
             guard chunks.accept(sequence: sequence) else { return }
             chunks.written(peak: peak, seconds: Double(data.count / 2) / max(1, pcm.sampleRate))
+            if firstAudioAt == nil {
+                // The chunk's first sample was heard one chunk's length before it arrived.
+                let chunkMs = Int((Double(data.count / 2) / max(1, pcm.sampleRate) * 1_000).rounded())
+                let heard = ContinuousClock.now - .milliseconds(chunkMs)
+                firstAudioAt = armedAt.map { max($0, heard) } ?? heard
+                logStartTimeline()
+            }
             pcm.append(data)
             capturePeak = max(capturePeak, peak)
             onLoudness?(20 * log10(max(peak, 0.000_8)))
@@ -464,6 +508,34 @@ final class KeyboardLocalDictation {
         }
     }
 
+    /// One line per dictation, once it's both tapped and heard: how long after the press and the
+    /// tap the first audio was heard (negative: before the tap), whether the page was already
+    /// loaded, and the page's own steps from the press (CBT-78).
+    private func logStartTimeline() {
+        guard !startLogged, let armedAt, let committedAt, let firstAudioAt else { return }
+        startLogged = true
+        func ms(_ from: ContinuousClock.Instant, _ to: ContinuousClock.Instant) -> String {
+            "\(Int((Self.seconds(from.duration(to: to)) * 1_000).rounded()))ms"
+        }
+        func page(_ at: Double?) -> String? {
+            guard let at, let armedWallMs else { return nil }
+            return "\(Int((at - armedWallMs).rounded()))ms"
+        }
+        var fields: [(String, String?)] = [
+            ("fromPress", ms(armedAt, firstAudioAt)),
+            ("fromTap", ms(committedAt, firstAudioAt)),
+            ("tapAfterPress", ms(armedAt, committedAt)),
+            ("page", pageWasReady ? "ready" : "loading"),
+            ("pageStart", page(startRoute?.pageStartAt)),
+            ("micOpen", page(startRoute?.microphoneAt)),
+            ("contextRunning", page(startRoute?.contextAt)),
+            ("device", captureDeviceName ?? "?"),
+            ("prefer", preferredIPhoneMic ? "iPhone" : "default"),
+        ]
+        if let calibration { fields.append(("calibration", "round\(calibration.round)")) }
+        KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("start:", fields))
+    }
+
     private func fail(_ outcome: Outcome) {
         let wasCommitted = isCommitted
         abandonCapture()
@@ -474,6 +546,14 @@ final class KeyboardLocalDictation {
     }
 
     private func deliver(_ outcome: Outcome) {
+        // A Mic Calibration dictation that ended before transcription still reports back, so its
+        // screen counts it as broken and moves on.
+        if let calibration {
+            let startDelayMs = armedAt.flatMap { armed in
+                firstAudioAt.map { Int((Self.seconds(armed.duration(to: $0)) * 1_000).rounded()) }
+            }
+            MicCalibrationResult(clip: calibration.clipID, text: "", startDelayMs: startDelayMs).save()
+        }
         _ = onOutcome?(outcome)
     }
 
@@ -611,6 +691,10 @@ final class KeyboardLocalDictation {
         let document = jobDocument
         let stoppedAt = lastStoppedAt
         let sampleRate = captureSampleRate
+        let calibration = self.calibration
+        let startDelayMs = armedAt.flatMap { armed in
+            firstAudioAt.map { Int((Self.seconds(armed.duration(to: $0)) * 1_000).rounded()) }
+        }
         // Stop to the page's last buffer (the fallback when the page never answers).
         let flush = stoppedAt.map { Self.seconds($0.duration(to: .now)) }
         // Audio an interruption took (`KeyboardCaptureLossMeter`), a write that failed, or a
@@ -679,6 +763,18 @@ final class KeyboardLocalDictation {
                 return
             }
             let outcome = finished.outcome
+            // Mic Calibration: measured before the WAV moves, reported once the text is in.
+            let calibrationResult = calibration.map { session -> MicCalibrationResult in
+                let levels = finished.levels ?? DictationAudioLevels.measure(audioURL: url)
+                let lowBand = MicCalibrationSoundProfile.lowBandDB(audioURL: url)
+                var text = ""
+                if case .text(let said, _) = outcome { text = said }
+                return MicCalibrationResult(
+                    clip: session.clipID, text: text, startDelayMs: startDelayMs, audioSeconds: record.seconds,
+                    p90DBFS: levels?.activeP90DBFS, lowBandDB: lowBand,
+                    micBySound: MicCalibrationSoundProfile.micBySound(lowBandDB: lowBand), engine: finished.engineID
+                )
+            }
             var typed = false
             var finishedAllowsCapture = false
             #if AFTERWORD_OWNER_BUILD
@@ -724,13 +820,12 @@ final class KeyboardLocalDictation {
                     #if AFTERWORD_OWNER_BUILD
                     // Training first: the WAV is moved into its day folder, never copied.
                     if typed, !keepsNothing, let trainingInsertion, let training = KeyboardTrainingCapture.shared {
-                        let kept = training.keepDictation(
-                            Self.trainingRecord(
-                                record: record, finished: finished, context: context, ledger: ledger,
-                                sampleRate: sampleRate, inserted: trainingInsertion
-                            ),
-                            audio: wavURL
+                        var keptRecord = Self.trainingRecord(
+                            record: record, finished: finished, context: context, ledger: ledger,
+                            sampleRate: sampleRate, inserted: trainingInsertion
                         )
+                        keptRecord.calibration = calibration?.trainingTag(calibrationResult)
+                        let kept = training.keepDictation(keptRecord, audio: wavURL)
                         keptForTraining = kept
                         if kept?.audioFile != nil { return }
                     }
@@ -745,6 +840,7 @@ final class KeyboardLocalDictation {
             #if AFTERWORD_OWNER_BUILD
             if let keptForTraining { self?.onTrainingKept?(keptForTraining) }
             #endif
+            calibrationResult?.save()
             if KeyboardDiagnosticCapture.shared.isActive, !keepsNothing {
                 let deliveryName: String = switch settlement {
                 case .typed: "typed"

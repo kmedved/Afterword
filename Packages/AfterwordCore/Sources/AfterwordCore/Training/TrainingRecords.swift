@@ -181,6 +181,10 @@ public struct TrainingDictationRecord: Codable, Equatable, Sendable {
     public var totalMs: Int?
     /// `audio/<id>.wav` in the record's day folder, when audio was kept.
     public var audioFile: String?
+    /// Set only on Mic Calibration dictations (CBT-75): which run, round, microphone setup and
+    /// sentence it was, so the hub scores it against the known words. Optional and additive:
+    /// records without it read as before, and readers that don't know it ignore it.
+    public var calibration: TrainingCalibrationTag?
 
     public init(
         id: String = UUID().uuidString,
@@ -193,6 +197,38 @@ public struct TrainingDictationRecord: Codable, Equatable, Sendable {
         self.generation = 0
         self.source = source
         self.rawText = rawText
+    }
+}
+
+/// A Mic Calibration dictation's place in its run (`TrainingDictationRecord.calibration`).
+public struct TrainingCalibrationTag: Codable, Equatable, Sendable {
+    public var run: String
+    /// `home` or `outdoors`.
+    public var place: String
+    /// 1-based round within the run.
+    public var round: Int
+    /// `airpods`, `iphone-mic` or `whisper`.
+    public var mode: String
+    /// 0-based sentence within the round.
+    public var sentence: Int
+    /// The sentence shown to read.
+    public var reference: String
+    /// Dictate press to the first audio.
+    public var startDelayMs: Int?
+    /// 80–150 Hz over 300–3,000 Hz, in dB: the AirPods' call mic sits well above the iPhone's.
+    public var lowBandDB: Double?
+    /// `airpods` or `iphone`, judged from the sound.
+    public var micBySound: String?
+    /// Whisper Mode: whether the AirPods' high-quality Bluetooth link was on.
+    public var hqBluetooth: Bool?
+
+    public init(run: String, place: String, round: Int, mode: String, sentence: Int, reference: String) {
+        self.run = run
+        self.place = place
+        self.round = round
+        self.mode = mode
+        self.sentence = sentence
+        self.reference = reference
     }
 }
 

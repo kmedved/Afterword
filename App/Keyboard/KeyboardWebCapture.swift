@@ -106,6 +106,15 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         var hardwareSampleRate: Double?
         var tapSampleRate: Double
         var latencyMs: Double?
+        /// With Settings' "Use iPhone Mic with AirPods": the input the page asked for by name
+        /// ("" when it found none), and every input WebKit listed (CBT-71).
+        var pinnedDevice: String?
+        var inputs: String?
+        /// The page's own clock (ms since 1970) as `afterwordStart` began, as `getUserMedia`
+        /// answered, and as the audio context was running and connected (CBT-78).
+        var pageStartAt: Double?
+        var microphoneAt: Double?
+        var contextAt: Double?
     }
 
     enum Event {
@@ -134,8 +143,10 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
 
     var onEvent: ((Event) -> Void)?
     private let webView: WKWebView
-    private var isLoaded = false
+    /// The page has loaded: a start goes straight to `getUserMedia` (CBT-78).
+    private(set) var isLoaded = false
     private var startWhenLoaded = false
+    private var preferIPhoneMic = false
 
     init(host: UIView) {
         let configuration = WKWebViewConfiguration()
@@ -153,13 +164,15 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         webView.loadHTMLString(Self.page, baseURL: Self.baseURL)
     }
 
-    /// Opens the microphone (once the page has loaded) and starts posting PCM.
-    func start() {
+    /// Opens the microphone (once the page has loaded) and starts posting PCM. `preferIPhoneMic`
+    /// asks WebKit for the iPhone's own microphone by name, even with AirPods connected (CBT-71).
+    func start(preferIPhoneMic: Bool = false) {
+        self.preferIPhoneMic = preferIPhoneMic
         guard isLoaded else {
             startWhenLoaded = true
             return
         }
-        webView.evaluateJavaScript("afterwordStart()")
+        webView.evaluateJavaScript("afterwordStart(\(preferIPhoneMic))")
     }
 
     /// Stops after the page flushes the buffer its processor still holds (at most one buffer at
@@ -189,7 +202,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         isLoaded = true
         if startWhenLoaded {
             startWhenLoaded = false
-            start()
+            start(preferIPhoneMic: preferIPhoneMic)
         }
     }
 
@@ -210,7 +223,12 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
                 deviceName: label,
                 hardwareSampleRate: trackRate,
                 tapSampleRate: tapRate,
-                latencyMs: latencyMs
+                latencyMs: latencyMs,
+                pinnedDevice: (body["pinned"] as? String).map { AudioRouteDiagnostics.sanitize($0) ?? "" },
+                inputs: AudioRouteDiagnostics.sanitize(body["inputs"] as? String),
+                pageStartAt: body["t0"] as? Double,
+                microphoneAt: body["tMic"] as? Double,
+                contextAt: body["tCtx"] as? Double
             )
             onEvent?(.started(sampleRate: tapRate, route: route))
         case "pcm":
@@ -398,24 +416,73 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         }
       }
     }
-    async function afterwordStart() {
+    // The iPhone's own microphone among the inputs WebKit lists (labels appear once a
+    // microphone has been granted, so this runs after the first open), and every label.
+    const pinnedTo = (id) => Object.assign({}, audio, { deviceId: { exact: id } });
+    function rememberedMic() {
+      try { return localStorage.getItem("afterword.iPhoneMic") || null; } catch (e) { return null; }
+    }
+    function rememberMic(id) {
+      try { if (id) { localStorage.setItem("afterword.iPhoneMic", id); } else { localStorage.removeItem("afterword.iPhoneMic"); } } catch (e) {}
+    }
+    async function iPhoneMicrophone() {
+      const inputs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
+      const mic = inputs.find((d) => /iphone|built-in/i.test(d.label || ""));
+      return { id: mic ? mic.deviceId : null, label: mic ? mic.label : "", all: inputs.map((d) => d.label || "?").join(" | ") };
+    }
+    async function afterwordStart(preferIPhone) {
+      const t0 = Date.now();
       while (stopping) await stopping;
       if (running) return;
       running = true;
       // A stop while this start waits makes it stale: it releases what it opened.
       const start = ++generation;
       const stale = () => start !== generation;
-      let s = null, c = null;
+      let s = null, c = null, opened = { audio }, pinned = null, inputs = null;
       try {
-        s = await navigator.mediaDevices.getUserMedia({ audio });
-        if (stale()) return release(s);
+        // "Use iPhone Mic with AirPods": straight to the iPhone's own microphone once its device
+        // is known, never the AirPods first. Opening those and then switching took about 2 s, and
+        // every sentence lost its start (CBT-71 round 2).
+        const known = preferIPhone ? rememberedMic() : null;
+        if (known) {
+          s = await navigator.mediaDevices.getUserMedia({ audio: pinnedTo(known) }).catch(() => null);
+          if (stale()) return release(s);
+          if (s) {
+            opened = { audio: pinnedTo(known) };
+            const t = s.getAudioTracks()[0];
+            pinned = (t && t.label) || "remembered";
+          } else {
+            rememberMic(null);
+          }
+        }
+        if (!s) {
+          s = await navigator.mediaDevices.getUserMedia({ audio });
+          if (stale()) return release(s);
+          // The first time (or after the remembered device went away): find the iPhone's
+          // microphone among the inputs, remember it, and open it by its device.
+          if (preferIPhone) {
+            const mic = await iPhoneMicrophone();
+            if (stale()) return release(s);
+            pinned = mic.label;
+            inputs = mic.all;
+            if (mic.id) {
+              rememberMic(mic.id);
+              release(s);
+              s = null;
+              s = await navigator.mediaDevices.getUserMedia({ audio: pinnedTo(mic.id) });
+              if (stale()) return release(s);
+              opened = { audio: pinnedTo(mic.id) };
+            }
+          }
+        }
+        const tMic = Date.now();
         c = new AudioContext();
         await c.resume();
         if (stale()) return release(s, c);
         stream = s;
         ctx = c;
         rate = ctx.sampleRate;
-        constraints = { audio };
+        constraints = opened;
         mutedAt = Date.now();
         sequence = 0;
         chunks.reset();
@@ -439,7 +506,12 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
           rate: ctx.sampleRate,
           label: trackLabel,
           trackRate,
-          latencyMs: inputLatencySec >= 0 ? inputLatencySec * 1000 : -1
+          latencyMs: inputLatencySec >= 0 ? inputLatencySec * 1000 : -1,
+          pinned,
+          inputs,
+          t0,
+          tMic,
+          tCtx: Date.now()
         });
       } catch (error) {
         if (stale()) return release(s, c);
