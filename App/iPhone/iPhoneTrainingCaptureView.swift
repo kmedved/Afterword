@@ -140,6 +140,7 @@ struct iPhoneTrainingCaptureView: View {
     private func update(_ change: (inout TrainingDeviceInfo) -> Void) {
         let initial = TrainingDeviceInfo(platform: "ios", name: UIDevice.current.name)
         store?.updateDevice(creating: initial, change)
+        PhoneTrainingCapture.publishInboxStatus()
         reload()
     }
 

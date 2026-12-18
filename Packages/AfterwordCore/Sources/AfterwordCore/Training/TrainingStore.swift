@@ -656,6 +656,17 @@ public final class TrainingStore: @unchecked Sendable {
         return body()
     }
 
+    /// The retention window in days this store keeps captures for (the device's choice, capped by
+    /// the hub's Keep For).
+    public func retentionDays() -> Int {
+        effectiveRetentionDays(info: readDevice(), receipt: readReceipt(), override: nil)
+    }
+
+    /// Whether a capture made at `capturedAt` is still inside the window (not expired or purged).
+    public func isInsideWindow(_ capturedAt: Double, now: Date = Date()) -> Bool {
+        capturedAt > windowFloor(now: now, override: nil, extraPurge: nil).floor
+    }
+
     /// Anything captured at or before the returned moment is outside the window (or purged).
     private func windowFloor(now: Date, override: Int?, extraPurge: Double?) -> (floor: Double, days: Int) {
         let receipt = readReceipt()

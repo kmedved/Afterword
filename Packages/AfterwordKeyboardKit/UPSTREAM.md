@@ -183,8 +183,8 @@ it; merge upstream changes by hand.
 | Hex | Afterword |
 | --- | --- |
 | `HEXShared/CohereNanoModelStore.swift` | `App/Shared/CohereNano/CohereNanoModelStore.swift` |
-| `HEXShared/CohereNanoRuntime.swift` | `App/Shared/CohereNano/CohereNanoRuntime.swift` |
-| `HEXShared/CohereNanoFrontend.swift` | `App/Shared/CohereNano/CohereNanoFrontend.swift` |
+| `HEXShared/CohereNanoRuntime.swift` | `Packages/AfterwordCore/Sources/AfterwordCore/CohereNano/CohereNanoRunner.swift` |
+| `HEXShared/CohereNanoFrontend.swift` | `Packages/AfterwordCore/Sources/AfterwordCore/CohereNano/CohereNanoFrontend.swift` |
 | `HEXKeyboard/KeyboardCohereNano.swift` | `App/Keyboard/KeyboardCohereNano.swift` |
 | `HEXMobile/CohereNanoInstaller.swift` | `App/iPhone/CohereNanoInstaller.swift` (unzips with `Support/ModelZipArchive.swift`) |
 | `HEXMobile/CohereNanoDownload.swift`, `CohereNanoTranscriber.swift` | `TranscriptionCoordinator` (download state, warm-session transcription) |

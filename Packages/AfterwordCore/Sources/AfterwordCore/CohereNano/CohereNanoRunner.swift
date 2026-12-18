@@ -2,7 +2,7 @@
 @preconcurrency import CoreML
 import Foundation
 
-enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
+public enum CohereNanoRunnerError: Error, LocalizedError, Equatable {
     case invalidResourceSize(String)
     case invalidTokenizer
     case invalidModelShape
@@ -10,7 +10,7 @@ enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
     case nonFiniteLogits
     case missingOutput(String)
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case .invalidResourceSize(let name): "Cohere Nano's files are damaged (\(name))."
         case .invalidTokenizer: "Cohere Nano's vocabulary couldn't be read."
@@ -29,8 +29,10 @@ enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
 /// and drops each chunk's buffers after it, so its idle footprint stays small. Greedy decoding,
 /// English only (Afterword dictates English).
 ///
-/// Callers serialize `transcribe` calls on one instance.
-final class CohereNanoRuntime: @unchecked Sendable {
+/// The same runtime the Afterword keyboard and the app's warm session use; other apps load the
+/// shared-speech copy (`SharedSpeechExport.installedCohereNano(in:)`). Callers serialize
+/// `transcribe` calls on one instance and keep them off the main thread.
+public final class CohereNanoRunner: @unchecked Sendable {
     static let tMel = 3504
     static let tEnc = 438
     static let melBins = 128
@@ -52,7 +54,7 @@ final class CohereNanoRuntime: @unchecked Sendable {
         [13764, 7, 4, 5, verbatim ? verbatimModeTokenID : cleanModeTokenID]
     }
     /// `<|en|>`: the decoder's prompt token for English.
-    static let englishTokenID: Int32 = 62
+    public static let englishTokenID: Int32 = 62
     /// A chunk stops if greedy decoding emits the same token more than 16 times in a row.
     static let maxConsecutiveRepeat = 16
     private static let maskNegInf = Float16(-10_000.0)
@@ -66,7 +68,10 @@ final class CohereNanoRuntime: @unchecked Sendable {
     private let melFiltersTransposed: [Float]
     private let tokenizer: CohereNanoTokenizer
 
-    init(installed: CohereNanoModelStore.Installed) throws {
+    /// Loads both Core ML models (`.cpuAndNeuralEngine`) and memory-maps the sidecar files. The
+    /// first load from a new path compiles for the Neural Engine (about 26 s on an iPhone Duo);
+    /// later loads come from the OS cache in well under a second.
+    public init(installed: CohereNanoModel.Installed) throws {
         try Task.checkCancellation()
         embedTokensData = try Self.mapFile(installed.embedTokens, expectedBytes: Self.vocabSize * Self.embedDim)
         embedScalesData = try Self.mapFile(installed.embedScales, expectedBytes: Self.vocabSize * MemoryLayout<Float16>.size)
@@ -87,18 +92,18 @@ final class CohereNanoRuntime: @unchecked Sendable {
         guard Self.matchesShape(encoder, input: "mel", expected: [1, Self.tMel, Self.melBins]),
               Self.matchesShape(decoder, input: "token_embed", expected: [1, 1, Self.embedDim]),
               Self.matchesShape(decoder, input: "cross_k", expected: [Self.decoderLayers, Self.crossHeads, Self.tEnc, Self.headDim]) else {
-            throw CohereNanoRuntimeError.invalidModelShape
+            throw CohereNanoRunnerError.invalidModelShape
         }
     }
 
     /// Transcribes any recording `AVAudioFile` reads, split at quiet points into 35 s windows.
-    func transcribe(audioURL: URL, languageTokenID: Int32 = englishTokenID, verbatim: Bool = false) throws -> String {
+    public func transcribe(audioURL: URL, languageTokenID: Int32 = englishTokenID, verbatim: Bool = false) throws -> String {
         let samples = try CohereNanoFrontend.loadAudio16kMono(from: audioURL)
         return try transcribe(samples: samples, languageTokenID: languageTokenID, verbatim: verbatim)
     }
 
     /// Transcribes 16 kHz mono samples; silence (and silent chunks) give "".
-    func transcribe(samples: [Float], languageTokenID: Int32 = englishTokenID, verbatim: Bool = false) throws -> String {
+    public func transcribe(samples: [Float], languageTokenID: Int32 = englishTokenID, verbatim: Bool = false) throws -> String {
         guard !CohereNanoFrontend.isSilent(samples[...]) else { return "" }
         var parts: [String] = []
         for chunk in CohereNanoFrontend.splitChunks(samples) {
@@ -144,7 +149,7 @@ final class CohereNanoRuntime: @unchecked Sendable {
         let encOut = try encoder.prediction(from: encProvider)
         guard let srcCK = encOut.featureValue(for: "cross_k")?.multiArrayValue,
               let srcCV = encOut.featureValue(for: "cross_v")?.multiArrayValue else {
-            throw CohereNanoRuntimeError.missingOutput("cross_kv")
+            throw CohereNanoRunnerError.missingOutput("cross_kv")
         }
 
         let crossShape = [Self.decoderLayers, Self.crossHeads, Self.tEnc, Self.headDim].map { NSNumber(value: $0) }
@@ -192,7 +197,7 @@ final class CohereNanoRuntime: @unchecked Sendable {
 
         func runStep(tokenID: Int, step: Int) throws -> MLMultiArray {
             guard tokenID >= 0 && tokenID < Self.vocabSize else {
-                throw CohereNanoRuntimeError.nonFiniteLogits
+                throw CohereNanoRunnerError.nonFiniteLogits
             }
             fillTokenEmbedding(tokenID: tokenID, into: tokEmbPtr)
             let ropeByteOffset = step * Self.headDim * MemoryLayout<Float16>.size
@@ -212,7 +217,7 @@ final class CohereNanoRuntime: @unchecked Sendable {
             guard let nkArr = decOut.featureValue(for: "new_self_k")?.multiArrayValue,
                   let nvArr = decOut.featureValue(for: "new_self_v")?.multiArrayValue,
                   let logits = decOut.featureValue(for: "logits")?.multiArrayValue else {
-                throw CohereNanoRuntimeError.missingOutput("decoder")
+                throw CohereNanoRunnerError.missingOutput("decoder")
             }
             Self.scatterSelfKV(from: nkArr, into: skPtr, step: step)
             Self.scatterSelfKV(from: nvArr, into: svPtr, step: step)
@@ -333,7 +338,7 @@ final class CohereNanoRuntime: @unchecked Sendable {
 
     private static func argmaxFinite(_ logits: MLMultiArray) throws -> Int {
         let n = logits.count
-        guard n > 0 else { throw CohereNanoRuntimeError.nonFiniteLogits }
+        guard n > 0 else { throw CohereNanoRunnerError.nonFiniteLogits }
         let stride = logits.strides.last?.intValue ?? 1
         var bestIdx = 0
         var bestVal = -Float.infinity
@@ -342,7 +347,7 @@ final class CohereNanoRuntime: @unchecked Sendable {
             let ptr = logits.dataPointer.bindMemory(to: Float16.self, capacity: n * stride)
             for i in 0..<n {
                 let v = Float(ptr[i * stride])
-                guard v.isFinite else { throw CohereNanoRuntimeError.nonFiniteLogits }
+                guard v.isFinite else { throw CohereNanoRunnerError.nonFiniteLogits }
                 if v > bestVal {
                     bestVal = v
                     bestIdx = i
@@ -352,14 +357,14 @@ final class CohereNanoRuntime: @unchecked Sendable {
             let ptr = logits.dataPointer.bindMemory(to: Float.self, capacity: n * stride)
             for i in 0..<n {
                 let v = ptr[i * stride]
-                guard v.isFinite else { throw CohereNanoRuntimeError.nonFiniteLogits }
+                guard v.isFinite else { throw CohereNanoRunnerError.nonFiniteLogits }
                 if v > bestVal {
                     bestVal = v
                     bestIdx = i
                 }
             }
         default:
-            throw CohereNanoRuntimeError.invalidModelShape
+            throw CohereNanoRunnerError.invalidModelShape
         }
         return bestIdx
     }
@@ -367,7 +372,7 @@ final class CohereNanoRuntime: @unchecked Sendable {
     private static func mapFile(_ url: URL, expectedBytes: Int) throws -> Data {
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         guard data.count == expectedBytes else {
-            throw CohereNanoRuntimeError.invalidResourceSize(url.lastPathComponent)
+            throw CohereNanoRunnerError.invalidResourceSize(url.lastPathComponent)
         }
         return data
     }

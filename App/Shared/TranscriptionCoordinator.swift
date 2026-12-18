@@ -86,7 +86,7 @@ final class TranscriptionCoordinator: ObservableObject {
     @Published private(set) var cohereNanoDownloadError: String?
     /// Cohere Nano's runtime for warm-session dictations: loaded at the first one and kept until
     /// another model loads (`prepareMemory`) or a memory warning.
-    private var cohereNanoRuntime: CohereNanoRuntime?
+    private var cohereNanoRuntime: CohereNanoRunner?
     #endif
     @Published private(set) var isWorkerRunning = false
 
@@ -326,7 +326,7 @@ final class TranscriptionCoordinator: ObservableObject {
             }
         }
         await prepareMemory(for: .cohereNano)
-        let runtime: CohereNanoRuntime
+        let runtime: CohereNanoRunner
         if let cached = cohereNanoRuntime {
             runtime = cached
         } else {
@@ -336,7 +336,7 @@ final class TranscriptionCoordinator: ObservableObject {
             }
             let started = Date()
             runtime = try await Task.detached(priority: .userInitiated) {
-                try CohereNanoRuntime(installed: installed)
+                try CohereNanoRunner(installed: installed)
             }.value
             cohereNanoRuntime = runtime
             log.info(String(format: "Cohere Nano loaded for dictation in %.1f s", Date().timeIntervalSince(started)))
@@ -388,6 +388,10 @@ final class TranscriptionCoordinator: ObservableObject {
             CohereNanoModelStore.keyboardLoadGuard()?.forget()
             CohereNanoModelStore.keyboardTranscriptionGuard()?.forget()
             log.info("Cohere Nano installed in the App Group")
+            let log = self.log
+            Task.detached(priority: .utility) {
+                await SharedSpeechModels.parakeetMirror.mirrorCohereNano(log: log)
+            }
         } catch {
             let isNetwork = error is URLError || {
                 if case CohereNanoInstaller.InstallError.badStatus = error { return true }
