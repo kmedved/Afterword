@@ -52,6 +52,9 @@ public enum KeyboardFieldPolicy {
         .creditCardNumber, .creditCardSecurityCode, .telephoneNumber,
     ]
 
+    /// Return keys of search boxes. (`.go` also ends address bars, but ordinary forms use it too.)
+    public static let searchReturnKeys: Set<UIReturnKeyType> = [.search, .google, .yahoo, .route]
+
     /// The keys type literally: no autocorrect, text replacements, automatic capitals or word
     /// suggestions, and space is only a space.
     public static func keepsTextLiteral(_ traits: KeyboardFieldTraits) -> Bool {
@@ -74,7 +77,7 @@ public enum KeyboardFieldPolicy {
         if traits.autocorrectionType == .no && traits.autocapitalizationType == UITextAutocapitalizationType.none {
             return true
         }
-        if traits.returnKeyType == .search { return true }
+        if let returnKey = traits.returnKeyType, searchReturnKeys.contains(returnKey) { return true }
         if traits.returnKeyType == .go && traits.autocorrectionType == .no { return true }
         return false
     }

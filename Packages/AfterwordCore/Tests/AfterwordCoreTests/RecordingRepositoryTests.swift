@@ -87,6 +87,44 @@ struct RecordingRepositoryTests {
         }
     }
 
+    @Test("Purge writes the tombstone before removing files, and a later purge sweeps a crash's leftovers")
+    func purgeSweepsLeftoversAfterTombstone() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = FileRecordingRepository(rootURL: root)
+        let fm = FileManager.default
+        let sourceAudio = root.appendingPathComponent("capture.aac")
+        let audioBytes = Data(repeating: 0x5A, count: 512)
+        try audioBytes.write(to: sourceAudio)
+        let id = UUID()
+        let manifest = RecordingManifest(
+            id: id, createdAt: Date(timeIntervalSince1970: 1_796_060_000), sourceDevice: .mac,
+            audioFilename: "audio.aac", durationMs: 1_000, audioByteCount: Int64(audioBytes.count),
+            audioSHA256: AudioDigest.sha256Hex(data: audioBytes)
+        )
+        _ = try await repo.saveRecording(manifest: manifest, audioSourceURL: sourceAudio)
+        try await repo.saveTranscript(Transcript(
+            recordingId: id, engine: "apple-speech", model: nil, localeIdentifier: "en_US",
+            completedAt: Date(timeIntervalSince1970: 1_796_060_010),
+            segments: [TranscriptSegment(startMs: 0, endMs: 1_000, text: "Gone")]
+        ))
+
+        let directory = repo.layout.recordingDirectoryURL(for: id)
+        _ = try await repo.purgeToTombstone(id: id)
+        #expect(try fm.contentsOfDirectory(atPath: directory.path) == [RecordingStoreLayout.manifestFilename])
+
+        // A crash after the tombstone landed but before the files went: the audio's name is gone from the manifest.
+        let leftoverAudio = repo.layout.audioURL(for: id, filename: "audio.aac")
+        try audioBytes.write(to: leftoverAudio)
+        try fm.createDirectory(at: repo.layout.transcriptsDirectoryURL(for: id), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: repo.layout.transcriptURL(for: id, engineKey: "apple-speech"))
+        #expect(try await repo.loadRecording(id: id)?.audioURL == nil)
+
+        let again = try await repo.purgeToTombstone(id: id)
+        #expect(again.isTombstoned)
+        #expect(try fm.contentsOfDirectory(atPath: directory.path) == [RecordingStoreLayout.manifestFilename])
+    }
+
     @Test("saveRecording rejects corrupted SHA-256 and zero-byte audio")
     func rejectsDigestMismatchAndEmptyAudio() async throws {
         let root = try makeTempDir()

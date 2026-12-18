@@ -102,6 +102,11 @@ extension FullKeyboardView {
         guard settings != translation.settings else { return }
         translation.settings = settings
         if !settings.enabled {
+            // A translation on its way when 中 was turned off never goes in.
+            translation.generation += 1
+            translation.task?.cancel()
+            translation.task = nil
+            if translation.isBusy { setTranslationBusy(false) }
             endTranslationCompose()
             hideTranslationResult()
             translation.pendingHold = nil

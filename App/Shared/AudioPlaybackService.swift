@@ -70,6 +70,9 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
             return
         }
         stop()
+        // Open the file before touching the session: one that can't be opened must not stop the user's music,
+        // close a warm dictation's microphone, or leave the session active.
+        let audioPlayer = try AVAudioPlayer(contentsOf: audioURL)
         #if os(iOS)
         onWillActivatePlayback()
         let session = AVAudioSession.sharedInstance()
@@ -77,7 +80,6 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
         try session.setActive(true)
         #endif
 
-        let audioPlayer = try AVAudioPlayer(contentsOf: audioURL)
         audioPlayer.delegate = self
         audioPlayer.enableRate = true
         audioPlayer.rate = playbackRate

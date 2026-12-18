@@ -70,6 +70,9 @@ enum AudioImportService {
                 archiveFilename = "audio.\(ext)"
                 preparedURL = tempDir.appendingPathComponent(archiveFilename)
                 try fm.copyItem(at: sourceURL, to: preparedURL)
+                // Kept as-is, so nothing has decoded it: a file cut short (an interrupted copy or download) can
+                // still report its full length.
+                try verifyDecodesToEnd(preparedURL)
             } else {
                 // Convert WAV, MP3, AIFF, FLAC, etc. into standard 24 kHz / 48 kbps mono ADTS `.aac`.
                 archiveFilename = AudioCaptureConfiguration.adtsAACFilename
@@ -134,6 +137,39 @@ enum AudioImportService {
         } catch {
             try? fm.removeItem(at: tempDir)
             throw error
+        }
+    }
+
+    /// Decodes a file kept as-is to its end and throws `.truncatedAudio` when the frames decoded fall well short
+    /// of the container's frame count (AAC priming/remainder can shave a few frames, so half a second is allowed,
+    /// as in the recording importer's `AudioAnalyzer`).
+    private static func verifyDecodesToEnd(_ url: URL) throws {
+        let file: AVAudioFile
+        do {
+            file = try AVAudioFile(forReading: url)
+        } catch {
+            throw ImportError.unreadableAudio(error.localizedDescription)
+        }
+        let format = file.processingFormat
+        // An empty file is reported by the length check after this.
+        guard file.length > 0, format.sampleRate > 0 else { return }
+        let chunk: AVAudioFrameCount = 1 << 16
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk) else {
+            throw ImportError.unreadableAudio("Could not allocate audio buffer.")
+        }
+        var decoded: AVAudioFramePosition = 0
+        while file.framePosition < file.length {
+            buffer.frameLength = 0
+            do {
+                try file.read(into: buffer, frameCount: AVAudioFrameCount(min(Int64(chunk), file.length - file.framePosition)))
+            } catch {
+                break
+            }
+            if buffer.frameLength == 0 { break }
+            decoded += AVAudioFramePosition(buffer.frameLength)
+        }
+        if decoded + AVAudioFramePosition(format.sampleRate / 2) < file.length {
+            throw ImportError.truncatedAudio(decodedFrames: decoded, expectedFrames: file.length)
         }
     }
 
