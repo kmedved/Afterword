@@ -130,7 +130,8 @@ public struct TrainingListenedClip: Codable, Equatable, Sendable {
     public var defects: [String]
     /// Seconds of digital silence inside the clip (`TrainingClipHealth.internalSilence`).
     public var gapSeconds: Double?
-    /// `capture` (audio lost or damaged), `fallback`, `recognition`, `cleanup`.
+    /// `capture` (audio measurably lost: digital silence inside, or captured short; noise the
+    /// listener heard is in `defects`, not here), `fallback`, `recognition`, `cleanup`.
     public var kinds: [String]
 
     public static func make(_ item: TrainingAnalyzedDictation, listening: TrainingListening) -> TrainingListenedClip {
@@ -145,7 +146,7 @@ public struct TrainingListenedClip: Codable, Equatable, Sendable {
         }
         let fallback = TrainingClipHealth.fallbackReason(item.record)
         var kinds: [String] = []
-        if !listening.defects.isEmpty || item.gapSeconds != nil || TrainingClipHealth.isIncomplete(item.record) { kinds.append("capture") }
+        if item.gapSeconds != nil || TrainingClipHealth.isIncomplete(item.record) { kinds.append("capture") }
         if fallback != nil { kinds.append("fallback") }
         if used.errors > 0 { kinds.append("recognition") }
         if inserted.errors > used.errors { kinds.append("cleanup") }

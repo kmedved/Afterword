@@ -757,9 +757,10 @@ Give the listener only the audio (copies under neutral names keep it blind) and 
 transcript with restarts and hesitations, `[word]` for anything not certain, `[...]` for speech it
 can't make out, and the audio's own defects with times. The next nightly scores each engine on the
 words heard for certain only (uncertain words and inaudible stretches count for nothing), reports
-how much was unscorable, and sorts each clip's trouble into **capture** (the listener's defects, a
-gap, a short capture), **fallback**, **recognition** (what ran, before cleanup) and **cleanup**
-(what went in is worse than what ran), in a **Listened (Blind)** section with each engine's error
+how much was unscorable, and sorts each clip's trouble into **capture** (audio measurably lost: a
+gap or a short capture; the noise the listener describes is shown beside the clip, not counted as
+lost audio), **fallback**, **recognition** (what ran, before cleanup) and **cleanup** (what went in
+is worse than what ran), in a **Listened (Blind)** section with each engine's error
 rate on audible words pooled across the clips. `derived/<id>.listen.json` holds the transcript, so
 it follows the dictation's window, Forget and Delete Everything like every derived file; nothing is
 kept longer and no new service is added.
