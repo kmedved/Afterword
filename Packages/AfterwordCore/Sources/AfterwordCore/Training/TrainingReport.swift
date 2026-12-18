@@ -586,6 +586,7 @@ public enum TrainingReportBuilder {
         case TrainingSource.iosKeyboard.rawValue: "iPhone keyboard"
         case TrainingSource.iosWarmSession.rawValue: "iPhone Warm Session"
         case TrainingSource.macPushToTalk.rawValue: "Mac push-to-talk"
+        case TrainingSource.iosT3.rawValue: "T3 on iPhone"
         default: source
         }
     }

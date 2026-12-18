@@ -603,6 +603,29 @@ started in, which still passes `KeyboardCapturePolicy`, and the tray wasn't tapp
 the outcome like any keyboard dictation. Otherwise the clip is dropped at once, and anything left
 in `.warm/` (a keyboard iOS ended meanwhile) is deleted after an hour. A hold on 中 is never kept.
 
+### T3 Tabs clips (DEC-72)
+
+T3 Tabs on the iPhone hands its own dictations to Training Capture through an inbox in the narrow
+shared-speech App Group (`group.com.kmedved.afterword.shared-speech`), since it can't reach
+Afterword's private group (`SharedSpeechTrainingInbox` in AfterwordCore):
+
+- `Library/Application Support/training-inbox/status.json`, written by the Afterword app at every
+  send to the hub and whenever capture is turned on or off, paused or its window changes:
+  `enabled` (capturing now) and `retentionDays`. T3 writes clips only while `enabled` is true; a
+  Distribution build deletes the whole folder.
+- One clip: `<id>.wav` (16 kHz mono 16-bit), then `<id>.json` written last by an atomic rename
+  (`SharedSpeechTrainingInbox.deliver`): engine, raw, formatted and inserted text, T3's bundle id
+  (`local.t3tabs.mobile`).
+- The Afterword app files every complete clip before each send to the hub (on open, after a Warm
+  Session dictation, after Forget or Delete Everything, from Send to Hub Now): `appendDictation`
+  with `source: "ios-t3"`, `delivery: "t3-inbox"`, the WAV moved. It deletes clips captured
+  outside the window, clips that arrived while capture was off or paused, unreadable ones, and
+  WAVs whose JSON never came after a day. Clips wait in the inbox until Afterword runs, so none is
+  lost inside the window.
+
+The hub must run a build that knows `ios-t3`: an older one skips those lines when it reads, and
+drops them when it rewrites a day's file for an expiry or a Forget.
+
 ## Nightly analysis (Phase 2)
 
 Once a night the Studio pulls each phone, then the Afterword Mac app (a personal build) runs

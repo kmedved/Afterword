@@ -3,63 +3,23 @@ import AfterwordCore
 import Darwin
 import Foundation
 
-/// Cohere Transcribe 2.0 Nano for keyboard dictation (adapted from anomalyco/hex's
-/// `CohereNanoModelStore`, MIT): one pinned release asset from Hex holding the pre-quantized 35 s
-/// `int8` Core ML encoder and external-embedding decoder (an Apache-2.0 conversion of
-/// CohereLabs/cohere-transcribe-2.0-nano; see THIRD_PARTY_NOTICES.md). Afterword downloads and
-/// compiles it into the App Group (`CohereNanoInstaller`, the app only); the keyboard and the
+/// Where the iPhone keeps Cohere Transcribe 2.0 Nano (`CohereNanoModel` in AfterwordCore holds
+/// the release and the folder's layout): `models/cohere-nano-v1` in the App Group. Afterword
+/// downloads and compiles it there (`CohereNanoInstaller`, the app only); the keyboard and the
 /// app's warm session load only a folder carrying the `.complete` marker, never making a network
-/// request or compiling a package themselves.
+/// request or compiling a package themselves. The app mirrors it into the shared-speech group for
+/// other apps (`SharedSpeechModels`, an APFS clone).
 enum CohereNanoModelStore {
-    struct Release: Equatable, Sendable {
-        let tag: String
-        let asset: String
-        let bytes: Int64
-        let sha256: String
+    typealias Release = CohereNanoModel.Release
+    typealias Installed = CohereNanoModel.Installed
 
-        var downloadURL: URL {
-            URL(string: "https://github.com/anomalyco/hex/releases/download/\(tag)/\(asset)")!
-        }
-
-        var compiledEncoderName: String { "CohereNanoEncoder.\(sha256.prefix(16)).mlmodelc" }
-        var compiledDecoderName: String { "CohereNanoDecoder.\(sha256.prefix(16)).mlmodelc" }
-    }
-
-    static let release = Release(
-        tag: "ios-cohere-nano-v1",
-        asset: "CohereTranscribe2Nano-v1-int8.zip",
-        bytes: 417_967_250,
-        sha256: "4bfe3d3d008bb4637cd9124ebf4f4c1548b7bc7c7a83ed23cf5c557ac170ca76"
-    )
-
-    static let folderName = "cohere-nano-v1"
-    static let encoderPackageName = "CohereNanoEncoder.mlpackage"
-    static let decoderPackageName = "CohereNanoDecoder.mlpackage"
-    static let embedTokensName = "embed_tokens_16384x1024_i8.bin"
-    static let embedScalesName = "embed_scales_16384_f16.bin"
-    static let ropeCosName = "dec_rope_cos_256x128_f16.bin"
-    static let ropeSinName = "dec_rope_sin_256x128_f16.bin"
-    static let melFiltersName = "mel_filters_128x257_f32.bin"
-    static let tokenizerName = "tokenizer.json"
-    static let metadataName = "metadata.json"
-    static let licensesName = "LICENSES.md"
-    /// Written last, holding `release.sha256`, so neither the app nor the keyboard loads a
-    /// partial folder.
-    static let completeMarker = ".complete"
-
-    static let requiredFiles = [
-        embedTokensName,
-        embedScalesName,
-        ropeCosName,
-        ropeSinName,
-        melFiltersName,
-        tokenizerName,
-        metadataName,
-        licensesName,
-    ]
-
-    /// The exact top-level entries the release zip may hold.
-    static let archiveEntries = [encoderPackageName, decoderPackageName] + requiredFiles
+    static var release: Release { CohereNanoModel.release }
+    static var folderName: String { CohereNanoModel.folderName }
+    static var encoderPackageName: String { CohereNanoModel.encoderPackageName }
+    static var decoderPackageName: String { CohereNanoModel.decoderPackageName }
+    static var completeMarker: String { CohereNanoModel.completeMarker }
+    static var requiredFiles: [String] { CohereNanoModel.requiredFiles }
+    static var archiveEntries: [String] { CohereNanoModel.archiveEntries }
 
     /// `models` in the App Group; nil without one (an unsigned Simulator build).
     static var modelsRoot: URL? { SharedSpeechModels.modelsRoot }
@@ -80,18 +40,6 @@ enum CohereNanoModelStore {
         try? folder.setResourceValues(values)
     }
 
-    struct Installed: Equatable, Sendable {
-        let directory: URL
-        let encoder: URL
-        let decoder: URL
-        let embedTokens: URL
-        let embedScales: URL
-        let ropeCos: URL
-        let ropeSin: URL
-        let melFilters: URL
-        let tokenizer: URL
-    }
-
     /// The installed model in the App Group, if any.
     static func installed() -> Installed? {
         directory.flatMap { installed(in: $0) }
@@ -99,31 +47,8 @@ enum CohereNanoModelStore {
 
     static func isInstalled() -> Bool { installed() != nil }
 
-    /// The model in `directory` when the `.complete` marker names `release`, both compiled
-    /// `.mlmodelc` folders for it are there, and so is every sidecar file.
     static func installed(in directory: URL, release: Release = release) -> Installed? {
-        let fm = FileManager.default
-        guard let marker = try? String(contentsOf: directory.appendingPathComponent(completeMarker), encoding: .utf8),
-              marker.trimmingCharacters(in: .whitespacesAndNewlines) == release.sha256 else {
-            return nil
-        }
-        let encoder = directory.appendingPathComponent(release.compiledEncoderName, isDirectory: true)
-        let decoder = directory.appendingPathComponent(release.compiledDecoderName, isDirectory: true)
-        guard isDirectory(encoder, fm), isDirectory(decoder, fm),
-              requiredFiles.allSatisfy({ isRegularFile(directory.appendingPathComponent($0), fm) }) else {
-            return nil
-        }
-        return Installed(
-            directory: directory,
-            encoder: encoder,
-            decoder: decoder,
-            embedTokens: directory.appendingPathComponent(embedTokensName),
-            embedScales: directory.appendingPathComponent(embedScalesName),
-            ropeCos: directory.appendingPathComponent(ropeCosName),
-            ropeSin: directory.appendingPathComponent(ropeSinName),
-            melFilters: directory.appendingPathComponent(melFiltersName),
-            tokenizer: directory.appendingPathComponent(tokenizerName)
-        )
+        CohereNanoModel.installed(in: directory, release: release)
     }
 
     /// What this process may still allocate before iOS ends it; 0 where iOS sets no limit.
@@ -144,16 +69,6 @@ enum CohereNanoModelStore {
     /// sharing one would let each reload wipe out the transcription that ended the keyboard before it.
     static func keyboardTranscriptionGuard() -> KeyboardModelLoadGuard? {
         sharedDefaults.map { KeyboardModelLoadGuard(model: "keyboardCohereNano.transcription", defaults: $0) }
-    }
-
-    private static func isDirectory(_ url: URL, _ fm: FileManager) -> Bool {
-        var isFolder: ObjCBool = false
-        return fm.fileExists(atPath: url.path, isDirectory: &isFolder) && isFolder.boolValue
-    }
-
-    private static func isRegularFile(_ url: URL, _ fm: FileManager) -> Bool {
-        var isFolder: ObjCBool = false
-        return fm.fileExists(atPath: url.path, isDirectory: &isFolder) && !isFolder.boolValue
     }
 }
 #endif

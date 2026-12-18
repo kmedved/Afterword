@@ -428,7 +428,7 @@ final class AfterwordStore: ObservableObject {
                 .store(in: &cancellables)
             // Mirror existing personal vocabulary into the narrow shared-speech App Group on launch (offline-safe).
             if let bridge = session.bridge ?? KeyboardBridge.shared() {
-                SharedSpeechModels.mirrorVocabulary(bridge.preferences.vocabulary, log: log)
+                SharedSpeechModels.mirrorPreferences(bridge.preferences, log: log)
             }
             // Sync iPhone keyboard dictionary changes to the narrow shared-speech group (offline-safe)
             // and up to CloudKit's `Library` zone.
@@ -436,8 +436,9 @@ final class AfterwordStore: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, !self.isApplyingCloudDictationToKeyboard,
                           let bridge = self.dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
-                    let vocabulary = bridge.preferences.vocabulary
-                    SharedSpeechModels.mirrorVocabulary(vocabulary, log: self.log)
+                    let preferences = bridge.preferences
+                    let vocabulary = preferences.vocabulary
+                    SharedSpeechModels.mirrorPreferences(preferences, log: self.log)
                     await self.cloudSync?.syncLocalDictation(vocabulary: vocabulary, appProfiles: nil)
                 }
             }
@@ -553,6 +554,8 @@ final class AfterwordStore: ObservableObject {
                 allowedFolderNames: allowedFolders,
                 log: log
             )
+            await SharedSpeechModels.parakeetMirror.mirrorCohereNano(log: log)
+            SharedSpeechModels.mirrorWordLists(log: log)
         }
         return shared
         #else
@@ -644,6 +647,10 @@ final class AfterwordStore: ObservableObject {
         transcription?.scheduleDrain()
         #if os(iOS)
         await ingestSharedInboxIfNeeded()
+        // Settings changed in the keyboard while the app was suspended reach other apps now.
+        if let bridge = dictationSession?.bridge ?? KeyboardBridge.shared() {
+            SharedSpeechModels.mirrorPreferences(bridge.preferences, log: log)
+        }
         #endif
         let syncedRecently = lastLaunchSyncAt.map { Date().timeIntervalSince($0) < 15 } ?? false
         if !DemoSeedService.shouldSeedOnLaunch && !syncedRecently {

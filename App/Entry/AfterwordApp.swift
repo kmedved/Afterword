@@ -116,6 +116,9 @@ final class AfterwordAppDelegate: NSObject, UIApplicationDelegate {
     ) -> Bool {
         AfterwordStore.shared.startServices()
         TrainingCaptureLaunch.run()
+        #if AFTERWORD_OWNER_BUILD
+        SharedSpeechCheck.start(log: AfterwordStore.shared.log)
+        #endif
         if !DemoSeedService.shouldSeedOnLaunch {
             application.registerForRemoteNotifications()
         }

@@ -1,5 +1,6 @@
 #if os(iOS)
 import AfterwordCore
+import AfterwordKeyboardKit
 import Foundation
 
 /// Where the iPhone keeps Parakeet's Core ML files: in the App Group, so the keyboard can load
@@ -77,6 +78,53 @@ enum SharedSpeechModels {
         sharedSpeechContainer.map { SharedSpeechExport.vocabularyFileURL(in: $0) }
     }
 
+    static var sharedSpeechFormattingURL: URL? {
+        sharedSpeechContainer.map { SharedSpeechExport.formattingFileURL(in: $0) }
+    }
+
+    /// Mirrors the keyboard's vocabulary, style and formatting options into the narrow
+    /// shared-speech App Group (`vocabulary.json`, `formatting.json`), so another app formats its
+    /// transcripts the way the keyboard would.
+    static func mirrorPreferences(_ preferences: KeyboardPreferences, log: AppLog? = nil) {
+        mirrorVocabulary(preferences.vocabulary, log: log)
+        guard let url = sharedSpeechFormattingURL else { return }
+        do {
+            let formatting = SharedSpeechFormatting(
+                style: preferences.style,
+                options: preferences.formatting,
+                cleanupTier: preferences.hostCleanupTier.rawValue
+            )
+            if try SharedSpeechExport.writeFormatting(formatting, to: url) {
+                log?.info("Mirrored formatting (\(preferences.style.rawValue)) to shared-speech App Group")
+            }
+        } catch {
+            log?.warning("Couldn't mirror formatting to shared-speech App Group: \(error.localizedDescription)")
+        }
+    }
+
+    /// Copies the keyboard's common-word lists into the shared-speech group, so another app's
+    /// formatting makes the keyboard's calls (`SharedSpeechExport.commonEnglishWords(in:)`).
+    static func mirrorWordLists(log: AppLog? = nil) {
+        guard let container = sharedSpeechContainer else { return }
+        for source in [KeyboardCommonWordChecker.namesURL, KeyboardCommonWordChecker.validURL].compactMap({ $0 }) {
+            do {
+                if try SharedSpeechExport.mirrorWordList(source, to: container) {
+                    log?.info("Mirrored \(source.lastPathComponent) to shared-speech App Group")
+                }
+            } catch {
+                log?.warning("Couldn't mirror \(source.lastPathComponent) to shared-speech App Group: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Free space on the data volume (the App Groups' volume), for the Cohere Nano mirror's log.
+    /// Read with `statfs` each time: `URL` resource values are cached, so they'd hide the change.
+    static func volumeFreeBytes(at url: URL) -> Int64? {
+        var stats = statfs()
+        guard statfs(url.path, &stats) == 0 else { return nil }
+        return Int64(stats.f_bavail) * Int64(stats.f_bsize)
+    }
+
     /// Mirrors personal `DictationVocabulary` into the narrow shared-speech App Group (`vocabulary.json`).
     static func mirrorVocabulary(_ vocabulary: DictationVocabulary, log: AppLog? = nil) {
         guard let url = sharedSpeechVocabularyURL else { return }
@@ -125,6 +173,40 @@ enum SharedSpeechModels {
                 }
             } catch {
                 log.warning("Couldn't mirror Parakeet bundle '\(folderName)' to shared-speech App Group: \(error.localizedDescription)")
+            }
+        }
+
+        /// Mirrors the installed Cohere Nano into the shared-speech `models` folder (an APFS clone,
+        /// so the phone's free space drops by Nano's size once), unless that release is already there.
+        @discardableResult
+        func mirrorCohereNano(log: AppLog) -> Bool {
+            guard let sourceRoot = SharedSpeechModels.modelsRoot,
+                  let container = SharedSpeechModels.sharedSpeechContainer,
+                  CohereNanoModelStore.isInstalled() else { return false }
+            let destinationRoot = SharedSpeechExport.modelsDirectory(in: container)
+            let freeBefore = SharedSpeechModels.volumeFreeBytes(at: container)
+            do {
+                guard try SharedSpeechExport.mirrorCohereNanoBundle(from: sourceRoot, to: destinationRoot) else { return false }
+                let freeAfter = SharedSpeechModels.volumeFreeBytes(at: container)
+                let used = freeBefore.flatMap { before in freeAfter.map { (before - $0) >> 20 } }
+                log.info("Mirrored Cohere Nano to shared-speech App Group (free space used: \(used.map { "\($0) MB" } ?? "unknown"))")
+                return true
+            } catch {
+                log.warning("Couldn't mirror Cohere Nano to shared-speech App Group: \(error.localizedDescription)")
+                return false
+            }
+        }
+
+        /// Removes the shared-speech Cohere Nano copy (the owner-build check re-measures its mirror).
+        func removeCohereNano(log: AppLog) {
+            guard let container = SharedSpeechModels.sharedSpeechContainer else { return }
+            do {
+                try SharedSpeechExport.removeMirroredParakeetBundle(
+                    named: SharedSpeechExport.cohereNanoFolderName,
+                    in: SharedSpeechExport.modelsDirectory(in: container)
+                )
+            } catch {
+                log.warning("Couldn't remove the shared-speech Cohere Nano copy: \(error.localizedDescription)")
             }
         }
 

@@ -68,6 +68,9 @@ public enum TrainingSource: String, Codable, Sendable {
     /// Dictated in the app's Warm Session (or Whisper Mode) and inserted by the keyboard (DEC-44).
     case iosWarmSession = "ios-warm-session"
     case macPushToTalk = "mac-ptt"
+    /// Dictated in T3 Tabs on the iPhone and handed over through the shared-speech training inbox
+    /// (`SharedSpeechTrainingInbox`, DEC-72).
+    case iosT3 = "ios-t3"
 }
 
 /// What happened to a dictation after it went into the field. Ambiguous cases are `unknown`.
