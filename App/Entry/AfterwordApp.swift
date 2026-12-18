@@ -151,15 +151,24 @@ final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if ProcessInfo.processInfo.arguments.contains("--register-login-item") {
-            do {
-                try SMAppService.mainApp.register()
-                print("[OK] Registered Login Item (status=\(SMAppService.mainApp.status.rawValue))")
-                exit(0)
-            } catch {
-                fputs("[FAIL] Could not register Login Item: \(error.localizedDescription)\n", stderr)
+            let loginItem = LoginItemService()
+            loginItem.setEnabled(true)
+            if let error = loginItem.lastError {
+                fputs("[FAIL] Could not register Launch at Login: \(error)\n", stderr)
                 exit(1)
             }
+            print("[OK] Launch at Login on (LaunchAgent \(LoginItemService.label), restarts after a crash)")
+            exit(0)
         }
+        #if !DEBUG
+        // Restart after a crash (CBT-90): launchd can only restart a copy it started, so a plain
+        // launch it didn't make (Finder, `open`, an old login item) hands over to the LaunchAgent and
+        // quits before anything starts. Never for a run with `--` options (the nightly, verifiers).
+        let plainLaunch = !ProcessInfo.processInfo.arguments.dropFirst().contains { $0.hasPrefix("--") }
+        if plainLaunch, !DemoSeedService.shouldSeedOnLaunch, LoginItemService().adoptLaunch() {
+            exit(0)
+        }
+        #endif
         AfterwordStore.shared.startServices()
         TrainingCaptureLaunch.run()
         if !DemoSeedService.shouldSeedOnLaunch {

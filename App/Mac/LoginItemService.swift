@@ -4,65 +4,149 @@ import Combine
 import Foundation
 import ServiceManagement
 
-/// Wraps `SMAppService.mainApp` so the Mac app can register/unregister as a Launch at Login item.
+/// Launch at Login, and restart after a crash (CBT-90, DEC-75: "yes to auto-restart").
+///
+/// A per-user LaunchAgent (`~/Library/LaunchAgents/com.kmedved.afterword.mac.agent.plist`) runs this
+/// app. launchd starts it again whenever it ends any way other than a normal Quit (a crash, or a
+/// kill): `KeepAlive` › `SuccessfulExit = false`. Quit exits with status 0, so it stays closed.
+/// `RunAtLoad` is Launch at Login. The agent is always installed (auto-restart is on for every Mac);
+/// the switch only decides whether it also starts at login.
+///
+/// launchd can only restart a process it started. So a launch it didn't make (Finder, `open`, a
+/// login item from an older build) hands itself over at once: it asks launchd to start the agent
+/// and quits (`adoptLaunch`). The old `SMAppService.mainApp` login item is moved over to the agent,
+/// so the app never starts twice at login.
 @MainActor
 final class LoginItemService: ObservableObject {
+    static let label = "com.kmedved.afterword.mac.agent"
+    private static let launchAtLoginKey = "afterword.launchAtLogin"
+    /// Seconds launchd waits before starting a job that just ended (its default, kept explicit).
+    static let throttleSeconds = 10
+
     @Published private(set) var isEnabled: Bool = false
     @Published private(set) var statusDescription: String = "Off"
     @Published private(set) var lastError: String?
-    /// True when registered but waiting for the user to approve it in System Settings.
+    /// Kept for Settings; the LaunchAgent needs no approval.
     @Published private(set) var requiresApproval: Bool = false
-    private var activationObserver: NSObjectProtocol?
 
-    init() {
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         refreshStatus()
-        // Approving or removing the login item happens in System Settings; refresh when the user comes back.
-        activationObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshStatus()
-            }
-        }
+    }
+
+    static var plistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            .appendingPathComponent("\(label).plist")
+    }
+
+    private static var domain: String { "gui/\(getuid())" }
+
+    /// This process is the one the agent started (launchd names its jobs in `XPC_SERVICE_NAME`).
+    static var isRunningUnderAgent: Bool {
+        ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == label
+    }
+
+    private var launchAtLogin: Bool {
+        get { defaults.bool(forKey: Self.launchAtLoginKey) }
+        set { defaults.set(newValue, forKey: Self.launchAtLoginKey) }
     }
 
     func refreshStatus() {
-        let status = SMAppService.mainApp.status
-        requiresApproval = status == .requiresApproval
-        switch status {
-        case .enabled:
-            isEnabled = true
-            statusDescription = "Enabled"
-        case .requiresApproval:
-            // Registered: the toggle shows On so it can be used to unregister.
-            isEnabled = true
-            statusDescription = "Requires approval in System Settings → Login Items"
-        case .notFound:
-            isEnabled = false
-            statusDescription = "Available after installing app"
-        case .notRegistered:
-            isEnabled = false
-            statusDescription = "Off"
-        @unknown default:
-            isEnabled = false
-            statusDescription = "Unknown"
-        }
+        isEnabled = launchAtLogin
+        statusDescription = launchAtLogin
+            ? "Enabled · restarts by itself after a crash"
+            : "Off · still restarts by itself after a crash"
     }
 
     func setEnabled(_ enabled: Bool) {
         lastError = nil
+        launchAtLogin = enabled
         do {
-            if enabled {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
-            }
+            try installAgent()
         } catch {
             lastError = error.localizedDescription
         }
         refreshStatus()
+    }
+
+    /// At every launch of the app, before anything else: moves an old login item over, installs or
+    /// refreshes the agent, and hands a launch the agent didn't make over to it. Returns true when
+    /// this process should quit because launchd is starting the app.
+    func adoptLaunch() -> Bool {
+        // The old login item becomes the agent's Launch at Login, and is removed so the app never
+        // starts twice at login.
+        if defaults.object(forKey: Self.launchAtLoginKey) == nil {
+            launchAtLogin = SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval
+        }
+        if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
+            try? SMAppService.mainApp.unregister()
+        }
+        do {
+            try installAgent()
+        } catch {
+            lastError = error.localizedDescription
+            refreshStatus()
+            return false
+        }
+        refreshStatus()
+        guard !Self.isRunningUnderAgent else { return false }
+        // launchd starts the agent's copy (or, if one is already running, leaves it be); this one quits.
+        let kick = Self.launchctl(["kickstart", "\(Self.domain)/\(Self.label)"])
+        return kick == 0
+    }
+
+    /// Writes the agent's plist when it changed, and loads it unless it already is. A loaded job is
+    /// never unloaded here while it may be running this very process: its new `RunAtLoad` takes
+    /// effect at the next login.
+    private func installAgent() throws {
+        guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath().path else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let plist: [String: Any] = [
+            "Label": Self.label,
+            "ProgramArguments": [executable],
+            "RunAtLoad": launchAtLogin,
+            "KeepAlive": ["SuccessfulExit": false],
+            "LimitLoadToSessionType": "Aqua",
+            "ProcessType": "Interactive",
+            "ThrottleInterval": Self.throttleSeconds,
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        let url = Self.plistURL
+        let existing = try? Data(contentsOf: url)
+        let oldProgram = existing.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
+            .flatMap { ($0["ProgramArguments"] as? [String])?.first }
+        if existing != data {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+        }
+        let loaded = Self.launchctl(["print", "\(Self.domain)/\(Self.label)"]) == 0
+        if loaded, oldProgram != nil, oldProgram != executable, !Self.isRunningUnderAgent {
+            // The app moved: the loaded job still points at the old copy, and isn't running this one.
+            _ = Self.launchctl(["bootout", "\(Self.domain)/\(Self.label)"])
+            _ = Self.launchctl(["bootstrap", Self.domain, url.path])
+        } else if !loaded {
+            _ = Self.launchctl(["bootstrap", Self.domain, url.path])
+        }
+    }
+
+    @discardableResult
+    private static func launchctl(_ arguments: [String]) -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        } catch {
+            return -1
+        }
     }
 }
 #endif
