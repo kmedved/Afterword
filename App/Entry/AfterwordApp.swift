@@ -1547,10 +1547,8 @@ private enum MacEngineVerifier {
         // 2b. Fast Local (Hex's CleanupTaggerV3.1): routing, then the real model end to end.
         try await verifyFastLocalCleanup()
 
-        // 2c. Automatic + opt-in BYOK Cloud allowlist & legacy model reconciliation.
-        var autoCloudPrefs = MacDictationPreferences()
-        autoCloudPrefs.cleanupTier = .automatic
-        autoCloudPrefs.cloudCleanup.useCloudInAutomatic = true
+        // 2c. Verify the actual defaults rather than opting the test into cloud cleanup.
+        let autoCloudPrefs = MacDictationPreferences()
         for (bundleID, title, expected) in [
             ("net.whatsapp.WhatsApp", nil, DictationCleanupTier.anthropicCloud),
             ("com.apple.Notes", nil, DictationCleanupTier.anthropicCloud),
@@ -1568,10 +1566,11 @@ private enum MacEngineVerifier {
                 throw VerificationError("Automatic+BYOK routing wrong for \(bundleID): got \(resolved), expected \(expected)")
             }
         }
-        guard DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.google]) == .gemini35FlashLite else {
-            throw VerificationError("Legacy opus55 -> gemini35FlashLite reconciliation failed")
+        guard autoCloudPrefs.cloudCleanup.model == .gemini35FlashLite,
+              !autoCloudPrefs.cloudCleanup.sendSurroundingContext else {
+            throw VerificationError("Unexpected default cleanup model or cursor context")
         }
-        print("[OK] Automatic+BYOK routing (chat/notes -> Cloud; Terminal/T3 Code/Darko Viewer/CRD -> Rules Only) and legacy model reconciliation verified")
+        print("[OK] Automatic uses Flash-Lite for eligible apps with a key and keeps coding apps and terminals on rules")
 
         // 3. On-device Apple Foundation Models real inference (when Apple Intelligence is available on this Mac).
         if availability.available {

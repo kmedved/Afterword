@@ -33,7 +33,7 @@ final class PhoneDictationSessionService: ObservableObject {
     @Published private(set) var state: KeyboardDictationState = .offline
     @Published private(set) var expiresAt: Date?
     @Published private(set) var lastMessage: String?
-    /// Opt-in cleanup for warm-session dictations (`PhoneDictationCleanup`); `.rulesOnly` by default.
+    /// Warm-session cleanup follows the keyboard setting by default.
     @Published var cleanupTier: DictationCleanupTier = PhoneDictationCleanup.tier {
         didSet { PhoneDictationCleanup.tier = cleanupTier }
     }
@@ -854,7 +854,7 @@ final class PhoneDictationSessionService: ObservableObject {
                 record.cleanupTier = cleanupTier.rawValue
                 training = record
                 #endif
-                // Opt-in text-only cleanup, here in the host app only; any failure keeps the
+                // Text-only cleanup in the host app. If all available stages fail, keep the
                 // formatter's text.
                 // Never in a field that keeps dictation as heard (logins, URLs, search, terminals).
                 if let text = formatted, !text.isEmpty, cleanupTier != .rulesOnly, !job.blocksCleanup {
@@ -1325,7 +1325,7 @@ private final class AudioSessionGeneration: @unchecked Sendable {
     }
 }
 
-// MARK: - Opt-in warm-session cleanup (host app only)
+// MARK: - Warm-session cleanup (host app only)
 
 /// Fast Local's model on this iPhone: the app downloads it on demand (30 MB, SHA-256 pinned)
 /// into the App Group, where its warm session and the keyboard load it.
@@ -1408,49 +1408,50 @@ final class PhoneCleanupTaggerInstaller: ObservableObject {
     }
 }
 
-/// Opt-in cleanup for iPhone warm-session dictation: on-device Apple Foundation Models
-/// (`SystemLanguageModel.default`, which runs out of process) or text-only BYOK Cloud AI
-/// (Google Gemini, Anthropic Claude, or OpenAI).
+/// Automatic tries text-only cleanup with the selected model, then Fast Local when offline
+/// or unkeyed. Explicit tiers stay pinned even if another provider has a saved key.
 ///
 /// API keys stay strictly in Afterword's shared Keychain access group (never the App Group
 /// files, UserDefaults, logs, or CloudKit), so both the warm session and the keyboard extension
 /// (when Full Access is enabled) can invoke the user's selected cloud model.
 ///
-/// `.rulesOnly` (the default) keeps the formatter's text. Another tier races its stage against a
-/// deadline and falls back to the formatter's text, deterministically, on a timeout, refusal,
-/// being offline, a missing key, or the model being unavailable. Only text is ever sent (never
-/// audio), without surrounding text, and `.verbatim` dictations are never rewritten. iOS shows no
-/// third-party keyboard in secure fields and tells it nothing about the host app, so the opt-in
-/// covers every app the keyboard types into.
+/// The formatter's text wins on refusal, deadline or when no model is available.
+/// The iPhone never includes surrounding text. The keyboard supplies the field policy
+/// because iOS does not identify the host app to third-party keyboards.
 enum PhoneDictationCleanup {
     /// Loads Fast Local's model ahead of a dictation when it's the tier (a no-op once loaded).
     static func prepareLocalTaggerIfSelected() {
-        guard tier == .localTagger else { return }
+        let selected = tier
+        guard selected == .localTagger || selected == .automatic else { return }
         SharedSpeechModels.cleanupTagger.prepare()
     }
 
     /// Tiers the iPhone offers (no local LLM endpoint).
-    static let supportedTiers: [DictationCleanupTier] = [.rulesOnly, .localTagger, .foundationModels, .anthropicCloud]
+    static let supportedTiers: [DictationCleanupTier] = [.automatic, .rulesOnly, .localTagger, .foundationModels, .anthropicCloud]
 
     private static let tierKey = "AfterwordPhoneDictationCleanupTier"
     private static let cloudConfigKey = "AfterwordPhoneDictationCloudCleanup"
 
     static var tier: DictationCleanupTier {
         get {
-            let stored = UserDefaults.standard.string(forKey: tierKey).flatMap(DictationCleanupTier.init(rawValue:))
-            return stored.flatMap { supportedTiers.contains($0) ? $0 : nil } ?? .localTagger
+            guard let value = UserDefaults.standard.object(forKey: tierKey) else {
+                return KeyboardBridge.shared()?.preferences.hostCleanupTier ?? .automatic
+            }
+            guard let raw = value as? String, let stored = DictationCleanupTier(rawValue: raw),
+                  supportedTiers.contains(stored) else { return .localTagger }
+            return stored
         }
         set {
             UserDefaults.standard.set(supportedTiers.contains(newValue) ? newValue.rawValue : DictationCleanupTier.localTagger.rawValue, forKey: tierKey)
         }
     }
 
-    /// Model and timeout for Claude cleanup. Surrounding text is never sent from the iPhone.
+    /// The iPhone never sends surrounding text.
     static var cloudConfig: DictationCloudCleanupConfig {
         get {
             var config = UserDefaults.standard.data(forKey: cloudConfigKey)
                 .flatMap { try? JSONDecoder().decode(DictationCloudCleanupConfig.self, from: $0) }
-                ?? DictationCloudCleanupConfig()
+                ?? DictationCloudCleanupConfig(model: KeyboardBridge.shared()?.preferences.hostCloudModel ?? .gemini35FlashLite)
             config.sendSurroundingContext = false
             return config
         }
@@ -1543,12 +1544,17 @@ enum PhoneDictationCleanup {
             guard tagger.isInstalled else { return nil }
             tagger.prepare()
             return (CleanupTaggerStage(tagger: tagger), CleanupTaggerStage.deadline)
-        case .automatic, .foundationModels:
+        case .foundationModels:
             guard foundationModelsAvailability().available else { return nil }
             // The on-device model's first token can take a moment after a cold start.
             return (PhoneFoundationModelsCleanupStage(), max(timeout, .milliseconds(3_500)))
-        case .anthropicCloud:
-            return (PhoneCloudCleanupStage(config: config, apiKeyProvider: apiKeyProvider), timeout)
+        case .automatic, .anthropicCloud:
+            let cloud = PhoneCloudCleanupStage(config: config, apiKeyProvider: apiKeyProvider)
+            guard tier == .automatic else { return (cloud, timeout) }
+            let automatic = AutomaticCleanupStage(cloud: cloud) {
+                stage(for: .localTagger, config: config, apiKeyProvider: apiKeyProvider)?.stage
+            }
+            return (automatic, timeout)
         }
     }
 
@@ -1670,7 +1676,7 @@ struct PhoneFoundationModelsCleanupStage: DictationCleanupStage {
     }
 }
 
-/// Opt-in text-only multi-provider BYOK cloud cleanup with the user's own key (Keychain only).
+/// Text-only multi-provider BYOK cloud cleanup with the user's own key (Keychain only).
 struct PhoneCloudCleanupStage: DictationCleanupStage {
     var displayName: String { config.model.provider.shortName }
 

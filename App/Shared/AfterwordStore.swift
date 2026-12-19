@@ -754,7 +754,7 @@ final class AfterwordStore: ObservableObject {
                 speechModel = id
             }
         }
-        let wantsTagger = preferences.hostCleanupTier == .localTagger
+        let wantsTagger = (preferences.hostCleanupTier == .localTagger || preferences.hostCleanupTier == .automatic)
             && PhoneCleanupTaggerInstaller.shared.status == .notInstalled
             && !keyboardModelAutoDownloads.contains("cleanup-tagger")
         guard speechModel != nil || wantsTagger else { return }

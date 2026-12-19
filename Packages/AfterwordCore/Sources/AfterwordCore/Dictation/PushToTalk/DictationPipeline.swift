@@ -230,6 +230,41 @@ public protocol DictationCleanupStage: Sendable {
     func cleanup(_ request: DictationCleanupRequest) async throws -> String
 }
 
+/// Keep the local attempt inside the same deadline and output guard as the cloud attempt.
+/// Refusals, field restrictions and cancellation must not start a second cleanup.
+public struct AutomaticCleanupStage: DictationCleanupStage {
+    private let cloud: any DictationCleanupStage
+    private let local: @Sendable () -> (any DictationCleanupStage)?
+
+    public init(cloud: any DictationCleanupStage, local: @escaping @Sendable () -> (any DictationCleanupStage)?) {
+        self.cloud = cloud
+        self.local = local
+    }
+
+    public var displayName: String { cloud.displayName }
+
+    public func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        do {
+            return try await cloud.cleanup(request)
+        } catch {
+            guard !Task.isCancelled, Self.isUnavailable(error), let stage = local() else { throw error }
+            return try await stage.cleanup(request)
+        }
+    }
+
+    public static func isUnavailable(_ error: any Error) -> Bool {
+        if error as? AnthropicCleanupError == .missingAPIKey { return true }
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff,
+             .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .timedOut:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 /// How the cleanup slot went.
 public enum DictationCleanupOutcome: String, Codable, Equatable, Sendable {
     /// No cleanup stage configured.
