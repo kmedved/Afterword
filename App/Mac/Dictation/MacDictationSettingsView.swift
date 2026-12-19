@@ -707,7 +707,7 @@ struct MacDictationSettingsView: View {
                 caption(
                     preferences.cleanupTier == .automatic
                         ? (preferences.cloudCleanup.useCloudInAutomatic
-                            ? "Uses BYOK Cloud AI (text-only) in allowlisted chat, mail, and notes apps (Messages, WhatsApp, Slack, Discord, Telegram, Mail, Notes, Pages, Obsidian), while keeping coding tools, terminals, remote viewers, and all other apps on instant Rules Only."
+                            ? "With a saved key, Automatic sends dictation text to the selected model in chat, mail and notes apps. It uses on-device cleanup offline or without a key. Coding apps, terminals, browsers and remote viewers use Rules Only."
                             : "Runs on-device Apple Foundation Models only in allowlisted chat, mail, and notes apps (Messages, WhatsApp, Slack, Discord, Telegram, Mail, Notes, Pages, Obsidian); coding tools, terminals, remote viewers, and all other apps stay on instant Rules Only.")
                         : "Runs on-device Apple Foundation Models in every non-secure app to strip fillers, resolve self-corrections, and fix context-obvious mishearings. Audio and text stay on your Mac."
                 )
@@ -776,8 +776,8 @@ struct MacDictationSettingsView: View {
                 )
                 caption(
                     preferences.cleanupTier == .anthropicCloud
-                        ? "Applies to every non-denied app. Choose Automatic with \"Use Cloud AI in Chat & Mail\" to keep Terminal, Xcode, T3 Code, and remote viewers on instant Rules Only."
-                        : "Text-only opt-in (audio never leaves your Mac). Keys stay in Keychain per provider. Password managers and secure fields are always blocked; offline or refusal falls back to on-device rules."
+                        ? "Cloud cleanup uses your selected provider in eligible apps. Choose Automatic to keep coding apps and remote viewers on Rules Only."
+                        : "Only text goes to the cleanup provider. Keys stay in Keychain. Password managers, secure fields and terminals are blocked."
                 )
             }
 

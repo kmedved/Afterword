@@ -441,17 +441,10 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public var autoCapitalization: Bool
     public var formatting: DictationFormatter.Options
     public var vocabulary: DictationVocabulary
-    /// Optional cleanup tier for keyboard dictation. Defaults to `.localTagger` (Fast Local, ~21 ms
-    /// on 8 GB+ iPhones, zero network, falling back to Rules Only until downloaded or on <8 GB iPhones).
-    /// On iOS 26+, `.foundationModels` and `.automatic` run out-of-process Apple Foundation Models
-    /// directly in the keyboard extension (zero weights in-process) and in the warm session;
-    /// `.anthropicCloud` runs opt-in text-only BYOK cloud cleanup (`hostCloudModel`, defaulting to
-    /// `gemini-3.5-flash-lite`) directly in both the keyboard (when Full Access is enabled) and the
-    /// warm session via the shared Keychain access group, falling back deterministically to Rules
-    /// Only if offline or unkeyed. Unknown or missing values decode as `.localTagger`.
+    /// Automatic uses the selected text-only provider when keyed and falls back to Fast Local.
+    /// Missing tiers are unconfigured. Unknown saved choices stay on device.
     public var hostCleanupTier: DictationCleanupTier
-    /// Selected BYOK cloud model for keyboard & warm-session cleanup when `hostCleanupTier == .anthropicCloud`.
-    /// Unknown or missing values decode as `.gemini35FlashLite`.
+    /// Selected model for Automatic and Cloud AI in the keyboard and warm session.
     public var hostCloudModel: DictationCloudModel
     /// Settings › Keyboard › Translation: the 中 key (off by default) and how it translates.
     /// Missing in older files, it reads as the defaults (off).
@@ -470,7 +463,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         autoCapitalization: Bool = true,
         formatting: DictationFormatter.Options = .standard,
         vocabulary: DictationVocabulary = DictationVocabulary(),
-        hostCleanupTier: DictationCleanupTier = .localTagger,
+        hostCleanupTier: DictationCleanupTier = .automatic,
         hostCloudModel: DictationCloudModel = .gemini35FlashLite,
         translation: KeyboardTranslationSettings = .default
     ) {
@@ -518,7 +511,8 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         autoCapitalization = value(.autoCapitalization, defaults.autoCapitalization)
         formatting = value(.formatting, defaults.formatting)
         vocabulary = value(.vocabulary, defaults.vocabulary)
-        hostCleanupTier = value(.hostCleanupTier, defaults.hostCleanupTier)
+        hostCleanupTier = container.contains(.hostCleanupTier)
+            ? value(.hostCleanupTier, .localTagger) : defaults.hostCleanupTier
         let rawCloudModel = (try? container.decodeIfPresent(String.self, forKey: .hostCloudModel)) ?? nil
         hostCloudModel = rawCloudModel.flatMap(DictationCloudModel.init(rawValue:)) ?? defaults.hostCloudModel
         translation = value(.translation, defaults.translation)

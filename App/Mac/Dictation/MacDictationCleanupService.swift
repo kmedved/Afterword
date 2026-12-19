@@ -176,10 +176,10 @@ struct LocalLLMCleanupStage: DictationCleanupStage, Sendable {
     }
 }
 
-// MARK: - Opt-In Text-Only Multi-Provider BYOK Cloud Cleanup Stage
+// MARK: - Text-Only Multi-Provider BYOK Cloud Cleanup Stage
 
 /// Sends **text only** (never audio) to the selected BYOK cloud provider (Google Gemini, Anthropic
-/// Claude, or OpenAI) when explicitly enabled, honoring the password-manager deny-list,
+/// Claude, or OpenAI), honoring the password-manager deny-list,
 /// secure-target guard, Keychain-only BYOK key, and refusal/offline fallback.
 struct CloudCleanupStage: DictationCleanupStage, Sendable {
     var displayName: String { config.model.provider.shortName }
@@ -363,17 +363,15 @@ enum MacDictationCleanupFactory {
         targetWindowTitle: String? = nil,
         isSecure: Bool,
         hasSelectionForEdit: Bool,
-        hasConfiguredCloudKey: Bool? = nil
+        hasConfiguredCloudKey: Bool = false
     ) -> Resolution {
         guard !isSecure else {
             return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
         }
-        let hasCloudKey = hasConfiguredCloudKey
-            ?? MacKeychainStore.hasAPIKey(for: preferences.cloudCleanup.model.provider)
         var tier = preferences.resolvedCleanupTier(
             forBundleID: targetBundleID,
             windowTitle: targetWindowTitle,
-            hasConfiguredCloudKey: hasCloudKey
+            hasConfiguredCloudKey: hasConfiguredCloudKey
         )
         // Select-to-Rewrite Edit Mode requires an LLM stage; if the user is on `.rulesOnly` and
         // selects text with Edit Mode on, automatically use on-device Apple Foundation Models if
@@ -421,14 +419,20 @@ enum MacDictationCleanupFactory {
             ) {
                 return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
             }
-            return Resolution(
-                stage: AnthropicCloudCleanupStage(
-                    config: preferences.cloudCleanup,
-                    extraDeniedBundleIDs: preferences.deniedCloudBundleIDs
-                ),
-                deadline: timeout,
-                usesCloud: true
+            let cloud = CloudCleanupStage(
+                config: preferences.cloudCleanup,
+                extraDeniedBundleIDs: preferences.deniedCloudBundleIDs
             )
+            guard preferences.requestedCleanupTier(forBundleID: targetBundleID) == .automatic else {
+                return Resolution(stage: cloud, deadline: timeout, usesCloud: true)
+            }
+            let stage = AutomaticCleanupStage(cloud: cloud) {
+                FoundationModelsCleanupStage(
+                    includeSurroundingContext: preferences.cloudCleanup.sendSurroundingContext,
+                    locale: preferences.locale
+                )
+            }
+            return Resolution(stage: stage, deadline: timeout, usesCloud: true)
         }
     }
 }

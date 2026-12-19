@@ -252,7 +252,6 @@ final class MacDictationController: ObservableObject {
         self.syncedProjectSymbols = synced
         self.projectSymbols = Self.combinedProjectSymbols(local: [], synced: synced)
         self.configuredCloudProviders = MacKeychainStore.configuredProviders()
-        self.reconcileCloudModelIfNeeded()
         self.foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
         self.isCloudCleanupActive = Self.cloudCleanupCanRun(
             preferences: preferences,
@@ -320,19 +319,10 @@ final class MacDictationController: ObservableObject {
             || (preferences.effectiveCleanupTier == .automatic && preferences.cloudCleanup.useCloudInAutomatic)
         guard wantsCloud, !hasSelectedCloudAPIKey else { return nil }
         let provider = preferences.cloudCleanup.model.provider
-        return "No \(provider.displayName) API key saved — cloud cleanup will skip and fall back to Rules Only until a key is saved."
-    }
-
-    /// Migrates an unconfigured cloud model (e.g., legacy `claude-opus-5-5` saved on an existing
-    /// Mac before Gemini became default) when another provider already has a saved API key.
-    private func reconcileCloudModelIfNeeded() {
-        let reconciled = DictationCloudCleanupConfig.reconciledModel(
-            current: preferences.cloudCleanup.model,
-            configuredProviders: configuredCloudProviders
-        )
-        if reconciled != preferences.cloudCleanup.model {
-            preferences.cloudCleanup.model = reconciled
+        if preferences.effectiveCleanupTier == .automatic {
+            return "No \(provider.displayName) key saved. Automatic uses on-device cleanup."
         }
+        return "No \(provider.displayName) key saved. Dictation uses Rules Only until you save a key."
     }
 
     /// The CTC booster only helps Parakeet: with Cohere or Apple Speech it isn't loaded at all.
@@ -723,7 +713,6 @@ final class MacDictationController: ObservableObject {
             stopHotkey()
         }
         configuredCloudProviders = MacKeychainStore.configuredProviders()
-        reconcileCloudModelIfNeeded()
         foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
         isCloudCleanupActive = Self.cloudCleanupCanRun(
             preferences: preferences,
@@ -738,10 +727,6 @@ final class MacDictationController: ObservableObject {
         let sync = preferences.cloudCleanup.syncKeyInICloudKeychain
         _ = MacKeychainStore.saveAPIKey(key, for: provider, synchronizable: sync)
         configuredCloudProviders = MacKeychainStore.configuredProviders()
-        if preferences.cloudCleanup.model.provider != provider,
-           !configuredCloudProviders.contains(preferences.cloudCleanup.model.provider) {
-            preferences.cloudCleanup.model = provider.defaultModel
-        }
         isCloudCleanupActive = Self.cloudCleanupCanRun(
             preferences: preferences,
             configuredProviders: configuredCloudProviders
@@ -765,7 +750,6 @@ final class MacDictationController: ObservableObject {
             }
         }
         configuredCloudProviders = MacKeychainStore.configuredProviders()
-        reconcileCloudModelIfNeeded()
     }
 
     func saveAnthropicAPIKey(_ key: String) { saveCloudAPIKey(key, for: .anthropic) }
@@ -1616,13 +1600,18 @@ final class MacDictationController: ObservableObject {
         let sameTarget = inserter.isSameTarget(keyDownTarget, releaseTarget)
         let targetBundleID = releaseTarget.appBundleID ?? keyDownTarget.appBundleID
         let targetWindowTitle = releaseTarget.windowTitle ?? keyDownTarget.windowTitle
+        let secureTarget = keyDownTarget.isSecure || releaseTarget.isSecure
+        let blocksCleanup = secureTarget || keyDownTarget.isSearchOrURLField || releaseTarget.isSearchOrURLField
+            || (!sameTarget && DictationPrivacyDenyList.isDenied(
+                bundleID: keyDownTarget.appBundleID, extraDenied: prefs.deniedCloudBundleIDs
+            ))
         // Select-to-Rewrite only when opted in, never into a secure target, and never in a
         // terminal-style profile (a highlighted selection there is scrollback; the dictation is
         // inserted literally instead of rewriting it).
         let editModeAllowed = Self.allowsEditMode(
             prefs,
             bundleID: targetBundleID,
-            isSecure: releaseTarget.isSecure || keyDownTarget.isSecure
+            isSecure: blocksCleanup
         )
         let selectedForEdit: String? = (sameTarget && editModeAllowed)
             ? keyDownTarget.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1632,7 +1621,7 @@ final class MacDictationController: ObservableObject {
             preferences: prefs,
             targetBundleID: targetBundleID,
             targetWindowTitle: targetWindowTitle,
-            isSecure: releaseTarget.isSecure,
+            isSecure: blocksCleanup,
             hasSelectionForEdit: hasSelection,
             hasConfiguredCloudKey: hasSelectedCloudAPIKey
         )
@@ -1645,10 +1634,10 @@ final class MacDictationController: ObservableObject {
             DictationPipeline.Input(
                 rawText: raw,
                 appBundleID: targetBundleID,
-                textBefore: sameTarget && !releaseTarget.isSecure ? keyDownTarget.textBefore : nil,
-                textAfter: sameTarget && !releaseTarget.isSecure ? keyDownTarget.textAfter : nil,
+                textBefore: sameTarget && !blocksCleanup ? keyDownTarget.textBefore : nil,
+                textAfter: sameTarget && !blocksCleanup ? keyDownTarget.textAfter : nil,
                 selectedText: hasSelection ? selectedForEdit : nil,
-                isSecureTarget: releaseTarget.isSecure,
+                isSecureTarget: secureTarget,
                 preferences: prefs,
                 projectSymbols: projectSymbols,
                 isWord: Self.continuationWordChecker(for: prefs),

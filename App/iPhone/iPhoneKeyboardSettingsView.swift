@@ -103,9 +103,7 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var newFrom = ""
     @State private var newTo = ""
     @State private var microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
-    @State private var warmCleanupTier = PhoneDictationCleanup.tier
     @ObservedObject private var fastLocal = PhoneCleanupTaggerInstaller.shared
-    @State private var warmCloudModel = PhoneDictationCleanup.cloudConfig.model
     @State private var cloudKeyDraft = ""
     @State private var configuredCloudProviders = PhoneKeychainStore.configuredProviders()
     @State private var syncCloudKeysInICloud = PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
@@ -617,45 +615,45 @@ struct iPhoneKeyboardSettingsView: View {
             .accessibilityLabel("Warm session: \(title)")
     }
 
+    private func selectCloudModel(_ choice: DictationCloudModel) {
+        if model.preferences.hostCloudModel.provider != choice.provider { cloudKeyDraft = "" }
+        var config = PhoneDictationCleanup.cloudConfig
+        config.model = choice
+        PhoneDictationCleanup.cloudConfig = config
+        model.update { $0.hostCloudModel = choice }
+    }
+
     @ViewBuilder
     private var cleanupControls: some View {
-        let fmStatus = PhoneDictationCleanup.foundationModelsAvailability()
-        Picker("Text Cleanup", selection: $warmCleanupTier) {
+        let tier = model.preferences.hostCleanupTier
+        let cloudModel = model.preferences.hostCloudModel
+        Picker("Text Cleanup", selection: Binding(
+            get: { model.preferences.hostCleanupTier },
+            set: { choice in
+                PhoneDictationCleanup.tier = choice
+                model.update { $0.hostCleanupTier = choice }
+                if choice == .localTagger || choice == .automatic {
+                    fastLocal.install()
+                    PhoneDictationCleanup.prepareLocalTaggerIfSelected()
+                }
+            }
+        )) {
+            Text("Automatic").tag(DictationCleanupTier.automatic)
             Text("Rules Only (Fastest)").tag(DictationCleanupTier.rulesOnly)
             Text("Fast Local (On-Device · ~3 ms)").tag(DictationCleanupTier.localTagger)
             Text("Apple Foundation Models (On-Device)").tag(DictationCleanupTier.foundationModels)
             Text("Cloud AI (Text-Only BYOK)").tag(DictationCleanupTier.anthropicCloud)
         }
-        .onAppear {
-            if model.preferences.hostCleanupTier != warmCleanupTier,
-               PhoneDictationCleanup.supportedTiers.contains(model.preferences.hostCleanupTier) {
-                warmCleanupTier = model.preferences.hostCleanupTier
-            }
-            configuredCloudProviders = PhoneKeychainStore.configuredProviders()
-            let reconciled = DictationCloudCleanupConfig.reconciledModel(
-                current: model.preferences.hostCloudModel,
-                configuredProviders: configuredCloudProviders
-            )
-            warmCloudModel = reconciled
-            if reconciled != model.preferences.hostCloudModel {
-                model.update { $0.hostCloudModel = reconciled }
-            }
-            var cfg = PhoneDictationCleanup.cloudConfig
-            if cfg.model != reconciled {
-                cfg.model = reconciled
-                PhoneDictationCleanup.cloudConfig = cfg
-            }
-            syncCloudKeysInICloud = cfg.syncKeyInICloudKeychain
+        .onAppear { configuredCloudProviders = PhoneKeychainStore.configuredProviders() }
+        if tier == .automatic {
+            let keyed = configuredCloudProviders.contains(cloudModel.provider)
+            Text(keyed
+                ? "Uses \(cloudModel.displayName) for dictation text. Offline, it uses Fast Local."
+                : "Using Fast Local. Save a \(cloudModel.provider.displayName) key to use \(cloudModel.displayName) when online.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
-        .onChange(of: warmCleanupTier) { _, newValue in
-            PhoneDictationCleanup.tier = newValue
-            model.update { $0.hostCleanupTier = newValue }
-            if newValue == .localTagger {
-                fastLocal.install()
-                PhoneDictationCleanup.prepareLocalTaggerIfSelected()
-            }
-        }
-        if warmCleanupTier == .localTagger {
+        if tier == .localTagger || tier == .automatic {
             LabeledContent("Fast Local Model") {
                 HStack(spacing: 8) {
                     Text(fastLocal.statusText)
@@ -675,26 +673,20 @@ struct iPhoneKeyboardSettingsView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
-        if warmCleanupTier.usesFoundationModels {
-            LabeledContent("Apple Intelligence", value: fmStatus.label)
+        if tier == .foundationModels {
+            LabeledContent("Apple Intelligence", value: PhoneDictationCleanup.foundationModelsAvailability().label)
                 .font(.footnote)
         }
-        if warmCleanupTier == .anthropicCloud {
-            let selectedProvider = warmCloudModel.provider
+        if tier == .automatic || tier == .anthropicCloud {
+            let selectedProvider = cloudModel.provider
             let hasKey = configuredCloudProviders.contains(selectedProvider)
-            Picker("Cloud Model", selection: $warmCloudModel) {
+            Picker("Cloud Model", selection: Binding(
+                get: { model.preferences.hostCloudModel },
+                set: selectCloudModel
+            )) {
                 ForEach(DictationCloudModel.allCases) { choice in
                     Text(choice.displayName).tag(choice)
                 }
-            }
-            .onChange(of: warmCloudModel) { oldValue, newValue in
-                if oldValue.provider != newValue.provider {
-                    cloudKeyDraft = ""
-                }
-                var cfg = PhoneDictationCleanup.cloudConfig
-                cfg.model = newValue
-                PhoneDictationCleanup.cloudConfig = cfg
-                model.update { $0.hostCloudModel = newValue }
             }
             if hasKey {
                 HStack {
@@ -724,17 +716,17 @@ struct iPhoneKeyboardSettingsView: View {
                     }
                     .disabled(cloudKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                Label(
-                    "No \(selectedProvider.displayName) API key saved — cloud cleanup will fall back to Rules Only until a key is saved.",
-                    systemImage: "exclamationmark.triangle"
-                )
-                .font(.caption)
-                .foregroundStyle(.orange)
+                if tier == .anthropicCloud {
+                    Label("Without a \(selectedProvider.displayName) key, dictation uses Rules Only.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 if let fallbackProvider = DictationCloudProvider.preferredReconciliationOrder.first(where: {
                     configuredCloudProviders.contains($0)
                 }) {
                     Button("Switch to \(fallbackProvider.defaultModel.displayName)") {
-                        warmCloudModel = fallbackProvider.defaultModel
+                        selectCloudModel(fallbackProvider.defaultModel)
                     }
                     .font(.footnote)
                 }
@@ -752,7 +744,7 @@ struct iPhoneKeyboardSettingsView: View {
                     }
                     configuredCloudProviders = PhoneKeychainStore.configuredProviders()
                 }
-            Text("Runs directly in the keyboard (with Full Access) and in warm sessions. Only transcribed text is sent—audio never leaves your iPhone. Falls back to Rules Only if offline.")
+            Text("The keyboard with Full Access and warm sessions send only the dictation text to your provider. Audio and text around the cursor stay out of cleanup requests.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
