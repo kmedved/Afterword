@@ -450,6 +450,7 @@ final class PhoneDictationSessionService: ObservableObject {
                         return
                     }
                     try session.setActive(true)
+                    if generation.current() == expectedGeneration { preferWarmHeadset(session) }
                     continuation.resume()
                 } catch {
                     continuation.resume(throwing: error)
@@ -458,18 +459,28 @@ final class PhoneDictationSessionService: ObservableObject {
         }
     }
 
-    /// A warm session owns the mic before the keyboard's command. Apply the same
-    /// stored decision here so starting a dictation never waits for a route switch.
+    /// The app owns this native route and can request full-bandwidth Bluetooth.
+    /// A failure of WebKit's call link says nothing about this different signal path.
     private nonisolated static func configureWarmInput(_ session: AVAudioSession, opening: Bool = false) throws {
-        let mic = KeyboardMicrophoneSetting.choose(headset: KeyboardMicrophoneSetting.connectedHeadset)
-        guard opening || session.categoryOptions.contains(.allowBluetoothHFP) != mic.usesHeadset else { return }
-        let options: AVAudioSession.CategoryOptions = [
-            .mixWithOthers, .defaultToSpeaker, mic.usesHeadset ? .allowBluetoothHFP : .allowBluetoothA2DP
-        ]
-        try session.setCategory(.playAndRecord, mode: .default, options: options)
+        let headset = KeyboardMicrophoneSetting.connectedHeadset != nil
+        guard opening || session.categoryOptions.contains(.allowBluetoothHFP) != headset else { return }
+        if headset {
+            try KeyboardMicrophoneSetting.configureBluetooth(session)
+        } else {
+            try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+        }
     }
 
-    /// Reconcile an already open mic after a headset change or a dropout, between jobs.
+    /// Pick the connected headset before installing the tap, never while speaking.
+    private nonisolated static func preferWarmHeadset(_ session: AVAudioSession) {
+        guard let name = KeyboardMicrophoneSetting.connectedHeadset,
+              let mic = session.availableInputs?.first(where: {
+                  $0.portName == name && [.bluetoothHFP, .bluetoothLE].contains($0.portType)
+              }), session.currentRoute.inputs.first?.uid != mic.uid, session.preferredInput?.uid != mic.uid else { return }
+        try? session.setPreferredInput(mic)
+    }
+
+    /// Reconcile an already open mic after a headset change, between jobs.
     private func refreshWarmInput() {
         guard engine != nil else { return }
         let generation = audioSessionGeneration
@@ -478,7 +489,9 @@ final class PhoneDictationSessionService: ObservableObject {
         Self.audioSessionQueue.async {
             guard generation.current() == expected else { return }
             do {
-                try Self.configureWarmInput(AVAudioSession.sharedInstance())
+                let session = AVAudioSession.sharedInstance()
+                try Self.configureWarmInput(session)
+                if generation.current() == expected { Self.preferWarmHeadset(session) }
             } catch {
                 log.warning("Keyboard warm microphone route change failed (\(error.localizedDescription))")
             }
@@ -721,9 +734,8 @@ final class PhoneDictationSessionService: ObservableObject {
             .appendingPathExtension("wav")
         let session = AVAudioSession.sharedInstance()
         let input = session.currentRoute.inputs.first
-        let mic = KeyboardMicrophoneSetting.choose(headset: KeyboardMicrophoneSetting.connectedHeadset)
         let onHeadset = input?.portType == .bluetoothHFP || input?.portType == .bluetoothLE
-        guard writer.begin(url: url, format: engine.inputNode.outputFormat(forBus: 0), headset: onHeadset ? mic : nil) else {
+        guard writer.begin(url: url, format: engine.inputNode.outputFormat(forBus: 0), onHeadset: onHeadset) else {
             fail("Couldn't record the dictation", jobID: jobID)
             return
         }
@@ -734,7 +746,7 @@ final class PhoneDictationSessionService: ObservableObject {
         let fromTapMs = startCommandAt.map { Int((Date().timeIntervalSince($0) * 1_000).rounded()) }
         startCommandAt = nil
         // The warm microphone is already running: recording starts as the command lands (CBT-78).
-        log.info("start: warm fromTap=\(fromTapMs.map { "\($0)ms" } ?? "?") device=\(micName ?? "?") prefer=\(mic.preference) reason=\(mic.reason)")
+        log.info("start: warm fromTap=\(fromTapMs.map { "\($0)ms" } ?? "?") device=\(micName ?? "?") input=\(input?.portType.rawValue ?? "?") hq=\(self.lastHQBluetooth == true)")
         calibrationJob = MicCalibrationSession.current().map { session in (jobID, session, fromTapMs) }
         state = .recording
         // Fast Local loads while the user speaks (a no-op once loaded, or on another tier).
@@ -773,9 +785,8 @@ final class PhoneDictationSessionService: ObservableObject {
         #endif
         let captured = writer.end()
         state = .transcribing
-        if let headset = captured?.droppedHeadset {
-            headset.noteDropout()
-            refreshWarmInput()
+        if captured?.headsetGap == true {
+            log.warning("Keyboard warm session had a gap in Bluetooth input")
         }
         recordingStartedAt = nil
         publishSnapshot(signal: true)
@@ -1186,7 +1197,7 @@ final class DictationTapWriter: @unchecked Sendable {
         let duration: TimeInterval
         let hadWriteErrors: Bool
         let loudestPeak: Float
-        let droppedHeadset: KeyboardMicrophoneSetting.Choice?
+        let headsetGap: Bool
     }
 
     private let lock = NSLock()
@@ -1197,7 +1208,7 @@ final class DictationTapWriter: @unchecked Sendable {
     private var sampleRate: Double = 0
     private var peak: Float = 0
     private var loudest: Float = 0
-    private var headset: KeyboardMicrophoneSetting.Choice?
+    private var onHeadset = false
     private var dropout = KeyboardHeadsetDropout()
 
     /// Installs the input tap from a nonisolated context, so Swift 6 never inherits
@@ -1209,7 +1220,7 @@ final class DictationTapWriter: @unchecked Sendable {
         }
     }
 
-    func begin(url: URL, format: AVAudioFormat, headset: KeyboardMicrophoneSetting.Choice?) -> Bool {
+    func begin(url: URL, format: AVAudioFormat, onHeadset: Bool) -> Bool {
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: format.sampleRate,
@@ -1227,7 +1238,7 @@ final class DictationTapWriter: @unchecked Sendable {
         lock.lock()
         self.file = file
         self.url = url
-        self.headset = headset
+        self.onHeadset = onHeadset
         dropout = KeyboardHeadsetDropout()
         frames = 0
         writeErrors = 0
@@ -1253,7 +1264,7 @@ final class DictationTapWriter: @unchecked Sendable {
         if let channels = buffer.floatChannelData {
             let channelCount = max(1, Int(buffer.format.channelCount))
             let frameCount = Int(buffer.frameLength)
-            if headset != nil {
+            if onHeadset {
                 dropout.observe(UnsafeBufferPointer(start: channels[0], count: frameCount), sampleRate: sampleRate)
             }
             var bufferPeak: Float = 0
@@ -1294,7 +1305,7 @@ final class DictationTapWriter: @unchecked Sendable {
             duration: sampleRate > 0 ? Double(frames) / sampleRate : 0,
             hadWriteErrors: writeErrors > 0,
             loudestPeak: min(1, loudest),
-            droppedHeadset: dropout.detected ? headset : nil
+            headsetGap: onHeadset && dropout.detected
         )
         file = nil
         self.url = nil

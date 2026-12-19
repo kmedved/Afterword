@@ -40,7 +40,7 @@ final class KeyboardPCMFile {
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress, let target = buffer.int16ChannelData?[0] else { return }
             memcpy(target, base, count * 2)
-            if checkHeadset {
+            if checkHeadset || dropout.firstSignalFrame == nil {
                 dropout.observe(UnsafeBufferPointer(start: target, count: count), sampleRate: format.sampleRate)
             }
         }
@@ -110,10 +110,13 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         var hardwareSampleRate: Double?
         var tapSampleRate: Double
         var latencyMs: Double?
-        /// When requesting the iPhone microphone: the input the page asked for by name
-        /// ("" when it found none), and every input WebKit listed (CBT-71).
+        /// Requested input and what the track actually reported. A matching ID by itself
+        /// doesn't prove the mic was routed correctly on iOS.
         var pinnedDevice: String?
         var inputs: String?
+        var matched: Bool?
+        var echoCancellation: Bool?
+        var noiseSuppression: Bool?
         /// The page's own clock (ms since 1970) as `afterwordStart` began, as `getUserMedia`
         /// answered, and as the audio context was running and connected (CBT-78).
         var pageStartAt: Double?
@@ -128,7 +131,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         /// The page sent everything it held: its last chunk's number, how many it dropped over its
         /// cap (`KeyboardCaptureChunkQueue`), and the seconds an interruption turned to exact zeros
         /// or kept from arriving at all (`KeyboardCaptureLossMeter`).
-        case stopped(lastSequence: Int?, dropped: Int?, zeroSeconds: Double?, missingSeconds: Double?)
+        case stopped(lastSequence: Int?, dropped: Int?, zeroSeconds: Double?, missingSeconds: Double?, interrupted: Bool, stalled: Bool)
         /// What the page found WebKit able to do, as it loads (Hex #3765): Lockdown Mode leaves
         /// the keyboard with no microphone at all (`KeyboardCaptureAvailability`).
         case capability(KeyboardWebCaptureCapability)
@@ -149,8 +152,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     private let webView: WKWebView
     /// The page has loaded: a start goes straight to `getUserMedia` (CBT-78).
     private(set) var isLoaded = false
-    private var startWhenLoaded = false
-    private var preferIPhoneMic = false
+    private var startWhenLoaded: KeyboardMicrophoneSetting.Choice?
 
     init(host: UIView) {
         let configuration = WKWebViewConfiguration()
@@ -168,21 +170,22 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         webView.loadHTMLString(Self.page, baseURL: Self.baseURL)
     }
 
-    /// Opens the microphone (once the page has loaded) and starts posting PCM. `preferIPhoneMic`
-    /// asks WebKit for the iPhone's own microphone by name, even with AirPods connected (CBT-71).
-    func start(preferIPhoneMic: Bool = false) {
-        self.preferIPhoneMic = preferIPhoneMic
+    func start(_ choice: KeyboardMicrophoneSetting.Choice) {
         guard isLoaded else {
-            startWhenLoaded = true
+            startWhenLoaded = choice
             return
         }
-        webView.evaluateJavaScript("afterwordStart(\(preferIPhoneMic))")
+        webView.callAsyncJavaScript(
+            "afterwordStart(phone, headset, processVoice)",
+            arguments: ["phone": choice.preferIPhone, "headset": choice.headset ?? "", "processVoice": choice.voiceProcessing],
+            in: nil, in: .page, completionHandler: nil
+        )
     }
 
     /// Stops after the page flushes the buffer its processor still holds (at most one buffer at
     /// the capture's rate, and 250 ms or more) and sends every chunk still waiting, then "stopped".
     func stop() {
-        startWhenLoaded = false
+        startWhenLoaded = nil
         webView.evaluateJavaScript("afterwordStop()")
     }
 
@@ -193,7 +196,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     /// Takes the web view out of the keyboard and releases its content process.
     func tearDown() {
         onEvent = nil
-        startWhenLoaded = false
+        startWhenLoaded = nil
         webView.stopLoading()
         webView.navigationDelegate = nil
         // Never nil: a request still in flight gets a denial, not WebKit's alert.
@@ -204,9 +207,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoaded = true
-        if startWhenLoaded {
-            startWhenLoaded = false
-            start(preferIPhoneMic: preferIPhoneMic)
+        if let choice = startWhenLoaded {
+            startWhenLoaded = nil
+            start(choice)
         }
     }
 
@@ -230,6 +233,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
                 latencyMs: latencyMs,
                 pinnedDevice: (body["pinned"] as? String).map { AudioRouteDiagnostics.sanitize($0) ?? "" },
                 inputs: AudioRouteDiagnostics.sanitize(body["inputs"] as? String),
+                matched: body["matched"] as? Bool,
+                echoCancellation: body["echoCancellation"] as? Bool,
+                noiseSuppression: body["noiseSuppression"] as? Bool,
                 pageStartAt: body["t0"] as? Double,
                 microphoneAt: body["tMic"] as? Double,
                 contextAt: body["tCtx"] as? Double
@@ -248,7 +254,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
                 lastSequence: body["last"] as? Int,
                 dropped: body["dropped"] as? Int,
                 zeroSeconds: body["zeroSeconds"] as? Double,
-                missingSeconds: body["missingSeconds"] as? Double
+                missingSeconds: body["missingSeconds"] as? Double,
+                interrupted: body["interrupted"] as? Bool ?? false,
+                stalled: body["stalled"] as? Bool ?? false
             ))
         case "capability":
             onEvent?(.capability(KeyboardWebCaptureCapability(
@@ -269,18 +277,18 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     let flushed = null, stopping = null;
     let constraints = null, mutedAt = 0, reopening = false, nextReopen = 0, backoff = 1000;
     // What an interruption costs this capture (zeros, and time no buffer came), for "stopped".
-    let meter = null;
+    let meter = null, interrupted = false, headsetInput = false, stalled = false;
     const post = (m) => webkit.messageHandlers.afterword.postMessage(m);
     // Lockdown Mode leaves WebKit without getUserMedia and the Web Audio API, which no keyboard
     // API reports: the page says so once as it loads (Hex #3765), before any start.
     post({ type: "capability", mic: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia), audio: typeof AudioContext !== "undefined" });
     \(KeyboardCaptureChunkQueue.script)
     \(KeyboardCaptureLossMeter.script)
-    // PCM chunks posted but not acknowledged by the keyboard (at most \(maxUnackedChunks)), and
-    // those waiting for room (at most \(maxPendingChunks), about 87 s; past that each one dropped
-    // is counted and reported with "stopped").
-    let sequence = 0;
-    const chunks = makeAfterwordChunkQueue(post, \(maxUnackedChunks), \(maxPendingChunks));
+    // Cut the processor handoff to ~43 ms at 24/48 kHz. Preserve the queue's original
+    // capacity in *samples* and account for the actual buffer size in the loss meter.
+    let sequence = 0, bufferFrames = 2048;
+    const makeQueue = () => makeAfterwordChunkQueue(post, \(maxUnackedChunks), \(maxPendingChunks) * 4096 / bufferFrames);
+    let chunks = makeQueue();
     function postChunk(chunk) { chunks.push(chunk); }
     function afterwordAck(seq) { chunks.ack(); }
     // Everything still waiting goes before "stopped", at the keyboard's pace. A keyboard that
@@ -300,15 +308,15 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
       if (s) s.getTracks().forEach((t) => t.stop());
       if (c) c.close().catch(() => {});
     };
-    const audio = { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false };
     const track = () => stream && stream.getAudioTracks()[0];
     function listen(t) {
-      t.onmute = () => { if (t === track()) mutedAt = Date.now(); };
+      t.onmute = () => { if (t === track()) { mutedAt = Date.now(); interrupted = true; } };
+      t.onended = () => { if (t === track()) interrupted = true; };
       // Back by itself: no longer muted (the backoff starts over once real audio comes).
       t.onunmute = () => { if (t === track()) mutedAt = 0; };
     }
     function makeNode(c) {
-      const n = c.createScriptProcessor(4096, 1, 1);
+      const n = c.createScriptProcessor(bufferFrames, 1, 1);
       n.onaudioprocess = (event) => {
         if (!running && !flushed) return;
         const input = event.inputBuffer.getChannelData(0);
@@ -320,8 +328,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
           pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
         }
         if (meter) meter.buffer(pcm, performance.now());
+        if (headsetInput && meter && meter.stalled()) heal();
         // Real audio: the microphone works, so a later interruption's reopens start over.
-        if (peak > 0) { nextReopen = 0; backoff = 1000; }
+        if (peak > 0 && !meter?.stalled()) { nextReopen = 0; backoff = 1000; }
         const bytes = new Uint8Array(pcm.buffer);
         let binary = "";
         for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
@@ -337,6 +346,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     // real audio (a buffer that isn't all zeros) comes again, which starts over.
     function heal() {
       if (!running || !ctx) return;
+      if (ctx.state !== "running") interrupted = true;
       if (ctx.state === "closed") {
         if (!reopening) rebuild();
         return;
@@ -347,9 +357,10 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
       }
       const t = track();
       const ended = !t || t.readyState === "ended";
-      if (!ended && !(t.muted && Date.now() - mutedAt >= 300)) return;
+      const silentLink = !ended && !t.muted && headsetInput && meter && meter.stalled();
+      if (!ended && !silentLink && !(t.muted && Date.now() - mutedAt >= 300)) return;
       if (reopening || Date.now() < nextReopen) return;
-      reopen();
+      reopen(silentLink);
     }
     // A closed context can't resume: open a new one at the same sample rate (so the recording
     // keeps its rate) on the same microphone, or report the capture as failed.
@@ -385,28 +396,35 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         if (start === generation) reopening = false;
       }
     }
-    async function reopen() {
+    async function reopen(silentLink) {
+      if (silentLink) stalled = true;
+      else interrupted = true;
       reopening = true;
       const start = generation;
-      let kept = false;
+      let kept = false, replacement = null;
       try {
-        const s = await navigator.mediaDevices.getUserMedia(constraints);
-        if (start !== generation || !running) return release(s);
+        // Keep recording the old track until its replacement is connected. A stalled
+        // but still live headset gets a fresh track on that same input when identifiable.
+        const id = silentLink && track().getSettings().deviceId;
+        const request = id ? { audio: { ...constraints.audio, deviceId: { exact: id } } } : constraints;
+        replacement = await navigator.mediaDevices.getUserMedia(request);
+        if (start !== generation || !running) return release(replacement);
         const t = track();
-        // The microphone came back by itself while this waited: it stays, the new one goes.
-        if (t && t.readyState === "live" && !t.muted) {
+        if (t && t.readyState === "live" && !t.muted && !(silentLink && meter.stalled())) {
           kept = true;
-          return release(s);
+          return release(replacement);
         }
+        const next = ctx.createMediaStreamSource(replacement);
+        next.connect(node);
         const old = stream;
         try { source.disconnect(); } catch (e) {}
-        stream = s;
-        source = ctx.createMediaStreamSource(s);
-        source.connect(node);
+        stream = replacement;
+        source = next;
         listen(track());
         mutedAt = Date.now();
         release(old);
       } catch (error) {
+        if (replacement !== stream) release(replacement);
       } finally {
         // A stop (and maybe a new start) since this began owns the state now. A new microphone
         // isn't proof of audio (it can come back muted, or silent): the next reopen waits out the
@@ -420,97 +438,74 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         }
       }
     }
-    // WebKit may hide input labels until the first microphone grant.
-    const pinnedTo = (id) => Object.assign({}, audio, { deviceId: { exact: id } });
-    function rememberedMic() {
-      try { return localStorage.getItem("afterword.iPhoneMic") || null; } catch (e) { return null; }
+    // Device discovery never opens a mic. Before permission WebKit may redact labels.
+    // Request the best known input ONCE. Never wait for discovery or switch to enforce a preference after speech begins.
+    let microphones = [];
+    async function refreshInputs() {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      microphones = devices.filter((d) => d.kind === "audioinput" && d.deviceId && d.label);
     }
-    function rememberMic(id) {
-      try { if (id) { localStorage.setItem("afterword.iPhoneMic", id); } else { localStorage.removeItem("afterword.iPhoneMic"); } } catch (e) {}
+    function discover() { refreshInputs().catch(() => {}); }
+    if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+      discover();
+      navigator.mediaDevices.addEventListener("devicechange", discover);
     }
-    async function iPhoneMicrophone() {
-      const inputs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
-      const mic = inputs.find((d) => /iphone|built-in/i.test(d.label || ""));
-      return { id: mic ? mic.deviceId : null, label: mic ? mic.label : "", all: inputs.map((d) => d.label || "?").join(" | ") };
+    function preferredInput(phone, headset) {
+      if (phone) return microphones.find((d) => /iphone|built-in/i.test(d.label));
+      if (!headset) return null;
+      const named = microphones.find((d) => d.label.toLowerCase() === headset.toLowerCase());
+      if (named || !/airpods/i.test(headset)) return named;
+      const pods = microphones.filter((d) => /airpods/i.test(d.label));
+      return pods.length === 1 ? pods[0] : null;
     }
-    // Cache an already visible iPhone input while the page loads. No mic request, audio
-    // sample or lookup to await at touch-down. An initial grant can populate it below.
-    if (!rememberedMic() && navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
-      iPhoneMicrophone().then((mic) => { if (mic.id && !running) rememberMic(mic.id); }).catch(() => {});
-    }
-    async function afterwordStart(preferIPhone) {
+    async function afterwordStart(preferIPhone, headset, processVoice) {
       const t0 = Date.now();
+      const requested = generation;
       while (stopping) await stopping;
-      if (running) return;
+      if (running || requested !== generation) return;
       running = true;
-      // A stop while this start waits makes it stale: it releases what it opened.
+      interrupted = stalled = false;
+      headsetInput = !!headset && !preferIPhone;
       const start = ++generation;
       const stale = () => start !== generation;
-      let s = null, c = null, opened = { audio }, pinned = null, inputs = null;
+      let s = null, c = null;
       try {
-        // Go straight to the iPhone's own microphone once its device
-        // is known, never the AirPods first. Opening those and then switching took about 2 s, and
-        // every sentence lost its start (CBT-71 round 2).
-        const known = preferIPhone ? rememberedMic() : null;
-        if (known) {
-          s = await navigator.mediaDevices.getUserMedia({ audio: pinnedTo(known) }).catch(() => null);
-          if (stale()) return release(s);
-          if (s) {
-            opened = { audio: pinnedTo(known) };
-            const t = s.getAudioTracks()[0];
-            pinned = (t && t.label) || "remembered";
-          } else {
-            rememberMic(null);
-          }
-        }
-        if (!s) {
-          s = await navigator.mediaDevices.getUserMedia({ audio });
-          if (stale()) return release(s);
-          // The first time (or after the remembered device went away): find the iPhone's
-          // microphone among the inputs, remember it, and open it by its device.
-          if (preferIPhone) {
-            const mic = await iPhoneMicrophone();
-            if (stale()) return release(s);
-            pinned = mic.label;
-            inputs = mic.all;
-            if (mic.id) {
-              rememberMic(mic.id);
-              const current = s.getAudioTracks()[0];
-              if (!current || current.getSettings().deviceId !== mic.id) {
-                release(s);
-                s = null;
-                s = await navigator.mediaDevices.getUserMedia({ audio: pinnedTo(mic.id) });
-                if (stale()) return release(s);
-              }
-              opened = { audio: pinnedTo(mic.id) };
-            }
-          }
-        }
-        const tMic = Date.now();
-        c = new AudioContext();
-        await c.resume();
+        const device = preferredInput(preferIPhone, headset);
+        const audio = { channelCount: 1, echoCancellation: processVoice, noiseSuppression: processVoice, autoGainControl: false };
+        // "ideal" lets WebKit pick a live input if the cached device just went away.
+        if (device) audio.deviceId = { ideal: device.deviceId };
+        const opened = { audio };
+        const inputs = microphones.map((d) => d.label).join(" | ");
+        const opening = navigator.mediaDevices.getUserMedia(opened);
+        // Prepare the graph while the call link comes up. No session is opened before the press.
+        try { c = new AudioContext({ latencyHint: "interactive" }); }
+        catch (_) { /* A context may require a microphone grant. Retry after it. */ }
+        ctx = c; // Stop can close it even while permission is pending.
+        s = await opening;
         if (stale()) return release(s, c);
+        const tMic = Date.now();
+        if (!c) c = new AudioContext();
         stream = s;
         ctx = c;
+        if (c.state !== "running") await c.resume();
+        if (stale()) return release(s, c);
         rate = ctx.sampleRate;
         constraints = opened;
         mutedAt = Date.now();
         sequence = 0;
-        chunks.reset();
-        meter = makeAfterwordLossMeter(rate, 4096);
-        ctx.onstatechange = () => heal();
+        bufferFrames = rate >= 44100 ? 2048 : rate >= 22050 ? 1024 : 512;
+        chunks = makeQueue();
+        meter = makeAfterwordLossMeter(rate, bufferFrames);
         listen(track());
         source = ctx.createMediaStreamSource(stream);
         node = makeNode(ctx);
         source.connect(node);
         node.connect(ctx.destination);
+        ctx.onstatechange = () => heal();
         revive = setInterval(heal, 250);
         const activeTrack = track();
         const trackSettings = (activeTrack && activeTrack.getSettings) ? activeTrack.getSettings() : {};
-        const trackLabel = (activeTrack && activeTrack.label) ? String(activeTrack.label) : "";
-        if (!preferIPhone && trackSettings.deviceId && /iphone|built-in/i.test(trackLabel)) {
-          rememberMic(trackSettings.deviceId);
-        }
+        const trackLabel = (activeTrack && activeTrack.label) ? activeTrack.label : "";
         const trackRate = typeof trackSettings.sampleRate === "number" ? trackSettings.sampleRate : 0;
         const inputLatencySec = typeof trackSettings.latency === "number" && trackSettings.latency >= 0
           ? trackSettings.latency
@@ -521,22 +516,25 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
           label: trackLabel,
           trackRate,
           latencyMs: inputLatencySec >= 0 ? inputLatencySec * 1000 : -1,
-          pinned,
+          pinned: device ? device.label : "",
           inputs,
+          matched: device && trackSettings.deviceId ? device.deviceId === trackSettings.deviceId : null,
+          echoCancellation: trackSettings.echoCancellation ?? null,
+          noiseSuppression: trackSettings.noiseSuppression ?? null,
           t0,
           tMic,
           tCtx: Date.now()
         });
+        discover();
       } catch (error) {
         if (stale()) return release(s, c);
         running = false;
-        if (s !== stream) release(s, c);
+        release(s, c);
+        ctx = stream = source = node = constraints = null;
         post({ type: "error", message: (error && (error.name + ": " + error.message)) || String(error) });
       }
     }
-    // The processor hands audio over 4,096 samples at a time, so at a stop it still holds the
-    // end of what was said: wait for that buffer (one buffer at the capture's rate and a margin,
-    // never less than 250 ms: 356 ms at 16 kHz, 612 ms at 8 kHz) before releasing the microphone.
+    // Wait for the last processor buffer so the recording keeps its end.
     async function afterwordStop() {
       generation++;
       const wasRunning = running;
@@ -549,7 +547,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
       let done = () => {};
       if (wasRunning) stopping = new Promise((resolve) => (done = resolve));
       if (wasRunning && node && ctx && ctx.state === "running") {
-        const flushMs = Math.max(250, Math.ceil(4096 / (rate || 48000) * 1000) + 100);
+        const flushMs = Math.max(250, Math.ceil(bufferFrames / (rate || 48000) * 1000) + 100);
         await new Promise((resolve) => {
           const timer = setTimeout(() => flushed && flushed(), flushMs);
           flushed = () => { clearTimeout(timer); flushed = null; resolve(); };
@@ -571,6 +569,8 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         type: "stopped",
         last: sequence,
         dropped: chunks.dropped(),
+        interrupted,
+        stalled,
         zeroSeconds: loss ? loss.zeroSeconds : null,
         missingSeconds: loss ? loss.missingSeconds : null
       });

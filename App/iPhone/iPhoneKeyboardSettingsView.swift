@@ -319,13 +319,14 @@ struct iPhoneKeyboardSettingsView: View {
 
     static var microphoneSummary: String {
         guard let headset = KeyboardMicrophoneSetting.connectedHeadset else {
-            return "With Bluetooth headphones connected, dictation uses their mic unless its audio cuts out or the iPhone mic wins Mic Calibration."
+            return "Dictation prefers your connected headset. After repeated dropouts, it tries the iPhone mic once and returns to the headset automatically."
         }
         let choice = KeyboardMicrophoneSetting.choose(headset: headset)
-        if choice.reason == "headset-dropout" {
-            return "Using the iPhone mic because audio from \(headset) cut out. A new calibration can restore the headset mic."
+        if choice.reason == "repeated-dropout" {
+            return "Audio from \(headset) cut out twice. The keyboard will try the iPhone mic once, then return to \(headset)."
         }
-        return choice.preferIPhone ? "Using the iPhone mic with \(headset) because it won calibration." : "Using the mic on \(headset)."
+        if choice.preferIPhone { return "The iPhone mic was clearer in your recent comparison with \(headset). The keyboard will try \(headset) again in a few minutes." }
+        return "Dictation prefers the mic on \(headset)."
     }
 
     // MARK: - Engine list
@@ -1442,7 +1443,7 @@ struct MicCalibrationView: View {
                     .disabled(headset == nil)
             } footer: {
                 if let headset {
-                    Text("Keep \(headset) connected. Read the same \(MicCalibration.sentences.count) sentences twice, first with your headset mic and then with the iPhone mic. The location labels the test only. The keyboard remembers the result for this headset.")
+                    Text("Keep \(headset) connected. Read the same \(MicCalibration.sentences.count) sentences twice, first with your headset mic and then with the iPhone mic. The location labels the test only. A clear iPhone win applies to this headset for five minutes.")
                 } else {
                     Text("Connect a Bluetooth headset to compare its microphone with the iPhone mic.")
                 }
@@ -1499,9 +1500,9 @@ struct MicCalibrationView: View {
                 Section {
                     LabeledContent("Microphone with \(report.headset)", value: choice.preferIPhone ? "iPhone mic" : "Headset mic")
                 } footer: {
-                    Text(choice.reason == "headset-dropout"
-                        ? "Audio from the headset cut out. The keyboard will use the iPhone mic."
-                        : "The keyboard selects this microphone automatically when you connect the headset.")
+                    Text(choice.preferIPhone
+                        ? "The keyboard tries your headset again automatically."
+                        : "The keyboard keeps your headset mic unless the iPhone mic is clearly more accurate in a complete comparison.")
                 }
             }
             Section {
