@@ -679,7 +679,7 @@ struct DictationProtectedTermsTests {
 }
 @Suite("Automatic dictation microphone")
 struct AutomaticMicrophoneTests {
-    @Test("Only the calibrated headset is eligible, until a dropout or a new comparison")
+    @Test("A headset's own mic is used until it cuts out or loses a comparison")
     func headsetHistory() throws {
         let suite = "microphone-" + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -687,7 +687,8 @@ struct AutomaticMicrophoneTests {
         func choice(_ name: String) -> KeyboardMicrophoneSetting.Choice {
             KeyboardMicrophoneSetting.choose(headset: name, defaults: defaults)
         }
-        #expect(choice("A").preferIPhone)
+        #expect(!choice("A").preferIPhone)
+        #expect(choice("A").reason == "uncalibrated")
         #expect(MicCalibration.rounds == [.airPods, .iPhoneMic])
         let rounds = MicCalibration.rounds.map { mode in
             var round = MicCalibrationRound(mode: mode)
@@ -700,13 +701,17 @@ struct AutomaticMicrophoneTests {
         var report = MicCalibrationReport(run: "test", place: .home, headset: "A", startedAt: 1, rounds: rounds)
         report.save(defaults: defaults)
         #expect(!choice("A").preferIPhone)
-        #expect(choice("B").preferIPhone)
+        #expect(!choice("B").preferIPhone)
         choice("A").noteDropout(now: Date(timeIntervalSince1970: 2), defaults: defaults)
         #expect(choice("A").reason == "headset-dropout")
         #expect(choice("A").preferIPhone)
         report.startedAt = 3
         report.save(defaults: defaults)
         #expect(!choice("A").preferIPhone)
+        for index in report.rounds[0].clips.indices { report.rounds[0].clips[index].errors = 2 }
+        report.save(defaults: defaults)
+        #expect(choice("A").preferIPhone)
+        #expect(choice("A").reason == "calibrated")
         report.rounds[1].clips.removeLast()
         #expect(report.winner == nil)
     }

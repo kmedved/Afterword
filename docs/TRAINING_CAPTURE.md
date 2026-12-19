@@ -197,9 +197,9 @@ it ignore it.
 ```
 
 The two rounds use `airpods` for the connected headset and `iphone-mic` for the phone. The
-keyboard defaults to the phone unless that headset wins a complete comparison. It looks up
+keyboard uses the headset's mic unless the phone wins a complete comparison. It looks up
 the result by headset name. The place only labels the test. An exact-zero stretch of 40 ms
-on the headset restores the phone mic until a new comparison, even below the separate 100 ms
+on the headset switches to the phone mic until a new comparison, even below the separate 100 ms
 interruption threshold. Older records can include a third `whisper` round over high-quality
 Bluetooth. `startDelayMs` runs from touch-down to the first chunk's arrival less its length,
 or from tap to the start of recording for historical warm sessions. `lowBandDB` is the

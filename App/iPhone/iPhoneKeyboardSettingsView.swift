@@ -319,13 +319,13 @@ struct iPhoneKeyboardSettingsView: View {
 
     static var microphoneSummary: String {
         guard let headset = KeyboardMicrophoneSetting.connectedHeadset else {
-            return "With Bluetooth headphones connected, dictation uses the iPhone mic unless that headset wins Mic Calibration."
+            return "With Bluetooth headphones connected, dictation uses their mic unless its audio cuts out or the iPhone mic wins Mic Calibration."
         }
         let choice = KeyboardMicrophoneSetting.choose(headset: headset)
         if choice.reason == "headset-dropout" {
             return "Using the iPhone mic because audio from \(headset) cut out. A new calibration can restore the headset mic."
         }
-        return choice.preferIPhone ? "Using the iPhone mic with \(headset)." : "Using \(headset) because its mic won calibration."
+        return choice.preferIPhone ? "Using the iPhone mic with \(headset) because it won calibration." : "Using the mic on \(headset)."
     }
 
     // MARK: - Engine list

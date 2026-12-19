@@ -3,6 +3,10 @@ import Foundation
 
 /// The output identifies a connected headset before WebKit has opened the input. Its name
 /// stays the same when Bluetooth switches between playback and the hands-free profile.
+///
+/// A connected headset records with its own mic. The iPhone mic takes over only on evidence for
+/// that headset: its audio cut out (`KeyboardHeadsetDropout`) since its last calibration, or the
+/// iPhone mic won its latest complete Mic Calibration.
 public enum KeyboardMicrophoneSetting {
     public static var connectedHeadset: String? {
         let route = AVAudioSession.sharedInstance().currentRoute
@@ -45,7 +49,7 @@ public enum KeyboardMicrophoneSetting {
            dropout >= (report?.startedAt ?? 0) {
             return choice(true, "headset-dropout")
         }
-        guard let winner = report?.winner else { return choice(true, "uncalibrated") }
+        guard let winner = report?.winner else { return choice(false, "uncalibrated") }
         return choice(winner == .iPhoneMic, "calibrated")
     }
 }
