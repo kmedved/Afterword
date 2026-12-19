@@ -711,10 +711,15 @@ struct AutomaticMicrophoneTests {
         #expect(report.winner == nil)
     }
 
-    @Test("A contiguous 40 ms of exact zeros disables the headset, including across buffers")
+    @Test("A contiguous 40 ms of exact zeros after startup disables the headset, including across buffers")
     func zeroRuns() {
         for rate in [16_000, 24_000, 48_000] {
             var detector = KeyboardHeadsetDropout()
+            // The microphone starting up: 110 ms of zeros, then speech past the first 250 ms.
+            for buffer in [[Int16](repeating: 0, count: rate * 11 / 100), [Int16](repeating: 1, count: rate / 4)] {
+                buffer.withUnsafeBufferPointer { detector.observe($0, sampleRate: Double(rate)) }
+            }
+            #expect(!detector.detected)
             let short = [Int16](repeating: 0, count: rate / 25 - 1)
             for buffer in [short, [1], short] {
                 buffer.withUnsafeBufferPointer { detector.observe($0, sampleRate: Double(rate)) }
@@ -723,7 +728,7 @@ struct AutomaticMicrophoneTests {
             [Int16(0)].withUnsafeBufferPointer { detector.observe($0, sampleRate: Double(rate)) }
             #expect(detector.detected)
             var warm = KeyboardHeadsetDropout()
-            let soft = [Float](repeating: 0.000_01, count: rate / 25)
+            let soft = [Float](repeating: 0.000_01, count: rate / 4)
             soft.withUnsafeBufferPointer { warm.observe($0, sampleRate: Double(rate)) }
             #expect(!warm.detected)
             [Float](repeating: 0, count: rate / 25).withUnsafeBufferPointer {

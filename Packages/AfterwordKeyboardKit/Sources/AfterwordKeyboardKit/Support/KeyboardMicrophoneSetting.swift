@@ -52,7 +52,13 @@ public enum KeyboardMicrophoneSetting {
 
 /// Separate from the interruption warning. A single 40 ms run of digital zeros is enough
 /// to retire a headset, even across PCM buffers, without adding up unrelated short gaps.
+/// Runs that start in the first 250 ms are the microphone starting up, not a dropout: every
+/// 24 kHz Bluetooth recording in the hub's vault opens with 40–110 ms of zeros, intact or not,
+/// while the one real dropout (1.7 s) started 779 ms in.
 public struct KeyboardHeadsetDropout {
+    public static let startupSeconds = 0.25
+    private var seen = 0
+    private var runStart = 0
     private var consecutive = 0
     public private(set) var detected = false
 
@@ -61,12 +67,19 @@ public struct KeyboardHeadsetDropout {
     public mutating func observe<Sample: Numeric>(_ samples: UnsafeBufferPointer<Sample>, sampleRate: Double) {
         guard !detected else { return }
         let limit = Int((sampleRate * 0.040).rounded(.up))
+        let startup = Int(sampleRate * Self.startupSeconds)
         for sample in samples {
-            consecutive = sample == 0 ? consecutive + 1 : 0
-            if consecutive >= limit {
-                detected = true
-                return
+            if sample == 0 {
+                if consecutive == 0 { runStart = seen }
+                consecutive += 1
+                if consecutive >= limit, runStart >= startup {
+                    detected = true
+                    return
+                }
+            } else {
+                consecutive = 0
             }
+            seen += 1
         }
     }
 }
