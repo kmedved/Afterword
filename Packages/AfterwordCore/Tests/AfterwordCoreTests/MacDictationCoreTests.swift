@@ -29,7 +29,6 @@ struct MacDictationPreferencesTests {
         preferences.insertion = .paste
         preferences.restoreClipboard = false
         preferences.keepMicrophoneWarm = true
-        preferences.preferBuiltInMicWithBluetooth = false
         preferences.tailPaddingMs = 180
         preferences.historyEnabled = false
         preferences.historyRetentionDays = 7
@@ -60,11 +59,11 @@ struct MacDictationPreferencesTests {
         let expected: Set<String> = [
             "isEnabled", "hotkey", "activation", "holdSpaceToMute", "engine", "parakeetVariant",
             "localeIdentifier", "style", "perAppProfiles", "appProfiles", "insertion", "restoreClipboard",
-            "keepMicrophoneWarm", "preferBuiltInMicWithBluetooth", "tailPaddingMs", "historyEnabled",
+            "keepMicrophoneWarm", "tailPaddingMs", "historyEnabled",
             "historyRetentionDays", "pasteLastShortcutEnabled", "showsHUD", "vocabulary",
             "pinnedProjectPaths", "vocabularyBoostingEnabled",
             "cleanupTier", "cloudCleanup", "customModes", "activeCustomModeID",
-            "deniedCloudBundleIDs", "editModeEnabled", "whisperMode",
+            "deniedCloudBundleIDs", "editModeEnabled",
         ]
         #expect(Set(object.keys) == expected)
         #expect(object["hotkey"] as? String == "rightOption")

@@ -730,8 +730,7 @@ final class AfterwordStore: ObservableObject {
         // Automatic engine (CBT-86): the keyboard uses the best engine installed now, and the best
         // one for this iPhone downloads on Wi-Fi; an engine picked in Settings is kept as is.
         resolveAutomaticKeyboardEngine(bridge: bridge, coordinator: coordinator)
-        // Capture is automatic too (CBT-86): in the keyboard, the warm session only when it can't
-        // (or for Whisper Mode), kept warm 15 minutes. Settings no longer offers either choice.
+        // Use in-keyboard capture when available and keep a fallback warm session for 15 minutes.
         if preferences.captureMode != .automatic || preferences.warmDuration != .fifteenMinutes {
             bridge.updatePreferences { $0.captureMode = .automatic; $0.warmDuration = .fifteenMinutes }
             KeyboardBridgeSignal.preferences.post()

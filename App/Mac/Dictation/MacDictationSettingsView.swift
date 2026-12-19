@@ -334,10 +334,6 @@ struct MacDictationSettingsView: View {
                     }
                 }
             }
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("Whisper Mode", isOn: $controller.preferences.whisperMode)
-                caption("For very quiet or whispered speech (e.g. close-talk earbuds or AirPods). Bypasses speech-energy gates, records the full release tail, allows Bluetooth headset microphones, and keeps cleanup conservative.")
-            }
             Button("Compare models\u{2026}") {
                 MacSettingsNavigation.shared.requestedFrontierJob = .pushToTalk
                 MacSettingsNavigation.shared.requestedTab = .transcription
@@ -1218,11 +1214,9 @@ struct MacDictationSettingsView: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     LabeledContent("Microphone with Bluetooth Headphones") {
-                        Text(preferences.whisperMode ? "Headset mic" : "This Mac's mic").foregroundStyle(.secondary)
+                        Text("Automatic").foregroundStyle(.secondary)
                     }
-                    caption(preferences.whisperMode
-                        ? "Whisper Mode records with the headset's microphone so it can hear quiet speech."
-                        : "Automatic: records with this Mac's own microphone when it has one, so AirPods stay in high-quality audio and nothing waits for their call mic.")
+                    caption("Afterword prefers a USB microphone or this Mac's own microphone to keep Bluetooth headphones in high-quality playback.")
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     LabeledContent("Tail After Release") {

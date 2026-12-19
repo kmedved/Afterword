@@ -707,14 +707,7 @@ private enum MacEngineVerifier {
             }
             let partials = await partialCount.value
 
-            var detail = "partials \(partials)"
-            if let stats = (session as? MacParakeetDictationSession)?.stats {
-                let phraseAverage = stats.phraseDecodeMs.isEmpty
-                    ? 0 : stats.phraseDecodeMs.reduce(0, +) / stats.phraseDecodeMs.count
-                let tail = stats.tailDecodeMs.map { "tail \($0) ms on \(stats.tailSamples / 16) ms" } ?? "no tail"
-                detail = "phrases \(stats.closedPhrases)+\(stats.tailDecodeMs == nil ? 0 : 1), backlog \(stats.backlogWaitMs) ms, \(tail), "
-                    + "phrase decode avg \(phraseAverage) ms max \(stats.phraseDecodeMs.max() ?? 0) ms, \(detail)"
-            }
+            let detail = "partials \(partials)"
             print("[Run \(run)/\(runs)] key-up→paste \(keyUpToPaste) ms, capture-end→paste \(captureEndToPaste) ms, finish \(finishMs) ms (session \(result.finishMs) ms), pipeline \(output.formatMs) ms, begin \(beginMs) ms, audio \(result.audioDurationMs) ms, \(detail)\(captureDetail)")
             // Never the transcript itself: bench logs end up on disk.
             print("    text \(result.rawText.count) chars\(result.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? " (EMPTY — counts as a failed run)" : "")")

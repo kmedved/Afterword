@@ -545,7 +545,9 @@ struct WarmDictationPolicyTests {
         #expect(WarmDictationPolicy.maxRecordingDuration == 600)
         #expect(WarmDictationPolicy.capAction(elapsed: 599.9, loudestPeak: 0.5) == .keepRecording)
         #expect(WarmDictationPolicy.capAction(elapsed: 600, loudestPeak: 0.5) == .finish)
-        #expect(WarmDictationPolicy.capAction(elapsed: 3_600, loudestPeak: 0.001) == .cancelSilent)
+        #expect(WarmDictationPolicy.capAction(elapsed: 3_600, loudestPeak: 0.00099) == .cancelSilent)
+        #expect(WarmDictationPolicy.capAction(elapsed: 3_600, loudestPeak: 0.001) == .finish)
+        #expect(!WarmDictationPolicy.isSilent(loudestPeak: 0.003))
     }
 
     @Test("The chosen engine is checked before recording, with no silent substitution")
