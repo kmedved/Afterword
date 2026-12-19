@@ -703,10 +703,13 @@ final class MacDictationController: ObservableObject {
     /// Keychain writes run on the Keychain's own queue (CBT-92); Settings updates when they finish.
     func saveCloudAPIKey(_ key: String, for provider: DictationCloudProvider) {
         let sync = preferences.cloudCleanup.syncKeyInICloudKeychain
+        let modelAtSave = preferences.cloudCleanup.model
         MacKeychainKeyCache.shared.save(key, for: provider, synchronizable: sync) { [weak self] _, providers in
             guard let self else { return }
             configuredCloudProviders = providers
-            if preferences.cloudCleanup.model.provider != provider,
+            // A model picked while the save waited stays picked.
+            if preferences.cloudCleanup.model == modelAtSave,
+               preferences.cloudCleanup.model.provider != provider,
                !configuredCloudProviders.contains(preferences.cloudCleanup.model.provider) {
                 preferences.cloudCleanup.model = provider.defaultModel
             }

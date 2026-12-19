@@ -21,8 +21,14 @@ final class MacKeychainKeyCache: Sendable {
         /// A full read is waiting on the queue (not yet started). Refreshes asked for meanwhile join
         /// it, so a prompt nobody answers holds one read, never a growing pile of them.
         var refreshQueued = false
-        /// Providers read at least once since launch.
+        /// Single-provider reads waiting on the queue, joined the same way.
+        var singlesQueued: Set<DictationCloudProvider> = []
+        /// Providers a read has settled (found or not there) since launch. A read that failed (a
+        /// prompt denied or cancelled, a locked keychain) settles nothing and changes nothing.
         var read: Set<DictationCloudProvider> = []
+        /// Cleared in Settings, the Keychain delete still queued (maybe behind a prompt): never
+        /// offered meanwhile, whatever an earlier read finds.
+        var deleting: Set<DictationCloudProvider> = []
         var onChange: (@MainActor @Sendable (Set<DictationCloudProvider>, Bool) -> Void)?
     }
 
@@ -40,8 +46,8 @@ final class MacKeychainKeyCache: Sendable {
     }
 
     /// Called on the main actor with the providers that have a key whenever that may have changed
-    /// (after a provider's read, save, delete or sync change), and whether every provider has been
-    /// read since launch: until then the set is partial, too early to act on a missing key.
+    /// (after a provider's read, save, delete or sync change), and whether every provider's read
+    /// has settled since launch: until then the set is partial, too early to act on a missing key.
     func setOnChange(_ handler: (@MainActor @Sendable (Set<DictationCloudProvider>, Bool) -> Void)?) {
         state.withLockUnchecked { $0.onChange = handler }
     }
@@ -58,9 +64,20 @@ final class MacKeychainKeyCache: Sendable {
         queue.async { [self] in
             state.withLockUnchecked { $0.refreshQueued = false }
             for provider in DictationCloudProvider.allCases {
-                let key = MacKeychainStore.loadAPIKey(for: provider)
-                publish(provider, key)
+                publish(provider, MacKeychainStore.readAPIKey(for: provider))
             }
+        }
+    }
+
+    /// Re-reads one provider's key on the Keychain queue: after a cloud cleanup uses it, so a key
+    /// removed outside Afterword stops being used, without re-reading (and re-prompting for) the
+    /// other providers on every dictation.
+    func refresh(_ provider: DictationCloudProvider) {
+        let enqueue = state.withLockUnchecked { $0.singlesQueued.insert(provider).inserted }
+        guard enqueue else { return }
+        queue.async { [self] in
+            state.withLockUnchecked { _ = $0.singlesQueued.remove(provider) }
+            publish(provider, MacKeychainStore.readAPIKey(for: provider))
         }
     }
 
@@ -74,17 +91,24 @@ final class MacKeychainKeyCache: Sendable {
     ) {
         queue.async { [self] in
             let saved = MacKeychainStore.saveAPIKey(key, for: provider, synchronizable: synchronizable)
-            publish(provider, MacKeychainStore.loadAPIKey(for: provider))
+            publish(provider, MacKeychainStore.readAPIKey(for: provider))
             let providers = configuredProviders
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(saved, providers) } }
         }
     }
 
-    /// Removes `provider`'s key on the Keychain queue.
+    /// Stops offering `provider`'s key at once, then removes it on the Keychain queue.
     func delete(_ provider: DictationCloudProvider) {
+        let (providers, allRead, onChange) = state.withLockUnchecked { state in
+            state.deleting.insert(provider)
+            state.keys[provider] = nil
+            return (Set(state.keys.keys), state.read.count == DictationCloudProvider.allCases.count, state.onChange)
+        }
+        notify(onChange, providers, allRead)
         queue.async { [self] in
             MacKeychainStore.deleteAPIKey(for: provider)
-            publish(provider, MacKeychainStore.loadAPIKey(for: provider))
+            state.withLockUnchecked { _ = $0.deleting.remove(provider) }
+            publish(provider, MacKeychainStore.readAPIKey(for: provider))
         }
     }
 
@@ -92,24 +116,43 @@ final class MacKeychainKeyCache: Sendable {
     func updateSynchronizable(_ synchronizable: Bool) {
         queue.async { [self] in
             for provider in DictationCloudProvider.allCases {
-                if let existing = MacKeychainStore.loadAPIKey(for: provider) {
+                if case .found(let existing) = MacKeychainStore.readAPIKey(for: provider) {
                     _ = MacKeychainStore.saveAPIKey(existing, for: provider, synchronizable: synchronizable)
                 }
-                publish(provider, MacKeychainStore.loadAPIKey(for: provider))
+                publish(provider, MacKeychainStore.readAPIKey(for: provider))
             }
         }
     }
 
-    private func publish(_ provider: DictationCloudProvider, _ key: String?) {
+    private func publish(_ provider: DictationCloudProvider, _ result: MacKeychainStore.Read) {
         let (changed, providers, allRead, onChange) = state.withLockUnchecked { state in
             let wasAllRead = state.read.count == DictationCloudProvider.allCases.count
-            state.read.insert(provider)
+            var key = state.keys[provider]
+            switch result {
+            case .found(let value):
+                key = state.deleting.contains(provider) ? nil : value
+                state.read.insert(provider)
+            case .missing:
+                key = nil
+                state.read.insert(provider)
+            case .unavailable:
+                break
+            }
             let allRead = state.read.count == DictationCloudProvider.allCases.count
             let changed = state.keys[provider] != key || allRead != wasAllRead
             state.keys[provider] = key
             return (changed, Set(state.keys.keys), allRead, state.onChange)
         }
-        guard changed, let onChange else { return }
+        guard changed else { return }
+        notify(onChange, providers, allRead)
+    }
+
+    private func notify(
+        _ onChange: (@MainActor @Sendable (Set<DictationCloudProvider>, Bool) -> Void)?,
+        _ providers: Set<DictationCloudProvider>,
+        _ allRead: Bool
+    ) {
+        guard let onChange else { return }
         // In order, after the main queue's earlier work: a newer set never lands before an older one.
         DispatchQueue.main.async { MainActor.assumeIsolated { onChange(providers, allRead) } }
     }
@@ -125,7 +168,16 @@ final class MacKeychainKeyCache: Sendable {
 enum MacKeychainStore {
     private static let service = "com.kmedved.afterword.dictation"
 
-    static func loadAPIKey(for provider: DictationCloudProvider) -> String? {
+    enum Read: Sendable {
+        case found(String)
+        /// No item (`errSecItemNotFound`), or an empty one.
+        case missing
+        /// The read failed: a prompt denied or cancelled, a locked keychain. Says nothing about
+        /// whether a key exists.
+        case unavailable
+    }
+
+    static func readAPIKey(for provider: DictationCloudProvider) -> Read {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -136,9 +188,22 @@ enum MacKeychainStore {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        let key = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (key?.isEmpty == false) ? key : nil
+        switch status {
+        case errSecSuccess:
+            let data = result as? Data
+            let key = data.flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let key, !key.isEmpty else { return .missing }
+            return .found(key)
+        case errSecItemNotFound:
+            return .missing
+        default:
+            return .unavailable
+        }
+    }
+
+    static func loadAPIKey(for provider: DictationCloudProvider) -> String? {
+        if case .found(let key) = readAPIKey(for: provider) { return key }
+        return nil
     }
 
     static func hasAPIKey(for provider: DictationCloudProvider) -> Bool {
