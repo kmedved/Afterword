@@ -1,38 +1,8 @@
 import Foundation
 
-/// Pure release-tail policy for Mac push-to-talk capture.
-///
-/// Normally (`whisperMode == false`), Mac PTT uses `MacDictationSpeechDetector` (-52 dBFS) to end
-/// the release tail early once ~120 ms of quiet is detected. When `whisperMode == true`, quiet
-/// whispered syllables can sit below -52 dBFS, so the adaptive speech-detector cutoff is bypassed
-/// and the full bounded `tailPaddingMs` is recorded on key-up.
-public enum MacWhisperTailPolicy {
-    public struct Plan: Equatable, Sendable {
-        /// Bounded release tail cap in milliseconds (`0...500`).
-        public let tailCapMs: Int
-        /// When `true`, ignore frame-energy early cutoffs and record until `tailCapMs` (still
-        /// stopping immediately on mute, max utterance limit, cancel, or a new press).
-        public let bypassAdaptiveSpeechCutoff: Bool
-
-        public init(tailCapMs: Int, bypassAdaptiveSpeechCutoff: Bool) {
-            self.tailCapMs = tailCapMs
-            self.bypassAdaptiveSpeechCutoff = bypassAdaptiveSpeechCutoff
-        }
-    }
-
-    public static func plan(tailPaddingMs: Int, whisperMode: Bool) -> Plan {
-        let clamped = min(max(tailPaddingMs, 0), 500)
-        return Plan(tailCapMs: clamped, bypassAdaptiveSpeechCutoff: whisperMode)
-    }
-}
-
-/// Whole-utterance decoder for opt-in Mac PTT Whisper Mode (`16 kHz` mono Float32 PCM).
-///
-/// Bypasses both the `-44.4 dBFS` (`LiveTranscriptionSession`) and `-52 dBFS`
-/// (`MacDictationSpeechDetector`) energy gates, keeps PCM gain un-normalized and `LocalVQE` off,
-/// guards against pure digital silence with `CohereLoopGuard.isSilent` (`-60 dBFS` peak, `1e-3`),
-/// and decodes the entire utterance in a single pass on release (splitting into fixed-overlap
-/// windows only when the utterance exceeds the engine's maximum window cap).
+/// Mac push-to-talk final recognition, independent of the energy thresholds used for previews.
+/// The only silence check is the -60 dBFS peak guard. Keep the captured 16 kHz samples at their
+/// original gain and split only at the engine's window limit.
 public enum WhisperUtteranceDecoder {
     public typealias WindowDecoder = @Sendable (_ samples: [Float]) async throws -> String
 
@@ -44,14 +14,15 @@ public enum WhisperUtteranceDecoder {
         /// Minimum samples required by the engine's single-pass decoder (zero-padded at the end if
         /// shorter, without modifying any captured sample amplitudes).
         public var minimumClipSamples: Int
-        /// Maximum number of boundary words inspected when deduplicating overlap seams.
+        /// Two seconds of quick speech can contain more than eight words. Inspect up to
+        /// twelve by default, including short function words.
         public var maxOverlapWords: Int
 
         public init(
             maxWindowSamples: Int,
             overlapSamples: Int = 2 * CohereLoopGuard.sampleRate,
             minimumClipSamples: Int = 0,
-            maxOverlapWords: Int = 8
+            maxOverlapWords: Int = 12
         ) {
             let safeMax = max(CohereLoopGuard.sampleRate, maxWindowSamples)
             self.maxWindowSamples = safeMax
@@ -73,6 +44,37 @@ public enum WhisperUtteranceDecoder {
             overlapSamples: 2 * CohereLoopGuard.sampleRate,
             minimumClipSamples: CohereLoopGuard.sampleRate
         )
+    }
+
+    /// The same overlapping windows as `windowRanges`, ready as soon as the mic fills them.
+    /// Only the overlap and the incomplete window need to survive until key-up.
+    public struct WindowBuffer: Sendable {
+        private let configuration: Configuration
+        private var pending = [Float]()
+        public private(set) var totalSamples = 0
+
+        public init(configuration: Configuration) {
+            self.configuration = configuration
+        }
+
+        public mutating func append(_ samples: ArraySlice<Float>) -> [[Float]] {
+            totalSamples += samples.count
+            pending.append(contentsOf: samples)
+            let size = configuration.maxWindowSamples
+            var windows = [[Float]]()
+            while pending.count >= size {
+                windows.append(Array(pending.prefix(size)))
+                pending.removeFirst(size - configuration.overlapSamples)
+            }
+            return windows
+        }
+
+        public mutating func takeTail() -> [Float]? {
+            defer { pending = [] }
+            // If the last sample ended a full window, the remaining overlap is already decoded.
+            let alreadyDecoded = totalSamples >= configuration.maxWindowSamples ? configuration.overlapSamples : 0
+            return pending.count > alreadyDecoded ? pending : nil
+        }
     }
 
     /// Computes fixed-overlap slice ranges for `totalSamples`. Always returns one range when
@@ -98,7 +100,7 @@ public enum WhisperUtteranceDecoder {
         return ranges
     }
 
-    /// Decodes a captured utterance on release.
+    /// Decodes a complete window or an already buffered utterance.
     ///
     /// Returns `""` immediately without invoking `decode` if the entire utterance is digitally
     /// silent under `CohereLoopGuard.isSilent` (`peak < 1e-3`, `-60 dBFS`).
@@ -134,7 +136,7 @@ public enum WhisperUtteranceDecoder {
     /// case-insensitively while preserving original casing/punctuation. Uses multi-word boundary
     /// matching (or a single non-trivial word >= 5 chars to avoid collapsing short repeated words
     /// like "go" across a pause) plus a CJK character-overlap fallback when chunks lack whitespace.
-    public static func stitchOverlappingChunks(_ chunks: [String], maxOverlapWords: Int = 8) -> String {
+    public static func stitchOverlappingChunks(_ chunks: [String], maxOverlapWords: Int = 12) -> String {
         let nonEmpty = chunks
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -160,10 +162,38 @@ public enum WhisperUtteranceDecoder {
                 prefixOf: nextWords,
                 maxWords: maxOverlapWords
             )
-            let remainder = nextWords.dropFirst(overlap)
-            if !remainder.isEmpty {
+            if overlap > 0 {
+                let remainder = nextWords.dropFirst(overlap)
+                guard !remainder.isEmpty else { continue }
+                // A hard window edge can supply an artificial period mid-sentence.
+                // Trust the copy that heard the next word when both agree on the words.
+                if overlap >= 2, result.last == ".", nextWords[overlap - 1].last?.isLetter == true,
+                   remainder.first?.first?.isLowercase == true {
+                    result.removeLast()
+                }
                 result += " " + remainder.joined(separator: " ")
+                continue
             }
+
+            // The decoder can guess a dangling connective at the cut. Only replace
+            // those after a long, exact lead-in. Keep any conflicting content words,
+            // including names, quantities and negations.
+            var joined = false
+            for clipped in 1...2 where accWords.count >= clipped + 3 {
+                guard accWords.suffix(clipped).allSatisfy({
+                    ["a", "an", "the", "and", "or", "but", "about", "of", "to"].contains(normalizedWord($0))
+                }) else { continue }
+                let prefix = Array(accWords.dropLast(clipped))
+                let anchor = matchingBoundaryWordCount(
+                    suffixOf: prefix, prefixOf: nextWords, maxWords: maxOverlapWords - clipped
+                )
+                guard anchor >= max(3, 2 * clipped), nextWords.count > anchor + clipped,
+                      nextWords.prefix(anchor).contains(where: { normalizedWord($0).count >= 5 }) else { continue }
+                result = (prefix.dropLast(anchor) + nextWords).joined(separator: " ")
+                joined = true
+                break
+            }
+            if !joined { result += " " + next }
         }
         return result
     }

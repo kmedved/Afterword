@@ -4,30 +4,24 @@ import AVFoundation
 import Foundation
 
 /// Mic Calibration (CBT-75): Settings › Keyboard & Dictation runs the real Afterword keyboard
-/// through three rounds of the same sentences, one microphone setup each, and scores them.
-/// The app sets each round up here in the App Group; the keyboard (and the app's warm session
-/// for Whisper Mode) reads it at every Dictate press and reports back what it measured.
+/// through a headset and the iPhone microphone. The keyboard reads each round's setup at touch-down.
 public enum MicCalibrationMode: String, Codable, CaseIterable, Sendable {
-    /// Today's default: with AirPods connected, their Bluetooth call mic.
+    /// The connected headset’s microphone.
     case airPods = "airpods"
-    /// "Use iPhone Mic with AirPods": the iPhone's own microphone, asked for by device.
+    /// The iPhone microphone, requested by device.
     case iPhoneMic = "iphone-mic"
-    /// Whisper Mode: the app's warm session with high-quality Bluetooth recording.
-    case whisperMode = "whisper"
 
     public var title: String {
         switch self {
-        case .airPods: "AirPods mic"
+        case .airPods: "Headset mic"
         case .iPhoneMic: "iPhone mic"
-        case .whisperMode: "Whisper Mode"
         }
     }
 
     public var detail: String {
         switch self {
-        case .airPods: "As now: the AirPods' call mic."
-        case .iPhoneMic: "The iPhone's own microphone, with AirPods still connected."
-        case .whisperMode: "AirPods in high quality, through Afterword. Speak normally."
+        case .airPods: "Use the connected headset’s microphone."
+        case .iPhoneMic: "The iPhone's own microphone, with the headset still connected."
         }
     }
 }
@@ -41,7 +35,7 @@ public enum MicCalibrationPlace: String, Codable, CaseIterable, Sendable, Identi
 }
 
 public enum MicCalibration {
-    public static let rounds: [MicCalibrationMode] = [.airPods, .iPhoneMic, .whisperMode]
+    public static let rounds: [MicCalibrationMode] = [.airPods, .iPhoneMic]
 
     /// Read the same in every round, so every mode is scored against the same words.
     public static let sentences = [
@@ -63,26 +57,13 @@ public enum MicCalibration {
     /// sounds like the AirPods' call mic (CBT-65/71: AirPods +12 to +21 dB, iPhone +5 to +8 dB).
     public static let airPodsLowBandDB = 10.5
 
-    /// Whether the keyboard asks WebKit for the iPhone's own microphone: the round's mode while a
-    /// calibration runs, otherwise the everyday setting.
-    public static func prefersIPhoneMic(session: MicCalibrationSession?, everyday: Bool) -> Bool {
-        guard let session else { return everyday }
-        return session.mode == .iPhoneMic
-    }
-
-    /// The preferences the keyboard and the warm session use while a calibration round runs:
-    /// Whisper Mode exactly when the round is Whisper Mode, rules-only cleanup (the words are
-    /// scored as heard), and the warm session kept open through the Whisper Mode round.
+    /// Compare the microphones using the same keyboard capture and unedited words.
     public static func effective(_ preferences: KeyboardPreferences, session: MicCalibrationSession?) -> KeyboardPreferences {
-        guard let session else { return preferences }
+        guard session != nil else { return preferences }
         var effective = preferences
-        effective.whisperMode = session.mode == .whisperMode
         // Rounds 1-2 test the keyboard's own capture, even where the everyday mode is Warm Session.
         effective.captureMode = .automatic
         effective.hostCleanupTier = .rulesOnly
-        if session.mode == .whisperMode, effective.warmDuration.seconds == nil {
-            effective.warmDuration = .fifteenMinutes
-        }
         return effective
     }
 }
@@ -173,7 +154,7 @@ public struct MicCalibrationResult: Codable, Equatable, Sendable {
     public var lowBandDB: Double?
     /// "airpods" or "iphone", from the sound (`MicCalibrationSoundProfile`), never WebKit's label.
     public var micBySound: String?
-    /// Whether the warm session's AirPods link was in high quality (Whisper Mode round only).
+    /// High-quality Bluetooth status on older warm-session recordings.
     public var hqBluetooth: Bool?
     public var engine: String?
     public var at: Double
@@ -319,11 +300,6 @@ public struct MicCalibrationRound: Codable, Equatable, Sendable {
         return Dictionary(grouping: votes, by: { $0 }).max { $0.value.count < $1.value.count }?.key
     }
 
-    public var hqBluetooth: Bool? {
-        let flags = clips.compactMap { $0.result?.hqBluetooth }
-        return flags.isEmpty ? nil : flags.allSatisfy { $0 }
-    }
-
     static func median(_ values: [Double]) -> Double? {
         guard !values.isEmpty else { return nil }
         let sorted = values.sorted()
@@ -331,51 +307,44 @@ public struct MicCalibrationRound: Codable, Equatable, Sendable {
     }
 }
 
-/// A finished (or stopped) run, kept per place.
+/// The last comparison for one headset. Place describes the recording for training only.
 public struct MicCalibrationReport: Codable, Equatable, Sendable {
     public var run: String
     public var place: MicCalibrationPlace
+    public var headset: String
     public var startedAt: Double
     public var finishedAt: Double?
     public var rounds: [MicCalibrationRound]
 
-    public init(run: String, place: MicCalibrationPlace, startedAt: Double, rounds: [MicCalibrationRound]) {
+    public init(run: String, place: MicCalibrationPlace, headset: String, startedAt: Double, rounds: [MicCalibrationRound]) {
         self.run = run
+        self.headset = headset
         self.place = place
         self.startedAt = startedAt
         self.rounds = rounds
     }
 
-    /// The lowest word error rate among rounds that weren't capture problems and scored at least
-    /// half the sentences; within 2 points, the quicker start.
+    /// Both microphones must have enough evidence. Within two points the faster start
+    /// wins, with the phone as the tie-breaker. A stopped or broken round can't opt in.
     public var winner: MicCalibrationMode? {
-        Self.best(of: rounds)
+        guard let phone = rounds.first(where: { $0.mode == .iPhoneMic }),
+              let headset = rounds.first(where: { $0.mode == .airPods }),
+              [phone, headset].allSatisfy({ !$0.captureProblem && $0.clips.count == MicCalibration.sentences.count
+                  && $0.scored.count * 2 >= MicCalibration.sentences.count }),
+              let a = phone.wordErrorRate, let b = headset.wordErrorRate else { return nil }
+        if abs(a - b) > 0.02 { return a < b ? .iPhoneMic : .airPods }
+        return (headset.medianStartDelayMs ?? .max) < (phone.medianStartDelayMs ?? .max) ? .airPods : .iPhoneMic
     }
 
-    /// What the keyboard uses here by itself (CBT-86): the better of the AirPods-mic and iPhone-mic
-    /// rounds, by the same rule. Whisper Mode's round is left out: Whisper Mode is its own choice.
-    public var automaticMode: MicCalibrationMode? {
-        Self.best(of: rounds.filter { $0.mode != .whisperMode })
-    }
+    static func key(_ headset: String) -> String { "calibration.headset.\(headset)" }
 
-    static func best(of rounds: [MicCalibrationRound]) -> MicCalibrationMode? {
-        let eligible = rounds.filter { !$0.captureProblem && $0.scored.count * 2 >= MicCalibration.sentences.count && $0.wordErrorRate != nil }
-        guard let best = eligible.compactMap(\.wordErrorRate).min() else { return nil }
-        return eligible
-            .filter { ($0.wordErrorRate ?? 1) <= best + 0.02 }
-            .min { ($0.medianStartDelayMs ?? .max) < ($1.medianStartDelayMs ?? .max) }?
-            .mode
-    }
-
-    static func key(_ place: MicCalibrationPlace) -> String { "calibration.report.\(place.rawValue)" }
-
-    public static func latest(_ place: MicCalibrationPlace, defaults: UserDefaults? = KeyboardKitStorage.defaults) -> MicCalibrationReport? {
-        defaults?.data(forKey: key(place)).flatMap { try? JSONDecoder().decode(MicCalibrationReport.self, from: $0) }
+    public static func latest(headset: String, defaults: UserDefaults? = KeyboardKitStorage.defaults) -> MicCalibrationReport? {
+        defaults?.data(forKey: key(headset)).flatMap { try? JSONDecoder().decode(MicCalibrationReport.self, from: $0) }
     }
 
     public func save(defaults: UserDefaults? = KeyboardKitStorage.defaults) {
         guard let data = try? JSONEncoder().encode(self) else { return }
-        defaults?.set(data, forKey: Self.key(place))
+        defaults?.set(data, forKey: Self.key(headset))
     }
 }
 

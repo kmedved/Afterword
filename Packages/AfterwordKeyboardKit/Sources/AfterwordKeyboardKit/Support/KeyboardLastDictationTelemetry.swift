@@ -41,8 +41,6 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
     public var missingSeconds: Double?
     /// Active microphone/port label (e.g. "AirPods Pro", "iPhone Microphone"), when known.
     public var microphoneName: String?
-    /// True when recorded with opt-in Whisper Mode enabled.
-    public var whisperMode: Bool?
     public var at: TimeInterval
 
     public init(
@@ -56,7 +54,6 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
         retried: Bool? = nil,
         droppedChunks: Int? = nil,
         microphoneName: String? = nil,
-        whisperMode: Bool? = nil,
         at: TimeInterval = Date().timeIntervalSince1970
     ) {
         self.engineID = engineID
@@ -69,7 +66,6 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
         self.retried = retried
         self.droppedChunks = droppedChunks
         self.microphoneName = AudioRouteDiagnostics.sanitize(microphoneName)
-        self.whisperMode = whisperMode
         self.at = at
     }
 
@@ -78,9 +74,6 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
         var parts = [engineLabel]
         if let microphoneName, !microphoneName.isEmpty {
             parts.append(microphoneName)
-        }
-        if whisperMode == true {
-            parts.append("Whisper")
         }
         if let fallbackReason {
             parts.append(Self.describe(fallback: fallbackReason, selected: selectedEngineLabel))

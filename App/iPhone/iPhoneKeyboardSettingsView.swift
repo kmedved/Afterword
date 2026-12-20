@@ -159,7 +159,6 @@ struct iPhoneKeyboardSettingsView: View {
             model.reload()
             diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
             if model.preferences.captureMode == .warmSessionOnly
-                || model.preferences.whisperMode
                 || store.dictationSession?.isWarm == true {
                 showsAdvanced = true
             }
@@ -291,13 +290,6 @@ struct iPhoneKeyboardSettingsView: View {
                 }
             }
             cleanupControls
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("Whisper Mode", isOn: model.binding(\.whisperMode))
-                Text("For very quiet or whispered speech (e.g. AirPods or close-talk earbuds). Routes through Afterword's Warm Session with iOS 26+ high-quality Bluetooth capture, lowers silence rejection to -60 dBFS, keeps cleanup conservative, and prevents silent fallback to Apple Speech.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
             lastDictationRow
             VStack(alignment: .leading, spacing: 4) {
                 LabeledContent("Live preview while dictating", value: "Automatic")
@@ -307,19 +299,14 @@ struct iPhoneKeyboardSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             VStack(alignment: .leading, spacing: 4) {
-                LabeledContent("Microphone with AirPods", value: "Automatic")
+                LabeledContent("Microphone with Bluetooth", value: "Automatic")
                 Text(Self.microphoneSummary)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             NavigationLink {
-                MicCalibrationView(session: store.dictationSession) { winner in
-                    // The microphone follows the results by itself (CBT-86); Apply is only for
-                    // Whisper Mode, which stays its own choice (DEC-74).
-                    model.binding(\.whisperMode).wrappedValue = winner == .whisperMode
-                    KeyboardBridgeSignal.preferences.post()
-                }
+                MicCalibrationView(session: store.dictationSession)
             } label: {
                 Label("Mic Calibration", systemImage: "waveform.badge.mic")
             }
@@ -330,13 +317,15 @@ struct iPhoneKeyboardSettingsView: View {
         }
     }
 
-    /// What the automatic microphone choice uses at each place (CBT-86).
     static var microphoneSummary: String {
-        let places = MicCalibrationPlace.allCases.map { place -> String in
-            let mode = MicCalibrationReport.latest(place)?.automaticMode
-            return "\(place.title): \(mode.map { $0 == .iPhoneMic ? "iPhone mic" : "AirPods mic" } ?? "AirPods mic, not calibrated")"
+        guard let headset = KeyboardMicrophoneSetting.connectedHeadset else {
+            return "With Bluetooth headphones connected, dictation uses their mic unless its audio cuts out or the iPhone mic wins Mic Calibration."
         }
-        return "Mic Calibration decides by itself: on Wi-Fi it uses your Home results, elsewhere your Outdoors results. " + places.joined(separator: " · ") + "."
+        let choice = KeyboardMicrophoneSetting.choose(headset: headset)
+        if choice.reason == "headset-dropout" {
+            return "Using the iPhone mic because audio from \(headset) cut out. A new calibration can restore the headset mic."
+        }
+        return choice.preferIPhone ? "Using the iPhone mic with \(headset) because it won calibration." : "Using the mic on \(headset)."
     }
 
     // MARK: - Engine list
@@ -476,9 +465,9 @@ struct iPhoneKeyboardSettingsView: View {
         Section {
             DisclosureGroup(isExpanded: $showsAdvanced) {
                 // Automatic (CBT-86): the keyboard records by itself and turns to Afterword's warm
-                // session only when it can't (or for Whisper Mode), which stays warm 15 minutes.
+                // session only when needed. It stays warm for 15 minutes.
                 LabeledContent("Capture", value: "Automatic")
-                Text("Dictation records in the keyboard. When it can't (or with Whisper Mode), Afterword records it and keeps the microphone ready for 15 minutes after each use.")
+                Text("Dictation records in the keyboard. When it can't, Afterword records it and keeps the microphone ready for 15 minutes after each use.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -507,9 +496,7 @@ struct iPhoneKeyboardSettingsView: View {
                 LabeledContent("Advanced & Warm Session") {
                     Text(store.dictationSession?.isWarm == true
                         ? "Warm"
-                        : model.preferences.whisperMode
-                            ? "Whisper (Warm)"
-                            : model.preferences.captureMode == .automatic ? "Automatic" : "Warm Only")
+                        : model.preferences.captureMode == .automatic ? "Automatic" : "Warm Only")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -1267,8 +1254,7 @@ private struct KeyboardTranslationSettingsView: View {
 }
 // MARK: - Mic Calibration (CBT-75)
 
-/// Runs the real Afterword keyboard through three rounds of the same 8 sentences, one mic setup
-/// each (AirPods mic, iPhone mic, Whisper Mode), switching the setup itself and scoring every
+/// Compares the headset and iPhone microphones on the real keyboard, scoring every
 /// sentence against what was shown. The keyboard's dictations land in a plain text field here, so
 /// they go through exactly the capture path used everywhere else.
 @MainActor
@@ -1289,8 +1275,6 @@ final class MicCalibrationModel: ObservableObject {
     private var timer: Timer?
     private var runStartedAt: Double = 0
     private var sessionSavedAt = Date.distantPast
-    private var startedWarmSession = false
-    private var isAdvancing = false
     private var lifecycle: [NSObjectProtocol] = []
 
     init(session: PhoneDictationSessionService?) {
@@ -1301,10 +1285,12 @@ final class MicCalibrationModel: ObservableObject {
     var sentence: String { MicCalibration.sentences[min(sentenceIndex, MicCalibration.sentences.count - 1)] }
 
     func start() {
+        guard let headset = KeyboardMicrophoneSetting.connectedHeadset else { return }
         let run = UUID().uuidString
         runStartedAt = Date().timeIntervalSince1970
-        report = MicCalibrationReport(run: run, place: place, startedAt: runStartedAt, rounds: [])
+        report = MicCalibrationReport(run: run, place: place, headset: headset, startedAt: runStartedAt, rounds: [])
         lastClip = nil
+        status = nil
         stage = .running
         MicCalibrationMarks.clear()
         timer?.invalidate()
@@ -1327,10 +1313,10 @@ final class MicCalibrationModel: ObservableObject {
                 }
             },
         ]
-        Task { await beginRound(0) }
+        beginRound(0)
     }
 
-    /// Stops a run under way (keeping what it scored) and puts every setting back.
+    /// Stop the comparison and keep its results.
     func stop() {
         guard stage == .running else { return }
         finish()
@@ -1342,31 +1328,15 @@ final class MicCalibrationModel: ObservableObject {
                                   broken: "skipped", result: nil))
     }
 
-    private func beginRound(_ index: Int) async {
+    private func beginRound(_ index: Int) {
         guard stage == .running else { return }
         roundIndex = index
         sentenceIndex = 0
         report?.rounds.append(MicCalibrationRound(mode: mode))
         saveSession()
-        // The keyboard and the warm session pick the round's setup up from the App Group.
+        // The keyboard reads the next round's setup from the App Group.
         KeyboardBridgeSignal.preferences.post()
-        if mode == .whisperMode {
-            status = "Starting Whisper Mode…"
-            let started = await dictationSession?.startWarmSession(keepWarm: true) ?? false
-            guard stage == .running else {
-                // Stopped while Whisper Mode was starting: nothing of the run stays open.
-                if started { dictationSession?.stopWarmSession(reason: "mic calibration finished") }
-                return
-            }
-            startedWarmSession = startedWarmSession || started
-            status = nil
-            if !started {
-                report?.rounds[index].captureProblem = true
-                lastClip = nil
-                status = "Whisper Mode couldn't start its microphone."
-                await nextRound()
-            }
-        } else if dictationSession?.isWarm == true {
+        if dictationSession?.isWarm == true {
             // An open warm session would take the keyboard's dictation away from its own capture.
             dictationSession?.stopWarmSession(reason: "mic calibration")
         }
@@ -1388,43 +1358,35 @@ final class MicCalibrationModel: ObservableObject {
         // A long pause mustn't let the round's setup lapse in the keyboard.
         if Date().timeIntervalSince(sessionSavedAt) > 30 { saveSession() }
         keyboardIsUp = MicCalibrationMarks.keyboardIsUp(since: runStartedAt)
-        guard !isAdvancing, let result = MicCalibrationResult.latest(), result.clip == clipID else { return }
+        guard let result = MicCalibrationResult.latest(), result.clip == clipID else { return }
         let counts = MicCalibrationScoring.wordErrors(reference: sentence, hypothesis: result.text)
         record(MicCalibrationClip(sentence: sentenceIndex, text: result.text, errors: counts.errors, words: counts.words,
                                   broken: MicCalibrationScoring.brokenReason(result, reference: sentence), result: result))
     }
 
     private func record(_ clip: MicCalibrationClip) {
-        guard stage == .running, report != nil, !isAdvancing else { return }
-        isAdvancing = true
-        let round = roundIndex
-        report?.rounds[round].clips.append(clip)
+        guard stage == .running else { return }
+        report?.rounds[roundIndex].clips.append(clip)
+        guard let current = report?.rounds[roundIndex] else { return }
         lastClip = clip
-        Task { @MainActor in
-            // The next sentence is published at once, so a quick next press is tagged with it,
-            // never with the one just scored. Results stay ignored until it's set up, so one
-            // result is never counted twice. The field keeps what went in: clearing it would
-            // read as undoing the dictation.
-            defer { self.isAdvancing = false }
-            guard self.stage == .running, self.roundIndex == round, let current = self.report?.rounds[round] else { return }
-            if current.brokenCount >= MicCalibration.brokenClipsToStop {
-                self.report?.rounds[round].captureProblem = true
-                self.status = "Round \(round + 1) stopped: a capture problem, not the mic."
-                await self.nextRound()
-            } else if self.sentenceIndex + 1 >= MicCalibration.sentences.count {
-                await self.nextRound()
-            } else {
-                self.sentenceIndex += 1
-                self.saveSession()
-            }
+        // Publish the next clip synchronously so the poller cannot score the same result twice.
+        if current.brokenCount >= MicCalibration.brokenClipsToStop {
+            report?.rounds[roundIndex].captureProblem = true
+            status = "Round \(roundIndex + 1) stopped because the recording failed."
+            nextRound()
+        } else if sentenceIndex + 1 >= MicCalibration.sentences.count {
+            nextRound()
+        } else {
+            sentenceIndex += 1
+            saveSession()
         }
     }
 
-    private func nextRound() async {
+    private func nextRound() {
         if roundIndex + 1 >= MicCalibration.rounds.count {
             finish()
         } else {
-            await beginRound(roundIndex + 1)
+            beginRound(roundIndex + 1)
         }
     }
 
@@ -1437,24 +1399,18 @@ final class MicCalibrationModel: ObservableObject {
         report?.save()
         MicCalibrationSession.clear()
         MicCalibrationMarks.clear()
-        // Everyday settings were never changed; the keyboard and warm session go back to them.
+        // The keyboard resumes the everyday capture and cleanup policy.
         KeyboardBridgeSignal.preferences.post()
-        if startedWarmSession {
-            dictationSession?.stopWarmSession(reason: "mic calibration finished")
-            startedWarmSession = false
-        }
         stage = .finished
     }
 }
 
 struct MicCalibrationView: View {
     @StateObject private var model: MicCalibrationModel
-    let apply: (MicCalibrationMode) -> Void
-    @State private var applied: MicCalibrationMode?
+    @State private var headset = KeyboardMicrophoneSetting.connectedHeadset
 
-    init(session: PhoneDictationSessionService?, apply: @escaping (MicCalibrationMode) -> Void) {
+    init(session: PhoneDictationSessionService?) {
         _model = StateObject(wrappedValue: MicCalibrationModel(session: session))
-        self.apply = apply
     }
 
     var body: some View {
@@ -1467,6 +1423,10 @@ struct MicCalibrationView: View {
         }
         .navigationTitle("Mic Calibration")
         .navigationBarTitleDisplayMode(.inline)
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in
+            headset = KeyboardMicrophoneSetting.connectedHeadset
+            if model.stage == .running, headset != model.report?.headset { model.stop() }
+        }
         .onDisappear { model.stop() }
     }
 
@@ -1479,13 +1439,16 @@ struct MicCalibrationView: View {
                 .pickerStyle(.segmented)
                 Button("Start", systemImage: "play.fill") { model.start() }
                     .buttonStyle(.borderedProminent)
+                    .disabled(headset == nil)
             } footer: {
-                Text("Keep your AirPods in. You'll read \(MicCalibration.sentences.count) short sentences three times: with the AirPods mic, the iPhone mic, then Whisper Mode, each set up for you. Tap Dictate on the Afterword keyboard for each one and read it straight away: there's nothing to wait for. About 6–8 minutes. The microphone then follows your results by itself.")
-            }
-            ForEach(MicCalibrationPlace.allCases) { place in
-                if let report = MicCalibrationReport.latest(place) {
-                    Section("Last run · \(place.title)") { summary(report) }
+                if let headset {
+                    Text("Keep \(headset) connected. Read the same \(MicCalibration.sentences.count) sentences twice, first with your headset mic and then with the iPhone mic. The location labels the test only. The keyboard remembers the result for this headset.")
+                } else {
+                    Text("Connect a Bluetooth headset to compare its microphone with the iPhone mic.")
                 }
+            }
+            if let headset, let report = MicCalibrationReport.latest(headset: headset) {
+                Section("Last run · \(headset)") { summary(report) }
             }
         }
     }
@@ -1532,23 +1495,13 @@ struct MicCalibrationView: View {
         Form {
             if let report = model.report {
                 Section("This run · \(report.place.title)") { summary(report) }
-                if let mic = report.automaticMode {
-                    Section {
-                        LabeledContent("Microphone with AirPods", value: mic.title)
-                    } footer: {
-                        Text("Used by itself from now on \(report.place == .home ? "on Wi-Fi" : "away from Wi-Fi"): nothing to apply. Clips also go to your hub, which scores them again with Cohere 2B.")
-                    }
-                }
-                if report.winner == .whisperMode {
-                    Section {
-                        Button(applied == .whisperMode ? "Applied" : "Turn On Whisper Mode", systemImage: "checkmark.circle") {
-                            apply(.whisperMode)
-                            applied = .whisperMode
-                        }
-                        .disabled(applied == .whisperMode)
-                    } footer: {
-                        Text("Whisper Mode scored best here. It stays your choice.")
-                    }
+                let choice = KeyboardMicrophoneSetting.choose(headset: report.headset)
+                Section {
+                    LabeledContent("Microphone with \(report.headset)", value: choice.preferIPhone ? "iPhone mic" : "Headset mic")
+                } footer: {
+                    Text(choice.reason == "headset-dropout"
+                        ? "Audio from the headset cut out. The keyboard will use the iPhone mic."
+                        : "The keyboard selects this microphone automatically when you connect the headset.")
                 }
             }
             Section {
@@ -1581,7 +1534,6 @@ struct MicCalibrationView: View {
         if let delay = round.medianStartDelayMs { parts.append(String(format: "starts in %.1f s", Double(delay) / 1_000)) }
         if let mic = round.micBySound { parts.append("sounds like \(mic == "airpods" ? "AirPods" : "iPhone mic")") }
         if let p90 = round.medianP90DBFS { parts.append(String(format: "%.0f dBFS", p90)) }
-        if let hq = round.hqBluetooth { parts.append(hq ? "high-quality AirPods link" : "AirPods link not in high quality") }
         return parts.joined(separator: " · ")
     }
 

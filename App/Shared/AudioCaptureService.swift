@@ -430,7 +430,7 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
             ioBufferMs: session.ioBufferDuration * 1_000,
             btHighQualitySupported: hqSupported,
             btHighQualityEnabled: hqEnabled,
-            whisperMode: hqRequested
+            btHighQualityRequested: hqRequested
         )
         log.info(diag.logLine)
     }
