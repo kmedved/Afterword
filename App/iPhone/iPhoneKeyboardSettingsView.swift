@@ -104,6 +104,7 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var newTo = ""
     @State private var microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
     @State private var livePreview = KeyboardLivePreviewSetting.isEnabled
+    @State private var iPhoneMicWithAirPods = KeyboardMicrophoneSetting.prefersIPhoneMic
     @State private var warmCleanupTier = PhoneDictationCleanup.tier
     @ObservedObject private var fastLocal = PhoneCleanupTaggerInstaller.shared
     @State private var warmCloudModel = PhoneDictationCleanup.cloudConfig.model
@@ -304,6 +305,27 @@ struct iPhoneKeyboardSettingsView: View {
                     KeyboardLivePreviewSetting.isEnabled = on
                     KeyboardBridgeSignal.preferences.post()
                 }
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Use iPhone Mic with AirPods", isOn: $iPhoneMicWithAirPods)
+                    .onChange(of: iPhoneMicWithAirPods) { _, on in
+                        KeyboardMicrophoneSetting.prefersIPhoneMic = on
+                    }
+                Text("Dictation in the keyboard records with the iPhone's own microphone even while AirPods or other Bluetooth headphones are connected, instead of their call mic. Mic Calibration measures whether it helps.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            NavigationLink {
+                MicCalibrationView(session: store.dictationSession) { winner in
+                    // Apply: the winning setup becomes the everyday one, and only on that tap.
+                    KeyboardMicrophoneSetting.prefersIPhoneMic = winner == .iPhoneMic
+                    iPhoneMicWithAirPods = winner == .iPhoneMic
+                    model.binding(\.whisperMode).wrappedValue = winner == .whisperMode
+                    KeyboardBridgeSignal.preferences.post()
+                }
+            } label: {
+                Label("Mic Calibration", systemImage: "waveform.badge.mic")
+            }
         } header: {
             Text("Dictation")
         } footer: {
@@ -1202,6 +1224,354 @@ private struct KeyboardTranslationSettingsView: View {
         }
         newEnglish = ""
         newChinese = ""
+    }
+}
+// MARK: - Mic Calibration (CBT-75)
+
+/// Runs the real Afterword keyboard through three rounds of the same 8 sentences, one mic setup
+/// each (AirPods mic, iPhone mic, Whisper Mode), switching the setup itself and scoring every
+/// sentence against what was shown. The keyboard's dictations land in a plain text field here, so
+/// they go through exactly the capture path used everywhere else.
+@MainActor
+final class MicCalibrationModel: ObservableObject {
+    enum Stage { case setup, running, finished }
+
+    @Published var stage: Stage = .setup
+    @Published var place: MicCalibrationPlace = .home
+    @Published private(set) var report: MicCalibrationReport?
+    @Published private(set) var roundIndex = 0
+    @Published private(set) var sentenceIndex = 0
+    @Published private(set) var keyboardIsUp = true
+    @Published private(set) var lastClip: MicCalibrationClip?
+    @Published private(set) var status: String?
+    @Published var fieldText = ""
+
+    private weak var dictationSession: PhoneDictationSessionService?
+    private var timer: Timer?
+    private var runStartedAt: Double = 0
+    private var sessionSavedAt = Date.distantPast
+    private var startedWarmSession = false
+    private var isAdvancing = false
+    private var lifecycle: [NSObjectProtocol] = []
+
+    init(session: PhoneDictationSessionService?) {
+        dictationSession = session
+    }
+
+    var mode: MicCalibrationMode { MicCalibration.rounds[min(roundIndex, MicCalibration.rounds.count - 1)] }
+    var sentence: String { MicCalibration.sentences[min(sentenceIndex, MicCalibration.sentences.count - 1)] }
+
+    func start() {
+        let run = UUID().uuidString
+        runStartedAt = Date().timeIntervalSince1970
+        report = MicCalibrationReport(run: run, place: place, startedAt: runStartedAt, rounds: [])
+        lastClip = nil
+        stage = .running
+        MicCalibrationMarks.clear()
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.poll() }
+        }
+        // Only while Afterword is in front: in any other app the keyboard dictates as every day,
+        // and nothing there is tagged as a calibration sentence.
+        let center = NotificationCenter.default
+        lifecycle = [
+            center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
+                MicCalibrationSession.clear()
+                KeyboardBridgeSignal.preferences.post()
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.stage == .running else { return }
+                    self.saveSession()
+                    KeyboardBridgeSignal.preferences.post()
+                }
+            },
+        ]
+        Task { await beginRound(0) }
+    }
+
+    /// Stops a run under way (keeping what it scored) and puts every setting back.
+    func stop() {
+        guard stage == .running else { return }
+        finish()
+    }
+
+    /// The sentence didn't go in (cancelled, or the keyboard was elsewhere): counted as broken.
+    func skipSentence() {
+        record(MicCalibrationClip(sentence: sentenceIndex, text: "", errors: 0, words: MicCalibrationScoring.words(sentence).count,
+                                  broken: "skipped", result: nil))
+    }
+
+    private func beginRound(_ index: Int) async {
+        guard stage == .running else { return }
+        roundIndex = index
+        sentenceIndex = 0
+        report?.rounds.append(MicCalibrationRound(mode: mode))
+        saveSession()
+        // The keyboard and the warm session pick the round's setup up from the App Group.
+        KeyboardBridgeSignal.preferences.post()
+        if mode == .whisperMode {
+            status = "Starting Whisper Mode…"
+            let started = await dictationSession?.startWarmSession(keepWarm: true) ?? false
+            guard stage == .running else {
+                // Stopped while Whisper Mode was starting: nothing of the run stays open.
+                if started { dictationSession?.stopWarmSession(reason: "mic calibration finished") }
+                return
+            }
+            startedWarmSession = startedWarmSession || started
+            status = nil
+            if !started {
+                report?.rounds[index].captureProblem = true
+                lastClip = nil
+                status = "Whisper Mode couldn't start its microphone."
+                await nextRound()
+            }
+        } else if dictationSession?.isWarm == true {
+            // An open warm session would take the keyboard's dictation away from its own capture.
+            dictationSession?.stopWarmSession(reason: "mic calibration")
+        }
+    }
+
+    private func saveSession() {
+        guard let report else { return }
+        MicCalibrationSession(run: report.run, place: report.place, round: roundIndex + 1, mode: mode,
+                              sentence: sentenceIndex, reference: sentence).save()
+        sessionSavedAt = Date()
+    }
+
+    private var clipID: MicCalibrationClipID? {
+        report.map { MicCalibrationClipID(run: $0.run, round: roundIndex + 1, sentence: sentenceIndex) }
+    }
+
+    private func poll() {
+        guard stage == .running, let clipID else { return }
+        // A long pause mustn't let the round's setup lapse in the keyboard.
+        if Date().timeIntervalSince(sessionSavedAt) > 30 { saveSession() }
+        keyboardIsUp = MicCalibrationMarks.keyboardIsUp(since: runStartedAt)
+        guard !isAdvancing, let result = MicCalibrationResult.latest(), result.clip == clipID else { return }
+        let counts = MicCalibrationScoring.wordErrors(reference: sentence, hypothesis: result.text)
+        record(MicCalibrationClip(sentence: sentenceIndex, text: result.text, errors: counts.errors, words: counts.words,
+                                  broken: MicCalibrationScoring.brokenReason(result, reference: sentence), result: result))
+    }
+
+    private func record(_ clip: MicCalibrationClip) {
+        guard stage == .running, report != nil, !isAdvancing else { return }
+        isAdvancing = true
+        let round = roundIndex
+        report?.rounds[round].clips.append(clip)
+        lastClip = clip
+        Task { @MainActor in
+            // The next sentence is published at once, so a quick next press is tagged with it,
+            // never with the one just scored. Results stay ignored until it's set up, so one
+            // result is never counted twice. The field keeps what went in: clearing it would
+            // read as undoing the dictation.
+            defer { self.isAdvancing = false }
+            guard self.stage == .running, self.roundIndex == round, let current = self.report?.rounds[round] else { return }
+            if current.brokenCount >= MicCalibration.brokenClipsToStop {
+                self.report?.rounds[round].captureProblem = true
+                self.status = "Round \(round + 1) stopped: a capture problem, not the mic."
+                await self.nextRound()
+            } else if self.sentenceIndex + 1 >= MicCalibration.sentences.count {
+                await self.nextRound()
+            } else {
+                self.sentenceIndex += 1
+                self.saveSession()
+            }
+        }
+    }
+
+    private func nextRound() async {
+        if roundIndex + 1 >= MicCalibration.rounds.count {
+            finish()
+        } else {
+            await beginRound(roundIndex + 1)
+        }
+    }
+
+    private func finish() {
+        timer?.invalidate()
+        timer = nil
+        lifecycle.forEach(NotificationCenter.default.removeObserver)
+        lifecycle = []
+        report?.finishedAt = Date().timeIntervalSince1970
+        report?.save()
+        MicCalibrationSession.clear()
+        MicCalibrationMarks.clear()
+        // Everyday settings were never changed; the keyboard and warm session go back to them.
+        KeyboardBridgeSignal.preferences.post()
+        if startedWarmSession {
+            dictationSession?.stopWarmSession(reason: "mic calibration finished")
+            startedWarmSession = false
+        }
+        stage = .finished
+    }
+}
+
+struct MicCalibrationView: View {
+    @StateObject private var model: MicCalibrationModel
+    let apply: (MicCalibrationMode) -> Void
+    @State private var applied: MicCalibrationMode?
+
+    init(session: PhoneDictationSessionService?, apply: @escaping (MicCalibrationMode) -> Void) {
+        _model = StateObject(wrappedValue: MicCalibrationModel(session: session))
+        self.apply = apply
+    }
+
+    var body: some View {
+        Group {
+            switch model.stage {
+            case .setup: setup
+            case .running: running
+            case .finished: results
+            }
+        }
+        .navigationTitle("Mic Calibration")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear { model.stop() }
+    }
+
+    private var setup: some View {
+        Form {
+            Section {
+                Picker("Where", selection: $model.place) {
+                    ForEach(MicCalibrationPlace.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Button("Start", systemImage: "play.fill") { model.start() }
+                    .buttonStyle(.borderedProminent)
+            } footer: {
+                Text("Keep your AirPods in. You'll read \(MicCalibration.sentences.count) short sentences three times: with the AirPods mic, the iPhone mic, then Whisper Mode, each set up for you. Tap Dictate on the Afterword keyboard for each one and read it straight away: there's nothing to wait for. About 6–8 minutes. Your settings stay as they are unless you tap Apply at the end.")
+            }
+            ForEach(MicCalibrationPlace.allCases) { place in
+                if let report = MicCalibrationReport.latest(place) {
+                    Section("Last run · \(place.title)") { summary(report) }
+                }
+            }
+        }
+    }
+
+    private var running: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Round \(model.roundIndex + 1) of \(MicCalibration.rounds.count) · \(model.mode.title)")
+                .font(.headline)
+            Text(model.mode.detail).font(.footnote).foregroundStyle(.secondary)
+            Text("Sentence \(model.sentenceIndex + 1) of \(MicCalibration.sentences.count)")
+                .font(.caption).foregroundStyle(.secondary)
+            Text(model.sentence)
+                .font(.title2.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            Group {
+                if !model.keyboardIsUp {
+                    Label("Switch to the Afterword keyboard with the 🌐 key.", systemImage: "globe")
+                        .foregroundStyle(.orange)
+                } else {
+                    Label("Tap Dictate and read it straight away.", systemImage: "mic")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let status = model.status {
+                Text(status).font(.footnote).foregroundStyle(.secondary)
+            }
+            if let clip = model.lastClip {
+                Text(clipLine(clip)).font(.footnote).foregroundStyle(clip.broken == nil ? Color.secondary : Color.orange)
+            }
+            MicCalibrationField(text: $model.fieldText)
+                .frame(height: 44)
+            HStack {
+                Button("Skip sentence") { model.skipSentence() }
+                Spacer()
+                Button("Stop", role: .destructive) { model.stop() }
+            }
+            .buttonStyle(.bordered)
+            Spacer(minLength: 0)
+        }
+        .padding()
+    }
+
+    private var results: some View {
+        Form {
+            if let report = model.report {
+                Section("This run · \(report.place.title)") { summary(report) }
+                if let winner = report.winner {
+                    Section {
+                        Button(applied == winner ? "Applied" : "Apply \(winner.title)", systemImage: "checkmark.circle") {
+                            apply(winner)
+                            applied = winner
+                        }
+                        .disabled(applied == winner)
+                    } footer: {
+                        Text("Makes \(winner.title) your everyday keyboard setup. Clips also go to your hub, which scores them again with Cohere 2B.")
+                    }
+                }
+            }
+            Section {
+                Button("Run again", systemImage: "arrow.clockwise") { model.stage = .setup }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func summary(_ report: MicCalibrationReport) -> some View {
+        ForEach(Array(report.rounds.enumerated()), id: \.offset) { _, round in
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(round.mode.title).font(.subheadline.weight(.semibold))
+                    if report.winner == round.mode { Image(systemName: "star.fill").foregroundStyle(.yellow) }
+                    Spacer()
+                    Text(round.captureProblem ? "Capture problem" : round.wordErrorRate.map { String(format: "%.0f%% wrong", $0 * 100) } ?? "—")
+                        .foregroundStyle(round.captureProblem ? Color.orange : Color.primary)
+                }
+                Text(roundDetail(round)).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        if report.rounds.isEmpty {
+            Text("Stopped before the first sentence.").foregroundStyle(.secondary)
+        }
+    }
+
+    private func roundDetail(_ round: MicCalibrationRound) -> String {
+        var parts = ["\(round.scored.count) of \(round.clips.count) sentences scored"]
+        if let delay = round.medianStartDelayMs { parts.append(String(format: "starts in %.1f s", Double(delay) / 1_000)) }
+        if let mic = round.micBySound { parts.append("sounds like \(mic == "airpods" ? "AirPods" : "iPhone mic")") }
+        if let p90 = round.medianP90DBFS { parts.append(String(format: "%.0f dBFS", p90)) }
+        if let hq = round.hqBluetooth { parts.append(hq ? "high-quality AirPods link" : "AirPods link not in high quality") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func clipLine(_ clip: MicCalibrationClip) -> String {
+        if let broken = clip.broken { return "Last sentence: \(broken)." }
+        var line = "Last sentence: \(clip.errors) of \(clip.words) words wrong"
+        if let delay = clip.result?.startDelayMs { line += String(format: " · started in %.1f s", Double(delay) / 1_000) }
+        return line + "."
+    }
+}
+
+/// A plain text field that stays focused, so the system shows the Afterword keyboard over it.
+private struct MicCalibrationField: UIViewRepresentable {
+    @Binding var text: String
+
+    func makeUIView(context: Context) -> UITextField {
+        let field = UITextField()
+        field.borderStyle = .roundedRect
+        field.placeholder = "Dictated text appears here"
+        field.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .editingChanged)
+        DispatchQueue.main.async { field.becomeFirstResponder() }
+        return field
+    }
+
+    func updateUIView(_ field: UITextField, context: Context) {
+        if field.text != text { field.text = text }
+        if !field.isFirstResponder, field.window != nil { field.becomeFirstResponder() }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        let text: Binding<String>
+        init(text: Binding<String>) { self.text = text }
+        @objc func changed(_ field: UITextField) { text.wrappedValue = field.text ?? "" }
     }
 }
 #endif
