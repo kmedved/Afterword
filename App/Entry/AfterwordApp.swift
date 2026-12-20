@@ -148,18 +148,34 @@ final class AfterwordAppDelegate: NSObject, WKApplicationDelegate {
 @MainActor
 final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
     private var lastActivationRefresh: Date?
+    /// The LaunchAgent's supervisor watches this copy (CBT-90).
+    private var isSupervised = false
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // A normal Quit: the supervisor leaves the app closed (a crash or a kill never gets here).
+        if isSupervised { LoginItemService.markCleanQuit() }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if ProcessInfo.processInfo.arguments.contains("--register-login-item") {
-            do {
-                try SMAppService.mainApp.register()
-                print("[OK] Registered Login Item (status=\(SMAppService.mainApp.status.rawValue))")
-                exit(0)
-            } catch {
-                fputs("[FAIL] Could not register Login Item: \(error.localizedDescription)\n", stderr)
+            let loginItem = LoginItemService()
+            loginItem.setEnabled(true)
+            if let error = loginItem.lastError {
+                fputs("[FAIL] Could not register Launch at Login: \(error)\n", stderr)
                 exit(1)
             }
+            print("[OK] Launch at Login on (LaunchAgent \(LoginItemService.label), restarts after a crash)")
+            exit(0)
         }
+        #if !DEBUG
+        // Restart after a crash (CBT-90): the LaunchAgent's supervisor watches this copy and opens it
+        // again unless it quits normally. Never for a run with `--` options (the nightly, verifiers).
+        let plainLaunch = !ProcessInfo.processInfo.arguments.dropFirst().contains { $0.hasPrefix("--") }
+        if plainLaunch, !DemoSeedService.shouldSeedOnLaunch {
+            LoginItemService().adoptLaunch()
+            isSupervised = true
+        }
+        #endif
         AfterwordStore.shared.startServices()
         TrainingCaptureLaunch.run()
         if !DemoSeedService.shouldSeedOnLaunch {
