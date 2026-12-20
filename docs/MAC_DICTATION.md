@@ -31,6 +31,11 @@ Hex, and Superwhisper ([V2_DICTATION_ROADMAP.md](V2_DICTATION_ROADMAP.md)).
   finishing: it can no longer insert or save.
 - **Models are released, not yanked.** Settings → Remove asks dictation to release the model first
   and is refused while a dictation session is using it.
+- **The Keychain never blocks the app (CBT-92).** BYOK cleanup keys are read and written only on
+  `MacKeychainKeyCache`'s own queue and kept in memory. A Keychain prompt (an item another tool
+  created, a locked keychain) waits there, never on the main thread: push-to-talk, the T3 mic
+  socket and the menu bar keep working, and until the prompt is answered dictations use the local
+  cleanup fallback.
 
 ## Pipeline
 

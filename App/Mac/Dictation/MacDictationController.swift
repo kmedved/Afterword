@@ -251,7 +251,8 @@ final class MacDictationController: ObservableObject {
         let synced = Self.loadSyncedProjectSymbols(from: syncedProjectSymbolsURL)
         self.syncedProjectSymbols = synced
         self.projectSymbols = Self.combinedProjectSymbols(local: [], synced: synced)
-        self.configuredCloudProviders = MacKeychainStore.configuredProviders()
+        // Keys load on the Keychain's own queue (CBT-92); a prompt there never holds up launch.
+        self.configuredCloudProviders = MacKeychainKeyCache.shared.configuredProviders
         self.foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
         self.isCloudCleanupActive = Self.cloudCleanupCanRun(
             preferences: preferences,
@@ -261,6 +262,20 @@ final class MacDictationController: ObservableObject {
         diagnostics.enforceExpiry()
         self.diagnosticSummary = diagnostics.summary()
         mirrorSharedSpeechVocabulary()
+        MacKeychainKeyCache.shared.setOnChange { [weak self] providers, allRead in
+            self?.applyCloudKeys(providers, allRead: allRead)
+        }
+        MacKeychainKeyCache.shared.refresh()
+    }
+
+    /// The Keychain queue finished a read, save, delete or sync change (CBT-92). The cloud model is
+    /// never moved to another provider here: without its key, cleanup stays local (Option B).
+    private func applyCloudKeys(_ providers: Set<DictationCloudProvider>, allRead _: Bool) {
+        configuredCloudProviders = providers
+        isCloudCleanupActive = Self.cloudCleanupCanRun(
+            preferences: preferences,
+            configuredProviders: configuredCloudProviders
+        )
     }
 
     private func mirrorSharedSpeechVocabulary() {
@@ -712,7 +727,7 @@ final class MacDictationController: ObservableObject {
             endCaptureForLostHotkey(reason: "Accessibility revoked")
             stopHotkey()
         }
-        configuredCloudProviders = MacKeychainStore.configuredProviders()
+        MacKeychainKeyCache.shared.refresh()
         foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
         isCloudCleanupActive = Self.cloudCleanupCanRun(
             preferences: preferences,
@@ -723,33 +738,26 @@ final class MacDictationController: ObservableObject {
 
     // MARK: - Phase 4 Cleanup, Keychain, & Custom Modes
 
+    /// Keychain writes run on the Keychain's own queue (CBT-92); Settings updates when they finish.
     func saveCloudAPIKey(_ key: String, for provider: DictationCloudProvider) {
         let sync = preferences.cloudCleanup.syncKeyInICloudKeychain
-        _ = MacKeychainStore.saveAPIKey(key, for: provider, synchronizable: sync)
-        configuredCloudProviders = MacKeychainStore.configuredProviders()
-        isCloudCleanupActive = Self.cloudCleanupCanRun(
-            preferences: preferences,
-            configuredProviders: configuredCloudProviders
-        )
+        MacKeychainKeyCache.shared.save(key, for: provider, synchronizable: sync) { [weak self] _, providers in
+            guard let self else { return }
+            configuredCloudProviders = providers
+            isCloudCleanupActive = Self.cloudCleanupCanRun(
+                preferences: preferences,
+                configuredProviders: configuredCloudProviders
+            )
+        }
     }
 
     func clearCloudAPIKey(for provider: DictationCloudProvider) {
-        MacKeychainStore.deleteAPIKey(for: provider)
-        configuredCloudProviders = MacKeychainStore.configuredProviders()
-        isCloudCleanupActive = Self.cloudCleanupCanRun(
-            preferences: preferences,
-            configuredProviders: configuredCloudProviders
-        )
+        MacKeychainKeyCache.shared.delete(provider)
     }
 
     func updateCloudKeychainSync(_ synchronizable: Bool) {
         preferences.cloudCleanup.syncKeyInICloudKeychain = synchronizable
-        for provider in DictationCloudProvider.allCases {
-            if let existing = MacKeychainStore.loadAPIKey(for: provider) {
-                _ = MacKeychainStore.saveAPIKey(existing, for: provider, synchronizable: synchronizable)
-            }
-        }
-        configuredCloudProviders = MacKeychainStore.configuredProviders()
+        MacKeychainKeyCache.shared.updateSynchronizable(synchronizable)
     }
 
     func saveAnthropicAPIKey(_ key: String) { saveCloudAPIKey(key, for: .anthropic) }
