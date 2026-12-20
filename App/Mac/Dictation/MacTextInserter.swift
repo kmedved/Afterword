@@ -20,6 +20,7 @@ struct MacDictationTarget: @unchecked Sendable {
     var element: AXUIElement?
     /// A secure text field (password) has focus, or secure event input is on.
     var isSecure: Bool
+    var isSearchOrURLField = false
     /// Up to `contextLength` characters around the cursor (never from secure fields).
     var textBefore: String?
     var textAfter: String?
@@ -165,6 +166,7 @@ final class MacTextInserter {
         target.element = focus.element
         target.windowTitle = focus.windowTitle
         target.isSecure = secureInput || focus.isSecureField
+        target.isSearchOrURLField = focus.isSearchOrURLField
         if !target.isSecure {
             target.textBefore = focus.textBefore
             target.textAfter = focus.textAfter
@@ -767,6 +769,7 @@ private struct FocusSnapshot: @unchecked Sendable {
     var element: AXUIElement?
     var windowTitle: String?
     var isSecureField = false
+    var isSearchOrURLField = false
     var textBefore: String?
     var textAfter: String?
     var selectedText: String?
@@ -844,6 +847,7 @@ private enum AXWorker {
 
         let subrole = session.string(element, kAXSubroleAttribute)
         snapshot.isSecureField = subrole == kAXSecureTextFieldSubrole
+        snapshot.isSearchOrURLField = subrole == kAXSearchFieldSubrole || subrole == "AXURLField"
 
         if includeWindowTitle {
             let window = session.element(element, kAXWindowAttribute)

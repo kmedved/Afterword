@@ -257,7 +257,7 @@ final class KeyboardLocalDictation {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.maxDuration, execute: limit)
         startLivePreviewIfWanted()
         let prefs = preferences()
-        if !isSearchOrURLField, style != .verbatim, prefs.hostCleanupTier.usesFoundationModels {
+        if !isSearchOrURLField, style != .verbatim, prefs.hostCleanupTier == .foundationModels {
             KeyboardFoundationCleanup.prewarm(style: style, preferences: prefs)
         }
 
@@ -1111,8 +1111,8 @@ final class KeyboardLocalDictation {
             formattedCaptured = formatted
             var finalText = formatted
             let cleanupTier = preferences.hostCleanupTier
-            let wantsInKeyboardCleanup = cleanupTier.usesFoundationModels || cleanupTier == .anthropicCloud
-                || cleanupTier == .localTagger
+            let wantsInKeyboardCleanup = cleanupTier == .automatic || cleanupTier == .foundationModels
+                || cleanupTier == .anthropicCloud || cleanupTier == .localTagger
             if !formatted.isEmpty, wantsInKeyboardCleanup {
                 let shownNow = await MainActor.run { context.isKeyboardShown() }
                 if retry {
@@ -1122,42 +1122,37 @@ final class KeyboardLocalDictation {
                     // Keyboard already hid: persist held text immediately instead of risking suspension.
                     trace.cleanup = "skipped"
                     trace.cleanupReason = "hidden"
-                } else if cleanupTier == .localTagger {
-                    let cleaned = await KeyboardTaggerCleanup.clean(
-                        formatted,
-                        style: record.style,
-                        preferences: preferences,
-                        isSearchOrURLField: context.isSearchOrURLField,
-                        typingState: context.typingState
-                    )
-                    finalText = cleaned.text
-                    trace.cleanup = cleaned.status
-                    trace.cleanupEngine = "fast-local"
-                    trace.cleanupMs = cleaned.milliseconds
-                    trace.cleanupCold = cleaned.wasCold
-                    trace.cleanupReason = cleaned.reason
-                } else if cleanupTier == .anthropicCloud {
-                    let cleaned = await KeyboardCloudCleanup.clean(
-                        formatted,
-                        style: record.style,
-                        preferences: preferences,
-                        isSearchOrURLField: context.isSearchOrURLField
-                    )
-                    finalText = cleaned.text
-                    trace.cleanup = cleaned.status
-                    trace.cleanupEngine = preferences.hostCloudModel.rawValue
-                    trace.cleanupMs = cleaned.milliseconds
-                    trace.cleanupReason = cleaned.reason
                 } else {
-                    let cleaned = await KeyboardFoundationCleanup.clean(
-                        formatted,
-                        style: record.style,
-                        preferences: preferences,
-                        isSearchOrURLField: context.isSearchOrURLField
-                    )
+                    let cleaned: KeyboardFoundationCleanup.Outcome
+                    if cleanupTier == .foundationModels {
+                        cleaned = await KeyboardFoundationCleanup.clean(
+                            formatted,
+                            style: record.style,
+                            preferences: preferences,
+                            isSearchOrURLField: context.isSearchOrURLField
+                        )
+                        trace.cleanupEngine = "apple-fm"
+                    } else if cleanupTier != .localTagger,
+                              let cloud = await KeyboardCloudCleanup.clean(
+                                formatted,
+                                style: record.style,
+                                preferences: preferences,
+                                isSearchOrURLField: context.isSearchOrURLField
+                              ) {
+                        cleaned = cloud
+                        trace.cleanupEngine = preferences.hostCloudModel.rawValue
+                    } else {
+                        cleaned = await KeyboardTaggerCleanup.clean(
+                            formatted,
+                            style: record.style,
+                            preferences: preferences,
+                            isSearchOrURLField: context.isSearchOrURLField,
+                            typingState: context.typingState
+                        )
+                        trace.cleanupEngine = "fast-local"
+                    }
                     finalText = cleaned.text
                     trace.cleanup = cleaned.status
-                    trace.cleanupEngine = "apple-fm"
                     trace.cleanupMs = cleaned.milliseconds
                     trace.cleanupCold = cleaned.wasCold
                     trace.cleanupReason = cleaned.reason
@@ -1742,14 +1737,13 @@ enum KeyboardFoundationCleanup {
     }
 }
 
-/// Opt-in text-only BYOK Cloud AI cleanup directly inside the keyboard extension.
+/// Text-only BYOK cleanup directly inside the keyboard extension.
 ///
 /// Reads the selected provider's API key from Afterword's shared Keychain access group
 /// (`$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID)`, never App Group files or UserDefaults),
 /// enforces `DictationCleanupSkipPolicy`, races HTTPS cleanup against a strict 2.0 s deadline,
-/// validates output with `DictationCleanupGuard`, restores personal dictionary spellings and
-/// style constraints, and falls back deterministically to the formatter's text on offline,
-/// timeout, refusal, missing key, or guard rejection. Zero bundled weights in-process.
+/// validates output and restores spelling and style. Only Automatic can return nil, asking
+/// the caller to run Fast Local when the key or network is unavailable.
 enum KeyboardCloudCleanup {
     private static let keychainService = "com.kmedved.afterword.dictation"
     private static let deadline: Duration = .milliseconds(2_000)
@@ -1760,7 +1754,7 @@ enum KeyboardCloudCleanup {
         style: DictationStyle,
         preferences: KeyboardPreferences,
         isSearchOrURLField: Bool
-    ) async -> KeyboardFoundationCleanup.Outcome {
+    ) async -> KeyboardFoundationCleanup.Outcome? {
         if DictationCleanupSkipPolicy.shouldSkipLLM(
             text: formatted,
             style: style,
@@ -1775,6 +1769,7 @@ enum KeyboardCloudCleanup {
 
         let model = preferences.hostCloudModel
         guard let apiKey = loadAPIKey(for: model.provider) else {
+            if preferences.hostCleanupTier == .automatic { return nil }
             return KeyboardFoundationCleanup.Outcome(
                 text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: "missing_key_\(model.provider.rawValue)"
             )
@@ -1810,6 +1805,8 @@ enum KeyboardCloudCleanup {
                 wasCold: nil
             )
         case .value(.failure(let error)):
+            if preferences.hostCleanupTier == .automatic, !Task.isCancelled,
+               AutomaticCleanupStage.isUnavailable(error) { return nil }
             let reason: String
             if let cloudErr = error as? AnthropicCleanupError {
                 switch cloudErr {

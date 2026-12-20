@@ -170,9 +170,14 @@ opt-in, blocked for secure fields and deny-listed apps.
 
 ### Phase 4 — cleanup and Edit Mode
 
-Fill the cleanup slot (Foundation Models, then MLX, then opt-in text-only cloud) and Select-to-Rewrite
-Edit Mode. Cleanup stays off by default for prompt targets, and Select-to-Rewrite Edit Mode is **off
-by default** (`editModeEnabled = false`, opt-in in Settings → Dictation) and blocked in terminals so
+New profiles use Automatic. In chat, mail and notes apps, a saved Google key enables
+Gemini 3.5 Flash-Lite with minimal thinking. Only the dictation text goes to cleanup by
+default. Surrounding text stays off. Offline or without the key, Automatic uses Apple
+Foundation Models when available and otherwise keeps the local formatter's text. Coding
+tools, terminals, browsers and remote viewers use local rules. Saved choices take precedence.
+
+Select-to-Rewrite Edit Mode is **off by default** (`editModeEnabled = false`, opt-in in
+Settings → Dictation) and blocked in terminals so
 selecting text and speaking replaces it literally unless explicitly opted in. After an applied LLM
 cleanup (outside Edit Mode and `.verbatim`), Personal Dictionary terms, synced project symbols, and
 `SoundAlikeSpelling` are re-applied so the model cannot undo exact spellings.
