@@ -15,16 +15,10 @@ public enum KeyboardLivePreviewSetting {
         CohereNanoKeyboardPolicy.isEligible(physicalMemory: physicalMemory)
     }
 
-    public static var isEnabled: Bool {
-        get {
-            guard let defaults = KeyboardKitStorage.defaults,
-                  defaults.object(forKey: key) != nil else {
-                return defaultValue()
-            }
-            return defaults.bool(forKey: key)
-        }
-        set { KeyboardKitStorage.defaults?.set(newValue, forKey: key) }
-    }
+    /// Automatic (CBT-86): always wanted. Whether a dictation shows it is decided each time by
+    /// `KeyboardLivePreviewPolicy` (Apple Speech's model installed, and 96 MB free to start; it
+    /// stops below 64 MB), so it runs whenever memory allows. The stored switch is no longer read.
+    public static var isEnabled: Bool { true }
 }
 
 /// When the recording panel may show the words as they're said. Only Apple Speech's model, and

@@ -28,8 +28,8 @@ public struct AudioRouteDiagnostics: Equatable, Sendable {
     public var btHighQualitySupported: Bool?
     /// iOS 26+ `AVAudioSessionPortExtensionBluetoothMicrophone.highQualityRecording.isEnabled`.
     public var btHighQualityEnabled: Bool?
-    /// Whether Whisper Mode (or HQ BT recording toggle) was active for this route.
-    public var whisperMode: Bool?
+    /// Whether the iPhone recorder requested high-quality Bluetooth input.
+    public var btHighQualityRequested: Bool?
     /// Whether Mac Bluetooth built-in-mic override was active (`nil` on iOS).
     public var preferBuiltInWithBluetooth: Bool?
 
@@ -44,7 +44,7 @@ public struct AudioRouteDiagnostics: Equatable, Sendable {
         ioBufferMs: Double? = nil,
         btHighQualitySupported: Bool? = nil,
         btHighQualityEnabled: Bool? = nil,
-        whisperMode: Bool? = nil,
+        btHighQualityRequested: Bool? = nil,
         preferBuiltInWithBluetooth: Bool? = nil
     ) {
         self.surface = Self.sanitize(surface) ?? "unknown"
@@ -57,7 +57,7 @@ public struct AudioRouteDiagnostics: Equatable, Sendable {
         self.ioBufferMs = ioBufferMs
         self.btHighQualitySupported = btHighQualitySupported
         self.btHighQualityEnabled = btHighQualityEnabled
-        self.whisperMode = whisperMode
+        self.btHighQualityRequested = btHighQualityRequested
         self.preferBuiltInWithBluetooth = preferBuiltInWithBluetooth
     }
 
@@ -89,8 +89,8 @@ public struct AudioRouteDiagnostics: Equatable, Sendable {
         if let hqEnabled = btHighQualityEnabled {
             parts.append("btHQEnabled=\(hqEnabled)")
         }
-        if let whisperMode {
-            parts.append("whisperMode=\(whisperMode)")
+        if let btHighQualityRequested {
+            parts.append("btHighQualityRequested=\(btHighQualityRequested)")
         }
         if let preferBuiltInWithBluetooth {
             parts.append("preferBuiltInBT=\(preferBuiltInWithBluetooth)")

@@ -163,6 +163,7 @@ final class KeyboardViewController: UIInputViewController {
         isShown = true
         inKeyboardUnavailable = false
         KeyboardCohereNano.shared.keyboardWillShow()
+        if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: true) }
         reportFullAccess(force: true)
         reloadPreferences()
         // Opt-in diagnostics past their 7 days are deleted, whether or not they're still on.
@@ -187,10 +188,8 @@ final class KeyboardViewController: UIInputViewController {
     /// With Parakeet or Cohere Nano able to take dictations here, the keyboard is ready at once
     /// and the check (up to 12 s when Apple Speech's model isn't installed) runs in the
     /// background, never holding a Dictate tap.
-    /// True when preferences allow in-keyboard WebKit capture (Automatic mode with Whisper Mode off;
-    /// Whisper Mode always routes through the host Warm Session for iOS 26+ HQ Bluetooth capture).
     private var allowsInKeyboardCapture: Bool {
-        preferences.captureMode == .automatic && !preferences.whisperMode
+        preferences.captureMode == .automatic
     }
 
     private func checkSpeechAssets(then action: (() -> Void)? = nil) {
@@ -256,6 +255,7 @@ final class KeyboardViewController: UIInputViewController {
             guard let self, self.isShown else { return }
             self.syncGlobeKey()
             self.reprobeCaptureIfBlocked()
+            self.prepareCaptureIfUseful()
         }
         #if AFTERWORD_BENCH
         KeyboardBench.runIfRequested { [weak self] marker in self?.textDocumentProxy.insertText(marker) }
@@ -310,6 +310,7 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardParakeet.shared.cancelQueuedLoad()
         KeyboardCohereNano.shared.cancelQueuedLoad()
         KeyboardCohereNano.shared.keyboardWillHide()
+        if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: false) }
         host?.keyboardWillDisappear()
         #if AFTERWORD_OWNER_BUILD
         KeyboardTrainingCapture.shared?.keyboardWillDisappear()
@@ -411,8 +412,6 @@ final class KeyboardViewController: UIInputViewController {
     /// when that's safe, or is offered as Paste dictation, even if this controller is gone by
     /// then. The strip's Retry calls it too.
     private func retryPendingRecording(checks: Int = 0) {
-        // Keep recovery of an earlier in-keyboard recording independent of Whisper Mode so enabling
-        // Whisper Mode never strands an already-captured WAV until its 24 h expiry.
         guard #available(iOS 26.0, *), isShown, hasFullAccess, localDictation?.isActive != true,
               preferences.captureMode == .automatic, let bridge, bridge.pendingRecording != nil else {
             savedRetryScheduled = false
@@ -435,7 +434,8 @@ final class KeyboardViewController: UIInputViewController {
         }
         savedRetryScheduled = false
         // The store holds the bridge for the whole retry; this controller only hears about it.
-        KeyboardPendingRecordings.retry(bridge: bridge, preferences: preferences, typingState: typingModelState) { [weak self] _ in
+        KeyboardPendingRecordings.retry(bridge: bridge, preferences: preferences, typingState: typingModelState) { [weak self] notice in
+            if let notice { self?.showFallbackNotice(notice) }
             self?.syncDictation()
         }
         syncDictation()
@@ -480,7 +480,7 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - Wiring
 
     private func configureModel() {
-        model.onDictateKeyPress = { [weak self] _ in self?.dictateKeyPressed() }
+        model.onDictateKeyPress = { [weak self] at in self?.dictateKeyPressed(at: at) }
         model.onDictateKeyAbandon = { [weak self] in
             guard let self else { return }
             if self.dictateAwaitsAssetCheck {
@@ -536,8 +536,7 @@ final class KeyboardViewController: UIInputViewController {
                     let after = self.preferences
                     if self.isShown, before.warmEngine != after.warmEngine
                         || before.parakeetVariant != after.parakeetVariant
-                        || before.captureMode != after.captureMode
-                        || before.whisperMode != after.whisperMode {
+                        || before.captureMode != after.captureMode {
                         KeyboardDiagnostics.log.info("engine: settings changed to \(after.warmEngine.rawValue)")
                         self.checkSpeechAssets()
                         self.warmUpEngine()
@@ -548,7 +547,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func reloadPreferences() {
-        preferences = KeyboardKitPreferences.current
+        // While Mic Calibration runs a round, use the same capture and cleanup for both microphones (CBT-75).
+        preferences = MicCalibration.effective(KeyboardKitPreferences.current, session: MicCalibrationSession.current())
     }
 
     private func makeLocalDictation() -> KeyboardLocalDictation {
@@ -735,11 +735,23 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - Dictate key
 
     /// Touch-down: in-keyboard capture opens the microphone now so the first words aren't lost.
-    private func dictateKeyPressed() {
+    /// `at`: the touch's own time (wall clock), where the start's timeline begins.
+    private func dictateKeyPressed(at: TimeInterval) {
         guard model.route == .inKeyboard, warmJobID == nil, speechAssets == .ready else { return }
+        model.fallbackNotice = nil
+        let pressedAt = ContinuousClock.now - .milliseconds(Int((max(0, min(1, Date().timeIntervalSince1970 - at)) * 1_000).rounded()))
         // Where the keyboard's memory is tight, the typing model makes room before capture opens.
         host?.typingModelYieldsForDictation()
-        _ = makeLocalDictation().arm()
+        _ = makeLocalDictation().arm(pressedAt: pressedAt)
+    }
+
+    /// The capture page loads as the keyboard appears, after its first frame, without the
+    /// microphone (Hex #2089), wherever a Dictate tap would record here: the first press then
+    /// opens the microphone at once instead of waiting for the page to load (CBT-78).
+    private func prepareCaptureIfUseful() {
+        guard supportsInKeyboardCapture, hasFullAccess, allowsInKeyboardCapture, !inKeyboardBlocked,
+              !model.isWarmAvailable, localDictation?.isActive != true else { return }
+        makeLocalDictation().prepareCapture()
     }
 
     /// With Lockdown Mode's verdict kept, the microphone never arms here, so the capture page
@@ -748,7 +760,7 @@ final class KeyboardViewController: UIInputViewController {
     private func reprobeCaptureIfBlocked() {
         guard captureBlockedHere, hasFullAccess, allowsInKeyboardCapture, supportsInKeyboardCapture,
               localDictation?.isVisible != true else { return }
-        makeLocalDictation().probeCaptureAvailability()
+        makeLocalDictation().prepareCapture()
     }
 
     /// A tap: the route table in `KeyboardDictationRoute` decides.
@@ -779,8 +791,7 @@ final class KeyboardViewController: UIInputViewController {
             supportsInKeyboardCapture: supportsInKeyboardCapture,
             inKeyboardUnavailable: inKeyboardBlocked,
             isWarmSessionAvailable: model.isWarmAvailable,
-            memory: .allowed,
-            whisperMode: preferences.whisperMode
+            memory: .allowed
         ) == .inKeyboard
         if recordsHere { host?.typingModelYieldsForDictation() }
         let memory: KeyboardMemoryGuard.Decision
@@ -796,8 +807,7 @@ final class KeyboardViewController: UIInputViewController {
             supportsInKeyboardCapture: supportsInKeyboardCapture,
             inKeyboardUnavailable: inKeyboardBlocked,
             isWarmSessionAvailable: model.isWarmAvailable,
-            memory: memory,
-            whisperMode: preferences.whisperMode
+            memory: memory
         )
         if route != .inKeyboard { localDictation?.discard() }
         let typing = typingModelState
@@ -805,7 +815,6 @@ final class KeyboardViewController: UIInputViewController {
             ("route", "\(route)"),
             ("access", "\(hasFullAccess)"),
             ("mode", preferences.captureMode.rawValue),
-            ("whisperMode", "\(preferences.whisperMode)"),
             ("engine", preferences.warmEngine.rawValue),
             ("unavailable", "\(inKeyboardUnavailable)"),
             ("lockdown", "\(captureBlockedHere)"),

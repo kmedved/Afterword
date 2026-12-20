@@ -15,9 +15,6 @@ struct MacDictationRecognitionContext: Sendable, Equatable {
     var contextualStrings: [String]
     var boostingTerms: [String] = []
     var vocabularyBoostingEnabled: Bool = false
-    /// When `true` (opt-in Whisper Mode), bypasses `-44.4 dBFS` (`LiveTranscriptionSession`) and
-    /// `-52 dBFS` (`DictationPhraseSegmenter`) energy gates and decodes the whole utterance on release.
-    var whisperMode: Bool = false
 }
 
 struct MacDictationTranscription: Sendable, Equatable {
@@ -31,9 +28,8 @@ struct MacDictationTranscription: Sendable, Equatable {
     var finishMs: Int
 }
 
-/// One dictation's recognition, fed while the user speaks. Parakeet decodes phrase by phrase in
-/// the background (cut at pauses) and decodes only the open tail on `finish()`; Apple Speech
-/// streams buffers into `SpeechAnalyzer` as they arrive. Both publish `partials`.
+/// One dictation's recognition, fed while the user speaks. The on-device models keep
+/// preview audio separate from the complete windows used to produce the inserted text.
 protocol MacDictationRecognitionSession: MacDictationSampleSink {
     /// Live partial text, if the engine produces it.
     var partials: AsyncStream<String>? { get }
@@ -222,7 +218,7 @@ actor MacDictationTranscriber {
                 throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
             }
             // The session holds `variant` until it finishes or is cancelled, so Settings can't
-            // remove it between phrase decodes (no new hold while a removal is fenced).
+            // remove it between windows (no new hold while a removal is fenced).
             ledger.liftFenceIfSettled(variant, isInstalled: { parakeetStore.isInstalledForDictation(variant: variant) })
             guard ledger.hold(variant) else {
                 throw TranscriberError.modelBeingRemoved(variant)
@@ -235,7 +231,7 @@ actor MacDictationTranscriber {
                     throw TranscriberError.modelNotInstalled(variant)
                 }
                 // Not loaded yet (first press, or after a switch): load in the background; the
-                // first phrase decode waits for it.
+                // first window decode waits for it.
                 _ = parakeetLoadTask(for: variant)
                 Task { try? await self.warmUp(engine: .parakeet, parakeetVariant: variant, locale: locale) }
             }
@@ -267,21 +263,34 @@ actor MacDictationTranscriber {
                     throw Self.mapError(error)
                 }
             }
-            if context.whisperMode {
-                let whisperConfig = WhisperUtteranceDecoder.Configuration(
-                    maxWindowSamples: 15 * CohereLoopGuard.sampleRate,
-                    overlapSamples: 2 * CohereLoopGuard.sampleRate,
-                    minimumClipSamples: ParakeetModelStore.dictationMinimumSamples
-                )
-                return MacWholeUtteranceDictationSession(
-                    engineID: ParakeetModelCatalog.engineID,
-                    variant: variant,
-                    configuration: whisperConfig,
-                    onEnd: { ledger.release(variant) },
-                    decode: parakeetDecode
-                )
-            }
-            return MacParakeetDictationSession(variant: variant, onEnd: { ledger.release(variant) }, decode: parakeetDecode)
+            var configuration = WhisperUtteranceDecoder.Configuration.parakeet
+            configuration.minimumClipSamples = ParakeetModelStore.dictationMinimumSamples
+            return MacWholeUtteranceDictationSession(
+                engineID: ParakeetModelCatalog.engineID,
+                variant: variant,
+                configuration: configuration,
+                previewConfiguration: .init(partialCadenceSeconds: 0.8, maxSegmentSeconds: 15, emitTimingsOnFinalCommit: false),
+                previewDecode: { samples, includeTiming in
+                    guard samples.count >= ParakeetModelStore.dictationMinimumSamples else {
+                        return LiveTranscriptionDecodeResult(text: "")
+                    }
+                    return try await gate.tryRunIfIdle {
+                        let output = try await store.transcribeDictationSamplesWithTimings(
+                            samples, locale: locale, variant: variant, compute: compute
+                        )
+                        let words = includeTiming ? output.tokenTimings.map {
+                            TimedTextPiece(
+                                startMs: Int(($0.startTime * 1_000).rounded()),
+                                endMs: Int(($0.endTime * 1_000).rounded()),
+                                text: $0.token
+                            )
+                        } : []
+                        return LiveTranscriptionDecodeResult(text: output.text, words: words)
+                    } ?? LiveTranscriptionDecodeResult(text: "")
+                },
+                onEnd: { ledger.release(variant) },
+                decode: parakeetDecode
+            )
         case .cohere2B, .cohereNano:
             let variant = activeEngine.cohereVariantID ?? CohereModelCatalog.cohereNanoID
             let locale = context.locale
@@ -318,43 +327,26 @@ actor MacDictationTranscriber {
                     }
                 }
             }
-            if context.whisperMode {
-                return MacWholeUtteranceDictationSession(
-                    engineID: CohereModelCatalog.engineID,
-                    variant: variant,
-                    configuration: .cohere,
-                    onEnd: { ledger.release(variant) }
-                ) { samples in
-                    do {
-                        return try await gate.run {
-                            let out = try await store.transcribeDictationWindow(
-                                samples: samples,
-                                locale: locale,
-                                variant: variant,
-                                includeTiming: false
-                            )
-                            return out.text
-                        }
-                    } catch {
-                        throw Self.mapError(error)
-                    }
-                }
-            }
-            let liveConfig = activeEngine.cohereLiveDictationConfiguration ?? .cohereNanoDictation
-            return MacLiveCohereDictationSession(
+            return MacWholeUtteranceDictationSession(
+                engineID: CohereModelCatalog.engineID,
                 variant: variant,
-                configuration: liveConfig,
-                onEnd: { ledger.release(variant) }
-            ) { samples, includeTiming in
-                do {
-                    return try await gate.run {
+                configuration: .cohere,
+                previewConfiguration: activeEngine.cohereLiveDictationConfiguration ?? .cohereNanoDictation,
+                previewDecode: { samples, includeTiming in
+                    try await gate.tryRunIfIdle {
                         let out = try await store.transcribeDictationWindow(
-                            samples: samples,
-                            locale: locale,
-                            variant: variant,
-                            includeTiming: includeTiming
+                            samples: samples, locale: locale, variant: variant, includeTiming: includeTiming
                         )
                         return LiveTranscriptionDecodeResult(text: out.text, words: out.words)
+                    } ?? LiveTranscriptionDecodeResult(text: "")
+                },
+                onEnd: { ledger.release(variant) }
+            ) { samples in
+                do {
+                    return try await gate.run {
+                        try await store.transcribeDictationWindow(
+                            samples: samples, locale: locale, variant: variant, includeTiming: false
+                        ).text
                     }
                 } catch {
                     throw Self.mapError(error)
@@ -693,30 +685,26 @@ private actor MacDictationDecodeGate {
         } else {
             busy = true
         }
-        defer {
-            if waiters.isEmpty {
-                busy = false
-            } else {
-                waiters.removeFirst().resume()
-            }
-        }
+        defer { release() }
         try Task.checkCancellation()
         return try await operation()
     }
 
-    /// Runs `operation` only if the gate is currently idle (used for coalesced GPU clock wakes
-    /// so they never queue ahead of or behind active decodes).
-    func tryRunIfIdle(_ operation: @Sendable () async -> Void) async {
-        guard !busy else { return }
+    /// HUD previews and GPU wakes are expendable. They never enter the final-decode queue.
+    @discardableResult
+    func tryRunIfIdle<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T? {
+        guard !busy, !Task.isCancelled else { return nil }
         busy = true
-        defer {
-            if waiters.isEmpty {
-                busy = false
-            } else {
-                waiters.removeFirst().resume()
-            }
+        defer { release() }
+        return try await operation()
+    }
+
+    private func release() {
+        if waiters.isEmpty {
+            busy = false
+        } else {
+            waiters.removeFirst().resume()
         }
-        await operation()
     }
 }
 
@@ -778,341 +766,6 @@ final class MacDictationModelLedger: Sendable {
         lock.withLock { state in
             if state.fences[variant] == fencedAt { state.fences[variant] = nil }
         }
-    }
-}
-
-// MARK: - Parakeet phrase decoding
-
-/// Parakeet session with phrase decoding. FluidAudio pads every clip to its 15 s window (one
-/// encoder pass is a fixed floor) and splits longer clips into several windows, so decoding the
-/// whole utterance on release would cost more the longer the user spoke. Instead the utterance is
-/// cut into phrases at pauses while the user speaks, each closed phrase is decoded in the
-/// background, and `finish()` decodes only the open tail: release-time work is at most one
-/// window regardless of length.
-final class MacParakeetDictationSession: MacDictationRecognitionSession, @unchecked Sendable {
-    typealias Decode = @Sendable ([Float]) async throws -> String
-
-    /// Bench/diagnostics numbers for one session (no text).
-    struct Stats: Sendable, Equatable {
-        /// Phrases closed while speaking (decoded in the background).
-        var closedPhrases = 0
-        /// Background phrase decode times.
-        var phraseDecodeMs: [Int] = []
-        /// The open tail decoded in `finish()` (nil when it had no speech).
-        var tailDecodeMs: Int?
-        var tailSamples = 0
-        /// Time `finish()` spent waiting for background phrases before its own tail decode.
-        var backlogWaitMs = 0
-    }
-
-    private struct Job: Sendable {
-        var samples: [Float]
-        var isTail: Bool
-    }
-
-    private struct State {
-        var segmenter = DictationPhraseSegmenter()
-        var closed = false
-    }
-
-    /// Shared with the worker task (which must not retain the session).
-    private final class Shared: @unchecked Sendable {
-        private let lock = OSAllocatedUnfairLock(uncheckedState: (cancelled: false, ended: false, stats: Stats(), finishStarted: ContinuousClock.Instant?.none))
-        private let onEnd: (@Sendable () -> Void)?
-        init(onEnd: (@Sendable () -> Void)?) { self.onEnd = onEnd }
-        var isCancelled: Bool { lock.withLockUnchecked { $0.cancelled } }
-        func cancel() { lock.withLockUnchecked { $0.cancelled = true } }
-        var stats: Stats { lock.withLockUnchecked { $0.stats } }
-        func update(_ body: (inout Stats) -> Void) { lock.withLockUnchecked { body(&$0.stats) } }
-        func markFinishStarted() { lock.withLockUnchecked { $0.finishStarted = .now } }
-        var finishStarted: ContinuousClock.Instant? { lock.withLockUnchecked { $0.finishStarted } }
-        /// Ends the session's model hold (once).
-        func end() {
-            let first = lock.withLockUnchecked { state -> Bool in
-                defer { state.ended = true }
-                return !state.ended
-            }
-            if first { onEnd?() }
-        }
-    }
-
-    private struct Outcome: Sendable {
-        var texts: [String]
-        var error: Error?
-    }
-
-    let partials: AsyncStream<String>?
-    let engineID: String
-    let variant: String
-    private let partialsContinuation: AsyncStream<String>.Continuation
-    private let jobs: AsyncStream<Job>.Continuation
-    private let worker: Task<Outcome, Never>
-    private let shared: Shared
-    private let state = OSAllocatedUnfairLock(uncheckedState: State())
-
-    /// `onEnd` runs once when the session ends: `finish()` returned (or threw), `cancel()` was
-    /// called, or the session was dropped. The transcriber's model hold uses it.
-    init(
-        engineID: String = ParakeetModelCatalog.engineID,
-        variant: String,
-        onEnd: (@Sendable () -> Void)? = nil,
-        decode: @escaping Decode
-    ) {
-        self.engineID = engineID
-        self.variant = variant
-        let (partials, partialsContinuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        self.partials = partials
-        self.partialsContinuation = partialsContinuation
-        let (jobStream, jobs) = AsyncStream<Job>.makeStream()
-        self.jobs = jobs
-        let shared = Shared(onEnd: onEnd)
-        self.shared = shared
-        worker = Task.detached(priority: .userInitiated) {
-            var texts: [String] = []
-            var failure: Error?
-            for await job in jobStream {
-                guard !shared.isCancelled, !Task.isCancelled, failure == nil else { continue }
-                if job.isTail, let finishStarted = shared.finishStarted {
-                    let waited = MacDictationTranscriber.milliseconds(ContinuousClock.now - finishStarted)
-                    shared.update { $0.backlogWaitMs = waited }
-                }
-                let start = ContinuousClock.now
-                do {
-                    let text = try await decode(job.samples)
-                    let elapsed = MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
-                    shared.update { stats in
-                        if job.isTail {
-                            stats.tailDecodeMs = elapsed
-                        } else {
-                            stats.phraseDecodeMs.append(elapsed)
-                        }
-                    }
-                    if !text.isEmpty { texts.append(text) }
-                    if !job.isTail, !shared.isCancelled {
-                        partialsContinuation.yield(texts.joined(separator: " "))
-                    }
-                } catch {
-                    failure = error
-                }
-            }
-            return Outcome(texts: texts, error: failure)
-        }
-    }
-
-    deinit {
-        // Dropped without finish/cancel: nothing will read its text.
-        shared.cancel()
-        worker.cancel()
-        jobs.finish()
-        partialsContinuation.finish()
-        shared.end()
-    }
-
-    var stats: Stats { shared.stats }
-
-    /// Audio thread: buffers the chunk and queues any phrase that just closed. Never blocks on decoding.
-    func append(_ samples: [Float]) {
-        state.withLockUnchecked { state in
-            guard !state.closed else { return }
-            for phrase in state.segmenter.append(samples) {
-                shared.update { $0.closedPhrases += 1 }
-                jobs.yield(Job(samples: phrase, isTail: false))
-            }
-        }
-    }
-
-    func finish() async throws -> MacDictationTranscription {
-        let start = ContinuousClock.now
-        shared.markFinishStarted()
-        let (tail, totalSamples, wasClosed) = state.withLockUnchecked { state -> ([Float]?, Int, Bool) in
-            guard !state.closed else { return (nil, state.segmenter.totalSamples, true) }
-            state.closed = true
-            return (state.segmenter.closeTail(), state.segmenter.totalSamples, false)
-        }
-        guard !wasClosed else {
-            throw shared.isCancelled ? CancellationError() : MacDictationTranscriber.TranscriberError.failed("Dictation already finished")
-        }
-        if let tail {
-            shared.update { $0.tailSamples = tail.count }
-            jobs.yield(Job(samples: tail, isTail: true))
-        }
-        jobs.finish()
-        let outcome = await worker.value
-        // Every decode of this session is over: release the model hold.
-        shared.end()
-        partialsContinuation.finish()
-        if tail == nil {
-            shared.update { $0.backlogWaitMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - start) }
-        }
-        if shared.isCancelled { throw CancellationError() }
-        if let error = outcome.error { throw error }
-        let text = outcome.texts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        return MacDictationTranscription(
-            rawText: text,
-            engineID: engineID,
-            model: variant,
-            audioDurationMs: Int((Double(totalSamples) / 16.0).rounded()),
-            finishMs: MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
-        )
-    }
-
-    /// Queued phrases never decode (the worker is cancelled, and a decode waiting for the shared
-    /// decoder re-checks after acquiring it). The model hold ends now: an in-flight decode is
-    /// still covered by the store's own in-flight count, and a cancelled decode never loads.
-    func cancel() {
-        shared.cancel()
-        worker.cancel()
-        state.withLockUnchecked { $0.closed = true }
-        jobs.finish()
-        partialsContinuation.finish()
-        shared.end()
-    }
-}
-
-/// Splits one dictation (16 kHz mono) into phrases while it is spoken.
-///
-/// - A phrase closes at a pause once it holds ≥ 1 s: ≥ 360 ms below the speech threshold, or
-///   ≥ 200 ms once the phrase is past 6 s. The cut falls in the middle of the pause, so both sides
-///   keep some quiet around their words.
-/// - A phrase that reaches 12 s without such a pause is cut at the quietest 100 ms of its last
-///   2 s, so no phrase (and no tail) needs more than one 15 s window.
-/// - Quiet before the first speech is trimmed to 300 ms; a tail with no speech is skipped.
-struct DictationPhraseSegmenter: Sendable {
-    struct Configuration: Sendable {
-        var minimumPhraseSamples = 16_000
-        var pauseSamples = 5_760
-        var longPhraseSamples = 96_000
-        var longPhrasePauseSamples = 3_200
-        var forceCutSamples = 192_000
-        var forceSearchSamples = 32_000
-        var leadingQuietSamples = 4_800
-        var trailingQuietSamples = 4_800
-        /// Silence appended after an open tail so the decoder sees its last word end.
-        var tailPaddingSamples = 3_200
-        var minimumClipSamples = ParakeetModelStore.dictationMinimumSamples
-    }
-
-    private static let frame = MacDictationSpeechDetector.frameSamples
-
-    let configuration: Configuration
-    private var samples: [Float] = []
-    private var segmentStart = 0
-    private var analyzedSamples = 0
-    private var frameDB: [Float] = []
-    private var detector = MacDictationSpeechDetector()
-    private var openHasSpeech = false
-    private var quietRunFrames = 0
-
-    init(configuration: Configuration = Configuration()) {
-        self.configuration = configuration
-        samples.reserveCapacity(16_000 * 30)
-        frameDB.reserveCapacity(1_500)
-    }
-
-    var totalSamples: Int { samples.count }
-
-    /// Appends a chunk and returns the phrases that closed (each ready to decode).
-    mutating func append(_ chunk: [Float]) -> [[Float]] {
-        samples.append(contentsOf: chunk)
-        var closed: [[Float]] = []
-        let frame = Self.frame
-        while analyzedSamples + frame <= samples.count {
-            let start = analyzedSamples
-            let db = samples.withUnsafeBufferPointer {
-                MacDictationSpeechDetector.decibels(of: UnsafeBufferPointer(rebasing: $0[start..<(start + frame)]))
-            }
-            let isSpeech = detector.isSpeech(dB: db)
-            frameDB.append(db)
-            analyzedSamples += frame
-            if isSpeech {
-                openHasSpeech = true
-                quietRunFrames = 0
-            } else {
-                quietRunFrames += 1
-            }
-            if let phrase = cutIfReady() {
-                closed.append(phrase)
-            }
-        }
-        return closed
-    }
-
-    /// The open tail to decode on release (padded), or nil when it holds no speech.
-    mutating func closeTail() -> [Float]? {
-        var hasSpeech = openHasSpeech
-        if !hasSpeech, samples.count > analyzedSamples {
-            let start = analyzedSamples
-            let db = samples.withUnsafeBufferPointer {
-                MacDictationSpeechDetector.decibels(of: UnsafeBufferPointer(rebasing: $0[start...]))
-            }
-            hasSpeech = db > detector.thresholdDB
-        }
-        guard hasSpeech, samples.count > segmentStart else { return nil }
-        var end = samples.count
-        let trailingQuiet = quietRunFrames * Self.frame
-        if trailingQuiet > configuration.trailingQuietSamples {
-            end = max(segmentStart, analyzedSamples - trailingQuiet + configuration.trailingQuietSamples)
-        }
-        var tail = Array(samples[segmentStart..<end])
-        tail.append(contentsOf: repeatElement(0, count: configuration.tailPaddingSamples))
-        return padded(tail)
-    }
-
-    private mutating func cutIfReady() -> [Float]? {
-        let config = configuration
-        let openLength = analyzedSamples - segmentStart
-        guard openHasSpeech else {
-            // Only quiet so far: keep just enough lead-in for a soft first syllable.
-            if openLength > config.leadingQuietSamples + Self.frame {
-                segmentStart = analyzedSamples - config.leadingQuietSamples
-            }
-            return nil
-        }
-        let quietSamples = quietRunFrames * Self.frame
-        let pauseNeeded = openLength >= config.longPhraseSamples ? config.longPhrasePauseSamples : config.pauseSamples
-        if openLength >= config.minimumPhraseSamples, quietSamples >= pauseNeeded {
-            let cut = analyzedSamples - (quietSamples / 2 / Self.frame) * Self.frame
-            return close(at: cut, remainderHasSpeech: false)
-        }
-        if openLength >= config.forceCutSamples {
-            return close(at: quietestCut(), remainderHasSpeech: true)
-        }
-        return nil
-    }
-
-    private mutating func close(at cut: Int, remainderHasSpeech: Bool) -> [Float] {
-        let phrase = Array(samples[segmentStart..<cut])
-        segmentStart = cut
-        openHasSpeech = remainderHasSpeech
-        return padded(phrase)
-    }
-
-    /// Middle of the quietest 100 ms in the open phrase's last 2 s (never inside its first second).
-    private func quietestCut() -> Int {
-        let frame = Self.frame
-        let window = 5
-        let lastFrame = analyzedSamples / frame
-        let firstFrame = max(
-            (segmentStart + configuration.minimumPhraseSamples) / frame,
-            lastFrame - configuration.forceSearchSamples / frame
-        )
-        guard lastFrame - firstFrame >= window else { return analyzedSamples }
-        var best = firstFrame
-        var bestEnergy = Float.infinity
-        for start in firstFrame...(lastFrame - window) {
-            var sum: Float = 0
-            for index in start..<(start + window) { sum += frameDB[index] }
-            if sum < bestEnergy {
-                bestEnergy = sum
-                best = start
-            }
-        }
-        return (best + window / 2) * frame
-    }
-
-    private func padded(_ clip: [Float]) -> [Float] {
-        guard clip.count < configuration.minimumClipSamples + Self.frame else { return clip }
-        return clip + [Float](repeating: 0, count: configuration.minimumClipSamples + Self.frame - clip.count)
     }
 }
 
@@ -1310,265 +963,144 @@ private final class MacDictationStreamConverter {
     }
 }
 
-// MARK: - Live Cohere 2.0 Nano dictation session (`LiveTranscriptionSession`, 15 s cap)
+// MARK: - Complete dictation audio with independent HUD previews
 
-/// Live-streaming dictation session powered by `LiveTranscriptionSession(configuration: .cohereNano)`:
-/// emits non-timestamped rolling partials every 0.3 s (inside Nano's fast 5 s / 15 s ANE shapes),
-/// commits utterances at 1.0 s silence (retaining trailing silence) or at 15.0 s nonstop speech
-/// using 2.0 s word-boundary holdback via `CohereTimingHeads`, and returns the stitched transcript
-/// on `finish()`.
-final class MacLiveCohereDictationSession: MacDictationRecognitionSession, @unchecked Sendable {
-    typealias Decode = @Sendable (_ samples: [Float], _ includeTiming: Bool) async throws -> LiveTranscriptionDecodeResult
-
-    private final class Shared: @unchecked Sendable {
-        private let lock = OSAllocatedUnfairLock(uncheckedState: (
-            cancelled: false,
-            closed: false,
-            ended: false,
-            committed: [String](),
-            partial: ""
-        ))
-        private let onEnd: (@Sendable () -> Void)?
-        init(onEnd: (@Sendable () -> Void)?) { self.onEnd = onEnd }
-
-        var isCancelled: Bool { lock.withLockUnchecked { $0.cancelled } }
-        var acceptsAudio: Bool { lock.withLockUnchecked { !$0.closed && !$0.cancelled } }
-
-        func markClosed() -> Bool {
-            lock.withLockUnchecked { state in
-                let prev = state.closed
-                state.closed = true
-                return prev
-            }
-        }
-
-        func cancel() {
-            lock.withLockUnchecked { state in
-                state.cancelled = true
-                state.closed = true
-            }
-        }
-
-        func applyEvent(_ event: LiveTranscriptionEvent) -> String? {
-            lock.withLockUnchecked { state in
-                guard !state.cancelled else { return nil }
-                switch event {
-                case .partial(let text, _):
-                    state.partial = text
-                case .final(let text, _, _, _):
-                    if !text.isEmpty { state.committed.append(text) }
-                    state.partial = ""
-                }
-                let parts = state.committed + (state.partial.isEmpty ? [] : [state.partial])
-                return LiveTranscriptionSession.joinSegments(parts)
-            }
-        }
-
-        func end() {
-            let first = lock.withLockUnchecked { state -> Bool in
-                defer { state.ended = true }
-                return !state.ended
-            }
-            if first { onEnd?() }
-        }
-    }
-
-    let partials: AsyncStream<String>?
-    let variant: String
-    private let partialsContinuation: AsyncStream<String>.Continuation
-    /// Batches captured audio into the session: a slow model decodes everything captured meanwhile as
-    /// one batch (one partial decode) instead of building a backlog of 0.1 s chunks, and the key-up
-    /// batch skips the partial.
-    private let feeder: LiveTranscriptionFeeder
-    private let session: LiveTranscriptionSession
-    private let shared: Shared
-
-    init(
-        variant: String,
-        configuration: LiveTranscriptionSession.Configuration = .cohereNanoDictation,
-        onEnd: (@Sendable () -> Void)? = nil,
-        decode: @escaping Decode
-    ) {
-        self.variant = variant
-        let (partials, partialsContinuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        self.partials = partials
-        self.partialsContinuation = partialsContinuation
-
-        let shared = Shared(onEnd: onEnd)
-        self.shared = shared
-
-        let liveSession = LiveTranscriptionSession(configuration: configuration, decoder: decode) { event in
-            if let preview = shared.applyEvent(event), !preview.isEmpty {
-                partialsContinuation.yield(preview)
-            }
-        }
-        self.session = liveSession
-
-        self.feeder = LiveTranscriptionFeeder(priority: .userInitiated, onError: .stop) { samples, emitPartial in
-            try await liveSession.append(samples: samples, emitPartial: emitPartial)
-        }
-    }
-
-    deinit {
-        shared.cancel()
-        feeder.cancel()
-        partialsContinuation.finish()
-        shared.end()
-    }
-
-    func append(_ samples: [Float]) {
-        guard !samples.isEmpty, shared.acceptsAudio else { return }
-        feeder.push(samples)
-    }
-
-    func finish() async throws -> MacDictationTranscription {
-        let start = ContinuousClock.now
-        guard !shared.markClosed() else {
-            throw shared.isCancelled ? CancellationError() : MacDictationTranscriber.TranscriberError.failed("Dictation already finished")
-        }
-        let streamError = await feeder.close()
-        let totalSamples = feeder.totalSamples
-        if shared.isCancelled {
-            partialsContinuation.finish()
-            shared.end()
-            throw CancellationError()
-        }
-        if let streamError {
-            partialsContinuation.finish()
-            shared.end()
-            throw streamError
-        }
-        do {
-            let summary = try await session.finish()
-            partialsContinuation.finish()
-            shared.end()
-            if shared.isCancelled { throw CancellationError() }
-            return MacDictationTranscription(
-                rawText: summary.fullText.trimmingCharacters(in: .whitespacesAndNewlines),
-                engineID: CohereModelCatalog.engineID,
-                model: variant,
-                audioDurationMs: Int((Double(totalSamples) / 16.0).rounded()),
-                finishMs: MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
-            )
-        } catch {
-            partialsContinuation.finish()
-            shared.end()
-            throw error
-        }
-    }
-
-    func cancel() {
-        shared.cancel()
-        feeder.cancel()
-        partialsContinuation.finish()
-        shared.end()
-    }
-}
-
-// MARK: - Whole-utterance Whisper Mode session (bypasses -44.4 dBFS / -52 dBFS energy VAD)
-
-/// Used ONLY when `MacDictationPreferences.whisperMode` is on: buffers raw 16 kHz mono Float32 PCM
-/// without gain normalization, `LocalVQE`, or mid-utterance energy gating, then decodes the full
-/// utterance on release via `WhisperUtteranceDecoder` (preserving `CohereLoopGuard.isSilent` at
-/// -60 dBFS as the digital-silence guard and fixed-overlap chunking only above the engine cap).
-final class MacWholeUtteranceDictationSession: MacDictationRecognitionSession, @unchecked Sendable {
-    typealias Decode = @Sendable ([Float]) async throws -> String
-
-    private struct State {
-        var samples: [Float] = []
+/// The live session may skip quiet frames or fall behind. Only its HUD uses those results.
+/// A separate, ordered worker decodes complete windows as they fill. At key-up we discard
+/// pending previews and enqueue just the last incomplete window, including its overlap.
+final class MacWholeUtteranceDictationSession: MacDictationRecognitionSession, Sendable {
+    private struct State: Sendable {
+        var windows: WhisperUtteranceDecoder.WindowBuffer
         var closed = false
         var cancelled = false
         var ended = false
     }
 
-    let partials: AsyncStream<String>? = nil
-    let engineID: String
-    let variant: String
-    private let configuration: WhisperUtteranceDecoder.Configuration
-    private let onEnd: (@Sendable () -> Void)?
-    private let decode: Decode
-    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+    let partials: AsyncStream<String>?
+    private let partialsContinuation: AsyncStream<String>.Continuation
+    private let preview: LiveTranscriptionFeeder
+    private let jobs: AsyncStream<[Float]>.Continuation
+    private let worker: Task<String, Error>
+    private let engineID: String
+    private let variant: String
+    private let onEnd: @Sendable () -> Void
+    private let state: OSAllocatedUnfairLock<State>
     private static let maxSamples = Int(MacDictationPreferences.maxUtteranceSeconds * 16_000)
 
     init(
         engineID: String,
         variant: String,
         configuration: WhisperUtteranceDecoder.Configuration,
-        onEnd: (@Sendable () -> Void)? = nil,
-        decode: @escaping Decode
+        previewConfiguration: LiveTranscriptionSession.Configuration,
+        previewDecode: @escaping LiveTranscriptionSession.Decoder,
+        onEnd: @escaping @Sendable () -> Void,
+        decode: @escaping WhisperUtteranceDecoder.WindowDecoder
     ) {
         self.engineID = engineID
         self.variant = variant
-        self.configuration = configuration
         self.onEnd = onEnd
-        self.decode = decode
+        state = OSAllocatedUnfairLock(initialState: State(windows: .init(configuration: configuration)))
+
+        let (partials, updates) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.partials = partials
+        partialsContinuation = updates
+        let committed = OSAllocatedUnfairLock(initialState: [String]())
+        let live = LiveTranscriptionSession(configuration: previewConfiguration, decoder: previewDecode) { event in
+            let parts = committed.withLock { segments in
+                switch event {
+                case .partial(let text, _):
+                    return text.isEmpty ? segments : segments + [text]
+                case .final(let text, _, _, _):
+                    if !text.isEmpty { segments.append(text) }
+                    return segments
+                }
+            }
+            if !parts.isEmpty { updates.yield(LiveTranscriptionSession.joinSegments(parts)) }
+        }
+        preview = LiveTranscriptionFeeder(priority: .userInitiated, onError: .stop) { samples, emitPartial in
+            try await live.append(samples: samples, emitPartial: emitPartial)
+        }
+
+        let (stream, jobs) = AsyncStream<[Float]>.makeStream()
+        self.jobs = jobs
+        worker = Task.detached(priority: .userInitiated) {
+            var chunks = [String]()
+            for await window in stream {
+                try Task.checkCancellation()
+                let text = try await WhisperUtteranceDecoder.decode(
+                    samples: window, configuration: configuration, decode: decode
+                )
+                if !text.isEmpty { chunks.append(text) }
+            }
+            try Task.checkCancellation()
+            return WhisperUtteranceDecoder.stitchOverlappingChunks(chunks, maxOverlapWords: configuration.maxOverlapWords)
+        }
     }
 
-    deinit {
-        endHoldOnce()
-    }
+    deinit { cancel() }
 
     func append(_ samples: [Float]) {
         guard !samples.isEmpty else { return }
-        state.withLockUnchecked { state in
-            guard !state.closed, !state.cancelled else { return }
-            let remaining = Self.maxSamples - state.samples.count
+        state.withLock { state in
+            guard !state.closed else { return }
+            let remaining = Self.maxSamples - state.windows.totalSamples
             guard remaining > 0 else { return }
-            state.samples.append(contentsOf: samples.prefix(remaining))
+            for window in state.windows.append(samples.prefix(remaining)) {
+                jobs.yield(window)
+            }
+            preview.push(samples)
         }
     }
 
     func finish() async throws -> MacDictationTranscription {
         let start = ContinuousClock.now
-        let snapshot: (samples: [Float], wasClosed: Bool, wasCancelled: Bool) = state.withLockUnchecked { state in
-            let out = (state.samples, state.closed, state.cancelled)
+        let count = try state.withLock { state in
+            if state.cancelled { throw CancellationError() }
+            guard !state.closed else {
+                throw MacDictationTranscriber.TranscriberError.failed("Dictation already finished")
+            }
             state.closed = true
-            state.samples.removeAll(keepingCapacity: false)
-            return out
-        }
-        guard !snapshot.wasClosed else {
-            endHoldOnce()
-            throw snapshot.wasCancelled
-                ? CancellationError()
-                : MacDictationTranscriber.TranscriberError.failed("Dictation already finished")
+            preview.cancel()
+            partialsContinuation.finish()
+            if let tail = state.windows.takeTail() { jobs.yield(tail) }
+            jobs.finish()
+            return state.windows.totalSamples
         }
         defer { endHoldOnce() }
-        if snapshot.wasCancelled || Task.isCancelled {
-            throw CancellationError()
+        let text = try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            self.cancel()
         }
-        let text = try await WhisperUtteranceDecoder.decode(
-            samples: snapshot.samples,
-            configuration: configuration,
-            decode: decode
-        )
-        let cancelled = state.withLockUnchecked { $0.cancelled }
-        if cancelled || Task.isCancelled {
-            throw CancellationError()
-        }
+        try Task.checkCancellation()
+        if state.withLock({ $0.cancelled }) { throw CancellationError() }
         return MacDictationTranscription(
-            rawText: text.trimmingCharacters(in: .whitespacesAndNewlines),
+            rawText: text,
             engineID: engineID,
             model: variant,
-            audioDurationMs: Int((Double(snapshot.samples.count) / 16.0).rounded()),
+            audioDurationMs: Int((Double(count) / 16.0).rounded()),
             finishMs: MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
         )
     }
 
     func cancel() {
-        state.withLockUnchecked { state in
+        state.withLock { state in
             state.cancelled = true
             state.closed = true
-            state.samples.removeAll(keepingCapacity: false)
         }
+        preview.cancel()
+        partialsContinuation.finish()
+        worker.cancel()
+        jobs.finish()
         endHoldOnce()
     }
 
     private func endHoldOnce() {
-        let first = state.withLockUnchecked { state -> Bool in
+        let first = state.withLock { state -> Bool in
             defer { state.ended = true }
             return !state.ended
         }
-        if first { onEnd?() }
+        if first { onEnd() }
     }
 }
 #endif

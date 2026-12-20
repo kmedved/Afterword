@@ -175,9 +175,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     /// Keep the microphone engine running between dictations (instant start, but the mic indicator
     /// stays on and Bluetooth headsets stay in their hands-free profile).
     public var keepMicrophoneWarm: Bool = false
-    /// When the output is a Bluetooth device, record from the built-in microphone instead, so
-    /// AirPods don't drop to the hands-free profile.
-    public var preferBuiltInMicWithBluetooth: Bool = true
     /// Longest tail recorded after release so the last word isn't clipped (clamped 0...500). The
     /// tail is adaptive: it ends early once the input has been quiet ~120 ms.
     public var tailPaddingMs: Int = 250
@@ -191,9 +188,9 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     public var pinnedProjectPaths: [String] = []
     /// Run FluidAudio CTC vocabulary boosting on Parakeet dictation when the CTC model is installed.
     public var vocabularyBoostingEnabled: Bool = false
-    /// Cleanup tier between the deterministic formatter and insertion (default: Fast Local on-device
-    /// tagger in chat/mail/notes only, falling back gracefully to Rules Only until downloaded).
-    public var cleanupTier: DictationCleanupTier = .localTagger
+    /// Automatic uses the selected text model in allowlisted prose apps when keyed.
+    /// Without a key it uses on-device cleanup. Coding and terminal apps stay on rules.
+    public var cleanupTier: DictationCleanupTier = .automatic
     /// Cloud / local-LLM cleanup settings (API key stays in macOS Keychain, never here).
     public var cloudCleanup: DictationCloudCleanupConfig = DictationCloudCleanupConfig()
     /// User-defined reusable dictation modes.
@@ -206,11 +203,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     /// the selection. Off by default: a stray selection must never turn a dictation into an LLM
     /// rewrite unless the user opted in.
     public var editModeEnabled: Bool = false
-    /// Opt-in Whisper Mode (DEC-42 Tier 1): bypasses energy VAD gates (-44.4 dBFS / -52 dBFS) and
-    /// adaptive tail early cutoff, decodes the whole utterance on release (keeping -60 dBFS digital
-    /// silence protection), allows Bluetooth headset microphone capture, and keeps cleanup conservative.
-    /// Strictly OFF by default so normal dictation is unchanged.
-    public var whisperMode: Bool = false
 
     public init() {}
 
@@ -228,7 +220,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         case insertion
         case restoreClipboard
         case keepMicrophoneWarm
-        case preferBuiltInMicWithBluetooth
         case tailPaddingMs
         case historyEnabled
         case historyRetentionDays
@@ -243,7 +234,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         case activeCustomModeID
         case deniedCloudBundleIDs
         case editModeEnabled
-        case whisperMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -270,7 +260,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         if let v: MacInsertionMethod = choice(.insertion) { insertion = v }
         if let v: Bool = value(.restoreClipboard) { restoreClipboard = v }
         if let v: Bool = value(.keepMicrophoneWarm) { keepMicrophoneWarm = v }
-        if let v: Bool = value(.preferBuiltInMicWithBluetooth) { preferBuiltInMicWithBluetooth = v }
         if let v: Int = value(.tailPaddingMs) { tailPaddingMs = v }
         if let v: Bool = value(.historyEnabled) { historyEnabled = v }
         if let v: Int = value(.historyRetentionDays) { historyRetentionDays = v }
@@ -279,13 +268,13 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         if let v: DictationVocabulary = value(.vocabulary) { vocabulary = v }
         if let v: [String] = value(.pinnedProjectPaths) { pinnedProjectPaths = v }
         if let v: Bool = value(.vocabularyBoostingEnabled) { vocabularyBoostingEnabled = v }
-        if let v: DictationCleanupTier = choice(.cleanupTier) { cleanupTier = v }
+        // Missing means unconfigured. Never turn a malformed saved choice into cloud cleanup.
+        if container.contains(.cleanupTier) { cleanupTier = choice(.cleanupTier) ?? .localTagger }
         if let v: DictationCloudCleanupConfig = value(.cloudCleanup) { cloudCleanup = v }
         if let v: [DictationCustomMode] = value(.customModes) { customModes = v }
         if let v: UUID = value(.activeCustomModeID) { activeCustomModeID = v }
         if let v: [String] = value(.deniedCloudBundleIDs) { deniedCloudBundleIDs = v }
         if let v: Bool = value(.editModeEnabled) { editModeEnabled = v }
-        if let v: Bool = value(.whisperMode) { whisperMode = v }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -303,7 +292,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         try container.encode(insertion, forKey: .insertion)
         try container.encode(restoreClipboard, forKey: .restoreClipboard)
         try container.encode(keepMicrophoneWarm, forKey: .keepMicrophoneWarm)
-        try container.encode(preferBuiltInMicWithBluetooth, forKey: .preferBuiltInMicWithBluetooth)
         try container.encode(tailPaddingMs, forKey: .tailPaddingMs)
         try container.encode(historyEnabled, forKey: .historyEnabled)
         try container.encode(historyRetentionDays, forKey: .historyRetentionDays)
@@ -318,7 +306,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         try container.encode(activeCustomModeID, forKey: .activeCustomModeID)
         try container.encode(deniedCloudBundleIDs, forKey: .deniedCloudBundleIDs)
         try container.encode(editModeEnabled, forKey: .editModeEnabled)
-        try container.encode(whisperMode, forKey: .whisperMode)
     }
 
     public var activeCustomMode: DictationCustomMode? {
@@ -339,13 +326,22 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         activeCustomMode?.cleanupTier ?? cleanupTier
     }
 
+    /// The saved choice before applying key availability and target restrictions.
+    public func requestedCleanupTier(forBundleID bundleID: String?) -> DictationCleanupTier {
+        if let modeTier = activeCustomMode?.cleanupTier { return modeTier }
+        if perAppProfiles, let bundleID, let tier = appProfiles.overrides[bundleID]?.cleanupTier {
+            return tier
+        }
+        return cleanupTier
+    }
+
     /// Resolves the concrete cleanup tier for `bundleID` (and optional `windowTitle` for
     /// browser-hosted remote-desktop sessions):
     /// 1. Active custom mode's `cleanupTier` override wins if set.
     /// 2. Explicit user per-app override (`appProfiles.overrides[bundleID]?.cleanupTier`, when
     ///    `perAppProfiles` is on) wins next.
     /// 3. `.automatic` uses an explicit allowlist: ONLY known chat, mail, and notes/writing apps
-    ///    (`DictationAppProfiles.automaticAIAllowlist`) get AI cleanup—using opt-in BYOK Cloud AI
+    ///    (`DictationAppProfiles.automaticAIAllowlist`) get AI cleanup using BYOK Cloud AI
     ///    when `cloudCleanup.useCloudInAutomatic` is enabled and `hasConfiguredCloudKey` is true
     ///    (and the app is not on the privacy deny-list), otherwise on-device `.foundationModels`.
     ///    Remote viewers (Darko Viewer, Screen Sharing, Chrome Remote Desktop), coding tools,
@@ -360,26 +356,18 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         windowTitle: String? = nil,
         hasConfiguredCloudKey: Bool = false
     ) -> DictationCleanupTier {
-        // Whisper Mode keeps cleanup strictly conservative (deterministic rules/vocabulary only)
-        // so low-confidence whispered words are never dropped or rewritten by taggers or LLMs.
-        if whisperMode { return .rulesOnly }
-        let rawTier: DictationCleanupTier
-        var chosenForThisApp = false
-        if let modeTier = activeCustomMode?.cleanupTier {
-            rawTier = modeTier
-        } else if perAppProfiles,
-                  let bundleID,
-                  let overrideTier = appProfiles.overrides[bundleID]?.cleanupTier {
-            rawTier = overrideTier
-            chosenForThisApp = true
-        } else {
-            rawTier = cleanupTier
+        let rawTier = requestedCleanupTier(forBundleID: bundleID)
+        if let bundleID, rawTier.usesCloud || rawTier == .automatic,
+           flattensNewlines(forBundleID: bundleID) || DictationAppProfiles.builtInDefaults[bundleID]?.flattensNewlines == true {
+            return .rulesOnly
         }
         if rawTier == .localTagger {
             guard let bundleID,
                   !DictationAppProfiles.isRemoteViewer(bundleID: bundleID, windowTitle: windowTitle) else {
                 return .rulesOnly
             }
+            let chosenForThisApp = activeCustomMode?.cleanupTier == nil && perAppProfiles
+                && appProfiles.overrides[bundleID]?.cleanupTier != nil
             guard chosenForThisApp else {
                 return DictationAppProfiles.automaticAIAllowlist.contains(bundleID) ? .localTagger : .rulesOnly
             }
@@ -403,13 +391,20 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         return .foundationModels
     }
 
-    /// `tailPaddingMs` clamped to 0...500.
+    /// `tailPaddingMs` clamped to 0...500. Settings no longer offers it (CBT-86): the tail is
+    /// adaptive, ending once the input has been quiet, so only this cap is fixed.
     public var effectiveTailPaddingMs: Int { min(max(tailPaddingMs, 0), 500) }
 
-    /// Effective Bluetooth built-in-mic override: bypassed while Whisper Mode is on so close-talk
-    /// Bluetooth headset microphones (e.g. AirPods / Voicebuds) can capture whispered speech.
-    public var effectivePreferBuiltInMicWithBluetooth: Bool {
-        whisperMode ? false : preferBuiltInMicWithBluetooth
+    /// Automatic keep-warm (CBT-86): keep the microphone running between dictations only when its
+    /// cold starts are slow (median press-to-first-audio over `slowColdStartMs` across the last
+    /// few dictations) and it isn't a Bluetooth headset, which a running mic would hold in call
+    /// quality. `keepMicrophoneWarm` (benches only now) still forces it.
+    public static let slowColdStartMs = 300
+
+    public static func automaticKeepWarm(coldStartsMs: [Int], inputIsBluetooth: Bool) -> Bool {
+        guard !inputIsBluetooth, coldStartsMs.count >= 3 else { return false }
+        let sorted = coldStartsMs.sorted()
+        return sorted[sorted.count / 2] > slowColdStartMs
     }
 
     /// `historyRetentionDays` clamped to 1...365, in seconds.

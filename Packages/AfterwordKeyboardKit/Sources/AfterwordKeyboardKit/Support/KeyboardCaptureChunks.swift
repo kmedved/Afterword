@@ -5,13 +5,13 @@ import Foundation
 /// The page posts at most `maxUnackedChunks` chunks the keyboard hasn't acknowledged, so a busy
 /// keyboard never piles audio up in its own memory; the rest wait in the page's own process. At
 /// Stop they all go before "stopped", still at the keyboard's pace (`drain`). Nothing is dropped
-/// unless more than `maxPendingChunks` wait at once (about 90 s of audio the keyboard never
-/// acknowledged), and then each drop is counted and reported with "stopped" (`dropped`), so the
+/// unless the pending sample budget is full (about 90 s at 48 kHz). Each drop is
+/// counted and reported with "stopped" (`dropped`), so the
 /// keyboard marks the capture incomplete instead of reporting a clean one.
 public enum KeyboardCaptureChunkQueue {
     /// Chunks posted but not yet acknowledged.
     public static let maxUnackedChunks = 16
-    /// Chunks waiting in the page for room: 1,024 of 4,096 samples is about 87 s at 48 kHz (about
+    /// Page budget in units of 4,096 samples. The page scales it for smaller buffers (about 87 s at 48 kHz,
     /// 11 MB as base64, in the web view's own process).
     public static let maxPendingChunks = 1024
 
@@ -83,9 +83,13 @@ public enum KeyboardCaptureLossMeter {
     function makeAfterwordLossMeter(rate, bufferSize) {
       const minRun = Math.max(1, Math.round(rate * \(minimumZeroRun)));
       const bufferMs = bufferSize / rate * 1000;
+      const stallFrames = Math.ceil(rate * 0.300);
       let zeroRun = 0, heard = false, zeros = 0;
       let frames = 0, earliest = null, latest = null, previous = null, afterStop = null, lastAt = null, tailMs = 0, ended = false;
       return {
+        // A Bluetooth track can claim to be live throughout a long run of digital zeros.
+        // Never reopen for microphone startup, quiet nonzero samples or the final flush.
+        stalled() { return heard && !ended && zeroRun >= stallFrames; },
         buffer(pcm, now) {
           for (let i = 0; i < pcm.length; i++) {
             if (pcm[i] === 0) { zeroRun++; continue; }
@@ -138,7 +142,7 @@ public struct KeyboardCaptureChunkLedger: Equatable, Sendable {
     public private(set) var pageZeroSeconds: Double?
     public private(set) var pageMissingSeconds: Double?
     /// When "stopped" never comes: chunks that were all exact zeros (a live microphone never gives
-    /// 4,096 of them), between chunks with sound.
+    /// a full buffer of them), between chunks with sound.
     public private(set) var silentChunkSeconds: Double = 0
     private var heardSound = false
     private var openSilentSeconds: Double = 0

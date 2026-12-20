@@ -2,11 +2,9 @@ import Foundation
 
 /// Which cleanup tier runs between the deterministic formatter and insertion.
 ///
-/// Defaults to `.localTagger` (Fast Local on-device ~3 ms tagger in chat/mail/notes only, falling
-/// back seamlessly to `.rulesOnly` until downloaded or in coding/terminal/literal fields). On-device
-/// tiers never touch the network. `.anthropicCloud` is strictly opt-in, sends **text only** (audio
-/// NEVER leaves the device), honors the password-manager deny-list, and falls back gracefully to
-/// the on-device formatter on timeout, network error, or refusal.
+/// Automatic uses text-only cleanup with the selected provider's saved key and otherwise
+/// stays on device. Audio never goes to the cleanup provider. Explicit on-device tiers
+/// never touch the network.
 public enum DictationCleanupTier: String, Codable, CaseIterable, Sendable, Identifiable {
     case rulesOnly
     /// Hex's on-device `CleanupTaggerV3.1` (`CleanupTagger`): fillers, stutters and simple
@@ -56,7 +54,7 @@ public enum DictationCleanupTier: String, Codable, CaseIterable, Sendable, Ident
     }
 }
 
-/// Supported BYOK cloud providers for opt-in text-only dictation cleanup.
+/// Supported BYOK cloud providers for text-only dictation cleanup.
 public enum DictationCloudProvider: String, Codable, CaseIterable, Sendable, Identifiable {
     case google
     case anthropic
@@ -98,7 +96,7 @@ public enum DictationCloudProvider: String, Codable, CaseIterable, Sendable, Ide
         }
     }
 
-    /// Recommended default model when a key is saved or auto-reconciled for this provider.
+    /// Suggested model when the user elects to switch providers.
     public var defaultModel: DictationCloudModel {
         switch self {
         case .google: .gemini35FlashLite
@@ -107,14 +105,13 @@ public enum DictationCloudProvider: String, Codable, CaseIterable, Sendable, Ide
         }
     }
 
-    /// Priority order when migrating an unconfigured legacy cloud model to a provider that already
-    /// has a saved API key in Keychain.
+    /// Priority order for the Switch button. Never change a saved model on key availability alone.
     public static let preferredReconciliationOrder: [DictationCloudProvider] = [
         .google, .anthropic, .openai,
     ]
 }
 
-/// Curated BYOK cloud models for opt-in text-only dictation cleanup across Google, Anthropic,
+/// Curated BYOK cloud models for text-only dictation cleanup across Google, Anthropic,
 /// and OpenAI. Defaults to `gemini-3.5-flash-lite` (measured fastest p50/p95 and top speed/WER
 /// tradeoff across 205 synthetic pairs + 540 real physical-iPhone transcripts).
 public enum DictationCloudModel: String, Codable, CaseIterable, Sendable, Identifiable {
@@ -240,7 +237,7 @@ public struct DictationCustomMode: Codable, Equatable, Hashable, Sendable, Ident
     ]
 }
 
-/// Configuration for on-device local LLM and opt-in text-only BYOK cloud cleanup.
+/// Configuration for the local LLM and text-only BYOK cloud cleanup.
 /// API keys are NEVER stored here — they live exclusively in Keychain.
 public struct DictationCloudCleanupConfig: Codable, Equatable, Sendable {
     public var model: DictationCloudModel
@@ -250,9 +247,8 @@ public struct DictationCloudCleanupConfig: Codable, Equatable, Sendable {
     public var sendSurroundingContext: Bool
     /// Optional iCloud Keychain sync for BYOK API keys (`kSecAttrSynchronizable`). Off by default.
     public var syncKeyInICloudKeychain: Bool
-    /// Strictly opt-in: when true and `.automatic` cleanup is active with a saved API key, allowlisted
-    /// chat/mail/notes apps use BYOK Cloud AI while coding tools, terminals, and remote viewers stay on
-    /// instant `.rulesOnly`. Defaults to `false` so `.automatic` never touches the network unasked.
+    /// With a matching key, Automatic can send dictation text in chat, mail and notes apps.
+    /// Coding tools, terminals and remote viewers stay on local rules.
     public var useCloudInAutomatic: Bool
     /// Local OpenAI-compatible endpoint (e.g. MLX Server, Ollama, LM Studio). Loopback-only by default.
     public var localLLMEndpoint: String
@@ -265,7 +261,7 @@ public struct DictationCloudCleanupConfig: Codable, Equatable, Sendable {
         timeoutMs: Int = 2_500,
         sendSurroundingContext: Bool = false,
         syncKeyInICloudKeychain: Bool = false,
-        useCloudInAutomatic: Bool = false,
+        useCloudInAutomatic: Bool = true,
         localLLMEndpoint: String = "http://127.0.0.1:11434/v1/chat/completions",
         localLLMModel: String = "mlx-community/Qwen2.5-3B-Instruct-4bit",
         allowNonLoopbackLocalLLM: Bool = false
@@ -327,7 +323,12 @@ public struct DictationCloudCleanupConfig: Codable, Equatable, Sendable {
         self.timeoutMs = ((try? c.decodeIfPresent(Int.self, forKey: .timeoutMs)) ?? nil) ?? defaults.timeoutMs
         self.sendSurroundingContext = ((try? c.decodeIfPresent(Bool.self, forKey: .sendSurroundingContext)) ?? nil) ?? defaults.sendSurroundingContext
         self.syncKeyInICloudKeychain = ((try? c.decodeIfPresent(Bool.self, forKey: .syncKeyInICloudKeychain)) ?? nil) ?? defaults.syncKeyInICloudKeychain
-        self.useCloudInAutomatic = ((try? c.decodeIfPresent(Bool.self, forKey: .useCloudInAutomatic)) ?? nil) ?? defaults.useCloudInAutomatic
+        // Respect an explicit opt-out. Older non-default models predate Automatic cloud use.
+        if c.contains(.useCloudInAutomatic) {
+            self.useCloudInAutomatic = (try? c.decode(Bool.self, forKey: .useCloudInAutomatic)) ?? false
+        } else {
+            self.useCloudInAutomatic = !c.contains(.model) || rawModel == defaults.model.rawValue
+        }
         self.localLLMEndpoint = ((try? c.decodeIfPresent(String.self, forKey: .localLLMEndpoint)) ?? nil) ?? defaults.localLLMEndpoint
         self.localLLMModel = ((try? c.decodeIfPresent(String.self, forKey: .localLLMModel)) ?? nil) ?? defaults.localLLMModel
         self.allowNonLoopbackLocalLLM = ((try? c.decodeIfPresent(Bool.self, forKey: .allowNonLoopbackLocalLLM)) ?? nil) ?? defaults.allowNonLoopbackLocalLLM
@@ -1190,7 +1191,7 @@ public struct OpenAICleanupClient: Sendable {
 
 // MARK: - Unified Multi-Provider BYOK Cloud Cleanup Facade
 
-/// Dispatches opt-in text-only cleanup to Google Gemini, Anthropic Claude, or OpenAI Responses
+/// Dispatches text-only cleanup to Google Gemini, Anthropic Claude, or OpenAI Responses
 /// based on `config.model.provider`.
 public struct CloudCleanupClient: Sendable {
     public typealias DataLoader = AnthropicCleanupClient.DataLoader

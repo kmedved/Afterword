@@ -270,34 +270,10 @@ final class KeyboardTests: XCTestCase {
     }
 
     @MainActor
+    /// Live preview is automatic since CBT-86 (on whenever the keyboard has the memory): there is
+    /// no switch to set, so the tests that asked for it run as they are.
     private func setLivePreview(enabled: Bool) -> Bool {
-        let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
-        settings.activate()
-        guard settings.navigationBars["Keyboard"].waitForExistence(timeout: 5) else {
-            XCTFail("The Afterword keyboard settings did not open for live preview toggle.")
-            return false
-        }
-        let toggle = settings.switches["Live preview while dictating"].firstMatch
-        for _ in 0..<2 where !toggle.isHittable { settings.swipeDown() }
-        for _ in 0..<4 where !toggle.isHittable { settings.swipeUp() }
-        guard toggle.waitForExistence(timeout: 4) else {
-            XCTFail("The 'Live preview while dictating' switch did not appear.")
-            return false
-        }
-        let isOn = (toggle.value as? String) == "1"
-        if isOn != enabled {
-            // In SwiftUI Form on iOS, tapping the center of a Toggle row hits the text label;
-            // tap the trailing UISwitch control directly.
-            toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
-            let target = enabled ? "1" : "0"
-            let switched = NSPredicate(format: "value == %@", target)
-            let wait = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: switched, object: toggle)], timeout: 4)
-            guard wait == .completed else {
-                XCTFail("The 'Live preview while dictating' switch did not change to \(target).")
-                return false
-            }
-        }
-        return true
+        true
     }
 
     @MainActor

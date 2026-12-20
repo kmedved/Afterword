@@ -526,6 +526,20 @@ struct CaptureChunkQueueTests {
           for (let i = 0; i < 4096; i++) a[i] = (i >= zeroFrom && i < zeroTo) ? 0 : (i % 2 ? 90 : -90);
           return a;
         }
+        var stall = makeAfterwordLossMeter(24000, 1024);
+        var zeros = new Int16Array(7200);
+        stall.buffer(zeros, 0);
+        var startup = stall.stalled();
+        stall.buffer(new Int16Array(4800).fill(1), 200);
+        stall.buffer(zeros.subarray(0, 7199), 500);
+        var beforeLimit = stall.stalled();
+        stall.buffer(zeros.subarray(0, 1), 501);
+        var duringGap = stall.stalled();
+        stall.buffer(new Int16Array([1]), 502);
+        var recovered = stall.stalled();
+        stall.end(503);
+        stall.buffer(zeros, 804);
+        var afterStop = stall.stalled();
         m.buffer(buf(0, 4096), 0);        // the microphone opening: zeros before any sound
         m.buffer(buf(0, 0), 256);
         m.buffer(buf(2048, 4096), 512);   // muted mid-buffer...
@@ -568,6 +582,7 @@ struct CaptureChunkQueueTests {
         last.end(3100);
         var g = last.result();
         """)
+        #expect(context.evaluateScript("!startup && !beforeLimit && duringGap && !recovered && !afterStop").toBool())
         #expect(context.exception == nil)
         let zero = context.evaluateScript("r.zeroSeconds").toDouble()
         let missing = context.evaluateScript("r.missingSeconds").toDouble()
@@ -677,6 +692,129 @@ struct DictationProtectedTermsTests {
         #expect(plain.text == "Let's file it in because")
     }
 }
+@Suite("Automatic dictation microphone")
+struct AutomaticMicrophoneTests {
+    @Test("Start with the headset. Only repeated internal gaps allow one phone attempt, with automatic recovery")
+    func headsetHistory() throws {
+        let suite = "microphone-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let start = Date(timeIntervalSince1970: 1_000)
+        func choice(_ seconds: Double = 0, _ name: String = "A") -> KeyboardMicrophoneSetting.Choice {
+            KeyboardMicrophoneSetting.choose(headset: name, now: start.addingTimeInterval(seconds), defaults: defaults)
+        }
+        func record(_ seconds: Double, confirmed: Bool = true, interrupted: Bool = false,
+                    gap: Bool = true, noisy: Bool = false) {
+            choice(seconds).record(headsetConfirmed: confirmed, interrupted: interrupted, dropout: gap, noisy: noisy,
+                                   now: start.addingTimeInterval(seconds), defaults: defaults)
+        }
+        defaults.set(999.0, forKey: "dictation.headsetDropout.A")
+        #expect(choice().usesHeadset)
+        #expect(KeyboardMicrophoneSetting.choose(headset: nil, defaults: defaults).preference == "default")
+        record(1, confirmed: false)
+        record(2, interrupted: true)
+        record(3)
+        #expect(choice(4).usesHeadset)
+        record(5, gap: false, noisy: true)
+        #expect(choice(6).usesHeadset && choice(6).voiceProcessing)
+        #expect(!choice(306).voiceProcessing)
+        let trial = choice(6)
+        trial.didStart(defaults: defaults)
+        trial.record(headsetConfirmed: true, interrupted: false, dropout: false, noisy: true,
+                     now: start.addingTimeInterval(6), defaults: defaults)
+        #expect(!choice(7).voiceProcessing)
+        record(7)
+        #expect(choice(8).usesHeadset)
+        record(9)
+        #expect(choice(10).preferIPhone)
+        #expect(choice(10, "B").usesHeadset)
+        #expect(choice(310).usesHeadset)
+        let calibration = KeyboardMicrophoneSetting.choose(headset: "A", calibration: .airPods, now: start, defaults: defaults)
+        calibration.record(headsetConfirmed: true, interrupted: false, dropout: false, noisy: false, defaults: defaults)
+        #expect(calibration.usesHeadset)
+        #expect(choice(10).preferIPhone)
+        choice(10).didStart(defaults: defaults)
+        #expect(choice(11).usesHeadset)
+        record(12)
+        record(13, gap: false)
+        record(14)
+        #expect(choice(15).usesHeadset)
+    }
+
+    @Test("Only a recent, complete comparison of distinct microphones can favor the iPhone")
+    func calibration() throws {
+        let suite = "microphone-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func choice(_ at: Double) -> KeyboardMicrophoneSetting.Choice {
+            KeyboardMicrophoneSetting.choose(headset: "A", now: Date(timeIntervalSince1970: at), defaults: defaults)
+        }
+        let rounds = MicCalibration.rounds.enumerated().map { index, mode in
+            var round = MicCalibrationRound(mode: mode)
+            round.clips = MicCalibration.sentences.indices.map {
+                let clip = MicCalibrationClipID(run: "test", round: index, sentence: $0)
+                let result = MicCalibrationResult(clip: clip, text: "Speech", startDelayMs: mode == .airPods ? 510 : 60,
+                                                  micBySound: mode == .airPods ? "airpods" : "iphone")
+                return MicCalibrationClip(sentence: $0, text: "Speech", errors: 0, words: 10, broken: nil, result: result)
+            }
+            return round
+        }
+        var report = MicCalibrationReport(run: "test", place: .home, headset: "A", startedAt: 1, rounds: rounds)
+        #expect(report.winner == .airPods)
+        report.rounds[0].clips[0].errors = 1
+        #expect(report.winner == .airPods)
+        report.rounds[0].clips[0].errors = 3
+        report.save(defaults: defaults)
+        #expect(choice(100).usesHeadset)
+        report.finishedAt = 99
+        report.save(defaults: defaults)
+        #expect(choice(100).preferIPhone)
+        #expect(choice(400).usesHeadset)
+        report.rounds[1].clips[0].result?.micBySound = "airpods"
+        #expect(report.winner == nil)
+        report.rounds[1].clips[0].result?.micBySound = "iphone"
+        report.rounds[1].clips.removeLast()
+        #expect(report.winner == nil)
+    }
+
+    @Test("Only a 40 ms gap between sounds counts, even with long startup padding and split buffers")
+    func zeroRuns() {
+        for rate in [16_000, 24_000, 48_000] {
+            var detector = KeyboardHeadsetDropout()
+            func feed(_ value: Int16, _ count: Int) {
+                [Int16](repeating: value, count: count).withUnsafeBufferPointer {
+                    detector.observe($0, sampleRate: Double(rate))
+                }
+            }
+            feed(0, rate / 3)
+            #expect(detector.firstSignalFrame == nil)
+            feed(1, 1)
+            feed(0, rate / 15)
+            feed(1, rate / 4)
+            #expect(detector.firstSignalFrame == rate / 3)
+            #expect(!detector.detected)
+            for _ in 0..<2 {
+                feed(0, rate / 25 - 1)
+                feed(1, 1)
+                #expect(!detector.detected)
+            }
+            feed(0, rate / 50)
+            feed(0, rate / 50)
+            #expect(!detector.detected)
+            feed(1, 1)
+            #expect(detector.detected)
+            var warm = KeyboardHeadsetDropout()
+            let soft = [Float](repeating: 0.000_01, count: rate / 4)
+            soft.withUnsafeBufferPointer { warm.observe($0, sampleRate: Double(rate)) }
+            #expect(!warm.detected)
+            [Float](repeating: 0, count: rate / 25).withUnsafeBufferPointer {
+                warm.observe($0, sampleRate: Double(rate))
+            }
+            soft.withUnsafeBufferPointer { warm.observe($0, sampleRate: Double(rate)) }
+            #expect(warm.detected)
+        }
+    }
+}
 
 // MARK: - UX: Last dictation
 
@@ -695,7 +833,7 @@ struct LastDictationTelemetryTests {
         let json = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         #expect(Set(json.keys).isSubset(of: [
             "engineID", "engineLabel", "selectedEngineLabel", "fallbackReason", "stopToFieldMs",
-            "audioSeconds", "result", "retried", "droppedChunks", "microphoneName", "whisperMode", "at",
+            "audioSeconds", "result", "retried", "droppedChunks", "microphoneName", "at",
             "captureIncomplete", "zeroSeconds", "missingSeconds",
         ]))
         let permissions = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
@@ -727,8 +865,8 @@ struct LastDictationTelemetryTests {
         #expect(interrupted.summary == "Cohere Nano · 410 ms · audio incomplete")
         #expect(KeyboardLastDictation(
             engineID: "cohere-nano", engineLabel: "Cohere Nano", stopToFieldMs: 340,
-            result: .typed, microphoneName: "AirPods Pro", whisperMode: true
-        ).summary == "Cohere Nano · AirPods Pro · Whisper · 340 ms")
+            result: .typed, microphoneName: "AirPods Pro"
+        ).summary == "Cohere Nano · AirPods Pro · 340 ms")
     }
 }
 

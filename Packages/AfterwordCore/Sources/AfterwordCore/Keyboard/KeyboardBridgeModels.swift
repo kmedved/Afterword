@@ -428,6 +428,10 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public var captureMode: KeyboardCaptureMode
     public var warmDuration: WarmSessionDuration
     public var warmEngine: WarmSessionEngine
+    /// Automatic engine (CBT-86, on by default): the app sets `warmEngine` (and `parakeetVariant`)
+    /// to the best engine installed for this iPhone (`KeyboardAutomaticEngine`) and downloads the
+    /// best one on Wi-Fi. Picking an engine in Settings turns it off. Missing in older files: on.
+    public var automaticEngine: Bool
     /// The Parakeet model keyboard dictation uses (in the keyboard, or in the warm session) when
     /// `warmEngine` is `.parakeet`. The keyboard loads it only once Afterword has downloaded it.
     public var parakeetVariant: String
@@ -437,32 +441,21 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public var autoCapitalization: Bool
     public var formatting: DictationFormatter.Options
     public var vocabulary: DictationVocabulary
-    /// Optional cleanup tier for keyboard dictation. Defaults to `.localTagger` (Fast Local, ~21 ms
-    /// on 8 GB+ iPhones, zero network, falling back to Rules Only until downloaded or on <8 GB iPhones).
-    /// On iOS 26+, `.foundationModels` and `.automatic` run out-of-process Apple Foundation Models
-    /// directly in the keyboard extension (zero weights in-process) and in the warm session;
-    /// `.anthropicCloud` runs opt-in text-only BYOK cloud cleanup (`hostCloudModel`, defaulting to
-    /// `gemini-3.5-flash-lite`) directly in both the keyboard (when Full Access is enabled) and the
-    /// warm session via the shared Keychain access group, falling back deterministically to Rules
-    /// Only if offline or unkeyed. Unknown or missing values decode as `.localTagger`.
+    /// Automatic uses the selected text-only provider when keyed and falls back to Fast Local.
+    /// Missing tiers are unconfigured. Unknown saved choices stay on device.
     public var hostCleanupTier: DictationCleanupTier
-    /// Selected BYOK cloud model for keyboard & warm-session cleanup when `hostCleanupTier == .anthropicCloud`.
-    /// Unknown or missing values decode as `.gemini35FlashLite`.
+    /// Selected model for Automatic and Cloud AI in the keyboard and warm session.
     public var hostCloudModel: DictationCloudModel
     /// Settings › Keyboard › Translation: the 中 key (off by default) and how it translates.
     /// Missing in older files, it reads as the defaults (off).
     public var translation: KeyboardTranslationSettings
-    /// Opt-in Whisper Mode (DEC-42 Tier 1): routes dictation through the host Warm Session with
-    /// iOS 26+ high-quality Bluetooth headset capture, lowers silence rejection to -60 dBFS, and
-    /// prevents silent fallback to Apple Speech when Cohere Nano or Parakeet is installed.
-    /// Strictly OFF by default so normal keyboard dictation is unchanged.
-    public var whisperMode: Bool
 
     public init(
         style: DictationStyle = .clean,
         captureMode: KeyboardCaptureMode = .automatic,
         warmDuration: WarmSessionDuration = .fifteenMinutes,
         warmEngine: WarmSessionEngine = CohereNanoKeyboardPolicy.recommendedEngine(),
+        automaticEngine: Bool = true,
         parakeetVariant: String = ParakeetModelCatalog.keyboardDefault,
         autocorrect: Bool = true,
         swipeTyping: Bool = true,
@@ -470,15 +463,15 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         autoCapitalization: Bool = true,
         formatting: DictationFormatter.Options = .standard,
         vocabulary: DictationVocabulary = DictationVocabulary(),
-        hostCleanupTier: DictationCleanupTier = .localTagger,
+        hostCleanupTier: DictationCleanupTier = .automatic,
         hostCloudModel: DictationCloudModel = .gemini35FlashLite,
-        translation: KeyboardTranslationSettings = .default,
-        whisperMode: Bool = false
+        translation: KeyboardTranslationSettings = .default
     ) {
         self.style = style
         self.captureMode = captureMode
         self.warmDuration = warmDuration
         self.warmEngine = warmEngine
+        self.automaticEngine = automaticEngine
         self.parakeetVariant = parakeetVariant
         self.autocorrect = autocorrect
         self.swipeTyping = swipeTyping
@@ -489,14 +482,14 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         self.hostCleanupTier = hostCleanupTier
         self.hostCloudModel = hostCloudModel
         self.translation = translation
-        self.whisperMode = whisperMode
     }
 
     public static let `default` = KeyboardPreferences()
 
     private enum CodingKeys: String, CodingKey {
         case style, captureMode, warmDuration, warmEngine, parakeetVariant, autocorrect, swipeTyping, haptics
-        case autoCapitalization, formatting, vocabulary, hostCleanupTier, hostCloudModel, translation, whisperMode
+        case autoCapitalization, formatting, vocabulary, hostCleanupTier, hostCloudModel, translation
+        case automaticEngine
     }
 
     public init(from decoder: Decoder) throws {
@@ -509,6 +502,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         captureMode = value(.captureMode, defaults.captureMode)
         warmDuration = value(.warmDuration, defaults.warmDuration)
         warmEngine = value(.warmEngine, defaults.warmEngine)
+        automaticEngine = value(.automaticEngine, defaults.automaticEngine)
         let variant = value(.parakeetVariant, defaults.parakeetVariant)
         parakeetVariant = ParakeetModelCatalog.preset(for: variant) == nil ? defaults.parakeetVariant : variant
         autocorrect = value(.autocorrect, defaults.autocorrect)
@@ -517,11 +511,11 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         autoCapitalization = value(.autoCapitalization, defaults.autoCapitalization)
         formatting = value(.formatting, defaults.formatting)
         vocabulary = value(.vocabulary, defaults.vocabulary)
-        hostCleanupTier = value(.hostCleanupTier, defaults.hostCleanupTier)
+        hostCleanupTier = container.contains(.hostCleanupTier)
+            ? value(.hostCleanupTier, .localTagger) : defaults.hostCleanupTier
         let rawCloudModel = (try? container.decodeIfPresent(String.self, forKey: .hostCloudModel)) ?? nil
         hostCloudModel = rawCloudModel.flatMap(DictationCloudModel.init(rawValue:)) ?? defaults.hostCloudModel
         translation = value(.translation, defaults.translation)
-        whisperMode = value(.whisperMode, defaults.whisperMode)
     }
 }
 

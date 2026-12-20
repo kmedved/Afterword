@@ -334,10 +334,6 @@ struct MacDictationSettingsView: View {
                     }
                 }
             }
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("Whisper Mode", isOn: $controller.preferences.whisperMode)
-                caption("For very quiet or whispered speech (e.g. close-talk earbuds or AirPods). Bypasses speech-energy gates, records the full release tail, allows Bluetooth headset microphones, and keeps cleanup conservative.")
-            }
             Button("Compare models\u{2026}") {
                 MacSettingsNavigation.shared.requestedFrontierJob = .pushToTalk
                 MacSettingsNavigation.shared.requestedTab = .transcription
@@ -711,7 +707,7 @@ struct MacDictationSettingsView: View {
                 caption(
                     preferences.cleanupTier == .automatic
                         ? (preferences.cloudCleanup.useCloudInAutomatic
-                            ? "Uses BYOK Cloud AI (text-only) in allowlisted chat, mail, and notes apps (Messages, WhatsApp, Slack, Discord, Telegram, Mail, Notes, Pages, Obsidian), while keeping coding tools, terminals, remote viewers, and all other apps on instant Rules Only."
+                            ? "With a saved key, Automatic sends dictation text to the selected model in chat, mail and notes apps. It uses on-device cleanup offline or without a key. Coding apps, terminals, browsers and remote viewers use Rules Only."
                             : "Runs on-device Apple Foundation Models only in allowlisted chat, mail, and notes apps (Messages, WhatsApp, Slack, Discord, Telegram, Mail, Notes, Pages, Obsidian); coding tools, terminals, remote viewers, and all other apps stay on instant Rules Only.")
                         : "Runs on-device Apple Foundation Models in every non-secure app to strip fillers, resolve self-corrections, and fix context-obvious mishearings. Audio and text stay on your Mac."
                 )
@@ -780,8 +776,8 @@ struct MacDictationSettingsView: View {
                 )
                 caption(
                     preferences.cleanupTier == .anthropicCloud
-                        ? "Applies to every non-denied app. Choose Automatic with \"Use Cloud AI in Chat & Mail\" to keep Terminal, Xcode, T3 Code, and remote viewers on instant Rules Only."
-                        : "Text-only opt-in (audio never leaves your Mac). Keys stay in Keychain per provider. Password managers and secure fields are always blocked; offline or refusal falls back to on-device rules."
+                        ? "Cloud cleanup uses your selected provider in eligible apps. Choose Automatic to keep coding apps and remote viewers on Rules Only."
+                        : "Only text goes to the cleanup provider. Keys stay in Keychain. Password managers, secure fields and terminals are blocked."
                 )
             }
 
@@ -865,19 +861,6 @@ struct MacDictationSettingsView: View {
         } footer: {
             footnote("Rules Only is fastest (<10 ms). Apple Intelligence runs on-device; Cloud AI is strictly opt-in text-only.")
         }
-    }
-
-    private var tailPaddingBinding: Binding<Double> {
-        Binding(
-            get: { Double(controller.preferences.effectiveTailPaddingMs) },
-            set: { newValue in
-                let snapped = Int((newValue / 25).rounded()) * 25
-                let clamped = min(max(snapped, 0), 500)
-                if clamped != controller.preferences.tailPaddingMs {
-                    controller.preferences.tailPaddingMs = clamped
-                }
-            }
-        )
     }
 
     // MARK: - Personal Dictionary
@@ -1007,9 +990,13 @@ struct MacDictationSettingsView: View {
 
             if controller.resolvedEngineChoice.engine == .parakeet || controller.isVocabularyBoostInstalled {
                 VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Acoustic Vocabulary Boosting (Parakeet)", isOn: $controller.preferences.vocabularyBoostingEnabled)
-                        .help(ModelGuide.Helper.vocabularyBooster.useWhen)
-                        .disabled(!controller.isVocabularyBoostInstalled)
+                    LabeledContent("Acoustic Vocabulary Boosting (Parakeet)") {
+                        Text(controller.isVocabularyBoostInstalled
+                             ? (controller.resolvedEngineChoice.engine == .parakeet ? "On" : "On with Parakeet")
+                             : "Off until the model is downloaded")
+                            .foregroundStyle(.secondary)
+                    }
+                    .help(ModelGuide.Helper.vocabularyBooster.useWhen)
                     HStack(spacing: 8) {
                         Text("Booster Model")
                             .font(.callout)
@@ -1044,7 +1031,7 @@ struct MacDictationSettingsView: View {
                     if let error = controller.vocabularyBoostError {
                         warning(error)
                     }
-                    caption("Improves recognition of custom dictionary words and project symbols when using Parakeet. Skipped automatically on ordinary prose.")
+                    caption("Automatic: on whenever the model is installed. Improves recognition of custom dictionary words and project symbols when using Parakeet. Skipped automatically on ordinary prose.")
                 }
                 .padding(.vertical, 2)
             }
@@ -1220,28 +1207,22 @@ struct MacDictationSettingsView: View {
                 Toggle("Show Floating Pill (HUD)", isOn: $controller.preferences.showsHUD)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Keep Microphone Warm", isOn: $controller.preferences.keepMicrophoneWarm)
-                    caption("Starts instantly, but keeps the mic indicator on and AirPods in call quality. Off, the mic starts when you press the hotkey.")
+                    LabeledContent("Microphone Warm Between Dictations") {
+                        Text(controller.isMicrophoneKeptWarm ? "On" : "Off").foregroundStyle(.secondary)
+                    }
+                    caption(controller.coldStartSummary)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Use Built-in Mic with Bluetooth Headphones", isOn: $controller.preferences.preferBuiltInMicWithBluetooth)
-                        .disabled(preferences.whisperMode)
-                    caption(preferences.whisperMode
-                        ? "Overridden while Whisper Mode is on so Bluetooth headset microphones can capture quiet speech."
-                        : "Keeps AirPods and Bluetooth headphones in high-quality audio mode while dictating.")
+                    LabeledContent("Microphone with Bluetooth Headphones") {
+                        Text("Automatic").foregroundStyle(.secondary)
+                    }
+                    caption("Afterword prefers a USB microphone or this Mac's own microphone to keep Bluetooth headphones in high-quality playback.")
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     LabeledContent("Tail After Release") {
-                        HStack(spacing: 10) {
-                            Slider(value: tailPaddingBinding, in: 0...500, step: 25)
-                                .frame(minWidth: 160, maxWidth: 220)
-                            Text("\(preferences.effectiveTailPaddingMs) ms")
-                                .font(.callout.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .frame(width: 54, alignment: .trailing)
-                        }
+                        Text("Up to \(preferences.effectiveTailPaddingMs) ms").foregroundStyle(.secondary)
                     }
-                    caption("Brief adaptive tail after releasing the hotkey so your final word isn't clipped.")
+                    caption("Automatic: keeps listening briefly after you release the hotkey and stops as soon as you've gone quiet, so your final word isn't clipped.")
                 }
 
                 Toggle("Keep Dictation History", isOn: $controller.preferences.historyEnabled)

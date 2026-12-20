@@ -44,10 +44,10 @@ Right Option down ─► PushToTalkMachine ─► startCapture
                                            ├─ MacDictationAudioCapture.begin(sink:)   (mic → 16 kHz mono Float32, in memory)
                                            ├─ MacDictationTranscriber.beginSession()  (dedicated warm engine; sink buffers until it attaches)
                                            └─ MacTextInserter.currentTarget()          (key-down target: app, element, text around the cursor)
-   …speaking… Parakeet sessions decode closed phrases in the background (partials → HUD)
+   …speaking… Cohere and Parakeet decode complete windows as they fill. Live partials update the HUD.
 Right Option up ───► finishCapture
                       ├─ adaptive tail (0–250 ms), mic stops (engine stops unless Keep Warm)
-                      ├─ session.finish()          (Parakeet: decode only the open phrase, join)
+                      ├─ session.finish()          (decode any remaining audio, join overlapping windows)
                       ├─ DictationPipeline.process  (per-app profile → DictationFormatter → cleanup tier (Fast Local / FM / Local LLM / BYOK cloud) → newline flattening → insertionText)
                       ├─ focus re-check             (same app + same AX element as at release, not secure)
                       └─ MacTextInserter.insert     (verified AX insertion, else pasteboard → ⌘V → restore)
@@ -70,7 +70,7 @@ logged as a one-line summary (never the text).
 | Sample buffer | `.../PushToTalk/DictationSampleBuffer.swift` | In-memory accumulator, level metering, short-clip padding. |
 | Controller | `App/Mac/Dictation/MacDictationController.swift` | Orchestration, ownership lock, permissions polling, Paste Last, history/latency persistence. |
 | Microphone | `App/Mac/Dictation/MacDictationAudioCapture.swift` | Start-on-press (prepared engine); Keep Warm option; built-in mic when output is Bluetooth; DEBUG fixture source (`AFTERWORD_DICTATION_FIXTURE`). |
-| Engine | `App/Mac/Dictation/MacDictationTranscriber.swift` | Own `ParakeetModelStore`/`AsrManager` and `CohereModelStore` (never queued behind library jobs); Parakeet phrase decoding; live Metal 4 GPU (or Core ML fallback) Cohere 2B / Nano with key-down GPU clock wake; Apple Speech streaming `SpeechAnalyzer`. |
+| Engine | `App/Mac/Dictation/MacDictationTranscriber.swift` | Dedicated model stores for Parakeet and Cohere 2B / Nano. Both use complete windows for final text. Cohere uses Metal 4 with a key-down GPU wake or Core ML fallback. Apple Speech streams through `SpeechAnalyzer`. |
 | Hotkey | `App/Mac/Dictation/MacHotkeyMonitor.swift` | Active session `CGEventTap`; swallows only Space/Escape while dictating; re-enables on tap timeout. |
 | Insertion | `App/Mac/Dictation/MacTextInserter.swift` | Off-main AX with messaging timeouts; verified AX insert outside a deny list; transient/concealed pasteboard with full restore. |
 | Permissions | `App/Mac/Dictation/MacDictationPermissions.swift` | Accessibility (one prompt), Secure Event Input detection, Settings deep links. |
@@ -82,23 +82,22 @@ logged as a one-line summary (never the text).
 - **Start-on-press, not always-on.** The engine is built and `prepare()`d ahead of time and started
   on the key press; samples captured before the recognition session attaches are buffered, so the
   first word isn't lost. An always-running microphone would keep the menu-bar mic indicator on and
-  hold Bluetooth headsets in their low-quality hands-free profile. **Keep microphone warm** is an
-  option (with a ~200 ms pre-roll) for users who prefer instant start.
-- **USB microphone first (CBT-80).** When a USB microphone is connected and the system default
-  input is something else (say AirPods), push-to-talk records from the USB microphone, opened alone
-  through an input-only HAL unit (`MacDictationDeviceInput`). `AVAudioEngine` can't do this: it
-  opens the default input first, and on the Mac Studio switching it to the USB mic flipped the
-  AirPods to hands-free, took 1.7–3 s and left a format the engine couldn't start with. Whisper Mode
-  keeps the headset mic. Other apps, including T3's mic button through the shared-speech socket,
-  still use the system default.
-- **Built-in mic with Bluetooth output (default on).** Recording from AirPods drops their playback to
-  the hands-free profile and costs most of a second; when the output is Bluetooth (and no USB
-  microphone is connected), dictation records from the built-in microphone.
-- **Phrase decoding for Parakeet.** FluidAudio pads any clip up to 15 s to a full window, and longer
-  clips run several windows. Decoding closed phrases while the user is still talking bounds the work
-  after release to one window regardless of utterance length, and gives the HUD a live preview.
-- **Adaptive tail.** At release, stop immediately if the last ~100 ms are already quiet, otherwise
-  record until ~120 ms of quiet, capped at the preference (250 ms default).
+  hold Bluetooth headsets in their low-quality hands-free profile. Keeping the microphone warm is
+  automatic (CBT-86): only when its cold starts are slow (median press-to-first-audio over 300 ms
+  across the last few dictations) and it isn't a Bluetooth headset.
+- **Automatic microphone.** When the default input is a Bluetooth headset, push-to-talk prefers
+  the Mac's built-in microphone. Otherwise it keeps the dedicated USB microphone policy (CBT-80),
+  including on a Mac Studio without a built-in mic. Opening the selected input directly through
+  `MacDictationDeviceInput` avoids waking the Bluetooth call profile. Other apps keep their system
+  default.
+- **Complete dictations.** Cohere 2B and Nano decode 30-second windows and Parakeet decodes
+  15-second windows. Adjacent windows overlap by two seconds. Each full window is decoded while
+  the user speaks, leaving at most one incomplete window at release. Only the −60 dBFS peak
+  check can discard a silent window. The live speech detector drives the HUD alone. A busy
+  decoder skips preview work so final text never queues behind pending previews.
+- **Adaptive tail.** The release threshold tracks the recording's noise floor plus 8 dB, capped
+  at −30 dBFS. Stop if the last 100 ms are already quiet. Otherwise wait for about 120 ms of
+  quiet, with a default cap of 250 ms and time to drain the last microphone buffer.
 - **Accessibility is the only prompt.** The active event tap (needed to swallow Space while muting),
   synthetic ⌘V, and AX insertion all need Accessibility. macOS ties the grant to the code signature:
   the unsigned `CODE_SIGNING_ALLOWED=NO` build type-checks but can't hold it, and re-signing with a
@@ -176,9 +175,14 @@ opt-in, blocked for secure fields and deny-listed apps.
 
 ### Phase 4 — cleanup and Edit Mode
 
-Fill the cleanup slot (Foundation Models, then MLX, then opt-in text-only cloud) and Select-to-Rewrite
-Edit Mode. Cleanup stays off by default for prompt targets, and Select-to-Rewrite Edit Mode is **off
-by default** (`editModeEnabled = false`, opt-in in Settings → Dictation) and blocked in terminals so
+New profiles use Automatic. In chat, mail and notes apps, a saved Google key enables
+Gemini 3.5 Flash-Lite with minimal thinking. Only the dictation text goes to cleanup by
+default. Surrounding text stays off. Offline or without the key, Automatic uses Apple
+Foundation Models when available and otherwise keeps the local formatter's text. Coding
+tools, terminals, browsers and remote viewers use local rules. Saved choices take precedence.
+
+Select-to-Rewrite Edit Mode is **off by default** (`editModeEnabled = false`, opt-in in
+Settings → Dictation) and blocked in terminals so
 selecting text and speaking replaces it literally unless explicitly opted in. After an applied LLM
 cleanup (outside Edit Mode and `.verbatim`), Personal Dictionary terms, synced project symbols, and
 `SoundAlikeSpelling` are re-applied so the model cannot undo exact spellings.
