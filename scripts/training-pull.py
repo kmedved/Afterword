@@ -108,6 +108,7 @@ ALERT_WINDOW = 3600.0
 ALERT_COOLDOWN = 6 * 3600.0  # at most one alert per device and kind per 6 hours of captures
 ALERT_MIN = {"fallback": 2, "rejected": 3, "gap": 1}  # dictations within ALERT_WINDOW that raise each kind
 GAP_SECONDS = 0.1  # exact-zero samples inside a clip this long are lost audio (TrainingClipHealth.gapSeconds)
+STARTUP_SECONDS = 0.25  # zeros starting this early are the microphone starting up (Mac push-to-talk, T3's mic), CBT-87
 NOISY_FLOOR_DBFS = -50.0  # TrainingClipHealth.noisyFloorDBFS
 LISTEN_SCHEMA, LISTEN_SUFFIX = "afterword.training.listen", "listen.json"
 # Scheduled blind listening (CBT-69, DEC-56): `listen-auto`, hourly from its own LaunchAgent, sends each flagged clip
@@ -1364,12 +1365,15 @@ def internal_silence(path):
             pcm, frame = data[body:min(body + size, len(data))], 2 * channels
             pcm = pcm[:len(pcm) - len(pcm) % frame]
             need = max(1, int(GAP_SECONDS * rate))
+            startup = max(1, int(STARTUP_SECONDS * rate))
             longest = 0
             for m in re.finditer(rb"\x00+", pcm):
                 start, end = m.start(), m.end()
                 start += (-start) % frame  # the whole frames inside the run of zero bytes
                 end -= end % frame
-                if end - start >= need * frame and start > 0 and end < len(pcm):
+                # A run starting in the first STARTUP_SECONDS is the microphone starting (a few samples,
+                # then zeros until the device delivers), not audio lost mid-capture (CBT-87).
+                if end - start >= need * frame and start >= startup * frame and end < len(pcm):
                     longest = max(longest, (end - start) // frame)
             return longest / rate if longest >= need else None
         off = body + size + (size & 1)
