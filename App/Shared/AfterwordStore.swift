@@ -725,13 +725,27 @@ final class AfterwordStore: ObservableObject {
     /// the buttons.
     func ensureKeyboardModel() async {
         guard !Self.isDemoMode, let coordinator = transcription,
-              let preferences = (dictationSession?.bridge ?? KeyboardBridge.shared())?.preferences else { return }
+              let bridge = dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
+        let preferences = bridge.preferences
+        // Automatic engine (CBT-86): the keyboard uses the best engine installed now, and the best
+        // one for this iPhone downloads on Wi-Fi; an engine picked in Settings is kept as is.
+        resolveAutomaticKeyboardEngine(bridge: bridge, coordinator: coordinator)
+        // Capture is automatic too (CBT-86): in the keyboard, the warm session only when it can't
+        // (or for Whisper Mode), kept warm 15 minutes. Settings no longer offers either choice.
+        if preferences.captureMode != .automatic || preferences.warmDuration != .fifteenMinutes {
+            bridge.updatePreferences { $0.captureMode = .automatic; $0.warmDuration = .fifteenMinutes }
+            KeyboardBridgeSignal.preferences.post()
+            log.info("Keyboard capture set to Automatic, warm session kept 15 minutes")
+        }
+        let wanted = preferences.automaticEngine
+            ? KeyboardAutomaticEngine.target(nanoEligible: CohereNanoKeyboardPolicy.isEligible())
+            : KeyboardAutomaticEngine.Choice(engine: preferences.warmEngine, parakeetVariant: preferences.parakeetVariant)
         var speechModel: String?
-        switch preferences.warmEngine {
+        switch wanted.engine {
         case .appleSpeech:
             break
         case .parakeet:
-            let variant = preferences.parakeetVariant
+            let variant = wanted.parakeetVariant
             if !coordinator.installedParakeetVariants.contains(variant), !keyboardModelAutoDownloads.contains(variant) {
                 speechModel = variant
             }
@@ -754,12 +768,33 @@ final class AfterwordStore: ObservableObject {
         if let model = speechModel {
             keyboardModelAutoDownloads.insert(model)
             log.info("Downloading the keyboard's \(model) model on an unmetered network")
-            if preferences.warmEngine == .cohereNano {
+            if wanted.engine == .cohereNano {
                 await coordinator.downloadCohereNanoModel()
             } else {
                 await coordinator.downloadParakeetModel(variant: model)
             }
+            resolveAutomaticKeyboardEngine(bridge: bridge, coordinator: coordinator)
         }
+    }
+
+    /// Points an Automatic keyboard at the best engine installed now (`KeyboardAutomaticEngine`).
+    func resolveAutomaticKeyboardEngine(bridge: KeyboardBridge, coordinator: TranscriptionCoordinator) {
+        let current = bridge.preferences
+        guard current.automaticEngine else { return }
+        let best = KeyboardAutomaticEngine.resolve(
+            nanoEligible: CohereNanoKeyboardPolicy.isEligible(),
+            nanoInstalled: CohereNanoModelStore.isInstalled(),
+            installedParakeet: coordinator.installedParakeetVariants,
+            preferredParakeet: current.parakeetVariant
+        )
+        guard current.warmEngine != best.engine || current.parakeetVariant != best.parakeetVariant else { return }
+        bridge.updatePreferences { preferences in
+            guard preferences.automaticEngine else { return }
+            preferences.warmEngine = best.engine
+            preferences.parakeetVariant = best.parakeetVariant
+        }
+        KeyboardBridgeSignal.preferences.post()
+        log.info("Keyboard engine (Automatic): \(best.engine.rawValue)\(best.engine == .parakeet ? " \(best.parakeetVariant)" : "")")
     }
     #endif
 

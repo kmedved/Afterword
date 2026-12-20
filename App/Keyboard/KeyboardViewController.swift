@@ -164,6 +164,8 @@ final class KeyboardViewController: UIInputViewController {
         inKeyboardUnavailable = false
         KeyboardCohereNano.shared.keyboardWillShow()
         if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: true) }
+        // Where the iPhone is (Wi-Fi: Home), for the automatic microphone choice (CBT-86).
+        KeyboardPlace.start()
         reportFullAccess(force: true)
         reloadPreferences()
         // Opt-in diagnostics past their 7 days are deleted, whether or not they're still on.

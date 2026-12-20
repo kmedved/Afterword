@@ -349,6 +349,16 @@ public struct MicCalibrationReport: Codable, Equatable, Sendable {
     /// The lowest word error rate among rounds that weren't capture problems and scored at least
     /// half the sentences; within 2 points, the quicker start.
     public var winner: MicCalibrationMode? {
+        Self.best(of: rounds)
+    }
+
+    /// What the keyboard uses here by itself (CBT-86): the better of the AirPods-mic and iPhone-mic
+    /// rounds, by the same rule. Whisper Mode's round is left out: Whisper Mode is its own choice.
+    public var automaticMode: MicCalibrationMode? {
+        Self.best(of: rounds.filter { $0.mode != .whisperMode })
+    }
+
+    static func best(of rounds: [MicCalibrationRound]) -> MicCalibrationMode? {
         let eligible = rounds.filter { !$0.captureProblem && $0.scored.count * 2 >= MicCalibration.sentences.count && $0.wordErrorRate != nil }
         guard let best = eligible.compactMap(\.wordErrorRate).min() else { return nil }
         return eligible
