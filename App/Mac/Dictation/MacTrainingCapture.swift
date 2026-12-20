@@ -594,6 +594,7 @@ final class MacTrainingHub: ObservableObject {
         pendingAt = nil
         lastError = nil
         MacTrainingCapture.shared.setHubHost(nil)
+        _ = vault.localStore().removeHubEndpoint()
         let folder = vault.root.appendingPathComponent(TrainingVault.hubFolderName, isDirectory: true)
         try? FileManager.default.removeItem(at: folder)
     }
@@ -681,8 +682,26 @@ enum MacTrainingHubClient {
             }
             guard store.saveReceipt(receipt) else { return "Couldn't save the hub's receipt." }
             vault.sweep()  // deletes the audio the hub now has, and applies its window and purge
+            if store.hubEndpoint() == nil {
+                provisionHTTPEndpoint(vault: vault, store: store, host: host, key: key)
+            }
             return nil
         }
+    }
+
+    /// Requests a per-Mac bearer token for the hub's tailnet HTTPS listener (`serve http-endpoint`)
+    /// over this Mac's existing restricted SSH key and saves `Training/hub.json` (`0600`). Best-effort:
+    /// a hub without `install-listener` simply leaves live `/v1/transcribe` off. Re-checks `hubHost`
+    /// right before saving so a Disconnect during the SSH call cannot be undone.
+    static func provisionHTTPEndpoint(vault: TrainingVault, store: TrainingStore, host: String, key: URL) {
+        guard case .success(let reply) = call(host: host, key: key, ["http-endpoint"], timeout: 30),
+              let object = reply["endpoint"],
+              let data = try? JSONSerialization.data(withJSONObject: object),
+              let endpoint = try? JSONDecoder().decode(TrainingHubEndpoint.self, from: data),
+              vault.settings().hubHost == host else {
+            return
+        }
+        _ = store.saveHubEndpoint(endpoint)
     }
 
     /// Creates the key if needed (`afterword-training:<device id>`), has the hub authorize it with

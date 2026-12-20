@@ -396,6 +396,117 @@ actor MacDictationTranscriber {
         return true
     }
 
+    #if AFTERWORD_OWNER_BUILD
+    /// Best-effort warm of Cohere 2.0 (2B) + Metal 4 GPU clocks when a remote phone/Air starts
+    /// dictating (`GET /v1/ping` → `hub-transcribe.sock`). Never evicts another warm variant and
+    /// skips immediately if `decodeGate` is busy.
+    func warmCohere2BForHub() async {
+        let variant = CohereModelCatalog.cohere2BID
+        ledger.liftFenceIfSettled(variant, isInstalled: { cohereStore.isInstalled(variant: variant) })
+        guard !ledger.isFenced(variant) else { return }
+        if let loaded = cohereLoaded, loaded.variant != variant { return }
+        let store = cohereStore
+        let gate = decodeGate
+        await gate.tryRunIfIdle(asWarm: true) { [weak self] in
+            guard let self else { return }
+            if await self.ensureCohere2BLoadedForHub() == nil {
+                await self.wakeCohere2BGPUIfNeeded(store: store, variant: variant)
+            }
+        }
+    }
+
+    private func wakeCohere2BGPUIfNeeded(store: CohereModelStore, variant: String) async {
+        guard cohereLoaded?.variant == variant, cohereLoaded?.backend == .metal4 else { return }
+        let now = ContinuousClock.now
+        let shouldWake = lastCohereWakeAt.map { (now - $0) >= .seconds(1) } ?? true
+        guard shouldWake else { return }
+        lastCohereWakeAt = now
+        await store.wakeDictationGPU(variant: variant)
+    }
+
+    /// Ensures Cohere 2.0 (2B) is loaded without replacing a different warm model (e.g. Nano on Air).
+    /// Returns an error message on failure, or nil when 2B is ready.
+    private func ensureCohere2BLoadedForHub() async -> String? {
+        let variant = CohereModelCatalog.cohere2BID
+        if cohereLoaded?.variant == variant { return nil }
+        if let loaded = cohereLoaded, loaded.variant != variant {
+            return "another dictation model is active"
+        }
+        if let inflight = cohereLoad, inflight.variant != variant {
+            return "another dictation model is loading"
+        }
+        guard let targetBackend = await cohereStore.preferredBackend(for: variant) else {
+            return "Cohere 2.0 (2B) not installed"
+        }
+        let task = cohereLoadTask(for: variant, backend: targetBackend)
+        do {
+            let actualBackend = try await task.value
+            if cohereLoad?.task == task {
+                cohereLoad = nil
+                cohereLoaded = (variant, actualBackend)
+                log.info("Hub loaded Cohere '\(variant)' (\(actualBackend.displayName))")
+            }
+            return nil
+        } catch {
+            if cohereLoad?.task == task { cohereLoad = nil }
+            return Self.mapError(error).localizedDescription
+        }
+    }
+
+    /// Stateless Cohere 2.0 (2B) decode for a paired iPhone or Mac over Tailscale (`POST /v1/transcribe`).
+    /// Acquires `decodeGate` non-blockingly BEFORE loading so a busy decode returns `busy` immediately
+    /// without stalling or replacing another warm model.
+    func transcribeForHub(samples: [Float], locale: Locale?) async -> HubTranscribeSocketServer.Response {
+        let variant = CohereModelCatalog.cohere2BID
+        guard CohereModelCatalog.supportsLocale(locale) else {
+            return .error(code: "invalid", message: "locale not supported")
+        }
+        ledger.liftFenceIfSettled(variant, isInstalled: { cohereStore.isInstalled(variant: variant) })
+        guard ledger.hold(variant) else {
+            return .error(code: "unavailable", message: "Cohere 2.0 (2B) is being removed")
+        }
+        defer { ledger.release(variant) }
+
+        let store = cohereStore
+        let gate = decodeGate
+        let audioMs = Int((Double(samples.count) / 16.0).rounded())
+        guard let response = await gate.tryRunDecodeWaitingOnlyOnWarm({ [weak self] () async -> HubTranscribeSocketServer.Response in
+            guard let self else {
+                return .error(code: "unavailable", message: "transcriber unavailable")
+            }
+            if let loadError = await self.ensureCohere2BLoadedForHub() {
+                return .error(code: "unavailable", message: loadError)
+            }
+            let started = ContinuousClock.now
+            do {
+                let text = try await WhisperUtteranceDecoder.decode(
+                    samples: samples,
+                    configuration: .cohere
+                ) { slice in
+                    try await store.transcribeDictationWindow(
+                        samples: slice,
+                        locale: locale,
+                        variant: variant,
+                        includeTiming: false
+                    ).text
+                }
+                let asrMs = Self.milliseconds(ContinuousClock.now - started)
+                return .ok(
+                    text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                    engine: variant,
+                    asrMs: asrMs,
+                    audioMs: audioMs
+                )
+            } catch {
+                return .error(code: "failed", message: Self.mapError(error).localizedDescription)
+            }
+        }) else {
+            return .error(code: "busy", message: "hub engine busy")
+        }
+        return response
+    }
+    #endif
+
     func releaseCohereForRemoval(variant: String) async -> Bool {
         guard ledger.fence(variant) else {
             log.info("Dictation holds Cohere '\(variant)' in a live session; not releasing it")
@@ -675,15 +786,16 @@ actor MacDictationTranscriber {
 /// whose task was cancelled while it waited never runs: cancellation is checked again right after
 /// the gate is acquired.
 private actor MacDictationDecodeGate {
-    private var busy = false
+    private enum Holder { case idle, warm, decode }
+    private var holder: Holder = .idle
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     func run<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
         try Task.checkCancellation()
-        if busy {
+        if holder != .idle {
             await withCheckedContinuation { waiters.append($0) }
         } else {
-            busy = true
+            holder = .decode
         }
         defer { release() }
         try Task.checkCancellation()
@@ -692,17 +804,41 @@ private actor MacDictationDecodeGate {
 
     /// HUD previews and GPU wakes are expendable. They never enter the final-decode queue.
     @discardableResult
-    func tryRunIfIdle<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T? {
-        guard !busy, !Task.isCancelled else { return nil }
-        busy = true
+    func tryRunIfIdle<T: Sendable>(
+        asWarm: Bool = false,
+        _ operation: @Sendable () async throws -> T
+    ) async rethrows -> T? {
+        guard holder == .idle, !Task.isCancelled else { return nil }
+        holder = asWarm ? .warm : .decode
         defer { release() }
+        return try await operation()
+    }
+
+    /// Hub transcribe: returns `nil` (`503 busy`) immediately if a real decode is running or already
+    /// queued, but waits if the gate is only held by an expendable warm-up (`GET /v1/ping`).
+    func tryRunDecodeWaitingOnlyOnWarm<T: Sendable>(
+        _ operation: @Sendable () async throws -> T
+    ) async rethrows -> T? {
+        guard !Task.isCancelled else { return nil }
+        switch holder {
+        case .idle:
+            holder = .decode
+        case .warm:
+            guard waiters.isEmpty else { return nil }
+            await withCheckedContinuation { waiters.append($0) }
+        case .decode:
+            return nil
+        }
+        defer { release() }
+        guard !Task.isCancelled else { return nil }
         return try await operation()
     }
 
     private func release() {
         if waiters.isEmpty {
-            busy = false
+            holder = .idle
         } else {
+            holder = .decode
             waiters.removeFirst().resume()
         }
     }

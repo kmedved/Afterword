@@ -155,6 +155,9 @@ final class MacDictationController: ObservableObject {
     private let lockURL: URL
     private let sharedSessionLock = SharedSpeechSessionLock()
     private var sharedSpeechBridge: MacSharedSpeechIPCBridge?
+    #if AFTERWORD_OWNER_BUILD
+    private var hubTranscribeServer: HubTranscribeSocketServer?
+    #endif
     private let diagnostics: MacDictationDiagnosticCapture
     private let audio: MacDictationAudioCapture
     private let vocabularyBooster: MacVocabularyBooster
@@ -492,11 +495,38 @@ final class MacDictationController: ObservableObject {
             )
         }
         sharedSpeechBridge?.start()
+        #if AFTERWORD_OWNER_BUILD
+        if hubTranscribeServer == nil, sharedSpeechBridge?.isRunning == true {
+            let hubSocketURL = sharedSpeechSocketURL
+                .deletingLastPathComponent()
+                .appendingPathComponent(HubTranscribeSocketServer.defaultSocketFileName)
+            let transcriber = self.transcriber
+            let log = self.log
+            let server = HubTranscribeSocketServer(
+                socketURL: hubSocketURL,
+                onWarm: { await transcriber.warmCohere2BForHub() },
+                onTranscribe: { samples, locale in
+                    await transcriber.transcribeForHub(samples: samples, locale: locale)
+                },
+                log: { message in log.info(message) }
+            )
+            do {
+                try server.start()
+                hubTranscribeServer = server
+            } catch {
+                log.warning("Could not start hub transcribe socket: \(error.localizedDescription)")
+            }
+        }
+        #endif
     }
 
     private func stopSharedSpeechIPC() {
         sharedSpeechBridge?.stop()
         sharedSpeechBridge = nil
+        #if AFTERWORD_OWNER_BUILD
+        hubTranscribeServer?.stop()
+        hubTranscribeServer = nil
+        #endif
     }
 
     private func wireCallbacks() {
@@ -1296,6 +1326,16 @@ final class MacDictationController: ObservableObject {
         #if AFTERWORD_OWNER_BUILD
         // Training Capture keeps the samples too (its privacy checks run at the end).
         captureDiagSamples = captureDiagSamples || MacTrainingCapture.shared.isCapturing
+        let hubEndpoint: TrainingHubEndpoint?
+        if preferences.engine == .automatic,
+           resolvedEngineChoice.engine != .cohere2B,
+           let endpoint = MacTrainingCapture.shared.vault.localStore().hubEndpoint() {
+            hubEndpoint = endpoint
+            captureDiagSamples = true
+            HubTranscriptionClient.shared.warmUp(endpoint: endpoint)
+        } else {
+            hubEndpoint = nil
+        }
         #endif
         let dictation = Dictation(
             generation: generation,
@@ -1304,6 +1344,9 @@ final class MacDictationController: ObservableObject {
             captureDiagnosticSamples: captureDiagSamples,
             sessionLockToken: sessionToken
         )
+        #if AFTERWORD_OWNER_BUILD
+        dictation.hubEndpoint = hubEndpoint
+        #endif
         dictation.timings.keyDown = keyDownAt
         capturing = dictation
         if finishingCount > 0 {
@@ -1576,14 +1619,80 @@ final class MacDictationController: ObservableObject {
         let sessionResult = await dictation.session?.value
         let summary = await captureDone.value
         dictation.sink.close()
+        let diagSamples = dictation.sink.takeDiagnosticSamples()
         guard !dictation.isDiscarded else { return }
         guard case .success(let session) = sessionResult else {
             // `abort` already reported the engine error.
             return
         }
 
+        // Resolve key-down target before starting any remote hub race (it ran while speaking, so
+        // it is normally already complete at key-up) so password fields and denied apps stay local.
+        let keyDownTarget = await dictation.keyDownTarget?.value ?? .unknown
         dictation.timings.asrStart = ProcessInfo.processInfo.systemUptime
         let transcription: MacDictationTranscription
+        #if AFTERWORD_OWNER_BUILD
+        var hubSummary: String?
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let allowHubRace = dictation.hubEndpoint != nil
+            && prefs.engine == .automatic
+            && !diagSamples.isEmpty
+            && !keyDownTarget.isSecure
+            && !MacDictationPermissions.isSecureInputActive
+            && !DictationPrivacyDenyList.isDenied(bundleID: keyDownTarget.appBundleID, extraDenied: prefs.deniedCloudBundleIDs)
+            && !DictationPrivacyDenyList.isDenied(bundleID: frontBundle, extraDenied: prefs.deniedCloudBundleIDs)
+        if allowHubRace, let endpoint = dictation.hubEndpoint {
+            let pcm = HubTranscriptionClient.encodePCM16kInt16(fromFloatSamples: diagSamples)
+            let localeID = prefs.locale?.identifier
+            let audioMs = Int((Double(diagSamples.count) / 16.0).rounded())
+            do {
+                let raced = try await HubTranscriptionRacer.race(
+                    hubDeadline: HubTranscriptionClient.defaultMacDeadline,
+                    hub: {
+                        await HubTranscriptionClient.shared.transcribe(
+                            pcm16kInt16: pcm,
+                            locale: localeID,
+                            endpoint: endpoint
+                        )
+                    },
+                    local: {
+                        try await session.finish()
+                    }
+                )
+                switch raced {
+                case .hub(let text, let engine, let asrMs, let totalMs):
+                    session.cancel()
+                    transcription = MacDictationTranscription(
+                        rawText: text,
+                        engineID: HubTranscriptionClient.hubCohere2BEngineID,
+                        model: engine,
+                        audioDurationMs: audioMs,
+                        finishMs: totalMs
+                    )
+                    hubSummary = "hub=hit asr=\(asrMs)ms total=\(totalMs)ms"
+                case .local(let localTranscription, let hubAttempt):
+                    transcription = localTranscription
+                    let reason = hubAttempt.missReason?.rawValue ?? "miss"
+                    hubSummary = "hub=miss(\(reason)) \(hubAttempt.totalMs)ms"
+                    if hubAttempt.missReason == .unauthorized {
+                        _ = MacTrainingCapture.shared.vault.localStore().removeHubEndpoint()
+                    }
+                }
+            } catch {
+                log.warning("Dictation transcription failed: \(error.localizedDescription)")
+                showResult(.failed(error.localizedDescription), for: dictation)
+                return
+            }
+        } else {
+            do {
+                transcription = try await session.finish()
+            } catch {
+                log.warning("Dictation transcription failed: \(error.localizedDescription)")
+                showResult(.failed(error.localizedDescription), for: dictation)
+                return
+            }
+        }
+        #else
         do {
             transcription = try await session.finish()
         } catch {
@@ -1591,6 +1700,7 @@ final class MacDictationController: ObservableObject {
             showResult(.failed(error.localizedDescription), for: dictation)
             return
         }
+        #endif
         dictation.timings.asrEnd = ProcessInfo.processInfo.systemUptime
 
         let raw = transcription.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1604,7 +1714,6 @@ final class MacDictationController: ObservableObject {
         // Context (text around the cursor + optional selected text for Select-to-Rewrite) comes
         // from the key-down read, done while the user spoke; it only applies when the insertion
         // target is the same element.
-        let keyDownTarget = await dictation.keyDownTarget?.value ?? .unknown
         let sameTarget = inserter.isSameTarget(keyDownTarget, releaseTarget)
         let targetBundleID = releaseTarget.appBundleID ?? keyDownTarget.appBundleID
         let targetWindowTitle = releaseTarget.windowTitle ?? keyDownTarget.windowTitle
@@ -1738,7 +1847,6 @@ final class MacDictationController: ObservableObject {
             timings: timings
         )
         record(entry, transcription: transcription, historyAllowed: dictation.preferences.historyEnabled)
-        let diagSamples = dictation.sink.takeDiagnosticSamples()
         let isPrivacyBlocked = releaseTarget.isSecure
             || (keyDownTarget.isSecure && sameTarget)
             || DictationPrivacyDenyList.isDenied(bundleID: targetBundleID, extraDenied: prefs.deniedCloudBundleIDs)
@@ -1799,7 +1907,12 @@ final class MacDictationController: ObservableObject {
                 await MainActor.run { self?.refreshDiagnosticsSummary() }
             }
         }
-        log.info("Dictation \(insertion.rawValue) into \(releaseTarget.appBundleID ?? "unknown app"): \(text.count) chars, audio \(transcription.audioDurationMs) ms, \(timings.summary), cleanup \(output.cleanup.rawValue)")
+        #if AFTERWORD_OWNER_BUILD
+        let hubSuffix = hubSummary.map { ", \($0)" } ?? ""
+        #else
+        let hubSuffix = ""
+        #endif
+        log.info("Dictation \(insertion.rawValue) into \(releaseTarget.appBundleID ?? "unknown app"): \(text.count) chars, audio \(transcription.audioDurationMs) ms, \(timings.summary), cleanup \(output.cleanup.rawValue)\(hubSuffix)")
         signposter.emitEvent("Dictation done", "\(timings.summary, privacy: .public)")
         lastResult = LastResult(
             text: entry.text,
@@ -2558,6 +2671,9 @@ private final class Dictation {
     var audioStarted: Task<String?, Never>?
     var session: Task<Result<any MacDictationRecognitionSession, SessionFailure>, Never>?
     var keyDownTarget: Task<MacDictationTarget, Never>?
+    #if AFTERWORD_OWNER_BUILD
+    var hubEndpoint: TrainingHubEndpoint?
+    #endif
 
     init(
         generation: UInt64,

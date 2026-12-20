@@ -1,4 +1,7 @@
 import Compression
+#if os(macOS)
+import Darwin
+#endif
 import Foundation
 import Testing
 @testable import AfterwordCore
@@ -169,4 +172,171 @@ struct TrainingHubUploadTests {
         #expect(status.lastError == nil && status.lastSnapshotAt == 1_000 && status.hubURL == "https://hub:10000" && status.lastCollectedAudio == 1)
         #expect(store.summary().audioFiles == 0 && store.summary().dictations == 1)
     }
+
+    @Test("saveHubEndpoint writes 0600 hub.json and removeHubEndpoint deletes it")
+    func saveAndRemoveHubEndpoint() throws {
+        let (store, root) = phoneStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let device = try #require(store.device())
+        let endpoint = TrainingHubEndpoint(url: "https://hub.tail.ts.net:10000", token: "secret-token", deviceID: device.deviceID)
+        #expect(store.saveHubEndpoint(endpoint))
+        #expect(store.hubEndpoint() == endpoint)
+        let attrs = try FileManager.default.attributesOfItem(atPath: root.appendingPathComponent(TrainingStore.hubEndpointFileName).path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+        #expect(store.removeHubEndpoint())
+        #expect(store.hubEndpoint() == nil)
+    }
+
+    @Test("HubTranscriptionRacer: hub win, fast busy fallback, deadline fallback, and local-error rescue")
+    func hubTranscriptionRacerPolicies() async throws {
+        // 1. Hub finishes before deadline → Hub wins.
+        let win = try await HubTranscriptionRacer.race(
+            hubDeadline: .milliseconds(400),
+            hub: {
+                try? await Task.sleep(for: .milliseconds(20))
+                return .hit(text: "from hub 2b", engine: "cohere-2.0", asrMs: 18, totalMs: 20)
+            },
+            local: {
+                try? await Task.sleep(for: .milliseconds(100))
+                return "from nano"
+            }
+        )
+        if case .hub(let text, let engine, _, _) = win {
+            #expect(text == "from hub 2b" && engine == "cohere-2.0")
+        } else {
+            Issue.record("Expected hub win")
+        }
+
+        // 2. Hub returns 503 busy immediately → local wins with zero deadline wait.
+        let busyStarted = ContinuousClock.now
+        let busyRes = try await HubTranscriptionRacer.race(
+            hubDeadline: .seconds(2),
+            hub: { .miss(reason: .busy, totalMs: 5, statusCode: 503) },
+            local: {
+                try? await Task.sleep(for: .milliseconds(25))
+                return "local fast"
+            }
+        )
+        #expect(busyStarted.duration(to: .now) < .milliseconds(500))
+        if case .local(let value, let hub) = busyRes {
+            #expect(value == "local fast" && hub.missReason == .busy)
+        } else {
+            Issue.record("Expected local fallback on busy")
+        }
+
+        // 3. Local finishes fast while hub exceeds deadline → local wins at deadline.
+        let slowRes = try await HubTranscriptionRacer.race(
+            hubDeadline: .milliseconds(60),
+            hub: {
+                try? await Task.sleep(for: .seconds(2))
+                return .hit(text: "too late", engine: "cohere-2.0", asrMs: 50, totalMs: 2000)
+            },
+            local: { "local on time" }
+        )
+        if case .local(let value, let hub) = slowRes {
+            #expect(value == "local on time" && hub.missReason == .deadlineExceeded)
+        } else {
+            Issue.record("Expected local fallback on deadline")
+        }
+
+        // 4. Local fails while hub is still in flight → hub rescues.
+        struct LocalBoom: Error {}
+        let rescue = try await HubTranscriptionRacer.race(
+            hubDeadline: .milliseconds(20),
+            rescueDeadline: .milliseconds(400),
+            hub: {
+                try? await Task.sleep(for: .milliseconds(50))
+                return .hit(text: "rescued by hub", engine: "cohere-2.0", asrMs: 40, totalMs: 50)
+            },
+            local: { () async throws -> String in
+                throw LocalBoom()
+            }
+        )
+        if case .hub(let text, _, _, _) = rescue {
+            #expect(text == "rescued by hub")
+        } else {
+            Issue.record("Expected hub rescue")
+        }
+    }
+
+    #if os(macOS)
+    @Test("HubTranscribeSocketServer handles warm and 16 kHz Int16 PCM round trip")
+    func hubTranscribeSocketRoundTrip() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("afterword-hubsock-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockURL = dir.appendingPathComponent("hub.sock")
+        let warmed = LockedFlag()
+        let server = HubTranscribeSocketServer(
+            socketURL: sockURL,
+            onWarm: { warmed.set() },
+            onTranscribe: { samples, locale in
+                #expect(samples.count == 1600)
+                #expect(locale?.identifier == "en_US" || locale?.identifier == "en-US")
+                return .ok(text: "socket works", engine: "cohere-2.0", asrMs: 12, audioMs: 100)
+            }
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let pcm = HubTranscriptionClient.encodePCM16kInt16(fromFloatSamples: [Float](repeating: 0.25, count: 1600))
+        let warmReply = try sendUnixRequest(to: sockURL, header: #"{"v":1,"op":"warm"}"#, payload: Data())
+        #expect(warmReply.contains(#""ok":true"#))
+        #expect(warmed.value)
+
+        let trReply = try sendUnixRequest(
+            to: sockURL,
+            header: #"{"v":1,"sampleRate":16000,"bytes":\#(pcm.count),"locale":"en-US"}"#,
+            payload: pcm
+        )
+        #expect(trReply.contains(#""text":"socket works""#))
+    }
+
+    private func sendUnixRequest(to url: URL, header: String, payload: Data) throws -> String {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(fd >= 0)
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(url.path.utf8)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: UInt8.self, capacity: bytes.count + 1) { dest in
+                for (i, b) in bytes.enumerated() { dest[i] = b }
+                dest[bytes.count] = 0
+            }
+        }
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(connected == 0)
+        var req = Data((header + "\n").utf8)
+        req.append(payload)
+        req.withUnsafeBytes { raw in
+            var off = 0
+            while off < req.count {
+                let n = Darwin.write(fd, raw.baseAddress!.advanced(by: off), req.count - off)
+                if n <= 0 { break }
+                off += n
+            }
+        }
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n <= 0 { break }
+            out.append(contentsOf: buf[..<n])
+            if buf[..<n].contains(0x0A) { break }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+    #endif
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    func set() { lock.withLock { flag = true } }
+    var value: Bool { lock.withLock { flag } }
 }
