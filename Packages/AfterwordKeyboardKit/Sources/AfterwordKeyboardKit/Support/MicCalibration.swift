@@ -154,7 +154,7 @@ public struct MicCalibrationResult: Codable, Equatable, Sendable {
     public var lowBandDB: Double?
     /// "airpods" or "iphone", from the sound (`MicCalibrationSoundProfile`), never WebKit's label.
     public var micBySound: String?
-    /// High-quality Bluetooth status on older warm-session recordings.
+    /// High-quality Bluetooth status reported by a native warm session.
     public var hqBluetooth: Bool?
     public var engine: String?
     public var at: Double
@@ -324,16 +324,16 @@ public struct MicCalibrationReport: Codable, Equatable, Sendable {
         self.rounds = rounds
     }
 
-    /// Both microphones must have enough evidence. Within two points the faster start
-    /// wins, with the phone as the tie-breaker. A stopped or broken round can't opt in.
+    /// A faster link is no reason to move the mic away from the speaker. Compare only
+    /// complete, matched sentences where the two recordings really used different inputs.
     public var winner: MicCalibrationMode? {
         guard let phone = rounds.first(where: { $0.mode == .iPhoneMic }),
               let headset = rounds.first(where: { $0.mode == .airPods }),
-              [phone, headset].allSatisfy({ !$0.captureProblem && $0.clips.count == MicCalibration.sentences.count
-                  && $0.scored.count * 2 >= MicCalibration.sentences.count }),
+              [phone, headset].allSatisfy({ !$0.captureProblem && $0.scored.count == MicCalibration.sentences.count }),
+              phone.scored.allSatisfy({ $0.result?.micBySound == "iphone" }),
+              headset.scored.allSatisfy({ $0.result?.micBySound == "airpods" }),
               let a = phone.wordErrorRate, let b = headset.wordErrorRate else { return nil }
-        if abs(a - b) > 0.02 { return a < b ? .iPhoneMic : .airPods }
-        return (headset.medianStartDelayMs ?? .max) < (phone.medianStartDelayMs ?? .max) ? .airPods : .iPhoneMic
+        return b > a + 0.02 ? .iPhoneMic : .airPods
     }
 
     static func key(_ headset: String) -> String { "calibration.headset.\(headset)" }
@@ -353,17 +353,37 @@ public struct MicCalibrationReport: Codable, Equatable, Sendable {
 /// The AirPods' call mic boosts the low end: 80–150 Hz sits 12–21 dB over the voice band
 /// (300–3,000 Hz), against 5–8 dB on the iPhone's own microphone (measured on the Duo, Dec 17–18).
 public enum MicCalibrationSoundProfile {
+    public struct Measurement: Sendable {
+        public let lowBandDB: Double
+        /// A sharp cutoff at 10.7 kHz is consistent with the AirPods call link, even
+        /// when WebKit resampled it to 48 kHz. Wideband alone cannot identify a mic.
+        public let callBandDropDB: Double?
+        // Use a stricter cutoff for routing than for an offline report. The Duo's clean
+        // call links measured −27…−53 dB. Ambiguous 48 kHz clips reached −20 dB.
+        public var isCallLink: Bool { (callBandDropDB ?? 0) <= -24 }
+        public var isWideband: Bool { (callBandDropDB ?? -.infinity) > -15 }
+        public let noisy: Bool
+    }
+
     public static func lowBandDB(audioURL: URL, maxSeconds: Double = 30) -> Double? {
+        measure(audioURL: audioURL, maxSeconds: maxSeconds)?.lowBandDB
+    }
+
+    public static func measure(audioURL: URL, maxSeconds: Double = 6) -> Measurement? {
         guard let file = try? AVAudioFile(forReading: audioURL) else { return nil }
         let rate = file.processingFormat.sampleRate
         let total = min(Int(file.length), Int(rate * maxSeconds))
         guard total > 0, let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(total)) else { return nil }
         do { try file.read(into: buffer, frameCount: AVAudioFrameCount(total)) } catch { return nil }
         guard let channel = buffer.floatChannelData?[0] else { return nil }
-        return lowBandDB(samples: Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))), sampleRate: rate)
+        return measure(samples: Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))), sampleRate: rate)
     }
 
     public static func lowBandDB(samples: [Float], sampleRate: Double) -> Double? {
+        measure(samples: samples, sampleRate: sampleRate)?.lowBandDB
+    }
+
+    public static func measure(samples: [Float], sampleRate: Double) -> Measurement? {
         let log2n = vDSP_Length(sampleRate > 30_000 ? 12 : 11)
         let size = 1 << Int(log2n)
         guard samples.count >= size, let fft = vDSP.FFT(log2n: log2n, radix: .radix2, ofType: DSPSplitComplex.self) else { return nil }
@@ -405,7 +425,16 @@ public enum MicCalibrationSoundProfile {
         }
         let voice = band(300, 3_000)
         guard voice > 0 else { return nil }
-        return 10 * log10(max(band(80, 150), 1e-20) / voice)
+        let below = band(9_300, 10_300)
+        let cliff = sampleRate >= 24_000 && frames >= 20 && below > 0
+            ? 10 * log10(max(band(11_000, 11_900), 1e-20) / below) : nil
+        // Sustained background under speech, not the speaker's absolute loudness.
+        let levels = DictationAudioLevels.measure(samples: samples, sampleRate: sampleRate)
+        let noisy = samples.count >= Int(sampleRate) && (levels.map {
+            $0.noiseFloorDBFS > -50 && $0.activeP90DBFS - $0.noiseFloorDBFS <= 20
+        } ?? false)
+        return Measurement(lowBandDB: 10 * log10(max(band(80, 150), 1e-20) / voice),
+                           callBandDropDB: cliff, noisy: noisy)
     }
 
     public static func micBySound(lowBandDB: Double?) -> String? {

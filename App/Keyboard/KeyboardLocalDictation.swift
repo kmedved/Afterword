@@ -152,12 +152,15 @@ final class KeyboardLocalDictation {
     private var captureDeviceName: String?
     /// Mic Calibration's sentence when this dictation was pressed (CBT-75).
     private var calibration: MicCalibrationSession?
-    /// The start's timeline (CBT-78): the press (touch-down), the tap, and when the first audio
-    /// was heard (its first chunk's arrival less the chunk's length), logged once as `start:`.
+    /// Separate the first packet from the first nonzero sample in that stream. Bluetooth
+    /// startup padding can last longer than a packet.
     private var armedAt: ContinuousClock.Instant?
     private var armedWallMs: Double?
     private var committedAt: ContinuousClock.Instant?
+    private var firstPacketAt: ContinuousClock.Instant?
     private var firstAudioAt: ContinuousClock.Instant?
+    private var inputInterrupted = false
+    private var linkStalled = false
     private var pageWasReady = false
     private var microphone = KeyboardMicrophoneSetting.choose(headset: nil)
     private var startRoute: KeyboardWebCapture.RouteInfo?
@@ -225,7 +228,10 @@ final class KeyboardLocalDictation {
         armedAt = pressedAt
         armedWallMs = (Date().timeIntervalSince1970 - Self.seconds(pressedAt.duration(to: .now))) * 1_000
         committedAt = nil
+        firstPacketAt = nil
         firstAudioAt = nil
+        inputInterrupted = false
+        linkStalled = false
         startRoute = nil
         startLogged = false
         let capture = self.capture ?? makeCapture(in: hostView)
@@ -235,7 +241,8 @@ final class KeyboardLocalDictation {
         microphone = KeyboardMicrophoneSetting.choose(
             headset: KeyboardMicrophoneSetting.connectedHeadset, calibration: calibration?.mode
         )
-        capture.start(preferIPhoneMic: microphone.preferIPhone)
+        capture.start(microphone)
+        microphone.didStart()
         return true
     }
 
@@ -380,6 +387,11 @@ final class KeyboardLocalDictation {
     func prepareCapture() {
         guard capture == nil, phase == .idle, captureMemory.isAllowed, let hostView else { return }
         _ = makeCapture(in: hostView)
+        // Never activate the mic or block a press while preparing the page.
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard KeyboardMicrophoneSetting.connectedHeadset != nil else { return }
+            try? KeyboardMicrophoneSetting.configureBluetooth(AVAudioSession.sharedInstance())
+        }
     }
 
     /// Whether WebKit can open the microphone here, as the capture page last found it, kept in the
@@ -411,10 +423,10 @@ final class KeyboardLocalDictation {
                 tapChannels: 1,
                 inputLatencyMs: route.latencyMs
             ).logLine)
-            if let pinned = route.pinnedDevice {
+            if let pinned = route.pinnedDevice, microphone.headset != nil {
                 // What the page asked WebKit for, by name.
                 KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("mic:", [
-                    "prefer": "iPhone",
+                    "prefer": microphone.preference,
                     "pinned": pinned.isEmpty ? "none found" : pinned,
                     "inputs": route.inputs ?? "?",
                 ]))
@@ -435,6 +447,7 @@ final class KeyboardLocalDictation {
                 }
                 chunks = KeyboardCaptureChunkLedger()
             } else {
+                inputInterrupted = true
                 chunks.restart()
             }
             captureSampleRate = sampleRate
@@ -446,18 +459,20 @@ final class KeyboardLocalDictation {
             // A chunk already written (a repeat) never goes in twice.
             guard chunks.accept(sequence: sequence) else { return }
             chunks.written(peak: peak, seconds: Double(data.count / 2) / max(1, pcm.sampleRate))
-            if firstAudioAt == nil {
-                // The chunk's first sample was heard one chunk's length before it arrived.
-                let chunkMs = Int((Double(data.count / 2) / max(1, pcm.sampleRate) * 1_000).rounded())
-                let heard = ContinuousClock.now - .milliseconds(chunkMs)
+            if firstPacketAt == nil { firstPacketAt = lastChunkAt }
+            pcm.append(data, checkHeadset: microphone.headset != nil)
+            if firstAudioAt == nil, let first = pcm.dropout.firstSignalFrame, let arrived = lastChunkAt {
+                let sinceSignal = Double(pcm.frames - Int64(first)) / pcm.sampleRate
+                let heard = arrived - .seconds(sinceSignal)
                 firstAudioAt = armedAt.map { max($0, heard) } ?? heard
                 logStartTimeline()
             }
-            pcm.append(data, checkHeadset: microphone.usesHeadset)
             capturePeak = max(capturePeak, peak)
             onLoudness?(20 * log10(max(peak, 0.000_8)))
             feedLivePreview(data)
-        case .stopped(let lastSequence, let dropped, let zeroSeconds, let missingSeconds):
+        case .stopped(let lastSequence, let dropped, let zeroSeconds, let missingSeconds, let interrupted, let stalled):
+            linkStalled = linkStalled || stalled
+            inputInterrupted = inputInterrupted || interrupted
             chunks.stopped(lastSequence: lastSequence, dropped: dropped, zeroSeconds: zeroSeconds, missingSeconds: missingSeconds)
             if phase == .transcribing { finishCapture(stop: "page") }
         case .failed(let message):
@@ -520,7 +535,11 @@ final class KeyboardLocalDictation {
             guard let at, let armedWallMs else { return nil }
             return "\(Int((at - armedWallMs).rounded()))ms"
         }
+        let input = AVAudioSession.sharedInstance().currentRoute.inputs.first
+        let leading = pcm.flatMap { file in file.dropout.firstSignalFrame.map { Int((Double($0) * 1_000 / file.sampleRate).rounded()) } }
         var fields: [(String, String?)] = [
+            ("firstPacket", firstPacketAt.map { ms(armedAt, $0) }),
+            ("leadingZeros", leading.map { "\($0)ms" }),
             ("fromPress", ms(armedAt, firstAudioAt)),
             ("fromTap", ms(committedAt, firstAudioAt)),
             ("tapAfterPress", ms(armedAt, committedAt)),
@@ -531,7 +550,16 @@ final class KeyboardLocalDictation {
             ("device", captureDeviceName ?? "?"),
             ("prefer", microphone.preference),
             ("reason", microphone.reason),
+            ("inputPort", input?.portType.rawValue),
+            ("matchedID", startRoute?.matched.map(String.init)),
+            ("voiceRequested", String(microphone.voiceProcessing)),
+            ("echoCancellation", startRoute?.echoCancellation.map(String.init)),
+            ("noiseSuppression", startRoute?.noiseSuppression.map(String.init)),
         ]
+        if #available(iOS 26.0, *), let bt = input?.bluetoothMicrophoneExtension {
+            fields.append(("hqSupported", String(bt.highQualityRecording.isSupported)))
+            fields.append(("hqEnabled", String(bt.highQualityRecording.isEnabled)))
+        }
         if let calibration { fields.append(("calibration", "round\(calibration.round)")) }
         KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("start:", fields))
     }
@@ -673,7 +701,6 @@ final class KeyboardLocalDictation {
         }
         self.pcm = nil
         pcm.close()
-        if pcm.dropout.detected { microphone.noteDropout() }
         let url = pcm.url
         let ledger = chunks
         guard pcm.duration >= Self.minDuration else {
@@ -704,11 +731,11 @@ final class KeyboardLocalDictation {
             stop: stop,
             chunks: ledger.received,
             droppedChunks: ledger.droppedChunks,
-            complete: ledger.isComplete && pcm.writeErrors == 0,
+            complete: ledger.isComplete && pcm.writeErrors == 0 && !linkStalled,
             zeroSeconds: ledger.zeroSeconds,
             missingSeconds: ledger.missingSeconds,
             writeErrors: pcm.writeErrors,
-            interrupted: ledger.lostAudio || pcm.writeErrors > 0 || captureEndedEarly
+            interrupted: linkStalled || ledger.lostAudio || pcm.writeErrors > 0 || captureEndedEarly
         )
         let context = KeyboardTranscriptionContext(
             peak: capturePeak,
@@ -756,24 +783,54 @@ final class KeyboardLocalDictation {
             deliver(.blocked(.memory))
             return
         }
+        // Analyze a bounded prefix in parallel with recognition. WebKit labels can be
+        // wrong, so qualify link failures by sound as well as capture integrity.
+        let mic = microphone
+        let dropout = pcm.dropout.detected
+        let disrupted = inputInterrupted || captureEndedEarly || pcm.writeErrors > 0 ||
+            !ledger.stopConfirmed || ledger.droppedChunks > 0 ||
+            (ledger.missingSeconds ?? 0) >= KeyboardCaptureLossMeter.lossThreshold ||
+            KeyboardMicrophoneSetting.connectedHeadset != mic.headset
+        let profile = (calibration != nil || (mic.headset != nil && !disrupted))
+            ? Task.detached(priority: .utility) { MicCalibrationSoundProfile.measure(audioURL: url) }
+            : nil
+        let phoneSelected = startRoute?.matched == true && mic.preferIPhone
+        let trackName = captureDeviceName
         transcription = Task { [weak self] in
             let finished = await Self.transcribe(url, record: record, preferences: preferences, context: context)
+            let sound = await profile?.value
             // Cancelled: nothing is transcribed and the audio is deleted.
             guard let finished, !Task.isCancelled else {
                 KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: false)
                 return
             }
             let outcome = finished.outcome
+            let observed: String?
+            if !disrupted, sound?.isCallLink == true {
+                observed = "airpods"
+            } else if !disrupted, phoneSelected, sound?.isWideband == true {
+                observed = "iphone"
+            } else {
+                observed = nil
+            }
+            if let sound {
+                mic.record(headsetConfirmed: sound.isCallLink, interrupted: disrupted, dropout: dropout, noisy: sound.noisy)
+                KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("micSignal:", [
+                    "link": sound.isCallLink ? "call-band" : "unconfirmed",
+                    "cliffDB": sound.callBandDropDB.map { String(format: "%.1f", $0) } ?? "?",
+                    "noisy": String(sound.noisy), "internalGap": String(dropout), "interrupted": String(disrupted)
+                ]))
+            }
             // Mic Calibration: measured before the WAV moves, reported once the text is in.
             let calibrationResult = calibration.map { session -> MicCalibrationResult in
                 let levels = finished.levels ?? DictationAudioLevels.measure(audioURL: url)
-                let lowBand = MicCalibrationSoundProfile.lowBandDB(audioURL: url)
+                let lowBand = sound?.lowBandDB
                 var text = ""
                 if case .text(let said, _) = outcome { text = said }
                 return MicCalibrationResult(
                     clip: session.clipID, text: text, startDelayMs: startDelayMs, audioSeconds: record.seconds,
                     p90DBFS: levels?.activeP90DBFS, lowBandDB: lowBand,
-                    micBySound: MicCalibrationSoundProfile.micBySound(lowBandDB: lowBand), engine: finished.engineID
+                    micBySound: dropout ? nil : observed, engine: finished.engineID
                 )
             }
             var typed = false
@@ -795,6 +852,11 @@ final class KeyboardLocalDictation {
                             : notice)
                     } else if capture.interrupted {
                         self.onFallback?(Self.interruptionNotice)
+                    } else if observed == "iphone", mic.reason == "repeated-dropout" {
+                        self.onFallback?(KeyboardFallbackNotice(
+                            title: "Used iPhone mic this time",
+                            detail: "Headset audio cut out twice. Retrying the headset next time."
+                        ))
                     }
                 }
                 #if AFTERWORD_OWNER_BUILD
@@ -897,7 +959,7 @@ final class KeyboardLocalDictation {
                     audioSeconds: record.seconds,
                     droppedChunks: ledger.droppedChunks,
                     retried: false,
-                    microphoneName: self?.captureDeviceName
+                    microphoneName: observed == "airpods" ? mic.headset : (observed == "iphone" ? "iPhone" : trackName)
                 ).noting(capture),
                 bridge: bridge
             )
