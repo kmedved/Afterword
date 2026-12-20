@@ -50,7 +50,7 @@ enum CohereNanoFrontend {
            sourceFormat.commonFormat == .pcmFormatFloat32,
            !sourceFormat.isInterleaved {
             guard let buffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(totalSourceFrames)) else {
-                throw CohereNanoRuntimeError.invalidAudio
+                throw CohereNanoRunnerError.invalidAudio
             }
             try file.read(into: buffer)
             let readCount = Int(buffer.frameLength)
@@ -60,7 +60,7 @@ enum CohereNanoFrontend {
 
         guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
               let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
-            throw CohereNanoRuntimeError.invalidAudio
+            throw CohereNanoRunnerError.invalidAudio
         }
 
         let inputChunkFrames: AVAudioFrameCount = 16_384
@@ -68,7 +68,7 @@ enum CohereNanoFrontend {
         let outputChunkFrames = max(AVAudioFrameCount(4096), AVAudioFrameCount(ceil(Double(inputChunkFrames) * ratio)) + 64)
         guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: inputChunkFrames),
               let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputChunkFrames) else {
-            throw CohereNanoRuntimeError.invalidAudio
+            throw CohereNanoRunnerError.invalidAudio
         }
 
         var samples: [Float] = []
@@ -121,7 +121,7 @@ enum CohereNanoFrontend {
                 break
             }
             if status == .error {
-                throw CohereNanoRuntimeError.invalidAudio
+                throw CohereNanoRunnerError.invalidAudio
             }
         }
         return samples
@@ -187,7 +187,7 @@ enum CohereNanoFrontend {
         let data = try Data(contentsOf: url)
         let expectedCount = nMels * nFreqs
         guard data.count == expectedCount * MemoryLayout<Float>.size else {
-            throw CohereNanoRuntimeError.invalidResourceSize(url.lastPathComponent)
+            throw CohereNanoRunnerError.invalidResourceSize(url.lastPathComponent)
         }
         var raw = [Float](repeating: 0, count: expectedCount)
         _ = raw.withUnsafeMutableBytes { data.copyBytes(to: $0, count: data.count) }
@@ -317,7 +317,7 @@ struct CohereNanoTokenizer: Sendable {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let model = root["model"] as? [String: Any],
               let vocab = model["vocab"] as? [String: Int] else {
-            throw CohereNanoRuntimeError.invalidTokenizer
+            throw CohereNanoRunnerError.invalidTokenizer
         }
 
         var maxID = expectedVocabSize - 1

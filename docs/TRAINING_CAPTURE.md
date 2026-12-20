@@ -42,7 +42,7 @@ from home send to the hub too, over HTTPS on the tailnet, with the home pull kep
 | | Where it comes from | Kept |
 | --- | --- | --- |
 | Keyboard dictation | `KeyboardLocalDictation` (in-keyboard engines), typed into the field it started in | WAV (moved, never copied), raw → formatted → cleaned → **actually inserted** text, engine and cleanup details, non-PII field traits |
-| Warm Session dictation | `PhoneDictationSessionService` (the app's Warm Session, Whisper Mode included), typed by the keyboard into the field it started in (`source: "ios-warm-session"`, DEC-44) | the app's WAV (moved, never copied, at the microphone's rate), raw → formatted → cleaned → **actually inserted** text, engine, cleanup outcome, `promptMode: "whisper"` in Whisper Mode, non-PII field traits |
+| Warm Session dictation | `PhoneDictationSessionService`, typed by the keyboard into the field it started in (`source: "ios-warm-session"`, DEC-44) | the app's WAV (moved at the microphone's rate), raw → formatted → cleaned → **actually inserted** text, engine, cleanup outcome and non-PII field traits. Older records can still carry `promptMode: "whisper"`. |
 | Dictation outcome | `DictationOutcomeTracker` (`AfterwordKeyboardKit`) | `unchanged`, `edited` (the dictation's final text only), `undone`, `redictated`, `unknown` |
 | Keyboard typing | `TypingLogger`'s word decisions and corrections (`typing.jsonl`) | **every** word's decision with its taps, the word before it, the text before the cursor (what the typing model read, up to 400 characters) and what the strip showed; every autocorrection, undo (strip, Backspace, retroactive, erase-and-retype), hand fix, retype, strip pick and kept-typed pick; and `autocorrect_kept` for each autocorrection still in the field when it was sent, left or hidden (DEC-22) |
 | Keyboard keystrokes | `TypingKeystrokeRecorder` (`keystrokes.jsonl`) | every event the typing log sees, in stretches of one field's typing: the key map, each touch (position, time, radius, key, the key under it), every edit, what the strip showed, each word's decision with the text before the cursor, the field's text when the stretch began, whenever it changed, and as it was left, and the field's traits; in **every** field the keys type in, passwords and keys included (DEC-22) |
@@ -186,6 +186,29 @@ capture lost to an interruption, such as another app taking the audio session: s
 samples written inside the clip (runs of 100 ms or more), and seconds of capture time that never
 reached the file (estimated from the clock against the audio written). Either one at 0.1 s or more
 makes `captureComplete` false.
+`calibration` appears only on Mic Calibration dictations (Settings › Keyboard & Dictation › Mic
+Calibration, CBT-75) and is optional: records without it read as before, and readers that don't know
+it ignore it.
+
+```json
+"calibration":{"run":"<uuid>","place":"home","round":2,"mode":"iphone-mic","sentence":3,
+ "reference":"Please pick up milk, eggs, and a loaf of bread.","startDelayMs":420,
+ "lowBandDB":6.8,"micBySound":"iphone","hqBluetooth":null}
+```
+
+The two rounds use `airpods` for the connected headset and `iphone-mic` for the phone. The
+keyboard uses the headset's mic unless the phone wins a complete comparison. It looks up
+the result by headset name. The place only labels the test. An exact-zero stretch of 40 ms
+on the headset switches to the phone mic until a new comparison, even below the separate 100 ms
+interruption threshold. Older records can include a third `whisper` round over high-quality
+Bluetooth. `startDelayMs` runs from touch-down to the first chunk's arrival less its length,
+or from tap to the start of recording for historical warm sessions. `lowBandDB` is the
+80–150 Hz band over the 300–3,000 Hz band. The AirPods' call mic lifts the low end (+12 to +21 dB,
+against +5 to +8 on the iPhone), so `micBySound` judges the mic from the sound rather than WebKit's
+device label. The nightly analysis skips these clips. On the hub, `training-pull.py calibration`
+scores them per round against `reference`, both the phone's text and a Cohere 2B re-transcription,
+in `reports/calibration-<run>.{json,md}`. Every pull does this for new runs, and calibration clips
+never raise an alert or go to blind listening.
 
 #### `outcomes.jsonl`
 
@@ -602,6 +625,29 @@ so the WAV is moved again, never copied) only when the text went in by itself, i
 started in, which still passes `KeyboardCapturePolicy`, and the tray wasn't tapped; it then tracks
 the outcome like any keyboard dictation. Otherwise the clip is dropped at once, and anything left
 in `.warm/` (a keyboard iOS ended meanwhile) is deleted after an hour. A hold on 中 is never kept.
+
+### T3 Tabs clips (DEC-72)
+
+T3 Tabs on the iPhone hands its own dictations to Training Capture through an inbox in the narrow
+shared-speech App Group (`group.com.kmedved.afterword.shared-speech`), since it can't reach
+Afterword's private group (`SharedSpeechTrainingInbox` in AfterwordCore):
+
+- `Library/Application Support/training-inbox/status.json`, written by the Afterword app at every
+  send to the hub and whenever capture is turned on or off, paused or its window changes:
+  `enabled` (capturing now) and `retentionDays`. T3 writes clips only while `enabled` is true; a
+  Distribution build deletes the whole folder.
+- One clip: `<id>.wav` (16 kHz mono 16-bit), then `<id>.json` written last by an atomic rename
+  (`SharedSpeechTrainingInbox.deliver`): engine, raw, formatted and inserted text, T3's bundle id
+  (`local.t3tabs.mobile`).
+- The Afterword app files every complete clip before each send to the hub (on open, after a Warm
+  Session dictation, after Forget or Delete Everything, from Send to Hub Now): `appendDictation`
+  with `source: "ios-t3"`, `delivery: "t3-inbox"`, the WAV moved. It deletes clips captured
+  outside the window, clips that arrived while capture was off or paused, unreadable ones, and
+  WAVs whose JSON never came after a day. Clips wait in the inbox until Afterword runs, so none is
+  lost inside the window.
+
+The hub must run a build that knows `ios-t3`: an older one skips those lines when it reads, and
+drops them when it rewrites a day's file for an expiry or a Forget.
 
 ## Nightly analysis (Phase 2)
 

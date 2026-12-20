@@ -545,7 +545,9 @@ struct WarmDictationPolicyTests {
         #expect(WarmDictationPolicy.maxRecordingDuration == 600)
         #expect(WarmDictationPolicy.capAction(elapsed: 599.9, loudestPeak: 0.5) == .keepRecording)
         #expect(WarmDictationPolicy.capAction(elapsed: 600, loudestPeak: 0.5) == .finish)
-        #expect(WarmDictationPolicy.capAction(elapsed: 3_600, loudestPeak: 0.001) == .cancelSilent)
+        #expect(WarmDictationPolicy.capAction(elapsed: 3_600, loudestPeak: 0.00099) == .cancelSilent)
+        #expect(WarmDictationPolicy.capAction(elapsed: 3_600, loudestPeak: 0.001) == .finish)
+        #expect(!WarmDictationPolicy.isSilent(loudestPeak: 0.003))
     }
 
     @Test("The chosen engine is checked before recording, with no silent substitution")
@@ -922,25 +924,28 @@ struct KeyboardBridgeHardeningTests {
         #expect(bridge.lastDictationStatus == nil)
     }
 
-    @Test("Host cleanup tier defaults to Fast Local, style defaults to Clean, and decodes tolerantly")
+    @Test("Keyboard defaults to Automatic and preserves saved cleanup settings")
     func hostCleanupTier() throws {
         #expect(KeyboardPreferences().style == .clean)
-        #expect(KeyboardPreferences().hostCleanupTier == .localTagger)
-        #expect(KeyboardPreferences.default.hostCleanupTier == .localTagger)
+        #expect(KeyboardPreferences().hostCleanupTier == .automatic)
+        #expect(KeyboardPreferences.default.hostCleanupTier == .automatic)
+        #expect(KeyboardPreferences.default.hostCloudModel == .gemini35FlashLite)
         var preferences = KeyboardPreferences(style: .casual, hostCleanupTier: .foundationModels)
         #expect(preferences.hostCleanupTier == .foundationModels)
         preferences.hostCleanupTier = .anthropicCloud
+        preferences.hostCloudModel = .sonnet55
         let decoded = try JSONDecoder().decode(KeyboardPreferences.self, from: JSONEncoder().encode(preferences))
         #expect(decoded == preferences)
 
         let missing = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"style":"casual"}"#.utf8))
-        #expect(missing.hostCleanupTier == .localTagger)
+        #expect(missing.hostCleanupTier == .automatic)
+        #expect(missing.hostCloudModel == .gemini35FlashLite)
         let unknown = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"hostCleanupTier":"future_tier","haptics":false}"#.utf8))
         #expect(unknown.hostCleanupTier == .localTagger)
         #expect(unknown.haptics == false)
 
         let object = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(KeyboardPreferences())) as? [String: Any])
-        #expect(object["hostCleanupTier"] as? String == "localTagger")
+        #expect(object["hostCleanupTier"] as? String == "automatic")
         #expect(object["style"] as? String == "clean")
 
         // Bridge updates keep it.

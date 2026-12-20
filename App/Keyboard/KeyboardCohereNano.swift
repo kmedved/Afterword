@@ -43,7 +43,7 @@ final class KeyboardCohereNano {
 
     private struct Loaded {
         let directory: URL
-        let runtime: CohereNanoRuntime
+        let runtime: CohereNanoRunner
     }
 
     private(set) var state: State = .idle
@@ -224,7 +224,7 @@ final class KeyboardCohereNano {
             var finishedOK = false
             defer { loads.end(loaded: finishedOK) }
             do {
-                var runtime: CohereNanoRuntime? = try await Self.load(installed)
+                var runtime: CohereNanoRunner? = try await Self.load(installed)
                 // A cancel (a memory warning, another engine) already settled the state.
                 guard let self, !Task.isCancelled else { return }
                 let verdict: CohereNanoKeyboardPolicy.LoadVerdict = precheckedPlan == true || self.verifiedDirectory == installed.directory
@@ -276,9 +276,9 @@ final class KeyboardCohereNano {
         ))
     }
 
-    private nonisolated static func load(_ installed: CohereNanoModelStore.Installed) async throws -> CohereNanoRuntime {
+    private nonisolated static func load(_ installed: CohereNanoModelStore.Installed) async throws -> CohereNanoRunner {
         try await Task.detached(priority: .utility) {
-            try CohereNanoRuntime(installed: installed)
+            try CohereNanoRunner(installed: installed)
         }.value
     }
 

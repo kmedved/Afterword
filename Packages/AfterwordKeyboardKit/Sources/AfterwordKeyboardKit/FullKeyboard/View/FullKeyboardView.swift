@@ -1002,7 +1002,9 @@ final class FullKeyboardView: UIView {
     /// another field): offered with Paste and ✕ until one is tapped.
     var stoppedNotice: KeyboardStripNotice? {
         guard model.hasFullAccess, let text = model.offeredDictation, !text.isEmpty else { return nil }
-        return KeyboardStripNotice(title: "Dictation ready", detail: text, button: "Paste", dismissible: true)
+        return KeyboardStripNotice(
+            title: model.fallbackNotice?.title ?? "Dictation ready", detail: text, button: "Paste", dismissible: true
+        )
     }
 
     /// A recording the keyboard couldn't transcribe yet: Retry and ✕ until one is tapped, or

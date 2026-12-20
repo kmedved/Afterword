@@ -383,49 +383,14 @@ public final class AfterwordKeyboardHost {
 /// bundled `en.names` capitalization share) — so sentence openers ("Fill", "Free", "Less") and
 /// lowercase technical collisions ("commute" vs "commit") are protected without affecting real names.
 public enum KeyboardCommonWordChecker {
-    private static let cache = OSAllocatedUnfairLock(initialState: [String: Bool]())
-    private static let maxCachedWords = 4_096
-    private static let namesList: BundledWordList? = KeyboardKitResources
-        .url(forResource: "en", withExtension: "names")
-        .flatMap(BundledWordList.init(url:))
-    private static let validList: BundledWordList? = KeyboardKitResources
-        .url(forResource: "en", withExtension: "valid")
-        .flatMap(BundledWordList.init(url:))
+    /// The two word lists in this package's bundle; Afterword copies them to the shared-speech
+    /// App Group so another app's formatting makes the same calls (`CommonEnglishWords`).
+    public static let namesURL = KeyboardKitResources.url(forResource: "en", withExtension: "names")
+    public static let validURL = KeyboardKitResources.url(forResource: "en", withExtension: "valid")
+    private static let words = CommonEnglishWords(names: namesURL, valid: validURL)
 
     public static func isCommonEnglishWord(_ raw: String) -> Bool {
-        let lower = raw.lowercased()
-        guard lower.count >= 2, lower.utf8.count <= 64,
-              lower.unicodeScalars.allSatisfy({ $0.isASCII && ($0.value >= 97 && $0.value <= 122) }) else {
-            return false
-        }
-        if let hit = cache.withLock({ $0[lower] }) {
-            return hit
-        }
-        let result = compute(lower)
-        cache.withLock { map in
-            if map.count >= maxCachedWords { map.removeAll(keepingCapacity: true) }
-            map[lower] = result
-        }
-        return result
-    }
-
-    private static func compute(_ lower: String) -> Bool {
-        // High capitalization share in Google Books Ngram data means it's predominantly a proper name.
-        if let nameShare = namesList?.value(of: lower), nameShare >= 90 {
-            return false
-        }
-        if validList?.contains(lower) == true {
-            return true
-        }
-        let checker = UITextChecker()
-        let range = NSRange(location: 0, length: lower.utf16.count)
-        return checker.rangeOfMisspelledWord(
-            in: lower,
-            range: range,
-            startingAt: 0,
-            wrap: false,
-            language: "en_US"
-        ).location == NSNotFound
+        words.isCommonEnglishWord(raw)
     }
 }
 

@@ -645,6 +645,11 @@ def pull(vault, dev, device_arg, now=None, clock=time.time):
         check_alerts(vault, now=refresh())
     except Exception as e:  # an alert must never fail a pull
         print(f"[alerts] {type(e).__name__}: {e}", file=sys.stderr)
+    # New Mic Calibration clips are scored at once, with the hub's Cohere 2B (CBT-75).
+    try:
+        calibration_after_ingest(vault, now=refresh())
+    except Exception as e:  # scoring must never fail a pull
+        print(f"[calibration] {type(e).__name__}: {e}", file=sys.stderr)
     return rec
 
 
@@ -1093,6 +1098,227 @@ def nightly(vault, devices, group, app=None, weekly=None, retranscribe=True, max
     return rec
 
 
+# ---------------------------------------------------------------------------------------------- Mic Calibration (CBT-75)
+
+CALIBRATION_MODES = {"airpods": "AirPods mic", "iphone-mic": "iPhone mic", "whisper": "Whisper Mode"}
+CALIBRATION_LATE_MS = 1500  # the phone's own rule (MicCalibration.lateStartMs)
+CALIBRATION_MAX_2B = 120
+
+
+def calibration_words(text):
+    """Lowercase words, apostrophes kept, punctuation dropped (the phone's MicCalibrationScoring.words)."""
+    t = (text or "").lower().replace("\u2019", "'")
+    return re.sub(r"[^\w']+|_", " ", t).split()
+
+
+def word_errors(reference, hypothesis):
+    """(word edit distance, reference word count)."""
+    ref, hyp = calibration_words(reference), calibration_words(hypothesis)
+    row = list(range(len(hyp) + 1))
+    for i in range(1, len(ref) + 1):
+        prev, row[0] = row[0], i
+        for j in range(1, len(hyp) + 1):
+            cur = row[j]
+            row[j] = min(row[j] + 1, row[j - 1] + 1, prev + (ref[i - 1] != hyp[j - 1]))
+            prev = cur
+    return row[len(hyp)], len(ref)
+
+
+def valid_calibration(tag):
+    return (isinstance(tag, dict) and isinstance(tag.get("run"), str) and tag["run"] and is_int(tag.get("round"))
+            and isinstance(tag.get("mode"), str) and is_int(tag.get("sentence")) and isinstance(tag.get("reference"), str))
+
+
+def calibration_clips(vault, now):
+    """Every kept Mic Calibration dictation (records carrying a `calibration` tag), as the reports may quote them."""
+    clips = []
+    devroot = vault.p("devices")
+    for name in sorted(os.listdir(devroot)) if is_dir(devroot) else []:
+        dev_dir = os.path.join(devroot, name)
+        if not (is_uuid(name) and is_dir(dev_dir)):
+            continue
+        floor, device = device_floor(vault, dev_dir, now)
+        gen = device.get("generation") if is_int(device.get("generation")) else None
+        for _, _, day in list_days(dev_dir):
+            for _, o, term in jsonl(read_bytes(os.path.join(day, "dictations.jsonl"))):
+                if not (term and valid_record("dictation", o, now) and o["capturedAt"] > floor
+                        and (gen is None or o.get("generation") == gen) and valid_calibration(o.get("calibration"))):
+                    continue
+                clips.append({"deviceID": name, "day": day, "record": o, "tag": o["calibration"]})
+    return clips
+
+
+def hub_2b(day, rid):
+    """The nightly's Cohere 2B transcript for a clip (`derived/<id>.asr.json`), or None."""
+    refs = read_json(os.path.join(day, "derived", f"{rid}.asr.json")) or {}
+    for t in refs.get("transcripts") or []:
+        if isinstance(t, dict) and t.get("engine") == "cohere-2b" and isinstance(t.get("text"), str):
+            return t["text"]
+    return None
+
+
+def calibration_text(o):
+    """What went into the field, as the phone scored it (its result is the dictation's final text)."""
+    for key in ("insertedText", "cleanedText", "formattedText", "rawText"):
+        if isinstance(o.get(key), str):
+            return o[key]
+    return ""
+
+
+def calibration_broken(o, tag):
+    """The phone's own rule (MicCalibrationScoring.brokenReason): nothing came back, a late start, or far too short."""
+    if not calibration_words(calibration_text(o)):
+        return "nothing came back"
+    if is_int(tag.get("startDelayMs")) and tag["startDelayMs"] > CALIBRATION_LATE_MS:
+        return "late start"
+    secs = o.get("audioSeconds")
+    if is_num(secs) and secs < max(0.9, 0.15 * len(calibration_words(tag["reference"]))):
+        return "too short"
+    return None
+
+
+def median(values):
+    v = sorted(values)
+    if not v:
+        return None
+    return v[len(v) // 2] if len(v) % 2 else (v[len(v) // 2 - 1] + v[len(v) // 2]) / 2
+
+
+def calibration_summary(clips):
+    """Per run, per round: word error rates against the shown sentence (the phone's live text and the hub's 2B),
+    the start delay, which mic the sound points to, and the clips the phone's rule calls broken."""
+    runs = {}
+    seen = set()
+    for c in sorted(clips, key=lambda c: c["record"]["capturedAt"]):
+        tag, o = c["tag"], c["record"]
+        # One clip per sentence, the first, as on the phone (a second press for the same sentence isn't scored).
+        key = (tag["run"], tag["round"], tag["sentence"])
+        if key in seen:
+            continue
+        seen.add(key)
+        run = runs.setdefault(tag["run"], {"run": tag["run"], "place": tag.get("place"), "deviceID": c["deviceID"],
+                                           "startedAt": o["capturedAt"], "rounds": {}, "sources": []})
+        # `capturedAt` too: the Mac's report sweep reads sources as TrainingSourceRef and drops a report without it.
+        run["sources"].append({"kind": "dictation", "deviceID": c["deviceID"], "id": o["id"], "capturedAt": o["capturedAt"]})
+        rnd = run["rounds"].setdefault(tag["round"], {"round": tag["round"], "mode": tag["mode"], "clips": []})
+        two_b = hub_2b(c["day"], o["id"])
+        live = word_errors(tag["reference"], calibration_text(o))
+        rnd["clips"].append({
+            "id": o["id"], "sentence": tag["sentence"], "words": live[1], "liveErrors": live[0],
+            "hub2bErrors": word_errors(tag["reference"], two_b)[0] if two_b is not None else None,
+            "broken": calibration_broken(o, tag), "startDelayMs": tag.get("startDelayMs"),
+            "micBySound": tag.get("micBySound"), "lowBandDB": tag.get("lowBandDB"), "hqBluetooth": tag.get("hqBluetooth"),
+            "p90DBFS": (o.get("levels") or {}).get("activeP90DBFS"), "sampleRate": o.get("sampleRate"),
+            "engine": o.get("actualEngine")})
+    out = []
+    for run in runs.values():
+        rounds = []
+        for n in sorted(run["rounds"]):
+            r = run["rounds"][n]
+            ok = [c for c in r["clips"] if not c["broken"]]
+            words = sum(c["words"] for c in ok)
+            with_2b = [c for c in ok if c["hub2bErrors"] is not None]
+            words_2b = sum(c["words"] for c in with_2b)
+            mics = [c["micBySound"] for c in r["clips"] if c["micBySound"]]
+            hq = [c["hqBluetooth"] for c in r["clips"] if isinstance(c["hqBluetooth"], bool)]
+            rounds.append({
+                "round": n, "mode": r["mode"], "clips": len(r["clips"]), "scored": len(ok), "broken": len(r["clips"]) - len(ok),
+                "liveWER": round(sum(c["liveErrors"] for c in ok) / words, 4) if words else None,
+                "hub2bWER": round(sum(c["hub2bErrors"] for c in with_2b) / words_2b, 4) if words_2b else None,
+                "hub2bClips": len(with_2b),
+                "medianStartDelayMs": median([c["startDelayMs"] for c in r["clips"] if is_int(c["startDelayMs"])]),
+                "medianLowBandDB": median([c["lowBandDB"] for c in r["clips"] if is_num(c["lowBandDB"])]),
+                "micBySound": max(set(mics), key=mics.count) if mics else None,
+                "hqBluetooth": all(hq) if hq else None,
+                "medianP90DBFS": median([c["p90DBFS"] for c in r["clips"] if is_num(c["p90DBFS"])]),
+                "clipDetail": r["clips"]})
+        out.append({"run": run["run"], "place": run["place"], "deviceID": run["deviceID"], "startedAt": run["startedAt"],
+                    "rounds": rounds, "sources": run["sources"]})
+    return out
+
+
+def calibration_markdown(run, now):
+    started = datetime.datetime.fromtimestamp(run["startedAt"]).strftime("%Y-%m-%d %H:%M")
+    lines = [f"# Mic Calibration · {run.get('place') or '?'} · {started}", "",
+             "| Round | Setup | Scored | Phone WER | Hub 2B WER | Start | Sounds like | Level |",
+             "|---|---|---|---|---|---|---|---|"]
+    pct = lambda x: "—" if x is None else f"{100 * x:.1f}%"
+    for r in run["rounds"]:
+        start = "—" if r["medianStartDelayMs"] is None else f"{r['medianStartDelayMs'] / 1000:.1f} s"
+        mic = {"airpods": "AirPods", "iphone": "iPhone"}.get(r["micBySound"], "—")
+        if r["medianLowBandDB"] is not None:
+            mic += f" ({r['medianLowBandDB']:+.0f} dB low end)"
+        if r["hqBluetooth"] is not None:
+            mic += ", HQ link" if r["hqBluetooth"] else ", link not HQ"
+        level = "—" if r["medianP90DBFS"] is None else f"{r['medianP90DBFS']:.0f} dBFS"
+        scored = f"{r['scored']}/{r['clips']}" + (f" ({r['broken']} broken)" if r["broken"] else "")
+        hub = pct(r["hub2bWER"]) + ("" if r["hub2bClips"] == r["scored"] else f" ({r['hub2bClips']}/{r['scored']} heard)")
+        setup = CALIBRATION_MODES.get(r["mode"], r["mode"])
+        lines.append(f"| {r['round']} | {setup} | {scored} | {pct(r['liveWER'])} | {hub} | {start} | {mic} | {level} |")
+    lines += ["", "Broken clips (nothing back, audio over 1.5 s late, or far too short) aren't in the error rates: "
+              "they measure the capture, not the mic. Hub 2B is Cohere 2B re-transcribing the same audio on the hub.", ""]
+    return "\n".join(lines)
+
+
+def write_calibration_report(vault, run, now):
+    reports = ensure_dir(vault.root, "reports")
+    stem = f"calibration-{run['run']}"
+    manifest = {"schema": REPORT_SCHEMA, "kind": "calibration", "generatedAt": now, "run": run["run"],
+                "place": run.get("place"), "rounds": [{k: v for k, v in r.items() if k != "clipDetail"} for r in run["rounds"]],
+                "clips": [c for r in run["rounds"] for c in r["clipDetail"]], "sources": run["sources"]}
+    atomic_write(os.path.join(reports, stem + ".json"), json.dumps(manifest, sort_keys=True, indent=1).encode())
+    atomic_write(os.path.join(reports, stem + ".md"), calibration_markdown(run, now).encode())
+    return os.path.join(reports, stem + ".md")
+
+
+def calibration(vault, app=None, retranscribe=True, now=None, run=subprocess.run, out=sys.stdout):
+    """Scores every Mic Calibration run against its sentences, first asking the Mac app (the nightly's re-transcription,
+    Cohere 2B only, no daily report) for any clip the hub hasn't heard yet. Writes reports/calibration-<run>.{json,md}."""
+    now = time.time() if now is None else now
+    clips = calibration_clips(vault, now)
+    if not clips:
+        print("No Mic Calibration clips in the vault yet.", file=out)
+        return []
+    missing = [c for c in clips if c["record"].get("audioFile") and hub_2b(c["day"], c["record"]["id"]) is None]
+    binary = app_binary(app)
+    if missing and retranscribe:
+        if os.access(binary, os.X_OK):
+            cmd = [binary, "--training-nightly", "--vault", vault.root, "--engines", "cohere-2b", "--no-daily",
+                   "--max-clips", str(CALIBRATION_MAX_2B)]
+            try:
+                p = run(cmd, capture_output=True, text=True, timeout=NIGHTLY_TIMEOUT)
+                if p.returncode != 0:
+                    print(f"[calibration] the app's re-transcription failed (exit {p.returncode})", file=out)
+            except (OSError, subprocess.SubprocessError) as e:
+                print(f"[calibration] {type(e).__name__}: {e}", file=out)
+            clips = calibration_clips(vault, now)
+        else:
+            print(f"[calibration] no Afterword app at {binary}: scoring without Cohere 2B", file=out)
+    runs = calibration_summary(clips)
+    for r in runs:
+        path = write_calibration_report(vault, r, now)
+        print(f"# {path}\n", file=out)
+        print(calibration_markdown(r, now), file=out)
+    return runs
+
+
+def calibration_after_ingest(vault, now=None):
+    """After a pull: score Mic Calibration runs that have clips without a hub 2B transcript or without a report.
+    Quick and silent when there are none."""
+    now = time.time() if now is None else now
+    clips = calibration_clips(vault, now)
+    stale = set()
+    for c in clips:
+        run = c["tag"]["run"]
+        report = vault.p("reports", f"calibration-{run}.json")
+        m = read_json(report)
+        if (not m or c["record"]["id"] not in {s.get("id") for s in m.get("sources") or []}
+                or (c["record"].get("audioFile") and hub_2b(c["day"], c["record"]["id"]) is None)):
+            stale.add(run)
+    if stale:
+        calibration(vault, now=now, out=io.StringIO())
+
+
 # ---------------------------------------------------------------------------------------------- clip-health alerts
 
 def osascript_notify(title, message):
@@ -1209,7 +1435,8 @@ def find_alerts(vault, now, notified_up_to):
     alert needs a burst at least ALERT_COOLDOWN of captures later."""
     by_dev = {}
     for dev, o, outcome in kept_dictations(vault, now):
-        if now - ALERT_LOOKBACK < o["capturedAt"] <= now:
+        # Mic Calibration rounds test setups on purpose (a broken round is the point): never an alert.
+        if now - ALERT_LOOKBACK < o["capturedAt"] <= now and not o.get("calibration"):
             by_dev.setdefault(dev, []).append((o, outcome))
     alerts = []
     for dev, items in sorted(by_dev.items()):
@@ -1368,7 +1595,8 @@ def listen_queue(vault, days=2.0, now=None):
     now = time.time() if now is None else now
     out = []
     for dev, o, outcome in kept_dictations(vault, now):
-        if o["capturedAt"] <= now - days * DAY:
+        # Mic Calibration clips are scored against the sentence shown (`calibration`), not heard blind.
+        if o["capturedAt"] <= now - days * DAY or o.get("calibration"):
             continue
         path = audio_path(vault, dev, o)
         if not path:
@@ -4459,6 +4687,10 @@ def main(argv=None):
     ila.add_argument("--dry-run", action="store_true", help="print the plist and commands; change nothing")
     ula = sub.add_parser("uninstall-listen-agent", help="stop listening by itself (keeps what was heard)")
     ula.add_argument("--dry-run", action="store_true", help="print the commands; change nothing")
+    cal = sub.add_parser("calibration", parents=[common],
+                         help="score Mic Calibration runs against their sentences (hub Cohere 2B re-score included)")
+    cal.add_argument("--app", help=f"the Afterword Mac app for the 2B re-score (default: $AFTERWORD_APP or {DEFAULT_APP})")
+    cal.add_argument("--no-retranscribe", action="store_true", help="score with the transcripts already on the hub")
     r = sub.add_parser("report", parents=[common], help="print the newest daily (or weekly) report")
     r.add_argument("--weekly", action="store_true", help="the weekly report")
     c = sub.add_parser("cases", parents=[common], help="list dictations that can become test cases")
@@ -4570,6 +4802,9 @@ def main(argv=None):
     if args.cmd == "listen-auto":
         rec = listen_auto(vault, args.codex, max(0.0, args.days), max(0, args.max), args.dry_run)
         return 1 if rec["failed"] and not rec["heard"] else 0
+    if args.cmd == "calibration":
+        calibration(vault, app=args.app, retranscribe=not args.no_retranscribe)
+        return 0
     if args.cmd == "report":
         path = latest_report(vault, "weekly" if args.weekly else "daily")
         if not path:

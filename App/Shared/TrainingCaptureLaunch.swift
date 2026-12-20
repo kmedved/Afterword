@@ -27,6 +27,10 @@ enum TrainingCaptureLaunch {
             store.sweep()
             #else
             TrainingCaptureBuild.removeLeftovers(at: root)
+            // No capture here, so no inbox: other apps see no status and leave no clips.
+            if let container = SharedSpeechModels.sharedSpeechContainer {
+                try? FileManager.default.removeItem(at: SharedSpeechTrainingInbox.directory(in: container))
+            }
             #endif
         }
         #elseif os(macOS)
@@ -92,13 +96,37 @@ enum PhoneTrainingCapture {
             return
         }
         let diagnostics = diagnosticFiles
+        let log = AfterwordStore.shared.log
         queue.async {
+            importInbox(log: log)
             let outcome = uploader.sendStore(full: full, force: force)
             uploader.sendDiagnostics(diagnostics, force: force)
             if let completion {
                 Task { @MainActor in completion(outcome) }
             }
         }
+    }
+
+    /// The shared-speech training inbox (DEC-72): says whether capture takes other apps' clips
+    /// now (`status.json`), then files T3 Tabs' waiting clips into the store (source `ios-t3`), so
+    /// the upload that follows carries them. Runs on `queue`.
+    nonisolated private static func importInbox(log: AppLog) {
+        guard let store = KeyboardKitStorage.containerURL.map({
+            TrainingStore(root: $0.appendingPathComponent(TrainingCaptureBuild.appGroupRelativePath, isDirectory: true))
+        }), let container = SharedSpeechModels.sharedSpeechContainer else { return }
+        let inbox = SharedSpeechTrainingInbox.directory(in: container)
+        SharedSpeechTrainingInbox.publishStatus(of: store, to: inbox)
+        let result = SharedSpeechTrainingInbox.importClips(from: inbox, into: store)
+        if result != SharedSpeechTrainingInbox.ImportResult() {
+            log.info("Training inbox: \(result.imported) imported, \(result.expired) expired, \(result.notCapturing) while not capturing, \(result.unreadable) unreadable, \(result.failed) not kept, \(result.orphans) orphaned audio")
+        }
+    }
+
+    /// Capture was turned on or off, paused or resumed, or its window changed: tell other apps now.
+    static func publishInboxStatus() {
+        guard let store, let container = SharedSpeechModels.sharedSpeechContainer else { return }
+        let inbox = SharedSpeechTrainingInbox.directory(in: container)
+        queue.async { SharedSpeechTrainingInbox.publishStatus(of: store, to: inbox) }
     }
 
     /// iOS woke the app for the answers to the app's or the keyboard's uploads.

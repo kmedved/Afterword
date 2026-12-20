@@ -8,20 +8,11 @@ public enum WarmDictationPolicy {
     public static let maxRecordingDuration: TimeInterval = 600
     /// Shorter than this is "No speech heard".
     public static let minimumDuration: TimeInterval = 0.3
-    /// A recording whose loudest sample stays under this is silence in normal mode (-40 dBFS).
-    public static let silencePeak: Float = 0.01
-    /// Digital-silence floor in Whisper Mode (-60 dBFS), matching `CohereLoopGuard.silencePeakThreshold`
-    /// so quiet whispered speech between -60 dBFS and -40 dBFS is never discarded as silence.
-    public static let whisperSilencePeak: Float = CohereLoopGuard.silencePeakThreshold
+    /// Peak amplitude, independent of the speech detector used for live previews.
+    public static let silencePeak = CohereLoopGuard.silencePeakThreshold
 
-    /// Effective peak silence threshold for normal vs Whisper Mode.
-    public static func silencePeakThreshold(whisperMode: Bool) -> Float {
-        whisperMode ? whisperSilencePeak : silencePeak
-    }
-
-    /// True when `loudestPeak` is below the active silence threshold.
-    public static func isSilent(loudestPeak: Float, whisperMode: Bool) -> Bool {
-        loudestPeak < silencePeakThreshold(whisperMode: whisperMode)
+    public static func isSilent(loudestPeak: Float) -> Bool {
+        loudestPeak < silencePeak
     }
 
     public static let appleSpeechNeedsIOS26Message = "Apple Speech dictation needs iOS 26; choose Parakeet in Keyboard Settings"
@@ -57,9 +48,9 @@ public enum WarmDictationPolicy {
     }
 
     /// What a recording `elapsed` long does about the cap.
-    public static func capAction(elapsed: TimeInterval, loudestPeak: Float, whisperMode: Bool = false) -> CapAction {
+    public static func capAction(elapsed: TimeInterval, loudestPeak: Float) -> CapAction {
         guard elapsed >= maxRecordingDuration else { return .keepRecording }
-        return loudestPeak >= silencePeakThreshold(whisperMode: whisperMode) ? .finish : .cancelSilent
+        return isSilent(loudestPeak: loudestPeak) ? .cancelSilent : .finish
     }
 
     public enum StartDecision: Equatable, Sendable {

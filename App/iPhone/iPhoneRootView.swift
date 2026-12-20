@@ -1165,13 +1165,17 @@ private struct PhoneRecordingDetail: View {
 
             Divider()
 
-            Toggle(
-                "Clean Background Noise First",
-                isOn: Binding(
-                    get: { store.settings.denoiseBeforeTranscription },
-                    set: { store.settings.denoiseBeforeTranscription = $0 }
-                )
-            )
+            Button {
+                Task {
+                    await store.requestRetranscription(
+                        recordingID: recording.id,
+                        engineID: store.resolvedDefaultEngineID,
+                        denoiseOverride: true
+                    )
+                }
+            } label: {
+                Label("Transcribe Again, Cleaning Noise First", systemImage: "waveform.badge.minus")
+            }
 
             Divider()
 
@@ -2015,7 +2019,7 @@ private struct PhoneAudioEnhancementSettings: View {
     var body: some View {
         let quality = settings.effectiveDenoiseQuality
         let transcription = store.transcription
-        let showDenoiseDetails = settings.denoiseBeforeTranscription
+        let showDenoiseDetails = store.transcription?.installedDenoiseQualities.isEmpty == false
             || transcription?.installedDenoiseQualities.isEmpty == false
             || transcription?.downloadingDenoiseQuality != nil
         let showDiarizerDetails = settings.diarizeDuringTranscription
@@ -2033,8 +2037,8 @@ private struct PhoneAudioEnhancementSettings: View {
                 }
             }
             VStack(alignment: .leading, spacing: 4) {
-                Toggle("Clean Background Noise", isOn: $settings.denoiseBeforeTranscription)
-                Text("Reduces wind, fan, and room noise on a temporary copy before transcribing. Your original recording stays untouched.")
+                LabeledContent("Clean Background Noise", value: "Automatic")
+                Text("Automatic: cleans a temporary copy before transcribing when the recording is noisy and the engine is Parakeet, the only one it measurably helps. Your original recording stays untouched.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

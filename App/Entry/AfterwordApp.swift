@@ -116,6 +116,9 @@ final class AfterwordAppDelegate: NSObject, UIApplicationDelegate {
     ) -> Bool {
         AfterwordStore.shared.startServices()
         TrainingCaptureLaunch.run()
+        #if AFTERWORD_OWNER_BUILD
+        SharedSpeechCheck.start(log: AfterwordStore.shared.log)
+        #endif
         if !DemoSeedService.shouldSeedOnLaunch {
             application.registerForRemoteNotifications()
         }
@@ -145,18 +148,34 @@ final class AfterwordAppDelegate: NSObject, WKApplicationDelegate {
 @MainActor
 final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
     private var lastActivationRefresh: Date?
+    /// The LaunchAgent's supervisor watches this copy (CBT-90).
+    private var isSupervised = false
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // A normal Quit: the supervisor leaves the app closed (a crash or a kill never gets here).
+        if isSupervised { LoginItemService.markCleanQuit() }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if ProcessInfo.processInfo.arguments.contains("--register-login-item") {
-            do {
-                try SMAppService.mainApp.register()
-                print("[OK] Registered Login Item (status=\(SMAppService.mainApp.status.rawValue))")
-                exit(0)
-            } catch {
-                fputs("[FAIL] Could not register Login Item: \(error.localizedDescription)\n", stderr)
+            let loginItem = LoginItemService()
+            loginItem.setEnabled(true)
+            if let error = loginItem.lastError {
+                fputs("[FAIL] Could not register Launch at Login: \(error)\n", stderr)
                 exit(1)
             }
+            print("[OK] Launch at Login on (LaunchAgent \(LoginItemService.label), restarts after a crash)")
+            exit(0)
         }
+        #if !DEBUG
+        // Restart after a crash (CBT-90): the LaunchAgent's supervisor watches this copy and opens it
+        // again unless it quits normally. Never for a run with `--` options (the nightly, verifiers).
+        let plainLaunch = !ProcessInfo.processInfo.arguments.dropFirst().contains { $0.hasPrefix("--") }
+        if plainLaunch, !DemoSeedService.shouldSeedOnLaunch {
+            LoginItemService().adoptLaunch()
+            isSupervised = true
+        }
+        #endif
         AfterwordStore.shared.startServices()
         TrainingCaptureLaunch.run()
         if !DemoSeedService.shouldSeedOnLaunch {
@@ -704,14 +723,7 @@ private enum MacEngineVerifier {
             }
             let partials = await partialCount.value
 
-            var detail = "partials \(partials)"
-            if let stats = (session as? MacParakeetDictationSession)?.stats {
-                let phraseAverage = stats.phraseDecodeMs.isEmpty
-                    ? 0 : stats.phraseDecodeMs.reduce(0, +) / stats.phraseDecodeMs.count
-                let tail = stats.tailDecodeMs.map { "tail \($0) ms on \(stats.tailSamples / 16) ms" } ?? "no tail"
-                detail = "phrases \(stats.closedPhrases)+\(stats.tailDecodeMs == nil ? 0 : 1), backlog \(stats.backlogWaitMs) ms, \(tail), "
-                    + "phrase decode avg \(phraseAverage) ms max \(stats.phraseDecodeMs.max() ?? 0) ms, \(detail)"
-            }
+            let detail = "partials \(partials)"
             print("[Run \(run)/\(runs)] key-up→paste \(keyUpToPaste) ms, capture-end→paste \(captureEndToPaste) ms, finish \(finishMs) ms (session \(result.finishMs) ms), pipeline \(output.formatMs) ms, begin \(beginMs) ms, audio \(result.audioDurationMs) ms, \(detail)\(captureDetail)")
             // Never the transcript itself: bench logs end up on disk.
             print("    text \(result.rawText.count) chars\(result.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? " (EMPTY — counts as a failed run)" : "")")
@@ -1551,10 +1563,8 @@ private enum MacEngineVerifier {
         // 2b. Fast Local (Hex's CleanupTaggerV3.1): routing, then the real model end to end.
         try await verifyFastLocalCleanup()
 
-        // 2c. Automatic + opt-in BYOK Cloud allowlist & legacy model reconciliation.
-        var autoCloudPrefs = MacDictationPreferences()
-        autoCloudPrefs.cleanupTier = .automatic
-        autoCloudPrefs.cloudCleanup.useCloudInAutomatic = true
+        // 2c. Verify the actual defaults rather than opting the test into cloud cleanup.
+        let autoCloudPrefs = MacDictationPreferences()
         for (bundleID, title, expected) in [
             ("net.whatsapp.WhatsApp", nil, DictationCleanupTier.anthropicCloud),
             ("com.apple.Notes", nil, DictationCleanupTier.anthropicCloud),
@@ -1572,10 +1582,11 @@ private enum MacEngineVerifier {
                 throw VerificationError("Automatic+BYOK routing wrong for \(bundleID): got \(resolved), expected \(expected)")
             }
         }
-        guard DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.google]) == .gemini35FlashLite else {
-            throw VerificationError("Legacy opus55 -> gemini35FlashLite reconciliation failed")
+        guard autoCloudPrefs.cloudCleanup.model == .gemini35FlashLite,
+              !autoCloudPrefs.cloudCleanup.sendSurroundingContext else {
+            throw VerificationError("Unexpected default cleanup model or cursor context")
         }
-        print("[OK] Automatic+BYOK routing (chat/notes -> Cloud; Terminal/T3 Code/Darko Viewer/CRD -> Rules Only) and legacy model reconciliation verified")
+        print("[OK] Automatic uses Flash-Lite for eligible apps with a key and keeps coding apps and terminals on rules")
 
         // 3. On-device Apple Foundation Models real inference (when Apple Intelligence is available on this Mac).
         if availability.available {

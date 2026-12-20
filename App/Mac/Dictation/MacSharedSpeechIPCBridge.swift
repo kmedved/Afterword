@@ -157,8 +157,7 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
             locale: sessionPrefs.locale,
             contextualStrings: sessionPrefs.vocabulary.recognitionHints,
             boostingTerms: sessionPrefs.vocabulary.boostingTerms(projectSymbols: snapshot.projectSymbols),
-            vocabularyBoostingEnabled: sessionPrefs.vocabularyBoostingEnabled,
-            whisperMode: sessionPrefs.whisperMode
+            vocabularyBoostingEnabled: sessionPrefs.vocabularyBoostingEnabled
         )
 
         let session: any MacDictationRecognitionSession

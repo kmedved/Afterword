@@ -428,7 +428,7 @@ final class AfterwordStore: ObservableObject {
                 .store(in: &cancellables)
             // Mirror existing personal vocabulary into the narrow shared-speech App Group on launch (offline-safe).
             if let bridge = session.bridge ?? KeyboardBridge.shared() {
-                SharedSpeechModels.mirrorVocabulary(bridge.preferences.vocabulary, log: log)
+                SharedSpeechModels.mirrorPreferences(bridge.preferences, log: log)
             }
             // Sync iPhone keyboard dictionary changes to the narrow shared-speech group (offline-safe)
             // and up to CloudKit's `Library` zone.
@@ -436,8 +436,9 @@ final class AfterwordStore: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, !self.isApplyingCloudDictationToKeyboard,
                           let bridge = self.dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
-                    let vocabulary = bridge.preferences.vocabulary
-                    SharedSpeechModels.mirrorVocabulary(vocabulary, log: self.log)
+                    let preferences = bridge.preferences
+                    let vocabulary = preferences.vocabulary
+                    SharedSpeechModels.mirrorPreferences(preferences, log: self.log)
                     await self.cloudSync?.syncLocalDictation(vocabulary: vocabulary, appProfiles: nil)
                 }
             }
@@ -553,6 +554,8 @@ final class AfterwordStore: ObservableObject {
                 allowedFolderNames: allowedFolders,
                 log: log
             )
+            await SharedSpeechModels.parakeetMirror.mirrorCohereNano(log: log)
+            SharedSpeechModels.mirrorWordLists(log: log)
         }
         return shared
         #else
@@ -644,6 +647,10 @@ final class AfterwordStore: ObservableObject {
         transcription?.scheduleDrain()
         #if os(iOS)
         await ingestSharedInboxIfNeeded()
+        // Settings changed in the keyboard while the app was suspended reach other apps now.
+        if let bridge = dictationSession?.bridge ?? KeyboardBridge.shared() {
+            SharedSpeechModels.mirrorPreferences(bridge.preferences, log: log)
+        }
         #endif
         let syncedRecently = lastLaunchSyncAt.map { Date().timeIntervalSince($0) < 15 } ?? false
         if !DemoSeedService.shouldSeedOnLaunch && !syncedRecently {
@@ -718,13 +725,26 @@ final class AfterwordStore: ObservableObject {
     /// the buttons.
     func ensureKeyboardModel() async {
         guard !Self.isDemoMode, let coordinator = transcription,
-              let preferences = (dictationSession?.bridge ?? KeyboardBridge.shared())?.preferences else { return }
+              let bridge = dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
+        let preferences = bridge.preferences
+        // Automatic engine (CBT-86): the keyboard uses the best engine installed now, and the best
+        // one for this iPhone downloads on Wi-Fi; an engine picked in Settings is kept as is.
+        resolveAutomaticKeyboardEngine(bridge: bridge, coordinator: coordinator)
+        // Use in-keyboard capture when available and keep a fallback warm session for 15 minutes.
+        if preferences.captureMode != .automatic || preferences.warmDuration != .fifteenMinutes {
+            bridge.updatePreferences { $0.captureMode = .automatic; $0.warmDuration = .fifteenMinutes }
+            KeyboardBridgeSignal.preferences.post()
+            log.info("Keyboard capture set to Automatic, warm session kept 15 minutes")
+        }
+        let wanted = preferences.automaticEngine
+            ? KeyboardAutomaticEngine.target(nanoEligible: CohereNanoKeyboardPolicy.isEligible())
+            : KeyboardAutomaticEngine.Choice(engine: preferences.warmEngine, parakeetVariant: preferences.parakeetVariant)
         var speechModel: String?
-        switch preferences.warmEngine {
+        switch wanted.engine {
         case .appleSpeech:
             break
         case .parakeet:
-            let variant = preferences.parakeetVariant
+            let variant = wanted.parakeetVariant
             if !coordinator.installedParakeetVariants.contains(variant), !keyboardModelAutoDownloads.contains(variant) {
                 speechModel = variant
             }
@@ -734,7 +754,7 @@ final class AfterwordStore: ObservableObject {
                 speechModel = id
             }
         }
-        let wantsTagger = preferences.hostCleanupTier == .localTagger
+        let wantsTagger = (preferences.hostCleanupTier == .localTagger || preferences.hostCleanupTier == .automatic)
             && PhoneCleanupTaggerInstaller.shared.status == .notInstalled
             && !keyboardModelAutoDownloads.contains("cleanup-tagger")
         guard speechModel != nil || wantsTagger else { return }
@@ -747,12 +767,33 @@ final class AfterwordStore: ObservableObject {
         if let model = speechModel {
             keyboardModelAutoDownloads.insert(model)
             log.info("Downloading the keyboard's \(model) model on an unmetered network")
-            if preferences.warmEngine == .cohereNano {
+            if wanted.engine == .cohereNano {
                 await coordinator.downloadCohereNanoModel()
             } else {
                 await coordinator.downloadParakeetModel(variant: model)
             }
+            resolveAutomaticKeyboardEngine(bridge: bridge, coordinator: coordinator)
         }
+    }
+
+    /// Points an Automatic keyboard at the best engine installed now (`KeyboardAutomaticEngine`).
+    func resolveAutomaticKeyboardEngine(bridge: KeyboardBridge, coordinator: TranscriptionCoordinator) {
+        let current = bridge.preferences
+        guard current.automaticEngine else { return }
+        let best = KeyboardAutomaticEngine.resolve(
+            nanoEligible: CohereNanoKeyboardPolicy.isEligible(),
+            nanoInstalled: CohereNanoModelStore.isInstalled(),
+            installedParakeet: coordinator.installedParakeetVariants,
+            preferredParakeet: current.parakeetVariant
+        )
+        guard current.warmEngine != best.engine || current.parakeetVariant != best.parakeetVariant else { return }
+        bridge.updatePreferences { preferences in
+            guard preferences.automaticEngine else { return }
+            preferences.warmEngine = best.engine
+            preferences.parakeetVariant = best.parakeetVariant
+        }
+        KeyboardBridgeSignal.preferences.post()
+        log.info("Keyboard engine (Automatic): \(best.engine.rawValue)\(best.engine == .parakeet ? " \(best.parakeetVariant)" : "")")
     }
     #endif
 

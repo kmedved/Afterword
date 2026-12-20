@@ -176,7 +176,7 @@ struct Phase4CleanupTests {
         #expect(resolved.options.codeSymbols == true)
         #expect(resolved.options.endsWithPeriod == false)
 
-        // Unknown cleanupTier in persisted JSON falls back safely to the default (.localTagger) without losing other keys.
+        // Unknown stored tiers stay local without losing other keys.
         let badJSON = #"{"cleanupTier":"future_tier","editModeEnabled":false}"#.data(using: .utf8)!
         let decoded = try JSONDecoder().decode(MacDictationPreferences.self, from: badJSON)
         #expect(decoded.cleanupTier == .localTagger)
@@ -281,7 +281,7 @@ struct Phase4CleanupTests {
         #expect(explicit.resolvedCleanupTier(forBundleID: "com.example.Editor") == .rulesOnly)
         #expect(explicit.resolvedCleanupTier(forBundleID: "com.apple.ScreenSharing") == .rulesOnly)
 
-        // Tolerant decoding: the new tier round-trips, and an unknown tier keeps the default.
+        // An explicit local choice round-trips. Unknown stored tiers stay local.
         var saved = MacDictationPreferences()
         saved.cleanupTier = .localTagger
         let decoded = try JSONDecoder().decode(MacDictationPreferences.self, from: JSONEncoder().encode(saved))
@@ -606,13 +606,19 @@ struct Phase4CleanupTests {
         #expect(decodedExplicit.hostCloudModel == .sonnet55)
     }
 
-    @Test("Automatic cleanup tier routes allowlisted prose apps to BYOK Cloud only when opted in with a key, while protecting code/terminals/remote viewers")
+    @Test("Automatic defaults to Gemini for keyed prose apps while protecting code, terminals and denied apps")
     func automaticBYOKCloudAllowlistAndModelReconciliation() throws {
         var prefs = MacDictationPreferences()
-        prefs.cleanupTier = .automatic
-        prefs.cloudCleanup.useCloudInAutomatic = true
+        #expect(prefs.cleanupTier == .automatic)
+        #expect(prefs.cloudCleanup.useCloudInAutomatic)
+        #expect(prefs.cloudCleanup.model == .gemini35FlashLite)
+        #expect(prefs.cloudCleanup.model.provider == .google)
+        #expect(!prefs.cloudCleanup.sendSurroundingContext)
+        let missing = try JSONDecoder().decode(MacDictationPreferences.self, from: Data("{}".utf8))
+        #expect(missing.cleanupTier == prefs.cleanupTier)
+        #expect(missing.cloudCleanup == prefs.cloudCleanup)
 
-        // Allowlisted chat/mail/notes apps use Cloud when opted in + key present, else Apple FM.
+        // Without a matching key, Automatic keeps prose on the Mac.
         #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp", hasConfiguredCloudKey: true) == .anthropicCloud)
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.MobileSMS", hasConfiguredCloudKey: true) == .anthropicCloud)
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.mail", hasConfiguredCloudKey: true) == .anthropicCloud)
@@ -626,20 +632,40 @@ struct Phase4CleanupTests {
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.google.Chrome", windowTitle: "M5 - Chrome Remote Desktop", hasConfiguredCloudKey: true) == .rulesOnly)
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.1password.1password", hasConfiguredCloudKey: true) == .rulesOnly)
 
-        // With opt-in flag off (default), allowlisted apps stay strictly on-device even if a key exists.
+        prefs.deniedCloudBundleIDs = ["com.apple.mail"]
+        #expect(!prefs.resolvedCleanupTier(forBundleID: "com.apple.mail", hasConfiguredCloudKey: true).usesCloud)
+        // Even with a key, an explicit opt-out stays local.
         prefs.cloudCleanup.useCloudInAutomatic = false
         #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp", hasConfiguredCloudKey: true) == .foundationModels)
 
-        // Tolerant decode defaults useCloudInAutomatic to false for existing configs.
+        prefs.cloudCleanup.model = .sonnet55
+        prefs.cloudCleanup.sendSurroundingContext = true
+        let stored = try JSONDecoder().decode(MacDictationPreferences.self, from: JSONEncoder().encode(prefs))
+        #expect(stored.cloudCleanup == prefs.cloudCleanup)
+        prefs.cleanupTier = .anthropicCloud
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Terminal", hasConfiguredCloudKey: true) == .rulesOnly)
+
+        // Don't enable a different provider for existing legacy settings.
         let legacyConfig = try JSONDecoder().decode(DictationCloudCleanupConfig.self, from: Data(#"{"model":"claude-opus-5-5"}"#.utf8))
         #expect(legacyConfig.model == .opus55)
         #expect(!legacyConfig.useCloudInAutomatic)
 
-        // Legacy unconfigured model reconciles to a configured provider's recommended default.
+        // Alternative providers are suggestions for the Switch button only.
         #expect(DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.google]) == .gemini35FlashLite)
         #expect(DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.openai]) == .gpt61Terra)
         #expect(DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.anthropic, .google]) == .opus55)
         #expect(DictationCloudCleanupConfig.reconciledModel(current: .gemini35FlashLite, configuredProviders: []) == .gemini35FlashLite)
+    }
+
+    @Test("Automatic uses local fallback for missing keys and network loss, never a privacy block or cancellation")
+    func automaticFallback() {
+        #expect(AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.missingAPIKey))
+        #expect(AutomaticCleanupStage.isUnavailable(URLError(.notConnectedToInternet)))
+        #expect(AutomaticCleanupStage.isUnavailable(URLError(.networkConnectionLost)))
+        #expect(!AutomaticCleanupStage.isUnavailable(URLError(.cancelled)))
+        #expect(!AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.secureTarget))
+        #expect(!AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.deniedApp))
+        #expect(!AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.refused("safety")))
     }
 
     @Test("DictationCleanupDeadlineGate aborts immediately on keyboard hide and settles normal/deadline outcomes once")

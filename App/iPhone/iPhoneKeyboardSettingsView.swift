@@ -103,10 +103,7 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var newFrom = ""
     @State private var newTo = ""
     @State private var microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
-    @State private var livePreview = KeyboardLivePreviewSetting.isEnabled
-    @State private var warmCleanupTier = PhoneDictationCleanup.tier
     @ObservedObject private var fastLocal = PhoneCleanupTaggerInstaller.shared
-    @State private var warmCloudModel = PhoneDictationCleanup.cloudConfig.model
     @State private var cloudKeyDraft = ""
     @State private var configuredCloudProviders = PhoneKeychainStore.configuredProviders()
     @State private var syncCloudKeysInICloud = PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
@@ -160,7 +157,6 @@ struct iPhoneKeyboardSettingsView: View {
             model.reload()
             diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
             if model.preferences.captureMode == .warmSessionOnly
-                || model.preferences.whisperMode
                 || store.dictationSession?.isWarm == true {
                 showsAdvanced = true
             }
@@ -274,6 +270,7 @@ struct iPhoneKeyboardSettingsView: View {
     private var dictationSection: some View {
         Section {
             let engines = keyboardEngineList
+            automaticEngineRow
             ForEach(engines.visible.filter { keyboardOffers($0.ref) }) { choice in
                 keyboardEngineRow(choice, list: engines)
             }
@@ -291,24 +288,43 @@ struct iPhoneKeyboardSettingsView: View {
                 }
             }
             cleanupControls
+            lastDictationRow
             VStack(alignment: .leading, spacing: 4) {
-                Toggle("Whisper Mode", isOn: model.binding(\.whisperMode))
-                Text("For very quiet or whispered speech (e.g. AirPods or close-talk earbuds). Routes through Afterword's Warm Session with iOS 26+ high-quality Bluetooth capture, lowers silence rejection to -60 dBFS, keeps cleanup conservative, and prevents silent fallback to Apple Speech.")
+                LabeledContent("Live preview while dictating", value: "Automatic")
+                Text("Shows your words as you speak whenever the keyboard has the memory to spare.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            lastDictationRow
-            Toggle("Live preview while dictating", isOn: $livePreview)
-                .onChange(of: livePreview) { _, on in
-                    KeyboardLivePreviewSetting.isEnabled = on
-                    KeyboardBridgeSignal.preferences.post()
-                }
+            VStack(alignment: .leading, spacing: 4) {
+                LabeledContent("Microphone with Bluetooth", value: "Automatic")
+                Text(Self.microphoneSummary)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            NavigationLink {
+                MicCalibrationView(session: store.dictationSession)
+            } label: {
+                Label("Mic Calibration", systemImage: "waveform.badge.mic")
+            }
         } header: {
             Text("Dictation")
         } footer: {
             Text("\(model.preferences.style.shortDescription) Dictation runs directly inside the keyboard on iOS 26+ (falling back to Apple Speech while a model loads or over 35 s with Cohere Nano). With Apple Foundation Models on, cleanup runs on-device and automatically skips search/URL fields and 1–2 word replies.")
         }
+    }
+
+    static var microphoneSummary: String {
+        guard let headset = KeyboardMicrophoneSetting.connectedHeadset else {
+            return "Dictation prefers your connected headset. After repeated dropouts, it tries the iPhone mic once and returns to the headset automatically."
+        }
+        let choice = KeyboardMicrophoneSetting.choose(headset: headset)
+        if choice.reason == "repeated-dropout" {
+            return "Audio from \(headset) cut out twice. The keyboard will try the iPhone mic once, then return to \(headset)."
+        }
+        if choice.preferIPhone { return "The iPhone mic was clearer in your recent comparison with \(headset). The keyboard will try \(headset) again in a few minutes." }
+        return "Dictation prefers the mic on \(headset)."
     }
 
     // MARK: - Engine list
@@ -354,10 +370,46 @@ struct iPhoneKeyboardSettingsView: View {
         )
     }
 
+    /// Automatic (CBT-86, the default): the best engine installed for this iPhone, chosen by
+    /// Afterword (`AfterwordStore.resolveAutomaticKeyboardEngine`).
+    private var automaticEngineRow: some View {
+        let isSelected = model.preferences.automaticEngine
+        return Button {
+            model.update { $0.automaticEngine = true }
+            if let coordinator = store.transcription, let bridge = model.bridge {
+                store.resolveAutomaticKeyboardEngine(bridge: bridge, coordinator: coordinator)
+                model.reload()
+            }
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? keyboardTint : Color.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Automatic")
+                        .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                        .foregroundStyle(.primary)
+                    Text(isSelected
+                         ? "Using \(selectedKeyboardRef.shortName): the best engine installed on this iPhone. Afterword downloads a better one on Wi-Fi and switches by itself."
+                         : "Let Afterword pick the best engine installed on this iPhone.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
     private func keyboardEngineRow(_ choice: ModelChoice, list: ModelChoiceList) -> some View {
-        let isSelected = choice.ref == selectedKeyboardRef
+        let isSelected = !model.preferences.automaticEngine && choice.ref == selectedKeyboardRef
         return Button {
             model.update { preferences in
+                // An engine picked here is kept: Automatic is off until chosen again.
+                preferences.automaticEngine = false
                 switch choice.ref.engine {
                 case CohereModelCatalog.engineID: preferences.warmEngine = .cohereNano
                 case ParakeetModelCatalog.engineID:
@@ -411,16 +463,13 @@ struct iPhoneKeyboardSettingsView: View {
     private var advancedSection: some View {
         Section {
             DisclosureGroup(isExpanded: $showsAdvanced) {
-                Picker("Capture Mode", selection: model.binding(\.captureMode)) {
-                    ForEach(KeyboardCaptureMode.allCases) { mode in
-                        Text(mode.displayName).tag(mode)
-                    }
-                }
-                Picker("Keep Warm", selection: model.binding(\.warmDuration)) {
-                    ForEach(WarmSessionDuration.allCases) { duration in
-                        Text(duration.title).tag(duration)
-                    }
-                }
+                // Automatic (CBT-86): the keyboard records by itself and turns to Afterword's warm
+                // session only when needed. It stays warm for 15 minutes.
+                LabeledContent("Capture", value: "Automatic")
+                Text("Dictation records in the keyboard. When it can't, Afterword records it and keeps the microphone ready for 15 minutes after each use.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     warmStatusBadge
                     Spacer()
@@ -446,9 +495,7 @@ struct iPhoneKeyboardSettingsView: View {
                 LabeledContent("Advanced & Warm Session") {
                     Text(store.dictationSession?.isWarm == true
                         ? "Warm"
-                        : model.preferences.whisperMode
-                            ? "Whisper (Warm)"
-                            : model.preferences.captureMode == .automatic ? "Automatic" : "Warm Only")
+                        : model.preferences.captureMode == .automatic ? "Automatic" : "Warm Only")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -569,45 +616,45 @@ struct iPhoneKeyboardSettingsView: View {
             .accessibilityLabel("Warm session: \(title)")
     }
 
+    private func selectCloudModel(_ choice: DictationCloudModel) {
+        if model.preferences.hostCloudModel.provider != choice.provider { cloudKeyDraft = "" }
+        var config = PhoneDictationCleanup.cloudConfig
+        config.model = choice
+        PhoneDictationCleanup.cloudConfig = config
+        model.update { $0.hostCloudModel = choice }
+    }
+
     @ViewBuilder
     private var cleanupControls: some View {
-        let fmStatus = PhoneDictationCleanup.foundationModelsAvailability()
-        Picker("Text Cleanup", selection: $warmCleanupTier) {
+        let tier = model.preferences.hostCleanupTier
+        let cloudModel = model.preferences.hostCloudModel
+        Picker("Text Cleanup", selection: Binding(
+            get: { model.preferences.hostCleanupTier },
+            set: { choice in
+                PhoneDictationCleanup.tier = choice
+                model.update { $0.hostCleanupTier = choice }
+                if choice == .localTagger || choice == .automatic {
+                    fastLocal.install()
+                    PhoneDictationCleanup.prepareLocalTaggerIfSelected()
+                }
+            }
+        )) {
+            Text("Automatic").tag(DictationCleanupTier.automatic)
             Text("Rules Only (Fastest)").tag(DictationCleanupTier.rulesOnly)
             Text("Fast Local (On-Device · ~3 ms)").tag(DictationCleanupTier.localTagger)
             Text("Apple Foundation Models (On-Device)").tag(DictationCleanupTier.foundationModels)
             Text("Cloud AI (Text-Only BYOK)").tag(DictationCleanupTier.anthropicCloud)
         }
-        .onAppear {
-            if model.preferences.hostCleanupTier != warmCleanupTier,
-               PhoneDictationCleanup.supportedTiers.contains(model.preferences.hostCleanupTier) {
-                warmCleanupTier = model.preferences.hostCleanupTier
-            }
-            configuredCloudProviders = PhoneKeychainStore.configuredProviders()
-            let reconciled = DictationCloudCleanupConfig.reconciledModel(
-                current: model.preferences.hostCloudModel,
-                configuredProviders: configuredCloudProviders
-            )
-            warmCloudModel = reconciled
-            if reconciled != model.preferences.hostCloudModel {
-                model.update { $0.hostCloudModel = reconciled }
-            }
-            var cfg = PhoneDictationCleanup.cloudConfig
-            if cfg.model != reconciled {
-                cfg.model = reconciled
-                PhoneDictationCleanup.cloudConfig = cfg
-            }
-            syncCloudKeysInICloud = cfg.syncKeyInICloudKeychain
+        .onAppear { configuredCloudProviders = PhoneKeychainStore.configuredProviders() }
+        if tier == .automatic {
+            let keyed = configuredCloudProviders.contains(cloudModel.provider)
+            Text(keyed
+                ? "Uses \(cloudModel.displayName) for dictation text. Offline, it uses Fast Local."
+                : "Using Fast Local. Save a \(cloudModel.provider.displayName) key to use \(cloudModel.displayName) when online.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
-        .onChange(of: warmCleanupTier) { _, newValue in
-            PhoneDictationCleanup.tier = newValue
-            model.update { $0.hostCleanupTier = newValue }
-            if newValue == .localTagger {
-                fastLocal.install()
-                PhoneDictationCleanup.prepareLocalTaggerIfSelected()
-            }
-        }
-        if warmCleanupTier == .localTagger {
+        if tier == .localTagger || tier == .automatic {
             LabeledContent("Fast Local Model") {
                 HStack(spacing: 8) {
                     Text(fastLocal.statusText)
@@ -627,26 +674,20 @@ struct iPhoneKeyboardSettingsView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
-        if warmCleanupTier.usesFoundationModels {
-            LabeledContent("Apple Intelligence", value: fmStatus.label)
+        if tier == .foundationModels {
+            LabeledContent("Apple Intelligence", value: PhoneDictationCleanup.foundationModelsAvailability().label)
                 .font(.footnote)
         }
-        if warmCleanupTier == .anthropicCloud {
-            let selectedProvider = warmCloudModel.provider
+        if tier == .automatic || tier == .anthropicCloud {
+            let selectedProvider = cloudModel.provider
             let hasKey = configuredCloudProviders.contains(selectedProvider)
-            Picker("Cloud Model", selection: $warmCloudModel) {
+            Picker("Cloud Model", selection: Binding(
+                get: { model.preferences.hostCloudModel },
+                set: selectCloudModel
+            )) {
                 ForEach(DictationCloudModel.allCases) { choice in
                     Text(choice.displayName).tag(choice)
                 }
-            }
-            .onChange(of: warmCloudModel) { oldValue, newValue in
-                if oldValue.provider != newValue.provider {
-                    cloudKeyDraft = ""
-                }
-                var cfg = PhoneDictationCleanup.cloudConfig
-                cfg.model = newValue
-                PhoneDictationCleanup.cloudConfig = cfg
-                model.update { $0.hostCloudModel = newValue }
             }
             if hasKey {
                 HStack {
@@ -676,17 +717,17 @@ struct iPhoneKeyboardSettingsView: View {
                     }
                     .disabled(cloudKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                Label(
-                    "No \(selectedProvider.displayName) API key saved — cloud cleanup will fall back to Rules Only until a key is saved.",
-                    systemImage: "exclamationmark.triangle"
-                )
-                .font(.caption)
-                .foregroundStyle(.orange)
+                if tier == .anthropicCloud {
+                    Label("Without a \(selectedProvider.displayName) key, dictation uses Rules Only.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 if let fallbackProvider = DictationCloudProvider.preferredReconciliationOrder.first(where: {
                     configuredCloudProviders.contains($0)
                 }) {
                     Button("Switch to \(fallbackProvider.defaultModel.displayName)") {
-                        warmCloudModel = fallbackProvider.defaultModel
+                        selectCloudModel(fallbackProvider.defaultModel)
                     }
                     .font(.footnote)
                 }
@@ -704,7 +745,7 @@ struct iPhoneKeyboardSettingsView: View {
                     }
                     configuredCloudProviders = PhoneKeychainStore.configuredProviders()
                 }
-            Text("Runs directly in the keyboard (with Full Access) and in warm sessions. Only transcribed text is sent—audio never leaves your iPhone. Falls back to Rules Only if offline.")
+            Text("The keyboard with Full Access and warm sessions send only the dictation text to your provider. Audio and text around the cursor stay out of cleanup requests.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -1202,6 +1243,326 @@ private struct KeyboardTranslationSettingsView: View {
         }
         newEnglish = ""
         newChinese = ""
+    }
+}
+// MARK: - Mic Calibration (CBT-75)
+
+/// Compares the headset and iPhone microphones on the real keyboard, scoring every
+/// sentence against what was shown. The keyboard's dictations land in a plain text field here, so
+/// they go through exactly the capture path used everywhere else.
+@MainActor
+final class MicCalibrationModel: ObservableObject {
+    enum Stage { case setup, running, finished }
+
+    @Published var stage: Stage = .setup
+    @Published var place: MicCalibrationPlace = .home
+    @Published private(set) var report: MicCalibrationReport?
+    @Published private(set) var roundIndex = 0
+    @Published private(set) var sentenceIndex = 0
+    @Published private(set) var keyboardIsUp = true
+    @Published private(set) var lastClip: MicCalibrationClip?
+    @Published private(set) var status: String?
+    @Published var fieldText = ""
+
+    private weak var dictationSession: PhoneDictationSessionService?
+    private var timer: Timer?
+    private var runStartedAt: Double = 0
+    private var sessionSavedAt = Date.distantPast
+    private var lifecycle: [NSObjectProtocol] = []
+
+    init(session: PhoneDictationSessionService?) {
+        dictationSession = session
+    }
+
+    var mode: MicCalibrationMode { MicCalibration.rounds[min(roundIndex, MicCalibration.rounds.count - 1)] }
+    var sentence: String { MicCalibration.sentences[min(sentenceIndex, MicCalibration.sentences.count - 1)] }
+
+    func start() {
+        guard let headset = KeyboardMicrophoneSetting.connectedHeadset else { return }
+        let run = UUID().uuidString
+        runStartedAt = Date().timeIntervalSince1970
+        report = MicCalibrationReport(run: run, place: place, headset: headset, startedAt: runStartedAt, rounds: [])
+        lastClip = nil
+        status = nil
+        stage = .running
+        MicCalibrationMarks.clear()
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.poll() }
+        }
+        // Only while Afterword is in front: in any other app the keyboard dictates as every day,
+        // and nothing there is tagged as a calibration sentence.
+        let center = NotificationCenter.default
+        lifecycle = [
+            center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
+                MicCalibrationSession.clear()
+                KeyboardBridgeSignal.preferences.post()
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.stage == .running else { return }
+                    self.saveSession()
+                    KeyboardBridgeSignal.preferences.post()
+                }
+            },
+        ]
+        beginRound(0)
+    }
+
+    /// Stop the comparison and keep its results.
+    func stop() {
+        guard stage == .running else { return }
+        finish()
+    }
+
+    /// The sentence didn't go in (cancelled, or the keyboard was elsewhere): counted as broken.
+    func skipSentence() {
+        record(MicCalibrationClip(sentence: sentenceIndex, text: "", errors: 0, words: MicCalibrationScoring.words(sentence).count,
+                                  broken: "skipped", result: nil))
+    }
+
+    private func beginRound(_ index: Int) {
+        guard stage == .running else { return }
+        roundIndex = index
+        sentenceIndex = 0
+        report?.rounds.append(MicCalibrationRound(mode: mode))
+        saveSession()
+        // The keyboard reads the next round's setup from the App Group.
+        KeyboardBridgeSignal.preferences.post()
+        if dictationSession?.isWarm == true {
+            // An open warm session would take the keyboard's dictation away from its own capture.
+            dictationSession?.stopWarmSession(reason: "mic calibration")
+        }
+    }
+
+    private func saveSession() {
+        guard let report else { return }
+        MicCalibrationSession(run: report.run, place: report.place, round: roundIndex + 1, mode: mode,
+                              sentence: sentenceIndex, reference: sentence).save()
+        sessionSavedAt = Date()
+    }
+
+    private var clipID: MicCalibrationClipID? {
+        report.map { MicCalibrationClipID(run: $0.run, round: roundIndex + 1, sentence: sentenceIndex) }
+    }
+
+    private func poll() {
+        guard stage == .running, let clipID else { return }
+        // A long pause mustn't let the round's setup lapse in the keyboard.
+        if Date().timeIntervalSince(sessionSavedAt) > 30 { saveSession() }
+        keyboardIsUp = MicCalibrationMarks.keyboardIsUp(since: runStartedAt)
+        guard let result = MicCalibrationResult.latest(), result.clip == clipID else { return }
+        let counts = MicCalibrationScoring.wordErrors(reference: sentence, hypothesis: result.text)
+        record(MicCalibrationClip(sentence: sentenceIndex, text: result.text, errors: counts.errors, words: counts.words,
+                                  broken: MicCalibrationScoring.brokenReason(result, reference: sentence), result: result))
+    }
+
+    private func record(_ clip: MicCalibrationClip) {
+        guard stage == .running else { return }
+        report?.rounds[roundIndex].clips.append(clip)
+        guard let current = report?.rounds[roundIndex] else { return }
+        lastClip = clip
+        // Publish the next clip synchronously so the poller cannot score the same result twice.
+        if current.brokenCount >= MicCalibration.brokenClipsToStop {
+            report?.rounds[roundIndex].captureProblem = true
+            status = "Round \(roundIndex + 1) stopped because the recording failed."
+            nextRound()
+        } else if sentenceIndex + 1 >= MicCalibration.sentences.count {
+            nextRound()
+        } else {
+            sentenceIndex += 1
+            saveSession()
+        }
+    }
+
+    private func nextRound() {
+        if roundIndex + 1 >= MicCalibration.rounds.count {
+            finish()
+        } else {
+            beginRound(roundIndex + 1)
+        }
+    }
+
+    private func finish() {
+        timer?.invalidate()
+        timer = nil
+        lifecycle.forEach(NotificationCenter.default.removeObserver)
+        lifecycle = []
+        report?.finishedAt = Date().timeIntervalSince1970
+        report?.save()
+        MicCalibrationSession.clear()
+        MicCalibrationMarks.clear()
+        // The keyboard resumes the everyday capture and cleanup policy.
+        KeyboardBridgeSignal.preferences.post()
+        stage = .finished
+    }
+}
+
+struct MicCalibrationView: View {
+    @StateObject private var model: MicCalibrationModel
+    @State private var headset = KeyboardMicrophoneSetting.connectedHeadset
+
+    init(session: PhoneDictationSessionService?) {
+        _model = StateObject(wrappedValue: MicCalibrationModel(session: session))
+    }
+
+    var body: some View {
+        Group {
+            switch model.stage {
+            case .setup: setup
+            case .running: running
+            case .finished: results
+            }
+        }
+        .navigationTitle("Mic Calibration")
+        .navigationBarTitleDisplayMode(.inline)
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in
+            headset = KeyboardMicrophoneSetting.connectedHeadset
+            if model.stage == .running, headset != model.report?.headset { model.stop() }
+        }
+        .onDisappear { model.stop() }
+    }
+
+    private var setup: some View {
+        Form {
+            Section {
+                Picker("Where", selection: $model.place) {
+                    ForEach(MicCalibrationPlace.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Button("Start", systemImage: "play.fill") { model.start() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(headset == nil)
+            } footer: {
+                if let headset {
+                    Text("Keep \(headset) connected. Read the same \(MicCalibration.sentences.count) sentences twice, first with your headset mic and then with the iPhone mic. The location labels the test only. A clear iPhone win applies to this headset for five minutes.")
+                } else {
+                    Text("Connect a Bluetooth headset to compare its microphone with the iPhone mic.")
+                }
+            }
+            if let headset, let report = MicCalibrationReport.latest(headset: headset) {
+                Section("Last run · \(headset)") { summary(report) }
+            }
+        }
+    }
+
+    private var running: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Round \(model.roundIndex + 1) of \(MicCalibration.rounds.count) · \(model.mode.title)")
+                .font(.headline)
+            Text(model.mode.detail).font(.footnote).foregroundStyle(.secondary)
+            Text("Sentence \(model.sentenceIndex + 1) of \(MicCalibration.sentences.count)")
+                .font(.caption).foregroundStyle(.secondary)
+            Text(model.sentence)
+                .font(.title2.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            Group {
+                if !model.keyboardIsUp {
+                    Label("Switch to the Afterword keyboard with the 🌐 key.", systemImage: "globe")
+                        .foregroundStyle(.orange)
+                } else {
+                    Label("Tap Dictate and read it straight away.", systemImage: "mic")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let status = model.status {
+                Text(status).font(.footnote).foregroundStyle(.secondary)
+            }
+            if let clip = model.lastClip {
+                Text(clipLine(clip)).font(.footnote).foregroundStyle(clip.broken == nil ? Color.secondary : Color.orange)
+            }
+            MicCalibrationField(text: $model.fieldText)
+                .frame(height: 44)
+            HStack {
+                Button("Skip sentence") { model.skipSentence() }
+                Spacer()
+                Button("Stop", role: .destructive) { model.stop() }
+            }
+            .buttonStyle(.bordered)
+            Spacer(minLength: 0)
+        }
+        .padding()
+    }
+
+    private var results: some View {
+        Form {
+            if let report = model.report {
+                Section("This run · \(report.place.title)") { summary(report) }
+                let choice = KeyboardMicrophoneSetting.choose(headset: report.headset)
+                Section {
+                    LabeledContent("Microphone with \(report.headset)", value: choice.preferIPhone ? "iPhone mic" : "Headset mic")
+                } footer: {
+                    Text(choice.preferIPhone
+                        ? "The keyboard tries your headset again automatically."
+                        : "The keyboard keeps your headset mic unless the iPhone mic is clearly more accurate in a complete comparison.")
+                }
+            }
+            Section {
+                Button("Run again", systemImage: "arrow.clockwise") { model.stage = .setup }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func summary(_ report: MicCalibrationReport) -> some View {
+        ForEach(Array(report.rounds.enumerated()), id: \.offset) { _, round in
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(round.mode.title).font(.subheadline.weight(.semibold))
+                    if report.winner == round.mode { Image(systemName: "star.fill").foregroundStyle(.yellow) }
+                    Spacer()
+                    Text(round.captureProblem ? "Capture problem" : round.wordErrorRate.map { String(format: "%.0f%% wrong", $0 * 100) } ?? "—")
+                        .foregroundStyle(round.captureProblem ? Color.orange : Color.primary)
+                }
+                Text(roundDetail(round)).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        if report.rounds.isEmpty {
+            Text("Stopped before the first sentence.").foregroundStyle(.secondary)
+        }
+    }
+
+    private func roundDetail(_ round: MicCalibrationRound) -> String {
+        var parts = ["\(round.scored.count) of \(round.clips.count) sentences scored"]
+        if let delay = round.medianStartDelayMs { parts.append(String(format: "starts in %.1f s", Double(delay) / 1_000)) }
+        if let mic = round.micBySound { parts.append("sounds like \(mic == "airpods" ? "AirPods" : "iPhone mic")") }
+        if let p90 = round.medianP90DBFS { parts.append(String(format: "%.0f dBFS", p90)) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func clipLine(_ clip: MicCalibrationClip) -> String {
+        if let broken = clip.broken { return "Last sentence: \(broken)." }
+        var line = "Last sentence: \(clip.errors) of \(clip.words) words wrong"
+        if let delay = clip.result?.startDelayMs { line += String(format: " · started in %.1f s", Double(delay) / 1_000) }
+        return line + "."
+    }
+}
+
+/// A plain text field that stays focused, so the system shows the Afterword keyboard over it.
+private struct MicCalibrationField: UIViewRepresentable {
+    @Binding var text: String
+
+    func makeUIView(context: Context) -> UITextField {
+        let field = UITextField()
+        field.borderStyle = .roundedRect
+        field.placeholder = "Dictated text appears here"
+        field.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .editingChanged)
+        DispatchQueue.main.async { field.becomeFirstResponder() }
+        return field
+    }
+
+    func updateUIView(_ field: UITextField, context: Context) {
+        if field.text != text { field.text = text }
+        if !field.isFirstResponder, field.window != nil { field.becomeFirstResponder() }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        let text: Binding<String>
+        init(text: Binding<String>) { self.text = text }
+        @objc func changed(_ field: UITextField) { text.wrappedValue = field.text ?? "" }
     }
 }
 #endif

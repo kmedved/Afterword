@@ -1,5 +1,6 @@
 #if !os(watchOS)
 import AfterwordCore
+import AVFoundation
 import Combine
 import Foundation
 #if os(iOS)
@@ -86,7 +87,7 @@ final class TranscriptionCoordinator: ObservableObject {
     @Published private(set) var cohereNanoDownloadError: String?
     /// Cohere Nano's runtime for warm-session dictations: loaded at the first one and kept until
     /// another model loads (`prepareMemory`) or a memory warning.
-    private var cohereNanoRuntime: CohereNanoRuntime?
+    private var cohereNanoRuntime: CohereNanoRunner?
     #endif
     @Published private(set) var isWorkerRunning = false
 
@@ -326,7 +327,7 @@ final class TranscriptionCoordinator: ObservableObject {
             }
         }
         await prepareMemory(for: .cohereNano)
-        let runtime: CohereNanoRuntime
+        let runtime: CohereNanoRunner
         if let cached = cohereNanoRuntime {
             runtime = cached
         } else {
@@ -336,7 +337,7 @@ final class TranscriptionCoordinator: ObservableObject {
             }
             let started = Date()
             runtime = try await Task.detached(priority: .userInitiated) {
-                try CohereNanoRuntime(installed: installed)
+                try CohereNanoRunner(installed: installed)
             }.value
             cohereNanoRuntime = runtime
             log.info(String(format: "Cohere Nano loaded for dictation in %.1f s", Date().timeIntervalSince(started)))
@@ -388,6 +389,10 @@ final class TranscriptionCoordinator: ObservableObject {
             CohereNanoModelStore.keyboardLoadGuard()?.forget()
             CohereNanoModelStore.keyboardTranscriptionGuard()?.forget()
             log.info("Cohere Nano installed in the App Group")
+            let log = self.log
+            Task.detached(priority: .utility) {
+                await SharedSpeechModels.parakeetMirror.mirrorCohereNano(log: log)
+            }
         } catch {
             let isNetwork = error is URLError || {
                 if case CohereNanoInstaller.InstallError.badStatus = error { return true }
@@ -959,6 +964,30 @@ final class TranscriptionCoordinator: ObservableObject {
         error is CancellationError || (error as? TranscriptionError) == .cancelled
     }
 
+    // MARK: - Automatic noise cleaning
+
+    /// Background Noise Cleaner, automatic (CBT-86): cleans only a noisy recording headed for an
+    /// engine the cleaner helps (`NoiseCleaningPolicy`). The noise is estimated from the first
+    /// five minutes, off the main actor.
+    private func automaticDenoise(engineID: String, audioURL: URL) async -> Bool {
+        guard NoiseCleaningPolicy.helps(engineID: engineID) else { return false }
+        let snr = await Task.detached(priority: .utility) { Self.estimateSNR(audioURL: audioURL) }.value
+        let clean = NoiseCleaningPolicy.shouldClean(engineID: engineID, snrDB: snr)
+        log.info("Noise cleaning (automatic): \(clean ? "on" : "off") for \(engineID), speech \(snr.map { String(format: "%.1f", $0) } ?? "?") dB over the noise")
+        return clean
+    }
+
+    private nonisolated static func estimateSNR(audioURL: URL) -> Double? {
+        guard let file = try? AVAudioFile(forReading: audioURL) else { return nil }
+        let format = file.processingFormat
+        let frames = min(file.length, AVAudioFramePosition(format.sampleRate * NoiseCleaningPolicy.estimateSeconds))
+        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { return nil }
+        do { try file.read(into: buffer, frameCount: AVAudioFrameCount(frames)) } catch { return nil }
+        guard let channel = buffer.floatChannelData?[0] else { return nil }
+        let samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+        return NoiseCleaningPolicy.estimateSNR(samples: samples, sampleRate: format.sampleRate)
+    }
+
     // MARK: - Queue API
 
     func requestManualTranscription(
@@ -972,7 +1001,7 @@ final class TranscriptionCoordinator: ObservableObject {
         let key = TranscriptionJobKey(recordingId: recordingID, engineId: engineID)
         // Snapshot the enhancement choices now; a fresh request always replaces an earlier one's.
         manualOverrides[key] = ManualOverride(
-            denoise: denoiseOverride ?? settings.denoiseBeforeTranscription,
+            denoise: denoiseOverride,
             diarize: diarizeOverride ?? settings.diarizeDuringTranscription,
             requireDenoise: denoiseOverride == true
         )
@@ -1246,7 +1275,8 @@ final class TranscriptionCoordinator: ObservableObject {
                     // Consume transient overrides when the attempt starts (restored below if the attempt is
                     // released for resume, e.g. iOS background expiry).
                     let jobOverride = manualOverrides.removeValue(forKey: attempt.key)
-                    let shouldDenoise = jobOverride?.denoise ?? settings.denoiseBeforeTranscription
+                    // Nil: automatic, decided from the engine and the audio (`NoiseCleaningPolicy`, CBT-86).
+                    let shouldDenoise = jobOverride?.denoise
                     let shouldDiarize = jobOverride?.diarize ?? settings.diarizeDuringTranscription
                     let denoiseQuality = settings.effectiveDenoiseQuality
                     let modelsBefore = installedModelSnapshot
@@ -1389,12 +1419,18 @@ final class TranscriptionCoordinator: ObservableObject {
     private func runPipeline(
         attempt: TranscriptionAttempt,
         manifestLocaleID: String?,
-        shouldDenoise: Bool,
+        shouldDenoise denoiseChoice: Bool?,
         requireDenoise: Bool,
         denoiseQuality: DenoiseQuality,
         shouldDiarize: Bool
     ) async throws -> Transcript {
         let engine = try await registry.resolveEngine(requestedID: attempt.key.engineId)
+        let shouldDenoise: Bool
+        if let denoiseChoice {
+            shouldDenoise = denoiseChoice
+        } else {
+            shouldDenoise = await automaticDenoise(engineID: engine.descriptor.id, audioURL: attempt.audioURL)
+        }
         // Only a manual request carries an explicit language choice. Automatic attempts carry the recorder's
         // device locale, which must not override the Default language setting or engine auto-detection.
         let requestedLocaleID = attempt.isManualRetry ? attempt.localeIdentifier : nil
