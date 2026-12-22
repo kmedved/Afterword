@@ -240,8 +240,8 @@ def verify_keyboard_routes(before, after, output, require_typing_ready):
         first[1] == "apple-speech" and nano_fallback_reason(first[2]) in ("still loading", "not loaded")
     ):
         raise SystemExit(f"Unexpected route for first short fixture. {first[0]}")
-    if long_clip[1] != "apple-speech" or nano_fallback_reason(long_clip[2]) != "longer than 35 s":
-        raise SystemExit(f"The long fixture did not demonstrate the 35-second fallback. {long_clip[0]}")
+    if long_clip[1] != "cohere-nano":
+        raise SystemExit(f"The long fixture (over 35 s) did not stay on Cohere Nano. {long_clip[0]}")
     if after_typing[1] != "cohere-nano":
         raise SystemExit(f"Nano did not handle the short fixture after typing. {after_typing[0]}")
     typing_report = re.search(r"\btypingReady=(true|false)\b", after_typing[2])

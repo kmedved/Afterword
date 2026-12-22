@@ -1,4 +1,4 @@
-#if os(iOS)
+#if os(iOS) || os(macOS)
 import Accelerate
 import AVFoundation
 import Foundation
@@ -6,7 +6,9 @@ import Foundation
 /// Cohere Nano's audio side (adapted from anomalyco/hex's `CohereNanoFrontend`, MIT): reads a
 /// recording as 16 kHz mono, gates silence, splits long audio at quiet points into 35 s windows,
 /// and computes the log-mel features `CohereAsrFeatureExtractor` does, with Accelerate. No network
-/// code and no Core ML compilation, so the keyboard extension runs it too.
+/// code and no Core ML compilation, so the keyboard extension runs it too. A recording streams
+/// from its file one window at a time (`AudioReader`, `forEachChunk`), never read whole. Compiled
+/// on macOS too so `swift test` covers it; only iOS runs it.
 enum CohereNanoFrontend {
     static let sampleRate: Double = 16_000
     static let nFFT = 512
@@ -38,93 +40,123 @@ enum CohereNanoFrontend {
         return win
     }()
 
-    /// Reads any recording `AVAudioFile` can open as 16 kHz mono `Float` samples.
-    static func loadAudio16kMono(from url: URL) throws -> [Float] {
-        let file = try AVAudioFile(forReading: url)
-        let totalSourceFrames = file.length
-        guard totalSourceFrames > 0 else { return [] }
+    /// Reads a recording `AVAudioFile` can open as 16 kHz mono `Float` samples, a block (at most
+    /// about 16,000 samples at 16 kHz or above) at a time, so a long recording is never held whole.
+    final class AudioReader {
+        private static let inputChunkFrames: AVAudioFrameCount = 16_384
 
-        let sourceFormat = file.processingFormat
-        if sourceFormat.sampleRate == sampleRate,
-           sourceFormat.channelCount == 1,
-           sourceFormat.commonFormat == .pcmFormatFloat32,
-           !sourceFormat.isInterleaved {
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(totalSourceFrames)) else {
+        private let file: AVAudioFile
+        private let totalSourceFrames: AVAudioFramePosition
+        private let inputBuffer: AVAudioPCMBuffer
+        /// Nil when the file is already 16 kHz mono `Float32`: its blocks are read as they are.
+        private let converter: AVAudioConverter?
+        private let outputBuffer: AVAudioPCMBuffer?
+        private var reachedEOF = false
+        private var finished = false
+
+        init(url: URL) throws {
+            file = try AVAudioFile(forReading: url)
+            totalSourceFrames = file.length
+            let sourceFormat = file.processingFormat
+            guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: Self.inputChunkFrames) else {
                 throw CohereNanoRunnerError.invalidAudio
             }
-            try file.read(into: buffer)
-            let readCount = Int(buffer.frameLength)
-            guard readCount > 0, let channel = buffer.floatChannelData?[0] else { return [] }
-            return Array(UnsafeBufferPointer(start: channel, count: readCount))
+            self.inputBuffer = inputBuffer
+            if sourceFormat.sampleRate == sampleRate,
+               sourceFormat.channelCount == 1,
+               sourceFormat.commonFormat == .pcmFormatFloat32,
+               !sourceFormat.isInterleaved {
+                converter = nil
+                outputBuffer = nil
+            } else {
+                let ratio = sampleRate / max(sourceFormat.sampleRate, 1)
+                let outputChunkFrames = max(AVAudioFrameCount(4096), AVAudioFrameCount(ceil(Double(Self.inputChunkFrames) * ratio)) + 64)
+                guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
+                      let converter = AVAudioConverter(from: sourceFormat, to: targetFormat),
+                      let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputChunkFrames) else {
+                    throw CohereNanoRunnerError.invalidAudio
+                }
+                self.converter = converter
+                self.outputBuffer = outputBuffer
+            }
+            finished = totalSourceFrames <= 0
         }
 
-        guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
-            throw CohereNanoRunnerError.invalidAudio
+        /// Appends the next block of samples to `samples` and returns how many; 0 at the end.
+        func readBlock(into samples: inout [Float]) throws -> Int {
+            while !finished {
+                let produced = try converter == nil ? readDirect(into: &samples) : readConverted(into: &samples)
+                if produced > 0 { return produced }
+            }
+            return 0
         }
 
-        let inputChunkFrames: AVAudioFrameCount = 16_384
-        let ratio = sampleRate / max(sourceFormat.sampleRate, 1)
-        let outputChunkFrames = max(AVAudioFrameCount(4096), AVAudioFrameCount(ceil(Double(inputChunkFrames) * ratio)) + 64)
-        guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: inputChunkFrames),
-              let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputChunkFrames) else {
-            throw CohereNanoRunnerError.invalidAudio
+        private func readDirect(into samples: inout [Float]) throws -> Int {
+            let remaining = totalSourceFrames - file.framePosition
+            guard remaining > 0 else {
+                finished = true
+                return 0
+            }
+            inputBuffer.frameLength = 0
+            try file.read(into: inputBuffer, frameCount: AVAudioFrameCount(min(Int64(Self.inputChunkFrames), remaining)))
+            let count = Int(inputBuffer.frameLength)
+            guard count > 0, let channel = inputBuffer.floatChannelData?[0] else {
+                finished = true
+                return 0
+            }
+            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: count))
+            return count
         }
 
-        var samples: [Float] = []
-        let estimated = Int(ceil(Double(totalSourceFrames) * ratio))
-        if estimated > 0, estimated < 32_000_000 {
-            samples.reserveCapacity(estimated)
-        }
-
-        var reachedEOF = false
-        var readError: Error?
-        while true {
+        private func readConverted(into samples: inout [Float]) throws -> Int {
+            guard let converter, let outputBuffer else {
+                finished = true
+                return 0
+            }
             outputBuffer.frameLength = 0
+            var readError: Error?
             var convertError: NSError?
             let status = converter.convert(to: outputBuffer, error: &convertError) { _, outStatus in
-                if reachedEOF {
+                if self.reachedEOF {
                     outStatus.pointee = .endOfStream
                     return nil
                 }
-                let remaining = totalSourceFrames - file.framePosition
+                let remaining = self.totalSourceFrames - self.file.framePosition
                 if remaining <= 0 {
-                    reachedEOF = true
+                    self.reachedEOF = true
                     outStatus.pointee = .endOfStream
                     return nil
                 }
                 do {
-                    inputBuffer.frameLength = 0
-                    try file.read(into: inputBuffer, frameCount: AVAudioFrameCount(min(Int64(inputChunkFrames), remaining)))
-                    if inputBuffer.frameLength == 0 {
-                        reachedEOF = true
+                    self.inputBuffer.frameLength = 0
+                    try self.file.read(into: self.inputBuffer, frameCount: AVAudioFrameCount(min(Int64(Self.inputChunkFrames), remaining)))
+                    if self.inputBuffer.frameLength == 0 {
+                        self.reachedEOF = true
                         outStatus.pointee = .endOfStream
                         return nil
                     }
                     outStatus.pointee = .haveData
-                    return inputBuffer
+                    return self.inputBuffer
                 } catch {
                     readError = error
-                    reachedEOF = true
+                    self.reachedEOF = true
                     outStatus.pointee = .endOfStream
                     return nil
                 }
             }
             if let readError { throw readError }
             if let convertError { throw convertError }
+            if status == .error { throw CohereNanoRunnerError.invalidAudio }
 
             let produced = Int(outputBuffer.frameLength)
             if produced > 0, let channel = outputBuffer.floatChannelData?[0] {
                 samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: produced))
             }
             if status == .endOfStream || (status == .inputRanDry && reachedEOF) {
-                break
+                finished = true
             }
-            if status == .error {
-                throw CohereNanoRunnerError.invalidAudio
-            }
+            return produced
         }
-        return samples
     }
 
     static func isSilent(_ samples: ArraySlice<Float>, rmsThreshold: Float = silenceRMSThreshold) -> Bool {
@@ -149,37 +181,90 @@ enum CohereNanoFrontend {
         guard samples.count > maxSamples else { return [samples[...]] }
         var chunks: [ArraySlice<Float>] = []
         var start = 0
-        let total = samples.count
-        let halfWin = windowSamples / 2
-
         samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            while total - start > maxSamples {
-                let lo = min(start + searchStart, total - windowSamples)
-                let hi = min(start + searchEnd, total - windowSamples)
-                var bestSplit = start + maxSamples
-                if lo <= hi, windowSamples > 0 {
-                    var bestEnergy = Float.infinity
-                    var pos = lo
-                    while pos <= hi {
-                        var sumSq: Float = 0
-                        vDSP_svesq(base + pos, 1, &sumSq, vDSP_Length(windowSamples))
-                        if sumSq < bestEnergy {
-                            bestEnergy = sumSq
-                            bestSplit = pos + halfWin
-                        }
-                        pos += max(1, strideSamples)
-                    }
-                }
-                if bestSplit <= start { bestSplit = min(start + maxSamples, total) }
-                chunks.append(samples[start..<bestSplit])
-                start = bestSplit
-            }
-            if start < total {
-                chunks.append(samples[start..<total])
+            while buf.count - start > maxSamples {
+                let end = start + splitPoint(
+                    UnsafeBufferPointer(rebasing: buf[start...]), maxSamples: maxSamples, searchStart: searchStart,
+                    searchEnd: searchEnd, windowSamples: windowSamples, strideSamples: strideSamples
+                )
+                chunks.append(samples[start..<end])
+                start = end
             }
         }
+        if start < samples.count {
+            chunks.append(samples[start...])
+        }
         return chunks
+    }
+
+    /// The chunks `splitChunks` cuts from a whole recording, in order, read through `read` (which
+    /// appends the next block of samples and returns how many, 0 at the end) instead of from the
+    /// whole recording: no more than one window plus a block is held (about 2.5 MB for 35 s),
+    /// whatever the recording's length. An empty recording gives no chunk.
+    static func forEachChunk(
+        read: (inout [Float]) throws -> Int,
+        maxSamples: Int = maxChunkSamples,
+        searchStart: Int = splitSearchStart,
+        searchEnd: Int = splitSearchEnd,
+        windowSamples: Int = splitWindowSamples,
+        strideSamples: Int = splitStrideSamples,
+        body: (ArraySlice<Float>) throws -> Void
+    ) throws {
+        // Enough to place each split exactly where `splitChunks` would with the whole recording.
+        let lookahead = max(maxSamples, searchEnd + windowSamples) + 1
+        var window: [Float] = []
+        window.reserveCapacity(lookahead + 65_536)
+        var ended = false
+        while true {
+            while !ended, window.count < lookahead {
+                if try read(&window) == 0 { ended = true }
+            }
+            guard window.count > maxSamples else {
+                if !window.isEmpty { try body(window[...]) }
+                return
+            }
+            let end = window.withUnsafeBufferPointer {
+                splitPoint(
+                    $0, maxSamples: maxSamples, searchStart: searchStart, searchEnd: searchEnd,
+                    windowSamples: windowSamples, strideSamples: strideSamples
+                )
+            }
+            try body(window[..<end])
+            window.removeSubrange(..<end)
+        }
+    }
+
+    /// Where the next chunk of `samples` (more than `maxSamples` of them) ends: the middle of the
+    /// quietest `windowSamples` starting in [`searchStart`, `searchEnd`], else at `maxSamples`.
+    private static func splitPoint(
+        _ samples: UnsafeBufferPointer<Float>,
+        maxSamples: Int,
+        searchStart: Int,
+        searchEnd: Int,
+        windowSamples: Int,
+        strideSamples: Int
+    ) -> Int {
+        let count = samples.count
+        var bestSplit = maxSamples
+        if let base = samples.baseAddress {
+            let lo = min(searchStart, count - windowSamples)
+            let hi = min(searchEnd, count - windowSamples)
+            if lo <= hi, windowSamples > 0 {
+                var bestEnergy = Float.infinity
+                var pos = lo
+                while pos <= hi {
+                    var sumSq: Float = 0
+                    vDSP_svesq(base + pos, 1, &sumSq, vDSP_Length(windowSamples))
+                    if sumSq < bestEnergy {
+                        bestEnergy = sumSq
+                        bestSplit = pos + windowSamples / 2
+                    }
+                    pos += max(1, strideSamples)
+                }
+            }
+        }
+        if bestSplit <= 0 { bestSplit = min(maxSamples, count) }
+        return bestSplit
     }
 
     /// Transposes the row-major (128, 257) mel filterbank into (257, 128) for `vDSP_mmul`.

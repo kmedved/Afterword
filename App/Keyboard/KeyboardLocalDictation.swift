@@ -1356,6 +1356,19 @@ final class KeyboardLocalDictation {
                     if Task.isCancelled || HubTranscriptionClient.shared.currentAbortGeneration() != abortGen {
                         return .miss(reason: .cancelled, totalMs: 0)
                     }
+                    guard audioSeconds <= Double(HubTranscriptionClient.keyboardMaxSeconds) else {
+                        return .miss(reason: .tooLong, totalMs: 0)
+                    }
+                    // The clip's PCM (up to 300 s, ~9.2 MiB) only with room for it beside the local
+                    // recognizer racing it; else straight to local.
+                    let localHeadroom = preferences.warmEngine == .parakeet
+                        ? KeyboardParakeetBudget.transcribeHeadroom(audioSeconds: min(audioSeconds, KeyboardParakeetBudget.longestAudio))
+                        : CohereNanoKeyboardPolicy.transcribeHeadroom(audioSeconds: audioSeconds)
+                    guard HubTranscriptionClient.keyboardHasRoomToUpload(
+                        audioSeconds: audioSeconds, available: Int(os_proc_available_memory()), localHeadroom: localHeadroom
+                    ) else {
+                        return .miss(reason: .lowMemory, totalMs: 0)
+                    }
                     let encoded: HubTranscriptionClient.AudioEncodeResult
                     do {
                         encoded = try HubTranscriptionClient.encodePCM16kInt16(
