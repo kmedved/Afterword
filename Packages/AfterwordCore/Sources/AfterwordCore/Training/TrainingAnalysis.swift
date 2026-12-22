@@ -556,9 +556,13 @@ public enum TrainingAttributor {
         return out
     }
 
-    /// `Cohere 2B`, `cohere-2b` and `cohere2B` are the same engine.
+    /// `Cohere 2B`, `cohere-2b`, `cohere-2.0`, `hub-cohere-2.0` and `cohere2B` are the same engine.
     static func engineKey(_ name: String) -> String {
-        name.lowercased().filter { $0.isLetter || $0.isNumber }
+        let key = name.lowercased().filter { $0.isLetter || $0.isNumber }
+        if key == "hubcohere20" || key == "hubcohere2b" || key == "cohere20" {
+            return "cohere2b"
+        }
+        return key
     }
 }
 #endif

@@ -94,7 +94,12 @@ LISTENER_RESTART_WAIT = 30.0  # for launchd to let the old listener go and the n
 RESERVED_HTTPS_PORTS = (443, 8443)  # served on the hub by other things
 TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-ROUTES = {"/v1/handoff": "POST", "/v1/diagnostics": "POST", "/v1/ping": "GET"}
+ROUTES = {"/v1/handoff": "POST", "/v1/diagnostics": "POST", "/v1/ping": "GET", "/v1/transcribe": "POST"}
+TRANSCRIBE_MAX_BYTES = 10 << 20  # 10 MiB ≈ 327 s of 16 kHz mono Int16 PCM
+TRANSCRIBE_SAMPLE_RATE = 16000
+TRANSCRIBE_TIMEOUT = 5.0
+TRANSCRIBE_LOCALE_RE = re.compile(r"\A[A-Za-z0-9_-]{1,32}\Z")
+HUB_TRANSCRIBE_SOCKET = os.path.expanduser("~/Library/Application Support/Afterword/shared-speech/hub-transcribe.sock")
 DRAIN_LIMIT = 16 << 20  # a refused body this small is read first, so the client gets the reply, not a reset
 DIAGNOSTICS_DIR = "diagnostics"
 DIAGNOSTICS_FILES = ("keyboard.log", "keyboard.prev.log", "afterword.log", "afterword.prev.log", "last-dictation.json")
@@ -2381,6 +2386,8 @@ def serve(vault, request, stdin, out, device=None, now=None, hub=None, limits=No
                     code, reply = 1, {"ok": False, "error": str(e)}
         elif verb == "delete-hub" and not args:
             code, reply = 0, {"ok": True, "purgeBefore": delete_hub(vault, now=now)}
+        elif verb == "http-endpoint" and not args:
+            code, reply = provision_mac_endpoint(vault, device, now=now)
     except Exception as e:  # one JSON line whatever happens, and never a record's text
         code, reply = 1, {"ok": False, "error": content_free(e)}
     out.write(dump_line(reply))
@@ -2559,6 +2566,79 @@ def provision_endpoint(vault, dev, src, dev_id, now):
         return "error: " + content_free(e)
 
 
+def provision_mac_endpoint(vault, dev_id, now=None):
+    """Over a Mac's restricted SSH key (`serve http-endpoint`): mints a per-Mac bearer token for the tailnet HTTPS
+    listener and returns its `Training/hub.json` payload (never stored plaintext on the hub)."""
+    if not is_uuid(dev_id):
+        return 1, {"ok": False, "error": "device id required"}
+    os.makedirs(vault.root, exist_ok=True)
+    with flocked(vault.p(".lock")):
+        conf = load_http_config(vault)
+        if conf is None:
+            return 1, {"ok": False, "error": "hub http listener not installed"}
+        ts = time.time() if now is None else now
+        token = secrets.token_urlsafe(32)
+        save_token(vault, dev_id, token, ts)
+    body = {"schema": ENDPOINT_SCHEMA, "v": 1, "url": conf["url"], "token": token, "deviceID": dev_id,
+            "hubName": hub_name(), "updatedAt": ts}
+    return 0, {"ok": True, "endpoint": body}
+
+
+def inflate_bytes(raw, max_bytes, step=1 << 18):
+    """Raw DEFLATE (RFC 1951) in memory, capped at `max_bytes` (for `/v1/transcribe`, never touches disk)."""
+    d, out = zlib.decompressobj(-15), bytearray()
+    try:
+        data = raw
+        while True:
+            piece = d.decompress(data, step)
+            if len(out) + len(piece) > max_bytes:
+                raise TooLarge("the upload is too large")
+            out.extend(piece)
+            if d.eof or not d.unconsumed_tail:
+                break
+            data = d.unconsumed_tail
+        tail = d.flush(step)
+        if len(out) + len(tail) > max_bytes:
+            raise TooLarge("the upload is too large")
+        out.extend(tail)
+    except zlib.error:
+        raise PullError("the upload is not deflate data")
+    if not d.eof or d.unused_data:
+        raise PullError("the upload was cut short")
+    return bytes(out)
+
+
+def hub_socket_request(sock_path, header, payload=b"", timeout=TRANSCRIBE_TIMEOUT):
+    """Sends one JSON header line + optional binary PCM payload to Afterword-Mac's local `hub-transcribe.sock` and
+    reads back one JSON reply line."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(sock_path)
+        s.sendall(dump_line(header))
+        if payload:
+            s.sendall(payload)
+        buf = bytearray()
+        while len(buf) < (1 << 20):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            nl = buf.find(b"\n")
+            if nl != -1:
+                return json.loads(buf[:nl].decode("utf-8"))
+        if buf:
+            return json.loads(buf.decode("utf-8"))
+        raise PullError("empty reply from hub engine")
+
+
+def warm_hub_socket(sock_path):
+    """Best-effort async warm nudge on `GET /v1/ping` so Cohere 2B + Metal 4 GPU wake while the user speaks."""
+    if not sock_path or not os.path.exists(sock_path):
+        return
+    with contextlib.suppress(Exception):
+        hub_socket_request(sock_path, {"v": 1, "op": "warm"}, timeout=1.0)
+
+
 def inflate(src, out, max_bytes, step=1 << 20):
     """Raw DEFLATE (RFC 1951: no zlib or gzip header) from the file `src` into `out`, at most `max_bytes`: the whole
     stream and nothing after it."""
@@ -2635,8 +2715,10 @@ class HubServer(http.server.ThreadingHTTPServer):
     clock for tests; `log` gets one content-free line per request."""
     daemon_threads = True
 
-    def __init__(self, vault, address=("127.0.0.1", DEFAULT_LISTEN_PORT), limits=None, now=None, log=None):
+    def __init__(self, vault, address=("127.0.0.1", DEFAULT_LISTEN_PORT), limits=None, now=None, log=None,
+                 hub_socket=HUB_TRANSCRIBE_SOCKET):
         self.vault, self.now = vault, now
+        self.hub_socket = hub_socket
         self.limits = dict(HANDOFF_LIMITS, **(limits or {}))
         self.log, self.log_lock = log if log is not None else sys.stderr, threading.Lock()
         if ":" in address[0]:
@@ -2692,8 +2774,69 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
             return 401, {"ok": False, "error": "not authorized"}
         self.device_id = dev
         if path == "/v1/ping":
+            if self.server.hub_socket:
+                threading.Thread(target=warm_hub_socket, args=(self.server.hub_socket,), daemon=True).start()
             return 200, {"ok": True, "hub": hub_name(), "deviceID": dev}
+        if path == "/v1/transcribe":
+            return self.transcribe()
         return self.upload(path, dev)
+
+    def transcribe(self):
+        try:
+            length = None if "Transfer-Encoding" in self.headers else content_length(self.headers)
+        except PullError as e:
+            self.body_pending = False
+            return 400, {"ok": False, "code": "invalid", "error": str(e)}
+        if length is None:
+            self.body_pending = False
+            return 411, {"ok": False, "code": "invalid", "error": "Content-Length is required"}
+        if length <= 0:
+            return 400, {"ok": False, "code": "invalid", "error": "empty audio"}
+        if length > TRANSCRIBE_MAX_BYTES:
+            return 413, {"ok": False, "code": "too-long", "error": "the audio is too large"}
+        encoding = (self.headers.get("X-Afterword-Encoding") or "identity").strip().lower()
+        if encoding not in ("identity", "deflate"):
+            return 400, {"ok": False, "code": "invalid", "error": "unknown X-Afterword-Encoding"}
+        raw_rate = (self.headers.get("X-Afterword-Sample-Rate") or str(TRANSCRIBE_SAMPLE_RATE)).strip()
+        if raw_rate != str(TRANSCRIBE_SAMPLE_RATE):
+            return 400, {"ok": False, "code": "invalid", "error": "sample rate must be 16000"}
+        locale = (self.headers.get("X-Afterword-Locale") or "").strip() or None
+        if locale is not None and not TRANSCRIBE_LOCALE_RE.match(locale):
+            return 400, {"ok": False, "code": "invalid", "error": "invalid locale"}
+        buf = io.BytesIO()
+        try:
+            self.receive(length, buf, TRANSCRIBE_TIMEOUT)
+            pcm = buf.getvalue()
+            if encoding == "deflate":
+                pcm = inflate_bytes(pcm, TRANSCRIBE_MAX_BYTES)
+        except PullError as e:
+            return http_status(e), {"ok": False, "code": "invalid", "error": str(e)}
+        if not pcm or len(pcm) % 2 != 0 or len(pcm) > TRANSCRIBE_MAX_BYTES:
+            return 400, {"ok": False, "code": "invalid", "error": "invalid PCM byte length"}
+        sock_path = self.server.hub_socket
+        if not sock_path:
+            return 503, {"ok": False, "code": "unavailable", "error": "hub engine unavailable"}
+        try:
+            header = {"v": 1, "sampleRate": TRANSCRIBE_SAMPLE_RATE, "bytes": len(pcm)}
+            if locale is not None:
+                header["locale"] = locale
+            reply = hub_socket_request(sock_path, header, pcm, timeout=TRANSCRIBE_TIMEOUT)
+        except socket.timeout:
+            return 504, {"ok": False, "code": "timeout", "error": "hub engine timed out"}
+        except OSError:
+            return 503, {"ok": False, "code": "unavailable", "error": "hub engine unavailable"}
+        except (ValueError, PullError):
+            return 502, {"ok": False, "code": "failed", "error": "invalid hub engine reply"}
+        if not isinstance(reply, dict):
+            return 502, {"ok": False, "code": "failed", "error": "invalid hub engine reply"}
+        if reply.get("ok") is True:
+            return 200, reply
+        code = reply.get("code")
+        if code in ("busy", "unavailable"):
+            return 503, reply
+        if code == "invalid":
+            return 400, reply
+        return 502, reply
 
     def upload(self, path, dev):
         lim, vault = self.server.limits, self.server.vault
@@ -4255,10 +4398,10 @@ class TrainingPullTests(unittest.TestCase):
         c = zlib.compressobj(9, zlib.DEFLATED, -15)
         return c.compress(data) + c.flush()
 
-    def hub_server(self, limits=None):
+    def hub_server(self, limits=None, hub_socket=None):
         self.http_log = io.StringIO()
         srv = HubServer(self.vault, ("127.0.0.1", 0), limits=dict({"idle": 5.0}, **(limits or {})), now=NOW,
-                        log=self.http_log)
+                        log=self.http_log, hub_socket=hub_socket)
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
 
@@ -4513,6 +4656,83 @@ class TrainingPullTests(unittest.TestCase):
         log = self.http_log.getvalue()
         self.assertNotIn("words", log)
         self.assertNotIn(token, log)
+
+    def test_tailnet_transcribe_over_http(self):
+        token = mint_token(self.vault, DEV, NOW)
+        pcm = b"\x00\x01" * 1600  # 0.1 s at 16 kHz mono Int16
+
+        # Without a running hub socket, /v1/transcribe fails fast with 503 unavailable.
+        port_down = self.hub_server(hub_socket=os.path.join(self.tmp.name, "missing.sock"))
+        self.assertEqual(self.call(port_down, "POST", "/v1/transcribe", pcm, token=token),
+                         (503, {"ok": False, "code": "unavailable", "error": "hub engine unavailable"}))
+        self.assertEqual(self.call(port_down, "POST", "/v1/transcribe", pcm)[0], 401)
+        self.assertEqual(self.call(port_down, "POST", "/v1/transcribe", b"\x00", token=token)[0], 400)
+        self.assertEqual(self.call(port_down, "POST", "/v1/transcribe", pcm, token=token,
+                                   headers={"X-Afterword-Sample-Rate": "48000"})[0], 400)
+
+        # Fake local hub-transcribe.sock verifying header, PCM bytes, warm nudge, 200 hit and 503 busy.
+        sock_path = os.path.join(self.tmp.name, "hub.sock")
+        seen = []
+        mode = {"reply": {"ok": True, "text": "hello from 2b", "engine": "cohere-2.0", "asrMs": 31, "audioMs": 100}}
+        srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_sock.bind(sock_path)
+        srv_sock.listen(4)
+        srv_sock.settimeout(0.2)
+        stop_ev = threading.Event()
+
+        def serve_sock():
+            while not stop_ev.is_set():
+                try:
+                    c, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with c:
+                    buf = bytearray()
+                    while b"\n" not in buf:
+                        chunk = c.recv(4096)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    nl = buf.find(b"\n")
+                    hdr = json.loads(buf[:nl].decode("utf-8"))
+                    rest = bytearray(buf[nl + 1:])
+                    want = hdr.get("bytes", 0)
+                    while len(rest) < want:
+                        chunk = c.recv(want - len(rest))
+                        if not chunk:
+                            break
+                        rest.extend(chunk)
+                    seen.append((hdr, bytes(rest)))
+                    if hdr.get("op") == "warm":
+                        c.sendall(b'{"ok":true}\n')
+                    else:
+                        c.sendall(dump_line(mode["reply"]))
+
+        t = threading.Thread(target=serve_sock, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (stop_ev.set(), srv_sock.close(), t.join(2)))
+
+        port = self.hub_server(hub_socket=sock_path)
+        self.assertEqual(self.call(port, "POST", "/v1/transcribe", pcm, token=token,
+                                   headers={"X-Afterword-Locale": "en-US"}),
+                         (200, {"ok": True, "text": "hello from 2b", "engine": "cohere-2.0", "asrMs": 31, "audioMs": 100}))
+        self.assertEqual(seen[-1][0], {"v": 1, "sampleRate": 16000, "bytes": len(pcm), "locale": "en-US"})
+        self.assertEqual(seen[-1][1], pcm)
+        self.assertNotIn("hello from 2b", self.http_log.getvalue())
+
+        mode["reply"] = {"ok": False, "code": "busy", "error": "hub engine busy"}
+        self.assertEqual(self.call(port, "POST", "/v1/transcribe", pcm, token=token),
+                         (503, {"ok": False, "code": "busy", "error": "hub engine busy"}))
+
+        # Mac SSH `serve http-endpoint` provisions a valid per-Mac bearer token when http.json exists.
+        self.assertEqual(self.ask(["http-endpoint"], device=DEV)[0], 1)  # no http.json yet
+        self.write_http_json("https://hub.tail.ts.net:10000")
+        rc, ep = self.ask(["http-endpoint"], device=DEV)
+        self.assertEqual(rc, 0, ep)
+        self.assertEqual(ep["endpoint"]["deviceID"], DEV)
+        self.assertEqual(token_device(self.vault, f"Bearer {ep['endpoint']['token']}"), DEV)
 
     def test_sweep_expires_diagnostics(self):
         os.makedirs(self.vault.root)

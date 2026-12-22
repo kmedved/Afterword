@@ -582,7 +582,10 @@ reply.
 | --- | --- | --- |
 | `POST /v1/handoff` | the store as a ustar archive, raw-DEFLATE compressed (`X-Afterword-Encoding: deflate`) | `{"ok","receipt","ingested","reasons"}`, the same as a Mac's SSH handoff |
 | `POST /v1/diagnostics` | `keyboard.log`, `keyboard.prev.log`, `afterword.log`, `afterword.prev.log`, `last-dictation.json` (timings and engines, never text), flat | `{"ok","files"}` |
-| `GET /v1/ping` | — | `{"ok","hub","deviceID"}` |
+| `POST /v1/transcribe` | raw 16 kHz mono little-endian Int16 PCM (`X-Afterword-Sample-Rate: 16000`, optional `X-Afterword-Locale`, optional `X-Afterword-Encoding: deflate`); never written to disk | `{"ok","text","engine","asrMs","audioMs"}` from the hub's Cohere 2.0 (2B) via same-UID `shared-speech/hub-transcribe.sock` (or `503` `busy`/`unavailable`) |
+| `GET /v1/ping` | — | `{"ok","hub","deviceID"}` (also sends a best-effort warm nudge to `hub-transcribe.sock`) |
+
+Connected Macs receive their own `hub.json` token over their existing restricted SSH key (`training-pull.py serve http-endpoint`). On iPhone keyboard and Macs not running Cohere 2.0 (2B) locally, dictations pre-warm the connection with `GET /v1/ping` at press and race `POST /v1/transcribe` against the local model under a pre-insertion hard deadline (`500 ms` iPhone, `350 ms` Mac), falling straight back to the local model on `503`, offline, or deadline expiry without overwriting inserted text.
 
 Every request carries `Authorization: Bearer <token>`. An upload holds `device.json`,
 `tombstones.jsonl`, every day folder still holding audio (not yet collected), and every day whose

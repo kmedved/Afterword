@@ -1,4 +1,5 @@
 #if !AFTERWORD_DISTRIBUTION
+import Darwin
 import Foundation
 
 /// One device's Training Capture folder (`docs/TRAINING_CAPTURE.md`): the iPhone's
@@ -182,6 +183,50 @@ public final class TrainingStore: @unchecked Sendable {
             guard let info = readDevice(), let endpoint: TrainingHubEndpoint = readJSON(root.appendingPathComponent(Self.hubEndpointFileName)),
                   endpoint.isUsable, endpoint.deviceID == info.deviceID else { return nil }
             return endpoint
+        }
+    }
+
+    /// Saves a hub endpoint (`hub.json`, mode `0600`, created `0600` before rename) for this device only.
+    @discardableResult
+    public func saveHubEndpoint(_ endpoint: TrainingHubEndpoint) -> Bool {
+        withLock(orElse: false) {
+            guard let info = readDevice(), endpoint.isUsable,
+                  endpoint.deviceID == info.deviceID,
+                  let data = try? Self.encoder.encode(endpoint) else { return false }
+            let url = root.appendingPathComponent(Self.hubEndpointFileName)
+            let tmp = root.appendingPathComponent(".\(Self.hubEndpointFileName).\(UUID().uuidString).tmp")
+            let fd = Darwin.open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { return false }
+            let written = data.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                var offset = 0
+                while offset < data.count {
+                    let n = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if n == 0 { return false }
+                    offset += n
+                }
+                return true
+            }
+            let closed = Darwin.close(fd) == 0
+            guard written, closed, Darwin.rename(tmp.path, url.path) == 0 else {
+                Darwin.unlink(tmp.path)
+                return false
+            }
+            protect(url)
+            return true
+        }
+    }
+
+    /// Removes `hub.json` (on Disconnect or after a `401` so the next handoff re-provisions it).
+    @discardableResult
+    public func removeHubEndpoint() -> Bool {
+        withLock(orElse: false) {
+            let url = root.appendingPathComponent(Self.hubEndpointFileName)
+            return (try? fileManager.removeItem(at: url)) != nil || !fileManager.fileExists(atPath: url.path)
         }
     }
 
