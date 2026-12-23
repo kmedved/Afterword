@@ -381,6 +381,22 @@ struct TrainingNightlyTests {
         #expect(vault.trends().contains { $0.sources["ios-keyboard"]?.dictations == 2 })
     }
 
+    @Test("The latest report is the last one written, also when a day has a daily and a weekly one")
+    func latestReport() async throws {
+        let vault = vault()
+        for at in [now, now.addingTimeInterval(-day)] {
+            _ = await TrainingNightly.run(vault: vault, options: .init(retranscribe: false, weekly: true), clock: { at }, transcribe: nil)
+        }
+        #expect(vault.reports(now: now).count == 4)
+        for (kind, later) in [("daily", 60.0), ("weekly", 120), ("daily", 180)] {
+            var report = try #require(vault.reports(now: now).first { $0.kind == kind })
+            report.generatedAt = now.timeIntervalSince1970 + later
+            #expect(vault.writeReport(report, markdown: "", now: now) != nil)
+            #expect(vault.latestReport(now: now) == report)
+            #expect(vault.reports(now: now).first == report)
+        }
+    }
+
     @Test("A clip forgotten during its transcription gets no derived file; an unavailable engine is asked once")
     func forgottenAndUnavailable() async throws {
         let vault = vault()
