@@ -9,7 +9,7 @@ public enum AfterwordCLI {
         public let stdout: String
         public let stderr: String
 
-        public init(exitCode: Int32, stdout: String = "", stderr: String = "") {
+        public init(exitCode: Int32 = 0, stdout: String = "", stderr: String = "") {
             self.exitCode = exitCode
             self.stdout = stdout
             self.stderr = stderr

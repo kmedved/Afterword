@@ -6,17 +6,7 @@ import Foundation
 /// Output is counts only. The private plan (with titles, for a future review UI) goes to
 /// `<staging>/<batch>/plan.json` with owner-only permissions and never to stdout.
 public enum AfterwordImportCLI {
-    public struct Output: Sendable, Equatable {
-        public var exitCode: Int32
-        public var stdout: String
-        public var stderr: String
-
-        public init(exitCode: Int32 = 0, stdout: String = "", stderr: String = "") {
-            self.exitCode = exitCode
-            self.stdout = stdout
-            self.stderr = stderr
-        }
-    }
+    public typealias Output = AfterwordCLI.Output
 
     public static let usage = """
     afterword-import — bulk-import Just Press Record, MacWhisper, and Voice Memos into one Afterword library
