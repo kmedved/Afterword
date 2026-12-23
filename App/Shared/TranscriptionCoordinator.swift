@@ -7,6 +7,43 @@ import Foundation
 import UIKit
 #endif
 
+/// A model Settings downloads and removes.
+enum LocalModel: Hashable {
+    case speech(ASRModelRef)
+    case noiseCleaner(DenoiseQuality)
+    case speakers
+
+    /// For the iPhone's keyboard (in the keyboard and the warm session), in the App Group.
+    static let cohereNano = speech(.cohere(CohereModelCatalog.cohereNanoID))
+
+    /// Models of one engine, or of one helper: they share an error message, and replace each other in memory.
+    enum Family: Hashable {
+        case engine(String), noiseCleaner, speakers
+    }
+
+    static let families: [Family] = [
+        .engine(WhisperModelCatalog.engineID), .engine(ParakeetModelCatalog.engineID), .engine(CohereModelCatalog.engineID),
+        .noiseCleaner, .speakers,
+    ]
+
+    var family: Family {
+        switch self {
+        case .speech(let ref): .engine(ref.engine)
+        case .noiseCleaner: .noiseCleaner
+        case .speakers: .speakers
+        }
+    }
+
+    /// For the log.
+    var name: String {
+        switch self {
+        case .speech(let ref): ref.key
+        case .noiseCleaner(let quality): "noise cleaner \(quality.rawValue)"
+        case .speakers: "speaker identification"
+        }
+    }
+}
+
 /// Local on-device transcription coordinator shared across macOS and iOS.
 /// - Runs a persisted serial queue (`TranscriptionQueuePlanner`) across **Apple Speech**, **Built-in Parakeet (FluidAudio)**,
 ///   and **Built-in Whisper (WhisperKit)**.
@@ -60,31 +97,16 @@ final class TranscriptionCoordinator {
     private(set) var activeAttempt: TranscriptionAttempt?
     private(set) var failures: [TranscriptionFailureRecord] = []
     private(set) var pendingManualRetries: [PendingManualRetry] = []
-    private(set) var availableEngines: [TranscriptionEngineDescriptor] = []
-    private(set) var installedWhisperVariants: Set<String> = []
-    private(set) var downloadingWhisperVariant: String?
-    private(set) var whisperDownloadProgress: Double = 0
-    private(set) var whisperDownloadError: String?
-    private(set) var installedParakeetVariants: Set<String> = []
-    private(set) var downloadingParakeetVariant: String?
-    private(set) var parakeetDownloadProgress: Double = 0
-    private(set) var parakeetDownloadError: String?
-    #if os(macOS)
-    private(set) var installedCohereVariants: Set<String> = []
-    private(set) var downloadingCohereVariant: String?
-    private(set) var cohereDownloadProgress: Double = 0
-    private(set) var cohereDownloadError: String?
-    #endif
+    /// Every model on this device. Written one family at a time (`refreshInstalledModels`).
+    private(set) var installedModels: Set<LocalModel> = []
+    /// The model Settings is downloading, one at a time, and the share of it that is here.
+    private(set) var downloadingModel: LocalModel?
+    private(set) var downloadProgress: Double = 0
+    /// Why the last download or removal in a family failed.
+    private(set) var modelErrors: [LocalModel.Family: String] = [:]
     #if os(iOS)
-    /// Cohere Transcribe 2.0 Nano for keyboard dictation (the keyboard and the warm session),
-    /// downloaded into the App Group from Settings › Keyboard.
-    private(set) var isCohereNanoInstalled = false
-    private(set) var isDownloadingCohereNano = false
-    /// The share downloaded, while `isDownloadingCohereNano`.
-    private(set) var cohereNanoDownloadProgress: Double = 0
-    /// Downloaded and checked: unpacking and compiling.
+    /// Cohere Nano is downloaded and checked: unpacking and compiling.
     private(set) var isPreparingCohereNano = false
-    private(set) var cohereNanoDownloadError: String?
     /// Cohere Nano's runtime for warm-session dictations: loaded at the first one and kept until
     /// another model loads (`prepareMemory`) or a memory warning.
     private var cohereNanoRuntime: CohereNanoRunner?
@@ -95,17 +117,7 @@ final class TranscriptionCoordinator {
     private(set) var activeStageDescription: String?
     private(set) var activeStageProgress: Double?
 
-    // Background noise cleaner (LocalVQE) model management.
-    private(set) var installedDenoiseQualities: Set<DenoiseQuality> = []
-    private(set) var downloadingDenoiseQuality: DenoiseQuality?
-    private(set) var denoiseDownloadProgress: Double = 0
-    private(set) var denoiseDownloadError: String?
-
-    // Speaker identification (offline diarizer) model management.
-    private(set) var isDiarizerInstalled: Bool = false
-    private(set) var isDownloadingDiarizer: Bool = false
-    private(set) var diarizerDownloadProgress: Double = 0
-    private(set) var diarizerDownloadError: String?
+    /// The recording whose speakers are being identified on their own, after its transcription.
     private(set) var activeDiarizationRecordingID: UUID?
     private(set) var lastEnhancementFallback: EnhancementFallbackNotice?
 
@@ -118,30 +130,37 @@ final class TranscriptionCoordinator {
         var requireDenoise: Bool = false
     }
 
-    /// Holds a `UIBackgroundTaskIdentifier` so the expiration handler can end it synchronously.
+    /// Keeps the app running while a job uses a model: on a Mac no App Nap, and no idle sleep until the job ends; on
+    /// iPhone background time, and `onExpiration` when that runs out.
     @MainActor
-    private final class BackgroundTaskHandle {
-        #if os(iOS)
-        var id: UIBackgroundTaskIdentifier = .invalid
+    private final class RunningJob {
+        #if os(macOS)
+        private let activity: any NSObjectProtocol
 
-        func end(_ app: UIApplication) {
+        init(_ reason: String, onExpiration: @escaping @MainActor () -> Void) {
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated], reason: reason)
+        }
+
+        func end() { ProcessInfo.processInfo.endActivity(activity) }
+        #else
+        private var id = UIBackgroundTaskIdentifier.invalid
+
+        init(_ reason: String, onExpiration: @escaping @MainActor () -> Void) {
+            id = UIApplication.shared.beginBackgroundTask(withName: reason) {
+                // Runs on the main thread; cancel and end the task synchronously or iOS terminates the app.
+                MainActor.assumeIsolated {
+                    onExpiration()
+                    self.end()
+                }
+            }
+        }
+
+        func end() {
             guard id != .invalid else { return }
-            app.endBackgroundTask(id)
+            UIApplication.shared.endBackgroundTask(id)
             id = .invalid
         }
         #endif
-    }
-
-    /// Which ML model a pipeline stage needs resident (iOS keeps at most one loaded at a time).
-    private enum ModelSlot {
-        case denoiser
-        case whisper
-        case parakeet
-        case cohere
-        /// Cohere Nano for keyboard warm-session dictation (iPhone).
-        case cohereNano
-        case appleSpeech
-        case diarizer
     }
 
     private let repository: FileRecordingRepository
@@ -224,7 +243,7 @@ final class TranscriptionCoordinator {
         self.onTranscriptSaved = onTranscriptSaved
         // Seed installed Parakeet variants synchronously from disk so cold-launch keyboard warm
         // session handoffs never falsely reject an installed model before async startup completes.
-        self.installedParakeetVariants = self.parakeetStore.installedVariantsForDictation()
+        self.installedModels = Set(parakeetStore.installedVariantsForDictation().map { .speech(.parakeet($0)) })
 
         #if os(iOS)
         NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
@@ -264,148 +283,74 @@ final class TranscriptionCoordinator {
         }
     }
 
-    /// Keyboard warm-session dictations being transcribed with Parakeet right now. While any
-    /// runs, nothing else loads a model beside it (the library queue, speaker identification,
-    /// and Settings' noise cleaner and diarizer downloads, which load what they download).
-    private(set) var activeWarmDictations = 0
-    var isWarmDictationRunning: Bool { activeWarmDictations > 0 }
+    /// A keyboard warm-session dictation is being transcribed. Meanwhile nothing else loads a model beside it (the
+    /// library queue, speaker identification, and Settings' downloads, which load what they download).
+    private(set) var isWarmDictationRunning = false
     /// The queue stood aside for a warm dictation and drains again when it's done.
     private var drainDeferredForWarmDictation = false
 
-    /// Transcribes a keyboard warm-session dictation with Parakeet, admitted like any other model
-    /// use on iPhone: it fails fast (never queues) while library transcription, speaker
-    /// identification, or a model download runs, and unloads WhisperKit, the noise cleaner, and
-    /// the diarizer before Parakeet loads, so only one model is ever resident. The library queue
-    /// waits while it runs.
+    /// A transcription, speaker identification or keyboard dictation is using a model. iPhone keeps one resident at a
+    /// time, so nothing else may load or download one now.
+    private var isModelInUse: Bool {
+        activeAttempt != nil || isWorkerRunning || activeDiarizationRecordingID != nil || isWarmDictationRunning
+    }
+
+    /// Runs a warm-session dictation, admitted like any other model use on iPhone: it fails fast (never queues) while
+    /// another model is in use or being downloaded, and the library queue waits while it runs.
+    private func runWarmDictation<Result: Sendable>(_ transcribe: () async throws -> Result) async throws -> Result {
+        guard !isModelInUse, !isDownloadingAnyModel else { throw WarmDictationError.libraryBusy }
+        isWarmDictationRunning = true
+        defer {
+            isWarmDictationRunning = false
+            if drainDeferredForWarmDictation {
+                drainDeferredForWarmDictation = false
+                scheduleDrain()
+            }
+        }
+        return try await transcribe()
+    }
+
+    /// Transcribes a keyboard warm-session dictation with Parakeet, after unloading WhisperKit, the noise cleaner, and
+    /// the diarizer, so only one model is ever resident.
     func transcribeWarmDictationWithParakeet(audioURL: URL, locale: Locale, variant: String) async throws -> Transcript {
-        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil,
-              !isDownloadingAnyModel, !isWarmDictationRunning else {
-            throw WarmDictationError.libraryBusy
+        try await runWarmDictation {
+            // Re-check disk completeness so a damaged/removed bundle fails fast instead of triggering a download.
+            await refreshInstalledModels(.engine(ParakeetModelCatalog.engineID))
+            guard installedModels.contains(.speech(.parakeet(variant))) else { throw WarmDictationError.modelNotInstalled }
+            await prepareMemory(for: .engine(ParakeetModelCatalog.engineID))
+            return try await parakeetStore.transcribe(recordingId: UUID(), audioURL: audioURL, locale: locale, variant: variant)
         }
-        // Re-check disk completeness so a damaged/removed bundle fails fast instead of triggering a download.
-        let installed = await parakeetStore.installedVariants()
-        installedParakeetVariants = installed
-        guard installed.contains(variant) else { throw WarmDictationError.modelNotInstalled }
-        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil,
-              !isDownloadingAnyModel, !isWarmDictationRunning else {
-            throw WarmDictationError.libraryBusy
-        }
-        activeWarmDictations += 1
-        defer {
-            activeWarmDictations -= 1
-            if activeWarmDictations == 0, drainDeferredForWarmDictation {
-                drainDeferredForWarmDictation = false
-                scheduleDrain()
-            }
-        }
-        await prepareMemory(for: .parakeet)
-        return try await parakeetStore.transcribe(recordingId: UUID(), audioURL: audioURL, locale: locale, variant: variant)
     }
 
-    /// Transcribes a keyboard warm-session dictation with Cohere Nano (English), admitted exactly
-    /// like Parakeet's: it fails fast while anything else uses a model, unloads every other model
-    /// first, and never substitutes another engine. The runtime loads from the App Group at the
-    /// first dictation (when there is room) and stays for the next ones. Returns the raw text.
+    /// Transcribes a keyboard warm-session dictation with Cohere Nano (English), never substituting another engine.
+    /// The runtime loads from the App Group at the first dictation (when there is room) and stays for the next ones.
+    /// Returns the raw text.
     func transcribeWarmDictationWithCohereNano(audioURL: URL, verbatim: Bool) async throws -> String {
-        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil,
-              !isDownloadingAnyModel, !isWarmDictationRunning else {
-            throw WarmDictationError.libraryBusy
-        }
-        guard let installed = CohereNanoModelStore.installed() else {
-            isCohereNanoInstalled = false
-            cohereNanoRuntime = nil
-            throw WarmDictationError.cohereNanoNotInstalled
-        }
-        activeWarmDictations += 1
-        defer {
-            activeWarmDictations -= 1
-            if activeWarmDictations == 0, drainDeferredForWarmDictation {
-                drainDeferredForWarmDictation = false
-                scheduleDrain()
+        try await runWarmDictation {
+            guard let installed = CohereNanoModelStore.installed() else {
+                await refreshInstalledModels(.engine(CohereModelCatalog.engineID))
+                throw WarmDictationError.cohereNanoNotInstalled
             }
-        }
-        await prepareMemory(for: .cohereNano)
-        let runtime: CohereNanoRunner
-        if let cached = cohereNanoRuntime {
-            runtime = cached
-        } else {
-            guard CohereNanoKeyboardPolicy.hasRoomToLoadInApp(available: CohereNanoModelStore.availableMemory) else {
-                log.warning("Cohere Nano not loaded for dictation: \(CohereNanoModelStore.availableMemory >> 20) MB available")
-                throw WarmDictationError.cohereNanoShortOfMemory
+            await prepareMemory(for: .engine(CohereModelCatalog.engineID))
+            let runtime: CohereNanoRunner
+            if let cached = cohereNanoRuntime {
+                runtime = cached
+            } else {
+                guard CohereNanoKeyboardPolicy.hasRoomToLoadInApp(available: CohereNanoModelStore.availableMemory) else {
+                    log.warning("Cohere Nano not loaded for dictation: \(CohereNanoModelStore.availableMemory >> 20) MB available")
+                    throw WarmDictationError.cohereNanoShortOfMemory
+                }
+                let started = Date()
+                runtime = try await Task.detached(priority: .userInitiated) {
+                    try CohereNanoRunner(installed: installed)
+                }.value
+                cohereNanoRuntime = runtime
+                log.info(String(format: "Cohere Nano loaded for dictation in %.1f s", Date().timeIntervalSince(started)))
             }
-            let started = Date()
-            runtime = try await Task.detached(priority: .userInitiated) {
-                try CohereNanoRunner(installed: installed)
+            return try await Task.detached(priority: .userInitiated) {
+                try runtime.transcribe(audioURL: audioURL, verbatim: verbatim)
             }.value
-            cohereNanoRuntime = runtime
-            log.info(String(format: "Cohere Nano loaded for dictation in %.1f s", Date().timeIntervalSince(started)))
         }
-        return try await Task.detached(priority: .userInitiated) {
-            try runtime.transcribe(audioURL: audioURL, verbatim: verbatim)
-        }.value
-    }
-
-    /// Downloads Cohere Nano into the App Group (verified, unpacked, compiled for the Neural
-    /// Engine, then marked complete), for the keyboard and the warm session. Like the other model
-    /// downloads on iPhone, never beside a transcription, speaker identification, or dictation.
-    /// Returns false when it's worth trying again later: something else was running, or the
-    /// download was cut short (it goes on from there).
-    @discardableResult
-    func downloadCohereNanoModel() async -> Bool {
-        guard !isDownloadingAnyModel else { return false }
-        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
-            cohereNanoDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
-            return false
-        }
-        cohereNanoDownloadError = nil
-        isDownloadingCohereNano = true
-        cohereNanoDownloadProgress = 0
-        isPreparingCohereNano = false
-        defer {
-            isDownloadingCohereNano = false
-            cohereNanoDownloadProgress = 0
-            isPreparingCohereNano = false
-            // Jobs wait while a Settings download runs (iPhone); resume the queue now.
-            scheduleDrain()
-        }
-        // Compiling the encoder takes memory: nothing else stays loaded beside it.
-        await prepareMemory(for: .cohereNano)
-        var isSettled = true
-        let onProgress: @Sendable (Double) -> Void = { [weak self] share in
-            Task { @MainActor [weak self] in
-                guard let self, self.isDownloadingCohereNano, !self.isPreparingCohereNano else { return }
-                self.cohereNanoDownloadProgress = max(self.cohereNanoDownloadProgress, share)
-            }
-        }
-        let onPreparing: @Sendable () -> Void = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.isDownloadingCohereNano else { return }
-                self.isPreparingCohereNano = true
-            }
-        }
-        do {
-            _ = try await Task.detached(priority: .utility) {
-                try await CohereNanoInstaller.install(progress: onProgress, preparing: onPreparing)
-            }.value
-            // The keyboard may try a load (or a transcription) it set aside, with this copy.
-            CohereNanoModelStore.keyboardLoadGuard()?.forget()
-            CohereNanoModelStore.keyboardTranscriptionGuard()?.forget()
-            log.info("Cohere Nano installed in the App Group")
-            let log = self.log
-            Task.detached(priority: .utility) {
-                await SharedSpeechModels.parakeetMirror.mirrorCohereNano(log: log)
-            }
-        } catch {
-            let isNetwork = PinnedModelInstaller.isDownloadFailure(error)
-            isSettled = !isNetwork && !(error is CancellationError)
-            cohereNanoDownloadError = isNetwork
-                ? "Cohere Nano didn't download. Check your connection and try again."
-                : error.localizedDescription
-            log.error("Cohere Nano download failed: \(error)")
-        }
-        isCohereNanoInstalled = CohereNanoModelStore.isInstalled()
-        cohereNanoRuntime = nil
-        return isSettled
     }
     #endif
 
@@ -449,64 +394,39 @@ final class TranscriptionCoordinator {
     }
 
     func refreshEngines() async {
-        installedWhisperVariants = await modelStore.installedVariants()
-        installedParakeetVariants = await parakeetStore.installedVariants()
-        #if os(macOS)
-        installedCohereVariants = await cohereStore.installedVariants()
-        #endif
+        await refreshInstalledModels()
         #if os(iOS)
-        isCohereNanoInstalled = CohereNanoModelStore.isInstalled()
         cohereNanoRuntime = nil
         #endif
-        await refreshEnhancementModelState()
 
-        let selectedVariant = whisperVariantInUse
-        let whisperEngine = WhisperKitTranscriptionEngine(
-            modelVariant: selectedVariant,
-            modelStore: modelStore,
-            downloadProgressHandler: { [weak self] _, fraction in
+        func engine<Store: LocalModelStore>(_ store: Store, _ name: String) -> LocalModelEngine<Store> {
+            let variant = modelInUse(Store.catalog.engineID).variant ?? ""
+            return LocalModelEngine(modelVariant: variant, modelStore: store) { [weak self] _, fraction in
                 // A job's first-use download is shown in the job's own stage, never in the Settings indicators,
                 // so a late callback can't leave Settings stuck showing a download.
                 Task { @MainActor [weak self] in
-                    self?.reportTranscribeStageDownload(label: "Whisper model", fraction: fraction)
+                    self?.reportTranscribeStageDownload(label: "\(name) model", fraction: fraction)
                 }
             }
-        )
-
-        let selectedParakeetVariant = parakeetVariantInUse
-        let parakeetEngine = ParakeetTranscriptionEngine(
-            modelVariant: selectedParakeetVariant,
-            modelStore: parakeetStore,
-            downloadProgressHandler: { [weak self] _, fraction in
-                Task { @MainActor [weak self] in
-                    self?.reportTranscribeStageDownload(label: "Parakeet model", fraction: fraction)
-                }
-            }
-        )
-
+        }
         var engines: [any TranscriptionEngine] = []
         if #available(macOS 26.0, iOS 26.0, *) {
             engines.append(AppleSpeechTranscriptionEngine())
         }
-        engines.append(parakeetEngine)
+        engines.append(engine(parakeetStore, "Parakeet"))
         #if os(macOS)
-        let selectedCohereVariant = cohereVariantInUse
-        let cohereEngine = CohereTranscriptionEngine(
-            modelVariant: selectedCohereVariant,
-            modelStore: cohereStore,
-            downloadProgressHandler: { [weak self] _, fraction in
-                Task { @MainActor [weak self] in
-                    self?.reportTranscribeStageDownload(label: "Cohere model", fraction: fraction)
-                }
-            }
-        )
-        engines.append(cohereEngine)
+        engines.append(engine(cohereStore, "Cohere"))
         #endif
-        engines.append(whisperEngine)
-
+        engines.append(engine(modelStore, "Whisper"))
         registry = TranscriptionEngineRegistry(engines: engines, defaultEngineID: resolvedDefaultEngineID)
-        availableEngines = registry.availableDescriptors()
     }
+
+    /// The engines that transcribe recordings with downloaded models, the most accurate first.
+    #if os(macOS)
+    static let downloadedEngineIDs = [CohereModelCatalog.engineID, ParakeetModelCatalog.engineID, WhisperModelCatalog.engineID]
+    #else
+    static let downloadedEngineIDs = [ParakeetModelCatalog.engineID, WhisperModelCatalog.engineID]
+    #endif
 
     /// Concrete engine ID to use when transcribing with the user's configured default.
     /// Explicit choices stay strict (Invariant #5); `"auto"` picks the highest-quality local engine
@@ -516,16 +436,8 @@ final class TranscriptionCoordinator {
         guard configured == AfterwordSettings.automaticEngineID else {
             return configured
         }
-        #if os(macOS)
-        if installedCohereVariants.contains(settings.effectiveCohereModelVariant) || !installedCohereVariants.isEmpty {
-            return CohereModelCatalog.engineID
-        }
-        #endif
-        if installedParakeetVariants.contains(settings.effectiveParakeetModelVariant) || !installedParakeetVariants.isEmpty {
-            return ParakeetModelCatalog.engineID
-        }
-        if installedWhisperVariants.contains(settings.effectiveWhisperModelVariant) || !installedWhisperVariants.isEmpty {
-            return WhisperModelCatalog.engineID
+        if let best = Self.downloadedEngineIDs.first(where: { !installedVariants($0).isEmpty }) {
+            return best
         }
         if isAppleSpeechSupportedOnDevice {
             return AfterwordFormatters.appleSpeechEngineID
@@ -533,303 +445,195 @@ final class TranscriptionCoordinator {
         return ParakeetModelCatalog.engineID
     }
 
-    /// The model variant each engine runs. In Automatic, a selected variant that isn't installed gives way
-    /// to the best installed one (catalog order), so an engine Automatic picked because some variant is
-    /// installed never downloads a different one. Explicit engine choices keep the selected variant.
-    private var whisperVariantInUse: String {
-        variantInUse(
-            selected: settings.effectiveWhisperModelVariant,
-            installed: installedWhisperVariants,
-            catalogOrder: WhisperModelCatalog.presets.map(\.id)
-        )
-    }
-
-    private var parakeetVariantInUse: String {
-        variantInUse(
-            selected: settings.effectiveParakeetModelVariant,
-            installed: installedParakeetVariants,
-            catalogOrder: ParakeetModelCatalog.presets.map(\.id)
-        )
-    }
-
-    #if os(macOS)
-    private var cohereVariantInUse: String {
-        variantInUse(
-            selected: settings.effectiveCohereModelVariant,
-            installed: installedCohereVariants,
-            catalogOrder: CohereModelCatalog.presets.map(\.id)
-        )
-    }
-    #endif
-
-    private func variantInUse(selected: String, installed: Set<String>, catalogOrder: [String]) -> String {
-        guard settings.defaultEngineID == AfterwordSettings.automaticEngineID, !installed.contains(selected) else {
+    /// The model `engineID` runs. In Automatic, a selected one that isn't installed gives way to the best installed one
+    /// (catalog order), so an engine Automatic picked because some variant is installed never downloads a different one.
+    /// Explicit engine choices keep the selected model.
+    func modelInUse(_ engineID: String) -> ASRModelRef {
+        let selected = settings.selectedModel(engineID)
+        guard settings.defaultEngineID == AfterwordSettings.automaticEngineID, !installedModels.contains(.speech(selected)) else {
             return selected
         }
-        return catalogOrder.first(where: installed.contains) ?? selected
+        return ASRModelRef.allShipped.first { $0.engine == engineID && installedModels.contains(.speech($0)) } ?? selected
     }
 
-    private func refreshEnhancementModelState() async {
-        installedDenoiseQualities = await denoiseService.installedQualities()
-        isDiarizerInstalled = await diarizerService.isModelInstalled()
+    // MARK: - Models on this device
+
+    var isDownloadingAnyModel: Bool { downloadingModel != nil }
+
+    func installedVariants(_ engineID: String) -> Set<String> {
+        Set(installedModels.compactMap { model in
+            if case .speech(let ref) = model, ref.engine == engineID { ref.variant } else { nil }
+        })
     }
 
-    var isDownloadingAnyModel: Bool {
-        #if os(macOS)
-        if downloadingCohereVariant != nil { return true }
-        #endif
-        #if os(iOS)
-        if isDownloadingCohereNano { return true }
-        #endif
-        return downloadingWhisperVariant != nil
-            || downloadingParakeetVariant != nil
-            || downloadingDenoiseQuality != nil
-            || isDownloadingDiarizer
+    private func refreshInstalledModels() async {
+        for family in LocalModel.families { await refreshInstalledModels(family) }
     }
 
-    // MARK: - WhisperKit / Parakeet model management
-
-    func downloadWhisperModel(variant: String) async {
-        guard !isDownloadingAnyModel else { return }
-        #if os(iOS)
-        // iPhone keeps one ML model resident at a time; never download/prewarm beside an active job or warm dictation.
-        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
-            whisperDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
-            return
-        }
-        #endif
-        whisperDownloadError = nil
-        downloadingWhisperVariant = variant
-        whisperDownloadProgress = 0
-        defer {
-            downloadingWhisperVariant = nil
-            whisperDownloadProgress = 0
-            // Jobs wait while a Settings download runs (iPhone); resume the queue now.
-            scheduleDrain()
-        }
-        await prepareMemory(for: .whisper)
-        do {
-            _ = try await modelStore.downloadModel(variant: variant) { [weak self] fraction in
-                Task { @MainActor [weak self] in
-                    guard let self, self.downloadingWhisperVariant == variant else { return }
-                    self.whisperDownloadProgress = fraction
-                }
-            }
-            installedWhisperVariants = await modelStore.installedVariants()
-        } catch {
-            whisperDownloadError = "Download failed: \(error.localizedDescription)"
-            log.error("WhisperKit model download failed for '\(variant)': \(error)")
-        }
-    }
-
-    func removeWhisperModel(variant: String) async {
-        whisperDownloadError = nil
-        do {
-            try await modelStore.removeModel(variant: variant)
-            installedWhisperVariants = await modelStore.installedVariants()
-        } catch {
-            whisperDownloadError = "Could not remove model: \(error.localizedDescription)"
-            log.error("Failed removing WhisperKit model '\(variant)': \(error)")
-        }
-    }
-
-    func downloadParakeetModel(variant: String) async {
-        guard !isDownloadingAnyModel else { return }
-        #if os(iOS)
-        // iPhone keeps one ML model resident at a time; never download or compile another Parakeet
-        // model while library transcription, speaker identification, or warm dictation is running.
-        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
-            parakeetDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
-            return
-        }
-        #endif
-        parakeetDownloadError = nil
-        downloadingParakeetVariant = variant
-        parakeetDownloadProgress = 0
-        defer {
-            downloadingParakeetVariant = nil
-            parakeetDownloadProgress = 0
-            // Jobs wait while a Settings download runs (iPhone); resume the queue now.
-            scheduleDrain()
-        }
-        await prepareMemory(for: .parakeet)
-        do {
-            _ = try await parakeetStore.downloadModel(variant: variant) { [weak self] fraction in
-                Task { @MainActor [weak self] in
-                    guard let self, self.downloadingParakeetVariant == variant else { return }
-                    self.parakeetDownloadProgress = fraction
-                }
-            }
-            installedParakeetVariants = await parakeetStore.installedVariants()
-            #if os(iOS)
-            // The keyboard may try a load or transcription it set aside, with this copy.
-            SharedSpeechModels.parakeetLoadGuard(variant: variant)?.forget()
-            SharedSpeechModels.parakeetTranscriptionGuard(variant: variant)?.forget()
+    private func refreshInstalledModels(_ family: LocalModel.Family) async {
+        let installed: Set<LocalModel>
+        switch family {
+        case .engine(WhisperModelCatalog.engineID):
+            installed = Set(await modelStore.installedVariants().map { .speech(.whisper($0)) })
+        case .engine(ParakeetModelCatalog.engineID):
+            installed = Set(await parakeetStore.installedVariants().map { .speech(.parakeet($0)) })
+        case .engine:
+            #if os(macOS)
+            installed = Set(await cohereStore.installedVariants().map { .speech(.cohere($0)) })
+            #else
+            installed = CohereNanoModelStore.isInstalled() ? [.cohereNano] : []
+            if installed.isEmpty { cohereNanoRuntime = nil }
             #endif
-        } catch {
-            parakeetDownloadError = "Download failed: \(error.localizedDescription)"
-            log.error("Parakeet model download failed for '\(variant)': \(error)")
+        case .noiseCleaner:
+            installed = Set(await denoiseService.installedQualities().map { .noiseCleaner($0) })
+        case .speakers:
+            installed = await diarizerService.isModelInstalled() ? [.speakers] : []
         }
+        installedModels = installedModels.filter { $0.family != family }.union(installed)
     }
 
-    /// Called before a Parakeet model is removed, so other holders (Mac dictation's dedicated
-    /// engine) release it first. Returning false refuses the removal (a dictation is using it).
-    var willRemoveParakeetModel: (@MainActor (String) async -> Bool)?
-
-    func removeParakeetModel(variant: String) async {
-        parakeetDownloadError = nil
-        if let willRemove = willRemoveParakeetModel, await willRemove(variant) == false {
-            parakeetDownloadError = "Dictation is using this model right now. Try again when it finishes."
-            return
-        }
-        do {
-            try await parakeetStore.removeModel(variant: variant)
-            installedParakeetVariants = await parakeetStore.installedVariants()
-        } catch {
-            parakeetDownloadError = "Could not remove model: \(error.localizedDescription)"
-            log.error("Failed removing Parakeet model '\(variant)': \(error)")
-        }
-    }
-
-    #if os(macOS)
-    /// Called before a Cohere model is removed, so Mac dictation releases its dedicated copy first.
-    var willRemoveCohereModel: (@MainActor (String) async -> Bool)?
-
-    func downloadCohereModel(variant: String) async {
-        guard !isDownloadingAnyModel else { return }
-        cohereDownloadError = nil
-        downloadingCohereVariant = variant
-        cohereDownloadProgress = 0
-        defer {
-            downloadingCohereVariant = nil
-            cohereDownloadProgress = 0
-            scheduleDrain()
-        }
-        do {
-            _ = try await cohereStore.downloadModel(variant: variant) { [weak self] fraction in
-                Task { @MainActor [weak self] in
-                    guard let self, self.downloadingCohereVariant == variant else { return }
-                    self.cohereDownloadProgress = fraction
-                }
-            }
-            installedCohereVariants = await cohereStore.installedVariants()
-        } catch {
-            cohereDownloadError = "Download failed: \(error.localizedDescription)"
-            log.error("Cohere model download failed for '\(variant)': \(error)")
-        }
-    }
-
-    func removeCohereModel(variant: String) async {
-        cohereDownloadError = nil
-        if let willRemove = willRemoveCohereModel, await willRemove(variant) == false {
-            cohereDownloadError = "Dictation is using this model right now. Try again when it finishes."
-            return
-        }
-        do {
-            try await cohereStore.removeModel(variant: variant)
-            installedCohereVariants = await cohereStore.installedVariants()
-        } catch {
-            cohereDownloadError = "Could not remove model: \(error.localizedDescription)"
-            log.error("Failed removing Cohere model '\(variant)': \(error)")
-        }
-    }
-    #endif
-
-    // MARK: - Noise cleaner / diarizer model management
-
-    func downloadDenoiseModel(quality: DenoiseQuality) async {
-        guard !isDownloadingAnyModel else { return }
+    /// Downloads a model for Settings, one at a time. Returns false when it's worth trying again later: something else
+    /// was running, or the download was cut short (it goes on from there).
+    @discardableResult
+    func download(_ model: LocalModel) async -> Bool {
+        guard !isDownloadingAnyModel else { return false }
         #if os(iOS)
-        // `downloadModel` loads the model; iPhone keeps one model resident, so never alongside a running job.
-        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
-            denoiseDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
-            return
+        // What is downloaded is also loaded or compiled, so never beside a model in use.
+        guard !isModelInUse else {
+            modelErrors[model.family] = "Wait for the current transcription, speaker identification, or dictation to finish."
+            return false
         }
         #endif
         // Reserve the busy state before the first suspension so a second tap can't start a parallel download.
-        denoiseDownloadError = nil
-        downloadingDenoiseQuality = quality
-        denoiseDownloadProgress = 0
+        modelErrors[model.family] = nil
+        downloadingModel = model
+        downloadProgress = 0
         defer {
-            downloadingDenoiseQuality = nil
-            denoiseDownloadProgress = 0
+            downloadingModel = nil
+            downloadProgress = 0
             // Jobs wait while a Settings download runs (iPhone); resume the queue now.
             scheduleDrain()
         }
-        await prepareMemory(for: .denoiser)
+        await prepareMemory(for: model.family)
+        var isSettled = true
         do {
-            try await denoiseService.downloadModel(quality: quality) { [weak self] fraction in
+            try await install(model) { [weak self] fraction in
                 Task { @MainActor [weak self] in
-                    guard let self, self.downloadingDenoiseQuality == quality else { return }
-                    self.denoiseDownloadProgress = fraction
+                    guard let self, self.downloadingModel == model else { return }
+                    self.downloadProgress = max(self.downloadProgress, fraction)
                 }
             }
+        } catch {
+            isSettled = !PinnedModelInstaller.isDownloadFailure(error) && !(error is CancellationError)
+            modelErrors[model.family] = "Download failed: \(error.localizedDescription)"
+            #if os(iOS)
+            if model == .cohereNano {
+                modelErrors[model.family] = PinnedModelInstaller.isDownloadFailure(error)
+                    ? "Cohere Nano didn't download. Check your connection and try again."
+                    : error.localizedDescription
+            }
+            #endif
+            log.error("Model download failed for \(model.name): \(error)")
+        }
+        await refreshInstalledModels(model.family)
+        return isSettled
+    }
+
+    private func install(_ model: LocalModel, progress: @escaping @Sendable (Double) -> Void) async throws {
+        switch model {
+        case .speech(let ref):
+            let variant = ref.variant ?? ""
+            switch ref.engine {
+            case WhisperModelCatalog.engineID:
+                _ = try await modelStore.downloadModel(variant: variant, progressHandler: progress)
+            case ParakeetModelCatalog.engineID:
+                _ = try await parakeetStore.downloadModel(variant: variant, progressHandler: progress)
+                #if os(iOS)
+                // The keyboard may try a load or transcription it set aside, with this copy.
+                SharedSpeechModels.parakeetLoadGuard(variant: variant)?.forget()
+                SharedSpeechModels.parakeetTranscriptionGuard(variant: variant)?.forget()
+                #endif
+            default:
+                #if os(macOS)
+                _ = try await cohereStore.downloadModel(variant: variant, progressHandler: progress)
+                #else
+                try await installCohereNano(progress: progress)
+                #endif
+            }
+        case .noiseCleaner(let quality):
+            try await denoiseService.downloadModel(quality: quality, progressHandler: progress)
             #if os(iOS)
             // `downloadModel` leaves the model loaded; don't keep it resident on iPhone until a job needs it.
             await denoiseService.unloadCachedManager()
             #endif
-        } catch {
-            denoiseDownloadError = "Download failed: \(error.localizedDescription)"
-            log.error("Noise cleaner model download failed for '\(quality.rawValue)': \(error)")
-        }
-        installedDenoiseQualities = await denoiseService.installedQualities()
-    }
-
-    func removeDenoiseModel(quality: DenoiseQuality) async {
-        denoiseDownloadError = nil
-        do {
-            try await denoiseService.removeModel(quality: quality)
-        } catch {
-            denoiseDownloadError = "Could not remove model: \(error.localizedDescription)"
-            log.error("Failed removing noise cleaner model '\(quality.rawValue)': \(error)")
-        }
-        installedDenoiseQualities = await denoiseService.installedQualities()
-    }
-
-    func downloadDiarizerModels() async {
-        guard !isDownloadingAnyModel else { return }
-        #if os(iOS)
-        guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
-            diarizerDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
-            return
-        }
-        #endif
-        diarizerDownloadError = nil
-        isDownloadingDiarizer = true
-        diarizerDownloadProgress = 0
-        defer {
-            isDownloadingDiarizer = false
-            diarizerDownloadProgress = 0
-            // Jobs wait while a Settings download runs (iPhone); resume the queue now.
-            scheduleDrain()
-        }
-        await prepareMemory(for: .diarizer)
-        do {
-            try await diarizerService.downloadModels { [weak self] fraction in
-                Task { @MainActor [weak self] in
-                    guard let self, self.isDownloadingDiarizer else { return }
-                    self.diarizerDownloadProgress = fraction
-                }
-            }
+        case .speakers:
+            try await diarizerService.downloadModels(progressHandler: progress)
             #if os(iOS)
             await diarizerService.unloadCachedModels()
             #endif
-        } catch {
-            diarizerDownloadError = "Download failed: \(error.localizedDescription)"
-            log.error("Speaker diarizer model download failed: \(error)")
         }
-        isDiarizerInstalled = await diarizerService.isModelInstalled()
     }
 
-    func removeDiarizerModels() async {
-        diarizerDownloadError = nil
-        do {
-            try await diarizerService.removeModels()
-        } catch {
-            diarizerDownloadError = "Could not remove models: \(error.localizedDescription)"
-            log.error("Failed removing speaker diarizer models: \(error)")
+    #if os(iOS)
+    /// Downloads Cohere Nano into the App Group (verified, unpacked, compiled for the Neural Engine, then marked
+    /// complete), for the keyboard and the warm session.
+    private func installCohereNano(progress: @escaping @Sendable (Double) -> Void) async throws {
+        defer { isPreparingCohereNano = false }
+        // The copy loaded now, if any, is the one being replaced.
+        cohereNanoRuntime = nil
+        let onPreparing: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor [weak self] in
+                if self?.downloadingModel == .cohereNano { self?.isPreparingCohereNano = true }
+            }
         }
-        isDiarizerInstalled = await diarizerService.isModelInstalled()
+        _ = try await Task.detached(priority: .utility) {
+            try await CohereNanoInstaller.install(progress: progress, preparing: onPreparing)
+        }.value
+        // The keyboard may try a load (or a transcription) it set aside, with this copy.
+        CohereNanoModelStore.keyboardLoadGuard()?.forget()
+        CohereNanoModelStore.keyboardTranscriptionGuard()?.forget()
+        log.info("Cohere Nano installed in the App Group")
+        let log = self.log
+        Task.detached(priority: .utility) {
+            await SharedSpeechModels.parakeetMirror.mirrorCohereNano(log: log)
+        }
+    }
+    #endif
+
+    #if os(macOS)
+    /// Called before a speech model is removed, so Mac dictation releases its own copy first. Returning false refuses
+    /// the removal (a dictation is using it).
+    var willRemoveModel: (@MainActor (ASRModelRef) async -> Bool)?
+    #endif
+
+    func remove(_ model: LocalModel) async {
+        modelErrors[model.family] = nil
+        #if os(macOS)
+        if case .speech(let ref) = model, let willRemoveModel, await willRemoveModel(ref) == false {
+            modelErrors[model.family] = "Dictation is using this model right now. Try again when it finishes."
+            return
+        }
+        #endif
+        do {
+            switch model {
+            case .speech(let ref):
+                let variant = ref.variant ?? ""
+                switch ref.engine {
+                case WhisperModelCatalog.engineID: try await modelStore.removeModel(variant: variant)
+                case ParakeetModelCatalog.engineID: try await parakeetStore.removeModel(variant: variant)
+                default:
+                    #if os(macOS)
+                    try await cohereStore.removeModel(variant: variant)
+                    #endif
+                }
+            case .noiseCleaner(let quality): try await denoiseService.removeModel(quality: quality)
+            case .speakers: try await diarizerService.removeModels()
+            }
+        } catch {
+            modelErrors[model.family] = "Could not remove model: \(error.localizedDescription)"
+            log.error("Failed removing \(model.name): \(error)")
+        }
+        await refreshInstalledModels(model.family)
     }
 
     /// Releases every idle cached model (WhisperKit, Parakeet, noise cleaner, diarizer).
@@ -850,37 +654,14 @@ final class TranscriptionCoordinator {
 
     /// iOS: keep at most one ML model resident by unloading every other idle model before a stage loads its own.
     /// macOS: no-op (models stay warm for the hub queue).
-    private func prepareMemory(for slot: ModelSlot) async {
+    private func prepareMemory(for family: LocalModel.Family) async {
         #if os(iOS)
-        if slot != .whisper { await modelStore.unloadCachedPipeline() }
-        if slot != .parakeet { await parakeetStore.unloadCachedManager() }
-        if slot != .cohereNano { cohereNanoRuntime = nil }
-        if slot != .denoiser { await denoiseService.unloadCachedManager() }
-        if slot != .diarizer { await diarizerService.unloadCachedModels() }
+        if family != .engine(WhisperModelCatalog.engineID) { await modelStore.unloadCachedPipeline() }
+        if family != .engine(ParakeetModelCatalog.engineID) { await parakeetStore.unloadCachedManager() }
+        if family != .engine(CohereModelCatalog.engineID) { cohereNanoRuntime = nil }
+        if family != .noiseCleaner { await denoiseService.unloadCachedManager() }
+        if family != .speakers { await diarizerService.unloadCachedModels() }
         #endif
-    }
-
-    /// The model `engineID` runs now (nil for Apple Speech); a hub upgrades transcripts from weaker models.
-    func preferredModel(forEngineID engineID: String) -> String? {
-        switch engineID {
-        case WhisperModelCatalog.engineID: return whisperVariantInUse
-        case ParakeetModelCatalog.engineID: return parakeetVariantInUse
-        #if os(macOS)
-        case CohereModelCatalog.engineID: return cohereVariantInUse
-        #else
-        case CohereModelCatalog.engineID: return settings.effectiveCohereModelVariant
-        #endif
-        default: return nil
-        }
-    }
-
-    private static func modelSlot(forEngineID engineID: String) -> ModelSlot {
-        switch engineID {
-        case WhisperModelCatalog.engineID: return .whisper
-        case ParakeetModelCatalog.engineID: return .parakeet
-        case CohereModelCatalog.engineID: return .cohere
-        default: return .appleSpeech
-        }
     }
 
     // MARK: - Stage reporting
@@ -946,18 +727,9 @@ final class TranscriptionCoordinator {
         }
     }
 
-    private var installedModelSnapshot: (whisper: Set<String>, parakeet: Set<String>, denoise: Set<DenoiseQuality>, diarizer: Bool) {
-        (installedWhisperVariants, installedParakeetVariants, installedDenoiseQualities, isDiarizerInstalled)
-    }
-
     /// A model that a job auto-downloaded successfully makes an earlier Settings download error stale.
-    private func clearDownloadErrorsForNewlyInstalledModels(
-        since before: (whisper: Set<String>, parakeet: Set<String>, denoise: Set<DenoiseQuality>, diarizer: Bool)
-    ) {
-        if !installedWhisperVariants.subtracting(before.whisper).isEmpty { whisperDownloadError = nil }
-        if !installedParakeetVariants.subtracting(before.parakeet).isEmpty { parakeetDownloadError = nil }
-        if !installedDenoiseQualities.subtracting(before.denoise).isEmpty { denoiseDownloadError = nil }
-        if isDiarizerInstalled && !before.diarizer { diarizerDownloadError = nil }
+    private func clearDownloadErrors(forModelsInstalledSince before: Set<LocalModel>) {
+        for model in installedModels.subtracting(before) { modelErrors[model.family] = nil }
     }
 
     private static var isAppInForeground: Bool {
@@ -1113,56 +885,27 @@ final class TranscriptionCoordinator {
         }
 
         activeDiarizationRecordingID = recordingID
-        let token = beginStage("Identifying speakers…", progress: 0)
-        let modelsBefore = installedModelSnapshot
+        let modelsBefore = installedModels
+        let stage = beginStage("Identifying speakers…", progress: 0)
+        let diarizeTask = Task { try await diarize(audioURL, stage: stage) }
+        activeDiarizationCancel = { diarizeTask.cancel() }
+        let job = RunningJob("Identifying speakers in Afterword recording \(recordingID.uuidString)") { diarizeTask.cancel() }
         defer {
+            job.end()
             activeDiarizationRecordingID = nil
             activeDiarizationCancel = nil
-            clearStage(ifToken: token)
+            clearStage(ifToken: stage)
             // iPhone holds the queue while the diarizer is resident; resume it now.
             scheduleDrain()
         }
-
-        await prepareMemory(for: .diarizer)
-
-        let diarizer = diarizerService
-        let downloadHandler = stageDownloadHandler(token, label: "speaker identification models")
-        let progressHandler = stageProgressHandler(token)
-        let diarizeTask = Task<[DiarizedTurn], Error> {
-            try await diarizer.diarize(
-                audioURL: audioURL,
-                downloadProgressHandler: downloadHandler,
-                processingProgressHandler: progressHandler
-            )
-        }
-        activeDiarizationCancel = { diarizeTask.cancel() }
-
-        #if os(macOS)
-        let activity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiated],
-            reason: "Identifying speakers in Afterword recording \(recordingID.uuidString)"
-        )
-        defer { ProcessInfo.processInfo.endActivity(activity) }
-        #elseif os(iOS)
-        let app = UIApplication.shared
-        let bgTask = BackgroundTaskHandle()
-        bgTask.id = app.beginBackgroundTask(withName: "Afterword Speaker Identification") {
-            // Runs on the main thread; end the task synchronously or iOS terminates the app.
-            MainActor.assumeIsolated {
-                diarizeTask.cancel()
-                bgTask.end(app)
-            }
-        }
-        defer { bgTask.end(app) }
-        #endif
 
         let turns = try await withTaskCancellationHandler {
             try await diarizeTask.value
         } onCancel: {
             diarizeTask.cancel()
         }
-        isDiarizerInstalled = await diarizerService.isModelInstalled()
-        clearDownloadErrorsForNewlyInstalledModels(since: modelsBefore)
+        await refreshInstalledModels(.speakers)
+        clearDownloadErrors(forModelsInstalledSince: modelsBefore)
 
         guard !turns.isEmpty else {
             throw SpeakerIdentificationError.noSpeakersDetected
@@ -1253,7 +996,8 @@ final class TranscriptionCoordinator {
                         from: recordings,
                         defaultEngineID: defaultID,
                         includeAutomatic: allowAuto,
-                        preferredModel: allowAuto ? preferredModel(forEngineID: defaultID) : nil,
+                        // The hub upgrades transcripts from weaker models.
+                        preferredModel: allowAuto ? modelInUse(defaultID).variant : nil,
                         importBackfill: backfill
                     ) else {
                         break
@@ -1285,68 +1029,34 @@ final class TranscriptionCoordinator {
                     // Consume transient overrides when the attempt starts (restored below if the attempt is
                     // released for resume, e.g. iOS background expiry).
                     let jobOverride = manualOverrides.removeValue(forKey: attempt.key)
-                    // Nil: automatic, decided from the engine and the audio (`NoiseCleaningPolicy`, CBT-86).
-                    let shouldDenoise = jobOverride?.denoise
-                    let shouldDiarize = jobOverride?.diarize ?? settings.diarizeDuringTranscription
-                    let denoiseQuality = settings.effectiveDenoiseQuality
-                    let modelsBefore = installedModelSnapshot
+                    let modelsBefore = installedModels
 
                     var suspendedForBackgroundExpiry = false
 
-                    #if os(macOS)
-                    // Per-job userInitiated assertion: prevents App Nap AND short AC idle sleep while active,
-                    // then lets the Mac sleep normally as soon as the job ends.
-                    let activity = ProcessInfo.processInfo.beginActivity(
-                        options: [.userInitiated],
-                        reason: "Transcribing Afterword recording \(attempt.key.recordingId.uuidString)"
-                    )
-                    defer { ProcessInfo.processInfo.endActivity(activity) }
-                    #elseif os(iOS)
-                    let app = UIApplication.shared
-                    let currentAttemptID = attempt.attemptId
-                    let bgTask = BackgroundTaskHandle()
-                    didExpireBackgroundTime = false
-                    bgTask.id = app.beginBackgroundTask(withName: "Afterword Local Transcription") { [weak self] in
-                        // Runs on the main thread; cancel and end the task synchronously or iOS terminates the app.
-                        MainActor.assumeIsolated {
-                            // Recorded for the whole task lifetime (including while saving the transcript or
-                            // notifying sync), so no new job starts with zero background time left.
-                            self?.didExpireBackgroundTime = true
-                            if let self, self.activeTaskAttemptID == currentAttemptID {
-                                self.activeCancel?()
-                            }
-                            bgTask.end(app)
-                        }
-                    }
-                    defer { bgTask.end(app) }
-                    #endif
-
                     let jobTask = Task<Transcript, Error> { @MainActor in
                         try await self.runPipeline(
-                            attempt: attempt,
-                            manifestLocaleID: manifestLocaleID,
-                            shouldDenoise: shouldDenoise,
-                            requireDenoise: jobOverride?.requireDenoise == true,
-                            denoiseQuality: denoiseQuality,
-                            shouldDiarize: shouldDiarize
+                            attempt: attempt, manifestLocaleID: manifestLocaleID, choices: jobOverride ?? ManualOverride()
                         )
                     }
 
                     activeCancel = { jobTask.cancel() }
                     activeTaskAttemptID = attempt.attemptId
+                    didExpireBackgroundTime = false
+                    let job = RunningJob("Transcribing Afterword recording \(attempt.key.recordingId.uuidString)") { [weak self] in
+                        // Recorded for the whole job (including while saving the transcript or notifying sync), so no
+                        // new job starts with zero background time left.
+                        self?.didExpireBackgroundTime = true
+                        if self?.activeTaskAttemptID == attempt.attemptId { self?.activeCancel?() }
+                    }
+                    defer { job.end() }
 
                     let result = await jobTask.result
                     activeCancel = nil
                     activeTaskAttemptID = nil
                     clearStage()
 
-                    installedWhisperVariants = await modelStore.installedVariants()
-                    installedParakeetVariants = await parakeetStore.installedVariants()
-                    #if os(macOS)
-                    installedCohereVariants = await cohereStore.installedVariants()
-                    #endif
-                    await refreshEnhancementModelState()
-                    clearDownloadErrorsForNewlyInstalledModels(since: modelsBefore)
+                    await refreshInstalledModels()
+                    clearDownloadErrors(forModelsInstalledSince: modelsBefore)
 
                     // Attempt fencing: discard result if recording was trashed/purged or replaced.
                     guard await queue.activeAttempt()?.attemptId == attempt.attemptId else {
@@ -1426,41 +1136,27 @@ final class TranscriptionCoordinator {
     private func runPipeline(
         attempt: TranscriptionAttempt,
         manifestLocaleID: String?,
-        shouldDenoise denoiseChoice: Bool?,
-        requireDenoise: Bool,
-        denoiseQuality: DenoiseQuality,
-        shouldDiarize: Bool
+        choices: ManualOverride
     ) async throws -> Transcript {
+        // Read before anything is waited on: Settings changed during a job are for the next one.
+        let denoiseQuality = settings.effectiveDenoiseQuality
+        let shouldDiarize = choices.diarize ?? settings.diarizeDuringTranscription
+        let requireDenoise = choices.requireDenoise
         let engine = try registry.resolveEngine(requestedID: attempt.key.engineId)
-        let shouldDenoise: Bool
-        if let denoiseChoice {
-            shouldDenoise = denoiseChoice
-        } else {
-            shouldDenoise = await automaticDenoise(engineID: engine.descriptor.id, audioURL: attempt.audioURL)
-        }
         // Only a manual request carries an explicit language choice. Automatic attempts carry the recorder's
         // device locale, which must not override the Default language setting or engine auto-detection.
-        let requestedLocaleID = attempt.isManualRetry ? attempt.localeIdentifier : nil
-        let explicitLocale: Locale?
-        if requestedLocaleID == Self.automaticLocaleIdentifier {
-            explicitLocale = nil
-        } else if let requestedLocaleID, !requestedLocaleID.isEmpty {
-            explicitLocale = Locale(identifier: requestedLocaleID)
-        } else {
-            explicitLocale = settings.effectiveLocale
+        let requestedLocaleID = attempt.isManualRetry ? attempt.localeIdentifier ?? "" : ""
+        var locale: Locale?
+        if requestedLocaleID != Self.automaticLocaleIdentifier {
+            locale = requestedLocaleID.isEmpty ? settings.effectiveLocale : Locale(identifier: requestedLocaleID)
         }
-        let resolvedLocale: Locale?
-        if let explicitLocale {
-            resolvedLocale = explicitLocale
-        } else if engine.descriptor.supportsAutomaticLanguageDetection {
-            resolvedLocale = nil
-        } else {
-            resolvedLocale = manifestLocaleID.flatMap { $0.isEmpty ? nil : Locale(identifier: $0) }
+        if locale == nil, !engine.descriptor.supportsAutomaticLanguageDetection {
+            locale = manifestLocaleID.flatMap { $0.isEmpty ? nil : Locale(identifier: $0) }
         }
 
         // Fail fast on a language the selected model can't handle, before spending time on noise cleaning.
-        guard engine.supportsLocale(resolvedLocale) else {
-            throw TranscriptionError.unsupportedLocale(resolvedLocale?.identifier ?? "unknown")
+        guard engine.supportsLocale(locale) else {
+            throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
         }
 
         var workingAudioURL = attempt.audioURL
@@ -1471,8 +1167,15 @@ final class TranscriptionCoordinator {
             }
         }
 
-        // Stage 1: background noise cleaning on a temporary copy.
-        let modelMissing = !installedDenoiseQualities.contains(denoiseQuality)
+        // Stage 1: background noise cleaning on a temporary copy, decided from the engine and the audio unless the request
+        // said (`NoiseCleaningPolicy`, CBT-86).
+        let shouldDenoise: Bool
+        if let choice = choices.denoise {
+            shouldDenoise = choice
+        } else {
+            shouldDenoise = await automaticDenoise(engineID: engine.descriptor.id, audioURL: attempt.audioURL)
+        }
+        let modelMissing = !installedModels.contains(.noiseCleaner(denoiseQuality))
         let recentDownloadFailure = denoiseAutoDownloadFailedAt[denoiseQuality].map {
             Date().timeIntervalSince($0) < Self.denoiseDownloadRetryInterval
         } ?? false
@@ -1487,7 +1190,7 @@ final class TranscriptionCoordinator {
             )
         } else if shouldDenoise {
             let token = beginStage("Cleaning background noise…", progress: 0)
-            await prepareMemory(for: .denoiser)
+            await prepareMemory(for: .noiseCleaner)
             do {
                 let cleaned = try await denoiseService.denoiseToTemporaryWAV(
                     from: attempt.audioURL,
@@ -1525,73 +1228,57 @@ final class TranscriptionCoordinator {
         }
         try Task.checkCancellation()
 
-        // Stage 2 & 3: For Parakeet or Cohere + diarization, run diarization first so we can align
-        // speakers at word-level BEFORE grouping segments (splitting cleanly on every speaker turn).
+        // Speakers first for an engine that gives every word its speaker (Parakeet, Cohere), so segments split cleanly
+        // on every speaker turn; after the transcript for the others.
+        var wordSpeakers: [DiarizedTurn]?
         if shouldDiarize, engine.supportsWordSpeakers {
-            var turns: [DiarizedTurn] = []
-            if !Task.isCancelled {
-                let token = beginStage("Identifying speakers…", progress: 0)
-                await prepareMemory(for: .diarizer)
-                do {
-                    turns = try await diarizerService.diarize(
-                        audioURL: workingAudioURL,
-                        downloadProgressHandler: stageDownloadHandler(token, label: "speaker identification models"),
-                        processingProgressHandler: stageProgressHandler(token)
-                    )
-                    if turns.isEmpty {
-                        log.info("Speaker identification found no speakers for \(attempt.key.recordingId)")
-                    }
-                } catch let error where Self.isCancellation(error) || Task.isCancelled {
-                    throw TranscriptionError.cancelled
-                } catch {
-                    log.warning("Speaker identification failed for \(attempt.key.recordingId); continuing transcription without speakers: \(error.localizedDescription)")
-                }
-            }
-            try Task.checkCancellation()
-
-            transcribeStageToken = beginStage("Transcribing…", progress: nil)
-            await prepareMemory(for: Self.modelSlot(forEngineID: attempt.key.engineId))
-            return try await engine.transcribe(
-                recordingId: attempt.key.recordingId,
-                audioURL: workingAudioURL,
-                locale: resolvedLocale,
-                diarizedTurns: turns
-            )
+            wordSpeakers = try await optionalSpeakers(attempt: attempt, audioURL: workingAudioURL)
         }
+        try Task.checkCancellation()
 
-        // Stage 2: speech recognition (the denoiser is unloaded first on iPhone).
         transcribeStageToken = beginStage("Transcribing…", progress: nil)
-        await prepareMemory(for: Self.modelSlot(forEngineID: attempt.key.engineId))
-        var transcript = try await engine.transcribe(
+        await prepareMemory(for: .engine(attempt.key.engineId))
+        let transcript = try await engine.transcribe(
             recordingId: attempt.key.recordingId,
             audioURL: workingAudioURL,
-            locale: resolvedLocale
+            locale: locale,
+            diarizedTurns: wordSpeakers
         )
-
-        // Stage 3: speaker identification. A finished transcript is NEVER discarded because this stage
-        // failed or was cancelled (removal is still fenced by the caller via `attemptId`).
-        if shouldDiarize && !transcript.segments.isEmpty && !Task.isCancelled {
-            let token = beginStage("Identifying speakers…", progress: 0)
-            await prepareMemory(for: .diarizer)
-            do {
-                let turns = try await diarizerService.diarize(
-                    audioURL: workingAudioURL,
-                    downloadProgressHandler: stageDownloadHandler(token, label: "speaker identification models"),
-                    processingProgressHandler: stageProgressHandler(token)
-                )
-                if !turns.isEmpty {
-                    let aligned = SpeakerAlignment.assignSpeakers(to: transcript.segments, turns: turns)
-                    transcript = transcript.withSegments(aligned)
-                } else {
-                    log.info("Speaker identification found no speakers for \(attempt.key.recordingId)")
-                }
-            } catch let error where Self.isCancellation(error) || Task.isCancelled {
-                log.info("Speaker identification cancelled for \(attempt.key.recordingId); keeping transcript without speakers")
-            } catch {
-                log.warning("Speaker identification failed for \(attempt.key.recordingId); keeping transcript without speakers: \(error.localizedDescription)")
-            }
+        guard shouldDiarize, !engine.supportsWordSpeakers, !transcript.segments.isEmpty, !Task.isCancelled else {
+            return transcript
         }
-        return transcript
+        // A finished transcript is NEVER discarded because this stage was cancelled (removal is still fenced by the
+        // caller via `attemptId`).
+        guard let turns = try? await optionalSpeakers(attempt: attempt, audioURL: workingAudioURL), !turns.isEmpty else {
+            return transcript
+        }
+        return transcript.withSegments(SpeakerAlignment.assignSpeakers(to: transcript.segments, turns: turns))
+    }
+
+    /// Who spoke when, for a transcription that goes on without speakers when that can't be told. Throws only when
+    /// cancelled.
+    private func optionalSpeakers(attempt: TranscriptionAttempt, audioURL: URL) async throws -> [DiarizedTurn] {
+        do {
+            let turns = try await diarize(audioURL, stage: beginStage("Identifying speakers…", progress: 0))
+            if turns.isEmpty {
+                log.info("Speaker identification found no speakers for \(attempt.key.recordingId)")
+            }
+            return turns
+        } catch let error where Self.isCancellation(error) || Task.isCancelled {
+            throw TranscriptionError.cancelled
+        } catch {
+            log.warning("Speaker identification failed for \(attempt.key.recordingId); its transcript has no speakers: \(error.localizedDescription)")
+            return []
+        }
+    }
+
+    private func diarize(_ audioURL: URL, stage: UInt64) async throws -> [DiarizedTurn] {
+        await prepareMemory(for: .speakers)
+        return try await diarizerService.diarize(
+            audioURL: audioURL,
+            downloadProgressHandler: stageDownloadHandler(stage, label: "speaker identification models"),
+            processingProgressHandler: stageProgressHandler(stage)
+        )
     }
 
     private func reportEnhancementFallback(attempt: TranscriptionAttempt, message: String) {

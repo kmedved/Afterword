@@ -286,7 +286,11 @@ struct MacRootView: View {
                         }
                     }
                 case .recentlyDeleted:
-                    MacTrashEmptyState()
+                    ContentUnavailableView(
+                        "Recently Deleted is Empty",
+                        systemImage: "trash",
+                        description: Text("Recordings you delete stay here for 30 days, then they’re permanently removed from all your devices.")
+                    )
                 case .testing:
                     ContentUnavailableView(
                         "Nothing Marked for Testing",
@@ -498,6 +502,10 @@ private struct MacRecordingList: View {
     @ViewBuilder
     private func contextMenu(for recording: StoredRecording, paired: [StoredRecording]) -> some View {
         let transcript = recording.preferredTranscript(preferredEngineID: store.resolvedDefaultEngineID)
+        let copyTranscript = Button("Copy Transcript", systemImage: "doc.on.doc") {
+            if let transcript { store.copyToClipboard(transcript.plainText) }
+        }
+        .disabled(transcript == nil)
         if !scope.isTrash {
             Button("Rename…", systemImage: "pencil") { actions.rename(recording) }
             Button("Tag…", systemImage: "number") { actions.tag(targets(recording)) }
@@ -514,10 +522,7 @@ private struct MacRecordingList: View {
                     selection = [other.id]
                 }
             }
-            Button("Copy Transcript", systemImage: "doc.on.doc") {
-                if let transcript { store.copyToClipboard(transcript.plainText) }
-            }
-            .disabled(transcript == nil)
+            copyTranscript
             Divider()
             Button("Move to Trash", systemImage: "trash", role: .destructive) {
                 let ids = targets(recording)
@@ -528,10 +533,7 @@ private struct MacRecordingList: View {
                 let ids = targets(recording)
                 Task { await store.restoreRecordings(ids: ids) }
             }
-            Button("Copy Transcript", systemImage: "doc.on.doc") {
-                if let transcript { store.copyToClipboard(transcript.plainText) }
-            }
-            .disabled(transcript == nil)
+            copyTranscript
             Divider()
             Button("Delete Permanently…", systemImage: "trash.slash", role: .destructive) {
                 let ids = targets(recording)
@@ -668,7 +670,7 @@ private struct MacRecordingRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: AfterwordFormatters.sfSymbol(for: manifest.sourceDevice))
+            Image(systemName: AfterwordFormatters.sfSymbol(for: manifest.captureDevice))
                 .font(.system(size: 15))
                 .foregroundStyle(.secondary)
                 .frame(width: 20, height: 20)
@@ -703,9 +705,9 @@ private struct MacRecordingRow: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     if manifest.endReason == .interrupted {
-                        MacPill(text: "Interrupted", symbol: "exclamationmark.triangle.fill", tint: .orange)
+                        Pill("Interrupted", symbol: "exclamationmark.triangle.fill", tint: .orange)
                     } else if manifest.endReason == .recovered {
-                        MacPill(text: "Recovered", symbol: "arrow.counterclockwise", tint: .orange)
+                        Pill("Recovered", symbol: "arrow.counterclockwise", tint: .orange)
                             .help("Saved after the app stopped unexpectedly while recording")
                     }
                     if manifest.continuationOf != nil {
@@ -719,8 +721,7 @@ private struct MacRecordingRow: View {
                 if !paired.isEmpty || !(manifest.tags ?? []).isEmpty {
                     HStack(spacing: 4) {
                         if !paired.isEmpty {
-                            MacPill(
-                                text: "Paired · " + paired.map(\.manifest.captureDevice.displayName).joined(separator: ", "),
+                            Pill("Paired · " + paired.map(\.manifest.captureDevice.displayName).joined(separator: ", "),
                                 symbol: "rectangle.on.rectangle",
                                 tint: .accentColor
                             )
@@ -757,25 +758,17 @@ private struct MacRecordingRow: View {
     private var statusLine: some View {
         if isTrash, let trashedAt = manifest.trashedAt {
             let days = AfterwordFormatters.daysRemainingInTrash(trashedAt: trashedAt)
-            MacPill(
-                text: days == 1 ? "1 day left" : "\(days) days left",
+            Pill(days == 1 ? "1 day left" : "\(days) days left",
                 symbol: "clock",
                 tint: days <= 3 ? .red : .secondary
             )
         } else {
             let status = store.status(for: recording)
             switch status {
-            case .transcribing:
+            case .transcribing, .downloadingAudio:
                 HStack(spacing: 5) {
                     ProgressView().controlSize(.mini)
-                    Text("Transcribing…")
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            case .downloadingAudio:
-                HStack(spacing: 5) {
-                    ProgressView().controlSize(.mini)
-                    Text("Downloading audio…")
+                    Text(status == .transcribing ? "Transcribing…" : "Downloading audio…")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -794,7 +787,7 @@ private struct MacRecordingRow: View {
                         .lineLimit(2)
                         .truncationMode(.tail)
                 } else {
-                    MacPill(text: "Empty transcript", symbol: "text.alignleft", tint: .secondary)
+                    Pill("Empty transcript", symbol: "text.alignleft", tint: .secondary)
                 }
             default:
                 if !recording.hasLocalAudio {
@@ -914,124 +907,41 @@ private struct MacBannerStack: View {
     @State private var confirmsResumeSync = false
 
     var body: some View {
+        let notices = store.notices(resumeSync: { confirmsResumeSync = true }) {
+            Task { await store.startFollowUpAfterInterruption() }
+        }
         VStack(spacing: 8) {
-            if let message = store.bannerMessage {
-                MacBanner(symbol: "info.circle.fill", tint: .accentColor, message: message) {
-                    store.dismissBanner()
-                }
-            }
-            // Dismissing clears the error on the service itself, so the same error shows again next time.
-            if let error = store.capture.lastError {
-                MacBanner(symbol: "exclamationmark.triangle.fill", tint: .red, message: error) {
-                    store.capture.clearLastError()
-                }
-            }
-            if let error = store.playback.lastError {
-                MacBanner(symbol: "speaker.slash.fill", tint: .orange, message: error) {
-                    store.playback.clearLastError()
-                }
-            }
-            if let notice = store.transcription?.lastEnhancementFallback {
-                MacBanner(symbol: "waveform.badge.exclamationmark", tint: .orange, message: notice.message) {
-                    store.transcription?.clearEnhancementFallbackNotice()
-                }
-            }
-            if store.syncStatus == .pausedAfterUserPurge {
-                MacBanner(
-                    symbol: "icloud.slash",
-                    tint: .orange,
-                    message: "Afterword's iCloud data was deleted, so sync is paused to protect the recordings on this Mac.",
-                    // Reflects a state (sync stays paused until resumed), so there's no dismiss button.
-                    onDismiss: nil
-                ) {
-                    Button("Resume iCloud Sync…") {
-                        confirmsResumeSync = true
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                }
-            }
-            if store.capture.lastInterruptedRecordingID != nil, !store.capture.isRecording {
-                MacBanner(
-                    symbol: "waveform.badge.exclamationmark",
-                    tint: .orange,
-                    message: "Your last recording was interrupted. The audio up to that point was saved."
-                ) {
-                    store.capture.dismissInterruptionBanner()
-                } accessory: {
-                    Button("Record Follow-up") {
-                        Task { await store.startFollowUpAfterInterruption() }
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                }
-            }
+            ForEach(notices) { MacBanner(notice: $0) }
         }
         .padding(.horizontal, 16)
-        .padding(.top, hasAnyBanner ? 12 : 0)
-        .animation(.snappy(duration: 0.25), value: hasAnyBanner)
-        .confirmationDialog(
-            "Resume iCloud Sync?",
-            isPresented: $confirmsResumeSync,
-            titleVisibility: .visible
-        ) {
-            Button("Resume and Re-upload Library") {
-                Task { await store.resumeCloudSyncAfterUserPurge() }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Afterword will recreate its iCloud storage and upload this Mac's recordings and transcripts again.")
-        }
-    }
-
-    private var hasAnyBanner: Bool {
-        store.bannerMessage != nil
-            || store.capture.lastError != nil
-            || store.playback.lastError != nil
-            || store.transcription?.lastEnhancementFallback != nil
-            || store.syncStatus == .pausedAfterUserPurge
-            || (store.capture.lastInterruptedRecordingID != nil && !store.capture.isRecording)
+        .padding(.top, notices.isEmpty ? 0 : 12)
+        .animation(.snappy(duration: 0.25), value: notices.isEmpty)
+        .resumeSyncDialog(isPresented: $confirmsResumeSync, store: store)
     }
 }
 
-private struct MacBanner<Accessory: View>: View {
-    let symbol: String
-    let tint: Color
-    let message: String
-    /// nil hides the close button (for banners that reflect state the user can't simply dismiss).
-    let onDismiss: (() -> Void)?
-    @ViewBuilder var accessory: () -> Accessory
-
-    init(
-        symbol: String,
-        tint: Color,
-        message: String,
-        onDismiss: (() -> Void)?,
-        @ViewBuilder accessory: @escaping () -> Accessory
-    ) {
-        self.symbol = symbol
-        self.tint = tint
-        self.message = message
-        self.onDismiss = onDismiss
-        self.accessory = accessory
-    }
+private struct MacBanner: View {
+    let notice: AppNotice
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: symbol)
-                .foregroundStyle(tint)
+            Image(systemName: notice.symbol)
+                .foregroundStyle(notice.tint)
                 .font(.body)
-            Text(message)
+            Text(notice.message ?? "")
                 .font(.callout)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             Spacer(minLength: 8)
-            accessory()
-            if let onDismiss {
-                Button(action: onDismiss) {
+            if let action = notice.action {
+                Button(action.label, action: action.run)
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .tint(notice.tint)
+            }
+            if let dismiss = notice.dismiss {
+                Button(action: dismiss) {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -1043,67 +953,25 @@ private struct MacBanner<Accessory: View>: View {
                 .help("Dismiss")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(tint.opacity(0.25), lineWidth: 0.5)
-        )
+        .tintedCard(notice.tint)
         .transition(.move(edge: .top).combined(with: .opacity))
     }
 }
 
-// MARK: - Detail
-
-private enum MacTranscriptFormat: CaseIterable, Hashable {
-    case plain
-    case timestamped
-    case srt
-    case vtt
-    case markdown
-    case json
-
-    var title: String {
-        switch self {
-        case .plain: "Plain Text"
-        case .timestamped: "With Timestamps"
-        case .srt: "SRT Subtitles"
-        case .vtt: "WebVTT Subtitles"
-        case .markdown: "Markdown"
-        case .json: "JSON"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .plain: "doc.on.doc"
-        case .timestamped: "clock"
-        case .srt: "captions.bubble"
-        case .vtt: "text.bubble"
-        case .markdown: "doc.text"
-        case .json: "curlybraces"
-        }
-    }
-
-    var fileExtension: String {
-        switch self {
-        case .plain, .timestamped: "txt"
-        case .srt: "srt"
-        case .vtt: "vtt"
-        case .markdown: "md"
-        case .json: "json"
-        }
-    }
-
-    var contentType: UTType {
-        switch self {
-        case .plain, .timestamped: .plainText
-        case .json: .json
-        default: UTType(filenameExtension: fileExtension) ?? .plainText
-        }
+private extension View {
+    /// The box a banner or a transcription's progress sits in.
+    func tintedCard(_ tint: Color) -> some View {
+        padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(tint.opacity(0.25), lineWidth: 0.5)
+            )
     }
 }
+
+// MARK: - Detail
 
 private struct MacRecordingDetailView: View {
     let store: AfterwordStore
@@ -1114,7 +982,7 @@ private struct MacRecordingDetailView: View {
     @State private var selectedEngineID: String?
     @State private var isComparingEngines = false
     @State private var compareEngineID: String?
-    @State private var copied: MacTranscriptFormat?
+    @State private var copied: TranscriptExportFormat?
     @State private var exportError: String?
     @State private var copyResetTask: Task<Void, Never>?
     @State private var isHoveringTitle = false
@@ -1196,14 +1064,7 @@ private struct MacRecordingDetailView: View {
         .navigationTitle(AfterwordFormatters.displayTitle(for: manifest))
         .navigationSubtitle(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
         .onDisappear { copyResetTask?.cancel() }
-        .alert("Couldn’t Export Transcript", isPresented: Binding(
-            get: { exportError != nil },
-            set: { if !$0 { exportError = nil } }
-        ), presenting: exportError) { _ in
-            Button("OK", role: .cancel) {}
-        } message: { error in
-            Text(error)
-        }
+        .exportErrorAlert($exportError)
     }
 
     // MARK: Header
@@ -1238,11 +1099,8 @@ private struct MacRecordingDetailView: View {
             }
 
             HStack(spacing: 8) {
-                if manifest.origin != nil {
-                    Label(LibraryOriginDescription.line(for: manifest), systemImage: LibrarySource.of(manifest).symbol)
-                } else {
-                    Label(manifest.sourceDevice.displayName, systemImage: AfterwordFormatters.sfSymbol(for: manifest.sourceDevice))
-                }
+                let origin = AfterwordFormatters.origin(of: manifest)
+                Label(origin.text, systemImage: origin.symbol)
                 Text("·").foregroundStyle(.tertiary)
                 Text(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
                 Text("·").foregroundStyle(.tertiary)
@@ -1335,17 +1193,13 @@ private struct MacRecordingDetailView: View {
 
             Menu {
                 Section("Copy As") {
-                    ForEach(MacTranscriptFormat.allCases, id: \.self) { format in
-                        Button { copy(format) } label: {
-                            Label(format.title, systemImage: format.symbol)
-                        }
+                    ForEach(TranscriptExportFormat.allCases, id: \.self) { format in
+                        Button(format.title, systemImage: format.symbol) { copy(format) }
                     }
                 }
                 Section("Export File") {
-                    ForEach(MacTranscriptFormat.allCases, id: \.self) { format in
-                        Button { exportTranscript(format) } label: {
-                            Label("\(format.title) (.\(format.fileExtension))…", systemImage: "square.and.arrow.up")
-                        }
+                    ForEach(TranscriptExportFormat.allCases, id: \.self) { format in
+                        Button("\(format.title) (.\(format.fileExtension))…", systemImage: "square.and.arrow.up") { export(format) }
                     }
                 }
             } label: {
@@ -1387,9 +1241,9 @@ private struct MacRecordingDetailView: View {
         }
     }
 
-    private func copy(_ format: MacTranscriptFormat) {
-        guard let payload = payload(for: format) else { return }
-        store.copyToClipboard(payload)
+    private func copy(_ format: TranscriptExportFormat) {
+        guard let text = text(as: format) else { return }
+        store.copyToClipboard(text)
         copied = format
         copyResetTask?.cancel()
         copyResetTask = Task { @MainActor in
@@ -1399,18 +1253,16 @@ private struct MacRecordingDetailView: View {
         }
     }
 
-    private func exportTranscript(_ format: MacTranscriptFormat) {
-        guard let payload = payload(for: format) else { return }
-        let title = AfterwordFormatters.displayTitle(for: manifest)
-        let filenameTitle = format == .timestamped ? "\(title) (Timestamped)" : title
+    private func export(_ format: TranscriptExportFormat) {
+        guard let text = text(as: format) else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format.contentType]
-        panel.nameFieldStringValue = AfterwordFormatters.sanitizedExportFilename(from: filenameTitle, ext: format.fileExtension)
+        panel.nameFieldStringValue = format.filename(for: manifest)
         panel.canCreateDirectories = true
         panel.allowsOtherFileTypes = true
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                try payload.write(to: url, atomically: true, encoding: .utf8)
+                try text.write(to: url, atomically: true, encoding: .utf8)
             } catch {
                 exportError = error.localizedDescription
                 store.log.error("Failed exporting transcript to \(url.lastPathComponent): \(error)")
@@ -1418,29 +1270,14 @@ private struct MacRecordingDetailView: View {
         }
     }
 
-    private func payload(for format: MacTranscriptFormat) -> String? {
-        guard let transcript = selectedTranscript else { return nil }
-        let title = AfterwordFormatters.displayTitle(for: manifest)
-        let device = manifest.sourceDevice.displayName
-        let engine = AfterwordFormatters.engineDisplayName(for: transcript.engine)
-
-        switch format {
-        case .plain: return transcript.plainText
-        case .timestamped: return transcript.timestampedText
-        case .srt: return transcript.srtText
-        case .vtt: return transcript.vttText
-        case .markdown:
-            return transcript.markdownText(title: title, createdAt: manifest.createdAt, deviceName: device, engineDisplayName: engine)
-        case .json:
-            do {
-                return try transcript.exportedJSON(title: title, createdAt: manifest.createdAt, deviceName: device, engineDisplayName: engine)
-            } catch {
-                exportError = error.localizedDescription
-                return nil
-            }
+    private func text(as format: TranscriptExportFormat) -> String? {
+        do {
+            return try selectedTranscript.map { try format.text(of: $0, manifest: manifest) }
+        } catch {
+            exportError = error.localizedDescription
+            return nil
         }
     }
-
 }
 
 // MARK: Player
@@ -1479,17 +1316,7 @@ private struct MacPlayerBar: View {
 
     private var transportControls: some View {
         HStack(spacing: 6) {
-            Button {
-                playback.skip(bySeconds: -15)
-            } label: {
-                Image(systemName: "gobackward.15")
-                    .font(.system(size: 15, weight: .medium))
-                    .frame(width: 26, height: 26)
-            }
-            .buttonStyle(.borderless)
-            .disabled(!isLoaded)
-            .accessibilityLabel("Back 15 seconds")
-            .help("Back 15 seconds")
+            skipButton("Back 15 seconds", symbol: "gobackward.15", seconds: -15)
 
             Button {
                 Task { await store.playOrToggle(recording: recording) }
@@ -1517,18 +1344,22 @@ private struct MacPlayerBar: View {
             .accessibilityLabel(isPlaying ? "Pause" : "Play")
             .help(store.capture.isRecording ? "Stop recording to play audio" : (isPlaying ? "Pause" : "Play"))
 
-            Button {
-                playback.skip(bySeconds: 15)
-            } label: {
-                Image(systemName: "goforward.15")
-                    .font(.system(size: 15, weight: .medium))
-                    .frame(width: 26, height: 26)
-            }
-            .buttonStyle(.borderless)
-            .disabled(!isLoaded)
-            .accessibilityLabel("Forward 15 seconds")
-            .help("Forward 15 seconds")
+            skipButton("Forward 15 seconds", symbol: "goforward.15", seconds: 15)
         }
+    }
+
+    private func skipButton(_ label: String, symbol: String, seconds: Double) -> some View {
+        Button {
+            playback.skip(bySeconds: seconds)
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .medium))
+                .frame(width: 26, height: 26)
+        }
+        .buttonStyle(.borderless)
+        .disabled(!isLoaded)
+        .accessibilityLabel(label)
+        .help(label)
     }
 
     private var downloadPrompt: some View {
@@ -1649,23 +1480,6 @@ private struct MacScrubber: View {
 
 // MARK: Transcription bar
 
-private struct MacLocaleOption: Identifiable, Hashable {
-    let identifier: String?
-    let label: String
-    var id: String { identifier ?? "default" }
-
-    static let all: [MacLocaleOption] = [
-        MacLocaleOption(identifier: nil, label: "Default Language"),
-        // Explicit auto-detection (Whisper/Parakeet), distinct from the Default language setting.
-        MacLocaleOption(identifier: TranscriptionCoordinator.automaticLocaleIdentifier, label: "Automatic (detect)"),
-        MacLocaleOption(identifier: "en_US", label: "English (en_US)"),
-        MacLocaleOption(identifier: "es_ES", label: "Spanish (es_ES)"),
-        MacLocaleOption(identifier: "fr_FR", label: "French (fr_FR)"),
-        MacLocaleOption(identifier: "de_DE", label: "German (de_DE)"),
-        MacLocaleOption(identifier: "ja_JP", label: "Japanese (ja_JP)"),
-    ]
-}
-
 private struct MacTranscriptionBar: View {
     let store: AfterwordStore
     let recording: StoredRecording
@@ -1675,122 +1489,72 @@ private struct MacTranscriptionBar: View {
     @Binding var selectedEngineID: String?
     @Binding var isComparing: Bool
 
-    private var appleSpeechID: String { AfterwordFormatters.appleSpeechEngineID }
-    private var parakeetID: String { ParakeetModelCatalog.engineID }
-    private var cohereID: String { CohereModelCatalog.engineID }
-    private var whisperID: String { WhisperModelCatalog.engineID }
-    private var selectedParakeetModelName: String {
-        ParakeetModelCatalog.shortName(for: store.modelInUse(parakeetID).variant ?? "")
-    }
-    private var selectedCohereModelName: String {
-        CohereModelCatalog.shortName(for: store.modelInUse(cohereID).variant ?? "")
-    }
-    private var selectedWhisperModelName: String {
-        WhisperModelCatalog.shortName(for: store.modelInUse(whisperID).variant ?? "")
-    }
-
-    private var activeAttempt: TranscriptionAttempt? {
-        guard let attempt = store.transcription?.activeAttempt, attempt.key.recordingId == recording.id else {
-            return nil
-        }
-        return attempt
-    }
-
-    private var isIdentifyingSpeakers: Bool {
-        store.transcription?.activeDiarizationRecordingID == recording.id
-    }
-
-    private var stageDescription: String {
-        if let stage = store.transcription?.activeStageDescription { return stage }
-        if isIdentifyingSpeakers { return "Identifying speakers…" }
-        return "Transcribing…"
-    }
-
-    /// A failure only matters while there's no newer transcript from that engine (a later success, or a
-    /// transcript synced from another device, supersedes it).
-    private var currentFailure: TranscriptionFailureRecord? {
-        guard let failures = store.transcription?.failures else { return nil }
-        return failures.first { failure in
-            guard failure.key.recordingId == recording.id else { return false }
-            guard let transcript = recording.transcriptsByEngine[failure.key.engineId] else { return true }
-            return transcript.completedAt < failure.failedAt
-        }
-    }
-
-    private var queuedRetries: [PendingManualRetry] {
-        (store.transcription?.pendingManualRetries ?? []).filter {
-            $0.key.recordingId == recording.id && $0.key != activeAttempt?.key
-        }
-    }
+    private var work: RecordingWork { store.work(on: recording) }
 
     var body: some View {
+        let work = self.work
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
                 engineSwitcher
                 Spacer(minLength: 8)
-                primaryTranscribeButton
+                if recording.transcriptsByEngine.isEmpty {
+                    let engineID = store.resolvedDefaultEngineID
+                    Button("Transcribe", systemImage: "waveform.badge.magnifyingglass") { transcribe(engineID) }
+                        .buttonStyle(.borderedProminent)
+                        .fixedSize()
+                        .disabled(isTrash || work.isActive)
+                        .help("Transcribe immediately with \(AfterwordFormatters.engineDisplayName(for: engineID))")
+                }
                 retranscribeMenu
             }
 
-            if activeAttempt != nil || isIdentifyingSpeakers {
-                MacCallout(tint: .accentColor) {
-                    ProgressView().controlSize(.small)
-                } content: {
-                    Text(stageDescription)
-                        .font(.callout.weight(.medium))
-                    if let progress = store.transcription?.activeStageProgress {
-                        HStack(spacing: 8) {
-                            ProgressView(value: progress)
-                                .progressViewStyle(.linear)
-                                .accessibilityLabel(stageDescription)
-                            Text("\(Int((progress * 100).rounded()))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+            if work.isActive {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small).frame(width: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(work.stage)
+                            .font(.callout.weight(.medium))
+                        if let progress = store.transcription?.activeStageProgress {
+                            PercentProgress(value: progress).accessibilityLabel(work.stage)
+                        }
+                        if let attempt = work.attempt {
+                            Text(AfterwordFormatters.engineDisplayName(for: attempt.key.engineId)).caption()
                         }
                     }
-                    if let activeAttempt {
-                        Text(AfterwordFormatters.engineDisplayName(for: activeAttempt.key.engineId))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    Spacer(minLength: 8)
                 }
-            } else if let failure = currentFailure {
-                MacCallout(tint: .red) {
+                .tintedCard(.accentColor)
+            } else if let failure = work.failure {
+                HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.octagon.fill")
                         .foregroundStyle(.red)
-                } content: {
-                    Text("\(AfterwordFormatters.engineDisplayName(for: failure.key.engineId)) couldn’t transcribe this recording")
-                        .font(.callout.weight(.medium))
-                    Text(failure.message)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                } accessory: {
-                    Button("Retry") {
-                        Task {
-                            await store.requestRetranscription(
-                                recordingID: recording.id,
-                                engineID: failure.key.engineId,
-                                localeIdentifier: failure.localeIdentifier
-                            )
-                        }
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(AfterwordFormatters.engineDisplayName(for: failure.key.engineId)) couldn’t transcribe this recording")
+                            .font(.callout.weight(.medium))
+                        Text(failure.message).caption().textSelection(.enabled)
                     }
-                    .controlSize(.small)
-                    .disabled(isTrash || store.capture.isRecording)
+                    Spacer(minLength: 8)
+                    Button("Retry") { transcribe(failure.key.engineId, language: failure.localeIdentifier) }
+                        .controlSize(.small)
+                        .disabled(isTrash || store.capture.isRecording)
                 }
+                .tintedCard(.red)
             }
 
-            if !queuedRetries.isEmpty {
-                Label(
-                    "Queued: " + queuedRetries
-                        .map { AfterwordFormatters.engineDisplayName(for: $0.key.engineId) }
-                        .joined(separator: ", "),
-                    systemImage: "clock.arrow.circlepath"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            if !work.queued.isEmpty {
+                Label(work.queuedLabel, systemImage: "clock.arrow.circlepath")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private func transcribe(_ engineID: String, language: String? = nil, denoise: Bool? = nil) {
+        Task {
+            await store.requestRetranscription(
+                recordingID: recording.id, engineID: engineID, localeIdentifier: language, denoiseOverride: denoise
+            )
         }
     }
 
@@ -1838,97 +1602,28 @@ private struct MacTranscriptionBar: View {
         }
     }
 
-    @ViewBuilder
-    private var primaryTranscribeButton: some View {
-        let defaultID = store.resolvedDefaultEngineID
-        let engineLabel = AfterwordFormatters.engineDisplayName(for: defaultID)
-        let isEmpty = recording.transcriptsByEngine.isEmpty
-        if isEmpty {
-            Button {
-                Task {
-                    await store.requestRetranscription(
-                        recordingID: recording.id,
-                        engineID: defaultID,
-                        localeIdentifier: nil
-                    )
-                }
-            } label: {
-                Label("Transcribe", systemImage: "waveform.badge.magnifyingglass")
-            }
-            .buttonStyle(.borderedProminent)
-            .fixedSize()
-            .disabled(isTrash || activeAttempt != nil || isIdentifyingSpeakers)
-            .help("Transcribe immediately with \(engineLabel)")
-        }
-    }
-
     private var retranscribeMenu: some View {
         let defaultID = store.resolvedDefaultEngineID
-        let defaultName = AfterwordFormatters.engineDisplayName(for: defaultID)
         return Menu {
-            Button {
-                Task {
-                    await store.requestRetranscription(
-                        recordingID: recording.id,
-                        engineID: defaultID,
-                        localeIdentifier: nil
-                    )
-                }
-            } label: {
-                Label("Transcribe with \(defaultName)", systemImage: "sparkles")
+            Button("Transcribe with \(AfterwordFormatters.engineDisplayName(for: defaultID))", systemImage: "sparkles") {
+                transcribe(defaultID)
             }
 
             Divider()
 
-            Button {
-                Task {
-                    await store.requestRetranscription(
-                        recordingID: recording.id,
-                        engineID: defaultID,
-                        denoiseOverride: true
-                    )
-                }
-            } label: {
-                Label("Transcribe Again, Cleaning Noise First", systemImage: "waveform.badge.minus")
+            Button("Transcribe Again, Cleaning Noise First", systemImage: "waveform.badge.minus") {
+                transcribe(defaultID, denoise: true)
             }
+            IdentifySpeakersButton(store: store, recordingID: recording.id, transcript: selectedTranscript)
 
-            if let selectedTranscript {
-                Button("Identify Speakers", systemImage: "person.2") {
-                    Task {
-                        await store.identifySpeakers(recordingID: recording.id, engineID: selectedTranscript.engine)
+            Divider()
+
+            ForEach(store.recordingEngines) { engine in
+                Menu(engine.title, systemImage: engine.symbol) {
+                    ForEach(engine.languages, id: \.label) { language in
+                        Button(language.label) { transcribe(engine.id, language: language.id) }
                     }
                 }
-                .disabled(
-                    selectedTranscript.segments.isEmpty
-                    || store.transcription?.activeDiarizationRecordingID != nil
-                    || store.transcription?.activeAttempt != nil
-                )
-            }
-
-            Divider()
-
-            Menu {
-                localeButtons(engineID: cohereID)
-            } label: {
-                Label("Cohere · \(selectedCohereModelName)", systemImage: "sparkles")
-            }
-
-            Menu {
-                localeButtons(engineID: parakeetID)
-            } label: {
-                Label("Parakeet · \(selectedParakeetModelName)", systemImage: "bolt.horizontal.circle")
-            }
-
-            Menu {
-                localeButtons(engineID: whisperID)
-            } label: {
-                Label("Whisper · \(selectedWhisperModelName)", systemImage: "waveform.badge.mic")
-            }
-
-            Menu {
-                localeButtons(engineID: appleSpeechID)
-            } label: {
-                Label("Apple Speech", systemImage: "apple.logo")
             }
         } label: {
             if recording.transcriptsByEngine.isEmpty {
@@ -1939,30 +1634,8 @@ private struct MacTranscriptionBar: View {
         }
         .menuStyle(.borderedButton)
         .fixedSize()
-        .disabled(isTrash || activeAttempt != nil || isIdentifyingSpeakers)
+        .disabled(isTrash || work.isActive)
         .help(isTrash ? "Restore this recording to transcribe it" : "Choose an engine, language, noise cleaning, or speaker identification")
-    }
-
-    @ViewBuilder
-    private func localeButtons(engineID: String) -> some View {
-        let options = MacLocaleOption.all.filter { option in
-            if option.identifier == TranscriptionCoordinator.automaticLocaleIdentifier {
-                // Apple Speech can't detect the language itself.
-                return engineID != appleSpeechID
-            }
-            return store.modelInUse(engineID).supportsLocale(option.identifier.map(Locale.init(identifier:)))
-        }
-        ForEach(options) { option in
-            Button(option.label) {
-                Task {
-                    await store.requestRetranscription(
-                        recordingID: recording.id,
-                        engineID: engineID,
-                        localeIdentifier: option.identifier
-                    )
-                }
-            }
-        }
     }
 
     private func caption(for transcript: Transcript) -> String {
@@ -2087,34 +1760,23 @@ private struct MacTranscriptReader: View {
             } description: {
                 Text("Transcribing locally on this Mac…")
             }
-        } else if store.transcription?.failure(for: recording.id) != nil {
-            ContentUnavailableView(
-                "No Transcript",
-                systemImage: "exclamationmark.bubble",
-                description: Text("The last attempt failed. Retry above or choose a different engine.")
-            )
-        } else if isTrash {
-            ContentUnavailableView(
-                "No Transcript",
-                systemImage: "text.quote",
-                description: Text("Restore this recording to transcribe it.")
-            )
-        } else if store.isTranscribedAutomatically(recording) {
-            ContentUnavailableView(
-                "Waiting to Transcribe",
-                systemImage: "hourglass",
-                description: Text("This recording is queued for local transcription on this Mac.")
-            )
         } else {
-            ContentUnavailableView(
-                "No Transcript Yet",
-                systemImage: "text.quote",
-                description: Text(
-                    recording.manifest.isBulkImport
-                        ? "Imported recordings aren’t transcribed automatically. Use Transcribe above to run it here now."
-                        : "Auto-transcribe is off on this Mac, so your transcription hub will handle it. Use Transcribe above to run it here now."
-                )
-            )
+            let (title, symbol, explanation) = whyEmpty
+            ContentUnavailableView(title, systemImage: symbol, description: Text(explanation))
+        }
+    }
+
+    private var whyEmpty: (title: String, symbol: String, explanation: String) {
+        if store.transcription?.failure(for: recording.id) != nil {
+            ("No Transcript", "exclamationmark.bubble", "The last attempt failed. Retry above or choose a different engine.")
+        } else if isTrash {
+            ("No Transcript", "text.quote", "Restore this recording to transcribe it.")
+        } else if store.isTranscribedAutomatically(recording) {
+            ("Waiting to Transcribe", "hourglass", "This recording is queued for local transcription on this Mac.")
+        } else if recording.manifest.isBulkImport {
+            ("No Transcript Yet", "text.quote", "Imported recordings aren’t transcribed automatically. Use Transcribe above to run it here now.")
+        } else {
+            ("No Transcript Yet", "text.quote", "Auto-transcribe is off on this Mac, so your transcription hub will handle it. Use Transcribe above to run it here now.")
         }
     }
 }
@@ -2274,10 +1936,7 @@ private struct MacRenameSheet: View {
             TextField(
                 "Title",
                 text: $title,
-                prompt: Text(AfterwordFormatters.defaultTitle(
-                    for: recording.manifest.createdAt,
-                    device: recording.manifest.sourceDevice
-                ))
+                prompt: Text(AfterwordFormatters.defaultTitle(for: recording.manifest))
             )
             .textFieldStyle(.roundedBorder)
             .focused($isFocused)
@@ -2304,18 +1963,6 @@ private struct MacRenameSheet: View {
     private func commit() {
         onRename(title)
         dismiss()
-    }
-}
-
-// MARK: - Empty states
-
-private struct MacTrashEmptyState: View {
-    var body: some View {
-        ContentUnavailableView(
-            "Recently Deleted is Empty",
-            systemImage: "trash",
-            description: Text("Recordings you delete stay here for 30 days, then they’re permanently removed from all your devices.")
-        )
     }
 }
 
@@ -2420,24 +2067,6 @@ struct MacSyncStatusPill: View {
     }
 }
 
-struct MacPill: View {
-    let text: String
-    let symbol: String
-    var tint: Color = .secondary
-
-    var body: some View {
-        HStack(spacing: 3) {
-            Image(systemName: symbol)
-            Text(text)
-        }
-        .font(.caption2.weight(.medium))
-        .foregroundStyle(tint)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(tint.opacity(0.12), in: Capsule())
-    }
-}
-
 private struct MacChip: View {
     let text: String
     let symbol: String
@@ -2460,62 +2089,8 @@ private struct MacChip: View {
     }
 }
 
-private extension MacBanner where Accessory == EmptyView {
-    init(symbol: String, tint: Color, message: String, onDismiss: @escaping () -> Void) {
-        self.init(symbol: symbol, tint: tint, message: message, onDismiss: onDismiss) { EmptyView() }
-    }
-}
-
-private extension MacCallout where Accessory == EmptyView {
-    init(
-        tint: Color,
-        @ViewBuilder leading: @escaping () -> Leading,
-        @ViewBuilder content: @escaping () -> Content
-    ) {
-        self.init(tint: tint, leading: leading, content: content) { EmptyView() }
-    }
-}
-
-private struct MacCallout<Leading: View, Content: View, Accessory: View>: View {
-    let tint: Color
-    @ViewBuilder var leading: () -> Leading
-    @ViewBuilder var content: () -> Content
-    @ViewBuilder var accessory: () -> Accessory
-
-    init(
-        tint: Color,
-        @ViewBuilder leading: @escaping () -> Leading,
-        @ViewBuilder content: @escaping () -> Content,
-        @ViewBuilder accessory: @escaping () -> Accessory
-    ) {
-        self.tint = tint
-        self.leading = leading
-        self.content = content
-        self.accessory = accessory
-    }
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            leading()
-                .frame(width: 20)
-            VStack(alignment: .leading, spacing: 2) {
-                content()
-            }
-            Spacer(minLength: 8)
-            accessory()
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(tint.opacity(0.22), lineWidth: 0.5)
-        )
-    }
-}
-
-/// Minimal wrapping layout for metadata chips.
-private struct MacFlowLayout: Layout {
+/// Wraps its children onto as many lines as needed.
+struct MacFlowLayout: Layout {
     var spacing: CGFloat = 6
     var lineSpacing: CGFloat = 6
 
@@ -2671,7 +2246,7 @@ private struct MacTranscriptDiffView: View {
 
                 if let diff = comparison?.diff {
                     if diff.isIdentical {
-                        MacPill(text: "Identical", symbol: "checkmark", tint: .green)
+                        Pill("Identical", symbol: "checkmark", tint: .green)
                     } else {
                         Text("-\(diff.removedWords) / +\(diff.addedWords) words · \(String(format: "%.1f%%", diff.changePercentage)) diff")
                             .font(.caption.monospacedDigit())
@@ -2741,16 +2316,7 @@ private struct MacTranscriptDiffView: View {
     private func label(for transcript: Transcript) -> String {
         let base = AfterwordFormatters.engineDisplayName(for: transcript.engine)
         guard let model = transcript.model, !model.isEmpty else { return base }
-        switch transcript.engine {
-        case ParakeetModelCatalog.engineID:
-            return "\(base) (\(ParakeetModelCatalog.shortName(for: model)))"
-        case CohereModelCatalog.engineID:
-            return "\(base) (\(CohereModelCatalog.shortName(for: model)))"
-        case WhisperModelCatalog.engineID:
-            return "\(base) (\(WhisperModelCatalog.shortName(for: model)))"
-        default:
-            return base
-        }
+        return ASRModelRef(engine: transcript.engine, variant: model).catalog.map { "\(base) (\($0.shortName(for: model)))" } ?? base
     }
 
     private nonisolated static func attributedDiff(from result: TranscriptDiffResult) -> AttributedString {

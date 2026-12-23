@@ -21,6 +21,18 @@ enum MacDictationModel: Hashable, Sendable {
         }
     }
 
+    /// nil for a model push-to-talk doesn't run (Whisper).
+    init?(_ ref: ASRModelRef) {
+        switch (ref.engine, ref.variant) {
+        case (CohereModelCatalog.engineID, let variant?): self = .cohere(variant)
+        case (ParakeetModelCatalog.engineID, let variant?): self = .parakeet(variant)
+        case (ASRModelRef.appleSpeechEngineID, _): self = .appleSpeech
+        default: return nil
+        }
+    }
+
+    var ref: ASRModelRef { ASRModelRef(engine: engineID, variant: variant) }
+
     /// The transcript engine ID.
     var engineID: String {
         switch self {

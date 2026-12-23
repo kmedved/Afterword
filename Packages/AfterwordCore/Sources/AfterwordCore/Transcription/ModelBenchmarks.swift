@@ -30,7 +30,8 @@ public struct ASRModelRef: Hashable, Codable, Sendable, CustomStringConvertible 
             + [.appleSpeech]
     }
 
-    private var catalog: (any SpeechModelCatalog.Type)? {
+    /// Its engine's catalog (nil for Apple Speech and imported transcripts).
+    public var catalog: (any SpeechModelCatalog.Type)? {
         switch engine {
         case CohereModelCatalog.engineID: CohereModelCatalog.self
         case ParakeetModelCatalog.engineID: ParakeetModelCatalog.self
@@ -38,6 +39,9 @@ public struct ASRModelRef: Hashable, Codable, Sendable, CustomStringConvertible 
         default: nil
         }
     }
+
+    /// Its catalog entry (nil for Apple Speech, or a model Afterword no longer ships).
+    public var preset: SpeechModelPreset? { variant.flatMap { catalog?.preset(for: $0) } }
 
     public var displayName: String {
         guard let variant else { return engine == Self.appleSpeechEngineID ? "Apple Speech" : engine }
@@ -58,7 +62,7 @@ public struct ASRModelRef: Hashable, Codable, Sendable, CustomStringConvertible 
 
     /// Approximate download size in MB (0 for Apple Speech), parsed from the catalog's size label.
     public var downloadMB: Double {
-        variant.flatMap { catalog?.preset(for: $0) }.flatMap { Self.megabytes(fromSizeLabel: $0.approximateSize) } ?? 0
+        preset.flatMap { Self.megabytes(fromSizeLabel: $0.approximateSize) } ?? 0
     }
 
     /// `"~2.1 GB"` → 2150, `"~460 MB"` → 460.
