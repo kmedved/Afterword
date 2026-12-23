@@ -24,8 +24,6 @@ extension TypingDecoder {
         var prefetchMS: Double?
         /// `ln P(chosen) - ln P(typed)` in nats when both have single-token odds.
         var deltaLogProb: Double?
-        /// Final replacement chosen with neural scoring (`nil` if kept literal).
-        var chosen: String?
         /// Replacement `.hextm` alone would have chosen without neural odds or `neuralAllows`.
         var bigramPick: String?
     }
@@ -51,7 +49,6 @@ extension TypingDecoder {
             scored: scored,
             prefetchMS: neural.prefetchMS,
             deltaLogProb: delta,
-            chosen: replacement,
             bigramPick: bigramPick
         )
     }

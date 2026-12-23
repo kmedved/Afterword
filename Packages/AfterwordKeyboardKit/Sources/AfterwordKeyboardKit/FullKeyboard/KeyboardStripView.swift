@@ -91,7 +91,7 @@ final class KeyboardStripView: UIView {
     /// Built for the first translation.
     private var translationBar: TranslationResultBar?
     /// The 中 key's room at the strip's ends (`FullKeyboardView+Translation`): the translation bar
-    /// and the clipboard history chip keep clear of it.
+    /// keeps clear of it.
     var translationKeyInsets: UIEdgeInsets = .zero { didSet { if translationKeyInsets != oldValue { setNeedsLayout() } } }
     /// Undo dictation or the translation's Undo: either keeps the words and clipboard chips away.
     private var showsUndoLike: Bool { showsUndo || translation != nil }

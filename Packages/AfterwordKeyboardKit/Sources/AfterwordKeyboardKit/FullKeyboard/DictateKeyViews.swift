@@ -490,8 +490,7 @@ final class PanelKeyButton: UIControl {
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         if isHighlighted {
-            // A plain one (the emoji panel's ABC and delete) is on the glass, not a key.
-            context.fillKeycap(bounds, fill: isPlain ? palette.systemPressedFill : palette.keyPressedFill, radius: cornerRadius)
+            context.fillKeycap(bounds, fill: palette.keyPressedFill, radius: cornerRadius)
         } else if !isPlain {
             context.fillKeycap(bounds, fill: isPrimary ? palette.keyFill : palette.functionFill, radius: cornerRadius)
         }
@@ -676,8 +675,7 @@ final class DictationStyleMenuView: UIView {
             let activeHover = isHighlighted || isSlideHovered
             let lit = isChosen || activeHover
             if lit {
-                // The menu is on the system look, so its pressed row is the system's grey.
-                let fill = activeHover ? palette.systemPressedFill : palette.selectFill
+                let fill = activeHover ? palette.keyPressedFill : palette.selectFill
                 fill.setFill()
                 UIBezierPath(roundedRect: bounds, cornerRadius: 8.5).fill()
             }

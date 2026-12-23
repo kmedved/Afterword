@@ -236,7 +236,7 @@ extension FullKeyboardView {
             model.onOpenURL?(KeyboardLaunchRequest.home.url)
         case .insert(_, let chinese, let engine):
             // The English is still in the field: Undo takes only the inserted Chinese back.
-            insertTranslationAtCursor(chinese, english: "", engine: engine, kind: .compose)
+            insertTranslationAtCursor(chinese, english: "", engine: engine)
         }
     }
 
@@ -707,17 +707,17 @@ extension FullKeyboardView {
             return
         }
         endTranslationCompose(keepingDraft: false)
-        insertTranslationAtCursor(result.chinese, english: result.english, engine: result.engine, kind: .compose)
+        insertTranslationAtCursor(result.chinese, english: result.english, engine: result.engine)
     }
 
     /// Types `chinese` at the cursor (the compose bar's Insert, or a translation offered after
     /// the field changed), with Undo putting the English there instead.
-    private func insertTranslationAtCursor(_ chinese: String, english: String, engine: TranslationEngine, kind: TranslationApplied.Kind) {
+    private func insertTranslationAtCursor(_ chinese: String, english: String, engine: TranslationEngine) {
         let field = routedTarget.document
         guard !fieldBlocksTranslation else { return }
         field.insertText(chinese)
         let applied = TranslationApplied(
-            kind: kind, original: english, translation: chinese, trailing: "",
+            original: english, translation: chinese, trailing: "",
             document: field.documentIdentifier, after: field.documentContextAfterInput ?? "", cursorBack: 0, engine: engine
         )
         didApplyTranslation(applied, tipEligible: false)

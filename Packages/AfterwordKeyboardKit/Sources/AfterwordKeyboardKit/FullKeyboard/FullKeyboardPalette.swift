@@ -38,16 +38,11 @@ struct FullKeyboardPalette: Equatable {
     /// Unified iOS 26 Liquid Glass keycap fill across letters and modifiers:
     /// `white @ 0.16` composites to `(61,61,63)` on dark `(23,24,26)` and `(94,94,96)` on dark-field `(64,64,66)`.
     var keyFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.16) : .white }
-    var keyPressedFill: UIColor { systemPressedFill }
-    /// Automatic's pressed key, for what's pressed on the glass rather than on a key: a menu
-    /// row, the Afterword mark in the strip.
-    var systemPressedFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.28) : Self.rgb(0xD8DCE4) }
+    /// A pressed key of the panels, and what's pressed on the glass: a menu row, an emoji.
+    var keyPressedFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.28) : Self.rgb(0xD8DCE4) }
     /// A held key on the key plane, under its pop-up: Apple's grey (222 on white keys; 105 on
-    /// dark ones, iOS 27.2).
-    var keyHeldFill: UIColor { systemHeldFill }
-    /// Automatic's held key, for what's held on the glass rather than on a key: the number
-    /// pad's delete and separator.
-    var systemHeldFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.32) : Self.rgb(0xDEDEDE) }
+    /// dark ones, iOS 27.2). The number pad's held delete and separator too.
+    var keyHeldFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.32) : Self.rgb(0xDEDEDE) }
     /// A held shift, delete, globe, emoji or return key: Apple's darker grey (197, 197, 201;
     /// 131 on dark keys).
     var functionHeldFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.44) : Self.rgb(0xC5C5C9) }
@@ -61,9 +56,6 @@ struct FullKeyboardPalette: Equatable {
     var spaceHeldFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.1) : Self.rgb(0xF2F2F7) }
     /// Secondary fill for non-key chips and the recording panel's cancel pill.
     var functionFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.09) : UIColor(white: 0, alpha: 0.065) }
-    /// Flat keycaps.
-    var keyShadow: UIColor { .clear }
-
     /// Opaque so balloons and menus float cleanly over the strip and neighbouring keys.
     var popupFill: UIColor { isDark ? Self.rgb(0x4E5056) : .white }
     /// The key pop-up's and the accent callout's bubble: white, or in dark Apple's neutral grey
@@ -148,15 +140,9 @@ enum DictateMarkPath {
 
 extension CGContext {
     /// Draws a continuous-corner iOS 26 Liquid Glass keycap with no legacy under-shadow.
-    func fillKeycap(_ rect: CGRect, fill: UIColor, shadow: UIColor = .clear, radius: CGFloat = FullKeyboardPalette.cornerRadius) {
-        let path = UIBezierPath(roundedRect: rect, cornerRadius: radius).cgPath
-        saveGState()
-        if shadow != .clear {
-            setShadow(offset: CGSize(width: 0, height: 1), blur: 0.5, color: shadow.cgColor)
-        }
-        addPath(path)
+    func fillKeycap(_ rect: CGRect, fill: UIColor, radius: CGFloat = FullKeyboardPalette.cornerRadius) {
+        addPath(UIBezierPath(roundedRect: rect, cornerRadius: radius).cgPath)
         setFillColor(fill.cgColor)
         fillPath()
-        restoreGState()
     }
 }

@@ -129,7 +129,7 @@ struct AccentMenu: Equatable, Sendable {
     static let cornerRadius: CGFloat = 20.8
     static let highlightInset: CGFloat = 1.15
     static let highlightRadius: CGFloat = 6.3
-    /// The skin-tone picker's geometry (`buildFixed`).
+    /// The skin-tone picker's geometry (`fixedCells`).
     static let fixedCellHeight: CGFloat = 44
     static let fixedPadding: CGFloat = 4
     static let fixedGap: CGFloat = 6
@@ -140,7 +140,7 @@ struct AccentMenu: Equatable, Sendable {
     let options: [String]
     let cellFrames: [CGRect]
     var selectedIndex: Int
-    /// Laid out by `buildFixed`, and drawn the skin-tone picker's way.
+    /// Laid out and drawn the skin-tone picker's way.
     var fixedCells = false
 
     var selectedOption: String { options[selectedIndex] }
@@ -154,38 +154,41 @@ struct AccentMenu: Equatable, Sendable {
         horizontalInset: CGFloat = 0,
         cellWidth: CGFloat? = nil
     ) -> AccentMenu {
-        if let cellWidth {
-            return buildFixed(for: keyFrame, rawOptions: rawOptions, in: layoutWidth, horizontalInset: horizontalInset, cellWidth: cellWidth)
-        }
         let opensLeft = keyFrame.midX > layoutWidth * 0.52
         let ordered = opensLeft ? Array(rawOptions.reversed()) : rawOptions
         return build(
             for: keyFrame,
             arrangement: AccentArrangement(rows: [ordered], baseRow: 0, baseColumn: opensLeft ? ordered.count - 1 : 0),
             in: layoutWidth,
-            horizontalInset: horizontalInset
+            horizontalInset: horizontalInset,
+            cellWidth: cellWidth
         )
     }
 
+    /// `cellWidth` is the emoji panel's skin-tone picker: cells of its own width, in a plainer bubble.
     static func build(
         for keyFrame: CGRect,
         arrangement: AccentArrangement,
         in layoutWidth: CGFloat,
-        horizontalInset: CGFloat = 0
+        horizontalInset: CGFloat = 0,
+        cellWidth: CGFloat? = nil
     ) -> AccentMenu {
-        let minX = horizontalInset + min(sideInset, max(1, keyFrame.minX - horizontalInset))
-        let maxX = max(minX + 60, layoutWidth - horizontalInset - min(sideInset, max(1, layoutWidth - horizontalInset - keyFrame.maxX)))
+        let fixed = cellWidth != nil
+        let padding = fixed ? fixedPadding : padding, verticalPadding = fixed ? fixedPadding : verticalPadding
+        let cellHeight = fixed ? fixedCellHeight : cellHeight
+        let minX = fixed ? max(2, horizontalInset + 4) : horizontalInset + min(sideInset, max(1, keyFrame.minX - horizontalInset))
+        let trailing = fixed ? 4 : min(sideInset, max(1, layoutWidth - horizontalInset - keyFrame.maxX))
+        let maxX = max(minX + 60, layoutWidth - horizontalInset - trailing)
         let columns = CGFloat(max(1, arrangement.rows.map(\.count).max() ?? 1))
         let rowCount = CGFloat(max(1, arrangement.rows.count))
-        let fullCell = keyFrame.width + cellGrowth
-        let cellW = min(fullCell, (maxX - minX - 2 * padding) / columns)
+        let cellW = min(cellWidth ?? keyFrame.width + cellGrowth, (maxX - minX - 2 * padding) / columns)
         let bubbleW = columns * cellW + 2 * padding
         let bubbleH = rowCount * cellHeight + 2 * verticalPadding
 
         let baseOffset = padding + (CGFloat(arrangement.baseColumn) + 0.5) * cellW
         var bubbleX = keyFrame.midX - baseOffset
         bubbleX = max(minX, min(maxX - bubbleW, bubbleX))
-        let bubbleY = max(0, keyFrame.minY - verticalGap - bubbleH)
+        let bubbleY = fixed ? max(1, keyFrame.minY - fixedGap - bubbleH) : max(0, keyFrame.minY - verticalGap - bubbleH)
         let bubbleFrame = CGRect(x: bubbleX, y: bubbleY, width: bubbleW, height: bubbleH)
 
         var options: [String] = []
@@ -203,56 +206,8 @@ struct AccentMenu: Equatable, Sendable {
                 ))
             }
         }
-        return AccentMenu(keyFrame: keyFrame, bubbleFrame: bubbleFrame, options: options, cellFrames: cells, selectedIndex: selected)
-    }
-
-    /// The emoji panel's skin-tone picker, cells of its own width: its layout as it was.
-    private static func buildFixed(
-        for keyFrame: CGRect,
-        rawOptions: [String],
-        in layoutWidth: CGFloat,
-        horizontalInset: CGFloat,
-        cellWidth: CGFloat
-    ) -> AccentMenu {
-        let minX = max(2, horizontalInset + 4)
-        let maxX = max(minX + 60, layoutWidth - horizontalInset - 4)
-        let availableWidth = maxX - minX
-
-        // Right-half keys reverse the list so the base letter sits under the thumb on the right
-        // and alternates fan inward toward the center of the keyboard.
-        let opensLeft = keyFrame.midX > layoutWidth * 0.52
-        let ordered = opensLeft ? Array(rawOptions.reversed()) : rawOptions
-        let defaultIndex = opensLeft ? max(0, ordered.count - 1) : 0
-
-        let count = CGFloat(max(1, ordered.count))
-        let idealCellW = cellWidth
-        let maxCellW = (availableWidth - 2 * fixedPadding) / count
-        let cellW = min(idealCellW, maxCellW)
-        let bubbleW = count * cellW + 2 * fixedPadding
-        let bubbleH = fixedCellHeight + 2 * fixedPadding
-
-        // Anchor the default cell over the pressed key, then clamp inside [minX, maxX - bubbleW].
-        let defaultCellCenterOffset = fixedPadding + (CGFloat(defaultIndex) + 0.5) * cellW
-        var bubbleX = keyFrame.midX - defaultCellCenterOffset
-        bubbleX = max(minX, min(maxX - bubbleW, bubbleX))
-        let bubbleY = max(1, keyFrame.minY - fixedGap - bubbleH)
-        let bubbleFrame = CGRect(x: bubbleX, y: bubbleY, width: bubbleW, height: bubbleH)
-
-        let cells = (0..<ordered.count).map { idx in
-            CGRect(
-                x: bubbleX + fixedPadding + CGFloat(idx) * cellW,
-                y: bubbleY + fixedPadding,
-                width: cellW,
-                height: fixedCellHeight
-            )
-        }
         return AccentMenu(
-            keyFrame: keyFrame,
-            bubbleFrame: bubbleFrame,
-            options: ordered,
-            cellFrames: cells,
-            selectedIndex: defaultIndex,
-            fixedCells: true
+            keyFrame: keyFrame, bubbleFrame: bubbleFrame, options: options, cellFrames: cells, selectedIndex: selected, fixedCells: fixed
         )
     }
 
@@ -317,8 +272,6 @@ final class AccentCalloutView: UIView {
         context.setFillColor(palette.bubbleFill.cgColor)
         context.fillPath()
         context.restoreGState()
-        // The system cutout's lightening gradient only makes sense on the system look;
-        // a theme paints its own flat bubble.
         if palette.isDark {
             // Apple's dark callout lightens toward its bottom, as its key pop-up does.
             context.saveGState()

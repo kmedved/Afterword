@@ -42,7 +42,11 @@ final class AutocorrectEngine {
     /// strip and apply on space or a closing mark, as Apple's keyboard does with Auto-Correction
     /// off; a field that turns autocorrection off gets none, as there.
     var isEnabled = true
-    private var lexiconShortcuts: [String: String] = [:]
+    private var lexiconShortcuts: [String: String] = [:] {
+        didSet { shortcutWords = Set(lexiconShortcuts.values.map { $0.lowercased() }) }
+    }
+    /// What your text replacements put in, lowercased.
+    private var shortcutWords: Set<String> = []
     /// Your `UILexicon` terms, then your vocabulary's words (`AutocorrectEngine+Vocabulary`).
     private(set) var lexiconTerms: [String] = [] {
         didSet { lexiconLower = lexiconTerms.map { $0.lowercased() }; lexiconWords = Set(lexiconLower) }
@@ -54,8 +58,7 @@ final class AutocorrectEngine {
     private(set) var vocabulary: [String] = []
     private(set) var vocabularyIndex = VocabularyIndex([])
     private(set) var suppressedInSession: Set<String> = []
-    /// Learn how I type: typos you fixed the same way twice, words you explicitly turned down, and
-    /// single-word dictation fixes.
+    /// Learn how I type: typos you fixed the same way twice, and words you explicitly turned down.
     private(set) var learning = TypingLearning()
     private(set) var lastCorrection: AppliedCorrection?
     /// Set when the user manually erases `lastCorrection` via Backspace all the way to its
@@ -101,18 +104,10 @@ final class AutocorrectEngine {
     /// Bumped whenever a source of your own words changes, so the decoder's copy is rebuilt.
     private var userWordsRevision = 0
     private var userWordsBuilt: (revision: Int, model: ObjectIdentifier)?
-    /// Bumped whenever your own words or Suggest swear words change (Swipe typing rebuilds its
-    /// lists then).
+    /// Bumped whenever your own words change (Swipe typing rebuilds its lists then).
     var ownWordsRevision: Int { userWordsRevision }
     /// Words never suggested or corrected to.
     let offensiveWords = OffensiveWords.bundled
-    /// Settings › Keyboard › Suggest swear words: swear words may be suggested and corrected
-    /// to; slurs never are. Off by default.
-    var allowsSwearing = false {
-        didSet {
-            if oldValue != allowsSwearing { userWordsRevision += 1; decoderCache = nil }
-        }
-    }
     /// Settings › Keyboard › Auto-capitalization. Off, a fix from the dictionary or Spatial
     /// autocorrect's model adds no capital you didn't type, as Apple's keyboard with
     /// Auto-Capitalization off: "i" stays "i", "im" becomes "i'm", "mary" stays "mary" and
@@ -150,13 +145,12 @@ final class AutocorrectEngine {
     }
 
     /// Whether `candidate` may be suggested or corrected to: not an offensive word, nor an
-    /// offensive two-word expression with `previous` (slurs never, swear words only with
-    /// `allowsSwearing`), unless it is your own from `UILexicon` (a Contacts name, a text
-    /// replacement), as Apple's keyboard offers those.
+    /// offensive two-word expression with `previous`, unless it is your own from `UILexicon` (a
+    /// Contacts name, a text replacement), as Apple's keyboard offers those.
     func mayOffer(_ candidate: String, after previous: String? = nil) -> Bool {
-        guard offensiveWords.blocks(candidate, allowSwearing: allowsSwearing, after: previous) else { return true }
-        return lexiconWords.contains(candidate.lowercased())
-            || lexiconShortcuts.values.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }
+        guard offensiveWords.blocks(candidate, after: previous) else { return true }
+        let lower = candidate.lowercased()
+        return lexiconWords.contains(lower) || shortcutWords.contains(lower)
     }
 
     /// `mayOffer` for a candidate in place of `token`, after the word before it.
@@ -653,8 +647,7 @@ final class AutocorrectEngine {
     func knowsAsTyped(_ token: String) -> Bool {
         let lower = token.lowercased()
         if Self.shorthandAllowlist.contains(lower) || learnedWords.contains(lower)
-            || lexiconWords.contains(lower)
-            || learning.dictationWords.contains(where: { mayOffer($0) && $0.lowercased() == lower }) {
+            || lexiconWords.contains(lower) {
             return true
         }
         guard checker.isWordValid(token) else { return false }
@@ -675,9 +668,8 @@ final class AutocorrectEngine {
             return shortcut
         }
         // A word that may not be offered, typed in full, is a word you meant: never corrected
-        // into another (as on Android: blocked by the current setting, or after its expression's
-        // first word).
-        if offensiveWords.blocks(lower, allowSwearing: allowsSwearing, after: Self.previousWord(beforeInput ?? "", token: token)) {
+        // into another (as on Android: an expression's second word after its first too).
+        if offensiveWords.blocks(lower, after: Self.previousWord(beforeInput ?? "", token: token)) {
             return nil
         }
         // A typo you fixed the same way at least twice (Learn how I type), unless what you
@@ -865,11 +857,10 @@ final class AutocorrectEngine {
             decoder: decoder, keys: decoderKeys, baseline: decoderBaselineKeys, taps: taps,
             token: token, previous: Self.previousWord(before ?? "", token: token),
             valid: known || preciseUnknownTwoLetter,
-            vocabularySpellings: vocabularyIndex.spellings.union(learning.dictationWords.lazy.filter { self.mayOffer($0) }),
+            vocabularySpellings: vocabularyIndex.spellings,
             model: predictionModel,
             neural: neuralSnapshot(before: before, token: token),
-            offensive: offensiveWords, swearing: allowsSwearing,
-            ownTerms: lexiconTerms + Array(lexiconShortcuts.values)
+            offensive: offensiveWords, lexiconWords: lexiconWords, shortcutWords: shortcutWords
         )
         search.decoder?.neural = search.neural
         search.decoder?.recordsNeuralDiagnostic = recordsNeuralDiagnostic
@@ -910,9 +901,7 @@ final class AutocorrectEngine {
         return learnedWords.contains(lower)
             || vocabularyTerm(for: lower) != nil
             || lexiconWords.contains(lower)
-            || lexiconShortcuts.keys.contains { $0.lowercased() == lower }
-            || lexiconShortcuts.values.contains { $0.lowercased() == lower }
-            || learning.dictationWords.contains { mayOffer($0) && $0.lowercased() == lower }
+            || lexiconShortcuts[lower] != nil || shortcutWords.contains(lower)
     }
 
     /// `word` as the model spells it with capitals, or as a proper noun, else nil.
@@ -960,7 +949,7 @@ final class AutocorrectEngine {
     /// text replacements, and words you explicitly kept that may be offered.
     var ownWords: [String] {
         lexiconTerms + lexiconShortcuts.values.filter { !$0.contains(" ") }
-            + (learnedWords.words + learning.dictationWords).filter { mayOffer($0) }
+            + learnedWords.words.filter { mayOffer($0) }
     }
 
     /// The English contractions Afterword corrects to or offers ("I'm", "don't", "we'll"), which
@@ -973,17 +962,16 @@ final class AutocorrectEngine {
     /// one-word outputs of text replacements, words you explicitly kept, and typo fixes Afterword
     /// learned. Rebuilt only when one of them, or the model, changed.
     ///
-    /// Also hands it the words never to offer: the offensive words, less the swear
-    /// words while Suggest swear words is on. Words Afterword learned are left out when offensive;
-    /// your `UILexicon` words never are.
+    /// Also hands it the words never to offer (`OffensiveWords`). Words Afterword learned are left
+    /// out when offensive; your `UILexicon` words never are.
     private func syncUserWords() {
         guard let model = decoder?.model else { return }
         let id = ObjectIdentifier(model)
         if let built = userWordsBuilt, built.revision == userWordsRevision, built.model == id { return }
-        let learned = (learnedWords.words + learning.dictationWords + Array(learning.typos.values)).filter { mayOffer($0) }
+        let learned = (learnedWords.words + Array(learning.typos.values)).filter { mayOffer($0) }
         let words = lexiconTerms + Array(lexiconShortcuts.values) + learned
         decoder?.userWords = TypingDecoder.UserWords(words, model: model)
-        decoder?.neverSuggest = TypingDecoder.NeverSuggest(offensiveWords.blocked(allowSwearing: allowsSwearing), model: model)
+        decoder?.neverSuggest = TypingDecoder.NeverSuggest(offensiveWords.entries, model: model)
         userWordsBuilt = (userWordsRevision, id)
         decoderCache = nil
     }

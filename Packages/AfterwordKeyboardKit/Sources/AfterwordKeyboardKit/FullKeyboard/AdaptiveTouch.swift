@@ -79,7 +79,7 @@ struct AdaptiveTouchSettings {
 
 /// The letter keys of one 3-row letters page as Adaptive touch reads taps on it: physical
 /// slots, stock drawn frames, unshifted hit frames, left/right thumb zones, adjacent row
-/// neighbors, and pitch (unified on `characterWidth + gap`).
+/// neighbors, and pitch (unified on `letterWidth + gap`).
 struct AdaptiveTouchGeometry: Equatable, Sendable {
     struct AdjacentPair: Equatable, Sendable {
         var left: Int
@@ -90,8 +90,6 @@ struct AdaptiveTouchGeometry: Equatable, Sendable {
     var letters: [Unicode.Scalar]
     var frames: [CGRect]
     var hitFrames: [CGRect]
-    /// Row and thumb-zone index (`row * 2 + (isRightZone ? 1 : 0)`).
-    var groups: [Int]
     /// True for keys in the right-thumb zone (split right half, or right of `touchAreaFrame.midX`).
     var isRightZone: [Bool]
     /// Slots on rows above one another whose keys overlap across (centres within 0.75 pitch):
@@ -125,7 +123,6 @@ struct AdaptiveTouchGeometry: Equatable, Sendable {
         var frames: [CGRect] = []
         var hitFrames: [CGRect] = []
         var rowsSeen: [Int] = []
-        var groups: [Int] = []
         var isRightZone: [Bool] = []
 
         let rowsSig = "\(Int((m.keyHeight * 4).rounded())):\(Int((pitchHeight * 4).rounded()))"
@@ -143,7 +140,6 @@ struct AdaptiveTouchGeometry: Equatable, Sendable {
             hitFrames.append(key.hitFrame)
             rowsSeen.append(key.row)
             isRightZone.append(right)
-            groups.append(key.row * 2 + (right ? 1 : 0))
             signature.unicodeScalars.append(scalar)
             signature += "\(key.row)\(right ? "r" : "")"
         }
@@ -186,7 +182,6 @@ struct AdaptiveTouchGeometry: Equatable, Sendable {
         self.letters = letters
         self.frames = frames
         self.hitFrames = hitFrames
-        self.groups = groups
         self.isRightZone = isRightZone
         self.adjacentPairs = pairs
         self.stackedPairs = stacked

@@ -9,8 +9,7 @@ extension FullKeyboardEngine {
         touches.values.contains(where: \.isTrackpad)
     }
 
-    /// Afterword: the typing model waits while the trackpad or a two-thumb selection has the
-    /// cursor. Each move restarts `syncTypingLM`'s 40 ms debounce, so a thumb resting mid-drag
+    /// Afterword: the typing model waits while the trackpad has the cursor. Each move restarts `syncTypingLM`'s 40 ms debounce, so a thumb resting mid-drag
     /// ran HexTypingLM-38M on the Neural Engine for a boundary the cursor was about to leave.
     var typingLMWaitsForTrackpad: Bool {
         isTrackpadActive
@@ -59,7 +58,7 @@ extension FullKeyboardEngine {
     func moveSpaceBar(_ touch: inout ActiveTouch, id: Int, to point: CGPoint, time: TimeInterval?) -> Bool {
         guard touch.isTrackpad else { return false }
         let offset = trackpadStep(&touch, to: point, time: time ?? clock())
-        moveCursor(&touch, id: id, by: offset)
+        moveCursor(touch, id: id, by: offset)
         return true
     }
 
@@ -121,31 +120,21 @@ extension FullKeyboardEngine {
         if state.nearsEdge { _ = catchUp(&state) }
         let offset = state.settle(at: clock())
         touch.trackpad = state
-        moveCursor(&touch, id: id, by: offset)
+        moveCursor(touch, id: id, by: offset)
     }
 
     /// The trackpad finger lifts: the cursor goes where the point is, among the rows known.
-    /// `movingCursor` false settles the state without moving the host: the two-thumb
-    /// selection has taken over the anchor the host should stay on.
-    func liftTrackpad(_ touch: inout ActiveTouch, movingCursor: Bool = true) {
+    func liftTrackpad(_ touch: inout ActiveTouch) {
         guard var state = touch.trackpad else { return }
         let offset = state.settle(at: clock(), lifting: true)
         touch.trackpad = state
-        guard movingCursor else { return }
-        log(&touch, offset)
         if offset != 0 { trackpadMovedCursor(by: offset) }
         resumeTypingLMAfterTrackpad()
     }
 
-    private func moveCursor(_ touch: inout ActiveTouch, id: Int, by offset: Int) {
-        log(&touch, offset)
+    private func moveCursor(_ touch: ActiveTouch, id: Int, by offset: Int) {
         trackpadUpdated(touch, id: id)
         if offset != 0 { trackpadMovedCursor(by: offset) }
-    }
-
-    private func log(_ touch: inout ActiveTouch, _ offset: Int) {
-        guard offset != 0 else { return }
-        touch.trackpadOffset += offset
     }
 
     private static var trackpadWidths: (font: UIFont, widths: [Character: CGFloat]) = (.systemFont(ofSize: 17), [:])

@@ -17,8 +17,9 @@ struct SuggestionSearch: Sendable {
     /// context autocorrect): the worker reranks completions with them, as the keys do.
     var neural: TypingLMSnapshot?
     var offensive: OffensiveWords
-    var swearing: Bool
-    var ownTerms: [String]
+    /// Your own words, lowercased: offered even when offensive (`AutocorrectEngine.mayOffer`).
+    var lexiconWords: Set<String>
+    var shortcutWords: Set<String>
 
     struct Result: Sendable {
         var decision: TypingDecoder.Decision?
@@ -41,8 +42,9 @@ struct SuggestionSearch: Sendable {
     }
 
     func allows(_ word: String) -> Bool {
-        !offensive.blocks(word, allowSwearing: swearing, after: previous)
-            || ownTerms.contains { $0.caseInsensitiveCompare(word) == .orderedSame }
+        guard offensive.blocks(word, after: previous) else { return true }
+        let lower = word.lowercased()
+        return lexiconWords.contains(lower) || shortcutWords.contains(lower)
     }
 
     func decide(valid: Bool) -> TypingDecoder.Decision? {
@@ -84,7 +86,6 @@ struct SuggestionSearch: Sendable {
                 result?.replacement = decision(at: baseline)?.replacement
             }
         }
-        if let chosen = result?.replacement { result?.neuralDiagnostic?.chosen = chosen } else { result?.neuralDiagnostic?.chosen = nil }
         return result
     }
 

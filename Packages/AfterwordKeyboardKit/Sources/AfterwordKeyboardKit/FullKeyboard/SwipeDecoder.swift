@@ -168,11 +168,6 @@ struct SwipeDecoder: Sendable {
         }
     }
 
-    struct Reading: Equatable, Sendable {
-        var candidates: [Candidate]
-        var scored: Int
-    }
-
     struct ExtraWords: Sendable {
         private(set) var codes: [[UInt8]] = []
         private(set) var texts: [String] = []
@@ -257,27 +252,15 @@ struct SwipeDecoder: Sendable {
         startsSentence: Bool = false,
         limit: Int = 4
     ) -> [Candidate] {
-        read(path, times: times, keys: keys, previous: previous, startsSentence: startsSentence, limit: limit).candidates
-    }
-
-    func read(
-        _ path: [CGPoint],
-        times: [TimeInterval]? = nil,
-        keys: TypingDecoder.Keys,
-        previous: String? = nil,
-        startsSentence: Bool = false,
-        limit: Int = 4
-    ) -> Reading {
         let p = parameters
-        let none = Reading(candidates: [], scored: 0)
         let pitch = Vec(x: Double(keys.pitch.width), y: Double(keys.pitch.height))
-        guard pitch.x > 0, pitch.y > 0, path.count >= 2, limit > 0, p.samples >= 4 else { return none }
+        guard pitch.x > 0, pitch.y > 0, path.count >= 2, limit > 0, p.samples >= 4 else { return [] }
         let activeGaussians = (keyGaussians != nil && Self.isStandardQwerty(keys)) ? keyGaussians : nil
         let grid = KeyGrid(keys, model: model, pitch: pitch, gaussians: activeGaussians, centroidScale: p.keyCentroidScale)
         let keyCount = grid.centres.count
-        guard keyCount >= 2, keyCount <= 64 else { return none }
+        guard keyCount >= 2, keyCount <= 64 else { return [] }
         guard let gesture = Gesture(path, times: times, pitch: pitch, parameters: p), gesture.length >= p.minimumLength,
-              let start = gesture.raw.first, let end = gesture.raw.last else { return none }
+              let start = gesture.raw.first, let end = gesture.raw.last else { return [] }
 
         let nearSq = Self.polylineDistancesSq(from: grid.centres, toPolyline: gesture.raw)
         let nearRadiusSq = p.nearRadius * p.nearRadius
@@ -295,7 +278,7 @@ struct SwipeDecoder: Sendable {
         let startCost = endpoints.startCost
         let endCost = endpoints.endCost
         let endMask = endpoints.endMask
-        guard !starts.isEmpty, endMask != 0 else { return none }
+        guard !starts.isEmpty, endMask != 0 else { return [] }
         let closedReturnKey = Self.closedReturnStartKey(
             centres: grid.centres, rawCentres: grid.rawCentres,
             starts: starts, start: start, end: end, parameters: p
@@ -404,7 +387,7 @@ struct SwipeDecoder: Sendable {
                 }
             }
         }
-        guard !words.isEmpty else { return none }
+        guard !words.isEmpty else { return [] }
 
         let previousWord = previous.flatMap { model.index(of: $0.lowercased()) }
         let quickPrev = p.shortlistUsesPrevious ? previousWord : nil
@@ -568,7 +551,7 @@ struct SwipeDecoder: Sendable {
                 isOwnWord: isOwn
             ))
         }
-        return Reading(candidates: candidates, scored: words.count)
+        return candidates
     }
 
     // MARK: - Geometry, in key pitches

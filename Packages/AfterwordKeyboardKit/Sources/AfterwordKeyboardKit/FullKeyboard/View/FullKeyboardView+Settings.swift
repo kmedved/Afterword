@@ -35,18 +35,22 @@ extension FullKeyboardView {
             if engine.adaptiveTouch !== adaptive { engine.adaptiveTouch = adaptive }
             engine.adaptiveHitTest = true
             syncSmartContext(settings)
+        }
+        syncTypingSwitches(settings)
+    }
+
+    /// The switches that only change how the keys type, and the models behind them.
+    func syncTypingSwitches(_ settings: FullKeyboardSettings) {
+        engine.performBatchUpdates {
             engine.autoCapitalizes = settings.autoCapitalization
             stripView.pullUndoEnabled = settings.pullDownToUndoAutocorrect
             engine.periodPunctuation = settings.periodPunctuation
             engine.holdSpaceDictates = settings.holdSpaceDictates
             syncCommaPeriodKeys()
             refreshEmojiKey()
-            if engine.autocorrect.isEnabled != settings.autocorrect {
-                engine.autocorrect.isEnabled = settings.autocorrect
-                engine.refreshSuggestions()
-            }
             let vocabulary = KeyboardKitPreferences.current.vocabulary.cleanedTerms
-            if engine.autocorrect.vocabulary != vocabulary {
+            if engine.autocorrect.isEnabled != settings.autocorrect || engine.autocorrect.vocabulary != vocabulary {
+                engine.autocorrect.isEnabled = settings.autocorrect
                 engine.autocorrect.setVocabulary(vocabulary)
                 engine.refreshSuggestions()
             }

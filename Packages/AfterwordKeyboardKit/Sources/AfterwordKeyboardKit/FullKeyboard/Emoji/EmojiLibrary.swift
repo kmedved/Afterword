@@ -49,9 +49,8 @@ struct EmojiEntry: Equatable, Sendable {
     var hasTones: Bool { !tones.isEmpty }
 }
 
-/// The emoji catalog and its keyword index for one keyboard layout, read from
-/// `emoji-index-<lang>.txt` (built by scripts/build-emoji-data.py from Unicode's emoji-test.txt
-/// and CLDR, Unicode License v3, and Afterword's own chat words).
+/// The emoji catalog and its keyword index, read from `emoji-index-en.txt` (built by
+/// scripts/build-emoji-data.py from Unicode's emoji-test.txt and CLDR, Unicode License v3, and Afterword's own chat words).
 ///
 /// The file is memory-mapped and searched in place: names, keywords and postings stay in
 /// its clean pages, which iOS doesn't count against the keyboard's memory limit, and the
@@ -83,41 +82,6 @@ final class EmojiLibrary: @unchecked Sendable {
     private let phraseLines: [Int32]
     /// The file's entry numbers to ours; -1 for emoji this iOS doesn't draw.
     private let remap: [Int32]
-
-    private init(
-        data: Data,
-        entries: [EmojiEntry],
-        stopwords: Set<String>,
-        families: [Int32],
-        nameStart: [Int32],
-        searchStart: [Int32],
-        searchSplit: [Int32],
-        searchEnd: [Int32],
-        wordLines: [Int32],
-        phraseLines: [Int32],
-        longestPhrase: Int,
-        remap: [Int32]
-    ) {
-        self.data = data
-        self.remap = remap
-        self.entries = entries
-        self.stopwords = stopwords
-        self.families = families
-        self.nameStart = nameStart
-        self.searchStart = searchStart
-        self.searchSplit = searchSplit
-        self.searchEnd = searchEnd
-        self.wordLines = wordLines
-        self.phraseLines = phraseLines
-        self.longestPhrase = longestPhrase
-        var byEmoji: [String: Int] = [:]
-        byEmoji.reserveCapacity(entries.count * 2)
-        for (index, entry) in entries.enumerated() {
-            byEmoji[entry.emoji] = index
-            for tone in entry.tones { byEmoji[tone] = index }
-        }
-        entryByEmoji = byEmoji
-    }
 
     // MARK: - Loading
 
@@ -151,10 +115,10 @@ final class EmojiLibrary: @unchecked Sendable {
     private static func load() -> EmojiLibrary? {
         KeyboardKitResources.url(forResource: "emoji-index-en", withExtension: "txt")
             .flatMap { try? Data(contentsOf: $0, options: .alwaysMapped) }
-            .flatMap { load(data: $0) }
+            .flatMap { EmojiLibrary(data: $0) }
     }
 
-    static func load(data: Data, isDrawable: (String) -> Bool = EmojiLibrary.fontDraws) -> EmojiLibrary? {
+    init?(data: Data, isDrawable: (String) -> Bool = EmojiLibrary.fontDraws) {
         var entries: [EmojiEntry] = []
         var families: [Int32] = []
         var nameStart: [Int32] = []
@@ -210,7 +174,7 @@ final class EmojiLibrary: @unchecked Sendable {
                     }
                     let emoji = string(fields[0])
                     let version = Double(string(fields[2])) ?? 0
-                    guard version <= assumedVersion || isDrawable(emoji),
+                    guard version <= Self.assumedVersion || isDrawable(emoji),
                           let raw = Int(string(fields[1])),
                           let category = EmojiCategory(rawValue: raw) else {
                         remap.append(-1)
@@ -236,20 +200,25 @@ final class EmojiLibrary: @unchecked Sendable {
             }
         }
         guard !entries.isEmpty else { return nil }
-        return EmojiLibrary(
-            data: data,
-            entries: entries,
-            stopwords: stopwords,
-            families: families,
-            nameStart: nameStart,
-            searchStart: searchStart,
-            searchSplit: searchSplit,
-            searchEnd: searchEnd,
-            wordLines: wordLines,
-            phraseLines: phraseLines,
-            longestPhrase: longestPhrase,
-            remap: remap
-        )
+        var byEmoji: [String: Int] = [:]
+        byEmoji.reserveCapacity(entries.count * 2)
+        for (index, entry) in entries.enumerated() {
+            byEmoji[entry.emoji] = index
+            for tone in entry.tones { byEmoji[tone] = index }
+        }
+        self.data = data
+        self.remap = remap
+        self.entries = entries
+        self.stopwords = stopwords
+        self.families = families
+        self.nameStart = nameStart
+        self.searchStart = searchStart
+        self.searchSplit = searchSplit
+        self.searchEnd = searchEnd
+        self.wordLines = wordLines
+        self.phraseLines = phraseLines
+        self.longestPhrase = longestPhrase
+        entryByEmoji = byEmoji
     }
 
     /// Whether the system emoji font itself draws `emoji` as one glyph: a sequence it doesn't

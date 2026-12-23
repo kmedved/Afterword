@@ -84,7 +84,7 @@ final class SwipeTyping {
     /// How far a letter touch travels before it is a swipe: a key's width and gap.
     var threshold: CGFloat { engine.layout.swipePitch }
 
-    /// Words never offered (slurs, and swear words unless Suggest swear words is on), the
+    /// Words never offered (`OffensiveWords`), the
     /// contractions, and your own words; rebuilt only when one of them changed.
     func syncWords() {
         let autocorrect = engine.autocorrect
@@ -92,9 +92,7 @@ final class SwipeTyping {
         guard revision != ownWordsRevision else { return }
         ownWordsRevision = revision
         let model = decoder.model
-        let blocked = TypingDecoder.NeverSuggest(
-            autocorrect.offensiveWords.blocked(allowSwearing: autocorrect.allowsSwearing), model: model
-        )
+        let blocked = TypingDecoder.NeverSuggest(autocorrect.offensiveWords.entries, model: model)
         var extra = SwipeDecoder.ExtraWords()
         extra.add(AutocorrectEngine.englishContractions, cost: { SwipeDecoder.costOfContraction($0) }, model: model, contractions: true)
         extra.add(autocorrect.ownWords, cost: SwipeDecoder.ownWordCost, model: model)

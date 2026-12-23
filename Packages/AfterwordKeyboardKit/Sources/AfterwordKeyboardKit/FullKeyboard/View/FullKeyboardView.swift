@@ -273,18 +273,8 @@ final class FullKeyboardView: UIView {
             view.setNeedsLayout()
         }
 
-        let initialSettings = FullKeyboardSettings()
         engine.performBatchUpdates {
-            engine.autocorrect.isEnabled = initialSettings.autocorrect
-            engine.autocorrect.setVocabulary(KeyboardKitPreferences.current.vocabulary.cleanedTerms)
-            engine.autoCapitalizes = initialSettings.autoCapitalization
-            stripView.pullUndoEnabled = initialSettings.pullDownToUndoAutocorrect
-            engine.periodPunctuation = initialSettings.periodPunctuation
-            engine.holdSpaceDictates = initialSettings.holdSpaceDictates
-            syncCommaPeriodKeys()
-            refreshEmojiKey()
-            syncSpatialAutocorrect()
-            syncSwipeTyping()
+            syncTypingSwitches(FullKeyboardSettings())
             engine.configureForField()
         }
         applyAppearance()

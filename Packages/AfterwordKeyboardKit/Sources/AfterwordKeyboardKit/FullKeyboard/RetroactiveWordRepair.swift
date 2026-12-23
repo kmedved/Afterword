@@ -562,12 +562,14 @@ extension FullKeyboardEngine {
     }
 
     var activeRetroactiveUndo: RetroactiveWordRepair.UndoUnit? {
-        guard let unit = retroactiveRepair.liveUndo, isRetroactiveUndoIntact(unit) else { return nil }
+        guard let unit = retroactiveRepair.liveUndo,
+              isIntact(unit, rendered: unit.renderedCorrectedFull, before: unit.expectedBefore) else { return nil }
         return unit
     }
 
     var activeRetroactiveReapply: RetroactiveWordRepair.UndoUnit? {
-        guard let unit = retroactiveRepair.reapplyUnit, isRetroactiveReapplyIntact(unit) else { return nil }
+        guard let unit = retroactiveRepair.reapplyUnit,
+              isIntact(unit, rendered: unit.renderedRestoredFull, before: unit.restoredExpectedBefore) else { return nil }
         return unit
     }
 
@@ -576,7 +578,9 @@ extension FullKeyboardEngine {
         return suggestion.replacement == unit.correctedPlain
     }
 
-    private func isRetroactiveUndoIntact(_ unit: RetroactiveWordRepair.UndoUnit) -> Bool {
+    /// Whether the field still reads as `unit` left it: `rendered` right before the cursor, and
+    /// `before` in all.
+    private func isIntact(_ unit: RetroactiveWordRepair.UndoUnit, rendered: String, before: String) -> Bool {
         guard (target.selectedText ?? "").isEmpty,
               target.documentContextAfterInput == unit.after,
               target.documentIdentifier == unit.document,
@@ -584,24 +588,9 @@ extension FullKeyboardEngine {
               let rawBefore = target.documentContextBeforeInput, !isHostLagging else {
             return false
         }
-        let expected = unit.renderedCorrectedFull
-        return rawBefore.utf16.count >= expected.utf16.count
-            && rawBefore.utf16.suffix(expected.utf16.count).elementsEqual(expected.utf16)
-            && textBefore == unit.expectedBefore
-    }
-
-    private func isRetroactiveReapplyIntact(_ unit: RetroactiveWordRepair.UndoUnit) -> Bool {
-        guard (target.selectedText ?? "").isEmpty,
-              target.documentContextAfterInput == unit.after,
-              target.documentIdentifier == unit.document,
-              unit.holdsSpace == spacePending,
-              let rawBefore = target.documentContextBeforeInput, !isHostLagging else {
-            return false
-        }
-        let expected = unit.renderedRestoredFull
-        return rawBefore.utf16.count >= expected.utf16.count
-            && rawBefore.utf16.suffix(expected.utf16.count).elementsEqual(expected.utf16)
-            && textBefore == unit.restoredExpectedBefore
+        return rawBefore.utf16.count >= rendered.utf16.count
+            && rawBefore.utf16.suffix(rendered.utf16.count).elementsEqual(rendered.utf16)
+            && textBefore == before
     }
 
     func commitRetroactiveRevision(

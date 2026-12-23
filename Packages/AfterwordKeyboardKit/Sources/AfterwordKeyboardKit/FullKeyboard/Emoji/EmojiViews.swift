@@ -63,7 +63,7 @@ final class EmojiCell: UICollectionViewCell {
         glyphLayer.contentsScale = max(1, scale)
         accessibilityLabel = name
         // The emoji grid is on iOS's glass, so a pressed emoji takes the system's grey.
-        pressedFill = palette.systemPressedFill
+        pressedFill = palette.keyPressedFill
         contentView.backgroundColor = isHighlighted ? pressedFill : .clear
         setNeedsLayout()
     }

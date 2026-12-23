@@ -1,72 +1,35 @@
 import Foundation
 
 /// Words the keyboard never suggests or corrects to (`never-suggest.tsv`, beside this file:
-/// LDNOOBW, as curated upstream in MIT-licensed anomalyco/hex): slurs always, swear words
-/// unless Settings › Keyboard › Suggest swear words is on, as Apple's keyboard never offers
-/// them. Checked when a suggestion is looked up, not removed from the word models, so
-/// spatial autocorrect still knows they're words and a word typed in full stays as typed.
+/// LDNOOBW, as curated upstream in MIT-licensed anomalyco/hex): slurs and swear words, as Apple's
+/// keyboard never offers them. Checked when a suggestion is looked up, not removed from the word
+/// models, so spatial autocorrect still knows they're words and a word typed in full stays as typed.
 struct OffensiveWords: Equatable, Sendable {
-    enum Kind: Equatable, Sendable {
-        /// Never offered, whatever the setting.
-        case slur
-        /// Offered only with Suggest swear words on.
-        case swear
-    }
-
     /// Lowercased spellings and two-word expressions (one space between), accents kept.
-    private(set) var entries: [String: Kind] = [:]
-
-    init(entries: [String: Kind] = [:]) {
-        self.entries = entries
-    }
+    let entries: Set<String>
 
     /// Reads `layout<TAB>slur|swear<TAB>spelling` lines for `language`, and the `*` lines
     /// every layout shares; `#` starts a comment.
     init(tsv: String, language: String) {
-        var entries: [String: Kind] = [:]
-        for line in tsv.split(whereSeparator: \.isNewline) where !line.hasPrefix("#") {
+        entries = Set(tsv.split(whereSeparator: \.isNewline).compactMap { line -> String? in
             let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
-            guard fields.count == 3, fields[0] == "*" || fields[0] == language[...] else { continue }
-            let kind: Kind
-            switch fields[1] {
-            case "slur": kind = .slur
-            case "swear": kind = .swear
-            default: continue
-            }
+            guard !line.hasPrefix("#"), fields.count == 3, fields[0] == "*" || fields[0] == language[...],
+                  fields[1] == "slur" || fields[1] == "swear" else { return nil }
             let spelling = fields[2].lowercased().split(separator: " ").joined(separator: " ")
-            guard !spelling.isEmpty else { continue }
-            if entries[spelling] != .slur { entries[spelling] = kind }
-        }
-        self.init(entries: entries)
-    }
-
-    /// The kind of a spelling or two-word expression, by its lowercase.
-    func kind(of word: String) -> Kind? {
-        entries[word.lowercased()]
+            return spelling.isEmpty ? nil : spelling
+        })
     }
 
     /// Whether `candidate` (a word, or words split by spaces or hyphens) may not be offered:
-    /// it, one of its words, or an expression it makes (with `previous`, the word before it),
-    /// is a slur, or a swear word while `allowSwearing` is off. An expression's words alone
-    /// are fine ("blow", "job").
-    func blocks(_ candidate: String, allowSwearing: Bool, after previous: String? = nil) -> Bool {
-        func blocked(_ text: String) -> Bool {
-            switch kind(of: text) {
-            case .slur: true
-            case .swear: !allowSwearing
-            case nil: false
-            }
-        }
+    /// it, one of its words, or an expression it makes (with `previous`, the word before it) is
+    /// one of them. An expression's words alone are fine ("blow", "job").
+    func blocks(_ candidate: String, after previous: String? = nil) -> Bool {
+        func blocked(_ text: String) -> Bool { entries.contains(text.lowercased()) }
         let parts = candidate.split(whereSeparator: { $0 == " " || $0 == "-" }).map(String.init)
         guard let first = parts.first else { return false }
         if parts.contains(where: blocked) { return true }
         if let previous, blocked(previous + " " + first) { return true }
         return zip(parts, parts.dropFirst()).contains { blocked($0 + " " + $1) }
-    }
-
-    /// The spellings and two-word expressions to block, as `blocks` would.
-    func blocked(allowSwearing: Bool) -> [String] {
-        entries.compactMap { word, kind in kind == .slur || !allowSwearing ? word : nil }
     }
 
     /// English's list and the `*` lines, read once per process from the bundle (the keyboard's,

@@ -157,10 +157,8 @@ extension SwipeDecoder {
     struct StrokeKinematics: Sendable {
         var medianSpeed = 0.0
         var medianDt = 0.0
-        var startOrigin: Vec
         var startProjected: Vec
         var startBlend = 0.0
-        var endOrigin: Vec
         var endForward: Vec
         var endBackward: Vec
         var endForwardBlend = 0.0
@@ -179,9 +177,7 @@ extension SwipeDecoder {
         let first = raw[0]
         let last = raw[raw.count - 1]
         var kin = StrokeKinematics(
-            startOrigin: first,
             startProjected: first,
-            endOrigin: last,
             endForward: last,
             endBackward: last
         )

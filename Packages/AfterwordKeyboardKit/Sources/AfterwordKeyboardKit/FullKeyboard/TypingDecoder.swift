@@ -553,7 +553,7 @@ struct TypingDecoder: Sendable {
         }
 
         /// `blocked`'s words and two-word phrases that are in `model`.
-        init(_ blocked: [String], model: TypingDecoderModel) {
+        init(_ blocked: Set<String>, model: TypingDecoderModel) {
             for entry in blocked {
                 let parts = entry.split(separator: " ").map(String.init)
                 switch parts.count {
@@ -574,7 +574,7 @@ struct TypingDecoder: Sendable {
     var parameters = Parameters()
     /// Your own words, searched beside the model's.
     var userWords = UserWords()
-    /// Words never offered; set by `AutocorrectEngine` for the language and Suggest swear words.
+    /// Words never offered; set by `AutocorrectEngine`.
     var neverSuggest = NeverSuggest()
     /// Labs › Smart context autocorrect: the neural model's odds for the word being typed,
     /// when they are ready (`TypingDecoder+NeuralLM`). Nil decides as without it.
