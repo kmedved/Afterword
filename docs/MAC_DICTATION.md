@@ -41,13 +41,13 @@ Hex, and Superwhisper ([V2_DICTATION_ROADMAP.md](V2_DICTATION_ROADMAP.md)).
 
 ```
 Right Option down ─► PushToTalkMachine ─► startCapture
-                                           ├─ MacDictationAudioCapture.begin(sink:)   (mic → 16 kHz mono Float32, in memory)
+                                           ├─ MacDictationAudioCapture.start(sink:)   (first: mic → 16 kHz mono Float32, in memory)
                                            ├─ MacDictationTranscriber.beginSession()  (dedicated warm engine; sink buffers until it attaches)
                                            └─ MacTextInserter.currentTarget()          (key-down target: app, element, text around the cursor)
-   …speaking… Cohere and Parakeet decode complete windows as they fill. Live partials update the HUD.
+   …speaking… Cohere and Parakeet decode the open window again and again (DictationWindowSession): the HUD shows it.
 Right Option up ───► finishCapture
-                      ├─ adaptive tail (0–250 ms), mic stops (engine stops unless Keep Warm)
-                      ├─ session.finish()          (decode any remaining audio, join overlapping windows)
+                      ├─ adaptive tail (0–250 ms), mic stops (unless Keep Warm)
+                      ├─ session.finish()          (the newest decode if only the room followed it, else decode the open window; join windows)
                       ├─ DictationPipeline.process  (per-app profile → DictationFormatter → cleanup tier (Fast Local / FM / Local LLM / BYOK cloud) → newline flattening → insertionText)
                       ├─ focus re-check             (same app + same AX element as at release, not secure)
                       └─ MacTextInserter.insert     (verified AX insertion, else pasteboard → ⌘V → restore)
@@ -67,9 +67,9 @@ logged as a one-line summary (never the text).
 | Pipeline + profiles | `.../PushToTalk/DictationPipeline.swift` | `DictationAppProfile` options (style, period, newline flattening) — never new `DictationStyle` cases (the iPhone keyboard persists and cycles those). |
 | Timings + stats | `.../PushToTalk/DictationLatency.swift` | Proof gate: p95 release→insert < 300 ms (utterances ≤ 30 s, ≥ 20 samples). |
 | History | `.../PushToTalk/DictationHistory.swift` | `Dictation/History.json`, 0600, excluded from backup, pruned by age/count. |
-| Sample buffer | `.../PushToTalk/DictationSampleBuffer.swift` | In-memory accumulator, level metering, short-clip padding. |
+| Recognition session | `.../PushToTalk/DictationWindowSession.swift`, `DictationRoomLevel.swift` | Decodes complete windows once and the open one repeatedly; the room's noise floor decides what is still up to date. Unit-tested. |
 | Controller | `App/Mac/Dictation/MacDictationController.swift` | Orchestration, ownership lock, permissions polling, Paste Last, history/latency persistence. |
-| Microphone | `App/Mac/Dictation/MacDictationAudioCapture.swift` | Start-on-press (prepared engine); Keep Warm option; built-in mic when output is Bluetooth; DEBUG fixture source (`AFTERWORD_DICTATION_FIXTURE`). |
+| Microphone | `App/Mac/Dictation/MacDictationAudioCapture.swift` | Start-on-press on one microphone opened by device (HAL unit, about 10 ms buffers); Keep Warm option; built-in mic when the default input is Bluetooth; DEBUG fixture source (`AFTERWORD_DICTATION_FIXTURE`). |
 | Engine | `App/Mac/Dictation/MacDictationTranscriber.swift` | Dedicated model stores for Parakeet and Cohere 2B / Nano. Both use complete windows for final text. Cohere uses Metal 4 with a key-down GPU wake or Core ML fallback. Apple Speech streams through `SpeechAnalyzer`. |
 | Hotkey | `App/Mac/Dictation/MacHotkeyMonitor.swift` | Active session `CGEventTap`; swallows only Space/Escape while dictating; re-enables on tap timeout. |
 | Insertion | `App/Mac/Dictation/MacTextInserter.swift` | Off-main AX with messaging timeouts; verified AX insert outside a deny list; transient/concealed pasteboard with full restore. |
@@ -79,22 +79,30 @@ logged as a one-line summary (never the text).
 
 ## Decisions
 
-- **Start-on-press, not always-on.** The engine is built and `prepare()`d ahead of time and started
-  on the key press; samples captured before the recognition session attaches are buffered, so the
+- **Start-on-press, not always-on.** The microphone is opened ahead of time and started by the key
+  press before anything else happens (the permission's last known answer is used, and the pill is
+  built at launch); samples captured before the recognition session attaches are buffered, so the
   first word isn't lost. An always-running microphone would keep the menu-bar mic indicator on and
   hold Bluetooth headsets in their low-quality hands-free profile. Keeping the microphone warm is
   automatic (CBT-86): only when its cold starts are slow (median press-to-first-audio over 300 ms
   across the last few dictations) and it isn't a Bluetooth headset.
 - **Automatic microphone.** When the default input is a Bluetooth headset, push-to-talk prefers
   the Mac's built-in microphone. Otherwise it keeps the dedicated USB microphone policy (CBT-80),
-  including on a Mac Studio without a built-in mic. Opening the selected input directly through
-  `MacDictationDeviceInput` avoids waking the Bluetooth call profile. Other apps keep their system
-  default.
+  including on a Mac Studio without a built-in mic. Every microphone is opened directly
+  (`MacDictationMicrophone`), never through `AVAudioEngine`: that opens the default input first and
+  wakes the Bluetooth call profile, delivers 100 ms buffers, and crashed when freed (CBT-88). An
+  unplugged microphone ends the dictation with what was said; a changed sample rate reopens it and
+  recording goes on. Other apps keep their system default.
 - **Complete dictations.** Cohere 2B and Nano decode 30-second windows and Parakeet decodes
   15-second windows. Adjacent windows overlap by two seconds. Each full window is decoded while
   the user speaks, leaving at most one incomplete window at release. Only the −60 dBFS peak
-  check can discard a silent window. The live speech detector drives the HUD alone. A busy
-  decoder skips preview work so final text never queues behind pending previews.
+  check can discard a silent window.
+- **Text ready at release.** The open window is decoded 60 ms into every pause and every 0.3 s of
+  speech (0.8 s on Parakeet), for the HUD. At release the newest decode is the text if it covers
+  everything up to 60 ms past the last sound 4 dB above the room; otherwise the whole open window
+  is decoded. 4 dB, not the tail's 8, so a soft last word is never left out (CBT-87). With a
+  stand-in 45 ms model over 72 real-time dictations, release → text fell from 59 to 15 ms (p50) and
+  209 to 170 ms (p95) for the same number of decodes.
 - **Adaptive tail.** The release threshold tracks the recording's noise floor plus 8 dB, capped
   at −30 dBFS. Stop if the last 100 ms are already quiet. Otherwise wait for about 120 ms of
   quiet, with a default cap of 250 ms and time to drain the last microphone buffer.
