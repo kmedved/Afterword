@@ -1980,6 +1980,19 @@ enum KeyboardCloudCleanup {
         let elapsed = started.duration(to: .now).components
         let ms = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
 
+        /// In Automatic, true, after a log line: the dictation's own reports Fast Local, so only this one
+        /// shows a dead key or a slow network.
+        func runsFastLocalInstead(_ reason: String) -> Bool {
+            guard preferences.hostCleanupTier == .automatic, !Task.isCancelled else { return false }
+            KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("cloud cleanup:", [
+                ("result", "unavailable"),
+                ("engine", model.rawValue),
+                ("reason", reason),
+                ("ms", String(ms)),
+            ]))
+            return true
+        }
+
         switch raced {
         case .value(.success(let raw)):
             let stripped = KeyboardFoundationCleanup.stripWrappers(raw)
@@ -2008,17 +2021,7 @@ enum KeyboardCloudCleanup {
                 let ns = error as NSError
                 reason = "\(ns.domain):\(ns.code)"
             }
-            if preferences.hostCleanupTier == .automatic, !Task.isCancelled,
-               AutomaticCleanupStage.isUnavailable(error) {
-                // The dictation's own line reports Fast Local, so only this one shows a dead key.
-                KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("cloud cleanup:", [
-                    ("result", "unavailable"),
-                    ("engine", model.rawValue),
-                    ("reason", reason),
-                    ("ms", String(ms)),
-                ]))
-                return nil
-            }
+            if AutomaticCleanupStage.isUnavailable(error), runsFastLocalInstead(reason) { return nil }
             return KeyboardFoundationCleanup.Outcome(
                 text: formatted, status: "failed", milliseconds: ms, wasCold: nil, reason: reason
             )
@@ -2027,6 +2030,8 @@ enum KeyboardCloudCleanup {
                 text: formatted, status: "skipped", milliseconds: ms, wasCold: nil, reason: "hidden"
             )
         case .deadline:
+            // Fast Local takes 10-20 ms, so a slow network still gets a cleanup.
+            if runsFastLocalInstead("deadline") { return nil }
             return KeyboardFoundationCleanup.Outcome(
                 text: formatted, status: "timedOut", milliseconds: ms, wasCold: nil, reason: "deadline"
             )
