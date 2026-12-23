@@ -39,6 +39,7 @@ final class MacDictationHUD {
                     self?.update(phase: phase, showsHUD: showsHUD)
                 }
             }
+            .store(in: &cancellables)
         NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
             .sink { [weak self] _ in
