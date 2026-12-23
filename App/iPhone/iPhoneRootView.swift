@@ -306,7 +306,7 @@ struct iPhoneRootView: View {
     /// Opens a recording just imported: it is listed under the date it was made, which can be far down.
     private func showInLibrary(_ id: UUID) {
         showsTrash = false
-        path = [id]
+        if path.isEmpty { path = [id] }
     }
 
     private var notices: some View {

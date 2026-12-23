@@ -176,8 +176,7 @@ public struct SearchText: Sendable, Equatable {
     }
 }
 
-/// The last search over one library list, kept until the query changes or `invalidate()` says the list did. Matching
-/// free text reads every transcript, and the library redraws many times a second while audio plays or records.
+/// The last search over one library list, kept until the query changes or `invalidate()` says the list did.
 public struct LibrarySearchResult<Item> {
     private var last: (query: String, items: [Item])?
 
