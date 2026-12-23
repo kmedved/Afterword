@@ -113,9 +113,14 @@ enum AudioImportService {
 
             let preferredTitle = (titleOverride ?? sourceURL.deletingPathExtension().lastPathComponent)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            // The time an MP4 or QuickTime file says it was made, as for bulk imports; otherwise today.
+            let recordedAt = MediaInspector.isMP4Family(sourceURL)
+                ? (try? MediaInspector.inspectMP4(sourceURL, hashPayload: false))?.creationTime
+                    .map { RecordedAtEvidence(date: $0, source: .mvhd, confidence: .medium) }
+                : nil
             let manifest = RecordingManifest(
                 id: recordingID ?? UUID(),
-                createdAt: Date(),
+                createdAt: recordedAt?.date ?? Date(),
                 sourceDevice: device,
                 audioFilename: archiveFilename,
                 durationMs: durationMs,
@@ -131,7 +136,8 @@ enum AudioImportService {
                     originalSHA256: AudioCaptureConfiguration.allowedExtensions.contains(ext) ? digest : nil,
                     importedAt: Date(),
                     captureDevice: .unknown
-                )
+                ),
+                recordedAt: recordedAt
             )
             return PreparedImport(manifest: manifest, audioURL: preparedURL, tempDirectoryURL: tempDir)
         } catch {
@@ -385,38 +391,6 @@ enum AudioImportService {
         let outputFormat = outputFile.processingFormat
         let isLinearPCM = inputFile.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatLinearPCM
 
-        if inputFormat.sampleRate == outputFormat.sampleRate,
-           inputFormat.channelCount == outputFormat.channelCount,
-           inputFormat.commonFormat == outputFormat.commonFormat,
-           inputFormat.isInterleaved == outputFormat.isInterleaved {
-            let chunkFrames: AVAudioFrameCount = 8_192
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: chunkFrames) else {
-                throw ImportError.unreadableAudio("Could not allocate audio buffer.")
-            }
-            var framesRead: AVAudioFramePosition = 0
-            // `length` is only an estimate for VBR files without a seek header (e.g. many `.mp3`s), so read
-            // until the decoder returns no frames instead of stopping at the estimated length.
-            while true {
-                buffer.frameLength = 0
-                do {
-                    try inputFile.read(into: buffer, frameCount: chunkFrames)
-                } catch {
-                    if framesRead >= inputFile.length { break }
-                    if isLinearPCM {
-                        throw ImportError.truncatedAudio(decodedFrames: framesRead, expectedFrames: inputFile.length)
-                    }
-                    throw error
-                }
-                if buffer.frameLength == 0 { break }
-                framesRead += AVAudioFramePosition(buffer.frameLength)
-                try outputFile.write(from: buffer)
-            }
-            if isLinearPCM && framesRead < inputFile.length {
-                throw ImportError.truncatedAudio(decodedFrames: framesRead, expectedFrames: inputFile.length)
-            }
-            return
-        }
-
         guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
             throw ImportError.unreadableAudio("Unsupported audio format conversion.")
         }
@@ -438,33 +412,20 @@ enum AudioImportService {
             var convertError: NSError?
             outBuffer.frameLength = 0
             let status = converter.convert(to: outBuffer, error: &convertError) { _, outStatus in
-                if inputReachedEOF {
-                    outStatus.pointee = .endOfStream
-                    return nil
-                }
-                do {
-                    inBuffer.frameLength = 0
+                inBuffer.frameLength = 0
+                if !inputReachedEOF {
                     do {
                         try inputFile.read(into: inBuffer, frameCount: inputChunk)
                     } catch {
-                        // Reading past the (estimated) end of a VBR file: treat as end of stream.
-                        guard inputFramesRead >= inputFile.length else { throw error }
+                        // Reading past the (estimated) end of a VBR file just ends the stream.
+                        if inputFramesRead < inputFile.length { sourceReadError = error }
                         inBuffer.frameLength = 0
                     }
-                    if inBuffer.frameLength == 0 {
-                        inputReachedEOF = true
-                        outStatus.pointee = .endOfStream
-                        return nil
-                    }
-                    inputFramesRead += AVAudioFramePosition(inBuffer.frameLength)
-                    outStatus.pointee = .haveData
-                    return inBuffer
-                } catch {
-                    sourceReadError = error
-                    inputReachedEOF = true
-                    outStatus.pointee = .endOfStream
-                    return nil
                 }
+                inputReachedEOF = inBuffer.frameLength == 0
+                inputFramesRead += AVAudioFramePosition(inBuffer.frameLength)
+                outStatus.pointee = inputReachedEOF ? .endOfStream : .haveData
+                return inputReachedEOF ? nil : inBuffer
             }
             if let sourceReadError {
                 if isLinearPCM && inputFramesRead < inputFile.length {

@@ -279,6 +279,25 @@ struct LibraryOrganizationTests {
         #expect(LibraryScope.testing.includes(jpr))
     }
 
+    @Test("A quoted tag may contain spaces, also with curly quotes or the closing one still missing", arguments: [
+        #"tag:"team sync" budget"#, #"#"Team Sync" budget"#, "TAG:“team sync” budget", #"budget tag:"team sync"#,
+    ])
+    func quotedTag(query: String) {
+        let search = LibrarySearch.parse(query)
+        #expect(search.tags == ["team sync"])
+        #expect(search.text == "budget")
+    }
+
+    @Test("Folded text finds what a case-insensitive search of the original finds")
+    func foldedSearch() {
+        let texts = ["The Quarterly PLANNING call", "Cafe\u{301} crème at 10:30", "Straße in München", "МОСКВА встреча", "会议 记录 Meeting"]
+        for text in texts {
+            for needle in ["quarterly", "PLAN", "café", "cafe", "CRÈME", "strasse", "straße", "москва", "会议", "meeting", "10:30", "zz"] {
+                #expect(SearchText(text).contains(SearchText(needle)) == text.localizedCaseInsensitiveContains(needle), "\(text) | \(needle)")
+            }
+        }
+    }
+
     @Test("A search is reused until the query or the library changes, and is never stale")
     func searchResultReuse() {
         var library = ["Budget review", "Standup"]

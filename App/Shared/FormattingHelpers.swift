@@ -102,3 +102,49 @@ enum AfterwordFormatters {
         return min(retentionDays, max(0, retentionDays - elapsedDays))
     }
 }
+
+/// The time recorded so far. Asks for it once a second while it is on screen, and not at all otherwise.
+struct RecordingClock<Content: View>: View {
+    let capture: AudioCaptureService
+    @ViewBuilder let content: (String) -> Content
+
+    var body: some View {
+        let start = capture.startedAt ?? .now
+        TimelineView(.periodic(from: start, by: 1)) { tick in
+            // Ticks fall on whole seconds, give or take the clock's own rounding.
+            content(AfterwordFormatters.duration(seconds: tick.date.timeIntervalSince(start).rounded()))
+        }
+    }
+}
+
+/// The microphone's level, asked for about twelve times a second while someone can see it.
+struct RecordingLevel<Content: View>: View {
+    let capture: AudioCaptureService
+    @ViewBuilder let content: (Float) -> Content
+
+    @State private var level: Float = 0
+    #if !os(macOS)
+    @Environment(\.scenePhase) private var scenePhase
+    #endif
+
+    private var isMeasuring: Bool {
+        #if os(macOS)
+        capture.isRecording
+        #else
+        // Not for the rest of the hour once the iPhone is locked or the wrist is down.
+        capture.isRecording && scenePhase == .active
+        #endif
+    }
+
+    var body: some View {
+        // A `TimelineView` this fast costs several times as much, and on a Mac runs on behind other windows.
+        content(level)
+            .task(id: isMeasuring) {
+                while isMeasuring, !Task.isCancelled {
+                    level = capture.currentLevel()
+                    try? await Task.sleep(for: .milliseconds(80))
+                }
+                level = 0
+            }
+    }
+}

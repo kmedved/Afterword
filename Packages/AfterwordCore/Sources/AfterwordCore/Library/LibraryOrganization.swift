@@ -99,24 +99,13 @@ public struct LibrarySearch: Sendable, Equatable {
     public var captureDevice: CaptureDevice?
     public var text: String = ""
 
-    public init(
-        sources: [LibrarySourceFilter] = [],
-        tags: [String] = [],
-        testingOnly: Bool = false,
-        captureDevice: CaptureDevice? = nil,
-        text: String = ""
-    ) {
-        self.sources = sources
-        self.tags = tags
-        self.testingOnly = testingOnly
-        self.captureDevice = captureDevice
-        self.text = text
-    }
-
     public static func parse(_ raw: String) -> LibrarySearch {
         var result = LibrarySearch()
         var freeWords: [String] = []
-        for word in raw.split(whereSeparator: { $0.isWhitespace }).map(String.init) {
+        // A quoted tag may contain spaces (`tag:"team sync"`). A quote not closed yet runs to the end, so the
+        // results stay put while it is typed.
+        for match in raw.matches(of: /(tag:|#)["“”]([^"“”]*)["“”]?|\S+/.ignoresCase()) {
+            let word = if let key = match.1, let value = match.2 { "\(key)\(value)" } else { String(match.0) }
             let lower = word.lowercased()
             if lower.hasPrefix("source:"), let filter = LibrarySourceFilter.parse(String(word.dropFirst(7))) {
                 result.sources.append(filter)
@@ -164,8 +153,30 @@ public struct LibrarySearch: Sendable, Equatable {
     }
 }
 
-/// The last search over one library list, kept until the query changes or `invalidate()` says the list did. Matching
-/// free text reads every transcript, and the library redraws many times a second while audio plays or records.
+/// The words and speaker names of a recording's transcripts, or what someone typed to find in them, folded once for
+/// case-insensitive search.
+public struct SearchText: Sendable, Equatable {
+    private let bytes: [UInt8]
+
+    public init(_ text: String) {
+        bytes = Array(text.precomposedStringWithCanonicalMapping.folding(options: .caseInsensitive, locale: .current).utf8)
+    }
+
+    public init(_ transcripts: some Sequence<Transcript>) {
+        self.init(transcripts.flatMap { transcript in
+            transcript.segments.map(\.text)
+                + transcript.orderedSpeakers.flatMap { [$0, transcript.displaySpeakerName(for: $0)] }
+        }.joined(separator: "\n"))
+    }
+
+    public func contains(_ needle: SearchText) -> Bool {
+        bytes.withUnsafeBytes { text in
+            needle.bytes.withUnsafeBytes { memmem(text.baseAddress, text.count, $0.baseAddress, $0.count) != nil }
+        }
+    }
+}
+
+/// The last search over one library list, kept until the query changes or `invalidate()` says the list did.
 public struct LibrarySearchResult<Item> {
     private var last: (query: String, items: [Item])?
 
@@ -235,12 +246,6 @@ public struct LibraryRow<Item: Sendable>: Sendable, Identifiable {
     public let id: UUID
     public let primary: Item
     public let paired: [Item]
-
-    public init(id: UUID, primary: Item, paired: [Item]) {
-        self.id = id
-        self.primary = primary
-        self.paired = paired
-    }
 }
 
 /// A month of rows, newest first, keyed by the recording date (`createdAt`, which is the original capture time
@@ -250,12 +255,6 @@ public struct LibraryMonthSection<Item: Sendable>: Sendable, Identifiable {
     public let id: String
     public let monthStart: Date
     public let rows: [LibraryRow<Item>]
-
-    public init(id: String, monthStart: Date, rows: [LibraryRow<Item>]) {
-        self.id = id
-        self.monthStart = monthStart
-        self.rows = rows
-    }
 }
 
 public enum LibraryGrouping {

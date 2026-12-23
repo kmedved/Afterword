@@ -9,8 +9,6 @@ public struct AudioCaptureConfiguration: Sendable, Equatable, Hashable {
     public static let adtsAACFilename = "audio.aac"
     /// Constant-bitrate fallback container (e.g., IMA4 or LPCM in CAF) if ADTS is unsupported.
     public static let constantBitrateCAFFilename = "audio.caf"
-    /// Archive container if a downstream reader requires off-Watch passthrough remuxing.
-    public static let archivedM4AFilename = "audio.m4a"
     public static let allowedExtensions: Set<String> = ["aac", "caf", "m4a"]
     /// Extra containers a bulk import may keep byte-for-byte (original AIFF, opt-in MP3) instead of transcoding.
     /// Kept apart from `allowedExtensions` so single-file imports still transcode these to ADTS `.aac`. Builds
@@ -32,10 +30,6 @@ public struct AudioCaptureConfiguration: Sendable, Equatable, Hashable {
     }
 
     public static let voiceDefault = AudioCaptureConfiguration()
-
-    public var estimatedBytesPerMinute: Int {
-        (bitRateBps / 8) * 60
-    }
 
     #if canImport(AVFoundation)
     public func avAudioRecorderAACSettings() -> [String: Any] {
@@ -69,20 +63,18 @@ public enum AudioDigest {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    public static func sha256Hex(fileURL: URL, chunkSize: Int = 64 * 1024) throws -> String {
+    public static func sha256Hex(fileURL: URL, chunkSize: Int = 1024 * 1024) throws -> String {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
 
         var hasher = SHA256()
-        while true {
-            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
-            if chunk.isEmpty {
-                break
-            }
+        // `read` autoreleases its buffers: without a pool per chunk the whole file stays in memory until the end.
+        while try autoreleasepool(invoking: {
+            guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { return false }
             hasher.update(data: chunk)
-        }
-        let digest = hasher.finalize()
-        return digest.map { String(format: "%02x", $0) }.joined()
+            return true
+        }) {}
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     public static func isValidSHA256Hex(_ string: String) -> Bool {

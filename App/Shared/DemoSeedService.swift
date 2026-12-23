@@ -11,179 +11,110 @@ enum DemoSeedService {
         ProcessInfo.processInfo.arguments.contains("--seed-demo")
     }
 
+    private struct Sample {
+        let title: String
+        /// How long before now it was made.
+        let age: TimeInterval
+        let device: SourceDevice
+        let seconds: Int
+        /// The tone it plays, in hertz.
+        let tone: Double
+        var endReason = RecordingEndReason.userStopped
+        /// Recorded right after the sample before it was interrupted.
+        var isFollowUp = false
+        var isTrashed = false
+        var transcripts: [(engine: String, model: String, speakerNames: [String: String]?, segments: [TranscriptSegment])] = []
+    }
+
+    private static func line(_ start: Int, _ end: Int, _ text: String, _ speaker: String? = nil) -> TranscriptSegment {
+        TranscriptSegment(startMs: start, endMs: end, text: text, speaker: speaker)
+    }
+
+    private static let samples: [Sample] = [
+        Sample(
+            title: "Morning Walk Architecture Note", age: 1_800, device: .appleWatch, seconds: 18, tone: 330,
+            transcripts: [
+                ("apple-speech", "SpeechTranscriber", nil, [
+                    line(0, 5_400, "Quick note while walking the dog: keeping audio in a separate CloudKit zone keeps iPhone sync instant."),
+                    line(5_600, 11_800, "When I tap a sentence in the transcript, playback should jump straight to that timestamp without waiting."),
+                    line(12_000, 17_800, "Also remember to keep auto-transcribe enabled on the Mac Studio and off on the laptops."),
+                ]),
+                (WhisperModelCatalog.engineID, WhisperModelCatalog.recommendedMacDefault, nil, [
+                    line(0, 5_500, "Quick note while walking the dog: keeping audio in a separate CloudKit zone keeps iPhone sync instantaneous."),
+                    line(5_650, 11_900, "When I tap a passage in the transcript, playback should jump straight to that exact timestamp."),
+                    line(12_050, 17_900, "Also remember to keep Auto-transcribe enabled on the Mac Studio and turned off on the laptops."),
+                ]),
+            ]
+        ),
+        Sample(
+            title: "Design Review Takeaways", age: 7_200, device: .iPhone, seconds: 12, tone: 392, endReason: .interrupted,
+            transcripts: [
+                ("apple-speech", "SpeechTranscriber", nil, [
+                    line(0, 6_100, "ADTS AAC survived the force-kill test with almost every frame intact, unlike m4a or AAC in CAF."),
+                    line(6_300, 11_800, "Recording was cut short by an incoming call, so everything up to the interruption was saved automatically."),
+                ]),
+                // Diarized, with one custom speaker name, to exercise speaker pills and renames.
+                (ParakeetModelCatalog.engineID, ParakeetModelCatalog.recommendedCompactDefault, ["Speaker 1": "Alex"], [
+                    line(0, 3_000, "ADTS AAC survived the force-kill test.", "Speaker 1"),
+                    line(3_100, 6_100, "Almost every frame was intact, unlike m4a.", "Speaker 2"),
+                    line(6_300, 11_800, "Then an incoming call cut the recording short.", "Speaker 1"),
+                ]),
+            ]
+        ),
+        Sample(
+            title: "Design Review Takeaways (continued)", age: 7_000, device: .iPhone, seconds: 8, tone: 349, isFollowUp: true
+        ),
+        Sample(
+            title: "Weekly Planning & Follow-Ups", age: 21_600, device: .mac, seconds: 14, tone: 440,
+            transcripts: [
+                ("apple-speech", "SpeechTranscriber", nil, [
+                    line(0, 6_800, "First priority this week is finishing the multi-device library UI and testing playback seeking."),
+                    line(7_000, 13_800, "Once paired with physical devices, run the detached Watch-to-locked-iPhone handoff test."),
+                ]),
+            ]
+        ),
+        Sample(title: "Pocket Dial Test Clip", age: 86_400, device: .appleWatch, seconds: 6, tone: 294, isTrashed: true),
+    ]
+
     static func seedIfEmpty(repository: FileRecordingRepository, device: SourceDevice, log: AppLog) async {
         do {
-            let existing = try await repository.listRecordings(includeTrashed: true, includeTombstones: true)
-            guard existing.isEmpty else { return }
+            guard try await repository.listRecordings(includeTrashed: true, includeTombstones: true).isEmpty else { return }
+            let audioURL = FileManager.default.temporaryDirectory.appendingPathComponent("AfterwordDemo-\(UUID().uuidString).aac")
+            defer { try? FileManager.default.removeItem(at: audioURL) }
 
-            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("AfterwordDemo-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: tempDir) }
-
-            let now = Date()
-
-            // 1. Watch recording with BOTH Apple Speech and built-in WhisperKit transcripts + real playable audio
-            let watchID = UUID()
-            let watchAudio = try generatePlayableADTS(at: tempDir.appendingPathComponent("watch.aac"), durationSeconds: 18, baseFrequency: 330)
-            let watchManifest = RecordingManifest(
-                id: watchID,
-                createdAt: now.addingTimeInterval(-1_800),
-                sourceDevice: .appleWatch,
-                audioFilename: AudioCaptureConfiguration.adtsAACFilename,
-                durationMs: watchAudio.durationMs,
-                audioByteCount: watchAudio.byteCount,
-                audioSHA256: watchAudio.sha256,
-                localeIdentifier: "en_US",
-                endReason: .userStopped,
-                title: "Morning Walk Architecture Note"
-            )
-            _ = try await repository.saveRecording(manifest: watchManifest, audioSourceURL: watchAudio.url)
-
-            let appleTranscript = Transcript(
-                recordingId: watchID,
-                engine: "apple-speech",
-                model: "SpeechTranscriber",
-                localeIdentifier: "en_US",
-                completedAt: now.addingTimeInterval(-1_740),
-                segments: [
-                    TranscriptSegment(index: 0, startMs: 0, endMs: 5_400, text: "Quick note while walking the dog: keeping audio in a separate CloudKit zone keeps iPhone sync instant."),
-                    TranscriptSegment(index: 1, startMs: 5_600, endMs: 11_800, text: "When I tap a sentence in the transcript, playback should jump straight to that timestamp without waiting."),
-                    TranscriptSegment(index: 2, startMs: 12_000, endMs: 17_800, text: "Also remember to keep auto-transcribe enabled on the Mac Studio and off on the laptops.")
-                ]
-            )
-            try await repository.saveTranscript(appleTranscript)
-
-            let whisperTranscript = Transcript(
-                recordingId: watchID,
-                engine: WhisperModelCatalog.engineID,
-                model: WhisperModelCatalog.recommendedMacDefault,
-                localeIdentifier: "en_US",
-                completedAt: now.addingTimeInterval(-1_680),
-                segments: [
-                    TranscriptSegment(index: 0, startMs: 0, endMs: 5_500, text: "Quick note while walking the dog: keeping audio in a separate CloudKit zone keeps iPhone sync instantaneous."),
-                    TranscriptSegment(index: 1, startMs: 5_650, endMs: 11_900, text: "When I tap a passage in the transcript, playback should jump straight to that exact timestamp."),
-                    TranscriptSegment(index: 2, startMs: 12_050, endMs: 17_900, text: "Also remember to keep Auto-transcribe enabled on the Mac Studio and turned off on the laptops.")
-                ]
-            )
-            try await repository.saveTranscript(whisperTranscript)
-
-            // 2. iPhone recording (interrupted & recovered example) with Apple Speech transcript
-            let phoneID = UUID()
-            let phoneAudio = try generatePlayableADTS(at: tempDir.appendingPathComponent("phone.aac"), durationSeconds: 12, baseFrequency: 392)
-            let phoneManifest = RecordingManifest(
-                id: phoneID,
-                createdAt: now.addingTimeInterval(-7_200),
-                sourceDevice: .iPhone,
-                audioFilename: AudioCaptureConfiguration.adtsAACFilename,
-                durationMs: phoneAudio.durationMs,
-                audioByteCount: phoneAudio.byteCount,
-                audioSHA256: phoneAudio.sha256,
-                localeIdentifier: "en_US",
-                endReason: .interrupted,
-                title: "Design Review Takeaways"
-            )
-            _ = try await repository.saveRecording(manifest: phoneManifest, audioSourceURL: phoneAudio.url)
-            try await repository.saveTranscript(
-                Transcript(
-                    recordingId: phoneID,
-                    engine: "apple-speech",
-                    model: "SpeechTranscriber",
+            var previousID: UUID?
+            for sample in samples {
+                let createdAt = Date(timeIntervalSinceNow: -sample.age)
+                let audio = try generatePlayableADTS(at: audioURL, durationSeconds: sample.seconds, baseFrequency: sample.tone)
+                let manifest = RecordingManifest(
+                    id: UUID(),
+                    createdAt: createdAt,
+                    sourceDevice: sample.device,
+                    audioFilename: AudioCaptureConfiguration.adtsAACFilename,
+                    durationMs: audio.durationMs,
+                    audioByteCount: audio.byteCount,
+                    audioSHA256: audio.sha256,
                     localeIdentifier: "en_US",
-                    completedAt: now.addingTimeInterval(-7_080),
-                    segments: [
-                        TranscriptSegment(index: 0, startMs: 0, endMs: 6_100, text: "ADTS AAC survived the force-kill test with almost every frame intact, unlike m4a or AAC in CAF."),
-                        TranscriptSegment(index: 1, startMs: 6_300, endMs: 11_800, text: "Recording was cut short by an incoming call, so everything up to the interruption was saved automatically.")
-                    ]
+                    endReason: sample.endReason,
+                    continuationOf: sample.isFollowUp ? previousID : nil,
+                    title: sample.title,
+                    trashedAt: sample.isTrashed ? Date(timeIntervalSinceNow: -sample.age / 2) : nil
                 )
-            )
-            // Diarized Parakeet transcript with one custom speaker name, to exercise speaker pills and renames.
-            try await repository.saveTranscript(
-                Transcript(
-                    recordingId: phoneID,
-                    engine: ParakeetModelCatalog.engineID,
-                    model: ParakeetModelCatalog.recommendedCompactDefault,
-                    localeIdentifier: "en_US",
-                    completedAt: now.addingTimeInterval(-7_020),
-                    segments: [
-                        TranscriptSegment(index: 0, startMs: 0, endMs: 3_000, text: "ADTS AAC survived the force-kill test.", speaker: "Speaker 1"),
-                        TranscriptSegment(index: 1, startMs: 3_100, endMs: 6_100, text: "Almost every frame was intact, unlike m4a.", speaker: "Speaker 2"),
-                        TranscriptSegment(index: 2, startMs: 6_300, endMs: 11_800, text: "Then an incoming call cut the recording short.", speaker: "Speaker 1")
-                    ],
-                    speakerNames: ["Speaker 1": "Alex"]
-                )
-            )
-
-            // 2b. Follow-up recorded right after the interruption, linked to the clip above.
-            let followUpID = UUID()
-            let followUpAudio = try generatePlayableADTS(at: tempDir.appendingPathComponent("followup.aac"), durationSeconds: 8, baseFrequency: 349)
-            let followUpManifest = RecordingManifest(
-                id: followUpID,
-                createdAt: now.addingTimeInterval(-7_000),
-                sourceDevice: .iPhone,
-                audioFilename: AudioCaptureConfiguration.adtsAACFilename,
-                durationMs: followUpAudio.durationMs,
-                audioByteCount: followUpAudio.byteCount,
-                audioSHA256: followUpAudio.sha256,
-                localeIdentifier: "en_US",
-                endReason: .userStopped,
-                continuationOf: phoneID,
-                title: "Design Review Takeaways (continued)"
-            )
-            _ = try await repository.saveRecording(manifest: followUpManifest, audioSourceURL: followUpAudio.url)
-
-            // 3. Mac recording (on iPhone saved metadata-only so the on-demand download badge/button is visible!)
-            let macID = UUID()
-            let macAudio = try generatePlayableADTS(at: tempDir.appendingPathComponent("mac.aac"), durationSeconds: 14, baseFrequency: 440)
-            let macManifest = RecordingManifest(
-                id: macID,
-                createdAt: now.addingTimeInterval(-21_600),
-                sourceDevice: .mac,
-                audioFilename: AudioCaptureConfiguration.adtsAACFilename,
-                durationMs: macAudio.durationMs,
-                audioByteCount: macAudio.byteCount,
-                audioSHA256: macAudio.sha256,
-                localeIdentifier: "en_US",
-                endReason: .userStopped,
-                title: "Weekly Planning & Follow-Ups"
-            )
-            if device == .iPhone {
-                try await repository.saveManifestOnly(macManifest)
-            } else {
-                _ = try await repository.saveRecording(manifest: macManifest, audioSourceURL: macAudio.url)
+                previousID = manifest.id
+                if device == .iPhone, sample.device == .mac {
+                    // Metadata only, so the on-demand download badge and button show.
+                    try await repository.saveManifestOnly(manifest)
+                } else {
+                    _ = try await repository.saveRecording(manifest: manifest, audioSourceURL: audio.url)
+                }
+                for (engine, model, speakerNames, segments) in sample.transcripts {
+                    try await repository.saveTranscript(Transcript(
+                        recordingId: manifest.id, engine: engine, model: model, localeIdentifier: "en_US",
+                        completedAt: createdAt.addingTimeInterval(60), segments: segments, speakerNames: speakerNames
+                    ))
+                }
             }
-            try await repository.saveTranscript(
-                Transcript(
-                    recordingId: macID,
-                    engine: "apple-speech",
-                    model: "SpeechTranscriber",
-                    localeIdentifier: "en_US",
-                    completedAt: now.addingTimeInterval(-21_500),
-                    segments: [
-                        TranscriptSegment(index: 0, startMs: 0, endMs: 6_800, text: "First priority this week is finishing the multi-device library UI and testing playback seeking."),
-                        TranscriptSegment(index: 1, startMs: 7_000, endMs: 13_800, text: "Once paired with physical devices, run the detached Watch-to-locked-iPhone handoff test.")
-                    ]
-                )
-            )
-
-            // 4. Trashed clip in Recently Deleted (to verify soft-delete / Restore / Delete Now UI)
-            let trashedID = UUID()
-            let trashedAudio = try generatePlayableADTS(at: tempDir.appendingPathComponent("trashed.aac"), durationSeconds: 6, baseFrequency: 294)
-            let trashedManifest = RecordingManifest(
-                id: trashedID,
-                createdAt: now.addingTimeInterval(-86_400),
-                sourceDevice: .appleWatch,
-                audioFilename: AudioCaptureConfiguration.adtsAACFilename,
-                durationMs: trashedAudio.durationMs,
-                audioByteCount: trashedAudio.byteCount,
-                audioSHA256: trashedAudio.sha256,
-                localeIdentifier: "en_US",
-                endReason: .userStopped,
-                title: "Pocket Dial Test Clip",
-                trashedAt: now.addingTimeInterval(-43_200)
-            )
-            _ = try await repository.saveRecording(manifest: trashedManifest, audioSourceURL: trashedAudio.url)
-
-            log.info("Seeded 5 demo recordings (4 live, 1 trashed) for \(device.displayName)")
+            log.info("Seeded \(samples.count) demo recordings for \(device.displayName)")
         } catch {
             log.error("Demo seeding failed: \(error)")
         }

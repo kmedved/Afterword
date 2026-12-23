@@ -17,7 +17,8 @@ import UIKit
 /// - On iOS: runs user-initiated **Transcribe Now** / **Re-transcribe** requests locally on-device wrapped in a
 ///   `UIBackgroundTask`, keeps at most one ML model resident at a time, and unloads models on memory warnings.
 @MainActor
-final class TranscriptionCoordinator: ObservableObject {
+@Observable
+final class TranscriptionCoordinator {
     enum SpeakerIdentificationError: LocalizedError {
         case alreadyRunning
         case transcriptionInProgress
@@ -56,57 +57,57 @@ final class TranscriptionCoordinator: ObservableObject {
         let date: Date
     }
 
-    @Published private(set) var activeAttempt: TranscriptionAttempt?
-    @Published private(set) var failures: [TranscriptionFailureRecord] = []
-    @Published private(set) var pendingManualRetries: [PendingManualRetry] = []
-    @Published private(set) var availableEngines: [TranscriptionEngineDescriptor] = []
-    @Published private(set) var installedWhisperVariants: Set<String> = []
-    @Published private(set) var downloadingWhisperVariant: String?
-    @Published private(set) var whisperDownloadProgress: Double = 0
-    @Published private(set) var whisperDownloadError: String?
-    @Published private(set) var installedParakeetVariants: Set<String> = []
-    @Published private(set) var downloadingParakeetVariant: String?
-    @Published private(set) var parakeetDownloadProgress: Double = 0
-    @Published private(set) var parakeetDownloadError: String?
+    private(set) var activeAttempt: TranscriptionAttempt?
+    private(set) var failures: [TranscriptionFailureRecord] = []
+    private(set) var pendingManualRetries: [PendingManualRetry] = []
+    private(set) var availableEngines: [TranscriptionEngineDescriptor] = []
+    private(set) var installedWhisperVariants: Set<String> = []
+    private(set) var downloadingWhisperVariant: String?
+    private(set) var whisperDownloadProgress: Double = 0
+    private(set) var whisperDownloadError: String?
+    private(set) var installedParakeetVariants: Set<String> = []
+    private(set) var downloadingParakeetVariant: String?
+    private(set) var parakeetDownloadProgress: Double = 0
+    private(set) var parakeetDownloadError: String?
     #if os(macOS)
-    @Published private(set) var installedCohereVariants: Set<String> = []
-    @Published private(set) var downloadingCohereVariant: String?
-    @Published private(set) var cohereDownloadProgress: Double = 0
-    @Published private(set) var cohereDownloadError: String?
+    private(set) var installedCohereVariants: Set<String> = []
+    private(set) var downloadingCohereVariant: String?
+    private(set) var cohereDownloadProgress: Double = 0
+    private(set) var cohereDownloadError: String?
     #endif
     #if os(iOS)
     /// Cohere Transcribe 2.0 Nano for keyboard dictation (the keyboard and the warm session),
     /// downloaded into the App Group from Settings › Keyboard.
-    @Published private(set) var isCohereNanoInstalled = false
-    @Published private(set) var isDownloadingCohereNano = false
+    private(set) var isCohereNanoInstalled = false
+    private(set) var isDownloadingCohereNano = false
     /// The share downloaded, while `isDownloadingCohereNano`.
-    @Published private(set) var cohereNanoDownloadProgress: Double = 0
+    private(set) var cohereNanoDownloadProgress: Double = 0
     /// Downloaded and checked: unpacking and compiling.
-    @Published private(set) var isPreparingCohereNano = false
-    @Published private(set) var cohereNanoDownloadError: String?
+    private(set) var isPreparingCohereNano = false
+    private(set) var cohereNanoDownloadError: String?
     /// Cohere Nano's runtime for warm-session dictations: loaded at the first one and kept until
     /// another model loads (`prepareMemory`) or a memory warning.
     private var cohereNanoRuntime: CohereNanoRunner?
     #endif
-    @Published private(set) var isWorkerRunning = false
+    private(set) var isWorkerRunning = false
 
     // Pipeline stage reporting (noise cleaning → transcription → speaker identification).
-    @Published private(set) var activeStageDescription: String?
-    @Published private(set) var activeStageProgress: Double?
+    private(set) var activeStageDescription: String?
+    private(set) var activeStageProgress: Double?
 
     // Background noise cleaner (LocalVQE) model management.
-    @Published private(set) var installedDenoiseQualities: Set<DenoiseQuality> = []
-    @Published private(set) var downloadingDenoiseQuality: DenoiseQuality?
-    @Published private(set) var denoiseDownloadProgress: Double = 0
-    @Published private(set) var denoiseDownloadError: String?
+    private(set) var installedDenoiseQualities: Set<DenoiseQuality> = []
+    private(set) var downloadingDenoiseQuality: DenoiseQuality?
+    private(set) var denoiseDownloadProgress: Double = 0
+    private(set) var denoiseDownloadError: String?
 
     // Speaker identification (offline diarizer) model management.
-    @Published private(set) var isDiarizerInstalled: Bool = false
-    @Published private(set) var isDownloadingDiarizer: Bool = false
-    @Published private(set) var diarizerDownloadProgress: Double = 0
-    @Published private(set) var diarizerDownloadError: String?
-    @Published private(set) var activeDiarizationRecordingID: UUID?
-    @Published private(set) var lastEnhancementFallback: EnhancementFallbackNotice?
+    private(set) var isDiarizerInstalled: Bool = false
+    private(set) var isDownloadingDiarizer: Bool = false
+    private(set) var diarizerDownloadProgress: Double = 0
+    private(set) var diarizerDownloadError: String?
+    private(set) var activeDiarizationRecordingID: UUID?
+    private(set) var lastEnhancementFallback: EnhancementFallbackNotice?
 
     /// Per-job choices captured when a manual request is queued, so later Settings changes (or the per-recording
     /// "Clean noise" checkbox on another recording) never alter an already-queued job.
@@ -156,11 +157,10 @@ final class TranscriptionCoordinator: ObservableObject {
     private let log: AppLog
     private let supportsAutomaticQueue: Bool
     private let onTranscriptSaved: @MainActor (UUID, String) async -> Void
-    private let onQueueChanged: @MainActor () async -> Void
 
     private var registry = TranscriptionEngineRegistry()
-    nonisolated(unsafe) private var activeCancel: (() -> Void)?
-    nonisolated(unsafe) private var activeDiarizationCancel: (() -> Void)?
+    @ObservationIgnored nonisolated(unsafe) private var activeCancel: (() -> Void)?
+    @ObservationIgnored nonisolated(unsafe) private var activeDiarizationCancel: (() -> Void)?
     private var activeTaskAttemptID: UUID?
     private var workerLoopRunning = false
     private var needsAnotherDrain = false
@@ -196,8 +196,7 @@ final class TranscriptionCoordinator: ObservableObject {
         settings: AfterwordSettings,
         supportsAutomaticQueue: Bool,
         log: AppLog,
-        onTranscriptSaved: @escaping @MainActor (UUID, String) async -> Void,
-        onQueueChanged: @escaping @MainActor () async -> Void
+        onTranscriptSaved: @escaping @MainActor (UUID, String) async -> Void
     ) throws {
         self.repository = repository
         self.queue = try TranscriptionQueuePlanner(stateFileURL: stateFileURL)
@@ -223,7 +222,6 @@ final class TranscriptionCoordinator: ObservableObject {
         self.supportsAutomaticQueue = supportsAutomaticQueue
         self.log = log
         self.onTranscriptSaved = onTranscriptSaved
-        self.onQueueChanged = onQueueChanged
         // Seed installed Parakeet variants synchronously from disk so cold-launch keyboard warm
         // session handoffs never falsely reject an installed model before async startup completes.
         self.installedParakeetVariants = self.parakeetStore.installedVariantsForDictation()
@@ -1234,6 +1232,8 @@ final class TranscriptionCoordinator: ObservableObject {
                 #endif
                 await refreshEngines()
                 do {
+                    // Nothing runs here yet: an attempt still in flight is one whose end couldn't be written (disk full).
+                    try await queue.releaseActiveAttemptForGracefulShutdown()
                     let recordings = try await repository.listRecordings(includeTrashed: false, includeTombstones: false)
                     // Recordings trashed or deleted elsewhere (e.g. via CloudKit) drop their queued retries,
                     // failures, and crash counts here, so they can't linger as "queued" or "failed".
@@ -1258,7 +1258,6 @@ final class TranscriptionCoordinator: ObservableObject {
 
                     activeAttempt = attempt
                     await refreshPublishedQueueState()
-                    await onQueueChanged()
 
                     // Re-check after the awaits above: the recording may have been trashed or purged (cancelling
                     // this attempt) before there was a job to cancel.
@@ -1402,7 +1401,6 @@ final class TranscriptionCoordinator: ObservableObject {
                             log.warning("Transcription failed for \(attempt.key.recordingId) (\(kind.rawValue)): \(message)")
                         }
                         await refreshPublishedQueueState()
-                        await onQueueChanged()
                     }
                     if suspendedForBackgroundExpiry || didExpireBackgroundTime {
                         // Stop draining entirely (not just this pass): there's no background time left, and a new
@@ -1418,7 +1416,6 @@ final class TranscriptionCoordinator: ObservableObject {
             }
         }
         await refreshPublishedQueueState()
-        await onQueueChanged()
     }
 
     /// Noise cleaning (optional) → ASR → speaker identification (optional) for one attempt.

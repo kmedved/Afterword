@@ -1,9 +1,9 @@
 import AfterwordCore
-import Combine
 import Foundation
 #if !os(watchOS)
 import Network
 #endif
+import Observation
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -11,8 +11,12 @@ import AppKit
 #endif
 
 /// Central `@MainActor` application coordinator shared across Mac, iPhone, and Apple Watch targets.
+///
+/// Views read the store and its services directly and are redrawn only for the properties they read. Nothing forwards
+/// one service's changes to the views of another.
 @MainActor
-final class AfterwordStore: ObservableObject {
+@Observable
+final class AfterwordStore {
     static let shared = AfterwordStore()
 
     #if os(watchOS)
@@ -25,24 +29,25 @@ final class AfterwordStore: ObservableObject {
 
     // MARK: - Published State
 
-    @Published private(set) var liveRecordings: [StoredRecording] = [] {
+    private(set) var liveRecordings: [StoredRecording] = [] {
         didSet { liveSearchResult.invalidate() }
     }
-    @Published private(set) var trashedRecordings: [StoredRecording] = [] {
+    private(set) var trashedRecordings: [StoredRecording] = [] {
         didSet { trashedSearchResult.invalidate() }
     }
-    /// What the current search matched in each list, so a redraw doesn't scan every transcript again.
-    private var liveSearchResult = LibrarySearchResult<StoredRecording>()
-    private var trashedSearchResult = LibrarySearchResult<StoredRecording>()
-    @Published var searchQuery: String = ""
-    @Published private(set) var downloadingAudioIDs: Set<UUID> = []
-    @Published private(set) var bannerMessage: String?
+    /// What the current search matched in each list, so a redraw doesn't search again. Filled in while a view draws,
+    /// so never observed.
+    @ObservationIgnored private var liveSearchResult = LibrarySearchResult<StoredRecording>()
+    @ObservationIgnored private var trashedSearchResult = LibrarySearchResult<StoredRecording>()
+    var searchQuery: String = ""
+    private(set) var downloadingAudioIDs: Set<UUID> = []
+    private(set) var bannerMessage: String?
 
     #if !os(watchOS)
-    @Published private(set) var syncStatus: CloudSyncStatus = .idle
-    @Published private(set) var cachedAudioBytes: Int64 = 0
+    private(set) var syncStatus: CloudSyncStatus = .idle
+    private(set) var cachedAudioBytes: Int64 = 0
     /// Number of imports in progress (several can overlap, e.g. a Share Sheet batch plus a Files import).
-    @Published private(set) var activeImportCount = 0
+    private(set) var activeImportCount = 0
     var isImportingAudio: Bool { activeImportCount > 0 }
     #endif
 
@@ -71,7 +76,9 @@ final class AfterwordStore: ObservableObject {
     /// The keyboard's warm dictation session (never part of the recordings library).
     private(set) var dictationSession: PhoneDictationSessionService?
     /// `afterword://keyboard/setup` asked for the Keyboard settings.
-    @Published var keyboardSetupRequested = false
+    var keyboardSetupRequested = false
+    /// The keyboard opened Afterword to dictate, and that dictation hasn't ended yet.
+    var keyboardHandoffRequested = false
     #endif
 
     #if os(macOS)
@@ -84,6 +91,9 @@ final class AfterwordStore: ObservableObject {
 
     private var didStart = false
     private var didPerformLaunchRecovery = false
+    /// The library refresh running now, and the one that starts when it ends (`refreshLibrary`).
+    private var libraryRefresh: Task<Void, Never>?
+    private var nextLibraryRefresh: Task<Void, Never>?
     private var launchRecoveryTask: Task<Void, Never>?
     private var lastLaunchSyncAt: Date?
     #if os(iOS)
@@ -132,7 +142,6 @@ final class AfterwordStore: ObservableObject {
     /// False only on a Mac where another copy of Afterword has this library open. That copy runs launch recovery,
     /// the transcription queue and iCloud sync; this one shows the library and saves what it records and imports.
     private var ownsLibrary = true
-    private var cancellables: Set<AnyCancellable> = []
 
     init(rootURL: URL? = nil) {
         let baseRoot = rootURL ?? Self.defaultRootURL()
@@ -144,7 +153,7 @@ final class AfterwordStore: ObservableObject {
         self.defaults = defaults
         self.settings = AfterwordSettings(defaults: defaults)
         self.repository = FileRecordingRepository(rootURL: baseRoot)
-        self.capture = AudioCaptureService(device: Self.currentDevice(), rootURL: baseRoot, log: log, defaults: defaults)
+        self.capture = AudioCaptureService(device: device, rootURL: baseRoot, log: log, defaults: defaults)
 
         #if !os(watchOS)
         self.playback = AudioPlaybackService(log: log)
@@ -164,23 +173,10 @@ final class AfterwordStore: ObservableObject {
         ProcessInfo.processInfo.arguments.contains("--seed-demo")
     }
 
-    private static func currentDevice() -> SourceDevice {
-        #if os(watchOS)
-        return .appleWatch
-        #elseif os(iOS)
-        return .iPhone
-        #else
-        return .mac
-        #endif
-    }
-
     private static func defaultRootURL() -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL.applicationSupportDirectory
-        let folderName = ProcessInfo.processInfo.arguments.contains("--seed-demo")
-            ? "Afterword-Demo"
-            : "Afterword"
-        return appSupport.appendingPathComponent(folderName, isDirectory: true)
+        return appSupport.appendingPathComponent(isDemoMode ? "Afterword-Demo" : "Afterword", isDirectory: true)
     }
 
     private func bindSubservices() {
@@ -189,21 +185,10 @@ final class AfterwordStore: ObservableObject {
             try await self.handleFinalizedCapture(clip)
         }
         #if os(iOS)
-        capture.prefersHighQualityBluetoothRecording = settings.highQualityBluetoothRecording
-        settings.$highQualityBluetoothRecording
-            .removeDuplicates()
-            .sink { [weak self] enabled in
-                self?.capture.prefersHighQualityBluetoothRecording = enabled
-            }
-            .store(in: &cancellables)
+        // Backstop for any capture path that doesn't go through `startRecording`.
+        capture.onRecordingStarted = { [weak self] in self?.dictationSession?.yieldToRecording() }
         #endif
-        capture.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
         #if !os(watchOS)
-        playback.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
         // Never release the shared audio session out from under an active recording.
         playback.shouldDeactivateSessionOnStop = { [weak self] in
             guard let self else { return true }
@@ -218,23 +203,6 @@ final class AfterwordStore: ObservableObject {
             self?.dictationSession?.yieldToPlayback()
         }
         #endif
-        #endif
-        settings.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-        #if os(iOS)
-        settings.$iPhoneAudioCacheLimitMB
-            .dropFirst()
-            .sink { [weak self] newLimitMB in
-                guard let self else { return }
-                let bytes = Int64(max(50, newLimitMB)) * 1024 * 1024
-                Task { @MainActor in
-                    await self.audioCache.updateMaxCacheBytes(bytes)
-                    await self.enforcePhoneAudioCacheLimit()
-                    await self.refreshLibrary()
-                }
-            }
-            .store(in: &cancellables)
         #endif
     }
 
@@ -253,9 +221,6 @@ final class AfterwordStore: ObservableObject {
         #if os(watchOS)
         do {
             let service = try WatchTransferService(rootURL: rootURL, log: log)
-            service.objectWillChange
-                .sink { [weak self] _ in self?.objectWillChange.send() }
-                .store(in: &cancellables)
             watchTransfer = service
             // Demo runs never talk to a real paired iPhone.
             if !Self.isDemoMode {
@@ -270,21 +235,12 @@ final class AfterwordStore: ObservableObject {
                 repository: repository,
                 rootURL: rootURL,
                 log: log,
-                persistUploadIntent: { [weak self] recordingID in
-                    guard let self, !DemoSeedService.shouldSeedOnLaunch else { return }
-                    await self.cloudSync?.recordLocalUploadIntent(id: recordingID)
-                },
-                onIngestedRecording: { [weak self] recordingIDs in
-                    guard let self else { return }
-                    await self.refreshLibrary()
-                    for id in recordingIDs {
-                        self.syncNewRecordingInBackground(id)
-                    }
+                persistUploadIntent: { [weak self] in await self?.cloudSync?.recordLocalUploadIntent(id: $0) },
+                onIngested: { [weak self] in
+                    await self?.refreshLibrary()
+                    self?.syncInBackground()
                 }
             )
-            service.objectWillChange
-                .sink { [weak self] _ in self?.objectWillChange.send() }
-                .store(in: &cancellables)
             watchTransfer = service
             // Demo runs must never acknowledge (and so delete) real Watch recordings into demo storage.
             if !Self.isDemoMode {
@@ -324,19 +280,11 @@ final class AfterwordStore: ObservableObject {
                 supportsAutomaticQueue: device == .mac,
                 log: log,
                 onTranscriptSaved: { [weak self] recordingID, engineID in
-                    guard let self else { return }
-                    await self.refreshLibrary()
-                    if !DemoSeedService.shouldSeedOnLaunch {
-                        await self.cloudSync?.markTranscriptCreated(recordingID: recordingID, engineID: engineID)
-                    }
-                },
-                onQueueChanged: { [weak self] in
-                    self?.objectWillChange.send()
+                    await self?.cloudSync?.recordTranscriptCreated(recordingID: recordingID, engineID: engineID)
+                    await self?.refreshLibrary()
+                    self?.syncInBackground()
                 }
             )
-            coordinator.objectWillChange
-                .sink { [weak self] _ in self?.objectWillChange.send() }
-                .store(in: &cancellables)
             transcription = coordinator
         } catch {
             log.error("Failed initializing TranscriptionCoordinator: \(error)")
@@ -373,16 +321,8 @@ final class AfterwordStore: ObservableObject {
                     playback.stop()
                 }
             )
-            session.objectWillChange
-                .sink { [weak self] _ in self?.objectWillChange.send() }
-                .store(in: &cancellables)
             session.activate()
             dictationSession = session
-            // Backstop for any capture path that doesn't go through `startRecording`.
-            capture.$isRecording
-                .filter { $0 }
-                .sink { [weak self] _ in self?.dictationSession?.yieldToRecording() }
-                .store(in: &cancellables)
             // Mirror existing personal vocabulary into the narrow shared-speech App Group on launch (offline-safe).
             if let bridge = session.bridge ?? KeyboardBridge.shared() {
                 SharedSpeechModels.mirrorPreferences(bridge.preferences, log: log)
@@ -406,9 +346,6 @@ final class AfterwordStore: ObservableObject {
             parakeetModelsRootURL: modelsRoot.appendingPathComponent("Parakeet", isDirectory: true),
             log: log
         )
-        liveTranscriber.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
         liveRecordingTranscriber = liveTranscriber
 
         // Push-to-talk runs from launch (Login Item, library window closed), never from a window's task.
@@ -450,16 +387,12 @@ final class AfterwordStore: ObservableObject {
                 coordinator.willRemoveCohereModel = { [weak controller] variant in
                     await controller?.cohereModelWillBeRemoved(variant: variant) ?? true
                 }
-                coordinator.$installedParakeetVariants
-                    .removeDuplicates()
-                    .dropFirst()
-                    .sink { [weak controller] _ in controller?.refreshInstalledModels() }
-                    .store(in: &cancellables)
-                coordinator.$installedCohereVariants
-                    .removeDuplicates()
-                    .dropFirst()
-                    .sink { [weak controller] _ in controller?.refreshInstalledModels() }
-                    .store(in: &cancellables)
+                Task { [weak controller] in
+                    let installed = Observations {
+                        (coordinator.installedParakeetVariants, coordinator.installedCohereVariants)
+                    }
+                    for await _ in installed.dropFirst() { controller?.refreshInstalledModels() }
+                }
             }
         }
 
@@ -542,76 +475,59 @@ final class AfterwordStore: ObservableObject {
 
     #if os(iOS) || os(macOS)
     private func startCloudSync() {
-        if !DemoSeedService.shouldSeedOnLaunch {
-            // Mac: other Macs' pinned-project symbols feed this Mac's dictation (names only).
-            #if os(macOS)
-            let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = { [weak self] change in
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        self?.dictation?.applySyncedProjectSymbols(change)
-                    }
-                }
-            }
-            #else
-            let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = nil
-            #endif
-            do {
-                let sync = try AfterwordCloudSync(
-                    role: device == .iPhone ? .phone : .mac,
-                    repository: repository,
-                    rootURL: rootURL.appendingPathComponent("CloudKit", isDirectory: true),
-                    log: log,
-                    onLibraryChanged: { [weak self] in
-                        DispatchQueue.main.async {
-                            Task { @MainActor [weak self] in
-                                await self?.handleRemoteLibraryChange()
-                            }
-                        }
-                    },
-                    onStatusChanged: { [weak self] status in
-                        DispatchQueue.main.async {
-                            MainActor.assumeIsolated {
-                                self?.syncStatus = status
-                            }
-                        }
-                    },
-                    onRecordingsRemoved: { [weak self] recordingIDs in
-                        DispatchQueue.main.async {
-                            Task { @MainActor [weak self] in
-                                await self?.handleRemoteRemoval(of: recordingIDs)
-                            }
-                        }
-                    },
-                    onDictationLedgerChanged: { [weak self] in
-                        DispatchQueue.main.async {
-                            Task { @MainActor [weak self] in
-                                await self?.syncDictation(applyingLedger: true)
-                            }
-                        }
-                    },
-                    onProjectSymbolsChanged: projectSymbolsChanged
-                )
-                cloudSync = sync
-                // Start CKSyncEngine eagerly so silent push/background wakes process even before UI opens.
-                // Words the keyboard added while the app wasn't running are recorded first, before any
-                // remote change is fetched; `startIfNeeded` queues them for upload.
-                Task { [weak self] in
-                    await self?.exchangeDictation(applyingLedger: true, atLaunch: true)
-                    await sync.startIfNeeded()
-                }
-                #if os(macOS)
-                let watcher = ImportLibraryChangeWatcher(libraryRoot: rootURL) { [weak self] in
-                    Task { @MainActor [weak self] in await self?.handleExternalImportChange() }
-                }
-                watcher.start()
-                importChangeWatcher = watcher
-                #endif
-            } catch {
-                log.error("Failed initializing AfterwordCloudSync: \(error)")
-                syncStatus = .error(error.localizedDescription)
-            }
-        } else {
+        guard !Self.isDemoMode else {
             syncStatus = .synced(Date())
+            return
+        }
+        // Sync calls back from CloudKit's delegate. What it says is applied in order on the main queue. What starts
+        // work is a detached task: a plain `Task` would carry CloudKit's private task-local marker into whatever
+        // syncs next, which CKSyncEngine then refuses (CBT-50).
+        #if os(macOS)
+        // Other Macs' pinned-project symbols feed this Mac's dictation (names only).
+        let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = { [weak self] change in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.dictation?.applySyncedProjectSymbols(change) } }
+        }
+        #else
+        let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = nil
+        #endif
+        do {
+            let sync = try AfterwordCloudSync(
+                role: device == .iPhone ? .phone : .mac,
+                repository: repository,
+                rootURL: rootURL.appendingPathComponent("CloudKit", isDirectory: true),
+                log: log,
+                onLibraryChanged: { [weak self] in
+                    Task.detached { [weak self] in await self?.handleRemoteLibraryChange() }
+                },
+                onStatusChanged: { [weak self] status in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.syncStatus = status } }
+                },
+                onRecordingsRemoved: { [weak self] recordingIDs in
+                    Task.detached { [weak self] in await self?.handleRemoteRemoval(of: recordingIDs) }
+                },
+                onDictationLedgerChanged: { [weak self] in
+                    Task.detached { [weak self] in await self?.syncDictation(applyingLedger: true) }
+                },
+                onProjectSymbolsChanged: projectSymbolsChanged
+            )
+            cloudSync = sync
+            // Start CKSyncEngine eagerly so silent push/background wakes process even before UI opens.
+            // Words the keyboard added while the app wasn't running are recorded first, before any
+            // remote change is fetched; `startIfNeeded` queues them for upload.
+            Task { [weak self] in
+                await self?.exchangeDictation(applyingLedger: true, atLaunch: true)
+                await sync.startIfNeeded()
+            }
+            #if os(macOS)
+            let watcher = ImportLibraryChangeWatcher(libraryRoot: rootURL) { [weak self] in
+                Task { @MainActor [weak self] in await self?.handleExternalImportChange() }
+            }
+            watcher.start()
+            importChangeWatcher = watcher
+            #endif
+        } catch {
+            log.error("Failed initializing AfterwordCloudSync: \(error)")
+            syncStatus = .error(error.localizedDescription)
         }
     }
     #endif
@@ -688,26 +604,20 @@ final class AfterwordStore: ObservableObject {
         }
 
         #if os(watchOS)
-        if ProcessInfo.processInfo.arguments.contains("--seed-demo") {
-            await watchTransfer?.seedDemoOutboxIfEmpty()
-        } else {
-            await watchTransfer?.loadOutboxSnapshot()
-        }
+        if Self.isDemoMode { await watchTransfer?.seedDemoOutboxIfEmpty() }
         await watchTransfer?.resume()
         #else
-        if DemoSeedService.shouldSeedOnLaunch {
+        if Self.isDemoMode {
             await DemoSeedService.seedIfEmpty(repository: repository, device: device, log: log)
         }
         await refreshLibrary()
         await transcription?.startup()
-        if !DemoSeedService.shouldSeedOnLaunch {
-            let syncedLive = await syncNow()
-            lastLaunchSyncAt = Date()
+        let syncedLive = await sync()
+        lastLaunchSyncAt = Date()
+        if syncedLive {
             #if os(macOS)
             // Only auto-purge 30-day expired Trash AFTER a fresh CloudKit fetch AND only on the designated hub Mac.
-            if syncedLive && settings.autoTranscribeOnThisMac {
-                await purgeExpiredTrashIfNeeded()
-            }
+            await purgeExpiredTrashIfNeeded()
             #endif
         }
         #if os(macOS)
@@ -749,14 +659,11 @@ final class AfterwordStore: ObservableObject {
         await exchangeDictation(applyingLedger: true)
         #endif
         let syncedRecently = lastLaunchSyncAt.map { Date().timeIntervalSince($0) < 15 } ?? false
-        if !DemoSeedService.shouldSeedOnLaunch && !syncedRecently {
-            let syncedLive = await syncNow()
+        if !syncedRecently {
             #if os(macOS)
-            if syncedLive {
-                await purgeExpiredTrashIfDue(requireFreshSync: false)
-            }
+            if await sync() { await purgeExpiredTrashIfDue(requireFreshSync: false) }
             #else
-            _ = syncedLive
+            await sync()
             await enforcePhoneAudioCacheLimit()
             await refreshLibrary()
             #endif
@@ -930,6 +837,7 @@ final class AfterwordStore: ObservableObject {
         #if os(iOS)
         // A real recording always wins the microphone over keyboard dictation.
         dictationSession?.yieldToRecording()
+        capture.prefersHighQualityBluetoothRecording = settings.highQualityBluetoothRecording
         #endif
         #if os(macOS)
         if settings.liveTranscriptionWhileRecording, let liveTranscriber = liveRecordingTranscriber {
@@ -973,39 +881,33 @@ final class AfterwordStore: ObservableObject {
         capture.cleanupDraftDirectory(clip.draftDirectoryURL)
         #else
         _ = try await repository.saveRecording(manifest: clip.manifest, audioSourceURL: clip.audioURL)
-        if !DemoSeedService.shouldSeedOnLaunch {
-            // Persist upload intent BEFORE deleting the draft directory so a crash never strands audio.
-            await cloudSync?.recordLocalUploadIntent(id: clip.manifest.id)
-        }
+        // Persist upload intent BEFORE deleting the draft directory so a crash never strands audio.
+        await cloudSync?.recordLocalUploadIntent(id: clip.manifest.id)
         capture.cleanupDraftDirectory(clip.draftDirectoryURL)
         #if os(macOS)
-        capture.livePCMObserver = nil
-        if let liveTranscriber = liveRecordingTranscriber, liveTranscriber.isActive,
-           let liveTranscript = await liveTranscriber.finishAndBuildTranscript(recordingID: clip.manifest.id) {
-            do {
-                try await repository.saveTranscript(liveTranscript, rejectLowerQualityModel: false)
-                if !DemoSeedService.shouldSeedOnLaunch {
-                    await cloudSync?.markTranscriptCreated(recordingID: clip.manifest.id, engineID: liveTranscript.engine)
+        // A draft recovered at launch must not take the words of a recording already under way.
+        if clip.manifest.endReason != .recovered {
+            capture.livePCMObserver = nil
+            if let transcript = await liveRecordingTranscriber?.finishAndBuildTranscript(recordingID: clip.manifest.id) {
+                do {
+                    try await repository.saveTranscript(transcript, rejectLowerQualityModel: false)
+                    await cloudSync?.recordTranscriptCreated(recordingID: clip.manifest.id, engineID: transcript.engine)
+                } catch {
+                    log.warning("Could not save live recording transcript: \(error.localizedDescription)")
                 }
-            } catch {
-                log.warning("Could not save live recording transcript: \(error.localizedDescription)")
             }
         }
         #endif
-        await refreshLibrary()
-        #if os(macOS)
-        transcription?.scheduleDrain()
-        #endif
-        syncNewRecordingInBackground(clip.manifest.id)
+        await showNewRecording()
         #endif
     }
 
     #if !os(watchOS)
-    /// Uploads a newly committed recording without making the caller wait (iOS: under a background-task lease,
-    /// then applies the audio cache limit now that the upload may be confirmed).
-    private func syncNewRecordingInBackground(_ id: UUID) {
-        guard !DemoSeedService.shouldSeedOnLaunch else { return }
+    /// Shows a recording just saved and queued for iCloud, and gets it uploaded and transcribed in the background.
+    private func showNewRecording() async {
+        await refreshLibrary()
         #if os(macOS)
+        transcription?.scheduleDrain()
         guard ownsLibrary else {
             // The copy that owns the library uploads and transcribes it, found by the same scan as an import. If that
             // copy quits first, the next owner's launch scan finds it: anything iCloud never confirmed is uploaded.
@@ -1013,16 +915,20 @@ final class AfterwordStore: ObservableObject {
             return
         }
         #endif
-        Task { @MainActor [weak self] in
-            guard let self else { return }
+        syncInBackground()
+    }
+
+    /// Sends what is queued for iCloud without making the caller wait (iOS: with time to finish it off screen, then
+    /// applies the audio cache limit, now that an upload may be confirmed).
+    private func syncInBackground() {
+        guard let cloudSync else { return }
+        Task {
             #if os(iOS)
-            await self.syncWithiOSBackgroundLease {
-                await self.cloudSync?.markLocalRecordingCreated(id: id)
-            }
-            await self.enforcePhoneAudioCacheLimit()
-            await self.refreshLibrary()
+            _ = await UIApplication.shared.withBackgroundTask("Afterword CloudKit Upload") { await cloudSync.syncNow() }
+            await enforcePhoneAudioCacheLimit()
+            await refreshLibrary()
             #else
-            await self.cloudSync?.markLocalRecordingCreated(id: id)
+            await cloudSync.syncNow()
             #endif
         }
     }
@@ -1115,12 +1021,15 @@ final class AfterwordStore: ObservableObject {
     // MARK: - Library & Search (Mac / iPhone)
 
     #if !os(watchOS)
+    // Both read the list even when the result is kept, so a view showing it hears about the next change.
     var filteredLiveRecordings: [StoredRecording] {
-        liveSearchResult.items(for: searchQuery) { filter(liveRecordings, query: searchQuery) }
+        let all = liveRecordings
+        return liveSearchResult.items(for: searchQuery) { filter(all, query: searchQuery) }
     }
 
     var filteredTrashedRecordings: [StoredRecording] {
-        trashedSearchResult.items(for: searchQuery) { filter(trashedRecordings, query: searchQuery) }
+        let all = trashedRecordings
+        return trashedSearchResult.items(for: searchQuery) { filter(all, query: searchQuery) }
     }
 
     /// Structured search (`source:jpr tag:meetings is:testing`, see `LibrarySearch`) plus free text over titles,
@@ -1129,6 +1038,7 @@ final class AfterwordStore: ObservableObject {
         let search = LibrarySearch.parse(query)
         let needle = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty || search.hasStructuredTerms else { return items }
+        let folded = SearchText(needle)
         return items.filter { recording in
             guard search.matchesMetadata(recording.manifest) else { return false }
             guard !needle.isEmpty else { return true }
@@ -1139,7 +1049,7 @@ final class AfterwordStore: ObservableObject {
                 || LibraryOriginDescription.line(for: recording.manifest).localizedCaseInsensitiveContains(needle) {
                 return true
             }
-            return recording.transcriptsByEngine.values.contains { $0.matches(searchQuery: needle) }
+            return recording.transcriptsContain(folded)
         }
     }
 
@@ -1159,61 +1069,70 @@ final class AfterwordStore: ObservableObject {
         LibraryCounts(manifests: liveRecordings.map(\.manifest))
     }
 
+    /// Makes one change to each recording, then refreshes the library and uploads them all in one pass.
+    private func edit(_ ids: some Collection<UUID>, orSay failure: String, _ change: (UUID) async throws -> Void) async {
+        guard requireLibrary() else { return }
+        var changed: [UUID] = []
+        for id in ids {
+            do {
+                try await change(id)
+                changed.append(id)
+            } catch {
+                bannerMessage = "\(failure): \(error.localizedDescription)"
+            }
+        }
+        await refreshLibrary()
+        await cloudSync?.markManifestsUpdated(ids: changed)
+    }
+
     /// Adds and removes tags on each recording (one last-writer-wins tag set per recording, synced via `Library`).
     func updateTags(ids: Set<UUID>, adding: [String], removing: [String] = []) async {
         let add = RecordingTags.normalized(adding)
         let remove = Set(RecordingTags.normalized(removing))
-        guard !add.isEmpty || !remove.isEmpty, requireLibrary() else { return }
-        var changed: [UUID] = []
-        for id in ids {
-            guard let current = (liveRecordings + trashedRecordings).first(where: { $0.id == id })?.manifest else { continue }
-            let next = RecordingTags.normalized((current.tags ?? []) + add).filter { !remove.contains($0) }
-            guard next != (current.tags ?? []) else { continue }
-            do {
-                _ = try await repository.updateTags(id: id, tags: next, modifiedAt: Date())
-                changed.append(id)
-            } catch {
-                bannerMessage = "Could not update tags: \(error.localizedDescription)"
-            }
+        var tags: [UUID: [String]] = [:]
+        for recording in liveRecordings + trashedRecordings where ids.contains(recording.id) {
+            let current = recording.manifest.tags ?? []
+            let next = RecordingTags.normalized(current + add).filter { !remove.contains($0) }
+            if next != current { tags[recording.id] = next }
         }
-        await refreshLibrary()
-        if !DemoSeedService.shouldSeedOnLaunch {
-            for id in changed { await cloudSync?.markManifestUpdated(id: id) }
+        await edit(tags.keys, orSay: "Could not update tags") {
+            try await repository.updateTags(id: $0, tags: tags[$0] ?? [])
         }
     }
 
     /// Marks or unmarks recordings "Use for testing" (imports start unmarked).
     func setTesting(ids: Set<UUID>, marked: Bool) async {
-        guard requireLibrary() else { return }
-        var changed: [UUID] = []
-        for id in ids {
-            guard let current = (liveRecordings + trashedRecordings).first(where: { $0.id == id })?.manifest,
-                  current.isMarkedForTesting != marked else { continue }
-            do {
-                _ = try await repository.updateTesting(id: id, marked: marked, modifiedAt: Date())
-                changed.append(id)
-            } catch {
-                bannerMessage = "Could not update “Use for testing”: \(error.localizedDescription)"
-            }
+        let changing = (liveRecordings + trashedRecordings).filter {
+            ids.contains($0.id) && $0.manifest.isMarkedForTesting != marked
         }
-        await refreshLibrary()
-        if !DemoSeedService.shouldSeedOnLaunch {
-            for id in changed { await cloudSync?.markManifestUpdated(id: id) }
+        await edit(changing.map(\.id), orSay: "Could not update “Use for testing”") {
+            try await repository.updateTesting(id: $0, marked: marked)
         }
     }
 
+    /// Shows the library as it is on disk now. One refresh runs at a time, so an older list never replaces a newer
+    /// one: a call made during a refresh waits for the next, which every other call until then shares.
     func refreshLibrary() async {
+        if let nextLibraryRefresh { return await nextLibraryRefresh.value }
+        let task = Task { [running = libraryRefresh] in
+            await running?.value
+            (libraryRefresh, nextLibraryRefresh) = (nextLibraryRefresh, nil)
+            await loadLibrary()
+        }
+        nextLibraryRefresh = task
+        await task.value
+    }
+
+    private func loadLibrary() async {
         do {
             let all = try await repository.listRecordings(includeTrashed: true, includeTombstones: false)
             let purging = (await cloudSync?.pendingPurgeIDs() ?? []).union(locallyDeletingIDs)
-            let visible = all.filter { !purging.contains($0.id) }
-            liveRecordings = visible.filter { $0.manifest.isLive }
-            trashedRecordings = visible.filter { $0.manifest.isTrashed }
-            #if os(iOS)
-            cachedAudioBytes = await audioCache.cachedAudioBytes(in: all)
-            #else
-            cachedAudioBytes = all.reduce(Int64(0)) { $0 + ($1.hasLocalAudio ? $1.manifest.audioByteCount : 0) }
-            #endif
+            let live = all.filter { $0.manifest.isLive && !purging.contains($0.id) }
+            let trashed = all.filter { $0.manifest.isTrashed && !purging.contains($0.id) }
+            // Setting an unchanged list would still drop the search result.
+            if live != liveRecordings { liveRecordings = live }
+            if trashed != trashedRecordings { trashedRecordings = trashed }
+            cachedAudioBytes = all.reduce(0) { $0 + ($1.hasLocalAudio ? $1.manifest.audioByteCount : 0) }
         } catch {
             log.error("Failed loading library: \(error)")
         }
@@ -1226,9 +1145,15 @@ final class AfterwordStore: ObservableObject {
         await refreshLibrary()
     }
 
+    /// A Sync Now button.
+    func syncNow() async {
+        await sync(userInitiated: true)
+    }
+
+    /// Returns whether iCloud was reached.
     @discardableResult
-    func syncNow() async -> Bool {
-        let succeeded = await cloudSync?.syncNow() ?? false
+    private func sync(userInitiated: Bool = false) async -> Bool {
+        let succeeded = await cloudSync?.syncNow(userInitiated: userInitiated) ?? false
         await refreshLibrary()
         return succeeded
     }
@@ -1237,7 +1162,7 @@ final class AfterwordStore: ObservableObject {
         if transcription?.activeAttempt?.key.recordingId == recording.id {
             return .transcribing
         }
-        if let failure = transcription?.failure(for: recording.id), recording.transcriptsByEngine.isEmpty {
+        if let failure = failure(for: recording) {
             return failure.kind == .missingLanguageModel ? .missingLanguageModel : .transcriptionFailed
         }
         if downloadingAudioIDs.contains(recording.id) {
@@ -1247,6 +1172,21 @@ final class AfterwordStore: ObservableObject {
             return .transcriptReady
         }
         return .waitingForMac
+    }
+
+    /// Why a recording has no transcript. A failure no longer matters once any engine made one.
+    private func failure(for recording: StoredRecording) -> TranscriptionFailureRecord? {
+        recording.transcriptsByEngine.isEmpty ? transcription?.failure(for: recording.id) : nil
+    }
+
+    /// How many recordings failed to transcribe and still have no transcript.
+    var failedRecordingCount: Int {
+        liveRecordings.count { failure(for: $0) != nil }
+    }
+
+    /// Whether this Mac transcribes a recording by itself (bulk imports only with the opt-in backfill).
+    func isTranscribedAutomatically(_ recording: StoredRecording) -> Bool {
+        settings.autoTranscribeOnThisMac && (!recording.manifest.isBulkImport || settings.importBackfillEnabled)
     }
 
     // MARK: - Playback & On-Demand Audio
@@ -1371,6 +1311,13 @@ final class AfterwordStore: ObservableObject {
     }
 
     #if os(iOS)
+    func setAudioCacheLimit(megabytes: Int) async {
+        settings.iPhoneAudioCacheLimitMB = megabytes
+        await audioCache.updateMaxCacheBytes(settings.iPhoneAudioCacheLimitBytes)
+        await enforcePhoneAudioCacheLimit()
+        await refreshLibrary()
+    }
+
     func clearEvictableAudioCache() async {
         await enforcePhoneAudioCacheLimit(targetBytes: 0)
         await refreshLibrary()
@@ -1435,109 +1382,59 @@ final class AfterwordStore: ObservableObject {
             log.info("Evicted cached audio for \(id)")
         }
     }
-
-    private func syncWithiOSBackgroundLease(_ work: @escaping @MainActor () async -> Void) async {
-        let app = UIApplication.shared
-        var taskID = UIBackgroundTaskIdentifier.invalid
-        taskID = app.beginBackgroundTask(withName: "Afterword CloudKit Upload") {
-            if taskID != .invalid {
-                app.endBackgroundTask(taskID)
-                taskID = .invalid
-            }
-        }
-        defer {
-            if taskID != .invalid {
-                app.endBackgroundTask(taskID)
-            }
-        }
-        await work()
-    }
     #endif
 
     // MARK: - Edit, Trash, Restore, Purge
 
     func renameRecording(id: UUID, title: String) async {
-        guard requireLibrary() else { return }
         let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        do {
-            _ = try await repository.updateTitle(id: id, title: cleaned.isEmpty ? nil : cleaned, modifiedAt: Date())
-            await refreshLibrary()
-            if !DemoSeedService.shouldSeedOnLaunch {
-                await cloudSync?.markManifestUpdated(id: id)
-            }
-        } catch {
-            bannerMessage = "Could not rename recording: \(error.localizedDescription)"
+        await edit([id], orSay: "Could not rename recording") {
+            try await repository.updateTitle(id: $0, title: cleaned.isEmpty ? nil : cleaned)
         }
     }
 
-    func trashRecording(id: UUID) async {
-        guard requireLibrary() else { return }
-        playback.stopIfPlaying(recordingID: id)
-        do {
+    func trashRecordings(ids: Set<UUID>) async {
+        await edit(ids, orSay: "Could not move recording to Trash") { id in
+            playback.stopIfPlaying(recordingID: id)
             // Persist Trash state BEFORE cancelling the transcription queue so the drain loop can never pick it up again.
-            _ = try await repository.trashRecording(id: id)
+            try await repository.trashRecording(id: id)
             await transcription?.handleRecordingRemoved(recordingID: id)
-            await refreshLibrary()
-            if !DemoSeedService.shouldSeedOnLaunch {
-                await cloudSync?.markManifestUpdated(id: id)
-            }
-        } catch {
-            bannerMessage = "Could not move recording to Trash: \(error.localizedDescription)"
         }
     }
 
-    func restoreRecording(id: UUID) async {
-        guard requireLibrary() else { return }
-        do {
-            _ = try await repository.restoreRecording(id: id)
-            await refreshLibrary()
+    func restoreRecordings(ids: Set<UUID>) async {
+        await edit(ids, orSay: "Could not restore recording") { id in
+            try await repository.restoreRecording(id: id)
             #if os(macOS)
             transcription?.scheduleDrain()
             #endif
-            if !DemoSeedService.shouldSeedOnLaunch {
-                await cloudSync?.markManifestUpdated(id: id)
-            }
-        } catch {
-            bannerMessage = "Could not restore recording: \(error.localizedDescription)"
         }
     }
 
-    func deletePermanently(id: UUID, isAutoExpiry: Bool = false) async {
+    func deletePermanently(ids: Set<UUID>) async {
         guard requireLibrary() else { return }
-        guard let cloudSync, !DemoSeedService.shouldSeedOnLaunch else {
+        for id in ids {
             playback.stopIfPlaying(recordingID: id)
-            _ = try? await repository.purgeToTombstone(id: id)
+            // Trashed first, so it is gone from the library whatever happens to the rest.
+            _ = try? await repository.trashRecording(id: id)
             await transcription?.handleRecordingRemoved(recordingID: id)
-            await refreshLibrary()
-            return
         }
-
-        if isAutoExpiry {
-            // Auto-expiry re-checks that the recording is still an expired Trash item (it may have been restored
-            // on another device); only cancel playback and queue work once the purge is actually accepted.
-            guard await cloudSync.requestPermanentPurge(recordingID: id, isAutoExpiry: true) else {
-                await refreshLibrary()
-                return
-            }
-            playback.stopIfPlaying(recordingID: id)
-            await transcription?.handleRecordingRemoved(recordingID: id)
-            await refreshLibrary()
-            return
+        guard let cloudSync else {
+            for id in ids { _ = try? await repository.purgeToTombstone(id: id) }
+            return await refreshLibrary()
         }
-
-        playback.stopIfPlaying(recordingID: id)
-        // Explicit Delete Now: ensure locally trashed first, then hide it right away instead of waiting for
-        // the CloudKit round trip.
-        _ = try? await repository.trashRecording(id: id)
-        await transcription?.handleRecordingRemoved(recordingID: id)
-        locallyDeletingIDs.insert(id)
+        // Hidden right away instead of waiting for the CloudKit round trip.
+        locallyDeletingIDs.formUnion(ids)
         await refreshLibrary()
 
-        if syncStatus == .noAccount {
-            // Without an iCloud account the server step can't happen now. Persist the cloud deletion intent
-            // FIRST, then purge locally (the local tombstone keeps the UUID fenced); the server tombstone and
-            // child deletes follow whenever sync resumes.
-            if await cloudSync.requestPermanentPurge(recordingID: id, isAutoExpiry: false, syncImmediately: false) {
+        // Without an iCloud account, or while sync is paused, the server step can't happen now. Persist the cloud
+        // deletion intent FIRST, then purge locally (the local tombstone keeps the UUID fenced); the server tombstone
+        // and child deletes follow whenever sync resumes.
+        let isOffline = [.noAccount, .accountChanged, .pausedAfterUserPurge].contains(syncStatus)
+        for id in ids {
+            let isRecorded = await cloudSync.requestPermanentPurge(recordingID: id, syncImmediately: false)
+            guard isOffline else { continue }
+            if isRecorded {
                 _ = try? await repository.purgeToTombstone(id: id)
             } else {
                 // Without a durable cloud deletion intent, a local-only purge could leave the server copy live
@@ -1546,10 +1443,10 @@ final class AfterwordStore: ObservableObject {
             }
         }
         // Ordered purge: confirms `deletedAt` on server BEFORE deleting AudioFile/Transcripts and local files.
-        Task { @MainActor [weak self] in
-            await cloudSync.requestPermanentPurge(recordingID: id, isAutoExpiry: false)
-            self?.locallyDeletingIDs.remove(id)
-            await self?.refreshLibrary()
+        Task {
+            await cloudSync.syncNow()
+            locallyDeletingIDs.subtract(ids)
+            await refreshLibrary()
         }
     }
 
@@ -1598,14 +1495,8 @@ final class AfterwordStore: ObservableObject {
         defer { try? FileManager.default.removeItem(at: prepared.tempDirectoryURL) }
 
         _ = try await repository.saveRecording(manifest: prepared.manifest, audioSourceURL: prepared.audioURL)
-        if !DemoSeedService.shouldSeedOnLaunch {
-            await cloudSync?.recordLocalUploadIntent(id: prepared.manifest.id)
-        }
-        await refreshLibrary()
-        #if os(macOS)
-        transcription?.scheduleDrain()
-        #endif
-        syncNewRecordingInBackground(prepared.manifest.id)
+        await cloudSync?.recordLocalUploadIntent(id: prepared.manifest.id)
+        await showNewRecording()
         log.info("Imported audio file '\(sourceURL.lastPathComponent)' as \(prepared.manifest.id)")
         return prepared.manifest.id
     }
@@ -1683,10 +1574,9 @@ final class AfterwordStore: ObservableObject {
             // `renamingSpeaker` bumps `completedAt` monotonically so CloudKit's newest-wins merge keeps the rename.
             let updated = transcript.renamingSpeaker(rawSpeaker, to: newName)
             try await repository.saveTranscript(updated, allowTrashed: recording.manifest.isTrashed)
+            await cloudSync?.recordTranscriptCreated(recordingID: recordingID, engineID: updated.engine)
             await refreshLibrary()
-            if !DemoSeedService.shouldSeedOnLaunch {
-                await cloudSync?.markTranscriptCreated(recordingID: recordingID, engineID: updated.engine)
-            }
+            syncInBackground()
         } catch {
             bannerMessage = "Could not rename speaker: \(error.localizedDescription)"
             log.error("Speaker rename failed for \(recordingID): \(error)")
@@ -1699,7 +1589,7 @@ final class AfterwordStore: ObservableObject {
     /// Transient failures (disk full, I/O) keep the item for the next launch/activation.
     func ingestSharedInboxIfNeeded() async {
         // The shared inbox lives in the production App Group; demo runs must never import (and remove) it.
-        guard !DemoSeedService.shouldSeedOnLaunch else { return }
+        guard !Self.isDemoMode else { return }
         guard !isIngestingSharedInbox else {
             // Items shared while a pass runs are picked up by one more pass instead of waiting for next launch.
             needsAnotherSharedInboxPass = true
@@ -1754,6 +1644,7 @@ final class AfterwordStore: ObservableObject {
             case .home:
                 break
             case .startSession, .startRecording:
+                keyboardHandoffRequested = true
                 dictationSession?.handle(request)
             }
         } else {
@@ -1775,23 +1666,28 @@ final class AfterwordStore: ObservableObject {
         isPurgingExpiredTrash = true
         defer { isPurgingExpiredTrash = false }
         defaults.set(Date(), forKey: Self.lastTrashPurgeKey)
-        guard let expired = try? await repository.expiredTrashedRecordings() else { return }
+        guard let cloudSync, let expired = try? await repository.expiredTrashedRecordings() else { return }
         for item in expired {
             log.info("Auto-purging 30-day expired recording \(item.id)")
-            await deletePermanently(id: item.id, isAutoExpiry: true)
+            // Re-checks that it is still an expired Trash item (it may have been restored on another device); only
+            // cancel playback and queue work once the purge is actually accepted.
+            guard await cloudSync.requestPermanentPurge(recordingID: item.id, isAutoExpiry: true) else { continue }
+            playback.stopIfPlaying(recordingID: item.id)
+            await transcription?.handleRecordingRemoved(recordingID: item.id)
         }
+        await refreshLibrary()
     }
 
     /// Hub-only, at most once per 24 h, and only right after a live CloudKit fetch so a restore made on
     /// another device is seen before auto-expiry runs.
     private func purgeExpiredTrashIfDue(requireFreshSync: Bool) async {
-        guard settings.autoTranscribeOnThisMac, !DemoSeedService.shouldSeedOnLaunch, !isPurgingExpiredTrash else { return }
+        guard settings.autoTranscribeOnThisMac, !isPurgingExpiredTrash else { return }
         if let last = defaults.object(forKey: Self.lastTrashPurgeKey) as? Date,
            Date().timeIntervalSince(last) < 24 * 3_600 {
             return
         }
         if requireFreshSync {
-            guard await syncNow() else { return }
+            guard await sync() else { return }
         }
         await purgeExpiredTrashIfNeeded()
     }
@@ -1817,37 +1713,12 @@ final class AfterwordStore: ObservableObject {
 #if !os(watchOS)
 /// Whether the current network is one to download large models on.
 private enum NetworkConditions {
-    /// Satisfied, not expensive (cellular or a personal hotspot), and not constrained (Low Data
-    /// Mode). Answers within two seconds; an unknown path counts as metered.
+    /// Satisfied, not expensive (cellular or a personal hotspot), and not constrained (Low Data Mode).
     static func isUnmetered() async -> Bool {
-        await withCheckedContinuation { continuation in
-            let monitor = NWPathMonitor()
-            let queue = DispatchQueue(label: "afterword.network-conditions")
-            let once = OnceFlag()
-            monitor.pathUpdateHandler = { path in
-                guard once.claim() else { return }
-                monitor.cancel()
-                continuation.resume(returning: path.status == .satisfied && !path.isExpensive && !path.isConstrained)
-            }
-            monitor.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + 2) {
-                guard once.claim() else { return }
-                monitor.cancel()
-                continuation.resume(returning: false)
-            }
+        for await path in NWPathMonitor() {
+            return path.status == .satisfied && !path.isExpensive && !path.isConstrained
         }
-    }
-
-    private final class OnceFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var claimed = false
-
-        func claim() -> Bool {
-            lock.withLock {
-                defer { claimed = true }
-                return !claimed
-            }
-        }
+        return false
     }
 }
 #endif

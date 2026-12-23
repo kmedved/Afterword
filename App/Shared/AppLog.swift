@@ -8,7 +8,8 @@ struct AppLog: Sendable {
     let rootURL: URL
     let logFileURL: URL
     private let maxBytes: Int
-    private let lock = OSAllocatedUnfairLock()
+    /// The log file, kept open: opening it for every line cost twenty times the write.
+    private let file = OSAllocatedUnfairLock(initialState: (descriptor: Int32(-1), inode: ino_t(0)))
     private let logger: Logger
 
     init(
@@ -61,29 +62,27 @@ struct AppLog: Sendable {
     }
 
     private func appendLine(_ level: String, _ message: String) {
-        lock.withLock {
-            let fm = FileManager.default
-            let line = Data("\(Date().ISO8601Format()) [\(level)] \(message)\n".utf8)
-            do {
-                try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
-                if fm.fileExists(atPath: logFileURL.path),
-                   let size = (try? logFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-                   size > maxBytes {
-                    let backupURL = logFileURL.deletingPathExtension().appendingPathExtension("prev.log")
-                    try? fm.removeItem(at: backupURL)
-                    try? fm.moveItem(at: logFileURL, to: backupURL)
-                }
-                if !fm.fileExists(atPath: logFileURL.path) {
-                    try line.write(to: logFileURL, options: .atomic)
-                    return
-                }
-                let handle = try FileHandle(forWritingTo: logFileURL)
-                defer { try? handle.close() }
-                try handle.seekToEnd()
-                try handle.write(contentsOf: line)
-            } catch {
-                logger.error("Failed writing file log: \(error.localizedDescription, privacy: .public)")
+        let line = Data("\(Date().ISO8601Format()) [\(level)] \(message)\n".utf8)
+        let path = logFileURL.path
+        let written = file.withLock { file -> Int in
+            var info = stat()
+            var exists = stat(path, &info) == 0
+            if exists, info.st_size > maxBytes {
+                rename(path, logFileURL.deletingPathExtension().appendingPathExtension("prev.log").path)
+                exists = false
             }
+            // Also when another copy of the app started a new file, or someone deleted this one.
+            if file.descriptor < 0 || !exists || info.st_ino != file.inode {
+                if file.descriptor >= 0 { close(file.descriptor) }
+                try? FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+                file.descriptor = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644)
+                guard fstat(file.descriptor, &info) == 0 else { return -1 }
+                file.inode = info.st_ino
+            }
+            return line.withUnsafeBytes { write(file.descriptor, $0.baseAddress, $0.count) }
+        }
+        if written != line.count {
+            logger.error("Failed writing file log: \(String(cString: strerror(errno)), privacy: .public)")
         }
     }
 }

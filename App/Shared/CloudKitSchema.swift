@@ -272,18 +272,26 @@ enum CloudKitSchema {
 
     // MARK: - Gzip
 
+    private static func checksum(_ data: Data) -> UInt32 {
+        UInt32(data.withUnsafeBytes { crc32(0, $0.bindMemory(to: UInt8.self).baseAddress, UInt32($0.count)) })
+    }
+
     static func gzip(_ data: Data) throws -> Data {
-        let checksum = data.withUnsafeBytes { crc32(0, $0.bindMemory(to: UInt8.self).baseAddress, UInt32($0.count)) }
         var out = Data([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0x13])
         out += try (data as NSData).compressed(using: .zlib)
-        for value in [UInt32(checksum), UInt32(data.count)] { withUnsafeBytes(of: value.littleEndian) { out += Data($0) } }
+        for value in [checksum(data), UInt32(data.count)] { withUnsafeBytes(of: value.littleEndian) { out += Data($0) } }
         return out
     }
 
-    /// Reads what `gzip` writes, here and in older builds: a plain 10-byte header, raw deflate, an 8-byte trailer.
+    /// Reads what `gzip` writes, here and in older builds: a plain 10-byte header, raw deflate, an 8-byte trailer. A
+    /// damaged file is malformed (its record is dropped), never a passing disk error (which would be retried forever).
     static func gunzip(_ data: Data) throws -> Data {
-        guard data.count > 18, data.starts(with: [0x1f, 0x8b, 8, 0]) else { throw SchemaError.gzipFailure }
-        return try (data.dropFirst(10).dropLast(8) as NSData).decompressed(using: .zlib) as Data
+        guard data.count > 18, data.starts(with: [0x1f, 0x8b, 8, 0]),
+              let raw = try? (data.dropFirst(10).dropLast(8) as NSData).decompressed(using: .zlib) as Data,
+              withUnsafeBytes(of: checksum(raw).littleEndian, { data.suffix(8).prefix(4).elementsEqual($0) }) else {
+            throw SchemaError.gzipFailure
+        }
+        return raw
     }
 }
 #endif

@@ -12,7 +12,7 @@ struct MacDictationSettingsView: View {
     @ObservedObject private var fastLocal = MacCleanupTaggerService.shared
     var transcription: TranscriptionCoordinator? = nil
     /// For the "Show all models" switch shared with Transcription settings.
-    @ObservedObject var settings: AfterwordSettings
+    @Bindable var settings: AfterwordSettings
 
     @State private var newTerm = ""
     @State private var newReplacementFrom = ""

@@ -131,7 +131,7 @@ Mac sidebar: **LIBRARY** (All Recordings, ⚗ Use for testing) / **SOURCES** (Af
 Record, Other files — automatic from origin) / **TAGS** (+) / Trash. The list is grouped by month of recording date
 (newest first) with an origin line ("Voice Memos, via MacWhisper · Apple Watch", "Just Press Record · also in
 MacWhisper"). Multi-select → **Tag…** (⇧⌘T) and **Use for testing**. Search understands `source:jpr`,
-`source:macwhisper`, `tag:meetings`, `#meetings`, `is:testing`, `device:watch` alongside free text. iPhone: month
+`source:macwhisper`, `tag:meetings`, `tag:"team sync"`, `#meetings`, `is:testing`, `device:watch` alongside free text. iPhone: month
 headers and one filter sheet (Source and Tag chips, Use for testing). CLI: `afterword list|search --source X --tag Y
 --testing`; JSON includes `origin`, `tags`, `testing`.
 

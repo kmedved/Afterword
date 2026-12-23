@@ -10,12 +10,13 @@ import os
 /// an installed Parakeet model (`20.0 s` cap). If none is installed on disk, stays idle with a non-blocking status
 /// notice and lets normal post-recording transcription run.
 @MainActor
-final class MacLiveRecordingTranscriber: ObservableObject {
-    @Published private(set) var isActive = false
-    @Published private(set) var engineLabel: String?
-    @Published private(set) var committedText: String = ""
-    @Published private(set) var partialText: String = ""
-    @Published private(set) var statusNote: String?
+@Observable
+final class MacLiveRecordingTranscriber {
+    private(set) var isActive = false
+    private(set) var engineLabel: String?
+    private(set) var committedText: String = ""
+    private(set) var partialText: String = ""
+    private(set) var statusNote: String?
 
     private let cohereStore: CohereModelStore
     private let parakeetStore: ParakeetModelStore

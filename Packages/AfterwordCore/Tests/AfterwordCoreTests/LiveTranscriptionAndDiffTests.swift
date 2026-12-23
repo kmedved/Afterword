@@ -311,6 +311,17 @@ struct TranscriptDiffTests {
 
     @Test("Handles long transcripts quickly without blowing up")
     func longTranscriptDiff() {
+        // An hour in which every fifth word differs: more edits than one stretch holds.
+        let base = (0..<9_000).map { "word\($0 % 700)" }
+        let other = base.enumerated().map { $0.offset % 5 == 2 ? $0.element + "x" : $0.element }
+        let hour = TranscriptDiff.compare(baseText: base.joined(separator: " "), otherText: other.joined(separator: " "))
+        #expect(hour.changePercentage < 25)
+        func words(without kind: TranscriptDiffSpan.Kind) -> String {
+            hour.spans.filter { $0.kind != kind }.map(\.text).joined(separator: " ")
+        }
+        #expect(words(without: .added) == base.joined(separator: " "))
+        #expect(words(without: .removed) == other.joined(separator: " "))
+
         let wordsA = (0..<2_000).map { "word\($0)" }
         var wordsB = wordsA
         wordsB[500] = "CloudKit"

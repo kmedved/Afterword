@@ -417,18 +417,16 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         return String(format: "%02d:%02d:%02d%@%03d", hours, minutes, seconds, decimalSeparator, ms)
     }
 
-    public func matches(searchQuery: String) -> Bool {
-        let needle = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return true }
-        return segments.contains { segment in
-            if segment.text.localizedCaseInsensitiveContains(needle) {
-                return true
-            }
-            if let raw = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                return raw.localizedCaseInsensitiveContains(needle)
-                    || displaySpeakerName(for: raw).localizedCaseInsensitiveContains(needle)
-            }
-            return false
+    /// The start of `plainText` on one line, at most `limit` characters, without joining the rest of it.
+    public func excerpt(_ limit: Int) -> String {
+        var out = ""
+        for segment in segments {
+            if out.count >= limit { break }
+            let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            if !out.isEmpty { out += " " }
+            out += text.replacingOccurrences(of: "\n", with: " ")
         }
+        return String(out.prefix(limit))
     }
 }

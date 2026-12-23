@@ -52,7 +52,7 @@ flowchart LR
 - **Transport:** `WCSession.transferFile` is the sole v1 Watch transport (the system continues delivery after Watch suspension and requires no internet). Activate `WCSession.default` immediately at app launch (`AppDelegate.application(_:didFinishLaunchingWithOptions:)`) on iOS.
 - **Transfer envelope:** Send versioned manifest JSON `Data` (`{ "v": 1, "manifest": <JSON Data> }`) containing the recording UUID and `audioSHA256`.
 - **Watch outbox state machine:** `savedOnWatch → transferQueued → delivered → confirmedByPhone → reclaimed`.
-  - When `session(_:didFinish:error:)` completes with `error == nil`, transition to `delivered` (do **not** delete local audio yet, and do **not** immediately re-send on relaunch, preventing re-send storms; re-send only on transfer error or if `delivered` stays unconfirmed past a multi-hour backoff window).
+  - When `session(_:didFinish:error:)` completes with `error == nil`, transition to `delivered` (do **not** delete local audio yet, and do **not** immediately re-send on relaunch, preventing re-send storms; re-send only on transfer error (at once, then after 1, 5 and every 30 minutes while it keeps failing) or if `delivered` stays unconfirmed past a multi-hour backoff window).
   - When a matching receipt arrives, **persist `confirmedByPhone` to disk first**, then delete the Watch audio file and transition to `reclaimed`. Finish any pending audio reclaims on launch.
 - **iPhone durable intake & receipts:**
   - Rely on iOS's default file protection (`completeUntilFirstUserAuthentication`) so writes succeed while the phone is locked after first unlock. Do **not** use `.completeUnlessOpen`.

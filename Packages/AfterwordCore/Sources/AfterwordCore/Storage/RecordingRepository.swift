@@ -3,7 +3,9 @@ import Foundation
 public struct StoredRecording: Sendable, Equatable, Identifiable {
     public var manifest: RecordingManifest
     public var audioURL: URL?
-    public var transcriptsByEngine: [String: Transcript] = [:]
+    public fileprivate(set) var transcriptsByEngine: [String: Transcript] = [:]
+    /// The transcripts, ready to search (`FileRecordingRepository` builds it as it reads them).
+    fileprivate(set) var searchText: SearchText?
 
     public var id: UUID { manifest.id }
     public var hasLocalAudio: Bool { audioURL != nil }
@@ -11,6 +13,11 @@ public struct StoredRecording: Sendable, Equatable, Identifiable {
     public func preferredTranscript(preferredEngineID: String? = nil) -> Transcript? {
         preferredEngineID.flatMap { transcriptsByEngine[$0] }
             ?? transcriptsByEngine.values.min { ($1.completedAt, $0.engine) < ($0.completedAt, $1.engine) }
+    }
+
+    /// Whether a transcript's text or a speaker's name (as diarized or as renamed) contains `needle`.
+    public func transcriptsContain(_ needle: SearchText) -> Bool {
+        (searchText ?? SearchText(transcriptsByEngine.values)).contains(needle)
     }
 
     /// Live, has local audio, and either has no transcript from `engineID` yet or (when `preferredModel` is
@@ -375,6 +382,7 @@ public actor FileRecordingRepository {
                 recording.transcriptsByEngine[transcript.engine] = transcript
             }
         }
+        recording.searchText = SearchText(recording.transcriptsByEngine.values)
         let audio = layout.audioURL(for: id, filename: manifest.audioFilename)
         if !manifest.isTombstoned, manifest.hasSafeAudioFilename, manifest.audioByteCount > 0,
            (try? fileByteCount(at: audio)) == manifest.audioByteCount {

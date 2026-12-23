@@ -30,18 +30,19 @@ import UIKit
 /// `afterword://keyboard/start` and `/record` links only open the microphone with the
 /// keyboard's single-use `KeyboardHandoffIntent`, so no other app or web page can start one.
 @MainActor
-final class PhoneDictationSessionService: ObservableObject {
-    @Published private(set) var state: KeyboardDictationState = .offline
-    @Published private(set) var expiresAt: Date?
-    @Published private(set) var lastMessage: String?
+@Observable
+final class PhoneDictationSessionService {
+    private(set) var state: KeyboardDictationState = .offline
+    private(set) var expiresAt: Date?
+    private(set) var lastMessage: String?
     /// Warm-session cleanup follows the keyboard setting by default.
-    @Published var cleanupTier: DictationCleanupTier = PhoneDictationCleanup.tier {
+    var cleanupTier: DictationCleanupTier = PhoneDictationCleanup.tier {
         didSet { PhoneDictationCleanup.tier = cleanupTier }
     }
-    @Published private(set) var configuredCloudProviders = PhoneKeychainStore.configuredProviders()
+    private(set) var configuredCloudProviders = PhoneKeychainStore.configuredProviders()
     var hasAnthropicAPIKey: Bool { configuredCloudProviders.contains(.anthropic) }
     /// How the last warm-session dictation's cleanup went (nil until one ran with a tier on).
-    @Published private(set) var lastCleanupOutcome: DictationCleanupOutcome?
+    private(set) var lastCleanupOutcome: DictationCleanupOutcome?
 
     var isWarm: Bool { engine != nil }
 
