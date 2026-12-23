@@ -45,8 +45,8 @@ class AppBenchTests(unittest.TestCase):
         manifest = self.dir / "manifest.jsonl"
         manifest.write_text("".join(json.dumps({"id": i, "wav": str(p)}) + "\n" for i, p in clips))
         out = self.dir / f"rows-{len(list(self.dir.iterdir()))}.jsonl"
-        cmd = [APP, "-ApplePersistenceIgnoreState", "YES", "--verify-asr-bench", str(manifest), "--bench-engine", engine,
-               "--json-out", str(out), *flags]
+        cmd = [APP, "--seed-demo", "-ApplePersistenceIgnoreState", "YES", "--verify-asr-bench", str(manifest),
+               "--bench-engine", engine, "--json-out", str(out), *flags]
         if MODELS:
             cmd += ["--cohere-models-root", MODELS]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)

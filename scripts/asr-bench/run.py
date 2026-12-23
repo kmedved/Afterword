@@ -131,7 +131,8 @@ def select(suite, limit_clusters=None, clip_ids=None):
 
 
 def app_command(args, engine, manifest, out, bench_path):
-    cmd = [args.app, "-ApplePersistenceIgnoreState", "YES", "--verify-asr-bench", str(manifest),
+    # --seed-demo: the app opens its demo library, never the real one. The bench reads installed models either way.
+    cmd = [args.app, "--seed-demo", "-ApplePersistenceIgnoreState", "YES", "--verify-asr-bench", str(manifest),
            "--bench-engine", engine, "--json-out", str(out)]
     if bench_path != "auto":
         cmd += ["--bench-path", bench_path]

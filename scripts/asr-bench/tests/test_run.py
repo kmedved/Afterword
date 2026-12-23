@@ -9,8 +9,9 @@ from pathlib import Path
 from unittest import mock
 
 import run
-from asrbench import ledger
+from asrbench import drafting, ledger
 from asrbench.util import read_jsonl
+from corpora import common
 from tests.helpers import normalizers, row, suite
 
 
@@ -112,6 +113,20 @@ class ScoringFailureTests(unittest.TestCase):
             self.assertIn("can't normalize", info["error"])
             self.assertIn("FAILED bad: scoring raised ValueError", printed.getvalue())
             self.assertIn(str(unscored), printed.getvalue())
+
+
+class AppCommandTests(unittest.TestCase):
+    def test_every_app_run_opens_the_demo_library(self):
+        # Without --seed-demo the app opens the owner's real library.
+        args = argparse.Namespace(app="app", cohere_models_root=None, denoise=False, diarize=False, repeats=1)
+        self.assertIn("--seed-demo", run.app_command(args, "parakeet", "m", "o", "auto"))
+        self.assertIn("--seed-demo", drafting._base("app", "parakeet", "m", "o", None, "/scratch"))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(common, "WORK", Path(tmp)), \
+                mock.patch.object(common, "sha256_file", return_value="0" * 64), \
+                mock.patch.object(common.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="")) as launched:
+            with self.assertRaises(common.PrepError):
+                common.encode_clips([("a", Path(tmp) / "a.wav", Path(tmp) / "a.aac")], app="app")
+        self.assertIn("--seed-demo", launched.call_args.args[0])
 
 
 if __name__ == "__main__":
