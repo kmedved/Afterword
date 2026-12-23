@@ -97,6 +97,24 @@ struct RecordingRepositoryTests {
         #expect(try fm.contentsOfDirectory(atPath: directory.path) == [RecordingStoreLayout.manifestFilename])
     }
 
+    @Test("A recording with several transcripts, read again without a change, is equal to the last read")
+    func unchangedRecordingIsEqual() async throws {
+        let repo = FileRecordingRepository(rootURL: root)
+        let audio = root.appendingPathComponent("capture.aac")
+        let bytes = Data(repeating: 0xAB, count: 64)
+        try bytes.write(to: audio)
+        let manifest = RecordingManifest.sample(of: bytes)
+        _ = try await repo.saveRecording(manifest: manifest, audioSourceURL: audio)
+        for engine in ["apple-speech", "cohere", "parakeet", "whisperkit"] {
+            try await repo.saveTranscript(.sample("Said by \(engine)", of: manifest.id, engine: engine))
+        }
+        let first = try #require(try await repo.loadRecording(id: manifest.id))
+        for _ in 0..<20 { // each re-delivery from iCloud rewrites the manifest, so the recording is read again
+            _ = try await repo.mergeRemoteManifest(first.manifest)
+            #expect(try await repo.loadRecording(id: manifest.id) == first)
+        }
+    }
+
     @Test("saveRecording rejects corrupted SHA-256 and zero-byte audio")
     func rejectsDigestMismatchAndEmptyAudio() async throws {
         let repo = FileRecordingRepository(rootURL: root)

@@ -290,9 +290,9 @@ struct LibraryOrganizationTests {
 
     @Test("Folded text finds what a case-insensitive search of the original finds")
     func foldedSearch() {
-        let texts = ["The Quarterly PLANNING call", "Cafe\u{301} crème at 10:30", "Straße in München", "МОСКВА встреча", "会议 记录 Meeting"]
+        let texts = ["The Quarterly PLANNING call", "Cafe\u{301} crème at 10:30", "Straße in München", "МОСКВА встреча", "会议 记录 Meeting", ""]
         for text in texts {
-            for needle in ["quarterly", "PLAN", "café", "cafe", "CRÈME", "strasse", "straße", "москва", "会议", "meeting", "10:30", "zz"] {
+            for needle in ["quarterly", "PLAN", "café", "cafe", "CRÈME", "strasse", "straße", "москва", "会议", "meeting", "10:30", "zz", ""] {
                 #expect(SearchText(text).contains(SearchText(needle)) == text.localizedCaseInsensitiveContains(needle), "\(text) | \(needle)")
             }
         }

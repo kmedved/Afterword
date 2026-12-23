@@ -384,7 +384,8 @@ public actor FileRecordingRepository {
                 recording.transcriptsByEngine[transcript.engine] = transcript
             }
         }
-        recording.searchText = SearchText(recording.transcriptsByEngine.values)
+        // In one order, so a recording read again without a change is equal to the last read.
+        recording.searchText = SearchText(recording.transcriptsByEngine.sorted { $0.key < $1.key }.map(\.value))
         let audio = layout.audioURL(for: id, filename: manifest.audioFilename)
         if !manifest.isTombstoned, manifest.hasSafeAudioFilename, manifest.audioByteCount > 0,
            (try? fileByteCount(at: audio)) == manifest.audioByteCount {
