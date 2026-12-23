@@ -26,6 +26,10 @@ final class KeyboardParakeet {
         case unavailable(variant: String, reason: String)
     }
 
+    struct Transcript {
+        let text: String
+    }
+
     private(set) var state: State = .idle
     private var loadTask: Task<Void, Never>?
     /// Variants that failed to load in this process; not tried again until it ends.
@@ -179,7 +183,7 @@ final class KeyboardParakeet {
     /// Transcribes `url` with the loaded `variant`, or returns the reason it can't, for Apple
     /// Speech to take the dictation: not loaded yet, another transcription running, too long, or
     /// without the room it needs.
-    func transcribe(_ url: URL, audioSeconds: Double, variant: String) async -> Result<String, Unavailable> {
+    func transcribe(_ url: URL, audioSeconds: Double, variant: String) async -> Result<Transcript, Unavailable> {
         let before = ProcessMemory.current()
         guard let store, loadedVariant == variant else {
             let reason = store == nil ? "not loaded" : loadStatus(of: variant).unavailableReason ?? "not loaded"
@@ -226,7 +230,7 @@ final class KeyboardParakeet {
                 format: "parakeet: dictation engine=%@ transcribe=%.2f s audio=%.1f s before %@ after %@",
                 variant, Date().timeIntervalSince(started), audioSeconds, before.description, after.description
             ))
-            return .success(text)
+            return .success(Transcript(text: text))
         } catch {
             KeyboardDiagnostics.log.error("parakeet: \(variant) failed: \(error.localizedDescription) \(ProcessMemory.current())")
             return .failure(Unavailable(reason: "failed"))

@@ -1439,8 +1439,8 @@ final class KeyboardLocalDictation {
                 }
             }
             switch result {
-            case .success(let text):
-                return LocalRecognitionResult(text: text, engine: variant, fallback: nil, waited: waited)
+            case .success(let transcript):
+                return LocalRecognitionResult(text: transcript.text, engine: variant, fallback: nil, waited: waited)
             case .failure(let unavailable):
                 fallback = unavailable.reason
             }
@@ -1458,8 +1458,8 @@ final class KeyboardLocalDictation {
                 }
             }
             switch result {
-            case .success(let text):
-                return LocalRecognitionResult(text: text, engine: KeyboardCohereNano.engineID, fallback: nil, waited: waited)
+            case .success(let transcript):
+                return LocalRecognitionResult(text: transcript.text, engine: KeyboardCohereNano.engineID, fallback: nil, waited: waited)
             case .failure(let unavailable):
                 fallback = unavailable.reason
             }

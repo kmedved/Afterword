@@ -29,6 +29,10 @@ final class KeyboardCohereNano {
         case unavailable(reason: String)
     }
 
+    struct Transcript {
+        let text: String
+    }
+
     struct Unavailable: Error {
         let reason: String
 
@@ -182,7 +186,7 @@ final class KeyboardCohereNano {
             state = .unavailable(reason: "memory warning")
             return note("cohere-nano: not loaded after a memory warning")
         }
-        let memory = ProcessMemory.current()
+        let memory = Self.memory()
         guard KeyboardParakeetBudget.allowsLoad(footprint: memory.footprint, available: memory.available) else {
             state = .unavailable(reason: "short of memory")
             return note("cohere-nano: not loaded, short of memory \(memory)")
@@ -213,7 +217,7 @@ final class KeyboardCohereNano {
                 self?.finishLoad(nil, setAside: "not on the Neural Engine")
                 return
             }
-            let neuralBefore = ProcessMemory.current().neural
+            let neuralBefore = Self.memory().neural
             loads.begin()
             var finishedOK = false
             defer { loads.end(loaded: finishedOK) }
@@ -223,7 +227,7 @@ final class KeyboardCohereNano {
                 guard let self, !Task.isCancelled else { return }
                 let verdict: CohereNanoKeyboardPolicy.LoadVerdict = precheckedPlan == true || self.verifiedDirectory == installed.directory
                     ? .onNeuralEngine
-                    : CohereNanoKeyboardPolicy.loadVerdict(neuralBefore: neuralBefore, neuralAfter: ProcessMemory.current().neural)
+                    : CohereNanoKeyboardPolicy.loadVerdict(neuralBefore: neuralBefore, neuralAfter: Self.memory().neural)
                 switch verdict {
                 case .onNeuralEngine:
                     break
@@ -244,7 +248,7 @@ final class KeyboardCohereNano {
                 self.finishLoad(Loaded(directory: installed.directory, runtime: runtime), started: started, neuralBefore: neuralBefore)
             } catch {
                 guard let self, !Task.isCancelled else { return }
-                KeyboardDiagnostics.log.error("cohere-nano: didn't load: \(error.localizedDescription) \(ProcessMemory.current())")
+                KeyboardDiagnostics.log.error("cohere-nano: didn't load: \(error.localizedDescription) \(Self.memory())")
                 self.finishLoad(nil, setAside: "didn't load")
             }
         }
@@ -256,13 +260,13 @@ final class KeyboardCohereNano {
             let reason = reason ?? "didn't load"
             setAside = reason
             state = .unavailable(reason: reason)
-            KeyboardDiagnostics.log.warning("cohere-nano: set aside (\(reason)) \(ProcessMemory.current())")
+            KeyboardDiagnostics.log.warning("cohere-nano: set aside (\(reason)) \(Self.memory())")
             return
         }
         loaded = model
         state = .ready
         let seconds = Date().timeIntervalSince(started)
-        let after = ProcessMemory.current()
+        let after = Self.memory()
         KeyboardDiagnostics.log.info(String(
             format: "cohere-nano: loaded in %.1f s (%@) %@ neural rise %.0f MB",
             seconds, seconds >= Self.compilingLoad ? "compiled" : "cached", after.description,
@@ -279,8 +283,8 @@ final class KeyboardCohereNano {
     /// Transcribes `url` with the loaded model, or returns the reason it can't, for Apple Speech
     /// to take the dictation: not loaded yet, another transcription running, longer than one
     /// window, or without the room it needs. Silence gives empty text.
-    func transcribe(_ url: URL, audioSeconds: Double, verbatim: Bool = false) async -> Result<String, Unavailable> {
-        let before = ProcessMemory.current()
+    func transcribe(_ url: URL, audioSeconds: Double, verbatim: Bool = false) async -> Result<Transcript, Unavailable> {
+        let before = Self.memory()
         guard let loaded else {
             return .failure(Unavailable(reason: loadStatus.unavailableReason ?? "not loaded"))
         }
@@ -320,14 +324,14 @@ final class KeyboardCohereNano {
                 try runtime.transcribe(audioURL: url, verbatim: verbatim)
             }.value
             ranOK = true
-            let after = ProcessMemory.current()
+            let after = Self.memory()
             KeyboardDiagnostics.log.info(String(
                 format: "cohere-nano: dictation transcribe=%.2f s audio=%.1f s before %@ after %@",
                 Date().timeIntervalSince(started), audioSeconds, before.description, after.description
             ))
-            return .success(text)
+            return .success(Transcript(text: text))
         } catch {
-            KeyboardDiagnostics.log.error("cohere-nano: failed: \(error.localizedDescription) \(ProcessMemory.current())")
+            KeyboardDiagnostics.log.error("cohere-nano: failed: \(error.localizedDescription) \(Self.memory())")
             return .failure(Unavailable(reason: "failed"))
         }
     }
@@ -341,7 +345,7 @@ final class KeyboardCohereNano {
             loadTask = nil
             inFlight.cancel()
             state = .unavailable(reason: "memory warning")
-            KeyboardDiagnostics.log.warning("cohere-nano: load cancelled for a memory warning \(ProcessMemory.current())")
+            KeyboardDiagnostics.log.warning("cohere-nano: load cancelled for a memory warning \(Self.memory())")
         }
         guard loaded != nil else { return }
         if isTranscribing {
@@ -380,14 +384,14 @@ final class KeyboardCohereNano {
         state = .idle
         await inFlight?.value
         guard hadModel else { return }
-        KeyboardDiagnostics.log.info("cohere-nano: unloaded \(ProcessMemory.current())")
+        KeyboardDiagnostics.log.info("cohere-nano: unloaded \(Self.memory())")
     }
 
     private func release(reason: String) {
         guard loaded != nil else { return }
         loaded = nil
         state = reason == "memory warning" ? .unavailable(reason: "memory warning") : .idle
-        KeyboardDiagnostics.log.info("cohere-nano: released (\(reason)) \(ProcessMemory.current())")
+        KeyboardDiagnostics.log.info("cohere-nano: released (\(reason)) \(Self.memory())")
     }
 
     private func note(_ message: String) {
@@ -397,6 +401,8 @@ final class KeyboardCohereNano {
     }
 
     // MARK: - Memory and the Neural Engine
+
+    nonisolated static func memory() -> ProcessMemory { .current() }
 
     private nonisolated static var hasNeuralEngine: Bool {
         MLModel.availableComputeDevices.contains { device in
