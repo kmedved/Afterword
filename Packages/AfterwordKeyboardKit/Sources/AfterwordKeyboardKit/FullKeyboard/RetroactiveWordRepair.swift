@@ -401,7 +401,7 @@ extension FullKeyboardEngine {
             || AutocorrectEngine.shorthandAllowlist.contains(lower) {
             return true
         }
-        if autocorrect.lexiconTerms.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame })
+        if autocorrect.lexiconWords.contains(word.lowercased())
             || autocorrect.vocabularyTerm(for: word) != nil
             || autocorrect.isVocabularySpelling(word) {
             return true

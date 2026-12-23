@@ -170,7 +170,7 @@ extension AutocorrectEngine {
         let leansByHistory = TypingLearning.apostropheKey(lower) != nil
         guard !suppressedInSession.contains(lower), !learning.rejected.contains(lower),
               leansByHistory || !learnedWords.contains(lower),
-              !lexiconTerms.contains(where: { $0.lowercased() == lower }), vocabularyTerm(for: word) == nil else { return nil }
+              !lexiconWords.contains(lower), vocabularyTerm(for: word) == nil else { return nil }
 
         if let next {
             var bestChoice: (word: String, gain: Double)?

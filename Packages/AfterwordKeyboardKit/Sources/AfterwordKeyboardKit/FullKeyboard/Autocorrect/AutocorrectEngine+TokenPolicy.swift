@@ -81,7 +81,7 @@ extension AutocorrectEngine {
         guard language == .english, token.count >= 4, token.last == "s",
               !token.hasSuffix("ss"), !token.hasSuffix("ians"), token.first?.isUppercase == true,
               token.dropFirst().allSatisfy(\.isLowercase), !checker.isWordValid(token.lowercased()),
-              !lexiconTerms.contains(where: { $0.caseInsensitiveCompare(token) == .orderedSame }),
+              !lexiconWords.contains(token.lowercased()),
               // UIKit accepts invented capitalized plurals (Marys, Melanies). An attested
               // whole word still wins; this deliberately preserves the real plural Toms.
               (contextModel ?? decoder?.model)?.index(of: token.lowercased()) == nil,

@@ -47,7 +47,12 @@ final class AutocorrectEngine {
     let language: KeyboardLanguage = .english
     private var lexiconShortcuts: [String: String] = [:]
     /// Your `UILexicon` terms, then your vocabulary's words (`AutocorrectEngine+Vocabulary`).
-    private(set) var lexiconTerms: [String] = []
+    private(set) var lexiconTerms: [String] = [] {
+        didSet { lexiconLower = lexiconTerms.map { $0.lowercased() }; lexiconWords = Set(lexiconLower) }
+    }
+    /// `lexiconTerms` lowercased, in order, and as a set: every keystroke looks words up in them.
+    private var lexiconLower: [String] = []
+    private(set) var lexiconWords: Set<String> = []
     private var systemLexiconTerms: [String] = []
     private(set) var vocabulary: [String] = []
     private(set) var vocabularyIndex = VocabularyIndex([])
@@ -149,7 +154,7 @@ final class AutocorrectEngine {
     /// replacement), as Apple's keyboard offers those.
     func mayOffer(_ candidate: String, after previous: String? = nil) -> Bool {
         guard offensiveWords.blocks(candidate, allowSwearing: allowsSwearing, after: previous) else { return true }
-        return lexiconTerms.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }
+        return lexiconWords.contains(candidate.lowercased())
             || lexiconShortcuts.values.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }
     }
 
@@ -595,8 +600,8 @@ final class AutocorrectEngine {
                 common.append(contraction)
             }
         }
-        for term in lexiconTerms
-        where term.count > token.count && term.lowercased().hasPrefix(lower) && seen.insert(term.lowercased()).inserted {
+        for (term, low) in zip(lexiconTerms, lexiconLower)
+        where low.hasPrefix(lower) && term.count > token.count && seen.insert(low).inserted {
             if isName(term) && !typedCapital { names.append(term) } else { yours.append(term) }
         }
         return (common + yours + names).map { cased($0, typed: token) }
@@ -647,7 +652,7 @@ final class AutocorrectEngine {
     func knowsAsTyped(_ token: String) -> Bool {
         let lower = token.lowercased()
         if Self.shorthandAllowlist.contains(lower) || learnedWords.contains(lower)
-            || lexiconTerms.contains(where: { $0.lowercased() == lower })
+            || lexiconWords.contains(lower)
             || learning.dictationWords.contains(where: { mayOffer($0) && $0.lowercased() == lower }) {
             return true
         }
@@ -909,7 +914,7 @@ final class AutocorrectEngine {
         if BundledWordList.bundled(language.rawValue, "names")?.contains(lower) == true { return true }
         return learnedWords.contains(lower)
             || vocabularyTerm(for: lower) != nil
-            || lexiconTerms.contains { $0.lowercased() == lower }
+            || lexiconWords.contains(lower)
             || lexiconShortcuts.keys.contains { $0.lowercased() == lower }
             || lexiconShortcuts.values.contains { $0.lowercased() == lower }
             || learning.dictationWords.contains { mayOffer($0) && $0.lowercased() == lower }
@@ -938,7 +943,7 @@ final class AutocorrectEngine {
         for word in [first, second] {
             let lower = word.lowercased()
             if suppressedInSession.contains(lower) || learning.rejected.contains(lower) || learnedWords.contains(lower)
-                || Self.shorthandAllowlist.contains(lower) || lexiconTerms.contains(where: { $0.lowercased() == lower })
+                || Self.shorthandAllowlist.contains(lower) || lexiconWords.contains(lower)
                 || vocabularyTerm(for: word) != nil {
                 return nil
             }
