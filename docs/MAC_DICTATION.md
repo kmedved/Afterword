@@ -49,10 +49,10 @@ Right Option down ─► PushToTalkMachine ─► startCapture
                                            ├─ MacDictationAudioCapture.start(sink:)   (first: mic → 16 kHz mono Float32, in memory)
                                            ├─ MacDictationTranscriber.beginSession()  (dedicated warm engine; sink buffers until it attaches)
                                            └─ MacTextInserter.currentTarget()          (key-down target: app, element, text around the cursor)
-   …speaking… Cohere and Parakeet decode the open window again and again (DictationWindowSession): the HUD shows it.
+   …speaking… full windows are decoded as they fill (DictationWindowSession); a separate live preview feeds the HUD only.
 Right Option up ───► finishCapture
                       ├─ adaptive tail (0–250 ms), mic stops (unless Keep Warm)
-                      ├─ session.finish()          (the newest decode if only the room followed it, else decode the open window; join windows)
+                      ├─ session.finish()          (decode the open window; join windows)
                       ├─ DictationPipeline.process  (per-app profile → DictationFormatter → cleanup tier (Fast Local / FM / Local LLM / BYOK cloud) → newline flattening → insertionText)
                       ├─ focus re-check             (same app + same AX element as at release, not secure)
                       └─ MacTextInserter.insert     (verified AX insertion, else pasteboard → ⌘V → restore)
@@ -72,7 +72,7 @@ logged as a one-line summary (never the text).
 | Pipeline + profiles | `.../PushToTalk/DictationPipeline.swift` | `DictationAppProfile` options (style, period, newline flattening) — never new `DictationStyle` cases (the iPhone keyboard persists and cycles those). |
 | Timings + stats | `.../PushToTalk/DictationLatency.swift` | Proof gate: p95 release→insert < 300 ms (utterances ≤ 30 s, ≥ 20 samples). |
 | History | `.../PushToTalk/DictationHistory.swift` | `Dictation/History.json`, 0600, excluded from backup, pruned by age/count. |
-| Recognition session | `.../PushToTalk/DictationWindowSession.swift`, `DictationRoomLevel.swift` | Decodes complete windows once and the open one repeatedly; the room's noise floor decides what is still up to date. Unit-tested. |
+| Recognition session | `.../PushToTalk/DictationWindowSession.swift`, `DictationRoomLevel.swift` | Decodes everything captured: complete windows as they fill, the open one at release. The HUD's preview is a separate `LiveTranscriptionSession`. The room's noise floor ends the release tail. Unit-tested. |
 | Controller | `App/Mac/Dictation/MacDictationController.swift` | Orchestration, ownership lock, permissions polling, Paste Last, history/latency persistence. |
 | Microphone | `App/Mac/Dictation/MacDictationAudioCapture.swift` | Start-on-press on one microphone opened by device (HAL unit, about 10 ms buffers); Keep Warm option; built-in mic when the default input is Bluetooth; DEBUG fixture source (`AFTERWORD_DICTATION_FIXTURE`). |
 | Engine | `App/Mac/Dictation/MacDictationTranscriber.swift` | Dedicated model stores for Parakeet and Cohere 2B / Nano. Both use complete windows for final text. Cohere runs on Metal 4 with a key-down GPU wake. Apple Speech streams through `SpeechAnalyzer`. |
@@ -102,14 +102,11 @@ logged as a one-line summary (never the text).
   15-second windows. Adjacent windows overlap by two seconds. Each full window is decoded while
   the user speaks, leaving at most one incomplete window at release. Only the −60 dBFS peak
   check can discard a silent window.
-- **Text ready at release.** The open window is decoded 60 ms into every pause and every 0.3 s of
-  speech (0.8 s on Parakeet), for the HUD. At release the newest decode is the text if it covers
-  everything up to 60 ms past the last sound 4 dB above the room, or 2.5 dB above it in the high
-  frequencies of a final "s" or "t"; otherwise the whole open window is decoded. The tail's own rule
-  is 8 dB, too coarse for a soft last word (CBT-87). Over 180 simulated releases of `say` clips each,
-  the real models made 14 (Nano) and 1 (2B) word errors in 3,195 words, against 19 and 2 for a full
-  decode of the same audio. In a real-time simulation with a stand-in 45 ms model, release → text
-  fell from 122 to 15 ms (p50) and 225 to 170 ms (p95), microphone buffers included.
+- **The preview never becomes the text.** While the user speaks, the audio is also decoded every 0.3
+  s of speech (0.8 s on Parakeet) for the HUD, only when nothing else is decoding. Using the newest
+  preview as the text (key release → paste p50 87.5 → 43.5 ms) was withdrawn before it reached any
+  device: with a quiet microphone it left out soft last words, and once made safe it was slower than
+  decoding at release on 15 to 30 s dictations.
 - **Adaptive tail.** The release threshold tracks the recording's noise floor plus 8 dB, capped
   at −30 dBFS. Stop if the last 100 ms are already quiet. Otherwise wait for about 120 ms of
   quiet, with a default cap of 250 ms and time to drain the last microphone buffer.
@@ -253,22 +250,6 @@ swift scripts/dictation-matrix.swift lock-hold 20                         # Afte
 ```
 Production end-to-end latency (focus check and real ⌘V post included) is recorded per dictation in
 the app's stage timings and summarized in Settings → Dictation → Performance.
-
-## Release to Paste, Before and After (2026-12-23)
-
-Measured on the hub (M5 Max MacBook Pro) with the real Cohere 2B and Phase 1's bench (`--verify-dictation`,
-via capture, component latency). The build before "Text ready at release" (above) and the build after it took
-turns, 12 runs each a row, on 2 and 8 s `say` clips in two voices:
-
-| Key release → paste, p50 | Before | After |
-| --- | --- | --- |
-| All 48 runs | 87.5 ms | 43.5 ms |
-| 2 s clips, released after the last word | 47 ms | 18.5 ms |
-| 8 s clips, released after the last word | 59 ms | 17 ms |
-| 2 s clips, released 150 ms before the clip ends | 119.5 ms | 78.5 ms |
-| 8 s clips, released 150 ms before the clip ends | 131 ms | 112 ms |
-
-The 40-prompt G2 set scored the same: 5.07% word errors, 39 of 58 exact tokens.
 
 ## Mac Studio Hardware Verification (2026-12-08)
 

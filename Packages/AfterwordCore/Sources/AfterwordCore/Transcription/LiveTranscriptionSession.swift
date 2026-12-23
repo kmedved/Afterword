@@ -57,6 +57,8 @@ public actor LiveTranscriptionSession {
         public static let cohereNano = Configuration(maxSegmentSeconds: 15)
         /// Tuned for Fluid Speech Pro / Parakeet, Metal 4 Cohere Transcribe 2 (2B), and general engines.
         public static let general = Configuration(maxSegmentSeconds: 20)
+        /// Parakeet's push-to-talk preview: fewer decodes, inside its 15 s window.
+        public static let parakeetDictation = Configuration(partialCadenceSeconds: 0.8, maxSegmentSeconds: 15)
 
         func samples(_ seconds: Double) -> Int { Int((seconds * Double(sampleRate)).rounded()) }
     }

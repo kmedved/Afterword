@@ -538,12 +538,10 @@ Where an earlier section names another default, this one holds.
 - **Hub race (DEC-83, personal builds):** the iPhone keyboard, and Macs without Cohere 2B, also send a dictation to the hub and use whichever answer comes first within a short deadline ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)). Never for secure fields or denied apps, and never when an engine was chosen by name.
 - **Restart after a crash (DEC-75):** a LaunchAgent supervisor reopens the Mac app unless it was quit normally (`LoginItemService`).
 
-## 28. Cohere on Metal Only, and Text Ready at Release (2026-12-23)
+## 28. Cohere on Metal Only, and the Early Decode Withdrawn (2026-12-23)
 
 - **Cohere's Core ML backend is removed.** The Mac app needs macOS 26 on Apple silicon, and every such Mac runs the Metal 4 engine, so the 8-bit Core ML runner, its downloads and the choice between the two could no longer be reached. An FP16 install is still upgraded to Q8/Q4 in place. The iPhone keyboard's Nano is another conversion (section 10) and stays on Core ML.
-- **The preview's decode is the text.** Push-to-talk decoded the open window three times a second for the preview, threw that away at release and decoded it again. The newest decode is now used when nothing but the room followed it; otherwise the window is decoded in full, as before ([MAC_DICTATION.md](MAC_DICTATION.md), "Text ready at release").
-- **Measured on the hub, Cohere 2B, old and new builds taking turns, 48 runs each:** key release to paste p50 87.5 → 43.5 ms. When the speech had ended before release: 47 → 18.5 ms on 2 s clips and 59 → 17 ms on 8 s clips. The 40-prompt G2 set is identical, at 5.07% word errors and 39 of 58 exact tokens.
-- **Not measured:** the same on the Mac Studio, and the paste into a real app after it.
+- **The early decode is withdrawn.** Taking the preview's newest decode as the push-to-talk text cut key release to paste from 87.5 to 43.5 ms (p50, 48 runs each on the hub, Cohere 2B), but with a quiet microphone it left out soft last words that were captured (CBT-87), and a version that never does was slower than before on 15 to 30 s dictations. The text again comes from decoding everything captured, and previews feed the HUD only ([MAC_DICTATION.md](MAC_DICTATION.md), "The preview never becomes the text").
 
 ---
 
