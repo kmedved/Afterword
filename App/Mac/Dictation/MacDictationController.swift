@@ -317,7 +317,7 @@ final class MacDictationController: ObservableObject {
     }
 
     /// The model a dictation started now would use.
-    private var dictationModel: MacDictationModel {
+    var dictationModel: MacDictationModel {
         let resolved = resolvedEngineChoice
         return MacDictationModel(resolved.engine, parakeetVariant: resolved.parakeetVariant)
     }
@@ -988,10 +988,8 @@ final class MacDictationController: ObservableObject {
 
     /// Settings wants to delete a model: release it from dictation first. False (removal refused)
     /// while a dictation session is using it.
-    func modelWillBeRemoved(variant: String) async -> Bool { await release(.parakeet(variant)) }
-    func cohereModelWillBeRemoved(variant: String) async -> Bool { await release(.cohere(variant)) }
-
-    private func release(_ model: MacDictationModel) async -> Bool {
+    func modelWillBeRemoved(_ ref: ASRModelRef) async -> Bool {
+        guard let model = MacDictationModel(ref) else { return true }
         let affected = dictationModel == model
         if affected {
             warmTask?.cancel()

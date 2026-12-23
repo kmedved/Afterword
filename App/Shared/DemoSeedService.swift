@@ -79,11 +79,11 @@ enum DemoSeedService {
     static func seedIfEmpty(repository: FileRecordingRepository, device: SourceDevice, log: AppLog) async {
         do {
             guard try await repository.listRecordings(includeTrashed: true, includeTombstones: true).isEmpty else { return }
-            let audioURL = FileManager.default.temporaryDirectory.appendingPathComponent("AfterwordDemo-\(UUID().uuidString).aac")
-            defer { try? FileManager.default.removeItem(at: audioURL) }
-
             var previousID: UUID?
             for sample in samples {
+                // A new URL for each: a URL remembers the size of the file that was there before.
+                let audioURL = FileManager.default.temporaryDirectory.appendingPathComponent("AfterwordDemo-\(UUID().uuidString).aac")
+                defer { try? FileManager.default.removeItem(at: audioURL) }
                 let createdAt = Date(timeIntervalSinceNow: -sample.age)
                 let audio = try generatePlayableADTS(at: audioURL, durationSeconds: sample.seconds, baseFrequency: sample.tone)
                 let manifest = RecordingManifest(

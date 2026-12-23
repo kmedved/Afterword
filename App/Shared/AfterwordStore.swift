@@ -301,7 +301,9 @@ final class AfterwordStore {
                     return self.capture.isRecording || self.capture.isTransitioning
                 },
                 isPlayingLibraryAudio: { [weak self] in self?.playback.isPlaying ?? false },
-                installedParakeetVariants: { [weak self] in self?.transcription?.installedParakeetVariants ?? [] },
+                installedParakeetVariants: { [weak self] in
+                    self?.transcription?.installedVariants(ParakeetModelCatalog.engineID) ?? []
+                },
                 transcribeWithParakeet: { [weak self] url, locale, variant in
                     guard let coordinator = self?.transcription else {
                         throw TranscriptionCoordinator.WarmDictationError.modelNotInstalled
@@ -381,16 +383,11 @@ final class AfterwordStore {
             if let coordinator = transcription {
                 // Settings' Remove unloads the model from dictation first; a download (or removal)
                 // refreshes dictation's installed list and warms the selected model when it arrives.
-                coordinator.willRemoveParakeetModel = { [weak controller] variant in
-                    await controller?.modelWillBeRemoved(variant: variant) ?? true
-                }
-                coordinator.willRemoveCohereModel = { [weak controller] variant in
-                    await controller?.cohereModelWillBeRemoved(variant: variant) ?? true
+                coordinator.willRemoveModel = { [weak controller] model in
+                    await controller?.modelWillBeRemoved(model) ?? true
                 }
                 Task { [weak controller] in
-                    let installed = Observations {
-                        (coordinator.installedParakeetVariants, coordinator.installedCohereVariants)
-                    }
+                    let installed = Observations { coordinator.installedModels }
                     for await _ in installed.dropFirst() { controller?.refreshInstalledModels() }
                 }
             }
@@ -688,9 +685,7 @@ final class AfterwordStore {
         let wantsTagger = dictation?.preferences.cleanupTier == .localTagger
             && MacCleanupTaggerService.shared.status == .notInstalled
             && !macModelAutoDownloads.contains("cleanup-tagger")
-        let noLocalASRInstalled = coordinator.installedCohereVariants.isEmpty
-            && coordinator.installedParakeetVariants.isEmpty
-            && coordinator.installedWhisperVariants.isEmpty
+        let noLocalASRInstalled = !coordinator.installedModels.contains { if case .speech = $0 { true } else { false } }
         let usesAutomaticEngine = (dictation?.preferences.engine == .automatic)
             || settings.defaultEngineID == AfterwordSettings.automaticEngineID
         let wantsCohere2B = noLocalASRInstalled
@@ -707,7 +702,7 @@ final class AfterwordStore {
         if wantsCohere2B {
             macModelAutoDownloads.insert(CohereModelCatalog.cohere2BID)
             log.info("Downloading default Cohere 2.0 (2B) model for fresh Mac on an unmetered network")
-            await coordinator.downloadCohereModel(variant: CohereModelCatalog.cohere2BID)
+            await coordinator.download(.speech(.cohere(CohereModelCatalog.cohere2BID)))
         }
     }
 
@@ -742,7 +737,7 @@ final class AfterwordStore {
             break
         case .parakeet:
             let variant = wanted.parakeetVariant
-            if !coordinator.installedParakeetVariants.contains(variant), !keyboardModelAutoDownloads.contains(variant) {
+            if !coordinator.installedModels.contains(.speech(.parakeet(variant))), !keyboardModelAutoDownloads.contains(variant) {
                 speechModel = variant
             }
         case .cohereNano:
@@ -766,9 +761,9 @@ final class AfterwordStore {
             log.info("Downloading the keyboard's \(model) model on an unmetered network")
             if wanted.engine == .cohereNano {
                 // One cut short (Afterword left the front) goes on when it's back.
-                if !(await coordinator.downloadCohereNanoModel()) { keyboardModelAutoDownloads.remove(model) }
+                if !(await coordinator.download(.cohereNano)) { keyboardModelAutoDownloads.remove(model) }
             } else {
-                await coordinator.downloadParakeetModel(variant: model)
+                await coordinator.download(.speech(.parakeet(model)))
             }
             resolveAutomaticKeyboardEngine(bridge: bridge, coordinator: coordinator)
         }
@@ -781,7 +776,7 @@ final class AfterwordStore {
         let best = KeyboardAutomaticEngine.resolve(
             nanoEligible: CohereNanoKeyboardPolicy.isEligible(),
             nanoInstalled: CohereNanoModelStore.isInstalled(),
-            installedParakeet: coordinator.installedParakeetVariants,
+            installedParakeet: coordinator.installedVariants(ParakeetModelCatalog.engineID),
             preferredParakeet: current.parakeetVariant
         )
         guard current.warmEngine != best.engine || current.parakeetVariant != best.parakeetVariant else { return }

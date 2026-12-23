@@ -139,10 +139,6 @@ public struct TranscriptionEngineRegistry: Sendable {
         }
         return match
     }
-
-    public func availableDescriptors() -> [TranscriptionEngineDescriptor] {
-        engines.map(\.descriptor)
-    }
 }
 
 public struct TimedTextPiece: Sendable, Equatable {

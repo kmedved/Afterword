@@ -7,12 +7,25 @@ enum AfterwordFormatters {
         if let title = manifest.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             return title
         }
-        return defaultTitle(for: manifest.createdAt, device: manifest.sourceDevice)
+        return defaultTitle(for: manifest)
     }
 
-    static func defaultTitle(for date: Date, device: SourceDevice) -> String {
-        let timeString = date.formatted(date: .abbreviated, time: .shortened)
-        return "\(device.displayName) · \(timeString)"
+    /// "iPhone · Dec 12, 2026 at 3:40 PM"
+    static func defaultTitle(for manifest: RecordingManifest) -> String {
+        "\(deviceLabel(for: manifest) ?? "Imported") · \(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))"
+    }
+
+    /// What it was recorded on, or nil for an import that doesn't say. Not `sourceDevice`, which says Mac for those.
+    static func deviceLabel(for manifest: RecordingManifest) -> String? {
+        manifest.captureDevice == .unknown ? nil : manifest.captureDevice.displayName
+    }
+
+    /// Where a recording came from: the device, or for an import also the app.
+    static func origin(of manifest: RecordingManifest) -> (text: String, symbol: String) {
+        guard manifest.origin == nil else {
+            return (LibraryOriginDescription.line(for: manifest), LibrarySource.of(manifest).symbol)
+        }
+        return (manifest.captureDevice.displayName, sfSymbol(for: manifest.captureDevice))
     }
 
     static func duration(milliseconds: Int) -> String {
@@ -30,11 +43,12 @@ enum AfterwordFormatters {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
 
-    static func sfSymbol(for device: SourceDevice) -> String {
+    static func sfSymbol(for device: CaptureDevice) -> String {
         switch device {
         case .appleWatch: return "applewatch"
         case .iPhone: return "iphone"
         case .mac: return "desktopcomputer"
+        case .unknown: return "square.and.arrow.down"
         }
     }
 

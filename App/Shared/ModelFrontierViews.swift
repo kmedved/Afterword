@@ -245,18 +245,35 @@ func modelFrontierBadge(_ choice: ModelChoice) -> String? {
     return nil
 }
 
+extension AfterwordSettings {
+    /// The model picked for `engineID`.
+    func selectedModel(_ engineID: String) -> ASRModelRef {
+        switch engineID {
+        case CohereModelCatalog.engineID: .cohere(effectiveCohereModelVariant)
+        case ParakeetModelCatalog.engineID: .parakeet(effectiveParakeetModelVariant)
+        case WhisperModelCatalog.engineID: .whisper(effectiveWhisperModelVariant)
+        default: .appleSpeech
+        }
+    }
+
+    /// Makes `ref` the model new transcriptions use: its engine's model and, explicitly, its engine, so a later download
+    /// can't make Automatic switch away from what the user picked.
+    func use(_ ref: ASRModelRef) {
+        if let variant = ref.variant {
+            switch ref.engine {
+            case CohereModelCatalog.engineID: cohereModelVariant = variant
+            case ParakeetModelCatalog.engineID: parakeetModelVariant = variant
+            default: whisperModelVariant = variant
+            }
+        }
+        defaultEngineID = ref.engine
+    }
+}
+
 extension AfterwordStore {
     /// The model `engineID` runs now: the one picked in Settings or, on Automatic, the installed one standing in for it.
     func modelInUse(_ engineID: String) -> ASRModelRef {
-        if let variant = transcription?.preferredModel(forEngineID: engineID) {
-            return ASRModelRef(engine: engineID, variant: variant)
-        }
-        switch engineID {
-        case CohereModelCatalog.engineID: return .cohere(settings.effectiveCohereModelVariant)
-        case ParakeetModelCatalog.engineID: return .parakeet(settings.effectiveParakeetModelVariant)
-        case WhisperModelCatalog.engineID: return .whisper(settings.effectiveWhisperModelVariant)
-        default: return .appleSpeech
-        }
+        transcription?.modelInUse(engineID) ?? settings.selectedModel(engineID)
     }
 
     /// `(engine, model)` pairs that produced a transcript in this library, so their models stay listed.

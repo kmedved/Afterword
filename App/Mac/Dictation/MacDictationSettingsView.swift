@@ -116,14 +116,18 @@ struct MacDictationSettingsView: View {
             }
             if permissionsAllGranted {
                 LabeledContent("Permissions") {
-                    MacPill(text: "Accessibility & Mic Ready", symbol: "checkmark", tint: .green)
+                    Pill("Accessibility & Mic Ready", symbol: "checkmark", tint: .green)
                 }
             }
             if controller.permissions.secureInputActive {
                 warning("Secure keyboard entry is on in another app; the hotkey can't work until it's off.")
             }
         } footer: {
-            footnote("Dictate into any app with a hotkey. Audio stays in memory and is never saved, added to your library, or synced.")
+            #if AFTERWORD_OWNER_BUILD
+            Text("Dictate into any app with a hotkey. Audio is never added to your library or synced to iCloud. This personal build keeps it for Training, below, unless you turn that off, and a Mac without Cohere 2.0 (2B) also sends it to your hub.").caption()
+            #else
+            Text("Dictate into any app with a hotkey. Audio stays in memory and is never saved, added to your library, or synced.").caption()
+            #endif
         }
     }
 
@@ -133,7 +137,7 @@ struct MacDictationSettingsView: View {
         Section {
             LabeledContent {
                 if controller.permissions.accessibility {
-                    MacPill(text: "Granted", symbol: "checkmark", tint: .green)
+                    Pill("Granted", symbol: "checkmark", tint: .green)
                 } else {
                     Button("Grant…") { controller.requestAccessibility() }
                         .controlSize(.small)
@@ -173,7 +177,7 @@ struct MacDictationSettingsView: View {
                 .help("Check permissions again")
             }
         } footer: {
-            footnote("macOS ties Accessibility to the app's signature, so grant it to a signed build (the installed Afterword) for it to stick across updates.")
+            Text("macOS ties Accessibility to the app's signature, so grant it to a signed build (the installed Afterword) for it to stick across updates.").caption()
         }
     }
 
@@ -181,19 +185,14 @@ struct MacDictationSettingsView: View {
     private var microphoneControl: some View {
         switch controller.permissions.microphone {
         case .authorized:
-            MacPill(text: "Granted", symbol: "checkmark", tint: .green)
+            Pill("Granted", symbol: "checkmark", tint: .green)
         case .denied, .restricted:
             HStack(spacing: 8) {
-                MacPill(text: "Denied", symbol: "xmark", tint: .red)
+                Pill("Denied", symbol: "xmark", tint: .red)
                 Button("Open Settings…") { MacDictationPermissions.openMicrophoneSettings() }
                     .controlSize(.small)
             }
-        case .notDetermined:
-            Button("Allow…") {
-                Task { await controller.requestMicrophone() }
-            }
-            .controlSize(.small)
-        @unknown default:
+        default:
             Button("Allow…") {
                 Task { await controller.requestMicrophone() }
             }
@@ -211,19 +210,15 @@ struct MacDictationSettingsView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Picker("Activation", selection: $controller.preferences.activation) {
-                    ForEach(PushToTalkActivation.allCases) { activation in
-                        Text(activation.displayName).tag(activation)
-                    }
+            Picker("Activation", selection: $controller.preferences.activation) {
+                ForEach(PushToTalkActivation.allCases) { activation in
+                    Text(activation.displayName).tag(activation)
                 }
-                caption(preferences.activation.shortDescription)
             }
+            .explained(preferences.activation.shortDescription)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("Hold Space to Mute", isOn: $controller.preferences.holdSpaceToMute)
-                caption("While dictating, hold Space to pause the microphone and release it to carry on. A quick tap still types a space.")
-            }
+            Toggle("Hold Space to Mute", isOn: $controller.preferences.holdSpaceToMute)
+                .explained("While dictating, hold Space to pause the microphone and release it to carry on. A quick tap still types a space.")
 
             VStack(alignment: .leading, spacing: 4) {
                 Toggle(isOn: $controller.preferences.pasteLastShortcutEnabled) {
@@ -232,7 +227,7 @@ struct MacDictationSettingsView: View {
                         MacDictationKeycap(controller.pasteLastShortcutDisplay)
                     }
                 }
-                caption("Pastes your most recent dictation into the focused app, for when one lands in the wrong place.")
+                Text("Pastes your most recent dictation into the focused app, for when one lands in the wrong place.").caption()
                 if preferences.isEnabled, preferences.pasteLastShortcutEnabled, !controller.isPasteLastShortcutRegistered {
                     warning("\(controller.pasteLastShortcutDisplay) isn't available; another app may be using it. Paste Last is still in the menu bar.")
                 }
@@ -243,8 +238,7 @@ struct MacDictationSettingsView: View {
     // MARK: - Engine
 
     private var engineSection: some View {
-        let resolved = controller.resolvedEngineChoice
-        return Section {
+        Section {
             Picker("Engine", selection: $controller.preferences.engine) {
                 ForEach(MacDictationEngineChoice.allCases) { choice in
                     Text(choice.displayName).tag(choice)
@@ -252,26 +246,23 @@ struct MacDictationSettingsView: View {
             }
 
             if preferences.engine == .automatic {
-                LabeledContent("Active Model") {
-                    Text(activeModelSummary(resolved))
-                        .foregroundStyle(.secondary)
-                }
+                LabeledContent("Active Model", value: activeModelSummary)
                 if MacChipClass.current.prefersFastDictationModel {
                     if !controller.installedCohereVariants.contains(CohereModelCatalog.cohereNanoID) {
-                        inlineCohereDownloadRow(
-                            variant: CohereModelCatalog.cohereNanoID,
+                        inlineDownloadRow(
+                            .cohere(CohereModelCatalog.cohereNanoID),
                             title: "Download Cohere 2.0 Nano",
                             detail: "Fast push-to-talk on this Mac: Cohere 2.0 (2B) gets slow on its GPU past a few seconds of speech, and Nano makes only about one more error per 150 words."
                         )
                     }
                 } else if !controller.installedCohereVariants.contains(CohereModelCatalog.cohere2BID) {
-                    inlineCohereDownloadRow(
-                        variant: CohereModelCatalog.cohere2BID,
+                    inlineDownloadRow(
+                        .cohere(CohereModelCatalog.cohere2BID),
                         title: "Upgrade to Cohere 2.0 (2B)",
                         detail: "Fewest errors of any local model, on the GPU with no Neural Engine contention."
                     )
                 }
-                if let ref = resolvedRef { engineGuide(ref) }
+                engineGuide(controller.dictationModel.ref)
             } else if preferences.engine == .parakeet {
                 let shown = Set(pushToTalkList.visible.map(\.ref))
                 Picker("Model", selection: $controller.preferences.parakeetVariant) {
@@ -285,18 +276,22 @@ struct MacDictationSettingsView: View {
                     }
                 }
                 if !controller.installedParakeetVariants.contains(preferences.parakeetVariant) {
-                    inlineParakeetDownloadRow(variant: preferences.parakeetVariant)
+                    inlineDownloadRow(
+                        .parakeet(preferences.parakeetVariant),
+                        title: "Download \(ParakeetModelCatalog.shortName(for: preferences.parakeetVariant))",
+                        detail: "Runs offline on Apple Neural Engine."
+                    )
                 }
                 engineGuide(.parakeet(preferences.parakeetVariant))
             } else if let cohereVariant = preferences.engine.cohereVariantID {
                 if !controller.installedCohereVariants.contains(cohereVariant) {
-                    inlineCohereDownloadRow(
-                        variant: cohereVariant,
+                    inlineDownloadRow(
+                        .cohere(cohereVariant),
                         title: "Download \(CohereModelCatalog.shortName(for: cohereVariant))",
                         detail: "Required to use this engine offline on this Mac."
                     )
                 } else {
-                    caption("Running on \(CohereModelCatalog.backendName), 14 languages.")
+                    Text("Running on \(CohereModelCatalog.backendName), 14 languages.").caption()
                 }
                 engineGuide(.cohere(cohereVariant))
             }
@@ -329,7 +324,7 @@ struct MacDictationSettingsView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     if controller.activeMicrophoneIsBluetooth {
-                        MacPill(text: "Bluetooth", symbol: "wave.3.right", tint: .blue)
+                        Pill("Bluetooth", symbol: "wave.3.right", tint: .blue)
                     }
                 }
             }
@@ -343,31 +338,16 @@ struct MacDictationSettingsView: View {
         } header: {
             Text("Engine")
         } footer: {
-            footnote(MacChipClass.current.prefersFastDictationModel
+            Text(MacChipClass.current.prefersFastDictationModel
                 ? "Automatic uses the best model already installed on this Mac and keeps it warm. On this Mac's GPU it takes Cohere 2.0 Nano before Cohere 2.0 (2B), then Parakeet, then Apple Speech: 2B is accurate but slow for push-to-talk here."
-                : "Automatic uses the best model already installed on this Mac (Cohere 2.0 → Nano → Parakeet → Apple Speech) and keeps it warm so dictation starts immediately.")
-        }
-    }
-
-    /// The model Automatic or an explicit choice resolves to, as a benchmark reference.
-    private var resolvedRef: ASRModelRef? {
-        let resolved = controller.resolvedEngineChoice
-        switch resolved.engine {
-        case .cohere2B, .cohereNano: return resolved.engine.cohereVariantID.map { .cohere($0) }
-        case .parakeet: return .parakeet(resolved.parakeetVariant)
-        case .appleSpeech, .automatic: return .appleSpeech
+                : "Automatic uses the best model already installed on this Mac (Cohere 2.0 → Nano → Parakeet → Apple Speech) and keeps it warm so dictation starts immediately.").caption()
         }
     }
 
     /// Push-to-talk models judged on this Mac's measurements: the frontier plus whatever is selected,
     /// installed, or needed for the vocabulary booster stays visible.
     private var pushToTalkList: ModelChoiceList {
-        var pinned: Set<ASRModelRef> = [.parakeet(preferences.parakeetVariant)]
-        if let resolvedRef { pinned.insert(resolvedRef) }
-        pinned.formUnion(controller.installedParakeetVariants.map { .parakeet($0) })
-        pinned.formUnion(controller.installedCohereVariants.map { .cohere($0) })
-        if let variant = transcription?.downloadingParakeetVariant { pinned.insert(.parakeet(variant)) }
-        if let variant = transcription?.downloadingCohereVariant { pinned.insert(.cohere(variant)) }
+        var pinned = (transcription?.listedModels ?? []).union([.parakeet(preferences.parakeetVariant), controller.dictationModel.ref])
         if preferences.vocabularyBoostingEnabled { pinned.insert(.parakeet(ParakeetModelCatalog.fluidSpeechProID)) }
         let models = CohereModelCatalog.presets.map { ASRModelRef.cohere($0.id) }
             + ParakeetModelCatalog.presets.map { .parakeet($0.id) } + [.appleSpeech]
@@ -390,108 +370,44 @@ struct MacDictationSettingsView: View {
         }
     }
 
-    private func activeModelSummary(_ resolved: (engine: MacDictationEngineChoice, parakeetVariant: String)) -> String {
-        switch resolved.engine {
-        case .cohere2B:
-            return "Cohere 2.0 (2B · \(CohereModelCatalog.backendName))"
-        case .cohereNano:
-            return "Cohere 2.0 Nano (\(CohereModelCatalog.backendName))"
-        case .parakeet:
-            return ParakeetModelCatalog.shortName(for: resolved.parakeetVariant)
-        case .appleSpeech, .automatic:
-            return "Apple Speech (Built-in)"
+    private var activeModelSummary: String {
+        switch controller.dictationModel {
+        case .cohere(CohereModelCatalog.cohere2BID): "Cohere 2.0 (2B · \(CohereModelCatalog.backendName))"
+        case .cohere: "Cohere 2.0 Nano (\(CohereModelCatalog.backendName))"
+        case .parakeet(let variant): ParakeetModelCatalog.shortName(for: variant)
+        case .appleSpeech: "Apple Speech (Built-in)"
         }
     }
 
     @ViewBuilder
-    private func inlineCohereDownloadRow(variant: String, title: String, detail: String) -> some View {
-        let isDownloading = transcription?.downloadingCohereVariant == variant
-        let progress = transcription?.cohereDownloadProgress ?? 0
-        let sizeText = CohereModelCatalog.preset(for: variant)?.approximateSize ?? ""
+    private func inlineDownloadRow(_ ref: ASRModelRef, title: String, detail: String) -> some View {
+        let progress = transcription?.downloadProgress(of: .speech(ref))
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(sizeText.isEmpty ? title : "\(title) (\(sizeText))")
+                    Text(ref.preset.map { "\(title) (\($0.approximateSize))" } ?? title)
                         .font(.callout.weight(.medium))
-                    caption(detail)
+                    Text(detail).caption()
                 }
                 Spacer(minLength: 8)
-                if isDownloading {
-                    Text("\(Int((progress * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                } else if let transcription {
+                if progress == nil, let transcription {
                     Button("Download") {
-                        Task { await transcription.downloadCohereModel(variant: variant) }
+                        Task { await transcription.download(.speech(ref)) }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(transcription.isDownloadingAnyModel)
                 }
             }
-            if isDownloading {
-                ProgressView(value: progress, total: 1.0)
-                    .progressViewStyle(.linear)
-                    .controlSize(.small)
-            }
-            if let error = transcription?.cohereDownloadError {
-                warning(error)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-
-    @ViewBuilder
-    private func inlineParakeetDownloadRow(variant: String) -> some View {
-        let isDownloading = transcription?.downloadingParakeetVariant == variant
-        let progress = transcription?.parakeetDownloadProgress ?? 0
-        let name = ParakeetModelCatalog.shortName(for: variant)
-        let sizeText = ParakeetModelCatalog.preset(for: variant)?.approximateSize ?? ""
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(sizeText.isEmpty ? "Download \(name)" : "Download \(name) (\(sizeText))")
-                        .font(.callout.weight(.medium))
-                    caption("Runs offline on Apple Neural Engine.")
-                }
-                Spacer(minLength: 8)
-                if isDownloading {
-                    Text("\(Int((progress * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                } else if let transcription {
-                    Button("Download") {
-                        Task { await transcription.downloadParakeetModel(variant: variant) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(transcription.isDownloadingAnyModel)
-                }
-            }
-            if isDownloading {
-                ProgressView(value: progress, total: 1.0)
-                    .progressViewStyle(.linear)
-                    .controlSize(.small)
-            }
-            if let error = transcription?.parakeetDownloadError {
-                warning(error)
-            }
+            if let progress { PercentProgress(value: progress).controlSize(.small) }
+            if let error = transcription?.modelErrors[.engine(ref.engine)] { warning(error) }
         }
         .padding(.vertical, 2)
     }
 
     private var localeOptions: [String] {
-        var options = Self.localeCandidates
-        let resolved = controller.resolvedEngineChoice
-        if resolved.engine == .parakeet {
-            options = options.filter {
-                ParakeetModelCatalog.supportsLocale(Locale(identifier: $0), for: resolved.parakeetVariant)
-            }
-        } else if resolved.engine.cohereVariantID != nil {
-            options = options.filter {
-                CohereModelCatalog.supportsLocale(Locale(identifier: $0))
-            }
-        }
+        let model = controller.dictationModel.ref
+        var options = Self.localeCandidates.filter { model.supportsLocale(Locale(identifier: $0)) }
         let current = preferences.localeIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         if !current.isEmpty, !options.contains(current) {
             options.insert(current, at: 0)
@@ -500,16 +416,9 @@ struct MacDictationSettingsView: View {
     }
 
     private var unsupportedLocaleMessage: String? {
-        guard let locale = preferences.locale else { return nil }
-        let resolved = controller.resolvedEngineChoice
-        if resolved.engine == .parakeet,
-           !ParakeetModelCatalog.supportsLocale(locale, for: resolved.parakeetVariant) {
-            return "\(ParakeetModelCatalog.shortName(for: resolved.parakeetVariant)) doesn't support \(Self.localeName(locale.identifier)). Choose Automatic or another language."
-        }
-        if let cohereVariant = resolved.engine.cohereVariantID, !CohereModelCatalog.supportsLocale(locale) {
-            return "\(CohereModelCatalog.shortName(for: cohereVariant)) doesn't support \(Self.localeName(locale.identifier)). Choose Automatic or another language."
-        }
-        return nil
+        let model = controller.dictationModel.ref
+        guard let locale = preferences.locale, !model.supportsLocale(locale) else { return nil }
+        return "\(model.preset?.shortName ?? model.displayName) doesn't support \(Self.localeName(locale.identifier)). Choose Automatic or another language."
     }
 
     private static func localeName(_ identifier: String) -> String {
@@ -520,32 +429,22 @@ struct MacDictationSettingsView: View {
 
     private var styleSection: some View {
         Section {
-            VStack(alignment: .leading, spacing: 4) {
-                Picker("Default Style", selection: $controller.preferences.style) {
-                    ForEach(DictationStyle.allCases) { style in
-                        Label(style.displayName, systemImage: style.symbolName).tag(style)
-                    }
+            Picker("Default Style", selection: $controller.preferences.style) {
+                ForEach(DictationStyle.allCases) { style in
+                    Label(style.displayName, systemImage: style.symbolName).tag(style)
                 }
-                caption(preferences.style.shortDescription)
             }
+            .explained(preferences.style.shortDescription)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("Per-App Styles", isOn: $controller.preferences.perAppProfiles)
-                caption("AI prompt boxes and terminals get clean text without a final period (terminals on one line), chat apps get Casual, and Mail gets Polished.")
-            }
+            Toggle("Per-App Styles", isOn: $controller.preferences.perAppProfiles)
+                .explained("AI prompt boxes and terminals get clean text without a final period (terminals on one line), chat apps get Casual, and Mail gets Polished.")
 
             DisclosureGroup(isExpanded: $showsAppStyles) {
                 ForEach(sortedAppProfiles, id: \.bundleID) { item in
                     appProfileRow(bundleID: item.bundleID, profile: item.profile)
                 }
             } label: {
-                HStack {
-                    Text("App Styles")
-                    Spacer()
-                    Text("\(effectiveAppProfiles.count) apps")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                disclosureLabel("App Styles", detail: "\(effectiveAppProfiles.count) apps")
             }
             .disabled(!preferences.perAppProfiles)
         } header: {
@@ -589,7 +488,7 @@ struct MacDictationSettingsView: View {
                 HStack(spacing: 6) {
                     Text(appName(for: bundleID))
                     if preferences.appProfiles.overrides[bundleID] != nil {
-                        MacPill(text: "Custom", symbol: "slider.horizontal.3", tint: .blue)
+                        Pill("Custom", symbol: "slider.horizontal.3", tint: .blue)
                     }
                 }
                 Text(bundleID)
@@ -683,28 +582,21 @@ struct MacDictationSettingsView: View {
                         }
                     }
                 }
-                caption("Hex's on-device cleanup model removes ums, stutters and simple self-corrections (\u{201C}Tuesday, actually Wednesday\u{201D}) in about 3 ms, and never adds a word you didn't say. It runs in chat, mail and notes apps; coding tools, terminals, remote viewers and other apps stay on Rules Only. A one-time 30 MB download; until it's ready, dictation uses Rules Only.")
+                Text("Hex's on-device cleanup model removes ums, stutters and simple self-corrections (\u{201C}Tuesday, actually Wednesday\u{201D}) in about 3 ms, and never adds a word you didn't say. It runs in chat, mail and notes apps; coding tools, terminals, remote viewers and other apps stay on Rules Only. A one-time 30 MB download; until it's ready, dictation uses Rules Only.").caption()
             }
 
             if preferences.cleanupTier.usesFoundationModels {
-                LabeledContent("Apple Intelligence") {
-                    Text(controller.foundationModelsStatus)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
+                LabeledContent("Apple Intelligence", value: controller.foundationModelsStatus)
                 if preferences.cleanupTier == .automatic {
-                    Toggle(
-                        "Use Cloud AI (BYOK) in Chat & Mail",
-                        isOn: $controller.preferences.cloudCleanup.useCloudInAutomatic
-                    )
+                    Toggle("Use Cloud AI (BYOK) in Chat & Mail", isOn: $controller.preferences.cloudCleanup.useCloudInAutomatic)
                 }
-                caption(
+                Text(
                     preferences.cleanupTier == .automatic
                         ? (preferences.cloudCleanup.useCloudInAutomatic
                             ? "With a saved key, Automatic sends dictation text to the selected model in chat, mail and notes apps. It uses on-device cleanup offline or without a key. Coding apps, terminals, browsers and remote viewers use Rules Only."
                             : "Runs on-device Apple Foundation Models only in allowlisted chat, mail, and notes apps (Messages, WhatsApp, Slack, Discord, Telegram, Mail, Notes, Pages, Obsidian); coding tools, terminals, remote viewers, and all other apps stay on instant Rules Only.")
                         : "Runs on-device Apple Foundation Models in every non-secure app to strip fillers, resolve self-corrections, and fix context-obvious mishearings. Audio and text stay on your Mac."
-                )
+                ).caption()
             }
 
             if preferences.cleanupTier == .localLLM {
@@ -712,7 +604,7 @@ struct MacDictationSettingsView: View {
                     .textFieldStyle(.roundedBorder)
                 TextField("Model ID", text: $controller.preferences.cloudCleanup.localLLMModel)
                     .textFieldStyle(.roundedBorder)
-                caption("Loopback-only by default (127.0.0.1 / localhost) so text stays on your Mac.")
+                Text("Loopback-only by default (127.0.0.1 / localhost) so text stays on your Mac.").caption()
             }
 
             if preferences.cleanupTier == .anthropicCloud
@@ -768,28 +660,22 @@ struct MacDictationSettingsView: View {
                     "Send surrounding text around cursor",
                     isOn: $controller.preferences.cloudCleanup.sendSurroundingContext
                 )
-                caption(
+                Text(
                     preferences.cleanupTier == .anthropicCloud
                         ? "Cloud cleanup uses your selected provider in eligible apps. Choose Automatic to keep coding apps and remote viewers on Rules Only."
-                        : "Only text goes to the cleanup provider. Keys stay in Keychain. Password managers, secure fields and terminals are blocked."
-                )
+                        : "Only text goes to the cleanup provider: the dictation, the words in your personal dictionary and, when that is on, the text around the cursor. Keys stay in Keychain. Password managers, secure fields and terminals are blocked."
+                ).caption()
             }
 
             Toggle("Select-to-Rewrite Edit Mode", isOn: $controller.preferences.editModeEnabled)
-            caption(
+            Text(
                 preferences.editModeEnabled
                     ? "Highlight text in a non-secure app, hold your hotkey, and speak an instruction to rewrite it in place. Never runs in terminals."
                     : "Off by default: dictating with text selected replaces it literally with what you said."
-            )
+            ).caption()
 
             DisclosureGroup(isExpanded: $showsCustomModes) {
-                Picker(
-                    "Active Mode",
-                    selection: Binding(
-                        get: { preferences.activeCustomModeID },
-                        set: { controller.preferences.activeCustomModeID = $0 }
-                    )
-                ) {
+                Picker("Active Mode", selection: $controller.preferences.activeCustomModeID) {
                     Text("None (Use Per-App Style)").tag(Optional<UUID>.none)
                     ForEach(preferences.customModes) { mode in
                         Text(mode.name).tag(Optional(mode.id))
@@ -842,18 +728,12 @@ struct MacDictationSettingsView: View {
                     }
                 }
             } label: {
-                HStack {
-                    Text("Custom Modes")
-                    Spacer()
-                    Text(preferences.activeCustomMode?.name ?? (preferences.customModes.isEmpty ? "None" : "\(preferences.customModes.count) saved"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                disclosureLabel("Custom Modes", detail: preferences.activeCustomMode?.name ?? (preferences.customModes.isEmpty ? "None" : "\(preferences.customModes.count) saved"))
             }
         } header: {
             Text("Cleanup & Rewrite")
         } footer: {
-            footnote("Rules Only is fastest (<10 ms). Apple Intelligence runs on-device; Cloud AI is strictly opt-in text-only.")
+            Text("Rules Only is fastest (<10 ms). Apple Intelligence runs on-device; Cloud AI is strictly opt-in text-only.").caption()
         }
     }
 
@@ -865,9 +745,9 @@ struct MacDictationSettingsView: View {
                 Text("Words & Names")
                 let terms = preferences.vocabulary.terms
                 if terms.isEmpty {
-                    caption("Add names, product terms, and jargon the engine should listen for and spell your way.")
+                    Text("Add names, product terms, and jargon the engine should listen for and spell your way.").caption()
                 } else {
-                    MacDictationFlowLayout(spacing: 6) {
+                    MacFlowLayout(spacing: 6) {
                         ForEach(Array(terms.enumerated()), id: \.offset) { index, term in
                             MacDictationTermChip(term: term) { removeTerm(at: index) }
                         }
@@ -888,18 +768,9 @@ struct MacDictationSettingsView: View {
                 Text("Replacements")
                 let replacements = preferences.vocabulary.replacements
                 if replacements.isEmpty {
-                    caption("Swap what's heard for what you want written, like \"post gress\" → \"Postgres\".")
+                    Text("Swap what's heard for what you want written, like \"post gress\" → \"Postgres\".").caption()
                 } else {
-                    VStack(spacing: 0) {
-                        ForEach(replacements) { replacement in
-                            replacementRow(replacement)
-                            if replacement.id != replacements.last?.id {
-                                Divider()
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    boxed(replacements, id: \.id, row: replacementRow)
                 }
                 HStack(spacing: 8) {
                     TextField("Heard", text: $newReplacementFrom, prompt: Text("When I say"))
@@ -925,8 +796,7 @@ struct MacDictationSettingsView: View {
                     if controller.isScanningProjects {
                         ProgressView().controlSize(.mini)
                     } else if !controller.projectSymbols.isEmpty {
-                        MacPill(
-                            text: "\(controller.projectSymbols.count) symbols",
+                        Pill("\(controller.projectSymbols.count) symbols",
                             symbol: "chevron.left.forwardslash.chevron.right",
                             tint: .blue
                         )
@@ -948,48 +818,37 @@ struct MacDictationSettingsView: View {
                     let synced = controller.syncedProjectSymbols.values.sorted { $0.hostLabel < $1.hostLabel }
                     let hosts = synced.map { $0.hostLabel.isEmpty ? "another Mac" : $0.hostLabel }
                     let count = synced.reduce(0) { $0 + $1.symbols.count }
-                    caption("Also using \(count) symbols synced via iCloud from \(ListFormatter.localizedString(byJoining: hosts)) (names only; no paths or files).")
+                    Text("Also using \(count) symbols synced via iCloud from \(ListFormatter.localizedString(byJoining: hosts)) (names only; no paths or files).").caption()
                 }
                 if preferences.pinnedProjectPaths.isEmpty {
-                    caption("Pin code repositories to bias multi-part file and type names (respects .gitignore; single common words are ignored). Symbol names, never paths, sync to your other Macs.")
+                    Text("Pin code repositories to bias multi-part file and type names (respects .gitignore; single common words are ignored). Symbol names, never paths, sync to your other Macs.").caption()
                 } else {
-                    VStack(spacing: 0) {
-                        ForEach(preferences.pinnedProjectPaths, id: \.self) { path in
-                            HStack(spacing: 8) {
-                                Image(systemName: "folder")
-                                    .foregroundStyle(.secondary)
-                                Text((path as NSString).abbreviatingWithTildeInPath)
-                                    .font(.callout.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer(minLength: 8)
-                                Button {
-                                    controller.preferences.pinnedProjectPaths.removeAll { $0 == path }
-                                } label: {
-                                    Image(systemName: "minus.circle.fill")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.borderless)
-                                .help("Remove folder")
+                    boxed(preferences.pinnedProjectPaths, id: \.self) { path in
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder")
+                                .foregroundStyle(.secondary)
+                            Text((path as NSString).abbreviatingWithTildeInPath)
+                                .font(.callout.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 8)
+                            removeButton("Remove folder") {
+                                controller.preferences.pinnedProjectPaths.removeAll { $0 == path }
                             }
-                            .padding(.vertical, 5)
-                            if path != preferences.pinnedProjectPaths.last { Divider() }
                         }
+                        .padding(.vertical, 5)
                     }
-                    .padding(.horizontal, 8)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
             }
             .padding(.vertical, 2)
 
             if controller.resolvedEngineChoice.engine == .parakeet || controller.isVocabularyBoostInstalled {
                 VStack(alignment: .leading, spacing: 6) {
-                    LabeledContent("Acoustic Vocabulary Boosting (Parakeet)") {
-                        Text(controller.isVocabularyBoostInstalled
-                             ? (controller.resolvedEngineChoice.engine == .parakeet ? "On" : "On with Parakeet")
-                             : "Off until the model is downloaded")
-                            .foregroundStyle(.secondary)
-                    }
+                    LabeledContent(
+                        "Acoustic Vocabulary Boosting (Parakeet)",
+                        value: !controller.isVocabularyBoostInstalled ? "Off until the model is downloaded"
+                            : controller.resolvedEngineChoice.engine == .parakeet ? "On" : "On with Parakeet"
+                    )
                     .help(ModelGuide.Helper.vocabularyBooster.useWhen)
                     HStack(spacing: 8) {
                         Text("Booster Model")
@@ -999,15 +858,11 @@ struct MacDictationSettingsView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         if controller.isDownloadingVocabularyBoost {
-                            ProgressView(value: controller.vocabularyBoostDownloadProgress)
-                                .progressViewStyle(.linear)
-                                .frame(width: 110)
+                            PercentProgress(value: controller.vocabularyBoostDownloadProgress)
+                                .frame(width: 152)
                                 .controlSize(.small)
-                            Text("\(Int((controller.vocabularyBoostDownloadProgress * 100).rounded()))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
                         } else if controller.isVocabularyBoostInstalled {
-                            MacPill(text: "Ready", symbol: "checkmark", tint: .green)
+                            Pill("Ready", symbol: "checkmark", tint: .green)
                             Button(role: .destructive) {
                                 Task { await controller.removeVocabularyBoostModel() }
                             } label: {
@@ -1025,14 +880,14 @@ struct MacDictationSettingsView: View {
                     if let error = controller.vocabularyBoostError {
                         warning(error)
                     }
-                    caption("Automatic: on whenever the model is installed. Improves recognition of custom dictionary words and project symbols when using Parakeet. Skipped automatically on ordinary prose.")
+                    Text("Automatic: on whenever the model is installed. Improves recognition of custom dictionary words and project symbols when using Parakeet. Skipped automatically on ordinary prose.").caption()
                 }
                 .padding(.vertical, 2)
             }
         } header: {
             Text("Personal Dictionary")
         } footer: {
-            footnote("Words and replacements sync through your private iCloud Library zone (never audio) to Mac and iPhone. Prompt and terminal profiles also apply spoken code symbols and keep lowercase dictionary terms lowercase.")
+            Text("Words and replacements sync through your private iCloud Library zone (never audio) to Mac and iPhone. Prompt and terminal profiles also apply spoken code symbols and keep lowercase dictionary terms lowercase.").caption()
         }
     }
 
@@ -1069,19 +924,13 @@ struct MacDictationSettingsView: View {
             }
             Spacer(minLength: 8)
             if replacement.isTooLong {
-                MacPill(text: "Over \(DictationVocabulary.maxReplacementWords) words", symbol: "exclamationmark.triangle", tint: .orange)
+                Pill("Over \(DictationVocabulary.maxReplacementWords) words", symbol: "exclamationmark.triangle", tint: .orange)
             } else if !replacement.isUsable {
-                MacPill(text: "Has no effect", symbol: "exclamationmark.triangle", tint: .orange)
+                Pill("Has no effect", symbol: "exclamationmark.triangle", tint: .orange)
             }
-            Button {
-                removeReplacement(id: replacement.id)
-            } label: {
-                Image(systemName: "minus.circle.fill")
-                    .foregroundStyle(.secondary)
+            removeButton("Remove replacement \(replacement.from)") {
+                controller.preferences.vocabulary.replacements.removeAll { $0.id == replacement.id }
             }
-            .buttonStyle(.borderless)
-            .help("Remove replacement")
-            .accessibilityLabel("Remove replacement \(replacement.from)")
         }
         .padding(.vertical, 6)
     }
@@ -1129,10 +978,6 @@ struct MacDictationSettingsView: View {
         newReplacementTo = ""
     }
 
-    private func removeReplacement(id: UUID) {
-        controller.preferences.vocabulary.replacements.removeAll { $0.id == id }
-    }
-
     // MARK: - History
 
     private var historySection: some View {
@@ -1158,7 +1003,6 @@ struct MacDictationSettingsView: View {
                     MacDictationHistoryRow(
                         entry: entry,
                         copy: { controller.copy(entry) },
-                        paste: { controller.paste(entry) },
                         delete: { controller.deleteHistoryEntry(id: entry.id) }
                     )
                 }
@@ -1179,7 +1023,7 @@ struct MacDictationSettingsView: View {
                     .disabled(entries.isEmpty)
             }
         } footer: {
-            footnote("Text only, kept locally on this Mac and never synced. Paste Last works from this list.")
+            Text("Text only, kept locally on this Mac and never synced. Paste Last pastes the newest entry.").caption()
         }
     }
 
@@ -1189,35 +1033,21 @@ struct MacDictationSettingsView: View {
         let stats = controller.latency
         return Section {
             DisclosureGroup(isExpanded: $showsAdvanced) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("Insertion Method", selection: $controller.preferences.insertion) {
-                        ForEach(MacInsertionMethod.allCases) { method in
-                            Text(method.displayName).tag(method)
-                        }
+                Picker("Insertion Method", selection: $controller.preferences.insertion) {
+                    ForEach(MacInsertionMethod.allCases) { method in
+                        Text(method.displayName).tag(method)
                     }
-                    caption(preferences.insertion.shortDescription)
                 }
+                .explained(preferences.insertion.shortDescription)
                 Toggle("Restore Clipboard After Pasting", isOn: $controller.preferences.restoreClipboard)
                 Toggle("Show Floating Pill (HUD)", isOn: $controller.preferences.showsHUD)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    LabeledContent("Microphone Warm Between Dictations") {
-                        Text(controller.isMicrophoneKeptWarm ? "On" : "Off").foregroundStyle(.secondary)
-                    }
-                    caption(controller.coldStartSummary)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    LabeledContent("Microphone with Bluetooth Headphones") {
-                        Text("Automatic").foregroundStyle(.secondary)
-                    }
-                    caption("Afterword prefers a USB microphone or this Mac's own microphone to keep Bluetooth headphones in high-quality playback.")
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    LabeledContent("Tail After Release") {
-                        Text("Up to \(preferences.effectiveTailPaddingMs) ms").foregroundStyle(.secondary)
-                    }
-                    caption("Automatic: keeps listening briefly after you release the hotkey and stops as soon as you've gone quiet, so your final word isn't clipped.")
-                }
+                LabeledContent("Microphone Warm Between Dictations", value: controller.isMicrophoneKeptWarm ? "On" : "Off")
+                    .explained(controller.coldStartSummary)
+                LabeledContent("Microphone with Bluetooth Headphones", value: "Automatic")
+                    .explained("Afterword prefers a USB microphone or this Mac's own microphone to keep Bluetooth headphones in high-quality playback.")
+                LabeledContent("Tail After Release", value: "Up to \(preferences.effectiveTailPaddingMs) ms")
+                    .explained("Automatic: keeps listening briefly after you release the hotkey and stops as soon as you've gone quiet, so your final word isn't clipped.")
 
                 Toggle("Keep Dictation History", isOn: $controller.preferences.historyEnabled)
                 Picker("Keep History For", selection: $controller.preferences.historyRetentionDays) {
@@ -1296,35 +1126,50 @@ struct MacDictationSettingsView: View {
                             }
                         }
                     }
-                    caption("Off by default and auto-turns off after 7 days. Captures raw/cleaned transcripts, audio levels, and optional 16 kHz WAV clips locally in Application Support (never synced, never logged to system logs, and never recorded in password managers or secure fields).")
+                    Text("Off by default and auto-turns off after 7 days. Captures raw/cleaned transcripts, audio levels, and optional 16 kHz WAV clips locally in Application Support (never synced, never logged to system logs, and never recorded in password managers or secure fields).").caption()
                 }
             } label: {
-                HStack {
-                    Text("Advanced & Diagnostics")
-                    Spacer()
-                    if let p50 = stats.p50 {
-                        Text("p50 \(p50) ms")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                disclosureLabel("Advanced & Diagnostics", detail: stats.p50.map { "p50 \($0) ms" })
             }
         }
     }
 
     // MARK: - Helpers
 
-    private func caption(_ text: String) -> some View {
-        Text(text)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+    private func disclosureLabel(_ title: String, detail: String?) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            if let detail {
+                Text(detail)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
-    private func footnote(_ text: String) -> some View {
-        Text(text)
-            .font(.caption)
-            .foregroundStyle(.secondary)
+    /// Rows in a box of their own, with a line between them.
+    private func boxed<Item, ID: Hashable>(
+        _ items: [Item], id: KeyPath<Item, ID>, @ViewBuilder row: @escaping (Item) -> some View
+    ) -> some View {
+        VStack(spacing: 0) {
+            ForEach(items, id: id) { item in
+                row(item)
+                if item[keyPath: id] != items.last?[keyPath: id] { Divider() }
+            }
+        }
+        .padding(.horizontal, 8)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    private func removeButton(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "minus.circle.fill")
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.borderless)
+        .help(label)
+        .accessibilityLabel(label)
     }
 
     private func warning(_ text: String) -> some View {
@@ -1467,7 +1312,6 @@ private struct MacDictationTermChip: View {
 private struct MacDictationHistoryRow: View {
     let entry: DictationHistoryEntry
     let copy: () -> Void
-    let paste: () -> Void
     let delete: () -> Void
 
     var body: some View {
@@ -1503,8 +1347,6 @@ private struct MacDictationHistoryRow: View {
 
             HStack(spacing: 2) {
                 iconButton("doc.on.doc", help: "Copy", action: copy)
-                    .disabled(entry.text.isEmpty)
-                iconButton("arrow.down.doc", help: "Paste into the focused app", action: paste)
                     .disabled(entry.text.isEmpty)
                 iconButton("trash", help: "Delete", action: delete)
             }
@@ -1545,55 +1387,6 @@ private struct MacDictationHistoryRow: View {
         case .paste: "doc.on.clipboard"
         case .notInserted: "exclamationmark.circle"
         }
-    }
-}
-
-/// Wraps its children onto as many lines as needed.
-private struct MacDictationFlowLayout: Layout {
-    var spacing: CGFloat = 6
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let rows = arrange(width: proposal.width ?? .infinity, subviews: subviews)
-        let width = rows.map(\.width).max() ?? 0
-        let height = rows.map(\.height).reduce(0, +) + spacing * CGFloat(max(rows.count - 1, 0))
-        return CGSize(width: proposal.width ?? width, height: height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var y = bounds.minY
-        for row in arrange(width: bounds.width, subviews: subviews) {
-            var x = bounds.minX
-            for index in row.indices {
-                let size = subviews[index].sizeThatFits(.unspecified)
-                subviews[index].place(at: CGPoint(x: x, y: y + (row.height - size.height) / 2), proposal: ProposedViewSize(size))
-                x += size.width + spacing
-            }
-            y += row.height + spacing
-        }
-    }
-
-    private struct Row {
-        var indices: [Int] = []
-        var width: CGFloat = 0
-        var height: CGFloat = 0
-    }
-
-    private func arrange(width maxWidth: CGFloat, subviews: Subviews) -> [Row] {
-        var rows: [Row] = []
-        var current = Row()
-        for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(.unspecified)
-            let needed = current.indices.isEmpty ? size.width : current.width + spacing + size.width
-            if needed > maxWidth, !current.indices.isEmpty {
-                rows.append(current)
-                current = Row()
-            }
-            current.width = current.indices.isEmpty ? size.width : current.width + spacing + size.width
-            current.height = max(current.height, size.height)
-            current.indices.append(index)
-        }
-        if !current.indices.isEmpty { rows.append(current) }
-        return rows
     }
 }
 
