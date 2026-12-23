@@ -112,7 +112,10 @@ final class AfterwordStore: ObservableObject {
     private var isEnforcingCacheLimit = false
     private var needsAnotherCacheEnforcement = false
     private var keyboardPrefsObserver: KeyboardBridgeSignalObserver?
-    private var isApplyingCloudDictationToKeyboard = false
+    #endif
+    #if os(iOS) || os(macOS)
+    /// The latest dictionary exchange with the sync ledger; each waits for the one before it.
+    private var dictationExchange: Task<Bool, Never>?
     #endif
     #if os(macOS)
     /// Picks up `afterword-import` commits and upload approvals made while the app runs (docs/IMPORT.md).
@@ -322,10 +325,10 @@ final class AfterwordStore: ObservableObject {
                             }
                         }
                     },
-                    onDictationLedgerChanged: { [weak self] ledger in
+                    onDictationLedgerChanged: { [weak self] in
                         DispatchQueue.main.async {
-                            MainActor.assumeIsolated {
-                                self?.applyRemoteDictationLedger(ledger)
+                            Task { @MainActor [weak self] in
+                                await self?.syncDictation(applyingLedger: true)
                             }
                         }
                     },
@@ -333,7 +336,12 @@ final class AfterwordStore: ObservableObject {
                 )
                 cloudSync = sync
                 // Start CKSyncEngine eagerly so silent push/background wakes process even before UI opens.
-                Task { await sync.startIfNeeded() }
+                // Words the keyboard added while the app wasn't running are recorded first, before any
+                // remote change is fetched; `startIfNeeded` queues them for upload.
+                Task { [weak self] in
+                    await self?.exchangeDictation(applyingLedger: true, atLaunch: true)
+                    await sync.startIfNeeded()
+                }
                 #if os(macOS)
                 let watcher = ImportLibraryChangeWatcher(libraryRoot: rootURL) { [weak self] in
                     Task { @MainActor [weak self] in await self?.handleExternalImportChange() }
@@ -441,12 +449,10 @@ final class AfterwordStore: ObservableObject {
             // and up to CloudKit's `Library` zone.
             keyboardPrefsObserver = KeyboardBridgeSignalObserver(.preferences) { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.isApplyingCloudDictationToKeyboard,
+                    guard let self,
                           let bridge = self.dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
-                    let preferences = bridge.preferences
-                    let vocabulary = preferences.vocabulary
-                    SharedSpeechModels.mirrorPreferences(preferences, log: self.log)
-                    await self.cloudSync?.syncLocalDictation(vocabulary: vocabulary, appProfiles: nil)
+                    SharedSpeechModels.mirrorPreferences(bridge.preferences, log: self.log)
+                    await self.syncDictation(applyingLedger: false)
                 }
             }
         }
@@ -477,9 +483,9 @@ final class AfterwordStore: ObservableObject {
                 defaults: defaults,
                 log: log
             )
-            controller.onSyncedPreferencesChanged = { [weak self] vocabulary, appProfiles in
+            controller.onSyncedPreferencesChanged = { [weak self] in
                 Task { @MainActor [weak self] in
-                    await self?.cloudSync?.syncLocalDictation(vocabulary: vocabulary, appProfiles: appProfiles)
+                    await self?.syncDictation(applyingLedger: false)
                 }
             }
             // Pinned-project symbols this Mac scans go to its own `Library`-zone record, so a Mac
@@ -492,18 +498,6 @@ final class AfterwordStore: ObservableObject {
             }
             dictation = controller
             controller.start()
-            Task { @MainActor [weak self, weak controller] in
-                guard let self, let controller, let cloudSync = self.cloudSync else { return }
-                let ledger = await cloudSync.currentDictationLedger()
-                if !ledger.terms.isEmpty || !ledger.replacements.isEmpty || !ledger.appProfiles.isEmpty {
-                    controller.applySyncedLedger(ledger)
-                } else if !controller.preferences.vocabulary.isEmpty || !controller.preferences.appProfiles.overrides.isEmpty {
-                    await cloudSync.syncLocalDictation(
-                        vocabulary: controller.preferences.vocabulary,
-                        appProfiles: controller.preferences.appProfiles
-                    )
-                }
-            }
             if let coordinator = transcription {
                 // Settings' Remove unloads the model from dictation first; a download (or removal)
                 // refreshes dictation's installed list and warms the selected model when it arrives.
@@ -654,10 +648,12 @@ final class AfterwordStore: ObservableObject {
         transcription?.scheduleDrain()
         #if os(iOS)
         await ingestSharedInboxIfNeeded()
-        // Settings changed in the keyboard while the app was suspended reach other apps now.
+        // Settings changed in the keyboard while the app was suspended reach other apps now, and words
+        // it added are recorded for upload before the next fetch.
         if let bridge = dictationSession?.bridge ?? KeyboardBridge.shared() {
             SharedSpeechModels.mirrorPreferences(bridge.preferences, log: log)
         }
+        await exchangeDictation(applyingLedger: true)
         #endif
         let syncedRecently = lastLaunchSyncAt.map { Date().timeIntervalSince($0) < 15 } ?? false
         if !DemoSeedService.shouldSeedOnLaunch && !syncedRecently {
@@ -951,24 +947,65 @@ final class AfterwordStore: ObservableObject {
         await refreshLibrary()
     }
 
-    /// Applies remote personal-dictionary & per-app profile changes from CloudKit `Library` zone.
-    private func applyRemoteDictationLedger(_ ledger: DictationSyncLedger) {
-        #if os(macOS)
-        dictation?.applySyncedLedger(ledger)
-        #elseif os(iOS)
-        guard let bridge = dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
-        isApplyingCloudDictationToKeyboard = true
-        defer { isApplyingCloudDictationToKeyboard = false }
-        let before = bridge.preferences.vocabulary
-        let updated = bridge.updatePreferences { prefs in
-            ledger.applyVocabulary(to: &prefs)
+    /// Exchanges dictionary changes with the sync ledger, then uploads the ones made on this device.
+    private func syncDictation(applyingLedger: Bool) async {
+        if await exchangeDictation(applyingLedger: applyingLedger) {
+            _ = await cloudSync?.syncNow()
         }
-        if updated.vocabulary != before {
+    }
+
+    /// Records this device's personal-dictionary & per-app profile changes in the sync ledger, then with
+    /// `applyingLedger` brings the preferences up to date with it. Returns whether there is something new
+    /// to upload.
+    ///
+    /// Exchanges run one at a time and read the preferences as they start, so an add and its removal are
+    /// recorded in that order. The app's own write comes back as a preferences signal, but by then the
+    /// ledger knows this device holds those words, so it finds nothing to record.
+    @discardableResult
+    private func exchangeDictation(applyingLedger: Bool, atLaunch: Bool = false) async -> Bool {
+        let previous = dictationExchange
+        let exchange = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            return await self?.runDictationExchange(applyingLedger: applyingLedger, atLaunch: atLaunch) ?? false
+        }
+        dictationExchange = exchange
+        return await exchange.value
+    }
+
+    private func runDictationExchange(applyingLedger: Bool, atLaunch: Bool) async -> Bool {
+        guard let cloudSync else { return false }
+        #if os(macOS)
+        guard let dictation else { return false }
+        var (ledger, hasLocalChanges) = await cloudSync.recordLocalDictation(
+            vocabulary: dictation.preferences.vocabulary,
+            appProfiles: dictation.preferences.appProfiles,
+            atLaunch: atLaunch
+        )
+        guard applyingLedger else { return hasLocalChanges }
+        dictation.applySyncedLedger(ledger)
+        ledger.matchBase(vocabulary: dictation.preferences.vocabulary, appProfiles: dictation.preferences.appProfiles)
+        #else
+        guard let bridge = dictationSession?.bridge ?? KeyboardBridge.shared() else { return false }
+        var (ledger, hasLocalChanges) = await cloudSync.recordLocalDictation(
+            vocabulary: bridge.preferences.vocabulary,
+            appProfiles: nil,
+            atLaunch: atLaunch
+        )
+        guard applyingLedger else { return hasLocalChanges }
+        let before = bridge.preferences
+        var projected = before
+        ledger.applyVocabulary(to: &projected)
+        if projected != before {
+            let updated = bridge.updatePreferences { ledger.applyVocabulary(to: &$0) }
             SharedSpeechModels.mirrorVocabulary(updated.vocabulary, log: log)
             KeyboardBridgeSignal.preferences.post()
             log.info("Synced CloudKit dictation dictionary into iPhone keyboard (\(updated.vocabulary.cleanedTerms.count) terms)")
         }
+        // Read back: a write the App Group refused must not count as words this iPhone has.
+        ledger.matchBase(vocabulary: bridge.preferences.vocabulary)
         #endif
+        await cloudSync.setDictationBase(ledger.base)
+        return hasLocalChanges
     }
     #endif
 

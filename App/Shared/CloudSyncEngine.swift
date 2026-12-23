@@ -242,8 +242,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// Recordings that a remote change moved to Trash, tombstoned, or deleted, so the app can stop
     /// playback and cancel/prune transcription work for them.
     private let onRecordingsRemoved: (@Sendable (Set<UUID>) -> Void)?
-    /// Fired when remote personal-dictionary or per-app profile records update the synced ledger.
-    private let onDictationLedgerChanged: (@Sendable (DictationSyncLedger) -> Void)?
+    /// Fired once per fetch or send event whose personal-dictionary or per-app profile records updated
+    /// the synced ledger.
+    private let onDictationLedgerChanged: (@Sendable () -> Void)?
     /// Fired when another Mac's pinned-project symbols arrive or go away.
     private let onProjectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)?
     /// This install's `DictationProjectSymbols` host ID.
@@ -253,6 +254,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private var state: DurableSyncState
     private var dictationLedger: DictationSyncLedger
     private let dictationLedgerURL: URL
+    /// Remote records were merged into the ledger since it was last published (`publishDictationMerges`).
+    private var hasUnpublishedDictationMerges = false
     /// True while any pause applies: iCloud data purged, a different Apple Account, or signed out.
     private var paused = false
     private var isSignedOut = false
@@ -294,7 +297,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         onLibraryChanged: @escaping @Sendable () -> Void,
         onStatusChanged: @escaping @Sendable (CloudSyncStatus) -> Void,
         onRecordingsRemoved: (@Sendable (Set<UUID>) -> Void)? = nil,
-        onDictationLedgerChanged: (@Sendable (DictationSyncLedger) -> Void)? = nil,
+        onDictationLedgerChanged: (@Sendable () -> Void)? = nil,
         onProjectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = nil
     ) throws {
         self.role = role
@@ -574,23 +577,40 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     }
 
     /// Reconciles local personal dictionary & optional per-app profile overrides into the `Library`-zone
-    /// sync ledger and queues any changed/tombstoned per-entry records for CloudKit upload.
-    func syncLocalDictation(vocabulary: DictationVocabulary, appProfiles: DictationAppProfiles?) async {
+    /// sync ledger and queues any changed/tombstoned per-entry records for CloudKit upload (the next
+    /// `syncNow` sends them). Returns the ledger, for the caller to show on this device.
+    func recordLocalDictation(
+        vocabulary: DictationVocabulary,
+        appProfiles: DictationAppProfiles?,
+        atLaunch: Bool
+    ) -> (ledger: DictationSyncLedger, hasLocalChanges: Bool) {
+        let previous = dictationLedger
+        if atLaunch {
+            dictationLedger.forgetMissingFromBase(vocabulary: vocabulary, appProfiles: appProfiles)
+        }
         let dirty = dictationLedger.reconcileLocal(vocabulary: vocabulary, appProfiles: appProfiles)
-        guard !dirty.isEmpty else { return }
-        state.dirtyDictationTerms.formUnion(dirty.termKeys)
-        state.dirtyDictationReplacements.formUnion(dirty.replacementIDs)
-        state.dirtyDictationProfiles.formUnion(dirty.profileKeys)
-        persistDictationLedger()
-        persistState()
-        if let engine {
+        if !dirty.isEmpty {
+            state.dirtyDictationTerms.formUnion(dirty.termKeys)
+            state.dirtyDictationReplacements.formUnion(dirty.replacementIDs)
+            state.dirtyDictationProfiles.formUnion(dirty.profileKeys)
+            // Before the ledger: a crash in between then finds the change again at launch, instead of
+            // a ledger that already has it and never uploads it.
+            persistState()
+        }
+        if dictationLedger != previous {
+            persistDictationLedger()
+        }
+        if !dirty.isEmpty, let engine {
             enqueuePendingChanges(on: engine)
         }
-        _ = await syncNow(sendOnly: false)
+        return (dictationLedger, !dirty.isEmpty)
     }
 
-    func currentDictationLedger() -> DictationSyncLedger {
-        dictationLedger
+    /// Remembers what this device's preferences hold, now that a ledger's changes are saved in them.
+    func setDictationBase(_ base: DictationSyncLedger.Base?) {
+        guard dictationLedger.base != base else { return }
+        dictationLedger.base = base
+        persistDictationLedger()
     }
 
     /// Mac: publishes the multi-part identifiers this Mac scanned from its pinned project folders
@@ -1585,6 +1605,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     }
                 }
             }
+            publishDictationMerges()
             persistStateAndFlushServerRecords()
             enqueuePendingChanges(on: syncEngine)
             if changed {
@@ -1771,6 +1792,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             }
         }
 
+        publishDictationMerges()
         persistStateAndFlushServerRecords()
         enqueuePendingChanges(on: syncEngine)
         if libraryUpdated {
@@ -1892,38 +1914,32 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
             case .dictationTerm(let key):
                 if let remote = try? CloudKitSchema.decodeDictationTerm(from: serverRecord) {
-                    let changed = dictationLedger.merge(remoteTerm: remote)
-                    persistDictationLedger()
+                    if dictationLedger.merge(remoteTerm: remote) { hasUnpublishedDictationMerges = true }
                     if dictationLedger.terms[key] == remote {
                         state.dirtyDictationTerms.remove(key)
                     } else {
                         state.dirtyDictationTerms.insert(key)
                     }
-                    if changed { onDictationLedgerChanged?(dictationLedger) }
                 }
 
             case .dictationReplacement(let id):
                 if let remote = try? CloudKitSchema.decodeDictationReplacement(from: serverRecord) {
-                    let changed = dictationLedger.merge(remoteReplacement: remote)
-                    persistDictationLedger()
+                    if dictationLedger.merge(remoteReplacement: remote) { hasUnpublishedDictationMerges = true }
                     if dictationLedger.replacements[id] == remote {
                         state.dirtyDictationReplacements.remove(id)
                     } else {
                         state.dirtyDictationReplacements.insert(id)
                     }
-                    if changed { onDictationLedgerChanged?(dictationLedger) }
                 }
 
             case .dictationProfile(let key):
                 if let remote = try? CloudKitSchema.decodeDictationProfile(from: serverRecord) {
-                    let changed = dictationLedger.merge(remoteProfile: remote)
-                    persistDictationLedger()
+                    if dictationLedger.merge(remoteProfile: remote) { hasUnpublishedDictationMerges = true }
                     if dictationLedger.appProfiles[key] == remote {
                         state.dirtyDictationProfiles.remove(key)
                     } else {
                         state.dirtyDictationProfiles.insert(key)
                     }
-                    if changed { onDictationLedgerChanged?(dictationLedger) }
                 }
             }
 
@@ -2091,10 +2107,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
         case .dictationTerm(let key):
             let remote = try CloudKitSchema.decodeDictationTerm(from: record)
-            if dictationLedger.merge(remoteTerm: remote) {
-                persistDictationLedger()
-                onDictationLedgerChanged?(dictationLedger)
-            }
+            if dictationLedger.merge(remoteTerm: remote) { hasUnpublishedDictationMerges = true }
             if let merged = dictationLedger.terms[key], merged != remote {
                 state.dirtyDictationTerms.insert(key)
             }
@@ -2102,10 +2115,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
         case .dictationReplacement(let id):
             let remote = try CloudKitSchema.decodeDictationReplacement(from: record)
-            if dictationLedger.merge(remoteReplacement: remote) {
-                persistDictationLedger()
-                onDictationLedgerChanged?(dictationLedger)
-            }
+            if dictationLedger.merge(remoteReplacement: remote) { hasUnpublishedDictationMerges = true }
             if let merged = dictationLedger.replacements[id], merged != remote {
                 state.dirtyDictationReplacements.insert(id)
             }
@@ -2113,10 +2123,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
         case .dictationProfile(let key):
             let remote = try CloudKitSchema.decodeDictationProfile(from: record)
-            if dictationLedger.merge(remoteProfile: remote) {
-                persistDictationLedger()
-                onDictationLedgerChanged?(dictationLedger)
-            }
+            if dictationLedger.merge(remoteProfile: remote) { hasUnpublishedDictationMerges = true }
             if let merged = dictationLedger.appProfiles[key], merged != remote {
                 state.dirtyDictationProfiles.insert(key)
             }
@@ -2514,6 +2521,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 handleAcceptFailure(error, recordID: record.recordID)
             }
         }
+        publishDictationMerges()
         persistStateAndFlushServerRecords()
         enqueuePendingChanges(on: engine)
         if changed {
@@ -2578,6 +2586,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             }
             container.privateCloudDatabase.add(operation)
         }
+    }
+
+    /// Saves the ledger and tells the app once, after every dictionary record of an event is merged.
+    private func publishDictationMerges() {
+        guard hasUnpublishedDictationMerges else { return }
+        hasUnpublishedDictationMerges = false
+        persistDictationLedger()
+        onDictationLedgerChanged?()
     }
 
     private func persistDictationLedger() {
