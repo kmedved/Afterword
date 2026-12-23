@@ -415,17 +415,25 @@ actor MacDictationTranscriber {
                 await gate.tryRunIfIdle { await store.wakeDictationGPU(variant: variant) }
             }
         }
-        let (ledger, gate, decode) = (ledger, decodeGate, windowDecoder(for: model, context: context))
+        let (ledger, gate) = (ledger, decodeGate)
+        let (preview, decode) = (decoder(for: model, context: context), windowDecoder(for: model, context: context))
         var configuration = WhisperUtteranceDecoder.Configuration.cohere
         if case .parakeet = model {
             configuration = .parakeet
             configuration.minimumClipSamples = ParakeetModelStore.dictationMinimumSamples
         }
-        return MacWindowDictationSession(
-            model: model,
+        let previewConfiguration: LiveTranscriptionSession.Configuration = switch model {
+        case .cohere(CohereModelCatalog.cohereNanoID): .cohereNano
+        case .parakeet: .parakeetDictation
+        default: .general
+        }
+        return MacWindowDictationSession(model: model, windows: DictationWindowSession(
             configuration: configuration,
-            cadence: configuration == .cohere ? 0.3 : 0.8,
+            preview: previewConfiguration,
             onEnd: { ledger.release(model) },
+            previewDecode: { samples, includeTiming in
+                try await gate.tryRunIfIdle { try await preview(samples, includeTiming) } ?? LiveTranscriptionDecodeResult(text: "")
+            },
             decode: { samples in
                 do {
                     return try await gate.run { try await decode(samples) }
@@ -433,28 +441,46 @@ actor MacDictationTranscriber {
                     throw Self.mapError(error, model: model)
                 }
             }
-        )
+        ))
     }
 
-    private func windowDecoder(
+    /// Decodes one window as `model` hears it, with its words' times when asked.
+    private func decoder(
         for model: MacDictationModel, context: MacDictationRecognitionContext
-    ) -> WhisperUtteranceDecoder.WindowDecoder {
+    ) -> LiveTranscriptionSession.Decoder {
         let locale = context.locale
         guard case .parakeet(let variant) = model else {
             let (store, variant, verbatim) = (cohereStore, model.variant ?? "", context.verbatim)
-            return {
-                try await store.transcribeDictationWindow(
-                    samples: $0, locale: locale, variant: variant, includeTiming: false, verbatim: verbatim
-                ).text
+            return { samples, includeTiming in
+                let decoded = try await store.transcribeDictationWindow(
+                    samples: samples, locale: locale, variant: variant, includeTiming: includeTiming, verbatim: verbatim
+                )
+                return LiveTranscriptionDecodeResult(text: decoded.text, words: decoded.words)
             }
         }
         let (store, compute) = (parakeetStore, compute)
-        guard context.vocabularyBoostingEnabled, !context.boostingTerms.isEmpty,
-              let booster = vocabularyBooster, booster.isInstalled() else {
-            return { try await store.transcribeDictationSamples($0, locale: locale, variant: variant, compute: compute) }
-        }
-        return { samples in
+        return { samples, includeTiming in
             let decoded = try await store.transcribeDictationSamplesWithTimings(samples, locale: locale, variant: variant, compute: compute)
+            return LiveTranscriptionDecodeResult(
+                text: decoded.text, words: includeTiming ? ParakeetModelStore.words(from: decoded.tokenTimings) : []
+            )
+        }
+    }
+
+    /// Decodes one window for the text: like `decoder`, with Parakeet's vocabulary boosting.
+    private func windowDecoder(
+        for model: MacDictationModel, context: MacDictationRecognitionContext
+    ) -> WhisperUtteranceDecoder.WindowDecoder {
+        guard case .parakeet(let variant) = model, context.vocabularyBoostingEnabled, !context.boostingTerms.isEmpty,
+              let booster = vocabularyBooster, booster.isInstalled() else {
+            let decode = decoder(for: model, context: context)
+            return { try await decode($0, false).text }
+        }
+        let (store, compute) = (parakeetStore, compute)
+        return { samples in
+            let decoded = try await store.transcribeDictationSamplesWithTimings(
+                samples, locale: context.locale, variant: variant, compute: compute
+            )
             return await booster.rescoreIfApplicable(
                 text: decoded.text, tokenTimings: decoded.tokenTimings, audioSamples: samples, terms: context.boostingTerms
             )
@@ -891,20 +917,13 @@ private extension AVAudioPCMBuffer {
 
 // MARK: - Cohere and Parakeet
 
-/// `DictationWindowSession` as a Mac dictation: names the model, and lets go of it when the session ends.
+/// `DictationWindowSession` as a Mac dictation: names the model.
 private final class MacWindowDictationSession: MacDictationRecognitionSession {
     private let model: MacDictationModel
     private let windows: DictationWindowSession
 
-    init(
-        model: MacDictationModel,
-        configuration: WhisperUtteranceDecoder.Configuration,
-        cadence: Double,
-        onEnd: @escaping @Sendable () -> Void,
-        decode: @escaping WhisperUtteranceDecoder.WindowDecoder
-    ) {
-        self.model = model
-        windows = DictationWindowSession(configuration: configuration, cadence: cadence, onEnd: onEnd, decode: decode)
+    init(model: MacDictationModel, windows: DictationWindowSession) {
+        (self.model, self.windows) = (model, windows)
     }
 
     var partials: AsyncStream<String>? { windows.partials }

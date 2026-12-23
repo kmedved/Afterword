@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-/// Feeds a recording's captured PCM into a `LiveTranscriptionSession` from a real-time capture callback
+/// Feeds captured PCM (a recording's, a dictation's) into a `LiveTranscriptionSession` from a real-time capture callback
 /// without dropping audio and without building a backlog.
 ///
 /// Capture pushes small chunks (about 0.1 s) far more often than a large model can decode. Queuing each

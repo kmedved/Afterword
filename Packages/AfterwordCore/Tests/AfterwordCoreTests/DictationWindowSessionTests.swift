@@ -13,52 +13,48 @@ struct DictationWindowSessionTests {
         return (0..<(ms * 16)).map { peak * sinf(2 * .pi * hertz * Float($0) / 16_000) }
     }
 
-    /// A second of speech and the start of a pause, decoded before the key comes up; then `ending`.
-    private func dictate(ending: [Float]) async throws -> (text: String, decodes: Int) {
-        let decodes = Mutex(0)
-        let session = DictationWindowSession(configuration: .cohere) { samples in
-            decodes.withLock { $0 += 1 }
-            return "\(samples.count)"
+    @Test("The text is one decode of everything captured, however soft the ending on a quiet microphone")
+    func decodesASoftEnding() async throws {
+        let consonant = zip(tone(Self.roomDB, ms: 40), tone(Self.roomDB - 3, ms: 40, hertz: 6_000)).map(+)
+        for ending in [consonant] + [2, 6, 20].map({ tone(Self.roomDB + $0, ms: 40) }) {
+            let decoded = Mutex([[Float]]())
+            let session = DictationWindowSession(
+                configuration: .cohere, preview: .general,
+                previewDecode: { _, _ in LiveTranscriptionDecodeResult(text: "preview") },
+                decode: { samples in
+                    decoded.withLock { $0.append(samples) }
+                    return "text"
+                }
+            )
+            // Speech and the start of a pause, shown in the HUD before the key comes up.
+            let speech = tone(Self.roomDB, ms: 200) + tone(-38, ms: 1_000) + tone(Self.roomDB, ms: 100)
+            session.append(speech)
+            for await text in session.partials where text == "preview" { break }
+            session.append(ending)
+            #expect(try await session.finish() == ("text", 21_440))
+            #expect(decoded.withLock { $0 } == [speech + ending])
         }
-        session.append(tone(Self.roomDB, ms: 200) + tone(-20, ms: 1_000) + tone(Self.roomDB, ms: 100))
-        for await text in session.partials where text == "20800" { break }
-        session.append(ending)
-        return (try await session.finish().text, decodes.withLock { $0 })
     }
 
-    @Test("The decode made in the pause is the text when only the room follows it")
-    func reusesTheDecodeFromThePause() async throws {
-        let result = try await dictate(ending: tone(Self.roomDB, ms: 40))
-        #expect(result == ("20800", 1))
-    }
-
-    @Test("A soft last word after the pause is always decoded", arguments: [6, 20] as [Float])
-    func decodesASoftEnding(aboveTheRoom dB: Float) async throws {
-        let result = try await dictate(ending: tone(Self.roomDB + dB, ms: 40))
-        #expect(result == ("21440", 2))
-    }
-
-    @Test("A last consonant below the room's own level is always decoded")
-    func decodesAFinalConsonant() async throws {
-        let hiss = zip(tone(Self.roomDB, ms: 40), tone(Self.roomDB - 3, ms: 40, hertz: 6_000)).map(+)
-        let result = try await dictate(ending: hiss)
-        #expect(result == ("21440", 2))
-    }
-
-    @Test("An early decode that fails costs nothing; the last one failing is the dictation's error")
-    func survivesAFailedEarlyDecode() async throws {
+    @Test("A preview that fails costs nothing; the last decode failing is the dictation's error")
+    func survivesAFailedPreview() async throws {
         struct Failure: Error {}
-        for failures in [1, 2] {
-            let (started, start) = AsyncStream<Void>.makeStream()
-            let decodes = Mutex(0)
-            let session = DictationWindowSession(configuration: .cohere) { samples in
-                start.yield()
-                if decodes.withLock({ $0 += 1; return $0 }) <= failures { throw Failure() }
-                return "\(samples.count)"
-            }
+        for isWorking in [true, false] {
+            let (previewed, preview) = AsyncStream<Void>.makeStream()
+            let session = DictationWindowSession(
+                configuration: .cohere, preview: .general,
+                previewDecode: { _, _ in
+                    preview.yield()
+                    throw Failure()
+                },
+                decode: { samples in
+                    guard isWorking else { throw Failure() }
+                    return "\(samples.count)"
+                }
+            )
             session.append(tone(-20, ms: 1_000) + tone(Self.roomDB, ms: 100))
-            for await _ in started { break }
-            if failures == 1 {
+            for await _ in previewed { break }
+            if isWorking {
                 #expect(try await session.finish().text == "17600")
             } else {
                 await #expect(throws: Failure.self) { try await session.finish() }
