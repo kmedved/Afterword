@@ -112,18 +112,14 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
     @State private var diagnosticExportURL: URL?
     @State private var confirmsPurgeDiagnostics = false
-    @State private var now = Date()
-    private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    /// What the keyboard last reported about Full Access, read again while this page shows.
+    @State private var fullAccessReport: KeyboardBridge.FullAccessReport?
 
     init(store: AfterwordStore) {
         self.store = store
-        _model = StateObject(wrappedValue: KeyboardSettingsModel(
-            bridge: store.dictationSession?.bridge ?? KeyboardBridge.shared()
-        ))
-    }
-
-    private var fullAccessReport: KeyboardBridge.FullAccessReport? {
-        model.bridge?.fullAccessReport
+        let bridge = store.dictationSession?.bridge ?? KeyboardBridge.shared()
+        _model = StateObject(wrappedValue: KeyboardSettingsModel(bridge: bridge))
+        _fullAccessReport = State(initialValue: bridge?.fullAccessReport)
     }
 
     private var isSetupComplete: Bool {
@@ -171,9 +167,13 @@ struct iPhoneKeyboardSettingsView: View {
         } message: {
             Text("Deletes all locally captured typing logs, dictation logs, and diagnostic audio clips on this iPhone.")
         }
-        .onReceive(clock) {
-            now = $0
-            model.reloadLastDictation()
+        .task {
+            // Both only redraw the page when they changed.
+            while !Task.isCancelled {
+                fullAccessReport = model.bridge?.fullAccessReport
+                model.reloadLastDictation()
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             model.reload()
@@ -471,7 +471,7 @@ struct iPhoneKeyboardSettingsView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    warmStatusBadge
+                    TimelineView(.periodic(from: .now, by: 1)) { warmStatusBadge(at: $0.date) }
                     Spacer()
                     if store.dictationSession?.isWarm == true {
                         Button("Stop", systemImage: "stop.fill") {
@@ -588,7 +588,7 @@ struct iPhoneKeyboardSettingsView: View {
         }
     }
 
-    private var warmStatusBadge: some View {
+    private func warmStatusBadge(at now: Date) -> some View {
         let session = store.dictationSession
         let state = session?.state ?? .offline
         let title: String
