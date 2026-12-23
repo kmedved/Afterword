@@ -64,7 +64,7 @@ struct AutomaticDictationTests {
 
         let phone = try JSONDecoder().decode(KeyboardPreferences.self, from: old)
         #expect(KeyboardDictationRoute.resolve(
-            hasFullAccess: true, captureMode: phone.captureMode, supportsInKeyboardCapture: true,
+            hasFullAccess: true, supportsInKeyboardCapture: true,
             inKeyboardUnavailable: false, isWarmSessionAvailable: false, memory: .allowed
         ) == .inKeyboard)
         for encoded in try [JSONEncoder().encode(mac), JSONEncoder().encode(phone)] {

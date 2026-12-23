@@ -20,7 +20,17 @@ public struct TypingModelRuntimeSnapshot: Codable, Equatable, Sendable {
         self.footprintMB = footprintMB
     }
 
+    /// `state` is the typing model's status (`KeyboardNeuralLM.Status.logName`), or "off".
     public var displayDetail: String {
+        switch KeyboardNeuralLM.Reason(rawValue: state) {
+        case .notInstalled?: return "Model not installed"
+        case .shortOfMemory?: return "Waiting for the keyboard to have the memory"
+        case .memoryWarning?: return "Paused after memory warning"
+        case .notOnNeuralEngine?: return "Not used: it didn't run on the Neural Engine"
+        case .loadFailed?: return "Not used: it didn't load"
+        case .loadInterrupted?: return "Paused: the keyboard closed while loading it. Turn this off and on to try again"
+        case nil: break
+        }
         switch state {
         case "loaded":
             if let footprintMB { return "Active in keyboard (\(footprintMB) MB)" }
@@ -29,12 +39,6 @@ public struct TypingModelRuntimeSnapshot: Codable, Equatable, Sendable {
             return "Loading in keyboard…"
         case "yielded":
             return "Paused for dictation"
-        case "memory-warning":
-            return "Paused after memory warning"
-        case "interrupted":
-            return "Paused after interrupted load"
-        case "not-installed":
-            return "Model not installed"
         case "off":
             return "Off"
         default:
@@ -87,71 +91,63 @@ public struct DictationAudioLevels: Codable, Equatable, Sendable {
         self.noiseFloorDBFS = noiseFloorDBFS
     }
 
+    /// Reads the clip a second at a time: only its loudness per 20 ms is kept, since this runs in
+    /// the keyboard while the speech model needs the room.
     public static func measure(audioURL: URL) -> DictationAudioLevels? {
         guard let file = try? AVAudioFile(forReading: audioURL) else { return nil }
-        let frameCount = Int(file.length)
-        guard frameCount > 0 else { return nil }
-        let format = file.processingFormat
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(min(frameCount, 16_000 * 120))) else {
-            return nil
+        var meter = Meter(sampleRate: file.processingFormat.sampleRate)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(meter.frame * 50)) else { return nil }
+        while file.framePosition < file.length, (try? file.read(into: buffer)) != nil, buffer.frameLength > 0, let samples = buffer.floatChannelData?[0] {
+            meter.add(UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength)))
         }
-        var samples: [Float] = []
-        samples.reserveCapacity(min(frameCount, 16_000 * 120))
-        while file.framePosition < file.length {
-            buffer.frameLength = 0
-            do {
-                try file.read(into: buffer)
-            } catch {
-                break
-            }
-            let count = Int(buffer.frameLength)
-            guard count > 0, let channel = buffer.floatChannelData?[0] else { break }
-            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: count))
-            if samples.count >= 16_000 * 120 { break }
-        }
-        return measure(samples: samples, sampleRate: format.sampleRate)
+        return meter.levels
     }
 
     public static func measure(samples: [Float], sampleRate: Double = 16_000) -> DictationAudioLevels? {
-        guard !samples.isEmpty else { return nil }
-        var peak: Float = 0
-        var rms: Float = 0
-        samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            vDSP_maxmgv(base, 1, &peak, vDSP_Length(buf.count))
-            vDSP_rmsqv(base, 1, &rms, vDSP_Length(buf.count))
+        var meter = Meter(sampleRate: sampleRate)
+        samples.withUnsafeBufferPointer { meter.add($0) }
+        return meter.levels
+    }
+
+    private struct Meter {
+        /// Samples in 20 ms.
+        let frame: Int
+        private var peak: Float = 0
+        private var squares = 0.0
+        private var count = 0
+        private var loudness: [Float] = []
+
+        init(sampleRate: Double) {
+            frame = max(160, Int((sampleRate * 0.02).rounded()))
         }
-        let frameSize = max(160, Int((sampleRate * 0.02).rounded()))
-        var frameDBs: [Double] = []
-        frameDBs.reserveCapacity(samples.count / frameSize + 1)
-        samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            var offset = 0
-            while offset + frameSize <= buf.count {
-                var frameRMS: Float = 0
-                vDSP_rmsqv(base.advanced(by: offset), 1, &frameRMS, vDSP_Length(frameSize))
-                frameDBs.append(Self.dBFS(Double(frameRMS)))
-                offset += frameSize
+
+        /// The clip's next samples: whole 20 ms frames, but for the last.
+        mutating func add(_ samples: UnsafeBufferPointer<Float>) {
+            guard let base = samples.baseAddress, !samples.isEmpty else { return }
+            peak = max(peak, vDSP.maximumMagnitude(samples))
+            squares += Double(vDSP.sumOfSquares(samples))
+            count += samples.count
+            for start in stride(from: 0, through: samples.count - frame, by: frame) {
+                loudness.append(vDSP.rootMeanSquare(UnsafeBufferPointer(start: base + start, count: frame)))
             }
         }
-        frameDBs.sort()
-        let floorIdx = frameDBs.isEmpty ? 0 : min(frameDBs.count - 1, max(0, Int(Double(frameDBs.count) * 0.10)))
-        let activeIdx = frameDBs.isEmpty ? 0 : min(frameDBs.count - 1, max(0, Int(Double(frameDBs.count) * 0.90)))
-        return DictationAudioLevels(
-            peakDBFS: Self.round2(Self.dBFS(Double(peak))),
-            rmsDBFS: Self.round2(Self.dBFS(Double(rms))),
-            activeP90DBFS: frameDBs.isEmpty ? Self.round2(Self.dBFS(Double(rms))) : Self.round2(frameDBs[activeIdx]),
-            noiseFloorDBFS: frameDBs.isEmpty ? -120 : Self.round2(frameDBs[floorIdx])
-        )
-    }
 
-    private static func dBFS(_ amplitude: Double) -> Double {
-        guard amplitude.isFinite, amplitude > 1e-6 else { return -120 }
-        return max(-120, 20 * log10(amplitude))
-    }
+        var levels: DictationAudioLevels? {
+            guard count > 0 else { return nil }
+            let rms = Self.dBFS((squares / Double(count)).squareRoot())
+            let sorted = loudness.sorted()
+            func quantile(_ share: Double) -> Double? {
+                sorted.isEmpty ? nil : Self.dBFS(Double(sorted[min(sorted.count - 1, Int(Double(sorted.count) * share))]))
+            }
+            return DictationAudioLevels(
+                peakDBFS: Self.dBFS(Double(peak)), rmsDBFS: rms, activeP90DBFS: quantile(0.9) ?? rms, noiseFloorDBFS: quantile(0.1) ?? -120
+            )
+        }
 
-    private static func round2(_ v: Double) -> Double {
-        (v * 100).rounded() / 100
+        private static func dBFS(_ amplitude: Double) -> Double {
+            guard amplitude.isFinite, amplitude > 1e-6 else { return -120 }
+            return (max(-120, 20 * log10(amplitude)) * 100).rounded() / 100
+        }
     }
 }
 
@@ -313,6 +309,7 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
         defaults.removeObject(forKey: Key.expiresAt)
         _ = drainPendingTyping()
         queue.async { [rootDirectory] in
+            Self.removeExports()
             guard let rootDirectory else { return }
             try? FileManager.default.removeItem(at: rootDirectory)
         }
@@ -369,30 +366,16 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
         payload["ts"] = (Date().timeIntervalSince1970 * 1_000).rounded() / 1_000
         guard var data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
         data.append(0x0A)
-        let shouldFlush: Bool
         let now = Date().timeIntervalSince1970
-        lock.lock()
-        pendingTypingLines.append(data)
-        pendingTypingBytes += data.count
-        shouldFlush = flushNow
-            || pendingTypingLines.count >= 64
-            || pendingTypingBytes >= 32_768
-            || (now - lastFlushAt) >= 2.0
-        let batch: [Data]
-        if shouldFlush {
-            batch = pendingTypingLines
-            pendingTypingLines.removeAll(keepingCapacity: true)
-            pendingTypingBytes = 0
-            lastFlushAt = now
-        } else {
-            batch = []
+        let shouldFlush = lock.withLock {
+            pendingTypingLines.append(data)
+            pendingTypingBytes += data.count
+            return flushNow
+                || pendingTypingLines.count >= 64
+                || pendingTypingBytes >= 32_768
+                || (now - lastFlushAt) >= 2.0
         }
-        lock.unlock()
-        if !batch.isEmpty {
-            queue.async { [weak self] in
-                self?.writeBatch(batch, baseName: "typing", maxBytes: Self.maxTypingFileBytes)
-            }
-        }
+        if shouldFlush { flushAsync() }
     }
 
     public func flushAsync() {
@@ -413,13 +396,13 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
     }
 
     private func drainPendingTyping() -> [Data] {
-        lock.lock()
-        let batch = pendingTypingLines
-        pendingTypingLines.removeAll(keepingCapacity: true)
-        pendingTypingBytes = 0
-        lastFlushAt = Date().timeIntervalSince1970
-        lock.unlock()
-        return batch
+        lock.withLock {
+            let batch = pendingTypingLines
+            pendingTypingLines.removeAll(keepingCapacity: true)
+            pendingTypingBytes = 0
+            lastFlushAt = Date().timeIntervalSince1970
+            return batch
+        }
     }
 
     // MARK: - Dictation JSONL & Zero-Copy WAV Ring
@@ -515,8 +498,8 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
         let fm = FileManager.default
         guard fm.fileExists(atPath: rootDirectory.path) else { return nil }
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let outZip = fm.temporaryDirectory.appendingPathComponent("Afterword-Diagnostics-\(stamp).zip")
-        try? fm.removeItem(at: outZip)
+        Self.removeExports()
+        let outZip = fm.temporaryDirectory.appendingPathComponent("\(Self.exportPrefix)\(stamp).zip")
         var coordinatedError: NSError?
         var copied = false
         queue.sync {
@@ -530,9 +513,20 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
         return copied ? outZip : nil
     }
 
+    private static let exportPrefix = "Afterword-Diagnostics-"
+
+    /// Exported archives hold the same text and audio, so they go when it does.
+    private static func removeExports() {
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: fm.temporaryDirectory.path)) ?? [] where name.hasPrefix(exportPrefix) {
+            try? fm.removeItem(at: fm.temporaryDirectory.appendingPathComponent(name))
+        }
+    }
+
     public func purgeAll() {
         _ = drainPendingTyping()
         queue.sync {
+            Self.removeExports()
             guard let rootDirectory else { return }
             try? FileManager.default.removeItem(at: rootDirectory)
         }

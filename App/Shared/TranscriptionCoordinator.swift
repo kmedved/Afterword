@@ -306,7 +306,7 @@ final class TranscriptionCoordinator {
     /// like Parakeet's: it fails fast while anything else uses a model, unloads every other model
     /// first, and never substitutes another engine. The runtime loads from the App Group at the
     /// first dictation (when there is room) and stays for the next ones. Returns the raw text.
-    func transcribeWarmDictationWithCohereNano(audioURL: URL) async throws -> String {
+    func transcribeWarmDictationWithCohereNano(audioURL: URL, verbatim: Bool) async throws -> String {
         guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil,
               !isDownloadingAnyModel, !isWarmDictationRunning else {
             throw WarmDictationError.libraryBusy
@@ -341,18 +341,21 @@ final class TranscriptionCoordinator {
             log.info(String(format: "Cohere Nano loaded for dictation in %.1f s", Date().timeIntervalSince(started)))
         }
         return try await Task.detached(priority: .userInitiated) {
-            try runtime.transcribe(audioURL: audioURL)
+            try runtime.transcribe(audioURL: audioURL, verbatim: verbatim)
         }.value
     }
 
     /// Downloads Cohere Nano into the App Group (verified, unpacked, compiled for the Neural
     /// Engine, then marked complete), for the keyboard and the warm session. Like the other model
     /// downloads on iPhone, never beside a transcription, speaker identification, or dictation.
-    func downloadCohereNanoModel() async {
-        guard !isDownloadingAnyModel else { return }
+    /// Returns false when it's worth trying again later: something else was running, or the
+    /// download was cut short (it goes on from there).
+    @discardableResult
+    func downloadCohereNanoModel() async -> Bool {
+        guard !isDownloadingAnyModel else { return false }
         guard activeAttempt == nil, !isWorkerRunning, activeDiarizationRecordingID == nil, !isWarmDictationRunning else {
             cohereNanoDownloadError = "Wait for the current transcription, speaker identification, or dictation to finish."
-            return
+            return false
         }
         cohereNanoDownloadError = nil
         isDownloadingCohereNano = true
@@ -367,6 +370,7 @@ final class TranscriptionCoordinator {
         }
         // Compiling the encoder takes memory: nothing else stays loaded beside it.
         await prepareMemory(for: .cohereNano)
+        var isSettled = true
         let onProgress: @Sendable (Double) -> Void = { [weak self] share in
             Task { @MainActor [weak self] in
                 guard let self, self.isDownloadingCohereNano, !self.isPreparingCohereNano else { return }
@@ -392,10 +396,8 @@ final class TranscriptionCoordinator {
                 await SharedSpeechModels.parakeetMirror.mirrorCohereNano(log: log)
             }
         } catch {
-            let isNetwork = error is URLError || {
-                if case CohereNanoInstaller.InstallError.badStatus = error { return true }
-                return false
-            }()
+            let isNetwork = PinnedModelInstaller.isDownloadFailure(error)
+            isSettled = !isNetwork && !(error is CancellationError)
             cohereNanoDownloadError = isNetwork
                 ? "Cohere Nano didn't download. Check your connection and try again."
                 : error.localizedDescription
@@ -403,6 +405,7 @@ final class TranscriptionCoordinator {
         }
         isCohereNanoInstalled = CohereNanoModelStore.isInstalled()
         cohereNanoRuntime = nil
+        return isSettled
     }
     #endif
 

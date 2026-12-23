@@ -31,7 +31,6 @@ final class KeyboardCohereNano {
 
     struct Transcript {
         let text: String
-        let engine: String
     }
 
     struct Unavailable: Error {
@@ -148,9 +147,8 @@ final class KeyboardCohereNano {
     func canTake() -> Bool { Self.isEligible && isInstalled() }
 
     /// Loads the model off the main thread when this iPhone, the App Group, and the keyboard's
-    /// memory allow it, unloading Parakeet first. `memoryWarned`: iOS warned this keyboard about
-    /// memory since it opened.
-    func warmUp(memoryWarned: Bool = false) {
+    /// memory allow it, unloading Parakeet first.
+    func warmUp() {
         isQueued = false
         if !notedLaunch {
             notedLaunch = true
@@ -184,7 +182,7 @@ final class KeyboardCohereNano {
             state = .unavailable(reason: "set aside after the keyboard closed while transcribing")
             return note("cohere-nano: set aside after two transcriptions ended the keyboard")
         }
-        if memoryWarned || memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
+        if memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
             state = .unavailable(reason: "memory warning")
             return note("cohere-nano: not loaded after a memory warning")
         }
@@ -272,7 +270,7 @@ final class KeyboardCohereNano {
         KeyboardDiagnostics.log.info(String(
             format: "cohere-nano: loaded in %.1f s (%@) %@ neural rise %.0f MB",
             seconds, seconds >= Self.compilingLoad ? "compiled" : "cached", after.description,
-            KeyboardParakeet.mb(after.neural - neuralBefore)
+            ProcessMemory.megabytes(after.neural - neuralBefore)
         ))
     }
 
@@ -331,7 +329,7 @@ final class KeyboardCohereNano {
                 format: "cohere-nano: dictation transcribe=%.2f s audio=%.1f s before %@ after %@",
                 Date().timeIntervalSince(started), audioSeconds, before.description, after.description
             ))
-            return .success(Transcript(text: text, engine: WarmSessionEngine.cohereNano.displayName))
+            return .success(Transcript(text: text))
         } catch {
             KeyboardDiagnostics.log.error("cohere-nano: failed: \(error.localizedDescription) \(Self.memory())")
             return .failure(Unavailable(reason: "failed"))
@@ -404,7 +402,7 @@ final class KeyboardCohereNano {
 
     // MARK: - Memory and the Neural Engine
 
-    nonisolated static func memory() -> KeyboardParakeet.Memory { KeyboardParakeet.memory() }
+    nonisolated static func memory() -> ProcessMemory { .current() }
 
     private nonisolated static var hasNeuralEngine: Bool {
         MLModel.availableComputeDevices.contains { device in
@@ -415,25 +413,6 @@ final class KeyboardCohereNano {
 
     /// Whether Core ML's compute plan puts the encoder mostly on the Neural Engine.
     private nonisolated static func plansNeuralEngine(_ encoderURL: URL) async -> Bool {
-        let config = MLModelConfiguration()
-        config.computeUnits = .cpuAndNeuralEngine
-        guard let plan = try? await MLComputePlan.load(contentsOf: encoderURL, configuration: config),
-              case .program(let program) = plan.modelStructure else {
-            return false
-        }
-        var neural = 0.0
-        var total = 0.0
-        func walk(_ block: MLModelStructure.Program.Block) {
-            for operation in block.operations {
-                let weight = plan.estimatedCost(of: operation)?.weight ?? 0
-                total += weight
-                if case .neuralEngine = plan.deviceUsage(for: operation)?.preferred {
-                    neural += weight
-                }
-                operation.blocks.forEach(walk)
-            }
-        }
-        program.functions.values.forEach { walk($0.block) }
-        return CohereNanoKeyboardPolicy.planRunsOnNeuralEngine(neuralCost: neural, totalCost: total)
+        CohereNanoKeyboardPolicy.planRunsOnNeuralEngine(neuralCost: await NeuralEnginePlan.share(of: encoderURL), totalCost: 1)
     }
 }

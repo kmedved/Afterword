@@ -1,6 +1,4 @@
 #if canImport(CoreML) && !os(watchOS)
-@preconcurrency import CoreML
-import CryptoKit
 import Foundation
 
 /// Fast Local cleanup: Hex's `CleanupTaggerV3.1` (MIT runtime from anomalyco/hex; model weights
@@ -150,9 +148,7 @@ public struct CleanupTaggerStage: DictationCleanupStage, Sendable {
     }
 }
 
-/// The pinned cleanup model: one Hex release asset, checked against its exact size and SHA-256
-/// before anything in it is read, unpacked with `CleanupV3Archive`, and compiled once. The
-/// `.complete` marker (holding the SHA-256) is written last, so nothing loads half a model.
+/// The pinned cleanup model: one Hex release asset, installed by `PinnedModelInstaller`.
 public enum CleanupTaggerModel {
     public struct Release: Equatable, Sendable {
         public let tag: String
@@ -178,32 +174,24 @@ public enum CleanupTaggerModel {
     public static let folderName = "cleanup-v3"
     static let runtimeName = "runtime.json"
     static let tokenizerName = "tokenizer.json"
-    static let packageName = "CleanupTaggerV3.mlpackage"
-    static let completeMarker = ".complete"
-    /// Three files and the package's folders.
-    static let archiveLimits = CleanupV3Archive.Limits(entries: 32, bytes: 64 << 20)
-    /// The zip, its unpacked copy and the compiled model are on disk together for a moment.
-    static let freeSpaceNeeded: Int64 = 200_000_000
 
-    public enum InstallError: Error, Equatable, LocalizedError {
-        case badStatus(Int)
-        case sizeMismatch(got: Int64, expected: Int64)
-        case checksumMismatch
-        case invalidBundle
-        case compileFailed(String)
-        case notEnoughSpace(needed: Int64)
-
-        public var errorDescription: String? {
-            switch self {
-            case .badStatus(let status): "The cleanup model's download failed with HTTP \(status)."
-            case .sizeMismatch(let got, let expected): "Downloaded \(got) bytes of the cleanup model, expected \(expected)."
-            case .checksumMismatch: "The cleanup model's download didn't match its checksum."
-            case .invalidBundle: "The cleanup model's download is missing files."
-            case .compileFailed(let message): "Couldn't prepare the cleanup model: \(message)"
-            case .notEnoughSpace(let needed):
-                "Free up \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) to download the cleanup model."
-            }
-        }
+    static func model(_ release: Release = release) -> PinnedModel {
+        PinnedModel(
+            name: "the cleanup model",
+            downloadURL: release.downloadURL,
+            asset: release.asset,
+            bytes: release.bytes,
+            sha256: release.sha256,
+            folderName: folderName,
+            freeSpaceNeeded: 200_000_000,
+            maximumEntries: 32,
+            maximumUnpackedBytes: 64 << 20,
+            archiveEntries: [folderName],
+            packages: [("CleanupTaggerV3.mlpackage", release.compiledModelName)],
+            requiredFiles: [runtimeName, tokenizerName],
+            isInstalled: { installed(in: $0, release: release) != nil },
+            prepare: { _ = try CleanupV3Config.parse(try Data(contentsOf: $0.appendingPathComponent(runtimeName))) }
+        )
     }
 
     public struct Installed: Equatable, Sendable {
@@ -221,17 +209,14 @@ public enum CleanupTaggerModel {
     /// The model in `directory` when its `.complete` marker names `release` and the compiled
     /// model, runtime and tokenizer are all there.
     public static func installed(in directory: URL, release: Release = release) -> Installed? {
-        let fm = FileManager.default
-        guard let marker = try? String(contentsOf: directory.appendingPathComponent(completeMarker), encoding: .utf8),
+        guard let marker = try? String(contentsOf: directory.appendingPathComponent(PinnedModelInstaller.completeMarker), encoding: .utf8),
               marker.trimmingCharacters(in: .whitespacesAndNewlines) == release.sha256 else {
             return nil
         }
         let compiled = directory.appendingPathComponent(release.compiledModelName, isDirectory: true)
         let runtime = directory.appendingPathComponent(runtimeName)
         let tokenizer = directory.appendingPathComponent(tokenizerName)
-        guard isDirectory(compiled, fm), isRegularFile(runtime, fm), isRegularFile(tokenizer, fm) else {
-            return nil
-        }
+        guard [compiled, runtime, tokenizer].allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else { return nil }
         return Installed(directory: directory, compiledModel: compiled, runtime: runtime, tokenizer: tokenizer)
     }
 
@@ -239,19 +224,10 @@ public enum CleanupTaggerModel {
         root.map { installed(in: directory(in: $0)) != nil } ?? false
     }
 
-    /// Removes the installed model and anything a stopped install left.
     public static func remove(root: URL) {
-        let fm = FileManager.default
-        let target = directory(in: root)
-        try? fm.removeItem(at: target.appendingPathComponent(completeMarker))
-        try? fm.removeItem(at: target)
-        try? fm.removeItem(at: stagingURL(in: root))
-        try? fm.removeItem(at: partialURL(for: release, in: root))
+        PinnedModelInstaller.remove(model(), root: root)
     }
 
-    /// Downloads, verifies, unpacks, compiles and marks complete; returns the installed folder.
-    /// One already installed is returned as it is. `progress` gets the share downloaded;
-    /// `preparing` is told once the download is in and checked.
     @discardableResult
     public static func install(
         root: URL,
@@ -260,166 +236,7 @@ public enum CleanupTaggerModel {
         progress: @escaping @Sendable (Double) -> Void = { _ in },
         preparing: @Sendable () -> Void = {}
     ) async throws -> URL {
-        let fm = FileManager.default
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        excludeFromBackup(root)
-        let target = directory(in: root)
-        if installed(in: target, release: release) != nil { return target }
-        if let free = freeBytes(at: root), free < freeSpaceNeeded {
-            throw InstallError.notEnoughSpace(needed: freeSpaceNeeded)
-        }
-
-        let partial = partialURL(for: release, in: root)
-        try? fm.removeItem(at: partial)
-        try await download(release: release, to: partial, session: session, progress: progress)
-        try Task.checkCancellation()
-        do {
-            try verify(partial, release: release)
-        } catch {
-            try? fm.removeItem(at: partial)
-            throw error
-        }
-        preparing()
-
-        let staging = stagingURL(in: root)
-        try? fm.removeItem(at: staging)
-        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: staging) }
-        do {
-            try CleanupV3Archive.unpack(archive: partial, destination: staging, root: folderName, limits: archiveLimits)
-            let unpacked = staging.appendingPathComponent(folderName, isDirectory: true)
-            let package = unpacked.appendingPathComponent(packageName, isDirectory: true)
-            guard isDirectory(package, fm),
-                  isRegularFile(unpacked.appendingPathComponent(runtimeName), fm),
-                  isRegularFile(unpacked.appendingPathComponent(tokenizerName), fm) else {
-                throw InstallError.invalidBundle
-            }
-            _ = try CleanupV3Config.parse(try Data(contentsOf: unpacked.appendingPathComponent(runtimeName)))
-            try Task.checkCancellation()
-
-            let compiled: URL
-            do {
-                compiled = try await MLModel.compileModel(at: package)
-            } catch {
-                throw InstallError.compileFailed(error.localizedDescription)
-            }
-            let destination = unpacked.appendingPathComponent(release.compiledModelName, isDirectory: true)
-            try? fm.removeItem(at: destination)
-            try fm.moveItem(at: compiled, to: destination)
-            try fm.removeItem(at: package)
-            try Task.checkCancellation()
-
-            if fm.fileExists(atPath: target.path) {
-                try? fm.removeItem(at: target.appendingPathComponent(completeMarker))
-                try fm.removeItem(at: target)
-            }
-            try fm.moveItem(at: unpacked, to: target)
-            excludeFromBackup(target)
-            try Data(release.sha256.utf8).write(to: target.appendingPathComponent(completeMarker), options: .atomic)
-            try? fm.removeItem(at: partial)
-            return target
-        } catch {
-            try? fm.removeItem(at: partial)
-            throw error
-        }
-    }
-
-    static func partialURL(for release: Release, in root: URL) -> URL {
-        root.appendingPathComponent("\(release.asset).partial", isDirectory: false)
-    }
-
-    static func stagingURL(in root: URL) -> URL {
-        root.appendingPathComponent(".\(folderName).unpacking", isDirectory: true)
-    }
-
-    static func verify(_ archive: URL, release: Release) throws {
-        let size = (try? FileManager.default.attributesOfItem(atPath: archive.path)[.size] as? NSNumber)?.int64Value ?? -1
-        guard size == release.bytes else { throw InstallError.sizeMismatch(got: size, expected: release.bytes) }
-        guard try sha256(of: archive) == release.sha256 else { throw InstallError.checksumMismatch }
-    }
-
-    static func sha256(of url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func download(
-        release: Release,
-        to destination: URL,
-        session: URLSession,
-        progress: @escaping @Sendable (Double) -> Void
-    ) async throws {
-        let reporter = DownloadProgressReporter(expected: release.bytes, progress: progress)
-        let (temporary, response) = try await session.download(from: release.downloadURL, delegate: reporter)
-        reporter.finish()
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            try? FileManager.default.removeItem(at: temporary)
-            throw InstallError.badStatus(http.statusCode)
-        }
-        try FileManager.default.moveItem(at: temporary, to: destination)
-        progress(1)
-    }
-
-    private static func freeBytes(at url: URL) -> Int64? {
-        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return values?.volumeAvailableCapacityForImportantUsage
-    }
-
-    private static func excludeFromBackup(_ url: URL) {
-        var folder = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? folder.setResourceValues(values)
-    }
-
-    private static func isDirectory(_ url: URL, _ fm: FileManager) -> Bool {
-        var isFolder: ObjCBool = false
-        return fm.fileExists(atPath: url.path, isDirectory: &isFolder) && isFolder.boolValue
-    }
-
-    private static func isRegularFile(_ url: URL, _ fm: FileManager) -> Bool {
-        var isFolder: ObjCBool = false
-        return fm.fileExists(atPath: url.path, isDirectory: &isFolder) && !isFolder.boolValue
-    }
-}
-
-/// Polls the download task's received bytes (the async `download` API doesn't call
-/// `didWriteData`), at most every 100 ms.
-private final class DownloadProgressReporter: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private let expected: Int64
-    private let progress: @Sendable (Double) -> Void
-    private let lock = NSLock()
-    private var poller: Task<Void, Never>?
-
-    init(expected: Int64, progress: @escaping @Sendable (Double) -> Void) {
-        self.expected = max(1, expected)
-        self.progress = progress
-    }
-
-    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
-        let expected = expected
-        let progress = progress
-        let poll = Task.detached {
-            while !Task.isCancelled {
-                progress(min(1, Double(task.countOfBytesReceived) / Double(expected)))
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-        }
-        lock.lock()
-        poller = poll
-        lock.unlock()
-    }
-
-    func finish() {
-        lock.lock()
-        poller?.cancel()
-        poller = nil
-        lock.unlock()
+        try await PinnedModelInstaller.install(model(release), root: root, session: session, progress: progress, preparing: preparing)
     }
 }
 #endif

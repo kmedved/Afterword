@@ -186,7 +186,7 @@ final class KeyboardLiveSpeechPreview {
     var onFailure: ((String) -> Void)?
 
     /// Chunks kept while the recognizer starts (about 4 s at 48 kHz); older ones are dropped.
-    static let maxWaitingChunks = 48
+    static let maxWaitingChunks = 96
 
     private let inputFormat: AVAudioFormat?
     private var analyzer: SpeechAnalyzer?

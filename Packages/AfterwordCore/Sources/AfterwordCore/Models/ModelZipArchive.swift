@@ -4,12 +4,12 @@ import Compression
 import Foundation
 import zlib
 
-/// Safe zip archive unpacker for Cleanup Tagger v3 (`src/dictation/cleanup/archive.rs`).
+/// Safe zip archive unpacker for downloaded model releases (`PinnedModelInstaller`).
 ///
 /// Reads the central directory directly without shelling out or importing external dependencies.
 /// Rejects path traversal, entries outside `root`, symlinks, encrypted entries, multi-disk/zip64
 /// archives, declared-size mismatches, total-byte/entry-count bombs, overwrites, and CRC-32 errors.
-nonisolated enum CleanupV3Archive {
+nonisolated enum ModelZipArchive {
     static let localHeader: UInt32 = 0x0403_4b50
     static let centralHeader: UInt32 = 0x0201_4b50
     static let endOfCentral: UInt32 = 0x0605_4b50
@@ -51,17 +51,7 @@ nonisolated enum CleanupV3Archive {
         let rawName: Data
     }
 
-    static func unpack(
-        archive: URL,
-        destination: URL,
-        root: String,
-        limits: Limits
-    ) throws {
-        try unpack(archive: archive, destination: destination, roots: [root], limits: limits)
-    }
-
-    /// As above for an archive with several things at its top level (the typing model's):
-    /// every entry must be one of `roots` or inside one, and anything else fails the whole.
+    /// Every entry must be one of `roots` or inside one, and anything else fails the whole.
     static func unpack(
         archive: URL,
         destination: URL,

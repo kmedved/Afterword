@@ -152,10 +152,7 @@ struct iPhoneKeyboardSettingsView: View {
         .onAppear {
             model.reload()
             diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
-            if model.preferences.captureMode == .warmSessionOnly
-                || store.dictationSession?.isWarm == true {
-                showsAdvanced = true
-            }
+            if store.dictationSession?.isWarm == true { showsAdvanced = true }
         }
         .confirmationDialog("Delete Local Diagnostics?", isPresented: $confirmsPurgeDiagnostics, titleVisibility: .visible) {
             Button("Delete All Diagnostics", role: .destructive) {
@@ -197,7 +194,7 @@ struct iPhoneKeyboardSettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Keyboard Ready")
                                 .font(.body.weight(.medium))
-                            Text("\(model.preferences.captureMode.displayName) · \(model.preferences.warmEngine.displayName)")
+                            Text("Automatic (In-Keyboard) · \(model.preferences.warmEngine.displayName)")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -279,7 +276,9 @@ struct iPhoneKeyboardSettingsView: View {
             if model.preferences.warmEngine == .parakeet {
                 parakeetModelStatus
             }
-            if model.preferences.warmEngine == .cohereNano {
+            // Under Automatic too: its download may be running, or have stopped.
+            if model.preferences.warmEngine == .cohereNano
+                || (model.preferences.automaticEngine && CohereNanoKeyboardPolicy.isEligible() && store.transcription?.isCohereNanoInstalled == false) {
                 cohereNanoModelStatus
             }
             Picker("Default Style", selection: model.binding(\.style)) {
@@ -390,7 +389,7 @@ struct iPhoneKeyboardSettingsView: View {
                         .font(.subheadline.weight(isSelected ? .semibold : .medium))
                         .foregroundStyle(.primary)
                     Text(isSelected
-                         ? "Using \(selectedKeyboardRef.shortName): the best engine installed on this iPhone. Afterword downloads a better one on Wi-Fi and switches by itself."
+                         ? "Using \(selectedKeyboardRef.shortName): the best engine installed on this iPhone. Afterword downloads a better one on Wi-Fi and switches by itself.\(hubSentence)"
                          : "Let Afterword pick the best engine installed on this iPhone.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -402,6 +401,16 @@ struct iPhoneKeyboardSettingsView: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    /// The personal build's Automatic also asks the paired Mac, whether or not Training Capture is on.
+    private var hubSentence: String {
+        #if AFTERWORD_OWNER_BUILD
+        if PhoneTrainingCapture.store?.hubEndpoint() != nil {
+            return " It also sends the audio to your Mac over your private network, and uses the Mac's text when that comes first."
+        }
+        #endif
+        return ""
     }
 
     private func keyboardEngineRow(_ choice: ModelChoice, list: ModelChoiceList) -> some View {
@@ -480,7 +489,7 @@ struct iPhoneKeyboardSettingsView: View {
                         .buttonStyle(.bordered)
                     } else {
                         Button("Start", systemImage: "mic.fill") {
-                            Task { await store.dictationSession?.startWarmSession(keepWarm: true) }
+                            Task { await store.dictationSession?.startWarmSession() }
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(store.dictationSession == nil || store.capture.isRecording)
@@ -493,9 +502,7 @@ struct iPhoneKeyboardSettingsView: View {
                 }
             } label: {
                 LabeledContent("Advanced & Warm Session") {
-                    Text(store.dictationSession?.isWarm == true
-                        ? "Warm"
-                        : model.preferences.captureMode == .automatic ? "Automatic" : "Warm Only")
+                    Text(store.dictationSession?.isWarm == true ? "Warm" : "Automatic")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -745,7 +752,7 @@ struct iPhoneKeyboardSettingsView: View {
                     }
                     configuredCloudProviders = PhoneKeychainStore.configuredProviders()
                 }
-            Text("The keyboard with Full Access and warm sessions send only the dictation text to your provider. Audio and text around the cursor stay out of cleanup requests.")
+            Text("The keyboard with Full Access and warm sessions send your provider only the dictation text and the words in your personal dictionary. Audio and text around the cursor stay out of cleanup requests.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -993,8 +1000,6 @@ private final class KeyboardSandboxModel: ObservableObject {
         dictation.isWarmAvailable = true
         dictation.style = KeyboardKitPreferences.current.style
         dictation.onDictateTap = { [weak self] in self?.startDictation() }
-        dictation.onLocalDictateTap = { [weak self] in self?.startDictation() }
-        dictation.onOpenAppToDictate = { [weak self] in self?.startDictation() }
         dictation.onStopTap = { [weak self] in self?.stopOrAbort() }
         dictation.onCancelTap = { [weak self] in
             self?.cancelDictation()
@@ -1029,10 +1034,8 @@ private final class KeyboardSandboxModel: ObservableObject {
             // Re-check before opening the microphone: releasing Dictate right after tap can clear
             // `jobID` before this Task begins executing.
             guard let self, !Task.isCancelled, self.jobID == job else { return }
-            let openedCold = !session.isWarm
-            let keepWarm = session.preferences.warmDuration.seconds != nil
-            if openedCold {
-                guard await session.startWarmSession(keepWarm: keepWarm, jobID: job) else {
+            if !session.isWarm {
+                guard await session.startWarmSession(jobID: job) else {
                     guard self.jobID == job else { return }
                     self.jobID = nil
                     self.startSent = false
@@ -1042,13 +1045,7 @@ private final class KeyboardSandboxModel: ObservableObject {
                     return
                 }
             }
-            guard !Task.isCancelled, self.jobID == job else {
-                // Released/cancelled while warming from cold with Keep Warm Off: release the mic.
-                if openedCold, session.preferences.warmDuration.seconds == nil {
-                    session.stopWarmSession(reason: "sandbox dictation aborted during startup")
-                }
-                return
-            }
+            guard !Task.isCancelled, self.jobID == job else { return }
             self.startSent = true
             self.startTask = nil
             bridge.send(.start, jobID: job, style: self.dictation.style, document: self.buffer.documentIdentifier)

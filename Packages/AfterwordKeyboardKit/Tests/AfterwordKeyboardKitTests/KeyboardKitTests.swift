@@ -119,14 +119,14 @@ struct KeyboardDictationModelTests {
         let model = KeyboardDictationModel()
         model.hasFullAccess = false
         model.isWarmAvailable = true
-        #expect(model.route == .setUp)
+        #expect(model.route == .needsFullAccess)
         model.hasFullAccess = true
-        #expect(model.route == .warm)
+        #expect(model.route == .warmSession)
         model.isWarmAvailable = false
         model.canDictateInKeyboard = true
         #expect(model.route == .inKeyboard)
         model.canDictateInKeyboard = false
-        #expect(model.route == .opensApp)
+        #expect(model.route == .openAppForWarmSession)
     }
 
     @Test("A dictation block's action runs once and clears it")
@@ -170,6 +170,20 @@ struct KeyboardDictationModelTests {
         let inserted = host.insertDictation("World.")
         #expect(buffer.text == "Hello" + inserted)
         #expect(inserted.hasPrefix(" "))
+    }
+
+    @Test("A held dictation goes into the field, not into the emoji search or the translation bar the keys type in")
+    func dictationLeavesRoutedKeys() {
+        for open in [{ (keyboard: FullKeyboardView) in keyboard.openEmojiPanel(); keyboard.beginEmojiSearch() },
+                     { (keyboard: FullKeyboardView) in keyboard.beginTranslationCompose(reason: nil) }] {
+            let buffer = KeyboardTextBuffer(text: "Hello")
+            let host = AfterwordKeyboardHost(buffer: buffer, model: KeyboardDictationModel())
+            open(host.keyboard)
+            #expect(host.keyboard.routedTarget.isRouted)
+            let inserted = host.insertDictation("World.")
+            #expect(buffer.text == "Hello" + inserted && !inserted.isEmpty)
+            #expect(!host.keyboard.routedTarget.isRouted)
+        }
     }
 
     @Test("An undo with no field never belongs anywhere; the keyboard's buffer always names its field")
@@ -313,7 +327,7 @@ struct KeyboardSimulatorFlowTests {
     @Test("Live Simulator typing, autocorrect, accents, numbers, emoji panel, and dictation states")
     func fullInteractiveFlows() throws {
         let (window, buffer, model, host) = makeMountedHost(style: .light)
-        host.loadLexiconEntries([(userInput: "omw", documentText: "On my way!")])
+        host.keyboard.loadLexiconEntries([(userInput: "omw", documentText: "On my way!")])
         layout(host, in: window)
         #expect(host.preferredHeight > 200)
         saveSnapshot("01-qwerty-light", view: host.view)

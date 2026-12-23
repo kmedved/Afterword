@@ -27,22 +27,14 @@ import UIKit
 /// engine (`KeyboardPendingRecordingStore.handOver`). A real recording always wins: starting one
 /// ends the warm session, and keyboard commands during one are refused.
 ///
-/// `afterword://keyboard/start` and `/record` links only open the microphone with the
-/// keyboard's single-use `KeyboardHandoffIntent`, so no other app or web page can start one.
+/// An `afterword://keyboard/record` link only opens the microphone with the keyboard's single-use
+/// `KeyboardHandoffIntent`, so no other app or web page can start one.
 @MainActor
 @Observable
 final class PhoneDictationSessionService {
     private(set) var state: KeyboardDictationState = .offline
     private(set) var expiresAt: Date?
     private(set) var lastMessage: String?
-    /// Warm-session cleanup follows the keyboard setting by default.
-    var cleanupTier: DictationCleanupTier = PhoneDictationCleanup.tier {
-        didSet { PhoneDictationCleanup.tier = cleanupTier }
-    }
-    private(set) var configuredCloudProviders = PhoneKeychainStore.configuredProviders()
-    var hasAnthropicAPIKey: Bool { configuredCloudProviders.contains(.anthropic) }
-    /// How the last warm-session dictation's cleanup went (nil until one ran with a tier on).
-    private(set) var lastCleanupOutcome: DictationCleanupOutcome?
 
     var isWarm: Bool { engine != nil }
 
@@ -53,8 +45,8 @@ final class PhoneDictationSessionService {
     private let installedParakeetVariants: () -> Set<String>
     private let transcribeWithParakeet: (URL, Locale, String) async throws -> AfterwordCore.Transcript
     private let isCohereNanoInstalled: () -> Bool
-    /// Returns the raw text.
-    private let transcribeWithCohereNano: (URL) async throws -> String
+    /// Returns the raw text; `true`: every word as said, fillers included (Verbatim).
+    private let transcribeWithCohereNano: (URL, Bool) async throws -> String
     /// Called before the microphone opens: stops library playback, which the warm session
     /// never runs beside.
     private let onWillStartWarmSession: () -> Void
@@ -62,11 +54,9 @@ final class PhoneDictationSessionService {
     private var engine: AVAudioEngine?
     private let writer = DictationTapWriter()
     private var commandObserver: KeyboardBridgeSignalObserver?
-    private var preferencesObserver: KeyboardBridgeSignalObserver?
     /// Launch requests and keyboard commands run one at a time, in order: a Stop sent while a
     /// cold Start is still opening the microphone waits for it instead of being dropped.
     private var commandChain: Task<Void, Never>?
-    private var pendingCommands = 0
     private var heartbeat: Timer?
     private var expiryTimer: Timer?
     private var interruptionObserver: NSObjectProtocol?
@@ -112,7 +102,7 @@ final class PhoneDictationSessionService {
         installedParakeetVariants: @escaping () -> Set<String>,
         transcribeWithParakeet: @escaping (URL, Locale, String) async throws -> AfterwordCore.Transcript,
         isCohereNanoInstalled: @escaping () -> Bool,
-        transcribeWithCohereNano: @escaping (URL) async throws -> String,
+        transcribeWithCohereNano: @escaping (URL, Bool) async throws -> String,
         onWillStartWarmSession: @escaping () -> Void
     ) {
         self.bridge = KeyboardBridge.shared()
@@ -135,44 +125,15 @@ final class PhoneDictationSessionService {
         commandObserver = KeyboardBridgeSignalObserver(.command) { [weak self] in
             MainActor.assumeIsolated { self?.handleQueuedCommands() }
         }
-        preferencesObserver = KeyboardBridgeSignalObserver(.preferences) { [weak self] in
-            MainActor.assumeIsolated { self?.preferencesChanged() }
-        }
         publishSnapshot()
-    }
-
-    /// Keep Warm changed (here or in the keyboard): Off closes an idle session now; a shorter
-    /// duration brings the expiry in. A dictation under way is never cut off (Off closes the
-    /// session once it's delivered).
-    private func preferencesChanged() {
-        guard engine != nil else { return }
-        guard let duration = preferences.warmDuration.seconds, duration > 0 else {
-            // Not while a request is between opening the microphone and starting its dictation.
-            if activeJob == nil, pendingCommands == 0 { stopWarmSession(reason: "warm duration off") }
-            return
-        }
-        let shortened = Date().addingTimeInterval(duration)
-        if let expiresAt, expiresAt > shortened {
-            self.expiresAt = shortened
-            expiryTimer?.invalidate()
-            scheduleExpiry(after: duration)
-            publishSnapshot(signal: true)
-        }
     }
 
     /// Runs `work` after every launch request and command before it has finished.
     private func enqueue(_ work: @escaping @MainActor () async -> Void) {
         let previous = commandChain
-        pendingCommands += 1
-        commandChain = Task { @MainActor [weak self] in
+        commandChain = Task { @MainActor in
             await previous?.value
             await work()
-            guard let self else { return }
-            self.pendingCommands -= 1
-            if self.pendingCommands == 0, self.activeJob == nil, self.engine != nil,
-               self.preferences.warmDuration.seconds == nil {
-                self.preferencesChanged()
-            }
         }
     }
 
@@ -183,48 +144,39 @@ final class PhoneDictationSessionService {
 
     // MARK: - Launch requests
 
-    /// `afterword://keyboard/start` and `/record`: verify and consume the keyboard's single-use
-    /// handoff, then warm the session (and record the keyboard's job). A link without a valid
-    /// handoff never opens the microphone.
+    /// `afterword://keyboard/record`: verify and consume the keyboard's single-use handoff, then
+    /// warm the session and record the keyboard's job. A link without a valid handoff never opens
+    /// the microphone.
     func handle(_ request: KeyboardLaunchRequest) {
-        guard let handoff = request.handoff else { return }
-        guard let bridge else { return }
+        guard case .startRecording(let jobID, let requestedAt, let style) = request, let bridge else { return }
         // The link's own timestamp must be present and fresh, and match the handoff's.
-        let verdict = bridge.consumeHandoff(id: handoff.id, kind: handoff.kind, requestedAt: request.requestedAt)
+        let verdict = bridge.consumeHandoff(id: jobID, requestedAt: requestedAt)
         guard case .accepted(let intent) = verdict else {
             log.warning("Refused an unauthorized keyboard link (\(String(describing: verdict)))")
             return
         }
-        switch request {
-        case .setup, .home:
-            return
-        case .startSession:
-            enqueue { [weak self] in _ = await self?.startWarmSession(keepWarm: true) }
-        case .startRecording(let jobID, _, let style):
-            let style = style ?? preferences.style
-            enqueue { [weak self] in
-                guard let self else { return }
-                guard WarmDictationPolicy.startDecision(
-                    activeJobID: self.activeJob?.id,
-                    requestedJobID: jobID,
-                    isTranscribing: self.state == .transcribing
-                ) == .begin else {
-                    self.log.info("Keyboard dictation \(jobID) refused: another dictation is under way")
-                    return
-                }
-                guard await self.startWarmSession(keepWarm: true, jobID: jobID) else { return }
-                self.begin(jobID: jobID, style: style, document: intent.document, blocksCleanup: intent.blocksCleanup)
+        let recordingStyle = style ?? preferences.style
+        enqueue { [weak self] in
+            guard let self else { return }
+            guard WarmDictationPolicy.startDecision(
+                activeJobID: self.activeJob?.id,
+                requestedJobID: jobID,
+                isTranscribing: self.state == .transcribing
+            ) == .begin else {
+                self.log.info("Keyboard dictation \(jobID) refused: another dictation is under way")
+                return
             }
+            guard await self.startWarmSession(jobID: jobID) else { return }
+            self.begin(jobID: jobID, style: recordingStyle, document: intent.document, blocksCleanup: intent.blocksCleanup)
         }
     }
 
     // MARK: - Warm session
 
-    /// Opens the microphone and keeps it warm for the configured duration (Off still serves the
-    /// dictation that asked for it, then closes). Checks the speech engine and the microphone
-    /// permission first; neither problem ever opens the microphone.
+    /// Opens the microphone and keeps it warm (`WarmDictationPolicy.keptWarm`). Checks the speech
+    /// engine and the microphone permission first; neither problem ever opens the microphone.
     @discardableResult
-    func startWarmSession(keepWarm: Bool, jobID: String? = nil) async -> Bool {
+    func startWarmSession(jobID: String? = nil) async -> Bool {
         guard !isRecordingLibraryAudio() else {
             fail("Afterword is recording", jobID: jobID)
             return false
@@ -272,7 +224,7 @@ final class PhoneDictationSessionService {
         }
         closesAfterTranscription = false
         if state == .offline || state == .failed { state = .ready }
-        extendExpiry(keepWarm: keepWarm)
+        extendExpiry()
         startHeartbeat()
         publishSnapshot(signal: true)
         return true
@@ -359,20 +311,13 @@ final class PhoneDictationSessionService {
         }
     }
 
-    private func extendExpiry(keepWarm: Bool) {
-        expiryTimer?.invalidate()
-        let duration = preferences.warmDuration.seconds
-        guard keepWarm, let duration, duration > 0 else {
-            // Off: stays open only for the dictation under way (closed after it finishes).
-            expiresAt = Date().addingTimeInterval(KeyboardCommand.staleAfter)
-            scheduleExpiry(after: KeyboardCommand.staleAfter)
-            return
-        }
-        expiresAt = Date().addingTimeInterval(duration)
-        scheduleExpiry(after: duration)
+    private func extendExpiry() {
+        expiresAt = Date().addingTimeInterval(WarmDictationPolicy.keptWarm)
+        scheduleExpiry(after: WarmDictationPolicy.keptWarm)
     }
 
     private func scheduleExpiry(after interval: TimeInterval) {
+        expiryTimer?.invalidate()
         expiryTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -381,7 +326,7 @@ final class PhoneDictationSessionService {
                     // bounds it. Check again shortly.
                     self.scheduleExpiry(after: 5)
                 } else {
-                    self.stopWarmSession(reason: "warm duration elapsed")
+                    self.stopWarmSession(reason: "unused for 15 minutes")
                 }
             }
         }
@@ -696,19 +641,19 @@ final class PhoneDictationSessionService {
             if engine != nil {
                 guard await speechModelReady(jobID: command.jobID) else { return }
             } else {
-                guard await startWarmSession(keepWarm: preferences.warmDuration.seconds != nil, jobID: command.jobID) else { return }
+                guard await startWarmSession(jobID: command.jobID) else { return }
             }
             begin(jobID: command.jobID, style: command.style, document: command.document, blocksCleanup: command.blocksCleanup)
         case .stop:
             guard activeJob?.id == command.jobID else { return }
+            // The style chip on the recording panel may have changed since the start.
+            activeJob?.style = command.style
             finish()
         case .cancel:
             guard activeJob?.id == command.jobID, state == .recording || state == .transcribing else { return }
             cancelActiveJob()
             state = engine != nil ? .ready : .offline
             publishSnapshot(signal: true)
-            // Keep Warm Off: the session was only open for this dictation.
-            closeIfNotKeptWarm()
         }
     }
 
@@ -754,7 +699,7 @@ final class PhoneDictationSessionService {
         // Fast Local loads while the user speaks (a no-op once loaded, or on another tier).
         if !blocksCleanup { PhoneDictationCleanup.prepareLocalTaggerIfSelected() }
         lastMessage = nil
-        extendExpiry(keepWarm: preferences.warmDuration.seconds != nil)
+        extendExpiry()
         publishSnapshot(signal: true)
     }
 
@@ -775,7 +720,6 @@ final class PhoneDictationSessionService {
             log.info("Keyboard dictation reached the cap without speech; discarded")
             cancelActiveJob()
             fail("No speech heard", jobID: job.id)
-            closeIfNotKeptWarm()
         }
     }
 
@@ -820,7 +764,6 @@ final class PhoneDictationSessionService {
                 result: captured?.hadWriteErrors == true ? .failed : .nothingHeard
             )
             fail(captured?.hadWriteErrors == true ? "Couldn't record the dictation" : "No speech heard", jobID: job.id)
-            closeIfNotKeptWarm()
             return
         }
         let cleanupTier = PhoneDictationCleanup.tier
@@ -847,7 +790,8 @@ final class PhoneDictationSessionService {
             }
             guard let self else { return }
             let outcome = await self.transcribe(
-                captured.url, engine: job.engine, parakeetVariant: job.parakeetVariant, hints: preferences.vocabulary.recognitionHints
+                captured.url, engine: job.engine, parakeetVariant: job.parakeetVariant,
+                verbatim: job.style == .verbatim, hints: preferences.vocabulary.recognitionHints
             )
             // Still this session's job (not cancelled, nor replaced) at every step until it's
             // published; until then it stays the active job, so nothing starts beside it.
@@ -909,7 +853,6 @@ final class PhoneDictationSessionService {
                     } else {
                         formatted = cleaned.text
                     }
-                    self.lastCleanupOutcome = cleaned.outcome
                     self.log.info("Keyboard dictation cleanup (\(cleanupTier.rawValue)): \(cleaned.outcome.rawValue) in \(cleaned.milliseconds) ms")
                     #if AFTERWORD_OWNER_BUILD
                     training?.cleanedText = formatted
@@ -920,9 +863,7 @@ final class PhoneDictationSessionService {
             }
             self.transcription = nil
             self.activeJob = nil
-            let elapsed = stoppedAt.duration(to: .now)
-            let stopToFieldMs = Int((Double(elapsed.components.seconds) * 1_000
-                + Double(elapsed.components.attoseconds) / 1e15).rounded())
+            let stopToFieldMs = stoppedAt.duration(to: .now).milliseconds
             switch outcome {
             case .success:
                 guard let text = formatted, !text.isEmpty else {
@@ -954,7 +895,7 @@ final class PhoneDictationSessionService {
                 heard?.text = text
                 #endif
                 self.bridge?.publishResult(
-                    KeyboardResult(jobID: job.id, text: text, style: job.style, source: .warmSession, document: job.document)
+                    KeyboardResult(jobID: job.id, text: text, style: job.style, document: job.document)
                 )
                 heard?.save()
                 #if AFTERWORD_OWNER_BUILD
@@ -997,17 +938,13 @@ final class PhoneDictationSessionService {
                 self.closeSession()
                 if self.state != .failed { self.state = .offline }
                 self.publishSnapshot(signal: true, jobID: job.id)
-            } else {
-                self.closeIfNotKeptWarm()
             }
         }
     }
 
-    /// Whether the keyboard transcribes recordings kept to try again: it needs iOS 26, and doesn't
-    /// under Warm Session Only.
+    /// Whether the keyboard transcribes recordings kept to try again: it needs iOS 26.
     private var keyboardCanRetry: Bool {
-        guard #available(iOS 26.0, *) else { return false }
-        return preferences.captureMode == .automatic
+        if #available(iOS 26.0, *) { true } else { false }
     }
 
     private func recordWarmTelemetry(
@@ -1045,12 +982,6 @@ final class PhoneDictationSessionService {
         KeyboardLastDictationTelemetry.record(entry, bridge: bridge)
     }
 
-    private func closeIfNotKeptWarm() {
-        guard activeJob == nil else { return }
-        guard preferences.warmDuration.seconds == nil else { return }
-        stopWarmSession(reason: "warm duration off")
-    }
-
     private func cancelActiveJob() {
         transcription?.cancel()
         transcription = nil
@@ -1067,7 +998,9 @@ final class PhoneDictationSessionService {
         case failure(String)
     }
 
-    private func transcribe(_ url: URL, engine: WarmSessionEngine, parakeetVariant: String, hints: [String]) async -> TranscriptionOutcome {
+    private func transcribe(
+        _ url: URL, engine: WarmSessionEngine, parakeetVariant: String, verbatim: Bool, hints: [String]
+    ) async -> TranscriptionOutcome {
         let locale = Locale(identifier: "en_US")
         do {
             switch engine {
@@ -1084,7 +1017,7 @@ final class PhoneDictationSessionService {
                 return .success(transcript.plainText)
             case .cohereNano:
                 // The same model the keyboard loads in-process; English, whatever `locale` says.
-                return .success(try await transcribeWithCohereNano(url))
+                return .success(try await transcribeWithCohereNano(url, verbatim))
             }
         } catch let error as TranscriptionCoordinator.WarmDictationError {
             return .failure(error.localizedDescription)
@@ -1093,39 +1026,6 @@ final class PhoneDictationSessionService {
             return .failure("Couldn't transcribe")
         }
     }
-
-    // MARK: - Cleanup settings (host app & shared Keychain)
-
-    /// Saves a BYOK provider API key to Afterword's shared Keychain access group (never the App
-    /// Group files or UserDefaults). An empty key clears it.
-    func saveCloudAPIKey(_ key: String, for provider: DictationCloudProvider) {
-        PhoneKeychainStore.saveAPIKey(
-            key,
-            for: provider,
-            synchronizable: PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
-        )
-        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
-    }
-
-    func clearCloudAPIKey(for provider: DictationCloudProvider) {
-        PhoneKeychainStore.deleteAPIKey(for: provider)
-        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
-    }
-
-    func updateCloudKeychainSync(_ synchronizable: Bool) {
-        var config = PhoneDictationCleanup.cloudConfig
-        config.syncKeyInICloudKeychain = synchronizable
-        PhoneDictationCleanup.cloudConfig = config
-        for provider in DictationCloudProvider.allCases {
-            if let existing = PhoneKeychainStore.loadAPIKey(for: provider) {
-                PhoneKeychainStore.saveAPIKey(existing, for: provider, synchronizable: synchronizable)
-            }
-        }
-        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
-    }
-
-    func saveAnthropicAPIKey(_ key: String) { saveCloudAPIKey(key, for: .anthropic) }
-    func clearAnthropicAPIKey() { clearCloudAPIKey(for: .anthropic) }
 
     // MARK: - Snapshot
 
@@ -1175,12 +1075,10 @@ final class PhoneDictationSessionService {
             state: state,
             heartbeat: working ? now : 0,
             expiresAt: expiresAt?.timeIntervalSince1970 ?? 0,
-            recordingStartedAt: recordingStartedAt?.timeIntervalSince1970,
             audioLevel: state == .recording ? writer.takePeak() : 0,
             jobID: jobID ?? activeJob?.id,
             message: state == .failed ? lastMessage : nil,
-            messageAt: state == .failed ? messageAt : nil,
-            engine: preferences.warmEngine
+            messageAt: state == .failed ? messageAt : nil
         )
         bridge.writeSnapshot(snapshot)
         if signal { KeyboardBridgeSignal.snapshot.post() }
@@ -1311,18 +1209,15 @@ final class DictationTapWriter: @unchecked Sendable {
 
     /// The loudest sample since the last call (0…1).
     func takePeak() -> Float {
-        lock.lock()
-        defer { lock.unlock() }
-        let value = min(1, peak)
-        peak = 0
-        return value
+        lock.withLock {
+            defer { peak = 0 }
+            return min(1, peak)
+        }
     }
 
     /// The loudest sample of the dictation under way (0…1).
     var loudestPeak: Float {
-        lock.lock()
-        defer { lock.unlock() }
-        return min(1, loudest)
+        lock.withLock { min(1, loudest) }
     }
 
     /// Closes the file; nil when no dictation was being written.
@@ -1353,16 +1248,14 @@ private final class AudioSessionGeneration: @unchecked Sendable {
     private var value: UInt64 = 0
 
     func bump() -> UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        value &+= 1
-        return value
+        lock.withLock {
+            value &+= 1
+            return value
+        }
     }
 
     func current() -> UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
+        lock.withLock { value }
     }
 }
 
@@ -1435,17 +1328,6 @@ final class PhoneCleanupTaggerInstaller: ObservableObject {
             }
             self?.task = nil
         }
-    }
-
-    /// Deletes the model; Fast Local keeps the formatter's text until it's back.
-    func remove() {
-        task?.cancel()
-        task = nil
-        SharedSpeechModels.cleanupTagger.unload()
-        if let root = SharedSpeechModels.cleanupTaggerRoot {
-            CleanupTaggerModel.remove(root: root)
-        }
-        status = SharedSpeechModels.cleanupTaggerRoot == nil ? .unavailable : .notInstalled
     }
 }
 
@@ -1535,11 +1417,9 @@ enum PhoneDictationCleanup {
             appBundleID: nil,
             vocabulary: vocabulary
         )
-        let clock = ContinuousClock()
-        let start = clock.now
+        let started = ContinuousClock.now
         let raced = await race(resolved.stage, request: request, deadline: resolved.deadline)
-        let elapsed = start.duration(to: clock.now).components
-        let milliseconds = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
+        let milliseconds = started.duration(to: .now).milliseconds
         switch raced {
         case .some(.success(let text)):
             let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1777,12 +1657,8 @@ enum PhoneKeychainStore {
         return (key?.isEmpty == false) ? key : nil
     }
 
-    static func hasAPIKey(for provider: DictationCloudProvider) -> Bool {
-        loadAPIKey(for: provider) != nil
-    }
-
     static func configuredProviders() -> Set<DictationCloudProvider> {
-        Set(DictationCloudProvider.allCases.filter { hasAPIKey(for: $0) })
+        Set(DictationCloudProvider.allCases.filter { loadAPIKey(for: $0) != nil })
     }
 
     @discardableResult
@@ -1811,12 +1687,4 @@ enum PhoneKeychainStore {
         ]
         SecItemDelete(query as CFDictionary)
     }
-
-    static func loadAnthropicAPIKey() -> String? { loadAPIKey(for: .anthropic) }
-    static func hasAnthropicAPIKey() -> Bool { hasAPIKey(for: .anthropic) }
-    @discardableResult
-    static func saveAnthropicAPIKey(_ rawKey: String, synchronizable: Bool) -> Bool {
-        saveAPIKey(rawKey, for: .anthropic, synchronizable: synchronizable)
-    }
-    static func deleteAnthropicAPIKey() { deleteAPIKey(for: .anthropic) }
 }

@@ -490,7 +490,7 @@ extension FullKeyboardView {
         guard translation.settings.enabled else { return }
         guard model.hasFullAccess else { return showFullAccessHint() }
         guard !fieldBlocksTranslation, model.stagePhase == .idle || model.stagePhase == .failed else { return }
-        guard model.route == .inKeyboard || model.route == .warm else {
+        guard model.route == .inKeyboard || model.route == .warmSession else {
             // Before iOS 26 the dictation records in Afterword, and its text comes back later.
             showTranslationNotice(
                 KeyboardStripNotice(title: String(localized: "Hold 中 needs dictation in the keyboard"), detail: String(localized: "Dictate, then tap 中 to translate"), button: "", dismissible: true),

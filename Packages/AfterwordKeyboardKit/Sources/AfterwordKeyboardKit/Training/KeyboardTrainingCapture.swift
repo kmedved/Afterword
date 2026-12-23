@@ -123,17 +123,6 @@ final class TypingTrainingFilter {
             if case .string(let value) = values[key] { return value }
             return nil
         }
-        func bool(_ key: String) -> Bool? {
-            if case .bool(let value) = values[key] { return value }
-            return nil
-        }
-        func number(_ key: String) -> Double? {
-            switch values[key] {
-            case .number(let value, _): return value.isFinite ? Self.round2(value) : nil
-            case .int(let value): return Double(value)
-            default: return nil
-            }
-        }
         if op == "autocorrect" {
             // A retroactive repair names the word before in `revised` ([from, to]); the word just
             // finished is `from` → `to`, often unchanged. Each word that changed is one record.
@@ -635,11 +624,6 @@ final class DictationOutcomeTracker {
         current?.reading = nil
         current?.undone = false
         finish(trigger: trigger)
-    }
-
-    /// Stops following a dictation (it isn't kept), reporting nothing.
-    func stopTracking(id: String) {
-        if current?.id == id { current = nil }
     }
 
     /// The keys typed, deleted or pasted something.

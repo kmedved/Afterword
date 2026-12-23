@@ -16,8 +16,6 @@ public struct KeyboardWebCaptureCapability: Equatable, Sendable {
     /// Lockdown Mode's signature: WebKit's microphone or its audio is gone, so in-keyboard
     /// dictation can't record anything.
     public var isUnavailable: Bool { !hasGetUserMedia || !hasAudioContext }
-
-    public static let available = KeyboardWebCaptureCapability(hasGetUserMedia: true, hasAudioContext: true)
 }
 
 /// Whether the keyboard's WebKit page can open the microphone at all, kept in the App Group
@@ -57,11 +55,6 @@ public struct KeyboardCaptureAvailability {
         defaults?.set(!capability.isUnavailable, forKey: Self.availableKey)
         defaults?.set(osVersion, forKey: Self.checkedOnKey)
         return wasUnavailable != isUnavailable(osVersion: osVersion)
-    }
-
-    public func forget() {
-        defaults?.removeObject(forKey: Self.availableKey)
-        defaults?.removeObject(forKey: Self.checkedOnKey)
     }
 
     /// The running system, as stamped with each verdict.

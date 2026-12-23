@@ -183,19 +183,6 @@ enum SharedSpeechModels {
             }
         }
 
-        /// Removes the shared-speech Cohere Nano copy (the owner-build check re-measures its mirror).
-        func removeCohereNano(log: AppLog) {
-            guard let container = SharedSpeechModels.sharedSpeechContainer else { return }
-            do {
-                try SharedSpeechExport.removeMirroredParakeetBundle(
-                    named: SharedSpeechExport.cohereNanoFolderName,
-                    in: SharedSpeechExport.modelsDirectory(in: container)
-                )
-            } catch {
-                log.warning("Couldn't remove the shared-speech Cohere Nano copy: \(error.localizedDescription)")
-            }
-        }
-
         func removeVariant(folderName: String, log: AppLog) {
             guard let destRoot = SharedSpeechModels.sharedSpeechParakeetRoot else { return }
             do {

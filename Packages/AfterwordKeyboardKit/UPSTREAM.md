@@ -96,7 +96,7 @@ Keep these when merging Hex again (they are small edits inside upstream files):
   `resumeTypingLMAfterTrackpad`, so the model reads the field once where the cursor stopped.
 - `TypingJournal.blockedContentTypes`: also blocks every postal-address and payment-card
   content type, so the typing model and learning stay out of them as Settings promises.
-- `TypingLMArchiveWriter` (in `Support/TypingModelDownload.swift`): keeps a completion that
+- The archive writer (`PinnedModelInstaller` in AfterwordCore, which installs all three Hex models): keeps a completion that
   arrives before `run` waits, so a cancel at the start can't hang the download.
 - `TypingModelDownload`: a stopped run winds down before the next one starts (they share the
   `.partial` zip and unpacking folder); losing Wi-Fi while preparing no longer cancels; a
@@ -186,7 +186,7 @@ it; merge upstream changes by hand.
 | `HEXShared/CohereNanoRuntime.swift` | `Packages/AfterwordCore/Sources/AfterwordCore/CohereNano/CohereNanoRunner.swift` |
 | `HEXShared/CohereNanoFrontend.swift` | `Packages/AfterwordCore/Sources/AfterwordCore/CohereNano/CohereNanoFrontend.swift` |
 | `HEXKeyboard/KeyboardCohereNano.swift` | `App/Keyboard/KeyboardCohereNano.swift` |
-| `HEXMobile/CohereNanoInstaller.swift` | `App/iPhone/CohereNanoInstaller.swift` (unzips with `Support/ModelZipArchive.swift`) |
+| `HEXMobile/CohereNanoInstaller.swift` | `App/iPhone/CohereNanoInstaller.swift` (a descriptor for `PinnedModelInstaller` in AfterwordCore) |
 | `HEXMobile/CohereNanoDownload.swift`, `CohereNanoTranscriber.swift` | `TranscriptionCoordinator` (download state, warm-session transcription) |
 | `HEXShared/ParakeetLoadGuard.swift` | `KeyboardModelLoadGuard` in AfterwordCore |
 

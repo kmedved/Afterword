@@ -1,3 +1,4 @@
+import AVFoundation
 import AfterwordCore
 import Foundation
 import UIKit
@@ -320,6 +321,7 @@ final class AfterwordTypingFixesTests: XCTestCase {
         XCTAssertGreaterThan(summary.typingBytes, 0)
         XCTAssertGreaterThan(summary.dictationBytes, 0)
         XCTAssertEqual(summary.audioFileCount, 1)
+        let export = try XCTUnwrap(capture.exportZipURL())
 
         // 4. 7-day auto-expiry turns capture off automatically
         capture.setEnabled(true, now: Date().addingTimeInterval(-(KeyboardDiagnosticCapture.defaultDuration + 60)))
@@ -330,6 +332,7 @@ final class AfterwordTypingFixesTests: XCTestCase {
         let cleared = capture.summary()
         XCTAssertEqual(cleared.totalBytes, 0)
         XCTAssertEqual(cleared.audioFileCount, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: export.path))
     }
 
     func testTypingModelRuntimeTelemetryRoundTripAndStatusLine() throws {
@@ -350,6 +353,32 @@ final class AfterwordTypingFixesTests: XCTestCase {
             SmartContextAutocorrectSection.line(eligible: true, state: .idle, installed: true, downloadBytes: 70_000_000, runtime: nil),
             "Ready · Open keyboard to load"
         )
+        // Why it isn't loaded, as the keyboard writes it.
+        let interrupted = TypingModelRuntimeSnapshot(state: KeyboardNeuralLM.Status.unavailable(.loadInterrupted).logName)
+        XCTAssertTrue(interrupted.displayDetail.contains("off and on"))
+    }
+
+    func testLevelsCoverAWholeLongClip() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("levels-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        // 45 s at 48 kHz: 10 s of near silence, then a tone, loudest in the last second.
+        let samples: [Float] = (0..<45 * 48_000).map { i in
+            let loudness: Float = i < 10 * 48_000 ? 0.001 : (i < 44 * 48_000 ? 0.1 : 0.5)
+            return loudness * sin(Float(i % 48_000) * 0.05)
+        }
+        do {
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)))
+            buffer.frameLength = buffer.frameCapacity
+            buffer.floatChannelData?[0].update(from: samples, count: samples.count)
+            try AVAudioFile(forWriting: url, settings: format.settings).write(from: buffer)
+        }
+        let levels = try XCTUnwrap(DictationAudioLevels.measure(audioURL: url))
+        let whole = try XCTUnwrap(DictationAudioLevels.measure(samples: samples, sampleRate: 48_000))
+        XCTAssertEqual(levels.peakDBFS, -6.02, accuracy: 0.05)
+        XCTAssertEqual(levels.rmsDBFS, whole.rmsDBFS, accuracy: 0.05)
+        XCTAssertEqual(levels.activeP90DBFS, whole.activeP90DBFS, accuracy: 0.05)
+        XCTAssertEqual(levels.noiseFloorDBFS, -63, accuracy: 0.5)
     }
 
     func testOutOfBoxKeyboardLivePreviewAndStyleDefaults() {

@@ -911,22 +911,19 @@ final class FullKeyboardView: UIView {
         if allowsHaptics() { haptics.impactOccurred() }
         dismissStyleMenu()
         switch model.route {
-        case .setUp:
+        case .needsFullAccess:
             // Dictation needs Full Access (the microphone and the App Group): say so,
             // instead of a dictation that can't start.
             dictatingFromDictateKey = false
             showFullAccessHint()
-        case .warm:
+        case .warmSession, .inKeyboard, .insufficientMemory:
             dictatingFromDictateKey = true
             model.onDictateTap?()
-        case .inKeyboard:
-            dictatingFromDictateKey = true
-            model.onLocalDictateTap?()
-        case .opensApp:
+        case .openAppForWarmSession:
             // The strip says why (with its button) when there's a reason; otherwise Afterword
             // opens to record through its warm session.
             dictatingFromDictateKey = false
-            model.dictateWhereUnavailable()
+            if model.dictationBlock == nil { model.onDictateTap?() }
         }
     }
 

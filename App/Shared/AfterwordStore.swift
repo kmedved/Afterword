@@ -309,11 +309,11 @@ final class AfterwordStore {
                     return try await coordinator.transcribeWarmDictationWithParakeet(audioURL: url, locale: locale, variant: variant)
                 },
                 isCohereNanoInstalled: { CohereNanoModelStore.isInstalled() },
-                transcribeWithCohereNano: { [weak self] url in
+                transcribeWithCohereNano: { [weak self] url, verbatim in
                     guard let coordinator = self?.transcription else {
                         throw TranscriptionCoordinator.WarmDictationError.cohereNanoNotInstalled
                     }
-                    return try await coordinator.transcribeWarmDictationWithCohereNano(audioURL: url)
+                    return try await coordinator.transcribeWarmDictationWithCohereNano(audioURL: url, verbatim: verbatim)
                 },
                 // The warm session never opens the microphone under library playback.
                 onWillStartWarmSession: { [weak self] in
@@ -723,9 +723,9 @@ final class AfterwordStore {
     #if os(iOS)
     /// Downloads the models keyboard dictation needs (Cohere Nano / Parakeet V2, plus the 30 MB
     /// Fast Local cleanup tagger when selected) when missing and the network is Wi-Fi or another
-    /// unmetered connection, once per launch per model, so the keyboard dictates with them without
-    /// anyone tapping Download. Never on cellular or Low Data Mode; Settings › Keyboard still has
-    /// the buttons.
+    /// unmetered connection, once per launch per model (Nano again when it was cut short), so the
+    /// keyboard dictates with them without anyone tapping Download. Never on cellular or Low Data
+    /// Mode; Settings › Keyboard still has the buttons.
     func ensureKeyboardModel() async {
         guard !Self.isDemoMode, let coordinator = transcription,
               let bridge = dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
@@ -733,12 +733,6 @@ final class AfterwordStore {
         // Automatic engine (CBT-86): the keyboard uses the best engine installed now, and the best
         // one for this iPhone downloads on Wi-Fi; an engine picked in Settings is kept as is.
         resolveAutomaticKeyboardEngine(bridge: bridge, coordinator: coordinator)
-        // Use in-keyboard capture when available and keep a fallback warm session for 15 minutes.
-        if preferences.captureMode != .automatic || preferences.warmDuration != .fifteenMinutes {
-            bridge.updatePreferences { $0.captureMode = .automatic; $0.warmDuration = .fifteenMinutes }
-            KeyboardBridgeSignal.preferences.post()
-            log.info("Keyboard capture set to Automatic, warm session kept 15 minutes")
-        }
         let wanted = preferences.automaticEngine
             ? KeyboardAutomaticEngine.target(nanoEligible: CohereNanoKeyboardPolicy.isEligible())
             : KeyboardAutomaticEngine.Choice(engine: preferences.warmEngine, parakeetVariant: preferences.parakeetVariant)
@@ -771,7 +765,8 @@ final class AfterwordStore {
             keyboardModelAutoDownloads.insert(model)
             log.info("Downloading the keyboard's \(model) model on an unmetered network")
             if wanted.engine == .cohereNano {
-                await coordinator.downloadCohereNanoModel()
+                // One cut short (Afterword left the front) goes on when it's back.
+                if !(await coordinator.downloadCohereNanoModel()) { keyboardModelAutoDownloads.remove(model) }
             } else {
                 await coordinator.downloadParakeetModel(variant: model)
             }
@@ -1643,7 +1638,7 @@ final class AfterwordStore {
                 keyboardSetupRequested = true
             case .home:
                 break
-            case .startSession, .startRecording:
+            case .startRecording:
                 keyboardHandoffRequested = true
                 dictationSession?.handle(request)
             }

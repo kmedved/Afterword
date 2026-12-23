@@ -32,17 +32,6 @@ public enum CohereNanoKeyboardPolicy {
         isEligible(physicalMemory: physicalMemory) ? .cohereNano : .parakeet
     }
 
-    /// The engines Settings offers: Cohere Nano only on eligible iPhones, unless it is already
-    /// chosen (so the picker always shows the current choice).
-    public static func offeredEngines(
-        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory,
-        selected: WarmSessionEngine? = nil
-    ) -> [WarmSessionEngine] {
-        WarmSessionEngine.allCases.filter { engine in
-            engine != .cohereNano || isEligible(physicalMemory: physicalMemory) || selected == .cohereNano
-        }
-    }
-
     public static func hasRoomToLoadInApp(available: UInt64) -> Bool {
         available == 0 || available >= appLoadHeadroom
     }

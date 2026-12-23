@@ -65,9 +65,10 @@ public final class TrainingStore: @unchecked Sendable {
 
     // MARK: Device
 
-    public func device() -> TrainingDeviceInfo? {
-        withLock(orElse: nil) { readDevice() }
-    }
+    // `device`, `hubEndpoint` and `uploadStatus` read without the lock: each file is replaced by a
+    // rename, never half written, and the keyboard asks at the Dictate press, on the main thread,
+    // while a sweep may hold the lock for a third of a second.
+    public func device() -> TrainingDeviceInfo? { readDevice() }
 
     /// Creates the folder and `device.json` (a new device id) on first enrollment, or updates it.
     @discardableResult
@@ -179,11 +180,9 @@ public final class TrainingStore: @unchecked Sendable {
 
     /// The hub's endpoint, only when it names this device exactly.
     public func hubEndpoint() -> TrainingHubEndpoint? {
-        withLock(orElse: nil) {
-            guard let info = readDevice(), let endpoint: TrainingHubEndpoint = readJSON(root.appendingPathComponent(Self.hubEndpointFileName)),
-                  endpoint.isUsable, endpoint.deviceID == info.deviceID else { return nil }
-            return endpoint
-        }
+        guard let info = readDevice(), let endpoint: TrainingHubEndpoint = readJSON(root.appendingPathComponent(Self.hubEndpointFileName)),
+              endpoint.isUsable, endpoint.deviceID == info.deviceID else { return nil }
+        return endpoint
     }
 
     /// Saves a hub endpoint (`hub.json`, mode `0600`, created `0600` before rename) for this device only.
@@ -231,9 +230,7 @@ public final class TrainingStore: @unchecked Sendable {
     }
 
     public func uploadStatus() -> TrainingHubUploadStatus {
-        withLock(orElse: TrainingHubUploadStatus()) {
-            readJSON(root.appendingPathComponent(Self.uploadStatusFileName)) ?? TrainingHubUploadStatus()
-        }
+        readJSON(root.appendingPathComponent(Self.uploadStatusFileName)) ?? TrainingHubUploadStatus()
     }
 
     @discardableResult

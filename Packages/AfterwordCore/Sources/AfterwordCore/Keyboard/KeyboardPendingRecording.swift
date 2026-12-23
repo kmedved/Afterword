@@ -2,9 +2,9 @@ import Foundation
 
 /// A keyboard recording that hasn't been turned into text yet (adapted from anomalyco/hex's
 /// `KeyboardInterruptedRecording`, MIT). The keyboard saves one as each dictation starts
-/// transcribing and forgets it once the text is delivered. It stays when no engine could
+/// recording and forgets it once the text is delivered. It stays when no engine could
 /// transcribe the recording (the chosen model still loading with Apple Speech unavailable, too
-/// little memory, a failure) or when iOS ended the keyboard mid-transcription, and the next
+/// little memory, a failure) or when iOS ended the keyboard first, and the next
 /// keyboard transcribes it then. Afterword's warm session saves one too, and hands it to the
 /// keyboard when it can't transcribe a dictation (`Place.appGroup`). Its WAV never reaches
 /// iCloud, and goes once the text is delivered, after `maxAttempts`, or after `keptFor`.
@@ -28,7 +28,8 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
     public let style: DictationStyle
     /// That field keeps dictation as heard (`KeyboardCommand.blocksCleanup`).
     public let blocksCleanup: Bool
-    public let seconds: TimeInterval
+    /// How long it is: 0 until the keyboard hides or it's transcribed, so a retry reads the WAV's.
+    public var seconds: TimeInterval
     public let recordedAt: TimeInterval
     /// Transcriptions keyboards began for it. Each is counted as it starts, so one that ended the
     /// keyboard counts too.

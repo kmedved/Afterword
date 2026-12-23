@@ -39,18 +39,6 @@ public struct KeyboardFallbackNotice: Equatable, Sendable {
     }
 }
 
-/// Which dictation starts when a finger lands on the Dictate key.
-public enum KeyboardDictationTapRoute: Equatable, Sendable {
-    /// Full Access is off: the strip says so, with Open Setup.
-    case setUp
-    /// The containing app's warm session takes the dictation.
-    case warm
-    /// In-keyboard dictation (iOS 26+).
-    case inKeyboard
-    /// Neither: open Afterword (warm session) or show why (`dictationBlock`).
-    case opensApp
-}
-
 /// Dictation state the full keyboard shows (Dictate key, recording strip, notices) and the
 /// callbacks it fires. The host (the keyboard extension's controller, or the app's Keyboard
 /// Sandbox) owns one, drives its published state, and handles the callbacks.
@@ -70,7 +58,7 @@ public final class KeyboardDictationModel: ObservableObject {
     @Published public var style: DictationStyle = .clean
     /// A warm session in Afterword is live: the Dictate key shows its teal core.
     @Published public var isWarmAvailable = false
-    /// In-keyboard dictation can take a tap now (iOS 26+, Automatic capture mode).
+    /// In-keyboard dictation can take a tap now (iOS 26+).
     @Published public var canDictateInKeyboard = false
     /// A hold on 中 started the dictation under way (or about to start): its text goes in as
     /// Mandarin, so the host keeps it out of anything that learns from dictations.
@@ -102,12 +90,8 @@ public final class KeyboardDictationModel: ObservableObject {
     public var onDictateKeyPress: ((TimeInterval) -> Void)?
     /// That press became a slide (the style menu) or was cancelled.
     public var onDictateKeyAbandon: (() -> Void)?
-    /// Dictation through the warm session.
+    /// A tap (or hold): the host dictates along `KeyboardDictationRoute`.
     public var onDictateTap: (() -> Void)?
-    /// Dictation inside the keyboard.
-    public var onLocalDictateTap: (() -> Void)?
-    /// Neither path can take it: open Afterword.
-    public var onOpenAppToDictate: (() -> Void)?
     public var onStopTap: (() -> Void)?
     public var onCancelTap: (() -> Void)?
     public var onStyleSelected: ((DictationStyle) -> Void)?
@@ -124,19 +108,19 @@ public final class KeyboardDictationModel: ObservableObject {
 
     public init() {}
 
-    /// The single precedence table for a Dictate tap.
-    public var route: KeyboardDictationTapRoute {
-        guard hasFullAccess else { return .setUp }
-        if isWarmAvailable { return .warm }
-        if canDictateInKeyboard { return .inKeyboard }
-        return .opensApp
+    /// Where a Dictate tap goes, memory aside (the host checks that as it taps).
+    public var route: KeyboardDictationRoute {
+        .resolve(
+            hasFullAccess: hasFullAccess, supportsInKeyboardCapture: canDictateInKeyboard, inKeyboardUnavailable: false,
+            isWarmSessionAvailable: isWarmAvailable, memory: .allowed
+        )
     }
 
     /// The Dictate key wears the warm core while the warm session takes taps.
-    var dictatesThroughApp: Bool { route == .warm }
+    var dictatesThroughApp: Bool { route == .warmSession }
 
     /// A tap opens Afterword to record there.
-    var dictationTapOpensApp: Bool { route == .opensApp }
+    var dictationTapOpensApp: Bool { route == .openAppForWarmSession }
 
     var recordingPhase: RecordingPhase {
         switch stagePhase {
@@ -145,12 +129,6 @@ public final class KeyboardDictationModel: ObservableObject {
         case .recording: .recording
         case .transcribing: .processing
         case .failed: .failed
-        }
-    }
-
-    func dictateWhereUnavailable() {
-        if dictationBlock == nil {
-            onOpenAppToDictate?()
         }
     }
 
