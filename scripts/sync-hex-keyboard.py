@@ -65,6 +65,11 @@ RULES = [
     (r"\bHex key\b", "Dictate key", 0),
     (r"\bHex Keyboard\b", "Afterword Keyboard", 0),
     (r"\bHex\b(?!\w)", "Afterword", 0),
+    # English only: the language arguments and checks Afterword dropped everywhere.
+    (r", language: (?:autocorrect\.|unit\.|change\.)?language(?:\??\.rawValue)?(?=[),])", "", 0),
+    (r",\n? *model\.language == (?:\"en\"|(?:autocorrect\.)?language\.rawValue)(?=,| else| \{)", "", 0),
+    (r"Parameters\.tuned\(for: model\.language\)", "Parameters()", 0),
+    (r'BundledWordList\.bundled\((?:"en"|language\.rawValue), "names"\)', "BundledWordList.names", 0),
 ]
 
 

@@ -83,7 +83,7 @@ as "still dropped". Read those for English or iPhone changes, and leave the rest
 where Hex writes the Dictate key's placement. Any other text there throws away what a phone has
 learned about its owner's taps.
 
-Afterword also keeps its own dictation recording panel, with the style button that Hex removed.
+Afterword also keeps its own dictation recording panel.
 
 ## Afterword fixes on top of Hex
 
@@ -123,7 +123,7 @@ Keep these when merging Hex again (they are small edits inside upstream files):
   trapping in `UUID._unconditionallyBridgeFromObjectiveC(_:)`.
 - `FullKeyboardView.applyRecordingPanelLayout(_:)` and reveal-mask cleanup on open completion
   (in `View/FullKeyboardView.swift` and `View/FullKeyboardView+Recording.swift`): syncs the
-  recording panel's `metrics`, `horizontalInset`, `sideKeyWidth`, and split `column` before the
+  recording panel's `metrics`, `horizontalInset`, and split `column` before the
   initial `layoutIfNeeded()` and `beginReveal`, and clears the reveal mask once open so a
   mid-recording Duo fold/unfold never clips the waveform.
 - **Unfolded iPhone Duo geometry (Hex PR #3764 selective port):**
@@ -135,6 +135,14 @@ Keep these when merging Hex again (they are small edits inside upstream files):
   press and release. Shift, delete, return and the number pads still draw.
 - **Names folded once:** `AutocorrectEngine.lexiconWords` / `lexiconLower` hold contact names and the
   dictionary in lowercase, which Hex lowercases on every key.
+- **Emoji index off the main thread:** `EmojiLibrary.preload` as the keyboard appears; Hex loads it on
+  the first word typed.
+- **Fields that lag, show a window or have a selection (Hex bugs, fixed here 2026-12-23):**
+  `HostShadowText.earlier` (a report more than one edit old), suffix comparisons in `isOwnEditEcho` and
+  `follows(_:token:in:)`, `deleteBackward`'s selection case, `currentToken` after a closing single
+  quote, `touchCancelled` on Shift, `isOrdinaryPhraseWord` (a dictionary phrase's ordinary words keep
+  their case), and `LearnedWordsStore.learn` merging the stored list. `TypingRegressionTests` types the
+  same script into a lagged, windowed and selecting field.
 - **Split Duo spacebar gap hit-frame & lift-time slide-to-space:** `KeyboardLayout+Split.swift`
   populates `gapHitFrame` for both left and right split spacebars (matching portrait
   `KeyboardLayout.swift`), and `KeyboardKeyPlaneView.ended(id:sample:)` checks
@@ -184,8 +192,9 @@ scripts/sync-hex-keyboard.py /tmp/hex-src <last-synced-commit> dev
 
 The script three-way merges each upstream file. It applies Afterword's renames to both sides,
 so the renames never conflict, keeps Afterword's deletions, and leaves real conflicts marked for
-hand resolution. Replayed on 2026-12-23 against the slimmed tree, the last two syncs left 17 and 26
-conflict regions, most of them parameters of a language, layout or iPad branch that is gone here.
+hand resolution. Replayed on 2026-12-23 against the slimmed tree (from Afterword's own commits before
+and after them), the last two syncs left 31 and 37 conflict regions, most of them parameters or
+checks of a language, layout or iPad branch that is gone here.
 
 After it runs:
 
