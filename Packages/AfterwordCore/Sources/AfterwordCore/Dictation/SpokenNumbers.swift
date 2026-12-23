@@ -68,13 +68,13 @@ enum SpokenNumbers {
         let range: Range<String.Index>
         let lead: String
         let core: String
+        let word: String
         let trail: String
         let hasDigit: Bool
         /// First in the text, or after "." "!" "?" ":" or a line break.
         let startsSentence: Bool
         /// Inside a protected term.
         var protected = false
-        var word: String { core.lowercased() }
         /// Nothing but the word: no mark after it ends the number.
         var open: Bool { trail.isEmpty }
     }
@@ -102,6 +102,7 @@ enum SpokenNumbers {
                 range: index..<end,
                 lead: String(lead),
                 core: core,
+                word: core.lowercased(),
                 trail: String(rest.dropFirst(core.count)),
                 hasDigit: chunk.contains(where: \.isNumber),
                 startsSentence: startsSentence
@@ -117,15 +118,11 @@ enum SpokenNumbers {
         func words(_ text: String) -> [String] {
             text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
         }
-        var flat: [(word: String, token: Int)] = []
-        for (index, token) in tokens.enumerated() {
-            for word in words(token.core) { flat.append((word, index)) }
-        }
+        let numbered = terms.map(words).filter { $0.contains { kind($0) != nil || ordinals[$0] != nil || $0 == "oh" } }
+        guard !numbered.isEmpty else { return tokens }
+        let flat = tokens.enumerated().flatMap { index, token in words(token.core).map { (word: $0, token: index) } }
         var result = tokens
-        for term in terms {
-            let wanted = words(term)
-            guard !wanted.isEmpty, wanted.count <= flat.count,
-                  wanted.contains(where: { kind($0) != nil || ordinals[$0] != nil || $0 == "oh" }) else { continue }
+        for wanted in numbered where wanted.count <= flat.count {
             for start in 0...(flat.count - wanted.count)
             where (0..<wanted.count).allSatisfy({ flat[start + $0].word == wanted[$0] }) {
                 for offset in 0..<wanted.count { result[flat[start + offset].token].protected = true }

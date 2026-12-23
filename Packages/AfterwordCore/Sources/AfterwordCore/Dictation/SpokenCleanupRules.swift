@@ -188,16 +188,15 @@ enum SpokenCleanupRules {
     private static let openingMarks: Set<Character> = ["¿", "¡", "\"", "“", "«", "(", "„"]
     private static let closingMarks: Set<Character> = [",", ".", ";", ":", "!", "?", "…", "\"", "”", "»", ")"]
 
+    /// `word` without the closing marks at its end, and those marks.
+    private static func splittingMarks(_ word: String) -> (core: String, marks: String) {
+        let end = word.lastIndex { !closingMarks.contains($0) }.map(word.index(after:)) ?? word.startIndex
+        return (String(word[..<end]), String(word[end...]))
+    }
+
     /// Lowercased, without opening marks or trailing punctuation.
     static func bare(_ word: String) -> String {
-        var scalars = Substring(word)
-        while let first = scalars.first, openingMarks.contains(first) {
-            scalars = scalars.dropFirst()
-        }
-        while let last = scalars.last, closingMarks.contains(last) {
-            scalars = scalars.dropLast()
-        }
-        return scalars.lowercased()
+        splittingMarks(String(word.drop { openingMarks.contains($0) })).core.lowercased()
     }
 
     private static func matches(_ phrase: [String], _ words: [String], at index: Int) -> Bool {
@@ -219,12 +218,7 @@ enum SpokenCleanupRules {
     }
 
     private static func endsSentence(_ word: String) -> Bool {
-        var trimmed = Substring(word)
-        while let last = trimmed.last, "\"”»)".contains(last) {
-            trimmed = trimmed.dropLast()
-        }
-        guard let last = trimmed.last else { return false }
-        return ".!?…".contains(last)
+        word.last { !"\"”»)".contains($0) }.map { ".!?…".contains($0) } ?? false
     }
 
     private static func hasOpeningMark(_ word: String) -> Bool {
@@ -274,10 +268,9 @@ enum SpokenCleanupRules {
                 edits.append((tokens[start].range.lowerBound..<tokens[domain.end].range.upperBound, address + domain.trailing))
                 index = domain.end + 1
             } else {
-                let last = tokens[marker.end].word
-                let trailing = String(last.reversed().prefix { closingMarks.contains($0) }.reversed())
-                // "Good at sign language" and "look at sign in" are no symbol.
-                let isVerb = trailing.isEmpty && signFollowers.contains(bare(tokens[safe: next]?.word ?? ""))
+                let trailing = splittingMarks(tokens[marker.end].word).marks
+                // "Good at sign language" and "look at sign in" are no symbol; "at-sign" always is.
+                let isVerb = marker.end > index && trailing.isEmpty && signFollowers.contains(bare(tokens[safe: next]?.word ?? ""))
                 if !marker.ambiguous, !isVerb {
                     edits.append((tokens[index].range.lowerBound..<tokens[marker.end].range.upperBound, "@" + trailing))
                 }
@@ -342,8 +335,7 @@ enum SpokenCleanupRules {
 
     /// A written domain, maybe with punctuation after it: "gmail.com.", "co.in".
     private static func isDomain(_ word: String) -> Bool {
-        let core = String(word.reversed().drop { closingMarks.contains($0) }.reversed())
-        let labels = core.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        let labels = splittingMarks(word).core.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
         guard labels.count >= 2, let top = labels.last, top.count >= 2, top.allSatisfy(\.isLetter) else { return false }
         return labels.allSatisfy(isDomainLabel)
     }
@@ -370,16 +362,15 @@ enum SpokenCleanupRules {
         var position = index
         var trailing = ""
         while let token = tokens[safe: position] {
-            let core = String(token.word.reversed().drop { closingMarks.contains($0) }.reversed())
+            let (core, marks) = splittingMarks(token.word)
             let parts = core.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
             guard !core.isEmpty, parts.allSatisfy(isDomainLabel) else { return nil }
             labels += parts
-            trailing = String(token.word.dropFirst(core.count))
+            trailing = marks
             guard trailing.isEmpty,
                   tokens[safe: position + 1]?.word.lowercased() == "dot",
                   let following = tokens[safe: position + 2],
-                  isDomainLabel(String(following.word.reversed().drop { closingMarks.contains($0) }.reversed())
-                      .split(separator: ".").first.map(String.init) ?? "") else { break }
+                  isDomainLabel(splittingMarks(following.word).core.split(separator: ".").first.map(String.init) ?? "") else { break }
             position += 2
         }
         guard labels.count >= 2, let top = labels.last, top.count >= 2, top.allSatisfy(\.isLetter) else { return nil }
@@ -440,11 +431,15 @@ enum SpokenCleanupRules {
                 // Only a comma or a space comes between two numbers of a count.
                 guard number.trailing.isEmpty || number.trailing == "," else { break }
             }
+            guard count.count >= 3 else {
+                index += 1
+                continue
+            }
             // "zero, one, two, three" and "twenty one two three" are no count from one.
             let previous = tokens[safe: index - 1].map { bare($0.word) } ?? ""
             let followsNumber = countNumber(previous) != nil || previous == "zero"
                 || (!previous.isEmpty && previous.allSatisfy(\.isNumber))
-            guard count.count >= 3, !followsNumber else {
+            guard !followsNumber else {
                 index += 1
                 continue
             }
@@ -461,8 +456,7 @@ enum SpokenCleanupRules {
     /// A count's number and the marks after it ("two," is 2 and ","): one of `countWords`, or 1
     /// to 20 in digits.
     private static func countNumber(_ word: String) -> (value: Int, trailing: String)? {
-        let core = String(word.reversed().drop { closingMarks.contains($0) }.reversed())
-        let trailing = String(word.dropFirst(core.count))
+        let (core, trailing) = splittingMarks(word)
         if let value = countWords[core.lowercased()] { return (value, trailing) }
         guard core.count <= 2, core.first != "0", core.allSatisfy({ $0.isASCII && $0.isNumber }),
               let value = Int(core) else { return nil }
@@ -474,9 +468,7 @@ enum SpokenCleanupRules {
     private static func joinedCount(_ tokens: [SymbolToken], at index: Int) -> String? {
         guard let before = tokens[safe: index - 1], ["test", "testing"].contains(bare(before.word)),
               !endsSentence(before.word) else { return nil }
-        let word = tokens[index].word
-        let core = String(word.reversed().drop { closingMarks.contains($0) }.reversed())
-        let trailing = word.dropFirst(core.count)
+        let (core, trailing) = splittingMarks(tokens[index].word)
         guard core.count >= 3, "123456789".hasPrefix(core), !trailing.isEmpty || index == tokens.count - 1 else {
             return nil
         }

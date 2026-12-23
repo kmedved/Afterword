@@ -19,14 +19,20 @@ import Foundation
 ///   flags (`-v`, `-m`) require a known CLI command or preceding flag context (`git commit -m`).
 enum SpokenCodeSymbols {
     private struct Token {
-        var text: String
+        let core: String
+        /// Kept, not computed: every step asks for it several times a word.
+        let lower: String
         var trailingPunctuation: String
-        var leadingPunctuation: String
+        let leadingPunctuation: String
 
-        var core: String { text }
-        var lower: String { text.lowercased() }
+        init(_ core: String, trailingPunctuation: String, leadingPunctuation: String) {
+            self.core = core
+            self.lower = core.lowercased()
+            self.trailingPunctuation = trailingPunctuation
+            self.leadingPunctuation = leadingPunctuation
+        }
 
-        var raw: String { leadingPunctuation + text + trailingPunctuation }
+        var raw: String { leadingPunctuation + core + trailingPunctuation }
     }
 
     private static let leadingMarks: Set<Character> = ["(", "[", "{", "\"", "“", "‘", "'", "`"]
@@ -147,7 +153,7 @@ enum SpokenCodeSymbols {
         let leading = raw.dropLast(core.count)
         let unmarked = core
         while core.count > 1, let last = core.last, trailingMarks.contains(last) { core.removeLast() }
-        return Token(text: String(core), trailingPunctuation: String(unmarked.dropFirst(core.count)), leadingPunctuation: String(leading))
+        return Token(String(core), trailingPunctuation: String(unmarked.dropFirst(core.count)), leadingPunctuation: String(leading))
     }
 
     private static func isIdentifierWord(_ text: String) -> Bool {
@@ -189,7 +195,7 @@ enum SpokenCodeSymbols {
     }
 
     private static func joined(_ text: String, opening: Token, closing: Token) -> Token {
-        Token(text: text, trailingPunctuation: closing.trailingPunctuation, leadingPunctuation: opening.leadingPunctuation)
+        Token(text, trailingPunctuation: closing.trailingPunctuation, leadingPunctuation: opening.leadingPunctuation)
     }
 
     // MARK: Casing commands

@@ -75,21 +75,24 @@ struct SpokenToken {
 
     static func tokens(in text: String) -> [SpokenToken] {
         var tokens: [SpokenToken] = []
-        var rest = text[...]
+        var start = text.startIndex
         func isWord(_ character: Character) -> Bool {
             character.isLetter || character.isNumber || character == "'" || character == "’"
         }
-        while let first = rest.first {
-            let word = isWord(first)
-            let run = String(rest.prefix { isWord($0) == word })
+        while start < text.endIndex {
+            let word = isWord(text[start])
+            let end = text[start...].firstIndex { isWord($0) != word } ?? text.endIndex
+            let run = String(text[start..<end])
             tokens.append(SpokenToken(text: run, isWord: word, folded: word ? fold(run) : run))
-            rest = rest.dropFirst(run.count)
+            start = end
         }
         return tokens
     }
 
     static func fold(_ text: String) -> String {
-        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).replacingOccurrences(of: "’", with: "'")
+        // Nearly every word is ASCII, where lowercasing is all there is to fold.
+        if text.utf8.allSatisfy({ $0 < 0x80 }) { return text.lowercased() }
+        return text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).replacingOccurrences(of: "’", with: "'")
     }
 }
 
