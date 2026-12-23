@@ -12,7 +12,7 @@ extension AutocorrectEngine {
         let chunk = beforeInput.reversed().prefix { !$0.isWhitespace }
         guard !chunk.contains(where: { "@#./_:\\`".contains($0) || $0.isNumber }),
               !String(chunk.reversed()).hasPrefix("--") else { return nil }
-        var end = beforeInput.endIndex
+        let end = beforeInput.endIndex
         var start = end
         while start > beforeInput.startIndex {
             let prev = beforeInput.index(before: start)
@@ -23,14 +23,11 @@ extension AutocorrectEngine {
                 break
             }
         }
-        // Exclude matched closing single quotes around a quoted word (e.g. 'hi' -> "hi").
-        if start < end,
-           start > beforeInput.startIndex,
-           beforeInput[beforeInput.index(before: start)] == "'",
-           beforeInput[beforeInput.index(before: end)] == "'" {
-            end = beforeInput.index(before: end)
-        }
         guard start < end else { return nil }
+        // A word whose closing single quote is typed ('hi') is finished: what replaced it would
+        // take the quote for its last letter.
+        if beforeInput.last == "'", start > beforeInput.startIndex,
+           beforeInput[beforeInput.index(before: start)] == "'" { return nil }
         // Guard against tokens attached to `@`, `/`, `.`, `#`, `_`, `-`, or digits.
         if start > beforeInput.startIndex {
             let boundary = beforeInput[beforeInput.index(before: start)]

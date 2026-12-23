@@ -181,4 +181,149 @@ final class TypingRegressionTests: XCTestCase {
         XCTAssertFalse(KeyboardFieldPolicy.keepsTextLiteral(KeyboardFieldTraits(textContentType: .fullStreetAddress)))
         XCTAssertFalse(KeyboardFieldPolicy.keepsTextLiteral(KeyboardFieldTraits(keyboardType: .webSearch)))
     }
+
+    // MARK: - Hosts that lag, show a window of the text, or have a selection
+
+    /// A field as slow web editors and long drafts show one: its reports come `lag` seconds late
+    /// and hold only the last `window` characters before the cursor.
+    private final class SlowField: KeyboardTextTarget {
+        private(set) var text = ""
+        private var history: [(at: TimeInterval, text: String)] = []
+        let after: String
+        let lag: TimeInterval
+        let window: Int
+        var selection = ""
+        var now: TimeInterval = 100
+        init(_ text: String = "", selected: String = "", after: String = "", lag: TimeInterval = 0, window: Int = .max) {
+            self.text = text
+            self.after = after
+            self.lag = lag
+            self.window = window
+            selection = selected
+            history = [(0, text)]
+        }
+        private var shown: String { history.last { $0.at <= now - lag }?.text ?? "" }
+        var documentContextBeforeInput: String? { shown.isEmpty ? nil : String(shown.suffix(window)) }
+        var documentContextAfterInput: String? { after }
+        var hasText: Bool { !shown.isEmpty || !after.isEmpty }
+        var autocapitalizationType: UITextAutocapitalizationType? { .sentences }
+        var keyboardType: UIKeyboardType? { .default }
+        var returnKeyType: UIReturnKeyType? { .default }
+        var smartQuotesType: UITextSmartQuotesType? { .no }
+        var smartDashesType: UITextSmartDashesType? { .no }
+        var selectedText: String? { selection }
+        func insertText(_ inserted: String) {
+            selection = ""
+            text += inserted
+            history.append((now, text))
+        }
+        func deleteBackward() {
+            if selection.isEmpty { if !text.isEmpty { text.removeLast() } } else { selection = "" }
+            history.append((now, text))
+        }
+    }
+
+    /// Types `keys` at their centres, one every 0.12 s ("⌫" is delete), telling the engine whenever
+    /// the field's report changes, as UIKit does.
+    private func type(_ keys: String, into field: SlowField, vocabulary: [String] = []) throws -> String {
+        let corrector = AutocorrectEngine(learnedWords: LearnedWordsStore(defaults: nil))
+        corrector.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled))
+        corrector.setVocabulary(vocabulary)
+        let engine = FullKeyboardEngine(suggestionExecution: .immediate, target: field, autocorrect: corrector)
+        engine.clock = { field.now }
+        engine.configureForField()
+        var id = 0
+        func tap(_ kind: KeyKind) throws {
+            let frame = try XCTUnwrap(engine.layout.key(kind)?.frame, "\(kind)")
+            id += 1
+            engine.touchBegan(id: id, at: CGPoint(x: frame.midX, y: frame.midY))
+            engine.touchEnded(id: id, at: CGPoint(x: frame.midX, y: frame.midY))
+        }
+        for character in keys {
+            let kind: KeyKind = character == " " ? .space : character == "⌫" ? .delete : .character(String(character))
+            if engine.layout.key(kind) == nil { try tap(.layerSwitch(.numbers)) }
+            try tap(kind)
+            for _ in 0..<6 {
+                let before = field.documentContextBeforeInput
+                field.now += 0.02
+                if field.documentContextBeforeInput != before { engine.textDidChange() }
+            }
+        }
+        return field.text
+    }
+
+    /// A field that reports two or three keys late gets the same text as one that reports at once.
+    func testHostsThatLagGetTheSameCorrections() throws {
+        let keys = "i saw teh fox and teh dog ran to teh barn "
+        let expected = try type(keys, into: SlowField())
+        XCTAssertEqual(expected, "I saw the fox and the dog ran to the barn ")
+        for lag in [0.1, 0.2, 0.3] {
+            XCTAssertEqual(try type(keys, into: SlowField(lag: lag)), expected, "lag \(lag)")
+        }
+    }
+
+    /// Past the host's window each key still counts as the keyboard's own: a stray space is
+    /// rejoined, and two spaces make a period.
+    func testLongTextPastTheHostsWindowKeepsCorrecting() throws {
+        let long = String(repeating: "and then we went on ", count: 3)
+        XCTAssertEqual(
+            try type(long + "to a beau tiful place  ", into: SlowField(window: 40)),
+            "A" + long.dropFirst() + "to a beautiful place. "
+        )
+    }
+
+    func testDeletingASelectionKeepsTheTextBeforeIt() throws {
+        XCTAssertEqual(try type("⌫moon", into: SlowField("Hello there. ", selected: "Sun", after: " is big")), "Hello there. Moon")
+        XCTAssertEqual(try type("⌫ ", into: SlowField("I saw teh ", selected: "big", after: " fox")), "I saw teh  ")
+    }
+
+    /// A misspelling in single quotes stays as typed: fixing it took the closing quote for its last letter.
+    func testAWordInSingleQuotesKeepsItsQuotes() throws {
+        XCTAssertEqual(try type("he typed 'teh' again ", into: SlowField()), "He typed 'teh' again ")
+    }
+
+    /// "Claude Code" in the dictionary capitalizes "claude", but not every "code".
+    func testAPhrasesOrdinaryWordsStayLowercase() throws {
+        XCTAssertEqual(
+            try type("so claude wrote the code on my watch for github ", into: SlowField(), vocabulary: ["Claude Code", "Apple Watch", "GitHub"]),
+            "So Claude wrote the code on my watch for GitHub "
+        )
+    }
+
+    /// A touch iOS takes back while it is down on Shift doesn't leave Shift held.
+    func testACancelledShiftTouchLetsGo() throws {
+        let field = SlowField("so ")
+        let engine = FullKeyboardEngine(suggestionExecution: .immediate, target: field)
+        engine.configureForField()
+        let shift = try XCTUnwrap(engine.layout.key(.shift)?.frame)
+        engine.touchBegan(id: 1, at: CGPoint(x: shift.midX, y: shift.midY))
+        engine.touchCancelled(id: 1)
+        for (id, letter) in ["h", "i"].enumerated() {
+            let frame = try XCTUnwrap(engine.layout.key(.character(letter))?.frame)
+            engine.touchBegan(id: id + 2, at: CGPoint(x: frame.midX, y: frame.midY))
+            engine.touchEnded(id: id + 2, at: CGPoint(x: frame.midX, y: frame.midY))
+        }
+        XCTAssertEqual(field.text, "so Hi")
+    }
+
+    /// Two keyboards that each learn a word keep both, and past the limit the words on their way
+    /// that go first are the ones seen in the fewest sessions.
+    func testLearnedWordsSurviveAnotherKeyboardAndTheLimit() throws {
+        let suite = "learned-words-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let one = LearnedWordsStore(defaults: defaults), two = LearnedWordsStore(defaults: defaults)
+        one.learn("moonquill")
+        two.learn("zephyrterm")
+        XCTAssertEqual(LearnedWordsStore(defaults: defaults).words, ["moonquill", "zephyrterm"])
+
+        let often = (0..<LearnedWordsStore.maxPending).map { "word\(1000 + $0)" }
+        for _ in 0..<2 {
+            LearnedWordsStore.beginSession()
+            for word in often { one.recordStood(word) }
+        }
+        one.recordStood("aaa")
+        LearnedWordsStore.beginSession()
+        XCTAssertEqual(often.filter { one.recordStood($0) }, often)
+    }
 }

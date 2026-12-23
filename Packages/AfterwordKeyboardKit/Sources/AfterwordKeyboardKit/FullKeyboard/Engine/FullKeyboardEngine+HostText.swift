@@ -95,6 +95,9 @@ extension FullKeyboardEngine {
         var document: UUID?
         /// Deadline past which a lagging host is no longer assumed to be catching up.
         var until: TimeInterval
+        /// What the edits before this one left, until their own deadlines: a host more than one
+        /// edit behind may report any of them.
+        var earlier: [(text: String, until: TimeInterval)] = []
         /// Whether `target.hasText` has been observed as `true` after this edit (distinguishes a
         /// lagging empty-field proxy whose `hasText` stays `false` from a field cleared on Send).
         var sawHasText: Bool
@@ -134,7 +137,8 @@ extension FullKeyboardEngine {
         }
         guard let reported = textBefore else { return !shadow.expected.isEmpty }
         if reported == shadow.expected { return false }
-        if reported == shadow.reported { return true }
+        let now = clock()
+        if reported == shadow.reported || shadow.earlier.contains(where: { $0.until >= now && $0.text == reported }) { return true }
         let baseCount = shadow.reported?.count ?? 0
         if shadow.expected.count >= baseCount {
             return reported.count >= baseCount && shadow.expected.hasPrefix(reported)
@@ -166,8 +170,10 @@ extension FullKeyboardEngine {
         if shadow.expected.isEmpty {
             return !target.hasText || (textBefore ?? "").isEmpty
         }
-        guard target.hasText else { return false }
-        return (textBefore ?? "") == shadow.expected
+        guard target.hasText, let reported = textBefore, !reported.isEmpty else { return false }
+        // The whole of it, or its end: a host that shows only the last few hundred characters
+        // drops the front of a long text as it grows.
+        return shadow.expected.hasSuffix(reported)
     }
 
     /// The text before the cursor as word boundaries, suggestions, and casing read it: the host's,
@@ -197,28 +203,30 @@ extension FullKeyboardEngine {
         } else {
             rawLastCharacterBeforeCursor ?? before?.last
         }
+        remember(expected, rawLast: rawLast)
+    }
+
+    /// Records what Afterword's own `deleteBackward()` of `count` characters from `before` leaves.
+    func rememberShadowDelete(before: String?, count: Int) {
+        let remaining = String((before ?? "").dropLast(max(0, count)))
+        remember(remaining, rawLast: remaining.last)
+    }
+
+    private func remember(_ expected: String, rawLast: Character?) {
+        let now = clock()
+        var earlier: [(text: String, until: TimeInterval)] = []
+        if let last = hostShadow, !last.sawExpected {
+            earlier = last.earlier.filter { $0.until >= now }
+            earlier += [last.reported, last.expected].compactMap { text in text.map { ($0, last.until) } }
+        }
         hostShadow = HostShadowText(
             reported: textBefore,
             expected: expected,
             rawLast: rawLast,
             after: target.documentContextAfterInput,
             document: target.documentIdentifier,
-            until: clock() + Self.typingContextLifetime,
-            sawHasText: false
-        )
-    }
-
-    /// Records what Afterword's own `deleteBackward()` of `count` characters from `before` leaves.
-    func rememberShadowDelete(before: String?, count: Int) {
-        let current = before ?? ""
-        let remaining = String(current.dropLast(min(current.count, max(0, count))))
-        hostShadow = HostShadowText(
-            reported: textBefore,
-            expected: remaining,
-            rawLast: remaining.last,
-            after: target.documentContextAfterInput,
-            document: target.documentIdentifier,
-            until: clock() + Self.typingContextLifetime,
+            until: now + Self.typingContextLifetime,
+            earlier: earlier,
             sawHasText: false
         )
     }

@@ -152,11 +152,15 @@ final class LearnedWordsStore {
         dropIfErased()
         let key = raw.lowercased()
         guard !key.isEmpty, !wordSet.contains(key) else { return }
+        // Another keyboard may have learned words since this one read the list: keep both.
+        let mine = storage
+        loadWords()
+        storage.insert(contentsOf: mine.filter { !wordSet.contains($0) }, at: 0)
+        wordSet.formUnion(mine)
         // A learned word is no longer on its way, however it got here.
         readPending()
         let wasPending = pending.removeValue(forKey: key) != nil
-        storage.append(key)
-        wordSet.insert(key)
+        if wordSet.insert(key).inserted { storage.append(key) }
         while storage.count > Self.maxWords {
             let evicted = storage.removeFirst()
             wordSet.remove(evicted)
@@ -244,7 +248,7 @@ final class LearnedWordsStore {
         if pending.count > Self.maxPending {
             // The ones seen longest ago go first; among those, the ones with the fewest sessions.
             let ranked = pending.sorted {
-                ($0.value.day, $0.value.keeps, $0.value.sessions, $1.key) > ($1.value.day, $1.value.keeps, $0.value.sessions, $0.key)
+                ($0.value.day, $0.value.keeps, $0.value.sessions, $1.key) > ($1.value.day, $1.value.keeps, $1.value.sessions, $0.key)
             }
             pending = Dictionary(uniqueKeysWithValues: ranked.prefix(Self.maxPending).map { ($0.key, $0.value) })
         }

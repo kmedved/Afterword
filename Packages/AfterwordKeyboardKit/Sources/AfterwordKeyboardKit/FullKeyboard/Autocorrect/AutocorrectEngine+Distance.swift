@@ -59,7 +59,7 @@ extension AutocorrectEngine {
     func withoutStrayCapital(_ word: String, typed: String) -> String {
         guard typed.first?.isUppercase != true, word.count >= 2,
               let first = word.first, first.isUppercase, !word.dropFirst().contains(where: \.isUppercase),
-              !word.contains(" "), !isVocabularySpelling(word) else { return word }
+              !word.contains(" "), !isVocabularySpelling(word) || isOrdinaryPhraseWord(word) else { return word }
         let lower = first.lowercased() + word.dropFirst()
         if lower.hasPrefix("i'") || lower.hasPrefix("i\u{2019}") { return word }
         return checker.isWordValid(lower) ? lower : word

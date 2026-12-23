@@ -795,8 +795,10 @@ final class FullKeyboardEngine {
             activeAccentMenu = nil
             activeAccentTouchID = nil
         }
-        guard touches.removeValue(forKey: id) != nil else { return }
+        guard let cancelled = touches.removeValue(forKey: id) else { return }
         touchOrder.removeAll { $0 == id }
+        // A Shift still held in name would keep typing capitals.
+        if cancelled.key.kind == .shift, shift.isHeld { shift.shiftUp() }
         resumeTypingLMAfterTrackpad()
         onChange?()
     }
@@ -824,6 +826,15 @@ final class FullKeyboardEngine {
         swipeRetries.willDelete(letterOf: nil)
         if takesSwipeBack, let swiped, deleteSwipedWord(swiped) { return }
         let before = typingContext
+        // Delete takes the selection, and nothing before it.
+        if let selected = target.selectedText, !selected.isEmpty {
+            typingLog?.edit("delete", [TypingLogField("deleted", .string(selected)), TypingLogField("src", .string(source))])
+            rememberShadowDelete(before: before, count: 0)
+            withOwnEdit { target.deleteBackward() }
+            lastSpaceAt = nil
+            didEdit()
+            return
+        }
         learning?.willErase(word: AutocorrectEngine.currentToken(in: before))
         typingLog?.willErase(word: AutocorrectEngine.currentToken(in: before))
         if autocorrect.revertibleCorrection(before: before.map { String($0.dropLast()) }) == nil {
@@ -985,11 +996,19 @@ final class FullKeyboardEngine {
     /// (`FullKeyboardEngine+OwnWords`).
     var stagedOwnWord: StagedOwnWord?
 
+    /// Whether `token` ends `before` right after `finished`. A host that shows only the end of a
+    /// long text may have dropped its front since, never part of the finished word.
+    private func follows(_ finished: FinishedWord, token: String, in before: String) -> Bool {
+        let expected = finished.before + token
+        return before == expected
+            || before.count > finished.text.count + token.count && expected.hasSuffix(before)
+    }
+
     /// Afterword (CBT-36): `token` is two or three letters, no word, and follows straight on from
     /// a finished word that was left as typed and is no word either.
     func isFragmentAfterUnknownWord(_ token: String, before: String) -> Bool {
         guard (2...3).contains(token.count), token.allSatisfy(\.isLetter), !autocorrect.knowsAsTyped(token),
-              let finished = finishedWord, before == finished.before + token,
+              let finished = finishedWord, follows(finished, token: token, in: before),
               finished.text.caseInsensitiveCompare(finished.typed) == .orderedSame, finished.typed.count >= 3, finished.typed.allSatisfy(\.isLetter) else { return false }
         return !autocorrect.knowsAsTyped(finished.typed)
     }
@@ -1027,7 +1046,7 @@ final class FullKeyboardEngine {
             ])
         }
         #endif
-        if !sureOnly, let finished = finishedWord, before == finished.before + token,
+        if !sureOnly, let finished = finishedWord, follows(finished, token: token, in: before),
            let taps = finished.taps ?? finished.rejoin?.taps, let space = finished.space, field.takesWords, target.autocorrectionType != .no,
            let merged = autocorrect.merge(
                first: finished.rejoin?.typed ?? finished.typed, firstTaps: taps, space: space, second: token,

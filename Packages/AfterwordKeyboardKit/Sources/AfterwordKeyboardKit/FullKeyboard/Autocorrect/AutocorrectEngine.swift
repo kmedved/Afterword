@@ -639,7 +639,9 @@ final class AutocorrectEngine {
         lastFixNeuralDiagnostic = nil
         lastFixIsOwn = false
         if let shortcut = shortcut(for: token) { return shortcut }
-        if let term = vocabularyTerm(for: token) { return Self.vocabularySpelling(of: token, as: term) }
+        if let term = vocabularyTerm(for: token), !isOrdinaryPhraseWord(token) {
+            return Self.vocabularySpelling(of: token, as: term)
+        }
         lastFixIsOwn = true
         return ownReplacement(for: token)
     }
