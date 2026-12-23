@@ -458,7 +458,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                 closeMicrophone()
                 interrupt("The microphone was disconnected")
                 needsReopen = true
-            } else if let rate = try? device.nominalSampleRate, rate != microphone.format.sampleRate {
+            } else if (try? device.nominalSampleRate) != microphone.deviceRate {
                 // A headset switching profiles. The unit records at the rate it was opened with, so
                 // open it again; a dictation under way carries on after the gap.
                 let wasRunning = microphone.isRunning
@@ -674,6 +674,8 @@ private final class MacDictationMicrophone: @unchecked Sendable {
 
     let device: AudioHardwareDevice
     let name: String?
+    /// The device's sample rate when it was opened.
+    let deviceRate: Double?
     /// What the device records in (its own rate, at most two channels).
     let format: AVAudioFormat
     private let unit: AudioUnit
@@ -694,6 +696,7 @@ private final class MacDictationMicrophone: @unchecked Sendable {
         }
         self.device = device
         name = try? device.name
+        deviceRate = try? device.nominalSampleRate
         self.unit = unit
         self.format = format
         self.buffer = buffer

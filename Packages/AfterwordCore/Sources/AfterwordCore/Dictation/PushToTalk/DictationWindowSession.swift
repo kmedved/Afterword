@@ -9,8 +9,9 @@ import os
 /// but the room followed it, so the text is usually ready by the time the release tail ends.
 ///
 /// A soft last word must never be left out (CBT-87). `finish()` therefore takes that result only if it covers
-/// everything up to 60 ms past the last sound 4 dB above the room (the release tail's own rule is 8 dB); otherwise
-/// it decodes the whole open window.
+/// everything up to 60 ms past the last sound (`DictationRoomLevel.soundUpTo`: 4 dB above the room, or 2.5 dB in the
+/// high frequencies of a final consonant; the release tail's own rule is 8 dB). Otherwise it decodes the whole open
+/// window.
 public final class DictationWindowSession: Sendable {
     private static let maxSamples = Int(MacDictationPreferences.maxUtteranceSeconds * 16_000)
 

@@ -99,10 +99,9 @@ logged as a one-line summary (never the text).
   check can discard a silent window.
 - **Text ready at release.** The open window is decoded 60 ms into every pause and every 0.3 s of
   speech (0.8 s on Parakeet), for the HUD. At release the newest decode is the text if it covers
-  everything up to 60 ms past the last sound 4 dB above the room; otherwise the whole open window
-  is decoded. 4 dB, not the tail's 8, so a soft last word is never left out (CBT-87). With a
-  stand-in 45 ms model over 72 real-time dictations, release → text fell from 60 to 14 ms (p50) and
-  208 to 169 ms (p95) for the same number of decodes.
+  everything up to 60 ms past the last sound 4 dB above the room, or 2.5 dB above it in the high
+  frequencies of a final "s" or "t"; otherwise the whole open window is decoded. The tail's own rule
+  is 8 dB, too coarse for a soft last word (CBT-87). RESULTS
 - **Adaptive tail.** The release threshold tracks the recording's noise floor plus 8 dB, capped
   at −30 dBFS. Stop if the last 100 ms are already quiet. Otherwise wait for about 120 ms of
   quiet, with a default cap of 250 ms and time to drain the last microphone buffer.

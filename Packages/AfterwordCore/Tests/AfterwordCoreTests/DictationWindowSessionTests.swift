@@ -7,10 +7,10 @@ import Testing
 struct DictationWindowSessionTests {
     private static let roomDB: Float = -63
 
-    /// 440 Hz at `dB` dBFS (RMS).
-    private func tone(_ dB: Float, ms: Int) -> [Float] {
+    /// A tone at `dB` dBFS (RMS).
+    private func tone(_ dB: Float, ms: Int, hertz: Float = 440) -> [Float] {
         let peak = powf(10, dB / 20) * sqrtf(2)
-        return (0..<(ms * 16)).map { peak * sinf(2 * .pi * 440 * Float($0) / 16_000) }
+        return (0..<(ms * 16)).map { peak * sinf(2 * .pi * hertz * Float($0) / 16_000) }
     }
 
     /// A second of speech and the start of a pause, decoded before the key comes up; then `ending`.
@@ -35,6 +35,13 @@ struct DictationWindowSessionTests {
     @Test("A soft last word after the pause is always decoded", arguments: [6, 20] as [Float])
     func decodesASoftEnding(aboveTheRoom dB: Float) async throws {
         let result = try await dictate(ending: tone(Self.roomDB + dB, ms: 40))
+        #expect(result == ("21440", 2))
+    }
+
+    @Test("A last consonant below the room's own level is always decoded")
+    func decodesAFinalConsonant() async throws {
+        let hiss = zip(tone(Self.roomDB, ms: 40), tone(Self.roomDB - 3, ms: 40, hertz: 6_000)).map(+)
+        let result = try await dictate(ending: hiss)
         #expect(result == ("21440", 2))
     }
 
