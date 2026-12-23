@@ -192,12 +192,7 @@ struct MacDictationSettingsView: View {
                 Button("Open Settings…") { MacDictationPermissions.openMicrophoneSettings() }
                     .controlSize(.small)
             }
-        case .notDetermined:
-            Button("Allow…") {
-                Task { await controller.requestMicrophone() }
-            }
-            .controlSize(.small)
-        @unknown default:
+        default:
             Button("Allow…") {
                 Task { await controller.requestMicrophone() }
             }
@@ -449,13 +444,7 @@ struct MacDictationSettingsView: View {
                     appProfileRow(bundleID: item.bundleID, profile: item.profile)
                 }
             } label: {
-                HStack {
-                    Text("App Styles")
-                    Spacer()
-                    Text("\(effectiveAppProfiles.count) apps")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                disclosureLabel("App Styles", detail: "\(effectiveAppProfiles.count) apps")
             }
             .disabled(!preferences.perAppProfiles)
         } header: {
@@ -597,16 +586,9 @@ struct MacDictationSettingsView: View {
             }
 
             if preferences.cleanupTier.usesFoundationModels {
-                LabeledContent("Apple Intelligence") {
-                    Text(controller.foundationModelsStatus)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
+                LabeledContent("Apple Intelligence", value: controller.foundationModelsStatus)
                 if preferences.cleanupTier == .automatic {
-                    Toggle(
-                        "Use Cloud AI (BYOK) in Chat & Mail",
-                        isOn: $controller.preferences.cloudCleanup.useCloudInAutomatic
-                    )
+                    Toggle("Use Cloud AI (BYOK) in Chat & Mail", isOn: $controller.preferences.cloudCleanup.useCloudInAutomatic)
                 }
                 Text(
                     preferences.cleanupTier == .automatic
@@ -746,13 +728,7 @@ struct MacDictationSettingsView: View {
                     }
                 }
             } label: {
-                HStack {
-                    Text("Custom Modes")
-                    Spacer()
-                    Text(preferences.activeCustomMode?.name ?? (preferences.customModes.isEmpty ? "None" : "\(preferences.customModes.count) saved"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                disclosureLabel("Custom Modes", detail: preferences.activeCustomMode?.name ?? (preferences.customModes.isEmpty ? "None" : "\(preferences.customModes.count) saved"))
             }
         } header: {
             Text("Cleanup & Rewrite")
@@ -794,16 +770,7 @@ struct MacDictationSettingsView: View {
                 if replacements.isEmpty {
                     Text("Swap what's heard for what you want written, like \"post gress\" → \"Postgres\".").caption()
                 } else {
-                    VStack(spacing: 0) {
-                        ForEach(replacements) { replacement in
-                            replacementRow(replacement)
-                            if replacement.id != replacements.last?.id {
-                                Divider()
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    boxed(replacements, id: \.id, row: replacementRow)
                 }
                 HStack(spacing: 8) {
                     TextField("Heard", text: $newReplacementFrom, prompt: Text("When I say"))
@@ -856,43 +823,32 @@ struct MacDictationSettingsView: View {
                 if preferences.pinnedProjectPaths.isEmpty {
                     Text("Pin code repositories to bias multi-part file and type names (respects .gitignore; single common words are ignored). Symbol names, never paths, sync to your other Macs.").caption()
                 } else {
-                    VStack(spacing: 0) {
-                        ForEach(preferences.pinnedProjectPaths, id: \.self) { path in
-                            HStack(spacing: 8) {
-                                Image(systemName: "folder")
-                                    .foregroundStyle(.secondary)
-                                Text((path as NSString).abbreviatingWithTildeInPath)
-                                    .font(.callout.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer(minLength: 8)
-                                Button {
-                                    controller.preferences.pinnedProjectPaths.removeAll { $0 == path }
-                                } label: {
-                                    Image(systemName: "minus.circle.fill")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.borderless)
-                                .help("Remove folder")
+                    boxed(preferences.pinnedProjectPaths, id: \.self) { path in
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder")
+                                .foregroundStyle(.secondary)
+                            Text((path as NSString).abbreviatingWithTildeInPath)
+                                .font(.callout.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 8)
+                            removeButton("Remove folder") {
+                                controller.preferences.pinnedProjectPaths.removeAll { $0 == path }
                             }
-                            .padding(.vertical, 5)
-                            if path != preferences.pinnedProjectPaths.last { Divider() }
                         }
+                        .padding(.vertical, 5)
                     }
-                    .padding(.horizontal, 8)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
             }
             .padding(.vertical, 2)
 
             if controller.resolvedEngineChoice.engine == .parakeet || controller.isVocabularyBoostInstalled {
                 VStack(alignment: .leading, spacing: 6) {
-                    LabeledContent("Acoustic Vocabulary Boosting (Parakeet)") {
-                        Text(controller.isVocabularyBoostInstalled
-                             ? (controller.resolvedEngineChoice.engine == .parakeet ? "On" : "On with Parakeet")
-                             : "Off until the model is downloaded")
-                            .foregroundStyle(.secondary)
-                    }
+                    LabeledContent(
+                        "Acoustic Vocabulary Boosting (Parakeet)",
+                        value: !controller.isVocabularyBoostInstalled ? "Off until the model is downloaded"
+                            : controller.resolvedEngineChoice.engine == .parakeet ? "On" : "On with Parakeet"
+                    )
                     .help(ModelGuide.Helper.vocabularyBooster.useWhen)
                     HStack(spacing: 8) {
                         Text("Booster Model")
@@ -902,13 +858,9 @@ struct MacDictationSettingsView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         if controller.isDownloadingVocabularyBoost {
-                            ProgressView(value: controller.vocabularyBoostDownloadProgress)
-                                .progressViewStyle(.linear)
-                                .frame(width: 110)
+                            PercentProgress(value: controller.vocabularyBoostDownloadProgress)
+                                .frame(width: 152)
                                 .controlSize(.small)
-                            Text("\(Int((controller.vocabularyBoostDownloadProgress * 100).rounded()))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
                         } else if controller.isVocabularyBoostInstalled {
                             Pill("Ready", symbol: "checkmark", tint: .green)
                             Button(role: .destructive) {
@@ -976,15 +928,9 @@ struct MacDictationSettingsView: View {
             } else if !replacement.isUsable {
                 Pill("Has no effect", symbol: "exclamationmark.triangle", tint: .orange)
             }
-            Button {
-                removeReplacement(id: replacement.id)
-            } label: {
-                Image(systemName: "minus.circle.fill")
-                    .foregroundStyle(.secondary)
+            removeButton("Remove replacement \(replacement.from)") {
+                controller.preferences.vocabulary.replacements.removeAll { $0.id == replacement.id }
             }
-            .buttonStyle(.borderless)
-            .help("Remove replacement")
-            .accessibilityLabel("Remove replacement \(replacement.from)")
         }
         .padding(.vertical, 6)
     }
@@ -1030,10 +976,6 @@ struct MacDictationSettingsView: View {
         controller.preferences.vocabulary.replacements = replacements
         newReplacementFrom = ""
         newReplacementTo = ""
-    }
-
-    private func removeReplacement(id: UUID) {
-        controller.preferences.vocabulary.replacements.removeAll { $0.id == id }
     }
 
     // MARK: - History
@@ -1187,20 +1129,48 @@ struct MacDictationSettingsView: View {
                     Text("Off by default and auto-turns off after 7 days. Captures raw/cleaned transcripts, audio levels, and optional 16 kHz WAV clips locally in Application Support (never synced, never logged to system logs, and never recorded in password managers or secure fields).").caption()
                 }
             } label: {
-                HStack {
-                    Text("Advanced & Diagnostics")
-                    Spacer()
-                    if let p50 = stats.p50 {
-                        Text("p50 \(p50) ms")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                disclosureLabel("Advanced & Diagnostics", detail: stats.p50.map { "p50 \($0) ms" })
             }
         }
     }
 
     // MARK: - Helpers
+
+    private func disclosureLabel(_ title: String, detail: String?) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            if let detail {
+                Text(detail)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// Rows in a box of their own, with a line between them.
+    private func boxed<Item, ID: Hashable>(
+        _ items: [Item], id: KeyPath<Item, ID>, @ViewBuilder row: @escaping (Item) -> some View
+    ) -> some View {
+        VStack(spacing: 0) {
+            ForEach(items, id: id) { item in
+                row(item)
+                if item[keyPath: id] != items.last?[keyPath: id] { Divider() }
+            }
+        }
+        .padding(.horizontal, 8)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    private func removeButton(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "minus.circle.fill")
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.borderless)
+        .help(label)
+        .accessibilityLabel(label)
+    }
 
     private func warning(_ text: String) -> some View {
         Label {
