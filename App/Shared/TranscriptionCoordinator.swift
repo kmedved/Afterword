@@ -504,7 +504,7 @@ final class TranscriptionCoordinator: ObservableObject {
         engines.append(whisperEngine)
 
         registry = TranscriptionEngineRegistry(engines: engines, defaultEngineID: resolvedDefaultEngineID)
-        availableEngines = await registry.availableDescriptors()
+        availableEngines = registry.availableDescriptors()
     }
 
     /// Concrete engine ID to use when transcribing with the user's configured default.
@@ -1430,7 +1430,7 @@ final class TranscriptionCoordinator: ObservableObject {
         denoiseQuality: DenoiseQuality,
         shouldDiarize: Bool
     ) async throws -> Transcript {
-        let engine = try await registry.resolveEngine(requestedID: attempt.key.engineId)
+        let engine = try registry.resolveEngine(requestedID: attempt.key.engineId)
         let shouldDenoise: Bool
         if let denoiseChoice {
             shouldDenoise = denoiseChoice
@@ -1458,20 +1458,9 @@ final class TranscriptionCoordinator: ObservableObject {
         }
 
         // Fail fast on a language the selected model can't handle, before spending time on noise cleaning.
-        if let whisper = engine as? WhisperKitTranscriptionEngine,
-           !WhisperModelCatalog.supportsLocale(resolvedLocale, for: whisper.modelVariant) {
+        guard engine.supportsLocale(resolvedLocale) else {
             throw TranscriptionError.unsupportedLocale(resolvedLocale?.identifier ?? "unknown")
         }
-        if let parakeet = engine as? ParakeetTranscriptionEngine,
-           !ParakeetModelCatalog.supportsLocale(resolvedLocale, for: parakeet.modelVariant) {
-            throw TranscriptionError.unsupportedLocale(resolvedLocale?.identifier ?? "unknown")
-        }
-        #if os(macOS)
-        if engine is CohereTranscriptionEngine,
-           !CohereModelCatalog.supportsLocale(resolvedLocale) {
-            throw TranscriptionError.unsupportedLocale(resolvedLocale?.identifier ?? "unknown")
-        }
-        #endif
 
         var workingAudioURL = attempt.audioURL
         var denoiseTempDirectory: URL?
@@ -1537,12 +1526,7 @@ final class TranscriptionCoordinator: ObservableObject {
 
         // Stage 2 & 3: For Parakeet or Cohere + diarization, run diarization first so we can align
         // speakers at word-level BEFORE grouping segments (splitting cleanly on every speaker turn).
-        #if os(macOS)
-        let supportsWordDiarization = (engine is ParakeetTranscriptionEngine) || (engine is CohereTranscriptionEngine)
-        #else
-        let supportsWordDiarization = (engine is ParakeetTranscriptionEngine)
-        #endif
-        if shouldDiarize, supportsWordDiarization {
+        if shouldDiarize, engine.supportsWordSpeakers {
             var turns: [DiarizedTurn] = []
             if !Task.isCancelled {
                 let token = beginStage("Identifying speakers…", progress: 0)
@@ -1565,26 +1549,13 @@ final class TranscriptionCoordinator: ObservableObject {
             try Task.checkCancellation()
 
             transcribeStageToken = beginStage("Transcribing…", progress: nil)
-            if let parakeetEngine = engine as? ParakeetTranscriptionEngine {
-                await prepareMemory(for: .parakeet)
-                return try await parakeetEngine.transcribe(
-                    recordingId: attempt.key.recordingId,
-                    audioURL: workingAudioURL,
-                    locale: resolvedLocale,
-                    diarizedTurns: turns.isEmpty ? nil : turns
-                )
-            }
-            #if os(macOS)
-            if let cohereEngine = engine as? CohereTranscriptionEngine {
-                await prepareMemory(for: .cohere)
-                return try await cohereEngine.transcribe(
-                    recordingId: attempt.key.recordingId,
-                    audioURL: workingAudioURL,
-                    locale: resolvedLocale,
-                    diarizedTurns: turns.isEmpty ? nil : turns
-                )
-            }
-            #endif
+            await prepareMemory(for: Self.modelSlot(forEngineID: attempt.key.engineId))
+            return try await engine.transcribe(
+                recordingId: attempt.key.recordingId,
+                audioURL: workingAudioURL,
+                locale: resolvedLocale,
+                diarizedTurns: turns
+            )
         }
 
         // Stage 2: speech recognition (the denoiser is unloaded first on iPhone).
@@ -1648,10 +1619,6 @@ final class TranscriptionCoordinator: ObservableObject {
                 return (.unreadableAudio, reason)
             case .engineUnavailable(let reason):
                 return (.engineUnavailable, reason)
-            case .externalProcessFailed(let code, let stderr):
-                return (.failed, stderr.isEmpty ? "Process exited with status \(code)." : stderr)
-            case .externalOutputInvalid(let reason):
-                return (.failed, reason)
             case .cancelled:
                 return (.failed, "Cancelled.")
             case .failed(let reason):

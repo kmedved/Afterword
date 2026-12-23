@@ -94,30 +94,13 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         case .parakeet(let variant):
             let store = parakeetStore
             decoder = { samples, includeTiming in
-                if includeTiming {
-                    let decoded = try await store.transcribeDictationSamplesWithTimings(
-                        samples,
-                        locale: locale,
-                        variant: variant,
-                        compute: .cpuDecoder
-                    )
-                    let words: [TimedTextPiece] = decoded.tokenTimings.map { tok in
-                        TimedTextPiece(
-                            startMs: Int((tok.startTime * 1_000.0).rounded()),
-                            endMs: Int((tok.endTime * 1_000.0).rounded()),
-                            text: tok.token
-                        )
-                    }
-                    return LiveTranscriptionDecodeResult(text: decoded.text, words: words)
-                } else {
-                    let text = try await store.transcribeDictationSamples(
-                        samples,
-                        locale: locale,
-                        variant: variant,
-                        compute: .cpuDecoder
-                    )
-                    return LiveTranscriptionDecodeResult(text: text, words: [])
-                }
+                let decoded = try await store.transcribeDictationSamplesWithTimings(
+                    samples, locale: locale, variant: variant, compute: .cpuDecoder
+                )
+                return LiveTranscriptionDecodeResult(
+                    text: decoded.text,
+                    words: includeTiming ? ParakeetModelStore.words(from: decoded.tokenTimings) : []
+                )
             }
         }
 

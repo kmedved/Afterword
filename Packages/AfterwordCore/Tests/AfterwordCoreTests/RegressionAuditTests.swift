@@ -328,26 +328,26 @@ struct RegressionAuditTests {
         #expect(upgrade?.localeIdentifier == nil)
     }
 
-    // MARK: - Exports and parsing
+    // MARK: - Exports
 
-    @Test("WebVTT escapes markup characters and round-trips through the parser")
-    func webVTTEscapingRoundTrips() throws {
+    @Test("WebVTT escapes markup characters in text and speaker names")
+    func webVTTEscapesMarkup() {
         let transcript = Transcript(
             recordingId: UUID(), engine: "parakeet", localeIdentifier: "en_US", completedAt: Date(),
             segments: [TranscriptSegment(startMs: 0, endMs: 1_500, text: "I <3 R&D --> next", speaker: "Speaker 1")],
             speakerNames: ["Speaker 1": "Ann <PM>"]
         )
-        let vtt = transcript.vttText
-        #expect(!vtt.contains("<3"))
-        #expect(vtt.contains("I &lt;3 R&amp;D --&gt; next"))
-        let parsed = try SubtitleTranscriptParser.parseVTT(vtt)
-        #expect(parsed.count == 1)
-        #expect(parsed.first?.text == "I <3 R&D --> next")
-        #expect(parsed.first?.speaker == "Ann <PM>")
+        #expect(transcript.vttText == """
+        WEBVTT
+
+        00:00:00.000 --> 00:00:01.500
+        <v Ann &lt;PM&gt;>I &lt;3 R&amp;D --&gt; next</v>
+
+        """)
     }
 
     @Test("SRT numbers cues sequentially, ends with a newline, and keeps blank lines out of cues")
-    func srtNumberingAndBlankLines() throws {
+    func srtNumberingAndBlankLines() {
         let transcript = Transcript(
             recordingId: UUID(), engine: "parakeet", localeIdentifier: "en_US", completedAt: Date(),
             segments: [
@@ -356,21 +356,17 @@ struct RegressionAuditTests {
                 TranscriptSegment(startMs: 2_000, endMs: 3_000, text: "Second\n\nline")
             ]
         )
-        let srt = transcript.srtText
-        #expect(srt.hasPrefix("1\n"))
-        #expect(srt.contains("\n\n2\n"))
-        #expect(!srt.contains("\n\n3\n"))
-        #expect(srt.hasSuffix("\n"))
-        let parsed = try SubtitleTranscriptParser.parseSRT(srt)
-        #expect(parsed.map(\.text) == ["First", "Second line"])
-    }
+        #expect(transcript.srtText == """
+        1
+        00:00:00,000 --> 00:00:01,000
+        First
 
-    @Test("WebVTT parser treats NOTE only as a whole word and accepts tab-separated cue settings")
-    func webVTTParserKeywordsAndTabs() throws {
-        let vtt = "WEBVTT\n\nNOTEBOOK-1\n00:00:01.000 --> 00:00:02.000\talign:start\nHello\n\nNOTE a comment\n\n00:00:03.000 --> 00:00:04.000\n<i>World</i>\n"
-        let parsed = try SubtitleTranscriptParser.parseVTT(vtt)
-        #expect(parsed.map(\.text) == ["Hello", "World"])
-        #expect(parsed.first?.endMs == 2_000)
+        2
+        00:00:02,000 --> 00:00:03,000
+        Second
+        line
+
+        """)
     }
 
     @Test("Fresh re-diarization drops stale labels and breaks ties by speaker number, not text")

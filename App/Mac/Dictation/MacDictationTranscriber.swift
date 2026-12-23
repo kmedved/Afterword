@@ -15,6 +15,8 @@ struct MacDictationRecognitionContext: Sendable, Equatable {
     var contextualStrings: [String]
     var boostingTerms: [String] = []
     var vocabularyBoostingEnabled: Bool = false
+    /// The Verbatim style: Cohere keeps fillers its clean mode leaves out.
+    var verbatim: Bool = false
 }
 
 struct MacDictationTranscription: Sendable, Equatable {
@@ -274,14 +276,10 @@ actor MacDictationTranscriber {
                         let output = try await store.transcribeDictationSamplesWithTimings(
                             samples, locale: locale, variant: variant, compute: compute
                         )
-                        let words = includeTiming ? output.tokenTimings.map {
-                            TimedTextPiece(
-                                startMs: Int(($0.startTime * 1_000).rounded()),
-                                endMs: Int(($0.endTime * 1_000).rounded()),
-                                text: $0.token
-                            )
-                        } : []
-                        return LiveTranscriptionDecodeResult(text: output.text, words: words)
+                        return LiveTranscriptionDecodeResult(
+                            text: output.text,
+                            words: includeTiming ? ParakeetModelStore.words(from: output.tokenTimings) : []
+                        )
                     } ?? LiveTranscriptionDecodeResult(text: "")
                 },
                 onEnd: { ledger.release(variant) },
@@ -290,6 +288,7 @@ actor MacDictationTranscriber {
         case .cohere2B, .cohereNano:
             let variant = activeEngine.cohereVariantID ?? CohereModelCatalog.cohereNanoID
             let locale = context.locale
+            let verbatim = context.verbatim
             guard CohereModelCatalog.supportsLocale(locale) else {
                 throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
             }
@@ -331,7 +330,7 @@ actor MacDictationTranscriber {
                 previewDecode: { samples, includeTiming in
                     try await gate.tryRunIfIdle {
                         let out = try await store.transcribeDictationWindow(
-                            samples: samples, locale: locale, variant: variant, includeTiming: includeTiming
+                            samples: samples, locale: locale, variant: variant, includeTiming: includeTiming, verbatim: verbatim
                         )
                         return LiveTranscriptionDecodeResult(text: out.text, words: out.words)
                     } ?? LiveTranscriptionDecodeResult(text: "")
@@ -341,7 +340,7 @@ actor MacDictationTranscriber {
                 do {
                     return try await gate.run {
                         try await store.transcribeDictationWindow(
-                            samples: samples, locale: locale, variant: variant, includeTiming: false
+                            samples: samples, locale: locale, variant: variant, verbatim: verbatim
                         ).text
                     }
                 } catch {

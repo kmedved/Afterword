@@ -11,12 +11,12 @@ struct CohereWindowResult: Sendable {
     let capped: Bool
 }
 
-// MARK: - Cohere Model Store
+typealias CohereTranscriptionEngine = LocalModelEngine<CohereModelStore>
 
 /// Manages downloaded Cohere Transcribe 2 & 2.0 Nano models for the native Metal 4 GPU engine
 /// (`Application Support/Afterword/Models/CohereMetal/`, `isExcludedFromBackup = true`), with separate batch vs
 /// dictation runner slots.
-actor CohereModelStore {
+actor CohereModelStore: LocalModelStore {
     /// What a store does with an installed FP16 (or `0a2d1c2`-layout) Metal 4 folder on an M3-or-newer GPU.
     enum QuantizedUpgradePolicy: Sendable, Equatable {
         /// Never modify installed folders (the default, and CLI verifiers without `--quantize-cohere-metal`).
@@ -82,6 +82,20 @@ actor CohereModelStore {
         self.quantizedUpgrade = quantizedUpgrade
         self.log = log
         try? self.modelsRootURL.createBackupExcludedDirectory()
+    }
+
+    static func descriptor(for variant: String) -> TranscriptionEngineDescriptor {
+        TranscriptionEngineDescriptor(
+            id: CohereModelCatalog.engineID,
+            displayName: "Cohere (\(CohereModelCatalog.shortName(for: variant)))",
+            supportsAutomaticLanguageDetection: true
+        )
+    }
+
+    static let supportsWordSpeakers = true
+
+    static func supportsLocale(_ locale: Locale?, for variant: String) -> Bool {
+        CohereModelCatalog.supportsLocale(locale)
     }
 
     nonisolated func metalModelDirectory(for variant: String) -> URL {
@@ -202,13 +216,13 @@ actor CohereModelStore {
         locale: Locale?,
         variant: String,
         diarizedTurns: [DiarizedTurn]? = nil,
-        downloadProgressHandler: (@Sendable (String, Double) -> Void)? = nil
+        downloadProgress: @escaping @Sendable (Double) -> Void = { _ in }
     ) async throws -> Transcript {
         guard CohereModelCatalog.supportsLocale(locale) else {
             throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
         }
         if !isInstalled(variant: variant) {
-            _ = try await downloadModel(variant: variant) { downloadProgressHandler?(variant, $0) }
+            _ = try await downloadModel(variant: variant, progressHandler: downloadProgress)
         }
         let words = try await transcribeWords(audioURL: audioURL, locale: locale, variant: variant)
         return Self.transcript(
@@ -445,62 +459,6 @@ extension CohereMetalRunner {
             text: halves.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " "),
             words: halves.flatMap(\.words),
             capped: halves.contains(where: \.capped)
-        )
-    }
-}
-
-// MARK: - TranscriptionEngine Conformance
-
-struct CohereTranscriptionEngine: TranscriptionEngine, Sendable {
-    let modelVariant: String
-    private let modelStore: CohereModelStore
-    private let downloadProgressHandler: (@Sendable (String, Double) -> Void)?
-
-    init(
-        modelVariant: String,
-        modelStore: CohereModelStore,
-        downloadProgressHandler: (@Sendable (String, Double) -> Void)? = nil
-    ) {
-        self.modelVariant = modelVariant
-        self.modelStore = modelStore
-        self.downloadProgressHandler = downloadProgressHandler
-    }
-
-    var descriptor: TranscriptionEngineDescriptor {
-        TranscriptionEngineDescriptor(
-            id: CohereModelCatalog.engineID,
-            displayName: "Cohere (\(CohereModelCatalog.shortName(for: modelVariant)))",
-            kind: .inProcessModel,
-            supportsOffline: true,
-            supportsAutomaticLanguageDetection: true
-        )
-    }
-
-    func isAvailable() async -> Bool {
-        true
-    }
-
-    func transcribe(
-        recordingId: UUID,
-        audioURL: URL,
-        locale: Locale?
-    ) async throws -> Transcript {
-        try await transcribe(recordingId: recordingId, audioURL: audioURL, locale: locale, diarizedTurns: nil)
-    }
-
-    func transcribe(
-        recordingId: UUID,
-        audioURL: URL,
-        locale: Locale?,
-        diarizedTurns: [DiarizedTurn]?
-    ) async throws -> Transcript {
-        try await modelStore.transcribe(
-            recordingId: recordingId,
-            audioURL: audioURL,
-            locale: locale,
-            variant: modelVariant,
-            diarizedTurns: diarizedTurns,
-            downloadProgressHandler: downloadProgressHandler
         )
     }
 }

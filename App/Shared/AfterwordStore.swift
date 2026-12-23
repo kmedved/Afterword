@@ -617,15 +617,13 @@ final class AfterwordStore: ObservableObject {
     #endif
 
     #if !os(watchOS)
-    /// Where Parakeet's models live. On iPhone, in the App Group, so the keyboard can load them too
-    /// (models downloaded into the app's own folder before move there once); elsewhere, under the
-    /// app's `Models/`.
+    /// Where Parakeet's models live. On iPhone, in the App Group, so the keyboard can load them too;
+    /// elsewhere, under the app's `Models/`.
     private static func parakeetModelsRoot(appModelsRoot: URL, log: AppLog) -> URL {
         let appRoot = appModelsRoot.appendingPathComponent("Parakeet", isDirectory: true)
         #if os(iOS)
         guard !isDemoMode, let shared = SharedSpeechModels.parakeetRoot else { return appRoot }
         excludeFromBackup(shared)
-        SharedSpeechModels.moveLegacyParakeetModels(from: appRoot, to: shared, log: log)
         // Folders downloaded before the keyboard could load them get its completion marker, then
         // complete Parakeet bundles are mirrored to the narrow shared-speech App Group.
         let allowedFolders = ParakeetModelStore.knownFolderNames

@@ -1,32 +1,13 @@
 import Foundation
 
-public enum TranscriptionEngineKind: String, Codable, Sendable, Equatable, Hashable {
-    /// Apple's native on-device SpeechAnalyzer / SpeechTranscriber framework.
-    case appleSpeech
-    /// Built-in in-process CoreML/Swift model (e.g., WhisperKit, Parakeet).
-    case inProcessModel
-    /// Optional local or remote OpenAI-compatible HTTP transcription endpoint.
-    case httpEndpoint
-}
-
 public struct TranscriptionEngineDescriptor: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let id: String
     public let displayName: String
-    public let kind: TranscriptionEngineKind
-    public let supportsOffline: Bool
     public let supportsAutomaticLanguageDetection: Bool
 
-    public init(
-        id: String,
-        displayName: String,
-        kind: TranscriptionEngineKind,
-        supportsOffline: Bool,
-        supportsAutomaticLanguageDetection: Bool
-    ) {
+    public init(id: String, displayName: String, supportsAutomaticLanguageDetection: Bool) {
         self.id = id
         self.displayName = displayName
-        self.kind = kind
-        self.supportsOffline = supportsOffline
         self.supportsAutomaticLanguageDetection = supportsAutomaticLanguageDetection
     }
 }
@@ -36,98 +17,123 @@ public enum TranscriptionError: Error, Sendable, Equatable {
     case unsupportedLocale(String)
     case modelNotInstalled(localeIdentifier: String)
     case unreadableAudio(reason: String)
-    case externalProcessFailed(exitCode: Int32, stderr: String)
-    case externalOutputInvalid(reason: String)
     case cancelled
     case failed(reason: String)
+
+    /// Any error of a transcription step as this type, with cancellation kept apart from failure.
+    public static func wrapping(_ error: Error, _ context: String? = nil) -> TranscriptionError {
+        if let error = error as? TranscriptionError { return error }
+        if error is CancellationError || Task.isCancelled { return .cancelled }
+        return .failed(reason: (context.map { "\($0): " } ?? "") + error.localizedDescription)
+    }
 }
 
 public protocol TranscriptionEngine: Sendable {
     var descriptor: TranscriptionEngineDescriptor { get }
 
-    func isAvailable() async -> Bool
+    /// Whether `transcribe` gives every word the speaker of its `diarizedTurns`, so segments split at each change of
+    /// speaker. Without this, speakers are assigned to finished segments.
+    var supportsWordSpeakers: Bool { get }
+
+    /// Whether the engine's model knows the language (`nil` = automatic).
+    func supportsLocale(_ locale: Locale?) -> Bool
 
     func transcribe(
         recordingId: UUID,
         audioURL: URL,
-        locale: Locale?
+        locale: Locale?,
+        diarizedTurns: [DiarizedTurn]?
     ) async throws -> Transcript
 }
 
-/// Registry holding configured native and third-party transcription engines.
-/// Explicit lookups (`engine(for:)`) NEVER silently fall back to the default engine.
-public actor TranscriptionEngineRegistry {
-    private var enginesByID: [String: any TranscriptionEngine] = [:]
-    private var orderedIDs: [String] = []
-    public private(set) var defaultEngineID: String?
+extension TranscriptionEngine {
+    public var supportsWordSpeakers: Bool { false }
+
+    public func supportsLocale(_ locale: Locale?) -> Bool { true }
+
+    public func transcribe(recordingId: UUID, audioURL: URL, locale: Locale?) async throws -> Transcript {
+        try await transcribe(recordingId: recordingId, audioURL: audioURL, locale: locale, diarizedTurns: nil)
+    }
+}
+
+/// A store that downloads, keeps and runs the models of one engine (Cohere, Parakeet, Whisper).
+public protocol LocalModelStore: Actor {
+    static func descriptor(for variant: String) -> TranscriptionEngineDescriptor
+    static var supportsWordSpeakers: Bool { get }
+    static func supportsLocale(_ locale: Locale?, for variant: String) -> Bool
+
+    /// Downloads `variant` first when it isn't installed. Throws `unsupportedLocale` for a language it doesn't know.
+    func transcribe(
+        recordingId: UUID,
+        audioURL: URL,
+        locale: Locale?,
+        variant: String,
+        diarizedTurns: [DiarizedTurn]?,
+        downloadProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> Transcript
+}
+
+/// One model of a `LocalModelStore`, as an engine. Runs in-process on this device.
+public struct LocalModelEngine<Store: LocalModelStore>: TranscriptionEngine {
+    public let modelVariant: String
+    private let modelStore: Store
+    private let downloadProgressHandler: (@Sendable (String, Double) -> Void)?
 
     public init(
-        engines: [any TranscriptionEngine] = [],
-        defaultEngineID: String? = nil
+        modelVariant: String,
+        modelStore: Store,
+        downloadProgressHandler: (@Sendable (String, Double) -> Void)? = nil
     ) {
-        for engine in engines {
-            let id = engine.descriptor.id
-            if enginesByID[id] == nil {
-                orderedIDs.append(id)
-            }
-            enginesByID[id] = engine
+        self.modelVariant = modelVariant
+        self.modelStore = modelStore
+        self.downloadProgressHandler = downloadProgressHandler
+    }
+
+    public var descriptor: TranscriptionEngineDescriptor { Store.descriptor(for: modelVariant) }
+    public var supportsWordSpeakers: Bool { Store.supportsWordSpeakers }
+    public func supportsLocale(_ locale: Locale?) -> Bool { Store.supportsLocale(locale, for: modelVariant) }
+
+    public func transcribe(
+        recordingId: UUID,
+        audioURL: URL,
+        locale: Locale?,
+        diarizedTurns: [DiarizedTurn]?
+    ) async throws -> Transcript {
+        guard FileManager.default.fileExists(atPath: audioURL.path) else {
+            throw TranscriptionError.unreadableAudio(reason: "Audio file does not exist at \(audioURL.path).")
         }
-        if let defaultEngineID, enginesByID[defaultEngineID] != nil {
-            self.defaultEngineID = defaultEngineID
-        } else {
-            self.defaultEngineID = orderedIDs.first
-        }
+        return try await modelStore.transcribe(
+            recordingId: recordingId, audioURL: audioURL, locale: locale, variant: modelVariant, diarizedTurns: diarizedTurns
+        ) { [modelVariant, downloadProgressHandler] in downloadProgressHandler?(modelVariant, $0) }
+    }
+}
+
+/// Registry holding the configured transcription engines.
+/// Explicit lookups NEVER silently fall back to the default engine.
+public struct TranscriptionEngineRegistry: Sendable {
+    private let engines: [any TranscriptionEngine]
+    public let defaultEngineID: String?
+
+    /// The default is `defaultEngineID` when it names one of `engines`, and the first engine otherwise.
+    public init(engines: [any TranscriptionEngine] = [], defaultEngineID: String? = nil) {
+        self.engines = engines
+        self.defaultEngineID = (engines.first { $0.descriptor.id == defaultEngineID } ?? engines.first)?.descriptor.id
     }
 
-    public func register(_ engine: any TranscriptionEngine, makeDefault: Bool = false) {
-        let id = engine.descriptor.id
-        if enginesByID[id] == nil {
-            orderedIDs.append(id)
-        }
-        enginesByID[id] = engine
-        if makeDefault || defaultEngineID == nil {
-            defaultEngineID = id
-        }
-    }
-
-    public func setDefaultEngine(id: String) -> Bool {
-        guard enginesByID[id] != nil else { return false }
-        defaultEngineID = id
-        return true
-    }
-
-    /// Returns the engine with an exact matching `id`, or `nil` if not registered (no silent fallback).
-    public func engine(for id: String) -> (any TranscriptionEngine)? {
-        enginesByID[id]
-    }
-
-    /// Returns the configured default engine, if any.
-    public func defaultEngine() -> (any TranscriptionEngine)? {
-        guard let defaultEngineID else { return nil }
-        return enginesByID[defaultEngineID]
-    }
-
-    /// Resolves an optional explicit engine ID: returns `defaultEngine()` only when `requestedID == nil`.
+    /// The engine with `requestedID`, or the default one when that is nil.
     /// Throws `engineUnavailable` if a non-nil `requestedID` is not registered.
     public func resolveEngine(requestedID: String?) throws -> any TranscriptionEngine {
-        if let requestedID {
-            guard let match = enginesByID[requestedID] else {
-                throw TranscriptionError.engineUnavailable(
-                    reason: "Requested transcription engine '\(requestedID)' is not registered."
-                )
-            }
-            return match
+        guard let id = requestedID ?? defaultEngineID else {
+            throw TranscriptionError.engineUnavailable(reason: "No transcription engines are registered.")
         }
-        guard let fallback = defaultEngine() else {
-            throw TranscriptionError.engineUnavailable(
-                reason: "No transcription engines are registered."
-            )
+        guard let match = engines.first(where: { $0.descriptor.id == id }) else {
+            throw TranscriptionError.engineUnavailable(reason: "Requested transcription engine '\(id)' is not registered.")
         }
-        return fallback
+        return match
     }
 
     public func availableDescriptors() -> [TranscriptionEngineDescriptor] {
-        orderedIDs.compactMap { enginesByID[$0]?.descriptor }
+        engines.map(\.descriptor)
     }
 }
 

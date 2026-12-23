@@ -1374,11 +1374,13 @@ final class MacDictationController: ObservableObject {
         let transcriber = transcriber
         let engine = dictation.preferences.engine
         let variant = dictation.preferences.parakeetVariant
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let context = MacDictationRecognitionContext(
             locale: dictation.preferences.locale,
             contextualStrings: dictation.preferences.vocabulary.recognitionHints,
             boostingTerms: dictation.preferences.vocabulary.boostingTerms(projectSymbols: projectSymbols),
-            vocabularyBoostingEnabled: dictation.preferences.vocabularyBoostingEnabled
+            vocabularyBoostingEnabled: dictation.preferences.vocabularyBoostingEnabled,
+            verbatim: dictation.preferences.resolvedProfile(forBundleID: frontBundle).style == .verbatim
         )
         dictation.session = Task { @MainActor [weak self] in
             do {
@@ -1624,6 +1626,7 @@ final class MacDictationController: ObservableObject {
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let allowHubRace = dictation.hubEndpoint != nil
             && prefs.engine == .automatic
+            && prefs.resolvedProfile(forBundleID: frontBundle).style != .verbatim // the hub leaves out fillers
             && !diagSamples.isEmpty
             && !keyDownTarget.isSecure
             && !MacDictationPermissions.isSecureInputActive
