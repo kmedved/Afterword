@@ -1,10 +1,10 @@
 # Training Capture (Personal Builds Only)
 
-Afterword can keep the user's own dictations for a rolling window so a Mac Studio can measure
+Afterword can keep the user's own dictations for a rolling window so the hub Mac can measure
 and tune cleanup, keyboard typing, and engine routing. **Phase 1** of the loop the design panel
 agreed on (CBT-01, approved as DEC-08) is capture, outcomes, a single privacy check, hard expiry,
-Settings, and a `devicectl` pull. **Phase 2** is the Studio's nightly analysis: re-transcription
-with the Studio's engines, attribution of every miss to a pipeline stage, daily and weekly
+Settings, and a `devicectl` pull. **Phase 2** is the hub's nightly analysis: re-transcription
+with the hub's engines, attribution of every miss to a pipeline stage, daily and weekly
 reports, and proposed fixes scored "fixes N / breaks M". Nothing it proposes is applied
 automatically ([Nightly analysis](#nightly-analysis-phase-2)). **DEC-15** makes one Mac the
 **hub** for every device: it pulls the iPhones over `devicectl` as before, and every other Mac
@@ -12,7 +12,7 @@ hands its own push-to-talk dictations to it over a restricted SSH key
 ([Macs hand off to the hub](#macs-hand-off-to-the-hub-dec-15)). **DEC-44** lets an iPhone away
 from home send to the hub too, over HTTPS on the tailnet, with the home pull kept as the backstop
 ([iPhones send over the tailnet](#iphones-send-over-the-tailnet-dec-44)). The hub is whichever Mac runs
-`training-pull.py`'s agents (today M5 Hub); this document still calls it the Studio in places.
+`training-pull.py`'s agents: today M5 Hub, the M5 Max MacBook Pro. The Mac Studio, the owner's daily Mac, hands off to it.
 
 ## Who gets it
 
@@ -73,7 +73,7 @@ unless the keyboard saw it still in place.
 
 - **Keep For** is configurable per device: 7, 14, 21, 30, 60 or 90 days. **Default: 21 days.**
 - The clock starts at **capture** and covers every copy and everything derived from it: the
-  phone's files, the Studio's vault, re-transcriptions, attribution rows and report excerpts.
+  phone's files, the hub's vault, re-transcriptions, attribution rows and report excerpts.
   Only numeric trends outlive it.
 - **One setting on the hub caps every device.** The hub applies the shorter of its own setting
   and the device's (`device.json`), and every receipt carries the hub's (`studioRetentionDays`),
@@ -101,7 +101,7 @@ unless the keyboard saw it still in place.
 
 - **iPhone · Settings › Keyboard › Training Capture:** Keep Dictations for Training (on by
   default), Pause, Keep For, Include Everything I Type, counts and size, oldest capture and the
-  next deletion, "Collected by Mac Studio …", **Away From Home** (the hub it's paired with, when
+  next deletion, when the hub last collected ("Collected by Mac"), **Away From Home** (the hub it's paired with, when
   it last sent, the last error, **Send to Hub Now**; DEC-44), Forget Last Dictation, Delete
   Everything.
 - **Keyboard:** a tray in the recording panel while this dictation will be kept; **tap it** to
@@ -121,7 +121,7 @@ unless the keyboard saw it still in place.
 
 Forget Last and Delete Everything write a content-free tombstone first (if it can't be written,
 nothing is deleted and Settings says so), then delete locally at once; the next pull applies the
-tombstone to the Studio's copy (a Mac that hands off does so a few seconds later, and a paired
+tombstone to the hub's copy (a Mac that hands off does so a few seconds later, and a paired
 iPhone sends it over the tailnet at once). After Delete
 Everything, nothing captured at or before it is kept, even if it was still buffered in the
 keyboard (typing is written in batches) when it ran.
@@ -162,7 +162,7 @@ The Mac's own push-to-talk capture uses the same layout under
 ```
 
 `generation` increases on every Delete Everything; records carry the generation they were captured
-in, and the Studio drops every record from an older generation once it sees a newer one.
+in, and the hub drops every record from an older generation once it sees a newer one.
 
 #### `dictations.jsonl`
 
@@ -301,11 +301,12 @@ Written only by the hub: `devicectl` copies it onto a phone after each pull, and
 hands off saves the one the hub answers with (refused unless `deviceID` is its own).
 `collectorID` and `collectorName` are new in DEC-15 and optional (older receipts lack them). The
 phone deletes the listed clips' audio (same generation only) on its next sweep and shows
-"Collected by Mac Studio …"; a Mac shows "Collected by <collectorName> …". It also applies `studioRetentionDays` if it is shorter than its own
+"Collected by Mac"; a Mac shows "Collected by <collectorName> …". It also applies
+`studioRetentionDays` (the hub's window; the field kept its first name) if it is shorter than its own
 setting, and deletes every record captured at or before `purgeBefore` (set by Delete Everything on
-the Mac), so a deletion on the Studio reaches the phone.
+the hub), so a deletion on the hub reaches the phone.
 
-### Mac Studio: `~/Library/Application Support/Afterword/TrainingVault/`
+### The hub, and each Mac: `~/Library/Application Support/Afterword/TrainingVault/`
 
 ```
 TrainingVault/
@@ -314,7 +315,7 @@ TrainingVault/
   pulls.jsonl               one line per pull or handoff: counts and errors, no text
   nightly.jsonl             one line per nightly run: counts and errors, no text
   devices/<deviceID>/       device.json + the same day folders as the phone, plus per day:
-    <day>/derived/<id>.asr.json    the Studio's transcripts of that clip (Phase 2)
+    <day>/derived/<id>.asr.json    the hub's transcripts of that clip (Phase 2)
     <day>/derived/<id>.attr.json   its attribution (Phase 2)
   fixtures/fixtures.json    approved text-only test cases (capped)
   reports/<daily|weekly>-<UTC day>.json + .md   reports (quote dictations; expire with them)
@@ -364,13 +365,13 @@ pull holds the vault's lock at that moment (then at a later launch: launch never
   Mac's own capture is deleted in place (every day folder, a new generation) and keeps its
   `device.json`, so its on, off or pause setting is never missing, even if the deletion is cut short.
 
-## Mac Studio pull (`scripts/training-pull.py`)
+## The hub's pull (`scripts/training-pull.py`)
 
 ```bash
 # One pull now (USB or Wi-Fi; the phone must have been unlocked once since it booted)
 python3 scripts/training-pull.py pull --device <devicectl identifier or name>
 
-# Install the hourly LaunchAgent on the Mac Studio, and remove it
+# Install the hourly LaunchAgent on the hub, and remove it
 python3 scripts/training-pull.py install-agent --device <identifier> [--interval 3600]
 python3 scripts/training-pull.py uninstall-agent
 
@@ -648,7 +649,7 @@ drops them when it rewrites a day's file for an expiry or a Forget.
 
 ## Nightly analysis (Phase 2)
 
-Once a night the Studio pulls each phone, then the Afterword Mac app (a personal build) runs
+Once a night the hub pulls each phone, then the Afterword Mac app (a personal build) runs
 headless over the vault. The code is `AfterwordCore/Training/` (`TrainingNightly`,
 `TrainingAttributor`, `TrainingCandidates`, `TrainingReportBuilder`) and
 `App/Mac/Dictation/MacTrainingNightly.swift`; distribution builds compile all of it out.
@@ -656,7 +657,7 @@ headless over the vault. The code is `AfterwordCore/Training/` (`TrainingNightly
 ### Set up and use
 
 ```bash
-# On the Mac Studio, once: the hourly pull plus the nightly pull + analysis at 03:30 local time
+# On the hub, once: the hourly pull plus the nightly pull + analysis at 03:30 local time
 python3 scripts/training-pull.py install-agent --device <identifier> [--nightly-at 03:30] [--app /Applications/Afterword.app]
 
 # By hand, any time (add --device to pull first; --weekly for the weekly report, written on Sundays)
@@ -681,20 +682,20 @@ its proposals.
 ### What a run does
 
 1. **Sweep** the vault (expiry, purges, generations, orphaned derived files, reports).
-2. **Re-transcribe** every kept clip that has no Studio transcript yet (newest first across every
+2. **Re-transcribe** every kept clip that has no hub transcript yet (newest first across every
    device, at most `--max-clips` a run) with **Cohere 2.0 (2B)** on Metal 4 and **Parakeet** (the
-   installed Mac default) as a second reference. Only installed models are used: never a download,
-   a model upgrade or a Core ML fallback, at any clip length. Each clip is re-checked as kept and
+   installed Mac default) as a second reference. Only installed models are used: never a download
+   or a model upgrade, at any clip length. Each clip is re-checked as kept and
    inside its window right before each engine. The result is written only if it still is, under
    the vault's lock, so Delete Everything can't run in between: an expired or forgotten clip is
    never processed. An engine that can't load is reported once in the report's notes, not retried
    per clip. A named `--parakeet-variant` that isn't installed fails the run at start, even when
-   every clip already has a Parakeet transcript; it is never swapped for another. Studio
+   every clip already has a Parakeet transcript; it is never swapped for another. The hub's
    transcripts are kept per engine, so switching the variant applies to clips not yet transcribed.
-3. **Attribute** each dictation against its outcome and the Studio's transcripts
+3. **Attribute** each dictation against its outcome and the hub's transcripts
    (`derived/<id>.attr.json`):
    - **edited**: every change from what went in to what the user left is put in one bucket:
-     - **ASR miss**: the engine misheard (a Studio engine heard it right, or nothing else explains it);
+     - **ASR miss**: the engine misheard (a hub engine heard it right, or nothing else explains it);
      - **formatting**: only case or punctuation changed, or formatting changed words the engine had right;
      - **sound-alike**: a name or term heard as something that sounds like it (a dictionary entry would fix it);
      - **cleanup over-edit**: cleanup removed words the user put back;
@@ -702,7 +703,7 @@ its proposals.
      - **reworded**: the user changed what they said. It is listed but excluded from error rates.
    - **unchanged / undone / re-dictated / unknown** (every Mac dictation): no edit to go by.
      Kept as typed is not proof it was right: on the street the owner sends what came out. Only
-     the Studio engines *independent* of the one that made the text count; Cohere 2B doesn't
+     the hub's engines *independent* of the one that made the text count; Cohere 2B doesn't
      check Cohere 2B. It is **probably misheard** when:
      - with two or more, they agree with each other (within 15 %) and miss what went in by 20 % or more;
      - with two or more, they all heard a short span (up to four words, with the same
@@ -738,7 +739,7 @@ its proposals.
    erases them), and
    the daily report (captures from the last 24 hours) plus, on Sundays, the weekly one (7 days).
    Each has a summary by source (iPhone keyboard, Mac push-to-talk), error words by bucket, the
-   no-outcome and probably-misheard counts, how far each engine's text is from the Studio's
+   no-outcome and probably-misheard counts, how far each engine's text is from the hub's
    transcripts, typing corrections and the autocorrect undo rate, the trend lines, the worst
    misses (quoted, each with its `promote` command), and the proposals.
 
@@ -800,7 +801,7 @@ for it. The process below needs no labelling from him.
   mid-clip, and the microphone each clip sounds like. The microphone is read from the audio, not
   from the keyboard's label (WebKit calls AirPods "iPhone Microphone"): a headset's Bluetooth call
   link cuts the sound off near 10.7 kHz, so 11–11.9 kHz sits 15 dB or more below 9.3–10.3 kHz
-  (measured: phone mic −7 to +2 dB, AirPods −28 to −51 dB). The Studio's transcripts resample
+  (measured: phone mic −7 to +2 dB, AirPods −28 to −51 dB). The hub's transcripts resample
   each clip to 16 kHz with `AVAudioConverter` (`MacDictationAudioFile.read16kMono`); another
   resampler can shift Nano's output slightly.
 

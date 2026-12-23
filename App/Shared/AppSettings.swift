@@ -47,7 +47,7 @@ final class AfterwordSettings {
     @ObservationIgnored @StoredSetting("whisperModelVariant") var whisperModelVariant = recommendedWhisperVariant
     /// Selected built-in Parakeet TDT CoreML model variant.
     @ObservationIgnored @StoredSetting("parakeetModelVariant") var parakeetModelVariant = recommendedParakeetVariant
-    /// Selected built-in Cohere Transcribe 2 / 2.0 Nano 8-bit Core ML model variant (Mac).
+    /// Selected built-in Cohere Transcribe 2 / 2.0 Nano model (Mac).
     @ObservationIgnored @StoredSetting("cohereModelVariant") var cohereModelVariant = CohereModelCatalog.recommendedMacDefault
     /// Optional preferred locale override (empty = use recording locale / system locale / auto-detect).
     @ObservationIgnored @StoredSetting("defaultLocaleIdentifier") var defaultLocaleIdentifier = ""
