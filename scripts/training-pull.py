@@ -82,7 +82,7 @@ PUBKEY_RE = re.compile(r"\A[A-Za-z0-9+/]+={0,2}\Z")
 # The last `<key type> <base64> [comment]` on an authorized_keys line (options, if any, come first).
 AUTH_KEY_RE = re.compile(r"\A.*(?:\A|\s)((?:ssh|ecdsa|sk)-\S+)\s+([A-Za-z0-9+/]+={0,2})(?:[ \t]+(.*?))?\s*\Z")
 # A handoff's label in pulls.jsonl (`<via>:<deviceID>`), its transport, and the refusal when the credential it came
-# with belongs to another device. Neither is the devicectl spike.
+# with belongs to another device.
 HANDOFF_VIA = {"mac": ("ssh", "this key belongs to another Mac"),
                "tailnet": ("https", "this token belongs to another device")}
 # iPhones over the tailnet (DEC-44): a loopback HTTP listener that `tailscale serve` fronts with HTTPS (never public).
@@ -92,7 +92,7 @@ TOKENS_FILE, TOKENS_SCHEMA = "tokens.json", "afterword.training.hub-tokens"
 HTTP_FILE, HTTP_SCHEMA = "http.json", "afterword.training.hub-http"
 ENDPOINT_SCHEMA = "afterword.training.hub-endpoint"  # the phone's `Training/hub.json`
 DEFAULT_LISTEN_PORT, DEFAULT_HTTPS_PORT = 8765, 10000
-LISTENER_RESTART_WAIT = 30.0  # for launchd to let the old listener go and the new one to answer (KeepAlive retries in 10 s)
+AGENT_RESTART_WAIT = 30.0  # for launchd to let the old agent go and a listener to answer (KeepAlive retries in 10 s)
 RESERVED_HTTPS_PORTS = (443, 8443)  # served on the hub by other things
 TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -164,15 +164,19 @@ ENGINE_NAMES = {"apple-speech": "Apple Speech", "cohere-nano": "Cohere Nano", "c
 
 
 class PullError(Exception):
-    pass
+    status = 400  # the HTTP status the listener answers it with
 
 
 class TooLarge(PullError):
-    pass
+    status = 413
 
 
 class TimedOut(PullError):
-    pass
+    status = 408
+
+
+class NoLength(PullError):
+    status = 411
 
 
 # ---------------------------------------------------------------------------------------------- helpers
@@ -275,6 +279,10 @@ def atomic_write(path, data):
             os.unlink(tmp)
         raise
     fsync_dir(d)
+
+
+def write_json(path, obj, **options):
+    atomic_write(path, json.dumps(obj, sort_keys=True, **options).encode("utf-8"))
 
 
 def append_lines(path, lines):
@@ -514,6 +522,12 @@ class Vault:
             ret = clamp_days(min(ret, device_retention))
         return max(now - ret * DAY, pb if pb is not None else -math.inf), ret
 
+    def devices(self):
+        """[(device id, folder)] of every device kept here."""
+        root = self.p("devices")
+        dirs = [(name, os.path.join(root, name)) for name in sorted(os.listdir(root) if is_dir(root) else []) if is_uuid(name)]
+        return [(name, path) for name, path in dirs if is_dir(path)]
+
     def purged(self):
         """(device, id) of everything forgotten: a stale copy of it is refused."""
         return {(o.get("deviceID"), o.get("id")) for _, o, term in jsonl(read_bytes(self.p("ledger.jsonl")))
@@ -565,49 +579,16 @@ class Devicectl:
         if r.returncode != 0:
             raise PullError(f"devicectl copy to failed: {(r.stderr or r.stdout).strip()[-600:]}")
 
-    def probe(self):
-        info = {"xcodeRunning": None, "transport": None, "locked": None, "unlockedSinceBoot": None,
-                "bootedAt": None, "unattended": os.environ.get("XPC_SERVICE_NAME") in (LABEL, NIGHTLY_LABEL)}
-        with contextlib.suppress(Exception):
-            rc = subprocess.run(["pgrep", "-x", "Xcode"], capture_output=True, timeout=10).returncode
-            info["xcodeRunning"] = {0: True, 1: False}.get(rc)
-        with contextlib.suppress(Exception):
-            want = self.device.lower()
-            for d in (self._json(["list", "devices"]) or {}).get("devices", []):
-                conn = d.get("connectionProperties") or {}
-                names = [d.get("identifier"), (d.get("hardwareProperties") or {}).get("udid"),
-                         (d.get("deviceProperties") or {}).get("name"), *conn.get("potentialHostnames", [])]
-                if want in [str(n).lower() for n in names if n] and conn.get("transportType"):
-                    info["transport"] = conn["transportType"]
-                    break
-        with contextlib.suppress(Exception):
-            ls = self._json(["device", "info", "lockState", "--device", self.device, "--timeout", "20"]) or {}
-            if isinstance(ls.get("passcodeRequired"), bool):
-                info["locked"] = ls["passcodeRequired"]
-            if isinstance(ls.get("unlockedSinceBoot"), bool):
-                info["unlockedSinceBoot"] = ls["unlockedSinceBoot"]
-        with contextlib.suppress(Exception):
-            details = self._json(["device", "info", "details", "--device", self.device, "--timeout", "20"]) or {}
-            info["transport"] = info["transport"] or (details.get("connectionProperties") or {}).get("transportType")
-            info["bootedAt"] = find_boot_id(details)
-        return info
-
-
-def find_boot_id(obj):
-    """A boot time or boot session id anywhere in `devicectl device info details` (none as of Xcode 27)."""
-    skip = {"bootstate", "bootedfromsnapshot", "bootedsnapshotname"}
-    stack = [obj]
-    while stack:
-        o = stack.pop()
-        if isinstance(o, dict):
-            for k, v in o.items():
-                if isinstance(v, (dict, list)):
-                    stack.append(v)
-                elif "boot" in k.lower() and k.lower() not in skip and v not in (None, ""):
-                    return v
-        elif isinstance(o, list):
-            stack.extend(o)
-    return None
+    def transport(self):
+        """How the phone is reached now (`wired`, `localNetwork`), or None."""
+        want = self.device.lower()
+        for d in (self._json(["list", "devices"]) or {}).get("devices", []):
+            conn = d.get("connectionProperties") or {}
+            names = [d.get("identifier"), (d.get("hardwareProperties") or {}).get("udid"),
+                     (d.get("deviceProperties") or {}).get("name"), *conn.get("potentialHostnames", [])]
+            if want in [str(n).lower() for n in names if n]:
+                return conn.get("transportType")
+        return None
 
 
 # ---------------------------------------------------------------------------------------------- pull
@@ -616,8 +597,7 @@ def new_record(device_arg, now):
     return {"at": now, "ok": False, "error": None, "durationSec": None, "device": device_arg, "deviceID": None,
             "noop": False, "ingested": {"dictation": 0, "outcome": 0, "typing": 0, "keystrokes": 0, "audio": 0},
             "skipped": {"dictation": 0, "outcome": 0, "typing": 0, "keystrokes": 0}, "reasons": {}, "bytesCopied": 0,
-            "xcodeRunning": None, "transport": None, "locked": None, "unlockedSinceBoot": None,
-            "bootedAt": None, "unattended": False}
+            "transport": None}
 
 
 def pull(vault, dev, device_arg, now=None, clock=time.time):
@@ -632,25 +612,22 @@ def pull(vault, dev, device_arg, now=None, clock=time.time):
     with flocked(vault.p(".lock")):
         try:
             with contextlib.suppress(Exception):
-                rec.update(dev.probe())
+                rec["transport"] = dev.transport()
             pull_locked(vault, dev, now, rec, refresh)
             rec["ok"] = True
-        except Exception as e:  # recorded as spike evidence, then reported by the exit code
+        except Exception as e:  # recorded, then reported by the exit code
             rec["error"] = str(e) if isinstance(e, PullError) else f"{type(e).__name__}: {e}"
         finally:
             sweep_locked(vault, refresh())
             rec["durationSec"] = round(clock() - started, 3)
             append_lines(vault.p("pulls.jsonl"), [dump_line(rec)])
-    # Every ingest (and every hourly run, which also covers the hub's own captures) checks for trouble at once.
-    try:
-        check_alerts(vault, now=refresh())
-    except Exception as e:  # an alert must never fail a pull
-        print(f"[alerts] {type(e).__name__}: {e}", file=sys.stderr)
-    # New Mic Calibration clips are scored at once, with the hub's Cohere 2B (CBT-75).
-    try:
-        calibration_after_ingest(vault, now=refresh())
-    except Exception as e:  # scoring must never fail a pull
-        print(f"[calibration] {type(e).__name__}: {e}", file=sys.stderr)
+    # Every ingest (and every hourly run, which also covers the hub's own captures) checks for trouble at once, and
+    # scores new Mic Calibration clips with the hub's Cohere 2B (CBT-75).
+    for check in (check_alerts, calibration_after_ingest):
+        try:
+            check(vault, now=refresh())
+        except Exception as e:  # neither may fail a pull
+            print(f"[{check.__name__}] {type(e).__name__}: {e}", file=sys.stderr)
     return rec
 
 
@@ -694,7 +671,7 @@ def pull_locked(vault, dev, now, rec, refresh=None):
                        "generation": gen_now, "audioIDs": audio_ids, "studioRetentionDays": ret,
                        "purgeBefore": pb, "collectorName": hub_name(), "collectorID": vault.local_device_id()}
             receipt_path = os.path.join(dev_dir, "collected.json")
-            atomic_write(receipt_path, json.dumps(receipt, sort_keys=True).encode("utf-8"))
+            write_json(receipt_path, receipt)
         dev.copy_to(receipt_path, PHONE_DIR + "/collected.json")
         if getattr(dev, "provisions_endpoint", False):
             endpoint = provision_endpoint(vault, dev, src, dev_id, now)
@@ -850,42 +827,31 @@ def sweep_locked(vault, now):
     _, cap, _ = vault.settings()
     # No pull is running (the vault lock is held), so anything in `.staging` is a leftover. A handoff receives into
     # `.handoff` without the lock, so only entries older than any upload can take go.
-    staging, handoff = vault.p(STAGING_DIR), vault.p(HANDOFF_DIR)
-    for name in os.listdir(staging) if is_dir(staging) else []:
-        remove_path(os.path.join(staging, name))
-    for name in os.listdir(handoff) if is_dir(handoff) else []:
-        path = os.path.join(handoff, name)
-        with contextlib.suppress(OSError):
-            if now - os.lstat(path).st_mtime > HANDOFF_STALE:
-                remove_path(path)
-    replay = vault.p(REPLAY_DIR)
-    for name in os.listdir(replay) if is_dir(replay) else []:
-        path = os.path.join(replay, name)
-        with contextlib.suppress(OSError):
-            if now - os.lstat(path).st_mtime > REPLAY_STALE:
-                remove_path(path)
+    remove_older(vault.p(STAGING_DIR), math.inf)
+    remove_older(vault.p(HANDOFF_DIR), now - HANDOFF_STALE)
+    remove_older(vault.p(REPLAY_DIR), now - REPLAY_STALE)
     vault_floor, _ = vault.floor(now)
     floors = {}
-    devroot = vault.p("devices")
-    if is_dir(devroot):
-        for name in sorted(os.listdir(devroot)):
-            dev_dir = os.path.join(devroot, name)
-            if not (is_uuid(name) and is_dir(dev_dir)):
-                continue
-            floor, _ = device_floor(vault, dev_dir, now)
-            floors[name] = floor
-            with flocked(os.path.join(dev_dir, ".lock")):
-                for _, start, path in list_days(dev_dir):
-                    if start + DAY <= floor:
-                        shutil.rmtree(path)
-                rewrite_records([d for d in list_days(dev_dir) if d[1] <= floor], lambda kind, o, dropped, floor=floor: "drop" if (
-                    not is_num(o.get("capturedAt")) or o["capturedAt"] <= floor
-                    or (kind == "outcome" and o.get("id") in dropped)) else None)
-                for _, _, day in list_days(dev_dir):
-                    remove_orphan_audio(day)
+    for name, dev_dir in vault.devices():
+        floor, _ = device_floor(vault, dev_dir, now)
+        floors[name] = floor
+        with flocked(os.path.join(dev_dir, ".lock")):
+            for _, start, path in list_days(dev_dir):
+                if start + DAY <= floor:
+                    shutil.rmtree(path)
+            rewrite_records([d for d in list_days(dev_dir) if d[1] <= floor], lambda kind, o, dropped, floor=floor: "drop" if (
+                not is_num(o.get("capturedAt")) or o["capturedAt"] <= floor
+                or (kind == "outcome" and o.get("id") in dropped)) else None)
+            for _, _, day in list_days(dev_dir):
+                remove_orphan_audio(day)
 
     filter_jsonl(vault.p("ledger.jsonl"), lambda o: is_num(o.get("purgedAt")) and o["purgedAt"] > now - KEEP_PURGED)
-    sweep_diagnostics(vault, now)
+    # A phone's diagnostics files go 7 days after they arrived, and its folder once empty.
+    diagnostics = vault.p(DIAGNOSTICS_DIR)
+    for name in os.listdir(diagnostics) if is_dir(diagnostics) else []:
+        remove_older(os.path.join(diagnostics, name), now - DIAGNOSTICS_KEEP)
+        with contextlib.suppress(OSError):
+            os.rmdir(os.path.join(diagnostics, name))
     filter_jsonl(vault.p("pulls.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     filter_jsonl(vault.p("nightly.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     with flocked(vault.p(ALERTS_LOCK)):  # never between an alert's read and its append
@@ -899,24 +865,16 @@ def sweep_locked(vault, now):
             items = [f for f in fx["fixtures"] if isinstance(f, dict)]
             items.sort(key=lambda f: f.get("approvedAt") if is_num(f.get("approvedAt")) else -math.inf, reverse=True)
             fx["fixtures"] = items[:cap]
-            atomic_write(fixtures_path, json.dumps(fx, sort_keys=True).encode("utf-8"))
+            write_json(fixtures_path, fx)
 
 
-def sweep_diagnostics(vault, now):
-    """A phone's diagnostics files go 7 days after they arrived (mtime), and its folder once empty. Never follows a
-    link: one is judged, and removed, itself."""
-    root = vault.p(DIAGNOSTICS_DIR)
-    for name in os.listdir(root) if is_dir(root) else []:
-        folder = os.path.join(root, name)
-        entries = [os.path.join(folder, n) for n in os.listdir(folder)] if is_dir(folder) else [folder]
-        for path in entries:
-            with contextlib.suppress(OSError):
-                if now - os.lstat(path).st_mtime > DIAGNOSTICS_KEEP:
-                    remove_path(path)
-        if is_dir(folder):
-            with contextlib.suppress(OSError):
-                if not os.listdir(folder):
-                    os.rmdir(folder)
+def remove_older(folder, before):
+    """Removes what is in `folder` and last changed before then. Never follows a link: one is judged, and removed, itself."""
+    for name in os.listdir(folder) if is_dir(folder) else []:
+        path = os.path.join(folder, name)
+        with contextlib.suppress(OSError):
+            if os.lstat(path).st_mtime < before:
+                remove_path(path)
 
 
 class LiveSources:
@@ -971,13 +929,13 @@ def report_live(m, now, floor, live):
             and all(r in live for r in m["sources"]))
 
 
-ALERT_WATERMARK = ("deviceID", "kind", "upTo", "notified", "at")
+ALERT_WATERMARK = ("deviceID", "kind", "upTo", "notified", "t3", "at")
 
 
 def sweep_alerts(path, floor_of):
     """Each alert goes with the captures it covers (`floor_of(alert)`, its device's floor): all of it once its newest
     one has expired; once its first has, all but its watermark (device, kind, the newest capture covered, whether it
-    was notified), which the alert check needs so it never counts the captures still kept again."""
+    was notified or T3 Code took it), which the alert check needs so it never counts the captures still kept again."""
     if not is_file(path):
         return
     lines = jsonl(read_bytes(path))
@@ -1035,7 +993,7 @@ def nightly(vault, devices, group, app=None, weekly=None, retranscribe=True, max
     """Pulls each phone, then runs the app's analysis (re-transcribe, attribute, propose, report). One line
     per run in nightly.jsonl: counts only."""
     started = clock() if now is None else now
-    rec = {"at": started, "ok": False, "error": None, "pulls": [], "unattended": os.environ.get("XPC_SERVICE_NAME") == NIGHTLY_LABEL}
+    rec = {"at": started, "ok": False, "error": None, "pulls": []}
     make_device = make_device or (lambda d: Devicectl(d, group))
     for device in devices:
         r = pull(vault, make_device(device), device, now=now, clock=clock)
@@ -1085,6 +1043,7 @@ def nightly(vault, devices, group, app=None, weekly=None, retranscribe=True, max
 CALIBRATION_MODES = {"airpods": "AirPods mic", "iphone-mic": "iPhone mic", "whisper": "Whisper Mode"}
 CALIBRATION_LATE_MS = 1500  # the phone's own rule (MicCalibration.lateStartMs)
 CALIBRATION_MAX_2B = 120
+CALIBRATION_ASKS = 3
 
 
 def calibration_words(text):
@@ -1112,44 +1071,29 @@ def valid_calibration(tag):
 
 
 def calibration_clips(vault, now):
-    """Every kept Mic Calibration dictation (records carrying a `calibration` tag), as the reports may quote them."""
-    clips = []
-    devroot = vault.p("devices")
-    for name in sorted(os.listdir(devroot)) if is_dir(devroot) else []:
-        dev_dir = os.path.join(devroot, name)
-        if not (is_uuid(name) and is_dir(dev_dir)):
-            continue
-        floor, device = device_floor(vault, dev_dir, now)
-        gen = device.get("generation") if is_int(device.get("generation")) else None
-        for _, _, day in list_days(dev_dir):
-            for _, o, term in jsonl(read_bytes(os.path.join(day, "dictations.jsonl"))):
-                if not (term and valid_record("dictation", o, now) and o["capturedAt"] > floor
-                        and (gen is None or o.get("generation") == gen) and valid_calibration(o.get("calibration"))):
-                    continue
-                clips.append({"deviceID": name, "day": day, "record": o, "tag": o["calibration"]})
-    return clips
+    """The kept Mic Calibration dictations (records carrying a `calibration` tag), as the reports may quote them,
+    oldest first, each with the nightly's Cohere 2B transcript of it (`derived/<id>.asr.json`) or None. One clip per
+    sentence, the first, as on the phone (a second press for the same sentence isn't scored)."""
+    clips = {}
+    tagged = [r for r in kept_records(vault, now) if valid_calibration(r[2].get("calibration"))]
+    for dev, day, o in sorted(tagged, key=lambda r: r[2]["capturedAt"]):
+        tag = o["calibration"]
+        if (tag["run"], tag["round"], tag["sentence"]) not in clips:
+            refs = read_json(os.path.join(day, "derived", f"{o['id']}.asr.json")) or {}
+            heard = next((t["text"] for t in refs.get("transcripts") or [] if isinstance(t, dict)
+                          and t.get("engine") == "cohere-2b" and isinstance(t.get("text"), str)), None)
+            clips[tag["run"], tag["round"], tag["sentence"]] = {"deviceID": dev, "record": o, "tag": tag, "2b": heard}
+    return list(clips.values())
 
 
-def hub_2b(day, rid):
-    """The nightly's Cohere 2B transcript for a clip (`derived/<id>.asr.json`), or None."""
-    refs = read_json(os.path.join(day, "derived", f"{rid}.asr.json")) or {}
-    for t in refs.get("transcripts") or []:
-        if isinstance(t, dict) and t.get("engine") == "cohere-2b" and isinstance(t.get("text"), str):
-            return t["text"]
-    return None
-
-
-def calibration_text(o):
-    """What went into the field, as the phone scored it (its result is the dictation's final text)."""
-    for key in ("insertedText", "cleanedText", "formattedText", "rawText"):
-        if isinstance(o.get(key), str):
-            return o[key]
-    return ""
+def calibration_unheard(vault, clips):
+    """The clips with audio the hub's Cohere 2B hasn't transcribed."""
+    return [c for c in clips if c["2b"] is None and audio_path(vault, c["deviceID"], c["record"])]
 
 
 def calibration_broken(o, tag):
     """The phone's own rule (MicCalibrationScoring.brokenReason): nothing came back, a late start, or far too short."""
-    if not calibration_words(calibration_text(o)):
+    if not calibration_words(produced(o)):
         return "nothing came back"
     if is_int(tag.get("startDelayMs")) and tag["startDelayMs"] > CALIBRATION_LATE_MS:
         return "late start"
@@ -1170,24 +1114,17 @@ def calibration_summary(clips):
     """Per run, per round: word error rates against the shown sentence (the phone's live text and the hub's 2B),
     the start delay, which mic the sound points to, and the clips the phone's rule calls broken."""
     runs = {}
-    seen = set()
-    for c in sorted(clips, key=lambda c: c["record"]["capturedAt"]):
+    for c in clips:
         tag, o = c["tag"], c["record"]
-        # One clip per sentence, the first, as on the phone (a second press for the same sentence isn't scored).
-        key = (tag["run"], tag["round"], tag["sentence"])
-        if key in seen:
-            continue
-        seen.add(key)
         run = runs.setdefault(tag["run"], {"run": tag["run"], "place": tag.get("place"), "deviceID": c["deviceID"],
                                            "startedAt": o["capturedAt"], "rounds": {}, "sources": []})
         # `capturedAt` too: the Mac's report sweep reads sources as TrainingSourceRef and drops a report without it.
         run["sources"].append({"kind": "dictation", "deviceID": c["deviceID"], "id": o["id"], "capturedAt": o["capturedAt"]})
         rnd = run["rounds"].setdefault(tag["round"], {"round": tag["round"], "mode": tag["mode"], "clips": []})
-        two_b = hub_2b(c["day"], o["id"])
-        live = word_errors(tag["reference"], calibration_text(o))
+        live = word_errors(tag["reference"], produced(o))
         rnd["clips"].append({
             "id": o["id"], "sentence": tag["sentence"], "words": live[1], "liveErrors": live[0],
-            "hub2bErrors": word_errors(tag["reference"], two_b)[0] if two_b is not None else None,
+            "hub2bErrors": word_errors(tag["reference"], c["2b"])[0] if c["2b"] is not None else None,
             "broken": calibration_broken(o, tag), "startDelayMs": tag.get("startDelayMs"),
             "micBySound": tag.get("micBySound"), "lowBandDB": tag.get("lowBandDB"), "hqBluetooth": tag.get("hqBluetooth"),
             "p90DBFS": (o.get("levels") or {}).get("activeP90DBFS"), "sampleRate": o.get("sampleRate"),
@@ -1242,13 +1179,20 @@ def calibration_markdown(run, now):
     return "\n".join(lines)
 
 
-def write_calibration_report(vault, run, now):
+def calibration_manifest(vault, run):
+    return read_json(vault.p("reports", f"calibration-{run}.json")) or {}
+
+
+def write_calibration_report(vault, run, now, asked):
+    """`asked`: the clips the app was just asked for, counted in the manifest's `asked` ({clip id: times})."""
     reports = ensure_dir(vault.root, "reports")
     stem = f"calibration-{run['run']}"
-    manifest = {"schema": REPORT_SCHEMA, "kind": "calibration", "generatedAt": now, "run": run["run"],
+    before, ids = calibration_manifest(vault, run["run"]).get("asked") or {}, [s["id"] for s in run["sources"]]
+    counts = {i: before.get(i, 0) + (i in asked) for i in ids if i in before or i in asked}
+    manifest = {"schema": REPORT_SCHEMA, "kind": "calibration", "generatedAt": now, "run": run["run"], "asked": counts,
                 "place": run.get("place"), "rounds": [{k: v for k, v in r.items() if k != "clipDetail"} for r in run["rounds"]],
                 "clips": [c for r in run["rounds"] for c in r["clipDetail"]], "sources": run["sources"]}
-    atomic_write(os.path.join(reports, stem + ".json"), json.dumps(manifest, sort_keys=True, indent=1).encode())
+    write_json(os.path.join(reports, stem + ".json"), manifest, indent=1)
     atomic_write(os.path.join(reports, stem + ".md"), calibration_markdown(run, now).encode())
     return os.path.join(reports, stem + ".md")
 
@@ -1261,9 +1205,9 @@ def calibration(vault, app=None, retranscribe=True, now=None, run=subprocess.run
     if not clips:
         print("No Mic Calibration clips in the vault yet.", file=out)
         return []
-    missing = [c for c in clips if c["record"].get("audioFile") and hub_2b(c["day"], c["record"]["id"]) is None]
+    asked = {c["record"]["id"] for c in calibration_unheard(vault, clips)} if retranscribe else set()
     binary = app_binary(app)
-    if missing and retranscribe:
+    if asked:
         if os.access(binary, os.X_OK):
             cmd = [binary, "--training-nightly", "--vault", vault.root, "--engines", "cohere-2b", "--no-daily",
                    "--max-clips", str(CALIBRATION_MAX_2B)]
@@ -1278,27 +1222,26 @@ def calibration(vault, app=None, retranscribe=True, now=None, run=subprocess.run
             print(f"[calibration] no Afterword app at {binary}: scoring without Cohere 2B", file=out)
     runs = calibration_summary(clips)
     for r in runs:
-        path = write_calibration_report(vault, r, now)
+        path = write_calibration_report(vault, r, now, asked)
         print(f"# {path}\n", file=out)
         print(calibration_markdown(r, now), file=out)
     return runs
 
 
-def calibration_after_ingest(vault, now=None):
-    """After a pull: score Mic Calibration runs that have clips without a hub 2B transcript or without a report.
-    Quick and silent when there are none."""
+def calibration_after_ingest(vault, now=None, **options):
+    """After a pull: score Mic Calibration runs with clips no report has yet, or that the hub's 2B hasn't heard or has
+    since. A clip it can't transcribe is asked for CALIBRATION_ASKS times, then left to the nightly. Quick and silent
+    when there are none."""
     now = time.time() if now is None else now
     clips = calibration_clips(vault, now)
-    stale = set()
-    for c in clips:
-        run = c["tag"]["run"]
-        report = vault.p("reports", f"calibration-{run}.json")
-        m = read_json(report)
-        if (not m or c["record"]["id"] not in {s.get("id") for s in m.get("sources") or []}
-                or (c["record"].get("audioFile") and hub_2b(c["day"], c["record"]["id"]) is None)):
-            stale.add(run)
-    if stale:
-        calibration(vault, now=now, out=io.StringIO())
+    reports = {c["tag"]["run"]: calibration_manifest(vault, c["tag"]["run"]) for c in clips}
+    ask = any((reports[c["tag"]["run"]].get("asked") or {}).get(c["record"]["id"], 0) < CALIBRATION_ASKS
+              for c in calibration_unheard(vault, clips))
+    scored = {(run, s.get("id")) for run, m in reports.items() for s in m.get("sources") or []}
+    unheard = {c.get("id") for m in reports.values() for c in m.get("clips") or [] if c.get("hub2bErrors") is None}
+    if ask or any((c["tag"]["run"], c["record"]["id"]) not in scored
+                  or (c["2b"] is not None and c["record"]["id"] in unheard) for c in clips):
+        calibration(vault, retranscribe=ask, now=now, out=io.StringIO(), **options)
 
 
 # ---------------------------------------------------------------------------------------------- clip-health alerts
@@ -1415,7 +1358,7 @@ def count_by(values):
 
 def find_alerts(vault, now, notified_up_to):
     """The alerts the vault's last ALERT_LOOKBACK of dictations raise now. `notified_up_to[(deviceID, kind)]` is the
-    newest capture the last notified alert of that kind covered: anything up to it is never counted again, and a new
+    newest capture the last delivered alert of that kind covered: anything up to it is never counted again, and a new
     alert needs a burst at least ALERT_COOLDOWN of captures later."""
     by_dev = {}
     for dev, o, outcome in kept_dictations(vault, now, now - ALERT_LOOKBACK):
@@ -1485,9 +1428,9 @@ def check_alerts(vault, now=None, dry_run=False):
         return []
 
     def run():
-        notified = {}
+        notified = {}  # posted on the hub, or taken by T3 Code
         for _, o, term in jsonl(read_bytes(vault.p(ALERTS))):
-            if term and o and o.get("notified") and is_num(o.get("upTo")):
+            if term and o and (o.get("notified") or o.get("t3") is True) and is_num(o.get("upTo")):
                 key = (o.get("deviceID"), o.get("kind"))
                 notified[key] = max(notified.get(key, -math.inf), o["upTo"])
         alerts = find_alerts(vault, now, notified)
@@ -1564,8 +1507,7 @@ def alerts_to_t3(vault, thread=None, t3=None, off=False, out=sys.stdout):
     if not os.access(t3, os.X_OK):
         raise PullError(f"no t3 CLI at {t3} (pass --t3)")
     hub_dir(vault)
-    atomic_write(path, json.dumps({"schema": T3_SCHEMA, "v": 1, "thread": thread, "t3": t3, "at": time.time()},
-                                  sort_keys=True).encode("utf-8"))
+    write_json(path, {"schema": T3_SCHEMA, "v": 1, "thread": thread, "t3": t3, "at": time.time()})
     with flocked(vault.p(ALERTS_LOCK)):
         sent = send_alerts_to_t3(vault, time.time())
     print(f"Clip-health alerts now also go to T3 Code thread {thread} ({t3} thread send); sent {sent} from the last "
@@ -1651,7 +1593,7 @@ def listen_record(vault, rid, listener, body, now=None):
                           "defects": defects}
                 if notes:
                     record["notes"] = notes
-                atomic_write(path, json.dumps(record, sort_keys=True).encode("utf-8"))
+                write_json(path, record)
                 return path
     raise PullError("no kept dictation has that id (expired or forgotten?)")
 
@@ -1666,17 +1608,25 @@ def usage_retry_after(text):
     return secs if secs > 0 else LISTEN_BLOCK
 
 
+class CodexFailed(PullError):
+    """Codex itself gave no answer: signed out, offline, or this clip is one it always refuses."""
+
+
+class OutOfUsage(PullError):
+    pass
+
+
 def hear_clip(vault, clip, model, codex, run=subprocess.run, timeout=LISTEN_TIMEOUT):
     """One flagged clip to a Codex model, blind: a 24 kHz copy under a neutral name in a scratch folder under
-    `.replay` (removed here, else by the next sweep or Delete Everything). Returns (the JSON to keep or None, why it
-    failed or None, seconds the listener is out of usage or None)."""
+    `.replay` (removed here, else by the next sweep or Delete Everything). Returns the answer's JSON (None when it
+    can't be read)."""
     d = tempfile.mkdtemp(prefix="listen-", dir=ensure_dir(vault.root, REPLAY_DIR))
     try:
         wav, out = os.path.join(d, "clip.wav"), os.path.join(d, "heard.json")
         r = run(["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@24000", "-c", "1", clip["audio"], wav],
                 capture_output=True, timeout=120)
         if r.returncode != 0:
-            return None, "the audio didn't convert", None
+            raise PullError("the audio didn't convert")
         with open(os.path.join(d, "hear.py"), "w") as f:
             f.write(HEAR_PY)
         with open(os.path.join(d, "schema.json"), "w") as f:
@@ -1686,21 +1636,16 @@ def hear_clip(vault, clip, model, codex, run=subprocess.run, timeout=LISTEN_TIME
         try:
             p = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
-            return None, f"no answer in {timeout} s", None
+            raise CodexFailed(f"no answer in {timeout} s")
         except OSError as e:
-            return None, f"couldn't start {codex}: {e.strerror}", None
+            raise CodexFailed(f"couldn't start {codex}: {e.strerror}")
         if p.returncode != 0:
             said = (p.stderr or "") + "\n" + (p.stdout or "")
             if USAGE_RE.search(said):
-                return None, "out of usage", usage_retry_after(said)
+                raise OutOfUsage(said)
             errors = [line.strip()[:200] for line in said.splitlines() if re.match(r"\s*(ERROR|error)\b", line)]
-            return None, f"codex exit {p.returncode}" + (f": {errors[-1]}" if errors else ""), None
-        heard = read_json(out)
-        if not isinstance(heard, dict):
-            return None, "no answer", None
-        if heard.get("heard") is not True:
-            return None, "couldn't hear the audio", None
-        return json.dumps({k: heard.get(k) for k in ("transcript", "defects", "notes")}), None, None
+            raise CodexFailed(f"codex exit {p.returncode}" + (f": {errors[-1]}" if errors else ""))
+        return read_json(out)
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -1710,8 +1655,9 @@ def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_r
     """Scheduled blind listening (CBT-69, DEC-56): every flagged clip nobody has heard yet goes to the first
     listener in LISTENERS that isn't out of usage, and what it heard is kept beside the dictation (`listen_record`),
     so it expires with it. A listener out of usage rests until the time it gave (else an hour) and the next one takes
-    over; with none left the clips wait for the next run. Prints one line per run: counts, the listeners used and
-    any out of usage, never the words."""
+    over; with none left the clips wait for the next run. A clip Codex fails on costs it a try only in a run where
+    Codex answered for another (else Codex is down), and two in a row end the run. Prints one line per run: counts,
+    the listeners used and any out of usage, never the words."""
     started = clock()
     now = started if now is None else now
     rec = {"at": now, "listeners": [], "queued": 0, "heard": 0, "failed": 0, "skipped": 0, "outOfUsage": {}}
@@ -1729,6 +1675,7 @@ def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_r
         blocked = {k: v for k, v in (state.get("outOfUsage") or {}).items()
                    if isinstance(v, dict) and is_num(v.get("until")) and v["until"] > now}
         tries = {k: v for k, v in (state.get("tries") or {}).items() if is_int(v)}
+        refused = set(state.get("refused") or [])  # what Codex failed on in the last run: heard last in this one
         queue = listen_queue(vault, days, now)
         rec["queued"] = len(queue)
         todo = []
@@ -1737,43 +1684,52 @@ def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_r
                 rec["skipped"] += 1
             else:
                 todo.append(clip)
-        todo = todo[:max_clips]
-        for clip in todo:
-            while True:
-                listener = next(((name, model) for name, model in LISTENERS if name not in blocked), None)
-                if listener is None:
-                    rec["note"] = "every listener is out of usage; the clips wait for a later run"
-                    break
-                if dry_run:
-                    print(f"# would send {clip['id']} ({clip['device']}, {clip['local']}, "
-                          f"{', '.join(clip['flags'])}) to {listener[0]}", file=out)
-                    break
-                body, why, rest = hear_clip(vault, clip, listener[1], codex, run)
-                if rest is not None:
-                    blocked[listener[0]] = {"until": now + (clock() - started) + rest, "reason": why}
-                    continue  # the same clip, to the next listener
-                if listener[0] not in rec["listeners"]:
-                    rec["listeners"].append(listener[0])
-                if body is not None:
-                    try:
-                        listen_record(vault, clip["id"], listener[0], body, now=now + (clock() - started))
-                        rec["heard"] += 1
-                        tries.pop(clip["id"], None)
-                        break
-                    except PullError as e:
-                        why = str(e)
+        todo = sorted(todo, key=lambda clip: clip["id"] in refused)[:max_clips]
+        refused, in_a_row, answered = [], 0, False
+        while todo and in_a_row < 2:
+            name, model = next((x for x in LISTENERS if x[0] not in blocked), (None, None))
+            if name is None:
+                rec["note"] = "every listener is out of usage; the clips wait for a later run"
+                break
+            clip = todo.pop(0)
+            if dry_run:
+                print(f"# would send {clip['id']} ({clip['device']}, {clip['local']}, {', '.join(clip['flags'])}) to {name}",
+                      file=out)
+                continue
+            try:
+                heard = hear_clip(vault, clip, model, codex, run)
+                answered, in_a_row = True, 0
+                if not heard or heard.get("heard") is not True:
+                    raise PullError("couldn't hear the audio" if heard else "no answer")
+                body = json.dumps({k: heard.get(k) for k in ("transcript", "defects", "notes")})
+                listen_record(vault, clip["id"], name, body, now=now + (clock() - started))
+                rec["heard"] += 1
+                tries.pop(clip["id"], None)
+            except OutOfUsage as e:
+                until = now + (clock() - started) + usage_retry_after(str(e))
+                blocked[name] = {"until": until, "reason": "out of usage"}
+                todo.insert(0, clip)  # to the next listener
+                continue
+            except PullError as e:
                 rec["failed"] += 1
-                tries[clip["id"]] = tries.get(clip["id"], 0) + 1
-                rec.setdefault("errors", []).append(why)
-                break
-            if "note" in rec:
-                break
+                rec.setdefault("errors", []).append(str(e))
+                if isinstance(e, CodexFailed):
+                    refused.append(clip["id"])
+                    in_a_row += 1
+                else:
+                    tries[clip["id"]] = tries.get(clip["id"], 0) + 1
+            if name not in rec["listeners"]:
+                rec["listeners"].append(name)
+        if in_a_row == 2:
+            rec["note"] = "Codex isn't answering; the clips wait for a later run"
+        for rid in refused if answered else []:
+            tries[rid] = tries.get(rid, 0) + 1
         rec["outOfUsage"] = {k: round(v["until"]) for k, v in blocked.items()}
         if not dry_run:
             live = {clip["id"] for clip in queue}
-            atomic_write(vault.p(LISTEN_STATE), json.dumps(
-                {"schema": "afterword.training.listen-state", "v": 1, "outOfUsage": blocked,
-                 "tries": {k: v for k, v in tries.items() if k in live}}, sort_keys=True).encode("utf-8"))
+            write_json(vault.p(LISTEN_STATE), {
+                "schema": "afterword.training.listen-state", "v": 1, "outOfUsage": blocked, "refused": refused,
+                "tries": {k: v for k, v in tries.items() if k in live}})
     finally:
         os.close(fd)
     print(json.dumps(rec, sort_keys=True), file=out, flush=True)
@@ -1793,28 +1749,32 @@ def latest_report(vault, kind="daily", now=None):
     return None
 
 
-def kept_dictations(vault, now, since=-math.inf):
-    """[(deviceID, record, latest outcome or None)] still kept and inside their window, newest first."""
-    out = []
-    devroot = vault.p("devices")
-    for name in sorted(os.listdir(devroot)) if is_dir(devroot) else []:
-        dev_dir = os.path.join(devroot, name)
-        if not (is_uuid(name) and is_dir(dev_dir)):
-            continue
+def kept_records(vault, now, since=-math.inf):
+    """(deviceID, day folder, record) of every dictation still kept and inside its window, in the days that can hold
+    one captured after `since`."""
+    for name, dev_dir in vault.devices():
         floor, device = device_floor(vault, dev_dir, now)
         gen = device.get("generation") if is_int(device.get("generation")) else None
         for _, start, day in list_days(dev_dir):
             if start + DAY <= since:
                 continue
-            outcomes = {}
+            for _, o, term in jsonl(read_bytes(os.path.join(day, "dictations.jsonl"))):
+                if (term and valid_record("dictation", o, now) and o["capturedAt"] > floor
+                        and (gen is None or o["generation"] == gen)):
+                    yield name, day, o
+
+
+def kept_dictations(vault, now, since=-math.inf):
+    """[(deviceID, record, latest outcome or None)] still kept and inside their window, newest first."""
+    out, outcomes = [], {}
+    for dev, day, record in kept_records(vault, now, since):
+        if day not in outcomes:
+            latest = outcomes[day] = {}
             for _, o, term in jsonl(read_bytes(os.path.join(day, "outcomes.jsonl"))):
                 if term and o and is_uuid(o.get("id")) and is_num(o.get("observedAt")):
-                    if o["id"] not in outcomes or o["observedAt"] >= outcomes[o["id"]]["observedAt"]:
-                        outcomes[o["id"]] = o
-            for _, o, term in jsonl(read_bytes(os.path.join(day, "dictations.jsonl"))):
-                if (term and o and valid_record("dictation", o, now) and o["capturedAt"] > floor
-                        and (gen is None or o.get("generation") == gen)):
-                    out.append((name, o, outcomes.get(o["id"])))
+                    if o["id"] not in latest or o["observedAt"] >= latest[o["id"]]["observedAt"]:
+                        latest[o["id"]] = o
+        out.append((dev, record, outcomes[day].get(record["id"])))
     out.sort(key=lambda t: t[1]["capturedAt"], reverse=True)
     return out
 
@@ -1867,8 +1827,7 @@ def save_fixtures(vault, items):
             os.unlink(path)
         return
     ensure_dir(vault.root, "fixtures")
-    data = {"schema": "afterword.training.fixtures", "v": 1, "fixtures": items}
-    atomic_write(path, json.dumps(data, sort_keys=True).encode("utf-8"))
+    write_json(path, {"schema": "afterword.training.fixtures", "v": 1, "fixtures": items})
 
 
 def promote(vault, rid, expected=None, note=None, now=None):
@@ -1917,103 +1876,16 @@ def remove_fixture(vault, fid):
 
 # ---------------------------------------------------------------------------------------------- status
 
-def qualifies(p):
-    """A success that counts toward the spike: a real collection (the phone's folder was there and
-    read), unattended (launchd), Xcode closed, over the network."""
-    return (p.get("ok") is True and p.get("noop") is not True and is_uuid(p.get("deviceID"))
-            and p.get("unattended") is True and p.get("xcodeRunning") is False
-            and p.get("transport") not in (None, "wired"))
-
-
-def spike(pulls, days, now):
-    pulls = sorted((p for p in pulls if is_num(p.get("at"))), key=lambda p: p["at"])
-    window = [utc_day(now - i * DAY) for i in range(days - 1, -1, -1)]
-    rows = {d: {"attempts": 0, "ok": 0, "xcodeClosed": 0, "network": 0, "locked": 0, "qualifying": 0}
-            for d in window}
-    reboots, last_boot, pre_unlock = [], None, False
-    for p in pulls:
-        d, ok = utc_day(p["at"]), p.get("ok") is True
-        r = rows.get(d)
-        if r:
-            r["attempts"] += 1
-            if ok:
-                r["ok"] += 1
-                r["xcodeClosed"] += p.get("xcodeRunning") is False
-                r["network"] += p.get("transport") not in (None, "wired")
-                r["locked"] += p.get("locked") is True
-                r["qualifying"] += qualifies(p)
-        if p.get("unlockedSinceBoot") is False:
-            pre_unlock = True  # seen before its first unlock: the phone rebooted
-            continue
-        if ok:
-            boot = p.get("bootedAt")
-            changed = boot is not None and last_boot is not None and boot != last_boot
-            if changed or pre_unlock:
-                reboots.append({"at": p["at"], "from": last_boot, "to": boot, "inWindow": d in rows,
-                                "qualifying": qualifies(p), "via": "bootedAt" if changed else "unlockedSinceBoot"})
-            last_boot = boot if boot is not None else last_boot
-            pre_unlock = False
-    missing = [d for d in window if rows[d]["qualifying"] == 0]
-    locked_ok = any(qualifies(p) and p.get("locked") is True and utc_day(p["at"]) in rows for p in pulls)
-    reboot_ok = any(e["inWindow"] and e["qualifying"] for e in reboots)
-    first = utc_day(pulls[0]["at"]) if pulls else None
-    failed_days = [d for d in missing if first is not None and first <= d < window[-1]]
-    reasons = []
-    if failed_days:
-        reasons.append("no qualifying pull on " + ", ".join(failed_days))
-    if first is None or first > window[0]:
-        reasons.append(f"fewer than {days} days of pulls")
-    elif missing and not failed_days:
-        reasons.append("no qualifying pull yet today")
-    if not locked_ok:
-        reasons.append("no qualifying pull while locked")
-    if not reboot_ok:
-        reasons.append("no qualifying pull after a reboot")
-    verdict = "PASS" if not reasons else "FAIL" if failed_days else "INCOMPLETE"
-    return {"window": window, "rows": rows, "reboots": reboots, "verdict": verdict, "reasons": reasons}
-
-
-def status(vault, days, now=None, out=sys.stdout):
-    """Prints the spike for each phone pulled (by --device; handoffs, a Mac's over SSH or a phone's over the tailnet,
-    aren't the spike) and returns the best verdict."""
-    now = time.time() if now is None else now
-    pulls = [o for _, o, term in jsonl(read_bytes(vault.p("pulls.jsonl"))) if term and o]
-    by_device = {}
-    for p in pulls:
-        if not str(p.get("device") or "").startswith(tuple(f"{via}:" for via in HANDOFF_VIA)):
-            by_device.setdefault(str(p.get("device") or "?"), []).append(p)
-    cols = ["attempts", "ok", "xcodeClosed", "network", "locked", "qualifying"]
-    results = {}
-    for name in sorted(by_device) or ["(none)"]:
-        s = results[name] = spike(by_device.get(name, []), days, now)
-        print(f"Pulls from {name}, last {days} UTC days ({vault.root}):", file=out)
-        print("  day         " + "  ".join(f"{c:>11}" for c in cols), file=out)
-        for d in s["window"]:
-            print(f"  {d}  " + "  ".join(f"{s['rows'][d][c]:>11}" for c in cols), file=out)
-        print("  qualifying = collected (not a no-op) + unattended (launchd) + Xcode closed + network (not wired)",
-              file=out)
-        for e in s["reboots"]:
-            print(f"  reboot covered at {utc_iso(e['at'])} via {e['via']} ({e['from']} -> {e['to']})"
-                  f"{'' if e['qualifying'] else ' [not a qualifying pull]'}", file=out)
-        if not s["reboots"]:
-            print("  no reboot seen between successful pulls", file=out)
-        print(f"Spike ({name}): {s['verdict']}" + (f" ({'; '.join(s['reasons'])})" if s["reasons"] else ""),
-              file=out)
-    order = {"PASS": 0, "INCOMPLETE": 1, "FAIL": 2}
-    verdict = min((r["verdict"] for r in results.values()), key=order.get)
-    print(f"Spike: {verdict}", file=out)
-    devroot = vault.p("devices")
+def status(vault, out=sys.stdout):
+    """Lists the devices kept here: their size, and when each was last collected."""
     local = vault.local_device_id()
-    print("Devices:", file=out)
-    for name in sorted(os.listdir(devroot)) if is_dir(devroot) else []:
-        if is_uuid(name) and is_dir(os.path.join(devroot, name)):
-            dj = read_json(os.path.join(devroot, name, "device.json")) or {}
-            size = tree_size(os.path.join(devroot, name)) / 1e6
-            receipt = read_json(os.path.join(devroot, name, "collected.json")) or {}
-            when = ("this Mac" if name == local else "last collected " + (
-                utc_iso(receipt["collectedAt"]) if is_num(receipt.get("collectedAt")) else "never"))
-            print(f"  {name}  {str(dj.get('name') or '?'):<16} {size:9.1f} MB  {when}", file=out)
-    return {"verdict": verdict, "devices": results}
+    print(f"Devices ({vault.root}):", file=out)
+    for name, dev_dir in vault.devices():
+        dj = read_json(os.path.join(dev_dir, "device.json")) or {}
+        receipt = read_json(os.path.join(dev_dir, "collected.json")) or {}
+        when = ("this Mac" if name == local else "last collected " + (
+            utc_iso(receipt["collectedAt"]) if is_num(receipt.get("collectedAt")) else "never"))
+        print(f"  {name}  {str(dj.get('name') or '?'):<16} {tree_size(dev_dir) / 1e6:9.1f} MB  {when}", file=out)
 
 
 def utc_iso(ts):
@@ -2150,8 +2022,8 @@ class Upload:
     filed by the same `pull` as a phone."""
     provisions_endpoint = False
 
-    def __init__(self, folder, transport="ssh"):
-        self.folder, self.transport, self.receipt = folder, transport, None
+    def __init__(self, folder, via="ssh"):
+        self.folder, self.via, self.receipt = folder, via, None
 
     def copy_from(self, rel, dest):
         os.rename(self.folder, dest)  # .handoff and .staging are both in the vault: one file system
@@ -2160,8 +2032,8 @@ class Upload:
     def copy_to(self, src, rel):
         self.receipt = read_bytes(src)  # answered on the same connection; the device saves it
 
-    def probe(self):
-        return {"transport": self.transport, "unattended": False, "xcodeRunning": None}
+    def transport(self):
+        return self.via
 
 
 def handoff(vault, stream, device=None, now=None, clock=time.time, limits=None, via="mac"):
@@ -2203,26 +2075,6 @@ def handoff(vault, stream, device=None, now=None, clock=time.time, limits=None, 
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def device_summary(vault, name, now, local):
-    dev_dir = vault.p("devices", name)
-    floor, dj = device_floor(vault, dev_dir, now)
-    gen = dj.get("generation") if is_int(dj.get("generation")) else None
-    counts = {"dictations": 0, "audio": 0}
-    for _, _, day in list_days(dev_dir):
-        for _, o, term in jsonl(read_bytes(os.path.join(day, "dictations.jsonl"))):
-            if (term and valid_record("dictation", o, now) and o["capturedAt"] > floor
-                    and (gen is None or o.get("generation") == gen)):
-                counts["dictations"] += 1
-                counts["audio"] += is_file(os.path.join(day, "audio", f"{o['id']}.wav"))
-    is_local = local is not None and name.lower() == local.lower()
-    receipt = None if is_local else read_json(os.path.join(dev_dir, "collected.json"))
-    text = lambda v: v if isinstance(v, str) else None
-    return {"deviceID": name, "name": text(dj.get("name")), "platform": text(dj.get("platform")),
-            "generation": gen, "isLocal": is_local,
-            "lastCollectedAt": receipt["collectedAt"] if receipt and is_num(receipt.get("collectedAt")) else None,
-            **counts}
-
-
 def report_payload(vault, kind, now):
     with contextlib.suppress(OSError):
         path = latest_report(vault, kind, now)
@@ -2236,37 +2088,32 @@ def hub_status(vault, now=None, hub=None):
     """What a Mac's Settings shows of the hub: read-only (no lock, no writes), no file paths and no audio."""
     now = time.time() if now is None else now
     ret, cap, pb = vault.settings()
-    local = vault.local_device_id()
-    devices, devroot = [], vault.p("devices")
-    for name in sorted(os.listdir(devroot)) if is_dir(devroot) else []:
-        if is_uuid(name) and is_dir(os.path.join(devroot, name)):
-            with contextlib.suppress(OSError):  # a folder deleted or half-written under us is skipped
-                devices.append(device_summary(vault, name, now, local))
-    found = []
-    with contextlib.suppress(OSError):
-        for dev, o, outcome in kept_dictations(vault, now):
-            expected = expected_text(o, outcome)
-            if expected is not None:
-                found.append({"id": o["id"], "deviceID": dev, "capturedAt": o["capturedAt"],
-                              "source": str(o.get("source") or "?"), "outcome": (outcome or {}).get("outcome"),
-                              "produced": produced(o), "expected": expected})
-                if len(found) == 50:
-                    break
-    fixtures = []
-    with contextlib.suppress(OSError):
+    local = (vault.local_device_id() or "").lower()
+    text = lambda v: v if isinstance(v, str) else None
+    kept, fixtures = [], []
+    with contextlib.suppress(OSError):  # a folder deleted under us
+        kept = kept_dictations(vault, now)
         fixtures = load_fixtures(vault)
-    fixtures.sort(key=lambda f: f.get("approvedAt") if is_num(f.get("approvedAt")) else -math.inf, reverse=True)
-    shown = []
-    for f in fixtures[:50]:
-        item = {k: f.get(k) for k in ("id", "approvedAt", "source", "producedText", "expectedText")}
-        if isinstance(f.get("note"), str):
-            item["note"] = f["note"]
-        shown.append(item)
+    devices = []
+    for name, dev_dir in vault.devices():
+        dj, own = read_json(os.path.join(dev_dir, "device.json")) or {}, [o for dev, o, _ in kept if dev == name]
+        receipt = read_json(os.path.join(dev_dir, "collected.json")) if name.lower() != local else None
+        at = (receipt or {}).get("collectedAt")
+        devices.append({"deviceID": name, "name": text(dj.get("name")), "platform": text(dj.get("platform")),
+                        "isLocal": name.lower() == local, "lastCollectedAt": at if is_num(at) else None,
+                        "dictations": len(own), "audio": sum(audio_path(vault, name, o) is not None for o in own)})
+    found = []
+    for dev, o, outcome in kept:
+        expected = expected_text(o, outcome)
+        if expected is not None and len(found) < 50:
+            found.append({"id": o["id"], "deviceID": dev, "capturedAt": o["capturedAt"],
+                          "source": str(o.get("source") or "?"), "outcome": (outcome or {}).get("outcome"),
+                          "produced": produced(o), "expected": expected})
     return {"ok": True,
             "hub": {"name": hub or hub_name(), "retentionDays": ret, "fixtureCap": cap, "purgeBefore": pb,
                     "fixtures": len(fixtures)},
             "devices": devices, "daily": report_payload(vault, "daily", now),
-            "weekly": report_payload(vault, "weekly", now), "cases": found, "fixtures": shown}
+            "weekly": report_payload(vault, "weekly", now), "cases": found}
 
 
 def delete_store_in_place(dev_dir, now):
@@ -2284,7 +2131,7 @@ def delete_store_in_place(dev_dir, now):
                  "generation": dj["generation"]})])
             dj["generation"] += 1
             dj["updatedAt"] = now
-            atomic_write(os.path.join(dev_dir, "device.json"), json.dumps(dj, sort_keys=True).encode("utf-8"))
+            write_json(os.path.join(dev_dir, "device.json"), dj)
         except OSError:
             return False
         for _, _, day in list_days(dev_dir):
@@ -2308,7 +2155,7 @@ def delete_hub(vault, now=None):
             else:
                 s["purgeBefore"] = max(s["purgeBefore"] if is_num(s.get("purgeBefore")) else 0, now)
                 s["updatedAt"] = now
-            atomic_write(vault.p("settings.json"), json.dumps(s, sort_keys=True).encode("utf-8"))
+            write_json(vault.p("settings.json"), s)
         local = s.get("localDeviceID") if is_uuid(s.get("localDeviceID")) else None
         local_dir = vault.p("devices", local) if local else None
         if local_dir and not delete_store_in_place(local_dir, now) and is_dir(local_dir):
@@ -2346,6 +2193,9 @@ def serve(vault, request, stdin, out, device=None, now=None, hub=None, limits=No
     try:
         if verb == "handoff" and not args:
             code, reply = handoff(vault, stdin, device=device, now=now, limits=limits)
+            conf = load_http_config(vault)
+            if code == 0 and conf:  # a Mac whose saved address differs asks for `http-endpoint` again
+                reply["hubURL"] = conf["url"]
         elif verb == "status" and not args:
             code, reply = 0, hub_status(vault, now=now, hub=hub)
         elif verb == "promote" and len(args) == 1:
@@ -2465,13 +2315,12 @@ def save_token(vault, dev_id, token, now):
     folder = hub_dir(vault)
     devices = load_tokens(vault)
     devices[dev_id] = {"sha256": token_hash(token), "createdAt": now}
-    atomic_write(os.path.join(folder, TOKENS_FILE), json.dumps(
-        {"schema": TOKENS_SCHEMA, "v": 1, "devices": devices}, sort_keys=True).encode("utf-8"))
+    write_json(os.path.join(folder, TOKENS_FILE), {"schema": TOKENS_SCHEMA, "v": 1, "devices": devices})
 
 
-def mint_token(vault, dev_id, now=None):
+def mint_token(vault, dev_id, now):
     token = secrets.token_urlsafe(32)
-    save_token(vault, dev_id, token, time.time() if now is None else now)
+    save_token(vault, dev_id, token, now)
     return token
 
 
@@ -2510,6 +2359,12 @@ def endpoint_valid(phone, dev_id, url, tokens):
                 and hmac.compare_digest(entry["sha256"], token_hash(token)))
 
 
+def endpoint_body(url, token, dev_id, now):
+    """What a device keeps as `Training/hub.json`."""
+    return {"schema": ENDPOINT_SCHEMA, "v": 1, "url": url, "token": token, "deviceID": dev_id, "hubName": hub_name(),
+            "updatedAt": now}
+
+
 def provision_endpoint(vault, dev, src, dev_id, now):
     """After a devicectl pull: hands the phone the listener's address and its own token (`Training/hub.json`) unless
     the copy it has (`src/hub.json`) still works. None with no listener installed, else "ok", "provisioned" or
@@ -2521,17 +2376,10 @@ def provision_endpoint(vault, dev, src, dev_id, now):
         if endpoint_valid(read_json(os.path.join(src, "hub.json")), dev_id, conf["url"], load_tokens(vault)):
             return "ok"
         token = secrets.token_urlsafe(32)
-        body = {"schema": ENDPOINT_SCHEMA, "v": 1, "url": conf["url"], "token": token, "deviceID": dev_id,
-                "hubName": hub_name(), "updatedAt": now}
-        tmp = tempfile.mkdtemp(dir=os.path.dirname(src))
-        try:
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(src)) as tmp:
             path = os.path.join(tmp, "hub.json")
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(json.dumps(body, sort_keys=True).encode("utf-8"))
+            write_json(path, endpoint_body(conf["url"], token, dev_id, now))
             dev.copy_to(path, PHONE_DIR + "/hub.json")
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
         save_token(vault, dev_id, token, now)  # once the phone has it: a failed copy leaves its old token working
         return "provisioned"
     except Exception as e:
@@ -2548,36 +2396,8 @@ def provision_mac_endpoint(vault, dev_id, now=None):
         conf = load_http_config(vault)
         if conf is None:
             return 1, {"ok": False, "error": "hub http listener not installed"}
-        ts = time.time() if now is None else now
-        token = secrets.token_urlsafe(32)
-        save_token(vault, dev_id, token, ts)
-    body = {"schema": ENDPOINT_SCHEMA, "v": 1, "url": conf["url"], "token": token, "deviceID": dev_id,
-            "hubName": hub_name(), "updatedAt": ts}
-    return 0, {"ok": True, "endpoint": body}
-
-
-def inflate_bytes(raw, max_bytes, step=1 << 18):
-    """Raw DEFLATE (RFC 1951) in memory, capped at `max_bytes` (for `/v1/transcribe`, never touches disk)."""
-    d, out = zlib.decompressobj(-15), bytearray()
-    try:
-        data = raw
-        while True:
-            piece = d.decompress(data, step)
-            if len(out) + len(piece) > max_bytes:
-                raise TooLarge("the upload is too large")
-            out.extend(piece)
-            if d.eof or not d.unconsumed_tail:
-                break
-            data = d.unconsumed_tail
-        tail = d.flush(step)
-        if len(out) + len(tail) > max_bytes:
-            raise TooLarge("the upload is too large")
-        out.extend(tail)
-    except zlib.error:
-        raise PullError("the upload is not deflate data")
-    if not d.eof or d.unused_data:
-        raise PullError("the upload was cut short")
-    return bytes(out)
+        now = time.time() if now is None else now
+        return 0, {"ok": True, "endpoint": endpoint_body(conf["url"], mint_token(vault, dev_id, now), dev_id, now)}
 
 
 def hub_socket_request(sock_path, header, payload=b"", timeout=TRANSCRIBE_TIMEOUT):
@@ -2612,27 +2432,22 @@ def warm_hub_socket(sock_path):
 
 
 def inflate(src, out, max_bytes, step=1 << 20):
-    """Raw DEFLATE (RFC 1951: no zlib or gzip header) from the file `src` into `out`, at most `max_bytes`: the whole
-    stream and nothing after it."""
+    """Raw DEFLATE (RFC 1951: no zlib or gzip header) from the open file `src` into `out`, at most `max_bytes`: the
+    whole stream and nothing after it."""
     d, total = zlib.decompressobj(-15), 0
     try:
-        with open(src, "rb") as inp:
-            while True:
-                chunk = inp.read(1 << 16)
-                if not chunk:
+        for data in iter(lambda: src.read(1 << 16), b""):
+            if d.eof:
+                raise PullError("the upload was cut short")  # bytes after the end of the stream
+            while True:  # `step` at a time: a small body can inflate to a lot
+                piece = d.decompress(data, step)
+                total += len(piece)
+                if total > max_bytes:
+                    raise TooLarge("the upload is too large")
+                out.write(piece)
+                if d.eof or (not d.unconsumed_tail and len(piece) < step):
                     break
-                if d.eof:
-                    raise PullError("the upload was cut short")  # bytes after the end of the stream
-                data = chunk
-                while True:  # `step` at a time: a small body can inflate to a lot
-                    piece = d.decompress(data, step)
-                    total += len(piece)
-                    if total > max_bytes:
-                        raise TooLarge("the upload is too large")
-                    out.write(piece)
-                    if d.eof or (not d.unconsumed_tail and len(piece) < step):
-                        break
-                    data = d.unconsumed_tail
+                data = d.unconsumed_tail
     except zlib.error:
         raise PullError("the upload is not deflate data")
     if not d.eof or d.unused_data:
@@ -2668,15 +2483,10 @@ def store_diagnostics(vault, stream, dev_id, limits=None):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def http_status(e):
-    return 413 if isinstance(e, TooLarge) else 408 if isinstance(e, TimedOut) else 400
-
-
 def content_length(headers):
-    """The request's Content-Length: None when there is none."""
     raw = headers.get("Content-Length")
-    if raw is None:
-        return None
+    if raw is None or "Transfer-Encoding" in headers:
+        raise NoLength("Content-Length is required")
     if not re.fullmatch(r"[0-9]{1,15}", raw.strip()):
         raise PullError("bad Content-Length")
     return int(raw.strip())
@@ -2754,101 +2564,72 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         return self.upload(path, dev)
 
     def transcribe(self):
+        """The body (16 kHz mono Int16 PCM) through the Mac app's warm Cohere 2B, answered with the app's own reply."""
         try:
-            length = None if "Transfer-Encoding" in self.headers else content_length(self.headers)
+            rate = (self.headers.get("X-Afterword-Sample-Rate") or str(TRANSCRIBE_SAMPLE_RATE)).strip()
+            if rate != str(TRANSCRIBE_SAMPLE_RATE):
+                raise PullError("sample rate must be 16000")
+            locale = (self.headers.get("X-Afterword-Locale") or "").strip()
+            if locale and not TRANSCRIBE_LOCALE_RE.match(locale):
+                raise PullError("invalid locale")
+            pcm = self.read_body(TRANSCRIBE_MAX_BYTES, TRANSCRIBE_TIMEOUT).getvalue()
+            if not pcm or len(pcm) % 2:
+                raise PullError("invalid PCM byte length")
         except PullError as e:
-            self.body_pending = False
-            return 400, {"ok": False, "code": "invalid", "error": str(e)}
-        if length is None:
-            self.body_pending = False
-            return 411, {"ok": False, "code": "invalid", "error": "Content-Length is required"}
-        if length <= 0:
-            return 400, {"ok": False, "code": "invalid", "error": "empty audio"}
-        if length > TRANSCRIBE_MAX_BYTES:
-            return 413, {"ok": False, "code": "too-long", "error": "the audio is too large"}
-        encoding = (self.headers.get("X-Afterword-Encoding") or "identity").strip().lower()
-        if encoding not in ("identity", "deflate"):
-            return 400, {"ok": False, "code": "invalid", "error": "unknown X-Afterword-Encoding"}
-        raw_rate = (self.headers.get("X-Afterword-Sample-Rate") or str(TRANSCRIBE_SAMPLE_RATE)).strip()
-        if raw_rate != str(TRANSCRIBE_SAMPLE_RATE):
-            return 400, {"ok": False, "code": "invalid", "error": "sample rate must be 16000"}
-        locale = (self.headers.get("X-Afterword-Locale") or "").strip() or None
-        if locale is not None and not TRANSCRIBE_LOCALE_RE.match(locale):
-            return 400, {"ok": False, "code": "invalid", "error": "invalid locale"}
-        buf = io.BytesIO()
+            code = "too-long" if isinstance(e, TooLarge) else "invalid"
+            return e.status, {"ok": False, "code": code, "error": str(e)}
+        header = {"v": 1, "sampleRate": TRANSCRIBE_SAMPLE_RATE, "bytes": len(pcm)}
+        if locale:
+            header["locale"] = locale
         try:
-            self.receive(length, buf, TRANSCRIBE_TIMEOUT)
-            pcm = buf.getvalue()
-            if encoding == "deflate":
-                pcm = inflate_bytes(pcm, TRANSCRIBE_MAX_BYTES)
-        except PullError as e:
-            return http_status(e), {"ok": False, "code": "invalid", "error": str(e)}
-        if not pcm or len(pcm) % 2 != 0 or len(pcm) > TRANSCRIBE_MAX_BYTES:
-            return 400, {"ok": False, "code": "invalid", "error": "invalid PCM byte length"}
-        sock_path = self.server.hub_socket
-        if not sock_path:
-            return 503, {"ok": False, "code": "unavailable", "error": "hub engine unavailable"}
-        try:
-            header = {"v": 1, "sampleRate": TRANSCRIBE_SAMPLE_RATE, "bytes": len(pcm)}
-            if locale is not None:
-                header["locale"] = locale
-            reply = hub_socket_request(sock_path, header, pcm, timeout=TRANSCRIBE_TIMEOUT)
+            if not self.server.hub_socket:
+                raise ConnectionRefusedError
+            reply = hub_socket_request(self.server.hub_socket, header, pcm, timeout=TRANSCRIBE_TIMEOUT)
         except socket.timeout:
             return 504, {"ok": False, "code": "timeout", "error": "hub engine timed out"}
         except OSError:
             return 503, {"ok": False, "code": "unavailable", "error": "hub engine unavailable"}
         except (ValueError, PullError):
-            return 502, {"ok": False, "code": "failed", "error": "invalid hub engine reply"}
+            reply = None
         if not isinstance(reply, dict):
             return 502, {"ok": False, "code": "failed", "error": "invalid hub engine reply"}
         if reply.get("ok") is True:
             return 200, reply
-        code = reply.get("code")
-        if code in ("busy", "unavailable"):
-            return 503, reply
-        if code == "invalid":
-            return 400, reply
-        return 502, reply
+        return {"busy": 503, "unavailable": 503, "invalid": 400}.get(str(reply.get("code")), 502), reply
 
     def upload(self, path, dev):
         lim, vault = self.server.limits, self.server.vault
+        os.makedirs(vault.root, exist_ok=True)
         try:
-            length = None if "Transfer-Encoding" in self.headers else content_length(self.headers)
+            with self.read_body(lim["max_bytes"], lim["deadline"], ensure_dir(vault.root, HANDOFF_DIR)) as body:
+                if path == "/v1/handoff":
+                    code, reply = handoff(vault, body, device=dev, now=self.server.now, limits=lim, via="tailnet")
+                    return (200 if code == 0 else 422), reply
+                return 200, {"ok": True, "files": store_diagnostics(vault, body, dev, lim)}
         except PullError as e:
-            self.body_pending = False
-            return 400, {"ok": False, "error": str(e)}
-        if length is None:
-            self.body_pending = False
-            return 411, {"ok": False, "error": "Content-Length is required"}
-        if length > lim["max_bytes"]:
-            return 413, {"ok": False, "error": "the upload is too large"}
+            return e.status, {"ok": False, "error": str(e)}
+
+    def read_body(self, limit, deadline, folder=None):
+        """The request's body, at most `limit` bytes and inflated if it came deflated, as an open file at its start: in
+        memory, or on disk in `folder` (with no name there, so nothing is left behind)."""
+        length = content_length(self.headers)
+        if length > limit:
+            raise TooLarge("the upload is too large")
         encoding = (self.headers.get("X-Afterword-Encoding") or "identity").strip().lower()
         if encoding not in ("identity", "deflate"):
-            return 400, {"ok": False, "error": "unknown X-Afterword-Encoding"}
-        os.makedirs(vault.root, exist_ok=True)
-        folder, temps = ensure_dir(vault.root, HANDOFF_DIR), []
-        try:
-            fd, body = tempfile.mkstemp(dir=folder, prefix="body-")  # 0600
-            temps.append(body)
-            with os.fdopen(fd, "wb") as out:
-                self.receive(length, out, lim["deadline"])
-            plain = body
-            if encoding == "deflate":
-                fd, plain = tempfile.mkstemp(dir=folder, prefix="plain-")
-                temps.append(plain)
-                with os.fdopen(fd, "wb") as out:
-                    inflate(body, out, lim["max_bytes"])
-            with open(plain, "rb") as f:
-                if path == "/v1/handoff":
-                    code, reply = handoff(vault, f, device=dev, now=self.server.now, limits=lim, via="tailnet")
-                    return (200 if code == 0 else 422), reply
-                return 200, {"ok": True, "files": store_diagnostics(vault, f, dev, lim)}
-        except PullError as e:
-            return http_status(e), {"ok": False, "error": str(e)}
-        finally:
-            for temp in temps:
-                with contextlib.suppress(OSError):
-                    os.unlink(temp)
+            raise PullError("unknown X-Afterword-Encoding")
+
+        def file():
+            return tempfile.TemporaryFile(dir=folder) if folder else io.BytesIO()
+        body = file()
+        self.receive(length, body, deadline)
+        body.seek(0)
+        if encoding == "deflate":
+            with body as packed:
+                body = file()
+                inflate(packed, body, limit)
+            body.seek(0)
+        return body
 
     def receive(self, length, out, deadline):
         """The body into `out`: each read waits at most the idle limit (the socket's timeout), all of it `deadline`."""
@@ -2872,7 +2653,7 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         """Reads (and drops) a small body that was refused unread, so the client gets the reply, not a reset."""
         self.body_pending = False
         with contextlib.suppress(OSError, PullError):
-            left = content_length(self.headers) or 0
+            left = content_length(self.headers)
             if left > DRAIN_LIMIT:
                 return
             while left > 0:
@@ -2987,65 +2768,13 @@ def check_https_port(https_port):
                         f"(default {DEFAULT_HTTPS_PORT})")
 
 
-def listener_plan(vault, port, https_port, tailscale, url=None, home=None, now=None):
-    """The listener's LaunchAgent, `hub/http.json` and every command, for install-listener and uninstall-listener."""
-    home = home or os.path.expanduser("~")
-    script, log = vault.p("bin", "training-pull.py"), vault.p("logs", "listener.log")
-    plist_path = os.path.join(home, "Library", "LaunchAgents", f"{LISTENER_LABEL}.plist")
-    domain = f"gui/{os.getuid()}"
-    return {"script": script, "plist_path": plist_path,
-            "plist": {"Label": LISTENER_LABEL,
-                      "ProgramArguments": ["/usr/bin/python3", "-I", script, "serve-http", "--vault", vault.root,
-                                           "--port", str(port)],
-                      "RunAtLoad": True, "KeepAlive": True, "StandardOutPath": log, "StandardErrorPath": log},
-            "http_path": vault.p(HUB_DIR, HTTP_FILE),
-            "http": http_config(url, port, https_port, now) if url else None,
-            "bootout": ["launchctl", "bootout", f"{domain}/{LISTENER_LABEL}"],
-            "print": ["launchctl", "print", f"{domain}/{LISTENER_LABEL}"],
-            "bootstrap": ["launchctl", "bootstrap", domain, plist_path],
-            "serve": [tailscale, "serve", "--bg", f"--https={https_port}", f"http://127.0.0.1:{port}"],
-            "serve_off": [tailscale, "serve", f"--https={https_port}", "off"]}
-
-
-def listener_answers(port):
-    """Whether anything answers HTTP on 127.0.0.1:<port> (any status: the listener refuses a request with no token)."""
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-    try:
-        conn.request("GET", "/v1/ping")
-        conn.getresponse().read()
-        return True
-    except (OSError, http.client.HTTPException):
-        return False
-    finally:
-        conn.close()
-
-
-def restart_listener(plan, port, run, probe=listener_answers, sleep=time.sleep, wait=LISTENER_RESTART_WAIT):
-    """Replaces the running listener with the plist's. `launchctl bootout` can return before launchd has let the old
-    job go, and a bootstrap then fails (error 5, Input/output error): this waits until launchd no longer knows the
-    label, retries a failed bootstrap, then waits until the new listener answers on loopback, all within `wait`
-    seconds. Raises PullError otherwise, so a listener that isn't up is never reported installed."""
-    deadline = time.monotonic() + wait
-    run(plan["bootout"], capture_output=True)
-    while run(plan["print"], capture_output=True).returncode == 0 and time.monotonic() < deadline:
-        sleep(0.2)
-    while True:
-        r = run(plan["bootstrap"], capture_output=True, text=True, timeout=60)
-        if r.returncode == 0:
-            break
-        if time.monotonic() >= deadline:
-            raise PullError(f"{shlex.join(plan['bootstrap'])} failed: {(r.stderr or r.stdout or '').strip()[-300:]}")
-        sleep(0.5)
-    while not probe(port):
-        if time.monotonic() >= deadline:
-            raise PullError(f"{LISTENER_LABEL} is loaded but nothing answers on 127.0.0.1:{port} after {wait:.0f} s "
-                            f"(see {plan['plist']['StandardOutPath']})")
-        sleep(0.2)
+def serve_command(tailscale, https_port, *target):
+    """The `tailscale serve` command that puts the listener on the tailnet, or (`off`) takes it off."""
+    return [tailscale, "serve", *(["--bg"] if target != ("off",) else []), f"--https={https_port}", *target]
 
 
 def install_listener(vault, port=DEFAULT_LISTEN_PORT, https_port=DEFAULT_HTTPS_PORT, dry_run=False, out=sys.stdout,
-                     home=None, run=subprocess.run, tailscale=None, now=None, probe=listener_answers, sleep=time.sleep,
-                     wait=LISTENER_RESTART_WAIT):
+                     run=subprocess.run, tailscale=None, now=None, **restart):
     """Puts the listener on the tailnet: a KeepAlive LaunchAgent running `serve-http` on 127.0.0.1:<port>, `tailscale
     serve` (tailnet only) on https://<this Mac's tailnet name>:<https_port>, and `hub/http.json`, written last, which
     makes the next devicectl pull hand each phone the address and its token. `--dry-run` only reads."""
@@ -3059,116 +2788,46 @@ def install_listener(vault, port=DEFAULT_LISTEN_PORT, https_port=DEFAULT_HTTPS_P
     conflict = serve_conflict(tailscale_json(tailscale, ["serve", "status", "--json"], run), https_port, port)
     if conflict:
         raise PullError(f"tailscale serve: {conflict}")
-    now = time.time() if now is None else now
-    plan = listener_plan(vault, port, https_port, tailscale, f"https://{name}:{https_port}", home, now)
+    path = vault.p(HUB_DIR, HTTP_FILE)
+    conf = http_config(f"https://{name}:{https_port}", port, https_port, time.time() if now is None else now)
+    listener, serve_on = listener_agent(vault, port), serve_command(tailscale, https_port, f"http://127.0.0.1:{port}")
+    install_agents(vault, [listener], dry_run, out, run, **restart)
     if dry_run:
-        print(f"# would copy {os.path.abspath(__file__)} -> {plan['script']}", file=out)
-        print(f"# would write {plan['plist_path']}:\n{plistlib.dumps(plan['plist']).decode()}", file=out)
-        print("# would run: " + shlex.join(plan["bootout"]) + " (failure ignored), then wait until launchd lets it go",
-              file=out)
-        print("# would run: " + shlex.join(plan["bootstrap"]) + f" (retried until it takes), then wait until "
-              f"127.0.0.1:{port} answers (at most {wait:.0f} s in all, else fail)", file=out)
-        print("# would run: " + shlex.join(plan["serve"]), file=out)
-        print(f"# would write {plan['http_path']}:\n{json.dumps(plan['http'], indent=2, sort_keys=True)}", file=out)
-        return plan
-    install_script(vault)
-    ensure_dir(vault.root, "logs")
-    os.makedirs(os.path.dirname(plan["plist_path"]), exist_ok=True)
-    atomic_write(plan["plist_path"], plistlib.dumps(plan["plist"]))
-    restart_listener(plan, port, run, probe, sleep, wait)
-    r = run(plan["serve"], capture_output=True, text=True, timeout=60)
+        print(f"# would run: {shlex.join(serve_on)}\n# would write {path}:\n"
+              f"{json.dumps(conf, indent=2, sort_keys=True)}", file=out)
+        return listener
+    r = run(serve_on, capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
-        raise PullError(f"{shlex.join(plan['serve'])} failed: {(r.stderr or r.stdout or '').strip()[-300:]}")
+        raise PullError(f"{shlex.join(serve_on)} failed: {(r.stderr or r.stdout or '').strip()[-300:]}")
     hub_dir(vault)
-    atomic_write(plan["http_path"], json.dumps(plan["http"], sort_keys=True).encode("utf-8"))
-    print(f"Installed {LISTENER_LABEL} on 127.0.0.1:{port}, served on the tailnet at {plan['http']['url']}; "
-          f"log {plan['plist']['StandardOutPath']}. Each iPhone gets the address and its token at its next pull.",
-          file=out)
-    return plan
+    write_json(path, conf)
+    print(f"Served on the tailnet at {conf['url']}. Each iPhone gets the address and its token at its next pull.", file=out)
+    return listener
 
 
-def uninstall_listener(vault, https_port=None, dry_run=False, out=sys.stdout, home=None, run=subprocess.run,
-                       tailscale=None):
+def uninstall_listener(vault, https_port=None, dry_run=False, out=sys.stdout, run=subprocess.run, tailscale=None):
     """Turns `tailscale serve` off on the listener's port, removes the LaunchAgent and `hub/http.json` (so pulls stop
     handing out the address). The vault and the pairings (tokens.json) stay."""
-    conf = load_http_config(vault) or {}
     if https_port is None:
+        conf = load_http_config(vault) or {}
         https_port = conf["httpsPort"] if is_int(conf.get("httpsPort")) else DEFAULT_HTTPS_PORT
     check_https_port(https_port)
-    port = conf["port"] if is_int(conf.get("port")) else DEFAULT_LISTEN_PORT
-    plan = listener_plan(vault, port, https_port, tailscale or find_tailscale() or "tailscale", home=home)
+    path = vault.p(HUB_DIR, HTTP_FILE)
+    serve_off = serve_command(tailscale or find_tailscale() or "tailscale", https_port, "off")
     if dry_run:
-        for cmd in (plan["serve_off"], plan["bootout"]):
-            print("# would run: " + shlex.join(cmd), file=out)
-        print(f"# would remove {plan['plist_path']} and {plan['http_path']}", file=out)
-        return plan
-    try:
-        r = run(plan["serve_off"], capture_output=True, text=True, timeout=60)
-        if r.returncode != 0:
-            print(f"tailscale serve off failed (turn it off by hand): {(r.stderr or r.stdout or '').strip()[-300:]}",
-                  file=out)
-    except (OSError, subprocess.SubprocessError) as e:
-        print(f"tailscale serve off failed (turn it off by hand): {content_free(e)}", file=out)
-    run(plan["bootout"], capture_output=True)
-    for path in (plan["plist_path"], plan["http_path"]):
+        print(f"# would run: {shlex.join(serve_off)}\n# would remove {path}", file=out)
+    else:
+        try:
+            r = run(serve_off, capture_output=True, text=True, timeout=60)
+            failed = (r.stderr or r.stdout or "").strip()[-300:] if r.returncode != 0 else None
+        except (OSError, subprocess.SubprocessError) as e:
+            failed = content_free(e)
+        if failed is not None:
+            print(f"tailscale serve off failed (turn it off by hand): {failed}", file=out)
+    uninstall_agents([LISTENER_LABEL], dry_run, out, run)
+    if not dry_run:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
-    print(f"Removed {LISTENER_LABEL} and its tailnet address (the vault and pairings are untouched).", file=out)
-    return plan
-
-
-def listen_agent_plan(vault, interval, codex, home=None):
-    """The scheduled blind-listening LaunchAgent (`listen-auto` every `interval` seconds and at load)."""
-    home = home or os.path.expanduser("~")
-    script, log = vault.p("bin", "training-pull.py"), vault.p("logs", "listen.log")
-    plist_path = os.path.join(home, "Library", "LaunchAgents", f"{LISTEN_LABEL}.plist")
-    domain = f"gui/{os.getuid()}"
-    return {"script": script, "plist_path": plist_path,
-            "plist": {"Label": LISTEN_LABEL,
-                      "ProgramArguments": ["/usr/bin/python3", "-I", script, "listen-auto", "--vault", vault.root,
-                                           "--codex", codex],
-                      "EnvironmentVariables": {"PATH": f"{os.path.dirname(codex)}:/usr/bin:/bin:/usr/sbin:/sbin"},
-                      "StartInterval": int(interval), "RunAtLoad": True, "ProcessType": "Background",
-                      "StandardOutPath": log, "StandardErrorPath": log},
-            "bootout": ["launchctl", "bootout", f"{domain}/{LISTEN_LABEL}"],
-            "print": ["launchctl", "print", f"{domain}/{LISTEN_LABEL}"],
-            "bootstrap": ["launchctl", "bootstrap", domain, plist_path]}
-
-
-def install_listen_agent(vault, interval=3600, codex=None, dry_run=False, out=sys.stdout, home=None,
-                         run=subprocess.run, sleep=time.sleep, wait=LISTENER_RESTART_WAIT):
-    codex = os.path.abspath(os.path.expanduser(codex or shutil.which("codex") or "~/.local/bin/codex"))
-    if not os.access(codex, os.X_OK):
-        raise PullError(f"no Codex CLI at {codex} (pass --codex)")
-    plan = listen_agent_plan(vault, interval, codex, home)
-    if dry_run:
-        print(f"# would copy {os.path.abspath(__file__)} -> {plan['script']}", file=out)
-        print(f"# would write {plan['plist_path']}:\n{plistlib.dumps(plan['plist']).decode()}", file=out)
-        print("# would run: " + shlex.join(plan["bootout"]) + " (failure ignored), then " + shlex.join(plan["bootstrap"]),
-              file=out)
-        return plan
-    install_script(vault)
-    ensure_dir(vault.root, "logs")
-    os.makedirs(os.path.dirname(plan["plist_path"]), exist_ok=True)
-    atomic_write(plan["plist_path"], plistlib.dumps(plan["plist"]))
-    restart_listener(plan, None, run, probe=lambda _: True, sleep=sleep, wait=wait)
-    print(f"Installed {LISTEN_LABEL}: flagged clips go to {', then '.join(n for n, _ in LISTENERS)} every "
-          f"{interval}s; log {plan['plist']['StandardOutPath']}. Turn it off with: "
-          f"python3 {shlex.quote(plan['script'])} uninstall-listen-agent", file=out)
-    return plan
-
-
-def uninstall_listen_agent(dry_run=False, out=sys.stdout, home=None, run=subprocess.run):
-    plan = listen_agent_plan(Vault(DEFAULT_VAULT), 3600, "codex", home)
-    if dry_run:
-        print("# would run: " + shlex.join(plan["bootout"]) + f"\n# would remove {plan['plist_path']}", file=out)
-        return plan
-    run(plan["bootout"], capture_output=True)
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(plan["plist_path"])
-    print(f"Removed {LISTEN_LABEL}: no clip is sent to a listener any more (what was heard stays, and expires with "
-          f"its clip).", file=out)
-    return plan
 
 
 # ---------------------------------------------------------------------------------------------- agent & config
@@ -3195,107 +2854,145 @@ def resolve_app_group(arg, repo=None):
     return value
 
 
-def agent_plan(vault, device, group, interval, home=None, nightly_at=None, app=None):
-    """The hourly pull agent and, with `nightly_at` ("HH:MM", local time), the nightly analysis agent."""
-    home = home or os.path.expanduser("~")
-    script = vault.p("bin", "training-pull.py")
-    log = vault.p("logs", "agent.log")
-    plist = {"Label": LABEL, "ProgramArguments": ["/usr/bin/python3", "-I", script, "pull", "--device", device,
-                                                  "--app-group", group, "--vault", vault.root],
-             "StartInterval": int(interval), "RunAtLoad": True, "ProcessType": "Background",
-             "StandardOutPath": log, "StandardErrorPath": log}
-    plist_path = os.path.join(home, "Library", "LaunchAgents", f"{LABEL}.plist")
-    domain = f"gui/{os.getuid()}"
-    plan = {"script": script, "corpus": vault.p("bin", G2_CORPUS), "plist": plist, "plist_path": plist_path,
-            "bootout": ["launchctl", "bootout", f"{domain}/{LABEL}"],
-            "bootstrap": ["launchctl", "bootstrap", domain, plist_path], "nightly": None}
-    if nightly_at is not None:
-        hour, minute = parse_time(nightly_at)
-        nlog = vault.p("logs", "nightly.log")
-        npath = os.path.join(home, "Library", "LaunchAgents", f"{NIGHTLY_LABEL}.plist")
-        plan["nightly"] = {
-            "plist": {"Label": NIGHTLY_LABEL,
-                      "ProgramArguments": ["/usr/bin/python3", "-I", script, "nightly", "--device", device,
-                                           "--app-group", group, "--vault", vault.root, "--app", app_binary(app)],
-                      "StartCalendarInterval": {"Hour": hour, "Minute": minute}, "ProcessType": "Background",
-                      "StandardOutPath": nlog, "StandardErrorPath": nlog},
-            "plist_path": npath,
-            "bootout": ["launchctl", "bootout", f"{domain}/{NIGHTLY_LABEL}"],
-            "bootstrap": ["launchctl", "bootstrap", domain, npath]}
-    return plan
+def agent(vault, label, command, log, port=None, **keys):
+    """A LaunchAgent running this tool's `command` (`keys`: when launchd runs it) with the launchctl commands for it.
+    `port`: where it answers on loopback once it is up (the listener)."""
+    plist_path = os.path.expanduser(f"~/Library/LaunchAgents/{label}.plist")
+    domain, log = f"gui/{os.getuid()}", vault.p("logs", log)
+    return {"plist_path": plist_path, "port": port,
+            "plist": {"Label": label,
+                      "ProgramArguments": ["/usr/bin/python3", "-I", vault.p("bin", "training-pull.py"), *command],
+                      **keys, "StandardOutPath": log, "StandardErrorPath": log},
+            "bootout": ["launchctl", "bootout", f"{domain}/{label}"],
+            "print": ["launchctl", "print", f"{domain}/{label}"],
+            "bootstrap": ["launchctl", "bootstrap", domain, plist_path]}
 
 
-def parse_time(text):
-    m = re.fullmatch(r"(\d{1,2}):(\d{2})", text or "")
+def pull_agent(vault, device, group, interval):
+    return agent(vault, LABEL, ["pull", "--device", device, "--app-group", group, "--vault", vault.root], "agent.log",
+                 StartInterval=int(interval), RunAtLoad=True, ProcessType="Background")
+
+
+def nightly_agent(vault, device, group, at, app=None):
+    """The nightly analysis at `at` ("HH:MM", local time)."""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", at)
     if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
-        raise SystemExit(f"--nightly-at needs a local time like 03:30, not {text!r}")
-    return int(m.group(1)), int(m.group(2))
+        raise PullError(f"--nightly-at needs a local time like 03:30, not {at!r}")
+    return agent(vault, NIGHTLY_LABEL, ["nightly", "--device", device, "--app-group", group, "--vault", vault.root,
+                                        "--app", app_binary(app)], "nightly.log",
+                 StartCalendarInterval={"Hour": int(m.group(1)), "Minute": int(m.group(2))}, ProcessType="Background")
+
+
+def listener_agent(vault, port):
+    return agent(vault, LISTENER_LABEL, ["serve-http", "--vault", vault.root, "--port", str(port)], "listener.log",
+                 port=port, RunAtLoad=True, KeepAlive=True)
+
+
+def listen_agent(vault, interval, codex):
+    return agent(vault, LISTEN_LABEL, ["listen-auto", "--vault", vault.root, "--codex", codex], "listen.log",
+                 EnvironmentVariables={"PATH": f"{os.path.dirname(codex)}:/usr/bin:/bin:/usr/sbin:/sbin"},
+                 StartInterval=int(interval), RunAtLoad=True, ProcessType="Background")
+
+
+def listener_answers(port):
+    """Whether anything answers HTTP on 127.0.0.1:<port> (any status: the listener refuses a request with no token)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("GET", "/v1/ping")
+        conn.getresponse().read()
+        return True
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def restart_agent(a, run=subprocess.run, probe=listener_answers, sleep=time.sleep, wait=AGENT_RESTART_WAIT):
+    """Replaces the running agent with the plist's. `launchctl bootout` can return before launchd has let the old
+    job go, and a bootstrap then fails (error 5, Input/output error): this waits until launchd no longer knows the
+    label, retries a failed bootstrap, then waits until one with a port answers on loopback, all within `wait`
+    seconds. Raises PullError otherwise, so an agent that isn't up is never reported installed."""
+    deadline = time.monotonic() + wait
+    run(a["bootout"], capture_output=True)
+    while run(a["print"], capture_output=True).returncode == 0 and time.monotonic() < deadline:
+        sleep(0.2)
+    while True:
+        r = run(a["bootstrap"], capture_output=True, text=True, timeout=60)
+        if r.returncode == 0:
+            break
+        if time.monotonic() >= deadline:
+            raise PullError(f"{shlex.join(a['bootstrap'])} failed: {(r.stderr or r.stdout or '').strip()[-300:]}")
+        sleep(0.5)
+    while a["port"] is not None and not probe(a["port"]):
+        if time.monotonic() >= deadline:
+            raise PullError(f"{a['plist']['Label']} is loaded but nothing answers on 127.0.0.1:{a['port']} after "
+                            f"{wait:.0f} s (see {a['plist']['StandardOutPath']})")
+        sleep(0.2)
 
 
 def install_script(vault):
     """Copies this tool (and the G2 corpus) to `<vault>/bin`, the stable path the agents and the SSH forced command
-    run. Returns the script's path."""
+    run."""
     os.makedirs(vault.root, exist_ok=True)
     bindir = ensure_dir(vault.root, "bin")
-    script, corpus = vault.p("bin", "training-pull.py"), g2_corpus()
-    if os.path.realpath(os.path.abspath(__file__)) != os.path.realpath(script):
-        copy_file(os.path.abspath(__file__), bindir, "training-pull.py")
-        os.chmod(script, 0o755)
-    if corpus and os.path.realpath(corpus) != os.path.realpath(vault.p("bin", G2_CORPUS)):
-        copy_file(corpus, bindir, G2_CORPUS)
-    return script
+    for path, name in ((os.path.abspath(__file__), "training-pull.py"), (g2_corpus(), G2_CORPUS)):
+        if path and os.path.realpath(path) != os.path.realpath(os.path.join(bindir, name)):
+            copy_file(path, bindir, name)
+    os.chmod(os.path.join(bindir, "training-pull.py"), 0o755)
 
 
-def install_agent(vault, device, group, interval, dry_run, out=sys.stdout, home=None, nightly_at=None, app=None):
-    plan = agent_plan(vault, device, group, interval, home, nightly_at, app)
-    agents = [plan] + ([plan["nightly"]] if plan["nightly"] else [])
-    corpus = g2_corpus()
+def install_agents(vault, agents, dry_run, out, run=subprocess.run, **restart):
+    """Copies this tool into the vault and starts each agent on it, replacing one already running."""
     if dry_run:
-        print(f"# would copy {os.path.abspath(__file__)} -> {plan['script']}", file=out)
-        if corpus:
-            print(f"# would copy {corpus} -> {plan['corpus']}", file=out)
-        if not plan["nightly"]:
-            print(f"# would run: launchctl bootout gui/{os.getuid()}/{NIGHTLY_LABEL} and remove its plist, if installed",
-                  file=out)
-        for agent in agents:
-            print(f"# would write {agent['plist_path']}:\n{plistlib.dumps(agent['plist']).decode()}", file=out)
-            print("# would run: " + " ".join(agent["bootout"]) + " (failure ignored)", file=out)
-            print("# would run: " + " ".join(agent["bootstrap"]), file=out)
-        return plan
+        print(f"# would copy {os.path.abspath(__file__)} and {G2_CORPUS} -> {vault.p('bin')}", file=out)
+        for a in agents:
+            print(f"# would write {a['plist_path']}:\n{plistlib.dumps(a['plist']).decode()}", file=out)
+            print(f"# would run: {shlex.join(a['bootout'])} (failure ignored), then {shlex.join(a['bootstrap'])} "
+                  "(retried until it takes)", file=out)
+        return
     install_script(vault)
     ensure_dir(vault.root, "logs")
-    os.makedirs(os.path.dirname(plan["plist_path"]), exist_ok=True)
-    stale_nightly = None if plan["nightly"] else os.path.join(os.path.dirname(plan["plist_path"]), f"{NIGHTLY_LABEL}.plist")
-    if stale_nightly and os.path.lexists(stale_nightly):  # installed before, without --no-nightly
-        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{NIGHTLY_LABEL}"], capture_output=True)
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(stale_nightly)
-        print(f"Removed {NIGHTLY_LABEL} (--no-nightly).", file=out)
-    for agent in agents:
-        atomic_write(agent["plist_path"], plistlib.dumps(agent["plist"]))
-        subprocess.run(agent["bootout"], capture_output=True)
-        r = subprocess.run(agent["bootstrap"], capture_output=True, text=True)
-        if r.returncode != 0:
-            raise SystemExit(f"launchctl bootstrap {agent['plist']['Label']} failed: {(r.stderr or r.stdout).strip()}")
-    print(f"Installed {LABEL}: pulls {device} every {interval}s; log {plan['plist']['StandardOutPath']}", file=out)
-    if plan["nightly"]:
-        n = plan["nightly"]["plist"]
-        print(f"Installed {NIGHTLY_LABEL}: pull + analysis daily at {nightly_at} with "
-              f"{n['ProgramArguments'][-1]}; log {n['StandardOutPath']}", file=out)
-    return plan
+    for a in agents:
+        os.makedirs(os.path.dirname(a["plist_path"]), exist_ok=True)
+        atomic_write(a["plist_path"], plistlib.dumps(a["plist"]))
+        restart_agent(a, run, **restart)
+        print(f"Installed {a['plist']['Label']}; log {a['plist']['StandardOutPath']}", file=out)
 
 
-def uninstall_agent(dry_run, out=sys.stdout, home=None):
-    plan = agent_plan(Vault(DEFAULT_VAULT), "-", "-", 3600, home, nightly_at="03:30")
-    for agent in (plan, plan["nightly"]):
+def uninstall_agents(labels, dry_run=False, out=sys.stdout, run=subprocess.run):
+    """Stops these agents and removes their plists (the vault is untouched)."""
+    for a in [agent(Vault(DEFAULT_VAULT), label, [], "-") for label in labels]:
         if dry_run:
-            print("# would run: " + " ".join(agent["bootout"]) + f"\n# would remove {agent['plist_path']}", file=out)
+            print(f"# would run: {shlex.join(a['bootout'])}\n# would remove {a['plist_path']}", file=out)
             continue
-        subprocess.run(agent["bootout"], capture_output=True)
+        run(a["bootout"], capture_output=True)
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(agent["plist_path"])
-    if not dry_run:
-        print(f"Removed {LABEL} and {NIGHTLY_LABEL} (the vault is untouched).", file=out)
+            os.unlink(a["plist_path"])
+        print(f"Removed {a['plist']['Label']}", file=out)
+
+
+def install_agent(vault, device, group, interval, dry_run, out=sys.stdout, nightly_at=None, app=None,
+                  run=subprocess.run, **restart):
+    """The hourly pull and, with `nightly_at`, the nightly analysis; without it a nightly installed before goes. The
+    tailnet listener, when there is one, restarts too: it keeps the code it started with until then."""
+    agents = [pull_agent(vault, device, group, interval)]
+    if nightly_at is not None:
+        agents.append(nightly_agent(vault, device, group, nightly_at, app))
+    conf = load_http_config(vault)
+    if conf and is_int(conf.get("port")):
+        listener = listener_agent(vault, conf["port"])
+        agents += [listener] if is_file(listener["plist_path"]) else []
+    if nightly_at is None:
+        uninstall_agents([NIGHTLY_LABEL], dry_run, out, run)
+    install_agents(vault, agents, dry_run, out, run, **restart)
+    return agents
+
+
+def install_listen_agent(vault, interval, codex=None, dry_run=False, out=sys.stdout):
+    codex = os.path.abspath(os.path.expanduser(codex or shutil.which("codex") or "~/.local/bin/codex"))
+    if not os.access(codex, os.X_OK):
+        raise PullError(f"no Codex CLI at {codex} (pass --codex)")
+    install_agents(vault, [listen_agent(vault, interval, codex)], dry_run, out)
 
 
 # ---------------------------------------------------------------------------------------------- self-test
@@ -3315,8 +3012,8 @@ def make_wav(n=64):
 
 
 class FakeDevice:
-    def __init__(self, phone, info=None):
-        self.phone, self.info, self.fail = phone, info or {}, None
+    def __init__(self, phone):
+        self.phone, self.fail = phone, None
 
     def copy_from(self, rel, dest):
         if self.fail:
@@ -3330,8 +3027,8 @@ class FakeDevice:
     def copy_to(self, src, rel):
         shutil.copyfile(src, os.path.join(self.phone, rel))
 
-    def probe(self):
-        return dict(self.info)
+    def transport(self):
+        return "wired"
 
 
 class TrainingPullTests(unittest.TestCase):
@@ -3345,9 +3042,14 @@ class TrainingPullTests(unittest.TestCase):
         self.device(generation=1)
         self.notified = []
         globals()["NOTIFIER"] = lambda title, message: self.notified.append(message) or True
+        self.home = os.path.join(self.tmp.name, "home")  # `~`, so no test reaches the real LaunchAgents
+        self.env = dict(os.environ)
+        os.environ["HOME"] = self.home
 
     def tearDown(self):
         globals()["NOTIFIER"] = osascript_notify
+        os.environ.clear()
+        os.environ.update(self.env)
         self.tmp.cleanup()
 
     # phone fixtures
@@ -3618,46 +3320,6 @@ class TrainingPullTests(unittest.TestCase):
                 self.assertEqual(kept[0]["id"], uid(0))
                 self.assertEqual(kept[-1]["id"], uid(499))
 
-    def test_spike_verdict(self):
-        base = {"ok": True, "unattended": True, "xcodeRunning": False, "transport": "localNetwork",
-                "locked": False, "unlockedSinceBoot": True, "bootedAt": None, "device": "iPhone",
-                "deviceID": DEV, "noop": False}
-        good = [dict(base, at=NOW - i * DAY) for i in range(5)]
-        self.assertEqual(spike(good, 5, NOW)["verdict"], "INCOMPLETE")  # no locked or reboot evidence
-        good[1]["locked"] = True
-        good.insert(3, dict(base, at=NOW - 2.5 * DAY, ok=False, unlockedSinceBoot=False))
-        s = spike(good, 5, NOW)
-        self.assertEqual(s["verdict"], "PASS", s["reasons"])
-        self.assertEqual(s["reboots"][0]["via"], "unlockedSinceBoot")
-        wired = [dict(p, transport="wired") if abs(p["at"] - (NOW - 3 * DAY)) < 1 else p for p in good]
-        self.assertEqual(spike(wired, 5, NOW)["verdict"], "FAIL")
-        self.assertEqual(spike(good[:2], 5, NOW)["verdict"], "INCOMPLETE")
-        boots = [dict(base, at=NOW - 1000, bootedAt="a"), dict(base, at=NOW - 10, bootedAt="b")]
-        self.assertEqual(spike(boots, 5, NOW)["reboots"][0]["via"], "bootedAt")
-        buf = io.StringIO()
-        os.makedirs(self.vault.root)
-        with open(self.vault.p("pulls.jsonl"), "w") as f:
-            f.write("".join(json.dumps(p) + "\n" for p in good))
-        self.assertEqual(status(self.vault, 5, NOW, out=buf)["verdict"], "PASS")
-        self.assertIn("Spike: PASS", buf.getvalue())
-
-    def test_spike_needs_real_collections_from_one_phone(self):
-        base = {"ok": True, "unattended": True, "xcodeRunning": False, "transport": "localNetwork",
-                "locked": True, "unlockedSinceBoot": True, "bootedAt": None, "device": "A", "deviceID": DEV,
-                "noop": False}
-        noops = [dict(base, at=NOW - i * DAY, noop=True, deviceID=None) for i in range(5)]
-        noops.insert(3, dict(base, at=NOW - 2.5 * DAY, ok=False, unlockedSinceBoot=False))
-        self.assertEqual(spike(noops, 5, NOW)["verdict"], "FAIL")  # a missing folder collects nothing
-        a = [dict(base, at=NOW - i * DAY) for i in range(5)]
-        b = [dict(base, at=NOW - 2.5 * DAY, ok=False, unlockedSinceBoot=False, device="B", deviceID=None),
-             dict(base, at=NOW - 2.4 * DAY, device="B", deviceID=uid(77))]
-        os.makedirs(self.vault.root)
-        with open(self.vault.p("pulls.jsonl"), "w") as f:
-            f.write("".join(json.dumps(p) + "\n" for p in a + b))
-        result = status(self.vault, 5, NOW, out=io.StringIO())
-        self.assertEqual(result["devices"]["A"]["verdict"], "INCOMPLETE")  # B's reboot isn't A's
-        self.assertNotEqual(result["verdict"], "PASS")
-
     def test_interrupted_ingest_leaves_no_audio_behind(self):
         a = self.dictation(1, NOW - DAY)
         day = self.vault.p("devices", DEV, utc_day(NOW - DAY))
@@ -3687,15 +3349,16 @@ class TrainingPullTests(unittest.TestCase):
         self.assertIn(a, self.receipt()["audioIDs"])
 
     def test_agent_plist_dry_run_and_app_group(self):
-        buf, home = io.StringIO(), os.path.join(self.tmp.name, "home")
-        plan = install_agent(self.vault, "iPhone", "group.x", 3600, dry_run=True, out=buf, home=home)
+        buf = io.StringIO()
+        [plan] = install_agent(self.vault, "iPhone", "group.x", 3600, dry_run=True, out=buf)
+        self.assertEqual(plan["plist_path"], f"{self.home}/Library/LaunchAgents/{LABEL}.plist")
         self.assertEqual(plan["plist"]["ProgramArguments"],
                          ["/usr/bin/python3", "-I", self.vault.p("bin", "training-pull.py"), "pull", "--device",
                           "iPhone", "--app-group", "group.x", "--vault", self.vault.root])
         self.assertEqual(plan["plist"]["StandardOutPath"], self.vault.p("logs", "agent.log"))
         self.assertTrue(plan["plist"]["RunAtLoad"])
         self.assertIn("<key>StartInterval</key>", buf.getvalue())
-        self.assertFalse(os.path.exists(home) or os.path.exists(self.vault.root))
+        self.assertFalse(os.path.exists(self.home) or os.path.exists(self.vault.root))
         repo = os.path.join(self.tmp.name, "repo")
         os.makedirs(os.path.join(repo, "App", "Config"))
         with open(os.path.join(repo, "App", "Config", "Signing.xcconfig"), "w") as f:
@@ -3776,7 +3439,7 @@ class TrainingPullTests(unittest.TestCase):
         # the captures after it from alerting again; once the newest expired, nothing.
         sweep_alerts(self.vault.p(ALERTS), lambda o: NOW - 400)
         swept = [o for _, o, _ in jsonl(read_bytes(self.vault.p(ALERTS)))]
-        self.assertEqual([sorted(o) for o in swept][0], sorted(ALERT_WATERMARK))
+        self.assertEqual([sorted(o) for o in swept][0], sorted(set(ALERT_WATERMARK) - {"t3"}))  # no T3 thread is named
         self.assertEqual(len(swept), 3)
         self.assertEqual(check_alerts(self.vault, now=NOW, dry_run=True), [])
         sweep_alerts(self.vault.p(ALERTS), lambda o: NOW - 250)
@@ -3837,6 +3500,56 @@ class TrainingPullTests(unittest.TestCase):
         sweep(self.vault, now=now + 22 * DAY)
         self.assertFalse(os.path.exists(path))
 
+    def test_listen_auto_waits_out_a_codex_outage(self):
+        now = round(time.time())
+        fell = {"selectedEngine": "Cohere Nano", "actualEngine": "apple-speech", "fallbackReason": "still loading"}
+        for n in (1, 2, 3):
+            self.dictation(n, now - 300 + n, extra=fell)
+        self.pull(now=now)
+        works = []  # clips sent in this run (1 the first) that Codex answers
+
+        def fake(cmd, **kw):
+            if cmd[0] == "/usr/bin/afconvert":
+                shutil.copyfile(cmd[-2], cmd[-1])
+                return subprocess.CompletedProcess(cmd, 0)
+            sent.append(1)
+            if len(sent) not in works:
+                return subprocess.CompletedProcess(cmd, 1, "", "ERROR: not signed in")
+            with open(cmd[cmd.index("-o") + 1], "w") as f:
+                json.dump({"heard": True, "transcript": "fine", "defects": [], "notes": ""}, f)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        for _ in range(4):  # signed out for hours: two clips tried a run, none given up on
+            sent = []
+            rec = listen_auto(self.vault, codex="codex", now=now, run=fake, out=io.StringIO())
+            self.assertEqual((rec["heard"], rec["failed"], rec["skipped"], len(sent)), (0, 2, 0, 2))
+            self.assertIn("isn't answering", rec["note"])
+            self.assertEqual(read_json(self.vault.p(LISTEN_STATE))["tries"], {})
+        works, sent = [1, 3], []  # back: the two it failed on last go last, and one it still refuses costs a try
+        rec = listen_auto(self.vault, codex="codex", now=now, run=fake, out=io.StringIO())
+        self.assertEqual((rec["heard"], rec["failed"], len(sent)), (2, 1, 3))
+        self.assertEqual(list(read_json(self.vault.p(LISTEN_STATE))["tries"].values()), [1])
+
+    def test_calibration_asks_for_a_clip_three_times(self):
+        app, log = os.path.join(self.tmp.name, "Afterword-Mac"), os.path.join(self.tmp.name, "log")
+        with open(app, "w") as f:
+            f.write(f'#!/bin/sh\necho ran >> "{log}"\n')
+        os.chmod(app, 0o755)
+        tag = {"run": "r1", "place": "home", "round": 1, "mode": "airpods", "sentence": 0, "reference": "secret one"}
+        rid = self.dictation(1, NOW - 60, extra={"calibration": tag})
+        self.dictation(2, NOW - 50, extra={"calibration": tag})  # pressed again for the same sentence: not scored
+        self.dictation(3, NOW - 7200, wav=None, extra={"calibration": dict(tag, sentence=1)})  # no audio to ask with
+        os.environ["AFTERWORD_APP"] = app
+        for _ in range(5):
+            self.pull()
+        self.assertEqual(read_bytes(log), b"ran\n" * 3)
+        derived = ensure_dir(self.vault.p("devices", DEV, utc_day(NOW - 60)), "derived")
+        write_json(os.path.join(derived, f"{rid}.asr.json"), {"transcripts": [{"engine": "cohere-2b", "text": "secret one"}]})
+        self.pull()  # the nightly heard it since: scored, without asking again
+        m = calibration_manifest(self.vault, "r1")
+        self.assertEqual((read_bytes(log), m["asked"]), (b"ran\n" * 3, {rid: 3}))
+        self.assertEqual([c["hub2bErrors"] for c in m["clips"]], [None, 0])
+
     def test_alerts_go_to_t3_once_and_wait_while_it_is_down(self):
         sent, up = [], [True]
         globals()["T3_SENDER"] = lambda target, text: up[0] and not sent.append((target["thread"], text))
@@ -3867,6 +3580,13 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(len(sent), 2)
         self.assertIn("were undone or re-dictated", sent[1][1])
         self.assertEqual([o.get("t3") for _, o, _ in jsonl(read_bytes(self.vault.p(ALERTS)))], [True, True])
+        globals()["NOTIFIER"] = lambda title, message: False  # the hub can't post: what T3 took isn't raised again
+        self.dictation(8, NOW - 30, extra={"zeroSeconds": 1.7})
+        self.pull(now=NOW + 60)
+        self.assertEqual(len(sent), 3)
+        sweep_alerts(self.vault.p(ALERTS), lambda o: NOW - 400)
+        self.pull(now=NOW + 60)
+        self.assertEqual(len(sent), 3)
 
     def test_promote_keeps_text_only_under_the_cap(self):
         self.settings(fixtureCap=2)
@@ -3966,20 +3686,19 @@ class TrainingPullTests(unittest.TestCase):
         self.assertIn("no Afterword app", rec["error"])
 
     def test_nightly_agent_plan(self):
-        buf, home = io.StringIO(), os.path.join(self.tmp.name, "home")
-        plan = install_agent(self.vault, "iPhone", "group.x", 3600, dry_run=True, out=buf, home=home,
-                             nightly_at="03:30", app="/Applications/Afterword.app")
-        n = plan["nightly"]["plist"]
+        buf = io.StringIO()
+        _, nightly = install_agent(self.vault, "iPhone", "group.x", 3600, dry_run=True, out=buf, nightly_at="03:30",
+                                   app="/Applications/Afterword.app")
+        n = nightly["plist"]
         self.assertEqual(n["StartCalendarInterval"], {"Hour": 3, "Minute": 30})
         self.assertEqual(n["ProgramArguments"][3:7], ["nightly", "--device", "iPhone", "--app-group"])
         self.assertEqual(n["ProgramArguments"][-1], "/Applications/Afterword.app/Contents/MacOS/Afterword-Mac")
         self.assertIn(NIGHTLY_LABEL, buf.getvalue())
-        self.assertFalse(os.path.exists(home))
-        with self.assertRaises(SystemExit):
-            agent_plan(self.vault, "x", "g", 3600, home, nightly_at="25:00")
-        self.assertIsNone(agent_plan(self.vault, "x", "g", 3600, home)["nightly"])
+        self.assertFalse(os.path.exists(self.home))
+        with self.assertRaises(PullError):
+            nightly_agent(self.vault, "x", "g", "25:00")
         buf = io.StringIO()  # --no-nightly takes down a nightly agent installed earlier
-        install_agent(self.vault, "iPhone", "group.x", 3600, dry_run=True, out=buf, home=home)
+        self.assertEqual(len(install_agent(self.vault, "iPhone", "group.x", 3600, dry_run=True, out=buf)), 1)
         self.assertIn(f"bootout gui/{os.getuid()}/{NIGHTLY_LABEL}", buf.getvalue())
 
     def test_report_command_rechecks_sources_without_a_sweep(self):
@@ -4052,12 +3771,13 @@ class TrainingPullTests(unittest.TestCase):
         pulls = [o for _, o, _ in jsonl(read_bytes(self.vault.p("pulls.jsonl")))]
         self.assertEqual((pulls[-1]["device"], pulls[-1]["transport"]), (f"mac:{DEV}", "ssh"))
         self.assertNotIn("secret", json.dumps(r))
-        buf = io.StringIO()  # a handoff isn't the phone spike
-        status(self.vault, 5, NOW, out=buf)
-        self.assertNotIn("mac:", buf.getvalue())
+        buf = io.StringIO()
+        status(self.vault, out=buf)
         self.assertIn(f"last collected {utc_iso(NOW)}", buf.getvalue())
+        self.assertNotIn("hubURL", r)
+        self.write_http_json("https://hub.tail.ts.net:10000")  # its Mac keeps up with the listener's address
         code, r = self.ask(["handoff"], self.mac_tar())  # again: nothing new
-        self.assertEqual((code, r["reasons"].get("duplicate")), (0, 2))
+        self.assertEqual((code, r["reasons"].get("duplicate"), r["hubURL"]), (0, 2, "https://hub.tail.ts.net:10000"))
 
     def test_handoff_of_real_bsdtar_output(self):
         if not os.access("/usr/bin/tar", os.X_OK):
@@ -4303,16 +4023,13 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(r["hub"], {"name": "Test Hub", "retentionDays": 21, "fixtureCap": 500, "purgeBefore": None,
                                     "fixtures": 1})
         devs = {d["deviceID"]: d for d in r["devices"]}
-        self.assertEqual({k: devs[DEV][k] for k in ("isLocal", "lastCollectedAt", "dictations", "audio",
-                                                     "generation")},
-                         {"isLocal": False, "lastCollectedAt": NOW - 50, "dictations": 2, "audio": 2,
-                          "generation": 1})
-        self.assertEqual((devs[hub]["isLocal"], devs[hub]["lastCollectedAt"], devs[hub]["generation"]), (True, None, None))
+        self.assertEqual({k: devs[DEV][k] for k in ("isLocal", "lastCollectedAt", "dictations", "audio")},
+                         {"isLocal": False, "lastCollectedAt": NOW - 50, "dictations": 2, "audio": 2})
+        self.assertEqual((devs[hub]["isLocal"], devs[hub]["lastCollectedAt"]), (True, None))
         self.assertEqual([(c["id"], c["deviceID"], c["outcome"], c["expected"]) for c in r["cases"]],
                          [(uid(3), hub, "unchanged", "after word rocks"), (a, DEV, "edited", "Afterword rocks")])
         self.assertEqual(r["daily"]["markdown"], "a quote")
         self.assertIsNone(r["weekly"])
-        self.assertEqual([f["id"] for f in r["fixtures"]], [a])
         dumped = json.dumps(r)
         self.assertNotIn(".wav", dumped)
         self.assertNotIn(self.tmp.name, dumped)
@@ -4531,9 +4248,6 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(read_json(self.vault.p("devices", DEV, "collected.json")), r["receipt"])
         pulls = [o for _, o, _ in jsonl(read_bytes(self.vault.p("pulls.jsonl")))]
         self.assertEqual({(p["device"], p["transport"]) for p in pulls}, {(f"tailnet:{DEV}", "https")})
-        buf = io.StringIO()
-        self.assertEqual(status(self.vault, 5, NOW, out=buf)["devices"], {"(none)": spike([], 5, NOW)})
-        self.assertNotIn("tailnet:", buf.getvalue())
         self.assertEqual(os.listdir(self.vault.p(HANDOFF_DIR)), [])
         log = self.http_log.getvalue()
         self.assertEqual(len(log.splitlines()), 4)
@@ -4725,7 +4439,7 @@ class TrainingPullTests(unittest.TestCase):
         self.assertTrue(is_file(outside))
 
     def test_install_listener(self):
-        home, ts, calls = os.path.join(self.tmp.name, "home"), "/fake/tailscale", []
+        home, ts, calls = self.home, "/fake/tailscale", []
         served = {"config": {}}
         # launchd still knows the old listener once after bootout; the first bootstrap hits that race (error 5).
         launchd = {"print": [0], "bootstrap": [5], "answers": [False]}
@@ -4747,9 +4461,11 @@ class TrainingPullTests(unittest.TestCase):
         def answers(port):
             return launchd["answers"].pop(0) if launchd["answers"] else True
 
-        def install(https_port=10000, dry=True, out=None, wait=LISTENER_RESTART_WAIT):
-            return install_listener(self.vault, 8765, https_port, dry_run=dry, out=out or io.StringIO(), home=home,
-                                    run=fake_run, tailscale=ts, now=NOW, probe=answers, sleep=lambda s: None, wait=wait)
+        def install(https_port=10000, dry=True, out=None, wait=AGENT_RESTART_WAIT):
+            return install_listener(self.vault, 8765, https_port, dry_run=dry, out=out or io.StringIO(), run=fake_run,
+                                    tailscale=ts, now=NOW, probe=answers, sleep=lambda s: None, wait=wait)
+        serve_on = [ts, "serve", "--bg", "--https=10000", "http://127.0.0.1:8765"]
+        serve_off = [ts, "serve", "--https=10000", "off"]
         buf = io.StringIO()
         plan = install(out=buf)
         text = buf.getvalue()
@@ -4761,7 +4477,7 @@ class TrainingPullTests(unittest.TestCase):
                                                              "serve-http", "--vault", self.vault.root, "--port", "8765"])
         self.assertEqual((plan["plist"]["RunAtLoad"], plan["plist"]["StandardOutPath"]),
                          (True, self.vault.p("logs", "listener.log")))
-        self.assertEqual(plan["serve"], [ts, "serve", "--bg", "--https=10000", "http://127.0.0.1:8765"])
+        self.assertIn(shlex.join(serve_on), text)
         self.assertEqual(calls, [[ts, "status", "--json"], [ts, "serve", "status", "--json"]])  # only read
         self.assertFalse(os.path.exists(home) or os.path.exists(self.vault.root))
         for port in RESERVED_HTTPS_PORTS:
@@ -4784,13 +4500,22 @@ class TrainingPullTests(unittest.TestCase):
         calls.clear()  # already ours (installed before): installs again; every command is faked
         install(dry=False)
         self.assertEqual(calls[2:], [plan["bootout"], plan["print"], plan["print"], plan["bootstrap"], plan["bootstrap"],
-                                     plan["serve"]])
+                                     serve_on])
         self.assertEqual(read_json(self.vault.p(HUB_DIR, HTTP_FILE)),
                          {"schema": HTTP_SCHEMA, "v": 1, "url": "https://m5-hub.tail1234.ts.net:10000", "port": 8765,
                           "httpsPort": 10000, "updatedAt": NOW})
         self.assertEqual(stat.S_IMODE(os.lstat(self.vault.p(HUB_DIR, HTTP_FILE)).st_mode), 0o600)
         self.assertEqual(plistlib.loads(read_bytes(plan["plist_path"])), plan["plist"])
         self.assertTrue(is_file(self.vault.p("bin", "training-pull.py")))
+        # Updating the tool with install-agent rides out the same race, and restarts the listener on the new code.
+        launchd.update({"print": [0], "bootstrap": [5]})
+        calls.clear()
+        pulls, nightly, listener = install_agent(self.vault, "iPhone", "group.x", 3600, False, io.StringIO(), "03:30",
+                                                 run=fake_run, probe=answers, sleep=lambda s: None)
+        self.assertEqual(calls, [pulls["bootout"], pulls["print"], pulls["print"], pulls["bootstrap"], pulls["bootstrap"],
+                                 nightly["bootout"], nightly["print"], nightly["bootstrap"],
+                                 plan["bootout"], plan["print"], plan["bootstrap"]])
+        self.assertEqual(listener, plan)
         # A listener that never comes up fails loudly: no tailscale serve, no hub/http.json written.
         os.unlink(self.vault.p(HUB_DIR, HTTP_FILE))
         for stuck in ({"bootstrap": [5] * 3}, {"answers": [False] * 3}):
@@ -4798,20 +4523,19 @@ class TrainingPullTests(unittest.TestCase):
             calls.clear()
             with self.assertRaises(PullError):
                 install(dry=False, wait=0)
-            self.assertNotIn(plan["serve"], calls)
+            self.assertNotIn(serve_on, calls)
             launchd.update({"bootstrap": [], "answers": []})
         self.assertFalse(os.path.lexists(self.vault.p(HUB_DIR, HTTP_FILE)))
         calls.clear()
         buf = io.StringIO()
-        uninstall_listener(self.vault, dry_run=True, out=buf, home=home, run=fake_run, tailscale=ts)
+        uninstall_listener(self.vault, dry_run=True, out=buf, run=fake_run, tailscale=ts)
         self.assertEqual(calls, [])
         self.assertIn(f"{ts} serve --https=10000 off", buf.getvalue())
-        uninstall_listener(self.vault, out=io.StringIO(), home=home, run=fake_run, tailscale=ts)
-        self.assertEqual(calls, [plan["serve_off"], plan["bootout"]])
+        uninstall_listener(self.vault, out=io.StringIO(), run=fake_run, tailscale=ts)
+        self.assertEqual(calls, [serve_off, plan["bootout"]])
         self.assertFalse(os.path.lexists(plan["plist_path"]) or os.path.lexists(self.vault.p(HUB_DIR, HTTP_FILE)))
         with self.assertRaises(PullError):
-            uninstall_listener(self.vault, https_port=443, dry_run=True, out=io.StringIO(), home=home, run=fake_run,
-                               tailscale=ts)
+            uninstall_listener(self.vault, https_port=443, dry_run=True, out=io.StringIO(), run=fake_run, tailscale=ts)
         with self.assertRaises(PullError):
             serve_http(self.vault, 0, "0.0.0.0", log=io.StringIO())
 
@@ -4827,34 +4551,39 @@ def self_test():
 
 # ---------------------------------------------------------------------------------------------- CLI
 
-def main(argv=None):
+def interval(text):
+    if not text.isdigit() or int(text) < 60:
+        raise argparse.ArgumentTypeError("must be at least 60 seconds")
+    return int(text)
+
+
+def parse_args(argv):
     ap = argparse.ArgumentParser(prog="training-pull.py", description="Afterword Training Capture on the hub "
                                  "(M5 Hub): collect iPhones by devicectl and over the tailnet, and Macs by SSH "
                                  "handoff, into the vault, analyse, report (docs/TRAINING_CAPTURE.md).")
-    common = argparse.ArgumentParser(add_help=False)
+    common, group, dry = (argparse.ArgumentParser(add_help=False) for _ in range(3))
     common.add_argument("--vault", help=f"vault folder (default: $AFTERWORD_TRAINING_VAULT or {DEFAULT_VAULT})")
+    group.add_argument("--app-group", help="App Group (default: $AFTERWORD_APP_GROUP, then the repo's xcconfigs)")
+    dry.add_argument("--dry-run", action="store_true", help="print what it would do; change nothing")
     sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
     sub.required = True
-    p = sub.add_parser("pull", parents=[common], help="copy the phone's Training folder into the vault")
+    p = sub.add_parser("pull", parents=[common, group], help="copy the phone's Training folder into the vault")
     p.add_argument("--device", required=True, help="devicectl identifier, UDID or name")
-    p.add_argument("--app-group", help="App Group (default: $AFTERWORD_APP_GROUP, then the repo's xcconfigs)")
     p.add_argument("--transfer-timeout", type=int, default=600, help="devicectl copy timeout in seconds")
     sub.add_parser("sweep", parents=[common], help="delete everything past retention now (and leftover copies)")
-    s = sub.add_parser("status", parents=[common], help="show phone pulls, spike verdict, devices and vault size")
-    s.add_argument("--days", type=int, default=5, help="spike window in UTC days (default 5)")
-    n = sub.add_parser("nightly", parents=[common], help="pull, then re-transcribe, attribute and write the reports")
+    sub.add_parser("status", parents=[common], help="list the devices, their size and when each was last collected")
+    n = sub.add_parser("nightly", parents=[common, group],
+                       help="pull, then re-transcribe, attribute and write the reports")
     n.add_argument("--device", action="append", default=[], help="pull this phone first (repeatable)")
-    n.add_argument("--app-group", help="App Group (default: $AFTERWORD_APP_GROUP, then the repo's xcconfigs)")
     n.add_argument("--app", help=f"Afterword personal build (.app or its binary; default $AFTERWORD_APP or {DEFAULT_APP})")
     w = n.add_mutually_exclusive_group()
     w.add_argument("--weekly", dest="weekly", action="store_true", default=None, help="also write the weekly report")
     w.add_argument("--no-weekly", dest="weekly", action="store_false", help="no weekly report (default: Sundays)")
     n.add_argument("--no-retranscribe", action="store_true", help="analyse with the transcripts already made")
     n.add_argument("--max-clips", type=int, help="most clips to re-transcribe this run (newest first)")
-    ck = sub.add_parser("check", parents=[common],
+    ck = sub.add_parser("check", parents=[common, dry],
                         help="raise clip-health alerts now (also runs after every pull and handoff)")
     ck.add_argument("--now", type=float, help="as if at this Unix time (replay a past day)")
-    ck.add_argument("--dry-run", action="store_true", help="print the alerts; notify and record nothing")
     at3 = sub.add_parser("alerts-to-t3", parents=[common],
                          help="also send clip-health alerts to a T3 Code thread (and the last day's now), or stop")
     at3.add_argument("--thread", help="T3 Code thread id to message")
@@ -4865,21 +4594,18 @@ def main(argv=None):
     ls.add_argument("--days", type=float, default=2.0, help="clips captured in the last N days (default 2)")
     ls.add_argument("--record", metavar="ID", help="keep what a listener heard in this clip (JSON on stdin)")
     ls.add_argument("--listener", help="who listened (a model name), with --record")
-    la = sub.add_parser("listen-auto", parents=[common],
+    la = sub.add_parser("listen-auto", parents=[common, dry],
                         help="send flagged clips nobody has heard yet to an audio-capable model and keep what it "
                              "heard (the listen agent's command)")
     la.add_argument("--days", type=float, default=LISTEN_DAYS, help=f"clips captured in the last N days (default "
                     f"{LISTEN_DAYS:g})")
     la.add_argument("--max", type=int, default=LISTEN_MAX, help=f"most clips this run (default {LISTEN_MAX})")
     la.add_argument("--codex", help="Codex CLI (default: on PATH, else ~/.local/bin/codex)")
-    la.add_argument("--dry-run", action="store_true", help="print what would be sent; send and keep nothing")
-    ila = sub.add_parser("install-listen-agent", parents=[common],
+    ila = sub.add_parser("install-listen-agent", parents=[common, dry],
                          help="listen to flagged clips by themselves: run listen-auto hourly (LaunchAgent)")
-    ila.add_argument("--interval", type=int, default=3600, help="seconds between runs (default 3600)")
+    ila.add_argument("--interval", type=interval, default=3600, help="seconds between runs (default 3600)")
     ila.add_argument("--codex", help="Codex CLI (default: on PATH, else ~/.local/bin/codex)")
-    ila.add_argument("--dry-run", action="store_true", help="print the plist and commands; change nothing")
-    ula = sub.add_parser("uninstall-listen-agent", help="stop listening by itself (keeps what was heard)")
-    ula.add_argument("--dry-run", action="store_true", help="print the commands; change nothing")
+    sub.add_parser("uninstall-listen-agent", parents=[dry], help="stop listening by itself (keeps what was heard)")
     cal = sub.add_parser("calibration", parents=[common],
                          help="score Mic Calibration runs against their sentences (hub Cohere 2B re-score included)")
     cal.add_argument("--app", help=f"the Afterword Mac app for the 2B re-score (default: $AFTERWORD_APP or {DEFAULT_APP})")
@@ -4895,51 +4621,49 @@ def main(argv=None):
     pr.add_argument("--note", help="a note kept with the test case")
     f = sub.add_parser("fixtures", parents=[common], help="list the approved test cases, or remove one")
     f.add_argument("--remove", metavar="ID", help="remove this test case")
-    i = sub.add_parser("install-agent", parents=[common], help="install the hourly pull and nightly analysis LaunchAgents")
+    i = sub.add_parser("install-agent", parents=[common, group, dry],
+                       help="install or update the hourly pull and nightly analysis LaunchAgents (and restart an "
+                            "installed listener on this version)")
     i.add_argument("--device", required=True, help="devicectl identifier, UDID or name")
-    i.add_argument("--interval", type=int, default=3600, help="seconds between pulls (default 3600)")
-    i.add_argument("--app-group", help="App Group (default: $AFTERWORD_APP_GROUP, then the repo's xcconfigs)")
+    i.add_argument("--interval", type=interval, default=3600, help="seconds between pulls (default 3600)")
     i.add_argument("--nightly-at", default="03:30", help="local time of the nightly pull + analysis (default 03:30)")
     i.add_argument("--no-nightly", action="store_true", help="install only the hourly pull")
     i.add_argument("--app", help=f"Afterword personal build for the nightly (default {DEFAULT_APP})")
-    i.add_argument("--dry-run", action="store_true", help="print the plists and commands; change nothing")
-    u = sub.add_parser("uninstall-agent", help="remove both LaunchAgents (keeps the vault)")
-    u.add_argument("--dry-run", action="store_true", help="print the commands; change nothing")
-    a = sub.add_parser("authorize-mac", parents=[common],
+    sub.add_parser("uninstall-agent", parents=[dry], help="remove both LaunchAgents (keeps the vault)")
+    a = sub.add_parser("authorize-mac", parents=[common, dry],
                        help="let a Mac hand off over SSH: install its training key (stdin) as a restricted key")
     a.add_argument("--authorized-keys", help="authorized_keys file (default ~/.ssh/authorized_keys)")
-    a.add_argument("--dry-run", action="store_true", help="print the authorized_keys line; change nothing")
     sv = sub.add_parser("serve", parents=[common],
                         help="answer one request from a Mac's restricted key ($SSH_ORIGINAL_COMMAND; the forced command)")
     sv.add_argument("--device", help="the Mac this key belongs to (its handoffs must carry this device id)")
-    il = sub.add_parser("install-listener", parents=[common],
+    il = sub.add_parser("install-listener", parents=[common, dry],
                         help="let iPhones hand off over the tailnet: a loopback listener (LaunchAgent) behind "
                              "`tailscale serve`")
     il.add_argument("--port", type=int, default=DEFAULT_LISTEN_PORT,
                     help=f"loopback port of the listener (default {DEFAULT_LISTEN_PORT})")
     il.add_argument("--https-port", type=int, default=DEFAULT_HTTPS_PORT,
                     help=f"tailnet HTTPS port (default {DEFAULT_HTTPS_PORT}; not 443 or 8443)")
-    il.add_argument("--dry-run", action="store_true", help="print the plist, http.json and commands; change nothing")
-    ul = sub.add_parser("uninstall-listener", parents=[common],
+    ul = sub.add_parser("uninstall-listener", parents=[common, dry],
                         help="stop the tailnet listener and its `tailscale serve` (keeps the vault and pairings)")
     ul.add_argument("--https-port", type=int, help=f"(default: the installed one, else {DEFAULT_HTTPS_PORT})")
-    ul.add_argument("--dry-run", action="store_true", help="print the commands; change nothing")
     sh = sub.add_parser("serve-http", parents=[common], help="run the tailnet listener (the LaunchAgent's command)")
     sh.add_argument("--port", type=int, help=f"(default: hub/http.json's, else {DEFAULT_LISTEN_PORT})")
     sh.add_argument("--bind", default="127.0.0.1", help="loopback address to listen on (default 127.0.0.1)")
     sub.add_parser("self-test", help="run the offline unit tests")
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
-    if args.cmd == "self-test":
+
+def run_command(args):
+    """Runs one command and returns its exit code (None is 0)."""
+    cmd = args.cmd
+    if cmd == "self-test":
         return self_test()
-    if args.cmd == "uninstall-agent":
-        uninstall_agent(args.dry_run)
-        return 0
-    if args.cmd == "uninstall-listen-agent":
-        uninstall_listen_agent(args.dry_run)
-        return 0
+    if cmd == "uninstall-agent":
+        return uninstall_agents([LABEL, NIGHTLY_LABEL], args.dry_run)
+    if cmd == "uninstall-listen-agent":
+        return uninstall_agents([LISTEN_LABEL], args.dry_run)
     vault = Vault(args.vault or os.environ.get("AFTERWORD_TRAINING_VAULT") or DEFAULT_VAULT)
-    if args.cmd == "serve":
+    if cmd == "serve":
         if args.device is not None and not is_uuid(args.device):
             sys.stdout.buffer.write(dump_line({"ok": False, "error": "--device is not a device id"}))
             return 1
@@ -4948,101 +4672,78 @@ def main(argv=None):
         except ValueError:
             request = None
         return serve(vault, request, sys.stdin.buffer, sys.stdout.buffer, device=args.device)
-    if args.cmd == "authorize-mac":
+    if cmd == "authorize-mac":
         return authorize_mac(vault, sys.stdin.read(65536), args.authorized_keys, args.dry_run)
-    try:
-        if args.cmd == "serve-http":
-            return serve_http(vault, args.port, args.bind)
-        if args.cmd == "install-listener":
-            install_listener(vault, args.port, args.https_port, args.dry_run)
-            return 0
-        if args.cmd == "uninstall-listener":
-            uninstall_listener(vault, args.https_port, args.dry_run)
-            return 0
-        if args.cmd == "install-listen-agent":
-            if args.interval < 60:
-                raise SystemExit("--interval must be at least 60 seconds")
-            install_listen_agent(vault, args.interval, args.codex, args.dry_run)
-            return 0
-    except PullError as e:
-        raise SystemExit(str(e))
-    if args.cmd == "nightly":
+    if cmd == "serve-http":
+        return serve_http(vault, args.port, args.bind)
+    if cmd == "install-listener":
+        install_listener(vault, args.port, args.https_port, args.dry_run)
+    elif cmd == "uninstall-listener":
+        uninstall_listener(vault, args.https_port, args.dry_run)
+    elif cmd == "install-listen-agent":
+        install_listen_agent(vault, args.interval, args.codex, args.dry_run)
+    elif cmd == "install-agent":
+        install_agent(vault, args.device, resolve_app_group(args.app_group), args.interval, args.dry_run,
+                      nightly_at=None if args.no_nightly else args.nightly_at, app=args.app)
+    elif cmd == "pull":
+        dev = Devicectl(args.device, resolve_app_group(args.app_group), args.transfer_timeout)
+        rec = pull(vault, dev, args.device)
+        print(json.dumps(rec, sort_keys=True), flush=True)
+        return 0 if rec["ok"] else 1
+    elif cmd == "nightly":
         group = resolve_app_group(args.app_group) if args.device else None
         rec = nightly(vault, args.device, group, app=args.app, weekly=args.weekly,
                       retranscribe=not args.no_retranscribe, max_clips=args.max_clips)
         print(json.dumps(rec, sort_keys=True), flush=True)
         return 0 if rec["ok"] and all(p["ok"] for p in rec["pulls"]) else 1
-    if args.cmd == "check":
+    elif cmd == "sweep":
+        sweep(vault)
+    elif cmd == "status":
+        status(vault)
+    elif cmd == "check":
         for alert in check_alerts(vault, now=args.now, dry_run=args.dry_run):
             print(json.dumps(alert, sort_keys=True), flush=True)
-        return 0
-    if args.cmd == "listen":
-        if args.record:
-            try:
-                print(listen_record(vault, args.record, args.listener, sys.stdin.read(1 << 20)))
-            except PullError as e:
-                raise SystemExit(str(e))
-            return 0
+    elif cmd == "alerts-to-t3":
+        alerts_to_t3(vault, args.thread, args.t3, args.off)
+    elif cmd == "listen" and args.record:
+        print(listen_record(vault, args.record, args.listener, sys.stdin.read(1 << 20)))
+    elif cmd == "listen":
         for clip in listen_queue(vault, args.days):
             print(json.dumps(clip, sort_keys=True), flush=True)
-        return 0
-    if args.cmd == "alerts-to-t3":
-        try:
-            alerts_to_t3(vault, args.thread, args.t3, args.off)
-        except PullError as e:
-            raise SystemExit(str(e))
-        return 0
-    if args.cmd == "listen-auto":
+    elif cmd == "listen-auto":
         rec = listen_auto(vault, args.codex, max(0.0, args.days), max(0, args.max), args.dry_run)
         return 1 if rec["failed"] and not rec["heard"] else 0
-    if args.cmd == "calibration":
+    elif cmd == "calibration":
         calibration(vault, app=args.app, retranscribe=not args.no_retranscribe)
-        return 0
-    if args.cmd == "report":
+    elif cmd == "report":
         path = latest_report(vault, "weekly" if args.weekly else "daily")
         if not path:
             print("No report yet: run `training-pull.py nightly`.")
             return 1
         print(f"# {path}\n")
         print(read_bytes(path).decode("utf-8", "replace"))
-        return 0
-    if args.cmd == "cases":
+    elif cmd == "cases":
         cases(vault, args.days, args.all)
-        return 0
-    if args.cmd == "promote":
-        try:
-            fixture = promote(vault, args.id, args.expected, args.note)
-        except PullError as e:
-            raise SystemExit(str(e))
+    elif cmd == "promote":
+        fixture = promote(vault, args.id, args.expected, args.note)
         print(f"Approved {fixture['id']}: “{fixture['producedText']}” → “{fixture['expectedText']}” (text only)")
-        return 0
-    if args.cmd == "fixtures":
-        if args.remove:
-            removed = remove_fixture(vault, args.remove)
-            print(f"Removed {removed} test case(s).")
-            return 0 if removed else 1
+    elif cmd == "fixtures" and args.remove:
+        removed = remove_fixture(vault, args.remove)
+        print(f"Removed {removed} test case(s).")
+        return 0 if removed else 1
+    elif cmd == "fixtures":
         items = load_fixtures(vault)
         for fx in items:
             print(f"{fx['id']}  {fx.get('source', '?')}  “{fx.get('producedText') or fx.get('rawText', '')}” → "
                   f"“{fx.get('expectedText', '')}”" + (f"  ({fx['note']})" if fx.get("note") else ""))
         print(f"{len(items)} approved test case(s); cap {vault.settings()[1]}.")
-        return 0
-    if args.cmd == "pull":
-        dev = Devicectl(args.device, resolve_app_group(args.app_group), args.transfer_timeout)
-        rec = pull(vault, dev, args.device)
-        print(json.dumps(rec, sort_keys=True), flush=True)
-        return 0 if rec["ok"] else 1
-    if args.cmd == "sweep":
-        sweep(vault)
-        return 0
-    if args.cmd == "status":
-        status(vault, max(1, args.days))
-        return 0
-    if args.interval < 60:
-        raise SystemExit("--interval must be at least 60 seconds")
-    install_agent(vault, args.device, resolve_app_group(args.app_group), args.interval, args.dry_run,
-                  nightly_at=None if args.no_nightly else args.nightly_at, app=args.app)
-    return 0
+
+
+def main(argv=None):
+    try:
+        return run_command(parse_args(argv)) or 0
+    except PullError as e:
+        raise SystemExit(str(e))
 
 
 if __name__ == "__main__":

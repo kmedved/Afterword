@@ -1,6 +1,7 @@
 #if !AFTERWORD_DISTRIBUTION
 import Compression
 import Foundation
+import os
 
 /// `hub.json` in a phone's Training folder: where to send it over the tailnet (DEC-44). The hub
 /// writes it during a home `devicectl` pull, bound to this device's id; the token is this
@@ -12,15 +13,7 @@ public struct TrainingHubEndpoint: Codable, Equatable, Sendable {
     public var token: String
     public var deviceID: String
     public var hubName: String?
-    public var updatedAt: Double
-
-    public init(url: String, token: String, deviceID: String, hubName: String? = nil, updatedAt: Double = Date().timeIntervalSince1970) {
-        self.url = url
-        self.token = token
-        self.deviceID = deviceID
-        self.hubName = hubName
-        self.updatedAt = updatedAt
-    }
+    public var updatedAt: Double = Date().timeIntervalSince1970
 
     /// HTTPS with a token (plain HTTP only to this machine, for the local check).
     var isUsable: Bool {
@@ -38,6 +31,7 @@ public struct TrainingHubUploadStatus: Codable, Equatable, Sendable {
     public var lastSuccessAt: Double?
     /// When the last snapshot the hub accepted was taken (this device's clock).
     public var lastSnapshotAt: Double?
+    /// When diagnostics were last sent off (whether or not they arrived).
     public var lastDiagnosticsAt: Double?
     public var lastError: String?
     public var lastBytes: Int?
@@ -149,10 +143,10 @@ enum TrainingArchive {
 public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     public static let appSessionID = "com.kmedved.afterword.training-upload.app"
     public static let keyboardSessionID = "com.kmedved.afterword.training-upload.keyboard"
-    /// An upload started this recently is still under way: another isn't started unless forced.
-    public static let inFlightSeconds: Double = 10 * 60
+    /// A handoff another process packed this recently is taken to be under way still.
+    static let inFlightSeconds: Double = 10 * 60
     /// Diagnostics go at most this often unless forced.
-    public static let diagnosticsInterval: Double = 15 * 60
+    static let diagnosticsInterval: Double = 15 * 60
     /// Days changed within this much before the last accepted snapshot go again.
     static let snapshotSlack: Double = 120
 
@@ -160,7 +154,7 @@ public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unche
         case started
         /// No `hub.json` for this device yet (the next home pull writes it).
         case notPaired
-        /// Another upload is under way, or diagnostics went recently.
+        /// An earlier upload isn't answered yet, or diagnostics went recently.
         case busy
         case nothingToSend
         case failed(String)
@@ -246,7 +240,7 @@ public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unche
     @discardableResult
     public func sendStore(full: Bool = false, force: Bool = false) -> Outcome {
         guard let endpoint = store.hubEndpoint(), let folder = store.uploadFolder() else { return .notPaired }
-        if !force, isBusy(folder) { return .busy }
+        if !force, recentHandoff(in: folder) || isWaiting(.handoff) { return .busy }
         store.sweep()
         let status = store.uploadStatus()
         let since = full || status.hubURL != endpoint.url ? nil : status.lastSnapshotAt.map { $0 - Self.snapshotSlack }
@@ -255,37 +249,39 @@ public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unche
         defer { try? FileManager.default.removeItem(at: staging) }
         let snapshotAt = Date().timeIntervalSince1970
         guard store.exportSnapshot(to: staging, changedSince: since) else { return .failed("Couldn't copy what's kept.") }
-        let archive = folder.appendingPathComponent("handoff-\(id).deflate")
-        do {
-            let bytes = try TrainingArchive.write(TrainingArchive.entries(in: staging), to: archive)
-            return start(TaskInfo(kind: .handoff, file: archive.lastPathComponent, snapshotAt: snapshotAt, hubURL: endpoint.url, bytes: bytes), endpoint: endpoint, folder: folder)
-        } catch {
-            try? FileManager.default.removeItem(at: archive)
-            return .failed("Couldn't pack what's kept.")
-        }
+        return upload(.handoff, TrainingArchive.entries(in: staging), snapshotAt: snapshotAt, to: endpoint, folder: folder)
     }
 
     /// Sends the latest diagnostics logs (each by its file name) for the hub to keep 7 days.
     @discardableResult
     public func sendDiagnostics(_ files: [URL], force: Bool = false) -> Outcome {
         guard let endpoint = store.hubEndpoint(), let folder = store.uploadFolder() else { return .notPaired }
-        if !force, let last = store.uploadStatus().lastDiagnosticsAt, Date().timeIntervalSince1970 - last < Self.diagnosticsInterval {
-            return .busy
-        }
+        let now = Date().timeIntervalSince1970
+        if !force, now - (store.uploadStatus().lastDiagnosticsAt ?? 0) < Self.diagnosticsInterval || isWaiting(.diagnostics) { return .busy }
         let entries = files.filter { (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.type] as? FileAttributeType == .typeRegular }
             .map { TrainingArchive.Entry(name: $0.lastPathComponent, url: $0, isDirectory: false) }
         guard !entries.isEmpty else { return .nothingToSend }
-        let archive = folder.appendingPathComponent("diagnostics-\(UUID().uuidString).deflate")
-        do {
-            let bytes = try TrainingArchive.write(entries, to: archive)
-            return start(TaskInfo(kind: .diagnostics, file: archive.lastPathComponent, snapshotAt: Date().timeIntervalSince1970, hubURL: endpoint.url, bytes: bytes), endpoint: endpoint, folder: folder)
-        } catch {
-            try? FileManager.default.removeItem(at: archive)
-            return .failed("Couldn't pack the diagnostics.")
-        }
+        return upload(.diagnostics, entries, snapshotAt: now, to: endpoint, folder: folder)
     }
 
-    private func isBusy(_ folder: URL) -> Bool {
+    /// Whether an upload of `kind` from this session isn't answered yet: while the hub can't be
+    /// reached, one waits for hours, and another would only repeat what it carries.
+    private func isWaiting(_ kind: Kind) -> Bool {
+        let tasks = OSAllocatedUnfairLock<[TaskInfo]>(initialState: []), listed = DispatchSemaphore(value: 0)
+        session.getAllTasks { all in
+            let infos = all.compactMap(Self.info)
+            tasks.withLock { $0 = infos }
+            listed.signal()
+        }
+        _ = listed.wait(timeout: .now() + 5)
+        return tasks.withLock { $0.contains { $0.kind == kind } }
+    }
+
+    private static func info(of task: URLSessionTask) -> TaskInfo? {
+        task.taskDescription.flatMap { try? JSONDecoder().decode(TaskInfo.self, from: Data($0.utf8)) }
+    }
+
+    private func recentHandoff(in folder: URL) -> Bool {
         let fileManager = FileManager.default
         let cutoff = Date().timeIntervalSince1970 - Self.inFlightSeconds
         return ((try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? []).contains { name in
@@ -295,19 +291,28 @@ public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unche
         }
     }
 
-    private func start(_ info: TaskInfo, endpoint: TrainingHubEndpoint, folder: URL) -> Outcome {
-        guard let base = URL(string: endpoint.url), let description = try? JSONEncoder().encode(info) else {
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(info.file))
-            return .failed("The hub's address isn't usable.")
+    /// Packs `entries` and hands the archive to the session.
+    private func upload(_ kind: Kind, _ entries: [TrainingArchive.Entry], snapshotAt: Double, to endpoint: TrainingHubEndpoint, folder: URL) -> Outcome {
+        let archive = folder.appendingPathComponent("\(kind.rawValue)-\(UUID().uuidString).deflate")
+        guard let base = URL(string: endpoint.url),
+              let bytes = try? TrainingArchive.write(entries, to: archive),
+              let description = try? JSONEncoder().encode(
+                  TaskInfo(kind: kind, file: archive.lastPathComponent, snapshotAt: snapshotAt, hubURL: endpoint.url, bytes: bytes)
+              ) else {
+            try? FileManager.default.removeItem(at: archive)
+            return .failed(kind == .handoff ? "Couldn't pack what's kept." : "Couldn't pack the diagnostics.")
         }
-        var request = URLRequest(url: base.appendingPathComponent("v1").appendingPathComponent(info.kind.rawValue))
+        var request = URLRequest(url: base.appendingPathComponent("v1").appendingPathComponent(kind.rawValue))
         request.httpMethod = "POST"
         request.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue("deflate", forHTTPHeaderField: "X-Afterword-Encoding")
-        let task = session.uploadTask(with: request, fromFile: folder.appendingPathComponent(info.file))
+        let task = session.uploadTask(with: request, fromFile: archive)
         task.taskDescription = String(decoding: description, as: UTF8.self)
-        store.updateUploadStatus { $0.lastAttemptAt = Date().timeIntervalSince1970 }
+        store.updateUploadStatus {
+            $0.lastAttemptAt = Date().timeIntervalSince1970
+            if kind == .diagnostics { $0.lastDiagnosticsAt = $0.lastAttemptAt }
+        }
         task.resume()
         return .started
     }
@@ -324,7 +329,7 @@ public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unche
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let body = lock.withLock { bodies.removeValue(forKey: task.taskIdentifier) } ?? Data()
-        guard let info = task.taskDescription.flatMap({ try? JSONDecoder().decode(TaskInfo.self, from: Data($0.utf8)) }) else { return }
+        guard let info = Self.info(of: task) else { return }
         if !info.file.contains("/"), let folder = store.uploadFolder() {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(info.file))
         }
@@ -364,22 +369,18 @@ public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unche
             if code == 401 { return failed("The hub didn't recognize this iPhone; it pairs again at the next home pull.") }
             return failed("The hub refused it (\(code.map(String.init) ?? "no answer"))\(reply?.error.map { ": \($0)" } ?? "").")
         }
-        switch info.kind {
-        case .diagnostics:
-            store.updateUploadStatus { $0.lastDiagnosticsAt = now }
-        case .handoff:
-            guard let receipt = reply?.receipt, store.saveReceipt(receipt) else {
-                return failed("The hub's receipt didn't match this iPhone.")
-            }
-            let swept = store.sweep()
-            store.updateUploadStatus {
-                $0.hubURL = info.hubURL
-                $0.lastSuccessAt = now
-                $0.lastSnapshotAt = max($0.lastSnapshotAt ?? -.infinity, info.snapshotAt)
-                $0.lastBytes = info.bytes
-                $0.lastCollectedAudio = swept.collectedAudio
-                $0.lastError = nil
-            }
+        guard info.kind == .handoff else { return }
+        guard let receipt = reply?.receipt, store.saveReceipt(receipt) else {
+            return failed("The hub's receipt didn't match this iPhone.")
+        }
+        let swept = store.sweep()
+        store.updateUploadStatus {
+            $0.hubURL = info.hubURL
+            $0.lastSuccessAt = now
+            $0.lastSnapshotAt = max($0.lastSnapshotAt ?? -.infinity, info.snapshotAt)
+            $0.lastBytes = info.bytes
+            $0.lastCollectedAudio = swept.collectedAudio
+            $0.lastError = nil
         }
     }
 }

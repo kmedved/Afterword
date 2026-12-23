@@ -511,6 +511,7 @@ struct DictationOutcomeTrackerTests {
         tracker.freeze()  // the next dictation (its tray tapped: not kept) goes in
         tracker.noteKeyboardEdit(before: "Hello secret", after: "", selected: nil, document: document)
         tracker.observe(before: "Hello secret", after: "", selected: nil, document: document)
+        tracker.noteUndo()  // takes back the one not kept
         tracker.finish(trigger: "hide")
         #expect(reported().map(\.outcome) == [.edited])
         #expect(reported()[0].finalText == "Hello")

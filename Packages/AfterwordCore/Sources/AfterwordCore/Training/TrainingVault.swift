@@ -36,7 +36,7 @@ public struct TrainingVaultSettings: Codable, Equatable, Sendable {
 
 /// An approved text-only test case: what was heard and what it should have become. No audio.
 public struct TrainingFixture: Codable, Equatable, Identifiable, Sendable {
-    public var id: String
+    public var id: String = UUID().uuidString
     public var approvedAt: Double
     public var source: String
     public var style: String?
@@ -45,42 +45,12 @@ public struct TrainingFixture: Codable, Equatable, Identifiable, Sendable {
     public var producedText: String?
     public var expectedText: String
     public var note: String?
-
-    public init(
-        id: String = UUID().uuidString,
-        approvedAt: Double,
-        source: String,
-        style: String? = nil,
-        rawText: String,
-        producedText: String? = nil,
-        expectedText: String,
-        note: String? = nil
-    ) {
-        self.id = id
-        self.approvedAt = approvedAt
-        self.source = source
-        self.style = style
-        self.rawText = rawText
-        self.producedText = producedText
-        self.expectedText = expectedText
-        self.note = note
-    }
-}
-
-/// One line of `pulls.jsonl`, written by `scripts/training-pull.py`.
-public struct TrainingPullRecord: Decodable, Equatable, Sendable {
-    public var at: Double
-    public var ok: Bool
-    public var deviceID: String?
-    public var device: String?
-    public var error: String?
 }
 
 /// The Mac's vault (`~/Library/Application Support/Afterword/TrainingVault/`): every device's
 /// pulled capture, this Mac's own push-to-talk capture, and the approved test cases.
 public final class TrainingVault: @unchecked Sendable {
     public static let settingsFileName = "settings.json"
-    public static let pullsFileName = "pulls.jsonl"
     public static let devicesFolderName = "devices"
     public static let fixturesFolderName = "fixtures"
     public static let fixturesFileName = "fixtures.json"
@@ -110,7 +80,6 @@ public final class TrainingVault: @unchecked Sendable {
         public var deviceID: String
         public var device: TrainingDeviceInfo?
         public var summary: TrainingStore.Summary
-        public var lastPull: TrainingPullRecord?
         public var isLocal: Bool
     }
 
@@ -233,31 +202,18 @@ public final class TrainingVault: @unchecked Sendable {
         Array(fixtures.sorted { $0.approvedAt > $1.approvedAt }.prefix(max(0, cap)))
     }
 
-    // MARK: Devices & Pulls
+    // MARK: Devices
 
     public func deviceIDs() -> [String] {
         let names = (try? fileManager.contentsOfDirectory(atPath: devicesRoot.path)) ?? []
         return names.filter { TrainingCapture.isValidID($0) }.sorted()
     }
 
-    public func pulls() -> [TrainingPullRecord] {
-        guard let data = try? Data(contentsOf: root.appendingPathComponent(Self.pullsFileName)) else { return [] }
-        let decoder = JSONDecoder()
-        return data.split(separator: 0x0A).compactMap { try? decoder.decode(TrainingPullRecord.self, from: Data($0)) }
-    }
-
     public func deviceSummaries(now: Date = Date()) -> [DeviceSummary] {
-        let pulls = pulls()
         let localID = settings().localDeviceID
         return deviceIDs().map { id in
             let store = store(deviceID: id)
-            return DeviceSummary(
-                deviceID: id,
-                device: store.device(),
-                summary: store.summary(now: now),
-                lastPull: pulls.last { $0.deviceID == id && $0.ok },
-                isLocal: id == localID
-            )
+            return DeviceSummary(deviceID: id, device: store.device(), summary: store.summary(now: now), isLocal: id == localID)
         }
     }
 
@@ -289,11 +245,10 @@ public final class TrainingVault: @unchecked Sendable {
         // No pull runs while the vault's lock is held, so its scratch copy is a leftover; a
         // handoff receives into `.handoff` without the lock, so only stale ones go.
         removeContents(of: root.appendingPathComponent(Self.stagingFolderName, isDirectory: true)) { _ in true }
-        removeContents(of: root.appendingPathComponent(Self.replayFolderName, isDirectory: true)) { modified in
-            modified.map { now.timeIntervalSince($0) > Self.staleHandoffSeconds } ?? true
-        }
-        removeContents(of: root.appendingPathComponent(Self.handoffFolderName, isDirectory: true)) { modified in
-            modified.map { now.timeIntervalSince($0) > Self.staleHandoffSeconds } ?? true
+        for folder in [Self.replayFolderName, Self.handoffFolderName] {
+            removeContents(of: root.appendingPathComponent(folder, isDirectory: true)) { modified in
+                modified.map { now.timeIntervalSince($0) > Self.staleHandoffSeconds } ?? true
+            }
         }
         sweepReports(now: now, settings: settings)
         withFixturesLock {
@@ -331,7 +286,7 @@ public final class TrainingVault: @unchecked Sendable {
             }
             // `alerts.jsonl`: the hub's clip-health alerts (capture times, counts; DEC-51). Under its
             // lock, so an alert check under way can't append to it after it's gone.
-            withFileLock(Self.alertsLockFileName) {
+            TrainingStore.withFileLock(root.appendingPathComponent(Self.alertsLockFileName)) {
                 try? fileManager.removeItem(at: root.appendingPathComponent("alerts.jsonl"))
             }
         }
@@ -348,22 +303,7 @@ public final class TrainingVault: @unchecked Sendable {
     /// whole pull. Without a vault yet, runs it unlocked.
     func withVaultLock<T>(_ body: () -> T) -> T {
         guard fileManager.fileExists(atPath: root.path) else { return body() }
-        let descriptor = open(root.appendingPathComponent(Self.lockFileName).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-        guard descriptor >= 0 else { return body() }
-        defer { close(descriptor) }
-        while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
-        defer { _ = flock(descriptor, LOCK_UN) }
-        return body()
-    }
-
-    /// Runs `body` holding the `flock` on the vault file `name` (unlocked if it can't be opened).
-    private func withFileLock<T>(_ name: String, _ body: () -> T) -> T {
-        let descriptor = open(root.appendingPathComponent(name).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-        guard descriptor >= 0 else { return body() }
-        defer { close(descriptor) }
-        while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
-        defer { _ = flock(descriptor, LOCK_UN) }
-        return body()
+        return TrainingStore.withFileLock(root.appendingPathComponent(Self.lockFileName), body)
     }
 
     /// `withVaultLock`, or nil without running `body` when another process (a pull) holds it.
@@ -385,12 +325,7 @@ public final class TrainingVault: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         ensureRoot()
-        let descriptor = open(root.appendingPathComponent(Self.fixturesLockFileName).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-        guard descriptor >= 0 else { return body() }
-        defer { close(descriptor) }
-        while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
-        defer { _ = flock(descriptor, LOCK_UN) }
-        return body()
+        return TrainingStore.withFileLock(root.appendingPathComponent(Self.fixturesLockFileName), body)
     }
 
     /// Removes the entries of `folder` (never following a symlink, the folder's own included)

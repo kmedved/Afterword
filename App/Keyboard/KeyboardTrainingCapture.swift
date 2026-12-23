@@ -88,7 +88,7 @@ final class KeyboardTrainingCapture {
         KeyboardTrainingHooks.keyboardWillHide()
         flushTyping()
         guard device != nil else { return }
-        let last = store.uploadStatus().lastSuccessAt ?? 0
+        let last = store.uploadStatus().lastAttemptAt ?? 0
         if keptSinceUpload || Date().timeIntervalSince1970 - last >= Self.typingUploadInterval {
             sendToHub()
         }

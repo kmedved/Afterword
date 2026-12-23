@@ -20,15 +20,9 @@ enum AfterwordMCPTools {
 
     private static let dateFilterHelp = "a relative window (30m, 24h, 7d, 2w), a local date YYYY-MM-DD, or an ISO-8601 timestamp"
 
-    private static let deviceSchema: MCPJSONValue = [
-        "type": "string",
-        "enum": ["watch", "iphone", "mac"],
-        "description": "Only recordings made on this device."
-    ]
-
     // Library organization filters, matched by AfterwordCore's `LibrarySearch` (the same as the CLI's --source,
     // --tag and --testing and the Mac/iPhone library).
-    private static let sourceSchema: MCPJSONValue = [
+    private static let sourceSchema: JSONValue = [
         "anyOf": [
             ["type": "string", "enum": ["afterword", "voicememos", "jpr", "files", "macwhisper"]],
             ["type": "array", "items": ["type": "string", "enum": ["afterword", "voicememos", "jpr", "files", "macwhisper"]], "maxItems": 5]
@@ -36,7 +30,7 @@ enum AfterwordMCPTools {
         "description": "Only recordings from this source (or any of these): afterword (recorded in Afterword), voicememos (Apple Voice Memos), jpr (Just Press Record), files (other imported files), macwhisper (anything that came through or also lives in MacWhisper)."
     ]
 
-    private static let tagSchema: MCPJSONValue = [
+    private static let tagSchema: JSONValue = [
         "anyOf": [
             ["type": "string", "maxLength": 40],
             ["type": "array", "items": ["type": "string", "maxLength": 40], "maxItems": 10]
@@ -44,12 +38,33 @@ enum AfterwordMCPTools {
         "description": "Only recordings with this tag (or all of these tags). A leading # is optional."
     ]
 
-    private static let testingSchema: MCPJSONValue = [
-        "type": "boolean",
-        "description": "true: only recordings marked \"Use for testing\"; false: only unmarked ones."
+    /// The filters `list_recordings` and `search` share (`RecordingFilter`).
+    private static let filterProperties: [String: JSONValue] = [
+        "since": ["type": "string", "description": .string("Only recordings made at or after this: \(dateFilterHelp).")],
+        "before": [
+            "type": "string",
+            "description": .string("Only recordings made before this: \(dateFilterHelp). A date means the start of that day.")
+        ],
+        "device": [
+            "type": "string",
+            "enum": ["watch", "iphone", "mac"],
+            "description": "Only recordings made on this device (an import whose device isn't known matches none)."
+        ],
+        "source": sourceSchema,
+        "tag": tagSchema,
+        "testing": [
+            "type": "boolean",
+            "description": "true: only recordings marked \"Use for testing\"; false: only unmarked ones."
+        ]
     ]
+    private static let filterArgumentNames = ["since", "before", "device", "source", "tag", "testing"]
 
-    static let filterArgumentNames = ["since", "before", "device", "source", "tag", "testing"]
+    private static func limitSchema(default value: Int, max maximum: Int) -> JSONValue {
+        [
+            "type": "integer", "minimum": 1, "maximum": .integer(Int64(maximum)), "default": .integer(Int64(value)),
+            "description": .string("Maximum recordings to return (1–\(maximum), default \(value)).")
+        ]
+    }
 
     // MARK: - list_recordings
 
@@ -65,30 +80,12 @@ enum AfterwordMCPTools {
         """,
         inputSchema: [
             "type": "object",
-            "properties": [
-                "limit": [
-                    "type": "integer", "minimum": 1, "maximum": .integer(Int64(listMaxLimit)),
-                    "default": .integer(Int64(listDefaultLimit)),
-                    "description": "Maximum recordings to return (1–100, default 20)."
-                ],
+            "properties": .object([
+                "limit": limitSchema(default: listDefaultLimit, max: listMaxLimit),
                 "offset": [
                     "type": "integer", "minimum": 0, "default": 0,
                     "description": "Skip this many matching recordings, to page past `limit` (see `nextOffset`)."
                 ],
-                "since": [
-                    "type": "string",
-                    "description": .string("Only recordings made at or after this: \(dateFilterHelp).")
-                ],
-                "before": [
-                    "type": "string",
-                    "description": .string(
-                        "Only recordings made before this: \(dateFilterHelp). A date means the start of that day."
-                    )
-                ],
-                "device": deviceSchema,
-                "source": sourceSchema,
-                "tag": tagSchema,
-                "testing": testingSchema,
                 "transcribed": [
                     "type": "boolean",
                     "description": "true: only recordings that have a transcript; false: only ones still without one."
@@ -97,7 +94,7 @@ enum AfterwordMCPTools {
                     "type": "string", "enum": ["newest", "oldest"], "default": "newest",
                     "description": "Order by recording time."
                 ]
-            ],
+            ].merging(filterProperties) { own, _ in own }),
             "additionalProperties": false
         ],
         handler: { arguments, context in
@@ -130,13 +127,14 @@ enum AfterwordMCPTools {
                 returned: page.count,
                 nextOffset: nextOffset,
                 timeZone: context.timeZone.identifier,
-                recordings: page.map { RecordingSummary($0, timeZone: context.timeZone) }
+                recordings: page.map { JSONFields(RecordingFields($0, timeZone: context.timeZone), ListedFields($0)) }
             )
             return try jsonResult(result)
         }
     )
 
-    struct RecordingSummary: Encodable {
+    /// What `list_recordings` and `search` both say about a recording.
+    struct RecordingFields: Encodable {
         let id: UUID
         let shortId: String
         let title: String
@@ -145,11 +143,6 @@ enum AfterwordMCPTools {
         let device: String
         let durationMs: Int
         let duration: String
-        let engines: [String]
-        let preferredEngine: String?
-        let speakers: [String]?
-        let preview: String?
-        let hasLocalAudio: Bool
         /// Present for imported recordings.
         let origin: OriginSummary?
         /// Present when the recording has tags.
@@ -158,29 +151,38 @@ enum AfterwordMCPTools {
         let testing: Bool?
 
         init(_ recording: StoredRecording, timeZone: TimeZone) {
-            let preferred = recording.preferredTranscript()
-            let speakers = preferred.map { transcript in
-                transcript.orderedSpeakers.prefix(speakersPerRecording).map { transcript.displaySpeakerName(for: $0) }
-            }
-            let preview = preferred?.plainText
-                .replacingOccurrences(of: "\n", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
             id = recording.id
             shortId = AfterwordCLI.shortID(recording.id)
             title = AfterwordCLI.displayTitle(for: recording)
             createdAt = recording.manifest.createdAt
-            createdAtLocal = AfterwordMCPTools.localTimestamp(recording.manifest.createdAt, timeZone: timeZone)
-            device = recording.manifest.sourceDevice.displayName
+            createdAtLocal = AfterwordCLI.formatDate(recording.manifest.createdAt, timeZone: timeZone)
+            device = AfterwordCLI.deviceName(of: recording)
             durationMs = recording.manifest.durationMs
             duration = AfterwordCLI.formatDuration(milliseconds: recording.manifest.durationMs)
-            engines = recording.transcriptsByEngine.keys.sorted()
-            preferredEngine = preferred?.engine
-            self.speakers = (speakers?.isEmpty ?? true) ? nil : speakers
-            self.preview = preview.flatMap { $0.isEmpty ? nil : AfterwordMCPTools.truncated($0, to: previewMaxCharacters) }
-            hasLocalAudio = recording.hasLocalAudio
             origin = OriginSummary(recording.manifest)
             tags = recording.manifest.tags
             testing = recording.manifest.isMarkedForTesting ? true : nil
+        }
+    }
+
+    struct ListedFields: Encodable {
+        let engines: [String]
+        let preferredEngine: String?
+        let speakers: [String]?
+        let preview: String?
+        let hasLocalAudio: Bool
+
+        init(_ recording: StoredRecording) {
+            let preferred = recording.preferredTranscript()
+            let speakers = preferred.map { transcript in
+                transcript.orderedSpeakers.prefix(speakersPerRecording).map { transcript.displaySpeakerName(for: $0) }
+            }
+            engines = recording.transcriptsByEngine.keys.sorted()
+            preferredEngine = preferred?.engine
+            self.speakers = (speakers?.isEmpty ?? true) ? nil : speakers
+            let opening = preferred.map { AfterwordCLI.opening(of: $0, upTo: previewMaxCharacters) } ?? ""
+            preview = opening.isEmpty ? nil : truncated(opening, to: previewMaxCharacters)
+            hasLocalAudio = recording.hasLocalAudio
         }
     }
 
@@ -208,7 +210,7 @@ enum AfterwordMCPTools {
         let returned: Int
         let nextOffset: Int?
         let timeZone: String
-        let recordings: [RecordingSummary]
+        let recordings: [JSONFields<RecordingFields, ListedFields>]
     }
 
     // MARK: - search
@@ -225,31 +227,13 @@ enum AfterwordMCPTools {
         """,
         inputSchema: [
             "type": "object",
-            "properties": [
+            "properties": .object([
                 "query": [
                     "type": "string", "minLength": 1, "maxLength": .integer(Int64(searchMaxQueryLength)),
                     "description": "Keyword or phrase to find (case-insensitive)."
                 ],
-                "limit": [
-                    "type": "integer", "minimum": 1, "maximum": .integer(Int64(searchMaxLimit)),
-                    "default": .integer(Int64(searchDefaultLimit)),
-                    "description": "Maximum recordings to return (1–50, default 10)."
-                ],
-                "since": [
-                    "type": "string",
-                    "description": .string("Only recordings made at or after this: \(dateFilterHelp).")
-                ],
-                "before": [
-                    "type": "string",
-                    "description": .string(
-                        "Only recordings made before this: \(dateFilterHelp). A date means the start of that day."
-                    )
-                ],
-                "device": deviceSchema,
-                "source": sourceSchema,
-                "tag": tagSchema,
-                "testing": testingSchema
-            ],
+                "limit": limitSchema(default: searchDefaultLimit, max: searchMaxLimit)
+            ].merging(filterProperties) { own, _ in own }),
             "required": ["query"],
             "additionalProperties": false
         ],
@@ -269,95 +253,30 @@ enum AfterwordMCPTools {
                 returned: min(limit, hits.count),
                 timeZone: context.timeZone.identifier,
                 results: hits.prefix(limit).map { hit in
-                    SearchMatch(
-                        id: hit.recording.id,
-                        shortId: AfterwordCLI.shortID(hit.recording.id),
-                        title: hit.title,
-                        createdAt: hit.recording.manifest.createdAt,
-                        createdAtLocal: localTimestamp(hit.recording.manifest.createdAt, timeZone: context.timeZone),
-                        device: hit.recording.manifest.sourceDevice.displayName,
-                        durationMs: hit.recording.manifest.durationMs,
-                        duration: AfterwordCLI.formatDuration(milliseconds: hit.recording.manifest.durationMs),
-                        matchedTitle: hit.matchedTitle,
-                        snippets: hit.snippets.map { snippet in
-                            SearchSnippet(
-                                engine: snippet.engine,
-                                timestamp: snippet.timestamp,
-                                startMs: snippet.startMs,
-                                speaker: snippet.speaker,
-                                text: excerpt(snippet.text, around: query, maxCharacters: snippetMaxCharacters)
-                            )
-                        },
-                        origin: OriginSummary(hit.recording.manifest),
-                        tags: hit.recording.manifest.tags,
-                        testing: hit.recording.manifest.isMarkedForTesting ? true : nil
-                    )
+                    var match = hit.match
+                    for index in match.snippets.indices {
+                        match.snippets[index].text = excerpt(match.snippets[index].text, around: query, maxCharacters: snippetMaxCharacters)
+                    }
+                    return JSONFields(RecordingFields(hit.recording, timeZone: context.timeZone), match)
                 }
             )
             return try jsonResult(result)
         }
     )
 
-    struct SearchSnippet: Encodable {
-        let engine: String
-        let timestamp: String
-        let startMs: Int
-        let speaker: String?
-        let text: String
-    }
-
-    struct SearchMatch: Encodable {
-        let id: UUID
-        let shortId: String
-        let title: String
-        let createdAt: Date
-        let createdAtLocal: String
-        let device: String
-        let durationMs: Int
-        let duration: String
-        let matchedTitle: Bool
-        let snippets: [SearchSnippet]
-        let origin: OriginSummary?
-        let tags: [String]?
-        let testing: Bool?
-    }
-
     struct SearchResult: Encodable {
         let query: String
         let total: Int
         let returned: Int
         let timeZone: String
-        let results: [SearchMatch]
+        let results: [JSONFields<RecordingFields, AfterwordCLI.SearchHit.Match>]
     }
 
     // MARK: - get_transcript
 
-    enum TranscriptFormat: String, CaseIterable {
-        case markdown, plain, timestamped, srt, vtt, json
-
-        init?(argument: String) {
-            switch argument.lowercased() {
-            case "markdown", "md": self = .markdown
-            case "plain", "text", "txt": self = .plain
-            case "timestamped": self = .timestamped
-            case "srt": self = .srt
-            case "vtt", "webvtt": self = .vtt
-            case "json": self = .json
-            default: return nil
-            }
-        }
-
-        var showFormat: AfterwordCLI.ShowFormat {
-            switch self {
-            case .markdown: .markdown
-            case .plain: .text
-            case .timestamped: .timestamped
-            case .srt: .srt
-            case .vtt: .vtt
-            case .json: .json
-            }
-        }
-    }
+    /// `afterword show`'s formats, with `text` called `plain` here.
+    private static let formatNames = AfterwordCLI.ShowFormat.allCases.map(formatName)
+    private static func formatName(_ format: AfterwordCLI.ShowFormat) -> String { format == .text ? "plain" : format.rawValue }
 
     static let getTranscript = MCPTool(
         name: "get_transcript",
@@ -383,7 +302,7 @@ enum AfterwordMCPTools {
                 ],
                 "format": [
                     "type": "string",
-                    "enum": .array(TranscriptFormat.allCases.map { .string($0.rawValue) }),
+                    "enum": .array(formatNames.map(JSONValue.string)),
                     "default": "markdown",
                     "description": "markdown (default), plain text, timestamped lines, srt, vtt, or Afterword's versioned json export."
                 ],
@@ -412,16 +331,11 @@ enum AfterwordMCPTools {
                 throw MCPToolError("'id' is required: a recording ID from list_recordings or search, or \"latest\".")
             }
             let requestedEngine = try arguments.string("engine", maxLength: 64).map(AfterwordCLI.engineID(forAlias:))
-            let format: TranscriptFormat
-            if let rawFormat = try arguments.string("format", maxLength: 32) {
-                guard let parsed = TranscriptFormat(argument: rawFormat) else {
-                    let allowed = TranscriptFormat.allCases.map(\.rawValue).joined(separator: ", ")
-                    throw MCPToolError("Unknown format '\(MCPToolArguments.clipped(rawFormat))'. Use one of: \(allowed).")
-                }
-                format = parsed
-            } else {
-                format = .markdown
+            let rawFormat = try arguments.string("format", maxLength: 32) ?? "markdown"
+            guard let format = AfterwordCLI.ShowFormat(argument: rawFormat) else {
+                throw MCPToolError("Unknown format '\(MCPToolArguments.clipped(rawFormat))'. Use one of: \(formatNames.joined(separator: ", ")).")
             }
+            let formatName = formatName(format)
             let offset = try arguments.integer("offset") ?? 0
             guard offset >= 0 else { throw MCPToolError("'offset' must be 0 or more.") }
             let maxCharacters = min(
@@ -452,9 +366,9 @@ enum AfterwordMCPTools {
 
             let rendered: String
             do {
-                rendered = try AfterwordCLI.renderTranscript(transcript, of: recording, format: format.showFormat)
+                rendered = try AfterwordCLI.renderTranscript(transcript, of: recording, format: format)
             } catch {
-                throw MCPToolError("Could not render the transcript as \(format.rawValue).")
+                throw MCPToolError("Could not render the transcript as \(formatName).")
             }
             // Offsets index this exact rendering. If it changed between parts (a synced rename, a better model's
             // transcript, a renamed speaker), an old offset would land mid-line, so refuse it instead.
@@ -474,11 +388,11 @@ enum AfterwordMCPTools {
 
             var info = [
                 "Afterword recording \(recording.id.uuidString) · \(AfterwordCLI.displayTitle(for: recording)) · "
-                    + "\(localTimestamp(recording.manifest.createdAt, timeZone: context.timeZone)) · "
-                    + "\(recording.manifest.sourceDevice.displayName) · "
+                    + "\(AfterwordCLI.formatDate(recording.manifest.createdAt, timeZone: context.timeZone)) · "
+                    + "\(AfterwordCLI.deviceName(of: recording)) · "
                     + "\(AfterwordCLI.formatDuration(milliseconds: recording.manifest.durationMs))",
                 "Transcript: engine \(transcript.engine) (\(AfterwordCLI.engineDisplayName(engine: transcript.engine, model: transcript.model))) · "
-                    + "format \(format.rawValue) · characters \(page.start)–\(page.end) of \(page.total)"
+                    + "format \(formatName) · characters \(page.start)–\(page.end) of \(page.total)"
             ]
             let others = available.filter { $0 != transcript.engine }
             if !others.isEmpty {
@@ -487,7 +401,7 @@ enum AfterwordMCPTools {
             if let next = page.nextOffset {
                 info.append(
                     "More remains. To continue, call get_transcript with {\"id\": \"\(recording.id.uuidString)\", "
-                        + "\"engine\": \"\(transcript.engine)\", \"format\": \"\(format.rawValue)\", \"offset\": \(next), "
+                        + "\"engine\": \"\(transcript.engine)\", \"format\": \"\(formatName)\", \"offset\": \(next), "
                         + "\"revision\": \"\(revision)\""
                         + (maxCharacters == transcriptDefaultCharacters ? "" : ", \"max_characters\": \(maxCharacters)")
                         + "}."
@@ -533,29 +447,25 @@ enum AfterwordMCPTools {
     struct RecordingFilter {
         var since: Date?
         var before: Date?
-        var device: SourceDevice?
-        /// `source` / `tag` (shared `LibrarySearch` matching) and the optional testing mark.
+        /// `device` / `source` / `tag` (shared `LibrarySearch` matching) and the optional testing mark.
         var library = LibrarySearch()
         var testing: Bool?
 
         init(_ arguments: MCPToolArguments, now: Date) throws {
-            if let raw = try arguments.string("since", maxLength: 64) {
+            func date(_ key: String) throws -> Date? {
+                guard let raw = try arguments.string(key, maxLength: 64) else { return nil }
                 guard let date = AfterwordCLI.parseSince(raw, now: now) else {
-                    throw MCPToolError("Invalid 'since' '\(MCPToolArguments.clipped(raw))'. Use \(dateFilterHelp).")
+                    throw MCPToolError("Invalid '\(key)' '\(MCPToolArguments.clipped(raw))'. Use \(dateFilterHelp).")
                 }
-                since = date
+                return date
             }
-            if let raw = try arguments.string("before", maxLength: 64) {
-                guard let date = AfterwordCLI.parseSince(raw, now: now) else {
-                    throw MCPToolError("Invalid 'before' '\(MCPToolArguments.clipped(raw))'. Use \(dateFilterHelp).")
-                }
-                before = date
-            }
+            since = try date("since")
+            before = try date("before")
             if let raw = try arguments.string("device", maxLength: 32) {
-                guard let parsed = AfterwordCLI.sourceDevice(forAlias: raw) else {
+                guard let parsed = AfterwordCLI.captureDevice(forAlias: raw) else {
                     throw MCPToolError("Invalid 'device' '\(MCPToolArguments.clipped(raw))'. Use watch, iphone, or mac.")
                 }
-                device = parsed
+                library.captureDevice = parsed
             }
             for raw in try Self.strings(arguments, "source", maxItems: 5) {
                 guard let filter = LibrarySourceFilter.parse(raw) else {
@@ -574,11 +484,11 @@ enum AfterwordMCPTools {
 
         /// A string or an array of strings (null and absent are empty).
         static func strings(_ arguments: MCPToolArguments, _ key: String, maxItems: Int) throws -> [String] {
-            guard let value = arguments.values[key], !value.isNull else { return [] }
+            guard let value = arguments.values[key], value != .null else { return [] }
             if let items = value.arrayValue {
                 guard items.count <= maxItems else { throw MCPToolError("'\(key)' takes at most \(maxItems) values.") }
                 return try items.map { item in
-                    guard let text = item.stringValue, text.count <= 64 else {
+                    guard let text = item.string, text.count <= 64 else {
                         throw MCPToolError("'\(key)' must be a string or an array of strings.")
                     }
                     return text
@@ -591,7 +501,6 @@ enum AfterwordMCPTools {
         func includes(_ recording: StoredRecording) -> Bool {
             if let since, recording.manifest.createdAt < since { return false }
             if let before, recording.manifest.createdAt >= before { return false }
-            if let device, recording.manifest.sourceDevice != device { return false }
             if let testing, recording.manifest.isMarkedForTesting != testing { return false }
             return library.matchesMetadata(recording.manifest)
         }
@@ -606,14 +515,6 @@ enum AfterwordMCPTools {
     private static func jsonResult<T: Encodable>(_ value: T) throws -> MCPToolResult {
         let data = try AfterwordJSONCoding.makeEncoder().encode(value)
         return .text(String(decoding: data, as: UTF8.self))
-    }
-
-    static func localTimestamp(_ date: Date, timeZone: TimeZone) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter.string(from: date)
     }
 
     static func truncated(_ text: String, to limit: Int) -> String {

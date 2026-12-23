@@ -633,8 +633,9 @@ final class DictationOutcomeTracker {
         observe(before: before, after: after, selected: selected, document: document, byKeys: true)
     }
 
-    /// The Undo dictation chip took it back.
+    /// The Undo dictation chip took it back (or, once this one is frozen, the one after it).
     func noteUndo() {
+        guard current?.frozen == false else { return }
         current?.undone = true
     }
 

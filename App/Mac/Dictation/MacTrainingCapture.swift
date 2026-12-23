@@ -72,15 +72,24 @@ final class MacTrainingCapture: ObservableObject {
         }
     }
 
+    /// Reads the settings and this Mac's own switch now (two small files); what takes reading
+    /// every device's folder follows off the main thread, which the push-to-talk hotkey shares.
     func refresh() {
         settings = vault.settings()
         let local = settings.localDeviceID.map { vault.store(deviceID: $0) }
         device = local?.device()
-        localReceipt = local?.receipt()
-        devices = vault.deviceSummaries()
-        localDictations = devices.first { $0.isLocal }?.summary.dictations ?? 0
-        fixtures = vault.fixtures()
-        latestReport = vault.reports().first
+        let vault = vault
+        queue.async {
+            let receipt = local?.receipt(), devices = vault.deviceSummaries()
+            let fixtures = vault.fixtures(), report = vault.latestReport()
+            Task { @MainActor in
+                self.localReceipt = receipt
+                self.devices = devices
+                self.localDictations = devices.first { $0.isLocal }?.summary.dictations ?? 0
+                self.fixtures = fixtures
+                self.latestReport = report
+            }
+        }
     }
 
     func openLatestReport() {
@@ -105,15 +114,18 @@ final class MacTrainingCapture: ObservableObject {
     /// On by default in personal builds, for a Mac that has never had it set; never over the
     /// owner's off or pause (`docs/DECISIONS.md` §18).
     private func enrollByDefault() {
-        let vault = vault
         let store = vault.localStore()
-        store.enrollByDefault(TrainingDeviceInfo(
+        store.enrollByDefault(initialDevice(of: store))
+        refresh()
+    }
+
+    private func initialDevice(of store: TrainingStore) -> TrainingDeviceInfo {
+        TrainingDeviceInfo(
             deviceID: store.root.lastPathComponent,
             platform: "macos",
             name: Host.current().localizedName ?? "Mac",
             retentionDays: vault.settings().retentionDays
-        ))
-        refresh()
+        )
     }
 
     func setPaused(_ paused: Bool) {
@@ -204,13 +216,7 @@ final class MacTrainingCapture: ObservableObject {
 
     private func updateLocalDevice(_ change: (inout TrainingDeviceInfo) -> Void) {
         let store = vault.localStore()
-        let initial = TrainingDeviceInfo(
-            deviceID: store.root.lastPathComponent,
-            platform: "macos",
-            name: Host.current().localizedName ?? "Mac",
-            retentionDays: vault.settings().retentionDays
-        )
-        store.updateDevice(creating: initial, change)
+        store.updateDevice(creating: initialDevice(of: store), change)
         refresh()
     }
 
@@ -456,8 +462,9 @@ struct MacTrainingCandidateRow: View {
 /// the hub"): over SSH with this Mac's restricted key (`TrainingVault/hub/id_ed25519`, which the
 /// hub only lets run `training-pull.py serve`), at launch, on wake, when the network comes back, a
 /// minute after a dictation, shortly after a forget or delete, and every hour. One handoff at a
-/// time; each sends a snapshot of this Mac's folder and saves the hub's receipt, after which the
-/// hourly sweep (run right away) deletes the audio the hub now has.
+/// time; each sends the days that changed since the last (the first and the hourly one, every
+/// day) and saves the hub's receipt, after which the hourly sweep (run right away) deletes the
+/// audio the hub now has.
 @MainActor
 final class MacTrainingHub: ObservableObject {
     static let shared = MacTrainingHub()
@@ -478,6 +485,8 @@ final class MacTrainingHub: ObservableObject {
     private var pending: DispatchWorkItem?
     private var pendingAt: Date?
     private var again = false
+    /// When the last handoff the hub filed began (nil: send every day).
+    private var filedThrough: Date?
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
     private var pathMonitor: NWPathMonitor?
@@ -489,7 +498,10 @@ final class MacTrainingHub: ObservableObject {
     func start() {
         guard timer == nil else { return }
         let timer = Timer(timeInterval: Self.interval, repeats: true) { _ in
-            MainActor.assumeIsolated { MacTrainingHub.shared.schedule(after: 0) }
+            MainActor.assumeIsolated {
+                MacTrainingHub.shared.filedThrough = nil
+                MacTrainingHub.shared.schedule(after: 0)
+            }
         }
         timer.tolerance = 5 * 60
         RunLoop.main.add(timer, forMode: .common)
@@ -536,13 +548,14 @@ final class MacTrainingHub: ObservableObject {
             return
         }
         isHandingOff = true
-        let vault = vault
+        let vault = vault, since = filedThrough, started = Date()
         Task.detached(priority: .utility) {
-            let error = MacTrainingHubClient.handOff(vault: vault, host: host)
+            let error = MacTrainingHubClient.handOff(vault: vault, host: host, changedSince: since)
             await MainActor.run {
                 let hub = MacTrainingHub.shared
                 hub.isHandingOff = false
                 hub.lastError = error
+                hub.filedThrough = error == nil ? started : nil
                 MacTrainingCapture.shared.refresh()
                 if hub.again {
                     hub.again = false
@@ -576,6 +589,7 @@ final class MacTrainingHub: ObservableObject {
                     hub.connectFailed = false
                     hub.connectMessage = nil
                     hub.lastError = nil
+                    hub.filedThrough = nil
                     MacTrainingCapture.shared.setHubHost(host)
                     hub.schedule(after: 0)
                 case .failure(let failure):
@@ -603,7 +617,7 @@ final class MacTrainingHub: ObservableObject {
         guard let host = training.settings.hubHost else { return }
         let vault = vault
         Task.detached(priority: .userInitiated) {
-            let result = MacTrainingHubClient.request(vault: vault, host: host, ["delete-hub"], timeout: 120).map { _ in () }
+            let result = MacTrainingHubClient.request(vault: vault, host: host, ["delete-hub"], timeout: 120)
             await MainActor.run {
                 let hub = MacTrainingHub.shared
                 switch result {
@@ -647,8 +661,9 @@ enum MacTrainingHubClient {
         vault.root.appendingPathComponent(TrainingVault.hubFolderName, isDirectory: true).appendingPathComponent("id_ed25519")
     }
 
-    /// One handoff. Returns nil when the hub filed it and its receipt was saved, else what went wrong.
-    static func handOff(vault: TrainingVault, host: String) -> String? {
+    /// One handoff of the days changed since then (nil: every day). Returns nil when the hub
+    /// filed it and its receipt was saved, else what went wrong.
+    static func handOff(vault: TrainingVault, host: String, changedSince: Date?) -> String? {
         guard isValidHost(host) else { return "The hub's name isn't valid." }
         let key = keyURL(vault)
         guard FileManager.default.fileExists(atPath: key.path) else { return "This Mac's hub key is missing: disconnect and connect again." }
@@ -665,26 +680,25 @@ enum MacTrainingHubClient {
         let snapshot = work.appendingPathComponent("Training", isDirectory: true)
         let archive = work.appendingPathComponent("handoff.tar")
         guard (try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) != nil,
-              store.exportSnapshot(to: snapshot) else { return "Couldn't copy this Mac's dictations for the hub." }
+              store.exportSnapshot(to: snapshot, changedSince: changedSince?.timeIntervalSince1970) else {
+            return "Couldn't copy this Mac's dictations for the hub."
+        }
         let tarred = MacProcess.run(tar, ["-c", "-f", archive.path, "--no-mac-metadata", "-C", snapshot.path, "."],
                                     environment: ["COPYFILE_DISABLE": "1"], timeout: 300)
         try? FileManager.default.removeItem(at: snapshot)
         guard tarred.status == 0 else { return "Couldn't package this Mac's dictations for the hub." }
-        switch call(host: host, key: key, ["handoff"], input: .file(archive), timeout: handoffTimeout) {
+        switch call(Reply.self, vault, host, ["handoff"], input: .file(archive), timeout: handoffTimeout) {
         case .failure(let failure):
             return failure.message
         case .success(let reply):
-            guard let object = reply["receipt"],
-                  let data = try? JSONSerialization.data(withJSONObject: object),
-                  let receipt = try? JSONDecoder().decode(TrainingCollectionReceipt.self, from: data),
-                  receipt.deviceID.caseInsensitiveCompare(device.deviceID) == .orderedSame else {
+            guard let receipt = reply.receipt, receipt.deviceID.caseInsensitiveCompare(device.deviceID) == .orderedSame else {
                 return "The hub's receipt was missing or for another device."
             }
             guard store.saveReceipt(receipt) else { return "Couldn't save the hub's receipt." }
             vault.sweep()  // deletes the audio the hub now has, and applies its window and purge
-            if store.hubEndpoint() == nil {
-                provisionHTTPEndpoint(vault: vault, store: store, host: host, key: key)
-            }
+            // None yet, or the hub's tailnet address changed since.
+            let saved = store.hubEndpoint()?.url
+            if saved == nil || saved != reply.hubURL ?? saved { provisionHTTPEndpoint(vault: vault, store: store, host: host) }
             return nil
         }
     }
@@ -693,20 +707,15 @@ enum MacTrainingHubClient {
     /// over this Mac's existing restricted SSH key and saves `Training/hub.json` (`0600`). Best-effort:
     /// a hub without `install-listener` simply leaves live `/v1/transcribe` off. Re-checks `hubHost`
     /// right before saving so a Disconnect during the SSH call cannot be undone.
-    static func provisionHTTPEndpoint(vault: TrainingVault, store: TrainingStore, host: String, key: URL) {
-        guard case .success(let reply) = call(host: host, key: key, ["http-endpoint"], timeout: 30),
-              let object = reply["endpoint"],
-              let data = try? JSONSerialization.data(withJSONObject: object),
-              let endpoint = try? JSONDecoder().decode(TrainingHubEndpoint.self, from: data),
-              vault.settings().hubHost == host else {
-            return
-        }
+    private static func provisionHTTPEndpoint(vault: TrainingVault, store: TrainingStore, host: String) {
+        guard case .success(let reply) = call(Reply.self, vault, host, ["http-endpoint"], timeout: 30),
+              let endpoint = reply.endpoint, vault.settings().hubHost == host else { return }
         _ = store.saveHubEndpoint(endpoint)
     }
 
     /// Creates the key if needed (`afterword-training:<device id>`), has the hub authorize it with
-    /// the owner's own SSH access, then checks it. Returns the hub's name.
-    static func connect(vault: TrainingVault, host: String, deviceID: String) -> Result<String, Failure> {
+    /// the owner's own SSH access, then checks it.
+    static func connect(vault: TrainingVault, host: String, deviceID: String) -> Result<Void, Failure> {
         let key = keyURL(vault)
         let comment = "afterword-training:\(deviceID)"
         let publicKey = key.appendingPathExtension("pub")
@@ -728,33 +737,30 @@ enum MacTrainingHubClient {
         let authorize = MacProcess.run(ssh, baseOptions + ["--", host, "/usr/bin/python3 -I \(remoteScript) authorize-mac"],
                                        input: .data(Data(line.utf8)), timeout: 60)
         if let failure = failure(of: authorize, host: host, during: "authorize this Mac") { return .failure(failure) }
-        switch call(host: host, key: key, ["status"], timeout: 60) {
-        case .failure(let failure):
-            return .failure(failure)
-        case .success(let reply):
-            return .success(((reply["hub"] as? [String: Any])?["name"] as? String) ?? host)
-        }
+        return call(Reply.self, vault, host, ["status"]).map { _ in () }
     }
 
-    /// Any other request with this Mac's key (`status`, `promote <id>`, `delete-hub`).
-    static func request(vault: TrainingVault, host: String, _ arguments: [String], timeout: TimeInterval = 60) -> Result<[String: Any], Failure> {
-        guard isValidHost(host) else { return .failure(Failure(message: "The hub's name isn't valid.")) }
-        return call(host: host, key: keyURL(vault), arguments, timeout: timeout)
+    /// `promote <id>` or `delete-hub`, with this Mac's key.
+    static func request(vault: TrainingVault, host: String, _ arguments: [String], timeout: TimeInterval = 60) -> Result<Void, Failure> {
+        call(Reply.self, vault, host, arguments, timeout: timeout).map { _ in () }
     }
 
     /// The hub's live status: devices, reports, test cases. Decoded in memory, never saved.
     static func status(vault: TrainingVault, host: String) -> Result<MacTrainingHubStatus, Failure> {
-        guard isValidHost(host) else { return .failure(Failure(message: "The hub's name isn't valid.")) }
-        let result = MacProcess.run(ssh, keyOptions(keyURL(vault)) + ["--", host, "status"], timeout: 60)
-        if let failure = failure(of: result, host: host, during: "read the hub's report") { return .failure(failure) }
-        guard let line = lastJSONLine(result.stdout),
-              let status = try? JSONDecoder().decode(MacTrainingHubStatus.self, from: line), status.ok else {
-            return .failure(Failure(message: "The hub's reply couldn't be read."))
-        }
-        return .success(status)
+        call(MacTrainingHubStatus.self, vault, host, ["status"])
     }
 
     // MARK: Internals
+
+    /// What any request can come back with.
+    private struct Reply: Decodable {
+        var ok: Bool?
+        var error: String?
+        var receipt: TrainingCollectionReceipt?
+        /// The hub's tailnet address now, with a handoff's receipt.
+        var hubURL: String?
+        var endpoint: TrainingHubEndpoint?
+    }
 
     private static let baseOptions = [
         "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
@@ -768,17 +774,22 @@ enum MacTrainingHubClient {
         baseOptions + ["-i", key.path, "-o", "IdentitiesOnly=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none"]
     }
 
-    private static func call(host: String, key: URL, _ arguments: [String], input: MacProcess.Input = .none, timeout: TimeInterval) -> Result<[String: Any], Failure> {
-        let result = MacProcess.run(ssh, keyOptions(key) + ["--", host] + arguments, input: input, timeout: timeout)
+    private static func call<T: Decodable>(
+        _ type: T.Type, _ vault: TrainingVault, _ host: String, _ arguments: [String], input: MacProcess.Input = .none, timeout: TimeInterval = 60
+    ) -> Result<T, Failure> {
+        guard isValidHost(host) else { return .failure(Failure(message: "The hub's name isn't valid.")) }
+        let result = MacProcess.run(ssh, keyOptions(keyURL(vault)) + ["--", host] + arguments, input: input, timeout: timeout)
         if let failure = failure(of: result, host: host, during: "reach the hub") { return .failure(failure) }
-        guard let line = lastJSONLine(result.stdout),
-              let reply = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+        guard let line = lastJSONLine(result.stdout), let reply = try? JSONDecoder().decode(Reply.self, from: line) else {
             return .failure(Failure(message: "The hub's reply couldn't be read."))
         }
-        guard reply["ok"] as? Bool == true else {
-            return .failure(Failure(message: (reply["error"] as? String).map { "The hub refused it: \($0)" } ?? "The hub refused it."))
+        guard reply.ok == true else {
+            return .failure(Failure(message: reply.error.map { "The hub refused it: \($0)" } ?? "The hub refused it."))
         }
-        return .success(reply)
+        guard let answer = try? JSONDecoder().decode(type, from: line) else {
+            return .failure(Failure(message: "The hub's reply couldn't be read."))
+        }
+        return .success(answer)
     }
 
     /// nil when ssh ran and the hub's command answered (its JSON says whether it worked).
@@ -809,7 +820,6 @@ struct MacTrainingHubStatus: Decodable, Sendable {
         var name: String?
         var retentionDays: Int?
         var fixtureCap: Int?
-        var purgeBefore: Double?
         var fixtures: Int?
     }
 
@@ -818,11 +828,9 @@ struct MacTrainingHubStatus: Decodable, Sendable {
         var deviceID: String
         var name: String?
         var platform: String?
-        var generation: Int?
         var isLocal: Bool?
         var lastCollectedAt: Double?
         var dictations: Int?
-        var typing: Int?
         var audio: Int?
     }
 
@@ -841,7 +849,6 @@ struct MacTrainingHubStatus: Decodable, Sendable {
 
     struct Case: Decodable, Sendable, Identifiable {
         var id: String
-        var deviceID: String?
         var capturedAt: Double
         var source: String?
         var outcome: String?
@@ -849,35 +856,11 @@ struct MacTrainingHubStatus: Decodable, Sendable {
         var expected: String
     }
 
-    struct Fixture: Decodable, Sendable, Identifiable {
-        var id: String
-        var approvedAt: Double?
-        var source: String?
-        var producedText: String?
-        var expectedText: String?
-        var note: String?
-    }
-
-    var ok: Bool
     var hub: Hub?
     var devices: [Device]
     var daily: Report?
     var weekly: Report?
     var cases: [Case]
-    var fixtures: [Fixture]
-
-    enum CodingKeys: String, CodingKey { case ok, hub, devices, daily, weekly, cases, fixtures }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        ok = (try? container.decode(Bool.self, forKey: .ok)) ?? false
-        hub = try? container.decode(Hub.self, forKey: .hub)
-        devices = (try? container.decode([Device].self, forKey: .devices)) ?? []
-        daily = try? container.decode(Report.self, forKey: .daily)
-        weekly = try? container.decode(Report.self, forKey: .weekly)
-        cases = (try? container.decode([Case].self, forKey: .cases)) ?? []
-        fixtures = (try? container.decode([Fixture].self, forKey: .fixtures)) ?? []
-    }
 }
 
 /// The hub's report, proposals and test cases, fetched when opened and kept only in memory.
@@ -1034,7 +1017,7 @@ struct MacTrainingHubReportView: View {
         let host = host
         Task {
             let result = await Task.detached(priority: .userInitiated) {
-                MacTrainingHubClient.request(vault: vault, host: host, ["promote", id]).map { _ in () }
+                MacTrainingHubClient.request(vault: vault, host: host, ["promote", id])
             }.value
             approving.remove(id)
             switch result {
@@ -1060,77 +1043,55 @@ enum MacProcess {
         var timedOut: Bool
     }
 
-    /// The process and its pipes, shared with the reader and watchdog threads (each touches only
-    /// what it owns; the results are read under `lock` after both readers finish).
-    private final class Box: @unchecked Sendable {
-        let lock = NSLock()
-        let process = Process()
-        let out = Pipe()
-        let err = Pipe()
-        let input = Pipe()
-        var stdout = Data()
-        var stderr = Data()
-        var timedOut = false
+    /// Reads a pipe to its end on another thread; `data` is there once `group` is done.
+    private final class Reader: @unchecked Sendable {
+        let pipe = Pipe()
+        private(set) var data = Data()
+
+        func start(in group: DispatchGroup) {
+            DispatchQueue.global(qos: .utility).async(group: group) { self.data = self.pipe.fileHandleForReading.readDataToEndOfFile() }
+        }
     }
 
     static func run(_ path: String, _ arguments: [String], input: Input = .none, environment: [String: String] = [:], timeout: TimeInterval) -> Output {
-        let box = Box()
-        let process = box.process
+        let process = Process(), out = Reader(), err = Reader(), group = DispatchGroup()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
-        if !environment.isEmpty {
-            process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
-        }
-        process.standardOutput = box.out
-        process.standardError = box.err
-        var inputFile: FileHandle?
-        switch input {
-        case .none:
-            process.standardInput = FileHandle.nullDevice
-        case .file(let url):
-            guard let handle = try? FileHandle(forReadingFrom: url) else { return Output(status: -1, stdout: Data(), stderr: Data(), timedOut: false) }
-            inputFile = handle
-            process.standardInput = handle
-        case .data:
-            process.standardInput = box.input
-        }
-        defer { try? inputFile?.close() }
+        process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        process.standardOutput = out.pipe
+        process.standardError = err.pipe
+        let started = Date()
         do {
-            try process.run()
+            switch input {
+            case .none:
+                process.standardInput = FileHandle.nullDevice
+                try process.run()
+            case .file(let url):
+                let file = try FileHandle(forReadingFrom: url)
+                defer { try? file.close() }
+                process.standardInput = file
+                try process.run()
+            case .data(let data):
+                let pipe = Pipe()
+                process.standardInput = pipe
+                try process.run()
+                DispatchQueue.global(qos: .utility).async {
+                    try? pipe.fileHandleForWriting.write(contentsOf: data)
+                    try? pipe.fileHandleForWriting.close()
+                }
+            }
         } catch {
             return Output(status: -1, stdout: Data(), stderr: Data(), timedOut: false)
         }
-        if case .data(let data) = input {
-            DispatchQueue.global(qos: .utility).async {
-                try? box.input.fileHandleForWriting.write(contentsOf: data)
-                try? box.input.fileHandleForWriting.close()
-            }
-        }
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            let data = box.out.fileHandleForReading.readDataToEndOfFile()
-            box.lock.lock(); box.stdout = data; box.lock.unlock()
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            let data = box.err.fileHandleForReading.readDataToEndOfFile()
-            box.lock.lock(); box.stderr = data; box.lock.unlock()
-            group.leave()
-        }
-        let watchdog = DispatchWorkItem {
-            guard box.process.isRunning else { return }
-            box.lock.lock(); box.timedOut = true; box.lock.unlock()
-            box.process.terminate()
-        }
+        out.start(in: group)
+        err.start(in: group)
+        let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
         process.waitUntilExit()
+        let timedOut = Date().timeIntervalSince(started) >= timeout
         watchdog.cancel()
         group.wait()
-        box.lock.lock()
-        defer { box.lock.unlock() }
-        return Output(status: process.terminationStatus, stdout: box.stdout, stderr: box.stderr, timedOut: box.timedOut)
+        return Output(status: process.terminationStatus, stdout: out.data, stderr: err.data, timedOut: timedOut)
     }
 }
 #endif

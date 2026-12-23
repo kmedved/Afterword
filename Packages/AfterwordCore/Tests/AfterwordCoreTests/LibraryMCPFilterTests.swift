@@ -19,7 +19,7 @@ struct LibraryMCPFilterTests {
         let (root, ids) = try LibraryCLIFilterTests.writeLibrary()
         defer { try? FileManager.default.removeItem(at: root) }
         let server = Self.server(root)
-        func list(_ arguments: [String: MCPJSONValue]) async throws -> Set<UUID> {
+        func list(_ arguments: [String: JSONValue]) async throws -> Set<UUID> {
             let reply = try await AfterwordMCPTests.call(server, "list_recordings", arguments)
             #expect(!reply.isError, "\(reply.text)")
             return try Self.ids(reply, key: "recordings")
@@ -29,6 +29,7 @@ struct LibraryMCPFilterTests {
         #expect(try await list(["source": ["voicememos", "afterword"]]) == [ids["memo"]!, ids["native"]!])
         #expect(try await list(["tag": "#Meetings"]) == [ids["jpr"]!, ids["memo"]!])
         #expect(try await list(["tag": ["meetings", "work"]]) == [ids["jpr"]!])
+        #expect(try await list(["device": "watch"]) == [ids["native"]!, ids["jpr"]!])
         #expect(try await list(["testing": true]) == [ids["jpr"]!])
         #expect(try await list(["testing": false]) == [ids["native"]!, ids["memo"]!])
 
@@ -45,7 +46,7 @@ struct LibraryMCPFilterTests {
         #expect(nativeItem["origin"] == nil && nativeItem["testing"] == nil)
         #expect(nativeItem["tags"] == ["ideas"])
 
-        let invalid: [([String: MCPJSONValue], String)] = [
+        let invalid: [([String: JSONValue], String)] = [
             (["source": "podcasts"], "'source'"),
             (["tag": [1]], "'tag'"),
             (["testing": "yes"], "'testing'")

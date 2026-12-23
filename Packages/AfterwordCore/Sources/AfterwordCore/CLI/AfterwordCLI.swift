@@ -17,12 +17,16 @@ public enum AfterwordCLI {
     }
 
     public enum ShowFormat: String, CaseIterable, Sendable {
-        case text
-        case timestamped
-        case markdown
-        case srt
-        case vtt
-        case json
+        case markdown, text, timestamped, srt, vtt, json
+
+        init?(argument: String) {
+            switch argument.lowercased() {
+            case "md": self = .markdown
+            case "plain", "txt": self = .text
+            case "webvtt": self = .vtt
+            case let name: self.init(rawValue: name)
+            }
+        }
     }
 
     public static func defaultRootURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
@@ -155,7 +159,7 @@ public enum AfterwordCLI {
                 latestRecordingId: latest?.id,
                 latestRecordedAt: latest?.manifest.createdAt,
                 latestTitle: latest.map(displayTitle(for:)),
-                latestDevice: latest?.manifest.sourceDevice.displayName
+                latestDevice: latest.map(deviceName(of:))
             )
             return encodeJSON(report)
         }
@@ -168,26 +172,42 @@ public enum AfterwordCLI {
         if let latest {
             lines.append(
                 "Latest:         \(shortID(latest.id)) · \(formatDate(latest.manifest.createdAt)) · "
-                    + "\(latest.manifest.sourceDevice.displayName) · \(displayTitle(for: latest))"
+                    + "\(deviceName(of: latest)) · \(displayTitle(for: latest))"
             )
         }
         return Output(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
     }
 
-    private struct ListItem: Codable {
+    /// What `list` and `search` both say about a recording.
+    private struct RecordingFields: Encodable {
         let id: UUID
         let shortId: String
         let createdAt: Date
         let device: String
         let durationMs: Int
         let title: String
+        let origin: RecordingOrigin?
+        let tags: [String]
+        let testing: Bool
+
+        init(_ recording: StoredRecording) {
+            id = recording.id
+            shortId = shortID(recording.id)
+            createdAt = recording.manifest.createdAt
+            device = deviceName(of: recording)
+            durationMs = recording.manifest.durationMs
+            title = displayTitle(for: recording)
+            origin = recording.manifest.origin
+            tags = recording.manifest.tags ?? []
+            testing = recording.manifest.isMarkedForTesting
+        }
+    }
+
+    private struct ListedFields: Encodable {
         let isTrashed: Bool
         let hasLocalAudio: Bool
         let engines: [String]
         let preview: String?
-        let origin: RecordingOrigin?
-        let tags: [String]
-        let testing: Bool
     }
 
     private static func runList(recordings: [StoredRecording], flags: ParsedFlags) -> Output {
@@ -197,29 +217,14 @@ public enum AfterwordCLI {
         }
 
         if flags.asJSON {
-            let items = filtered.map { rec -> ListItem in
-                let engines = rec.transcriptsByEngine.keys.sorted()
-                let preview = rec.preferredTranscript()?.plainText
-                    .replacingOccurrences(of: "\n", with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .prefix(160)
-                return ListItem(
-                    id: rec.id,
-                    shortId: shortID(rec.id),
-                    createdAt: rec.manifest.createdAt,
-                    device: rec.manifest.sourceDevice.displayName,
-                    durationMs: rec.manifest.durationMs,
-                    title: displayTitle(for: rec),
+            return encodeJSON(filtered.map { rec in
+                JSONFields(RecordingFields(rec), ListedFields(
                     isTrashed: rec.manifest.isTrashed,
                     hasLocalAudio: rec.hasLocalAudio,
-                    engines: engines,
-                    preview: preview.map(String.init),
-                    origin: rec.manifest.origin,
-                    tags: rec.manifest.tags ?? [],
-                    testing: rec.manifest.isMarkedForTesting
-                )
-            }
-            return encodeJSON(items)
+                    engines: rec.transcriptsByEngine.keys.sorted(),
+                    preview: rec.preferredTranscript().map { String(opening(of: $0, upTo: 160).prefix(160)) }
+                ))
+            })
         }
 
         guard !filtered.isEmpty else {
@@ -231,7 +236,7 @@ public enum AfterwordCLI {
             let engineSummary = engines.isEmpty ? "no transcript" : engines.joined(separator: ",")
             let trashTag = rec.manifest.isTrashed ? " [Trash]" : ""
             return "\(shortID(rec.id))  \(formatDate(rec.manifest.createdAt))  "
-                + "\(pad(rec.manifest.sourceDevice.displayName, to: 11))  "
+                + "\(pad(deviceName(of: rec), to: 11))  "
                 + "\(pad(formatDuration(milliseconds: rec.manifest.durationMs), to: 7))  "
                 + "\(displayTitle(for: rec))\(trashTag)  (\(engineSummary))"
         }
@@ -291,6 +296,7 @@ public enum AfterwordCLI {
     /// The exact text `afterword show` prints for `format` (shared with the MCP `get_transcript` tool).
     static func renderTranscript(_ transcript: Transcript, of recording: StoredRecording, format: ShowFormat) throws -> String {
         let title = displayTitle(for: recording)
+        let deviceName = deviceName(of: recording)
         let engineLabel = engineDisplayName(engine: transcript.engine, model: transcript.model)
         switch format {
         case .text:
@@ -301,7 +307,7 @@ public enum AfterwordCLI {
             return transcript.markdownText(
                 title: title,
                 createdAt: recording.manifest.createdAt,
-                deviceName: recording.manifest.sourceDevice.displayName,
+                deviceName: deviceName,
                 engineDisplayName: engineLabel
             )
         case .srt:
@@ -312,78 +318,27 @@ public enum AfterwordCLI {
             return try transcript.exportedJSON(
                 title: title,
                 createdAt: recording.manifest.createdAt,
-                deviceName: recording.manifest.sourceDevice.displayName,
+                deviceName: deviceName,
                 engineDisplayName: engineLabel
             )
         }
     }
 
-    private struct SearchSnippet: Codable {
-        let engine: String
-        let timestamp: String
-        let speaker: String?
-        let text: String
-    }
-
-    private struct SearchResult: Codable {
-        let id: UUID
-        let shortId: String
-        let createdAt: Date
-        let device: String
-        let durationMs: Int
-        let title: String
-        let matchedTitle: Bool
-        let snippets: [SearchSnippet]
-        let origin: RecordingOrigin?
-        let tags: [String]
-        let testing: Bool
-    }
-
     private static func runSearch(query: String, recordings: [StoredRecording], flags: ParsedFlags) -> Output {
-        let filtered = applyFilters(recordings, flags: flags)
-        var results: [SearchResult] = searchHits(query: query, in: filtered).map { hit in
-            SearchResult(
-                id: hit.recording.id,
-                shortId: shortID(hit.recording.id),
-                createdAt: hit.recording.manifest.createdAt,
-                device: hit.recording.manifest.sourceDevice.displayName,
-                durationMs: hit.recording.manifest.durationMs,
-                title: hit.title,
-                matchedTitle: hit.matchedTitle,
-                snippets: hit.snippets.map {
-                    SearchSnippet(engine: $0.engine, timestamp: $0.timestamp, speaker: $0.speaker, text: $0.text)
-                },
-                origin: hit.recording.manifest.origin,
-                tags: hit.recording.manifest.tags ?? [],
-                testing: hit.recording.manifest.isMarkedForTesting
-            )
-        }
-
-        if let limit = flags.limit {
-            results = Array(results.prefix(limit))
-        }
-
+        let hits = searchHits(query: query, in: applyFilters(recordings, flags: flags)).prefix(flags.limit ?? .max)
         if flags.asJSON {
-            return encodeJSON(results)
+            return encodeJSON(hits.map { JSONFields(RecordingFields($0.recording), $0.match) })
         }
-
-        guard !results.isEmpty else {
+        guard !hits.isEmpty else {
             return Output(exitCode: 0, stdout: "No matches for \"\(query)\".\n")
         }
-
-        var blocks: [String] = []
-        for item in results {
-            var lines = [
-                "\(item.shortId)  \(formatDate(item.createdAt))  \(item.device)  (\(formatDuration(milliseconds: item.durationMs)))  \(item.title)"
-            ]
-            for snippet in item.snippets {
-                if let speaker = snippet.speaker {
-                    lines.append("  [\(snippet.timestamp)] \(speaker): \(snippet.text)")
-                } else {
-                    lines.append("  [\(snippet.timestamp)] \(snippet.text)")
-                }
-            }
-            blocks.append(lines.joined(separator: "\n"))
+        let blocks = hits.map { hit -> String in
+            let manifest = hit.recording.manifest
+            let heading = "\(shortID(manifest.id))  \(formatDate(manifest.createdAt))  \(deviceName(of: hit.recording))  "
+                + "(\(formatDuration(milliseconds: manifest.durationMs)))  \(displayTitle(for: hit.recording))"
+            return ([heading] + hit.match.snippets.map { snippet in
+                "  [\(snippet.timestamp)] " + (snippet.speaker.map { "\($0): " } ?? "") + snippet.text
+            }).joined(separator: "\n")
         }
         return Output(exitCode: 0, stdout: blocks.joined(separator: "\n\n") + "\n")
     }
@@ -410,16 +365,9 @@ public enum AfterwordCLI {
         let historyURL = rootURL
             .appendingPathComponent("Dictation", isDirectory: true)
             .appendingPathComponent("History.json")
-        guard FileManager.default.fileExists(atPath: historyURL.path),
-              let data = try? Data(contentsOf: historyURL),
-              let history = try? AfterwordJSONCoding.makeDecoder().decode(DictationHistory.self, from: data) else {
-            if flags.asJSON {
-                return Output(exitCode: 0, stdout: action == "last" && flags.limit == nil ? "null\n" : "[]\n")
-            }
-            return Output(exitCode: 1, stderr: "error: no local dictation history found.\n")
-        }
-
-        let nonEmpty = history.entries.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let history = (try? Data(contentsOf: historyURL))
+            .flatMap { try? AfterwordJSONCoding.makeDecoder().decode(DictationHistory.self, from: $0) }
+        let nonEmpty = (history?.entries ?? []).filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !nonEmpty.isEmpty else {
             if flags.asJSON {
                 return Output(exitCode: 0, stdout: action == "last" && flags.limit == nil ? "null\n" : "[]\n")
@@ -467,18 +415,21 @@ public enum AfterwordCLI {
     // MARK: - Shared search (CLI `search` and the MCP `search` tool)
 
     struct SearchHit: Sendable {
-        struct Snippet: Sendable, Equatable {
+        struct Match: Encodable {
+            let matchedTitle: Bool
+            var snippets: [Snippet]
+        }
+
+        struct Snippet: Encodable {
             let engine: String
             let startMs: Int
             let timestamp: String
             let speaker: String?
-            let text: String
+            var text: String
         }
 
         let recording: StoredRecording
-        let title: String
-        let matchedTitle: Bool
-        let snippets: [Snippet]
+        let match: Match
     }
 
     /// Case-insensitive phrase match over each recording's title and device name, then its transcripts'
@@ -486,25 +437,13 @@ public enum AfterwordCLI {
     /// matches, the preferred one first. Keeps the input order; the caller filters which recordings to search.
     static func searchHits(query: String, in recordings: [StoredRecording], maxSnippetsPerRecording: Int = 3) -> [SearchHit] {
         recordings.concurrentMap { rec -> SearchHit? in
-            let title = displayTitle(for: rec)
-            let matchedTitle = title.localizedCaseInsensitiveContains(query)
-                || rec.manifest.sourceDevice.displayName.localizedCaseInsensitiveContains(query)
+            let matchedTitle = displayTitle(for: rec).localizedCaseInsensitiveContains(query)
+                || deviceName(of: rec).localizedCaseInsensitiveContains(query)
             var snippets: [SearchHit.Snippet] = []
+            let preferred = rec.preferredTranscript()
+            let others = rec.transcriptsByEngine.sorted { $0.key < $1.key }.map(\.value).filter { $0.engine != preferred?.engine }
 
-            let orderedTranscripts: [Transcript] = {
-                var list: [Transcript] = []
-                if let preferred = rec.preferredTranscript() {
-                    list.append(preferred)
-                }
-                for key in rec.transcriptsByEngine.keys.sorted() {
-                    if let tx = rec.transcriptsByEngine[key], tx.engine != list.first?.engine {
-                        list.append(tx)
-                    }
-                }
-                return list
-            }()
-
-            for tx in orderedTranscripts {
+            for tx in (preferred.map { [$0] } ?? []) + others {
                 let speakerMatches = tx.orderedSpeakers.contains {
                     $0.localizedCaseInsensitiveContains(query) || tx.displaySpeakerName(for: $0).localizedCaseInsensitiveContains(query)
                 }
@@ -531,7 +470,7 @@ public enum AfterwordCLI {
             }
 
             return matchedTitle || !snippets.isEmpty
-                ? SearchHit(recording: rec, title: title, matchedTitle: matchedTitle, snippets: snippets) : nil
+                ? SearchHit(recording: rec, match: .init(matchedTitle: matchedTitle, snippets: snippets)) : nil
         }.compactMap { $0 }
     }
 
@@ -544,14 +483,14 @@ public enum AfterwordCLI {
     private struct ParsedFlags {
         var rootURL: URL?
         var sinceDate: Date?
-        var device: SourceDevice?
         var engine: String?
         var format: ShowFormat?
         var limit: Int?
         var includeTrash = false
         var asJSON = false
         var positionals: [String] = []
-        /// `--source` / `--tag` / `--testing`, matched by `LibrarySearch` (shared with the Mac and iPhone library).
+        /// `--device` / `--source` / `--tag` / `--testing`, matched by `LibrarySearch` (shared with the Mac and
+        /// iPhone library).
         var library = LibrarySearch()
     }
 
@@ -580,16 +519,16 @@ public enum AfterwordCLI {
                 result.sinceDate = cutoff
             case "--device":
                 let raw = try requireValue(for: "--device").lowercased()
-                guard let device = sourceDevice(forAlias: raw) else {
+                guard let device = captureDevice(forAlias: raw) else {
                     throw CLIError(message: "invalid --device '\(raw)'. Expected watch, iphone, or mac.")
                 }
-                result.device = device
+                result.library.captureDevice = device
             case "--engine":
                 let raw = try requireValue(for: "--engine")
                 result.engine = engineID(forAlias: raw)
             case "--format":
                 let raw = try requireValue(for: "--format").lowercased()
-                guard let fmt = ShowFormat(rawValue: raw) else {
+                guard let fmt = ShowFormat(argument: raw) else {
                     let allowed = ShowFormat.allCases.map(\.rawValue).joined(separator: ", ")
                     throw CLIError(message: "invalid --format '\(raw)'. Expected one of: \(allowed).")
                 }
@@ -631,7 +570,7 @@ public enum AfterwordCLI {
     }
 
     /// `watch`, `iphone`, or `mac` (and spellings like `apple-watch`, `phone`, `macos`), case-insensitive.
-    static func sourceDevice(forAlias raw: String) -> SourceDevice? {
+    static func captureDevice(forAlias raw: String) -> CaptureDevice? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "watch", "applewatch", "apple-watch", "apple watch": return .appleWatch
         case "iphone", "phone": return .iPhone
@@ -703,7 +642,6 @@ public enum AfterwordCLI {
             guard !rec.manifest.isTombstoned else { return false }
             if !flags.includeTrash && !rec.manifest.isLive { return false }
             if let since = flags.sinceDate, rec.manifest.createdAt < since { return false }
-            if let device = flags.device, rec.manifest.sourceDevice != device { return false }
             return flags.library.matchesMetadata(rec.manifest)
         }
     }
@@ -712,7 +650,26 @@ public enum AfterwordCLI {
         if let title = recording.manifest.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             return title
         }
-        return "\(recording.manifest.sourceDevice.displayName) Recording"
+        let device = recording.manifest.captureDevice
+        return device == .unknown ? "Imported Recording" : "\(device.displayName) Recording"
+    }
+
+    /// What it was recorded on. Not `sourceDevice`: that says Mac for an import whose device isn't known, for older
+    /// builds.
+    static func deviceName(of recording: StoredRecording) -> String {
+        let device = recording.manifest.captureDevice
+        return device == .unknown ? "Unknown" : device.displayName
+    }
+
+    /// The transcript's beginning on one line: all of it, or more than `limit` characters.
+    static func opening(of transcript: Transcript, upTo limit: Int) -> String {
+        var text = ""
+        for segment in transcript.segments {
+            let words = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !words.isEmpty { text += (text.isEmpty ? "" : " ") + words }
+            if text.count > limit { break }
+        }
+        return text.replacingOccurrences(of: "\n", with: " ")
     }
 
     static func engineDisplayName(engine: String, model: String?) -> String {
@@ -754,9 +711,10 @@ public enum AfterwordCLI {
         return String(format: "%02d:%02d", minutes, seconds)
     }
 
-    static func formatDate(_ date: Date) -> String {
+    static func formatDate(_ date: Date, timeZone: TimeZone = .current) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         return formatter.string(from: date)
     }
@@ -773,5 +731,17 @@ public enum AfterwordCLI {
         } catch {
             return Output(exitCode: 1, stderr: "error: failed encoding JSON: \(error.localizedDescription)\n")
         }
+    }
+}
+
+/// Two values' fields in one JSON object.
+struct JSONFields<A: Encodable, B: Encodable>: Encodable {
+    let a: A, b: B
+
+    init(_ a: A, _ b: B) { (self.a, self.b) = (a, b) }
+
+    func encode(to encoder: Encoder) throws {
+        try a.encode(to: encoder)
+        try b.encode(to: encoder)
     }
 }

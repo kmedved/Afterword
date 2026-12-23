@@ -8,11 +8,11 @@ struct MCPTool: Sendable {
     let name: String
     let title: String
     let description: String
-    let inputSchema: MCPJSONValue
+    let inputSchema: JSONValue
     let handler: Handler
 
     /// The `tools/list` entry. The annotations tell clients the tool only reads local data.
-    var listing: MCPJSONValue {
+    var listing: JSONValue {
         [
             "name": .string(name),
             "title": .string(title),
@@ -39,7 +39,7 @@ struct MCPToolContext: Sendable {
 /// A tool's answer: `content` blocks, plus `isError` for problems the model should see and correct
 /// (bad arguments, a missing recording, a missing engine), as the MCP spec asks.
 struct MCPToolResult: Sendable, Equatable {
-    var content: [MCPJSONValue]
+    var content: [JSONValue]
     var isError = false
 
     static func text(_ blocks: String...) -> MCPToolResult {
@@ -50,8 +50,8 @@ struct MCPToolResult: Sendable, Equatable {
         MCPToolResult(content: [["type": "text", "text": .string(message)]], isError: true)
     }
 
-    var json: MCPJSONValue {
-        var fields: [String: MCPJSONValue] = ["content": .array(content)]
+    var json: JSONValue {
+        var fields: [String: JSONValue] = ["content": .array(content)]
         if isError {
             fields["isError"] = true
         }
@@ -68,9 +68,9 @@ struct MCPToolError: Error, Sendable, Equatable {
 /// Typed, strict access to a `tools/call` `arguments` object. `null` counts as absent; unknown names are refused,
 /// so there is no hidden switch (like "include trash") a caller could guess.
 struct MCPToolArguments: Sendable {
-    let values: [String: MCPJSONValue]
+    let values: [String: JSONValue]
 
-    init(_ values: [String: MCPJSONValue]) {
+    init(_ values: [String: JSONValue]) {
         self.values = values
     }
 
@@ -83,8 +83,8 @@ struct MCPToolArguments: Sendable {
     }
 
     func string(_ key: String, maxLength: Int = 256) throws -> String? {
-        guard let value = values[key], !value.isNull else { return nil }
-        guard let text = value.stringValue else {
+        guard let value = values[key], value != .null else { return nil }
+        guard let text = value.string else {
             throw MCPToolError("'\(key)' must be a string.")
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -96,22 +96,22 @@ struct MCPToolArguments: Sendable {
 
     /// Accepts JSON integers, whole-number floats, and numeric strings (some clients send `"20"`).
     func integer(_ key: String) throws -> Int? {
-        guard let value = values[key], !value.isNull else { return nil }
+        guard let value = values[key], value != .null else { return nil }
         if let whole = value.integerValue, let int = Int(exactly: whole) {
             return int
         }
-        if let text = value.stringValue, let int = Int(text.trimmingCharacters(in: .whitespaces)) {
+        if let text = value.string, let int = Int(text.trimmingCharacters(in: .whitespaces)) {
             return int
         }
         throw MCPToolError("'\(key)' must be an integer.")
     }
 
     func bool(_ key: String) throws -> Bool? {
-        guard let value = values[key], !value.isNull else { return nil }
-        if let flag = value.boolValue {
+        guard let value = values[key], value != .null else { return nil }
+        if let flag = value.bool {
             return flag
         }
-        switch value.stringValue?.lowercased() {
+        switch value.string?.lowercased() {
         case "true": return true
         case "false": return false
         default: throw MCPToolError("'\(key)' must be true or false.")
