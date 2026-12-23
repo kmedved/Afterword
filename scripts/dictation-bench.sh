@@ -37,7 +37,7 @@ for len in 02s 08s 15s 30s; do
     f="$fixtures/dictation-$len-$voice.wav"
     [[ -f "$f" ]] || { echo "Missing $f (run scripts/dictation-fixtures.sh)"; exit 1; }
     AFTERWORD_DICTATION_FIXTURE="$f" "$bin" --seed-demo -ApplePersistenceIgnoreState YES \
-      --verify-dictation "$f" --runs "$runs" --dictation-via-capture \
+      --verify-dictation "$f" --runs "$runs" \
       --dictation-engine "$engine" --parakeet-variant "$variant" --release-before-end-ms "$release_early" "${extra[@]}" 2>&1 \
       | sed -u "s|^|[$len $voice] |" >> "$log"
     rc=${pipestatus[1]}

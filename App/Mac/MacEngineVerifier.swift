@@ -73,12 +73,10 @@ enum MacEngineVerifier {
         return args[index + 1]
     }
 
-    private static func seconds(since start: ContinuousClock.Instant) -> Double {
-        (ContinuousClock.now - start) / .seconds(1)
-    }
+    private static func seconds(since start: ContinuousClock.Instant) -> Double { (ContinuousClock.now - start).seconds }
 
     private static func ms(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant = .now) -> Int {
-        Int((end - start) / .milliseconds(1))
+        (end - start).milliseconds
     }
 
     /// This process's physical footprint in MB (what memory limits count), now and at its peak.
@@ -129,12 +127,12 @@ enum MacEngineVerifier {
 
     // MARK: - Push-to-talk latency (gate G1)
 
-    /// Replays `sourceURL` through a real dictation session in 100 ms chunks paced in real time (so phrase decoding
-    /// behaves as with a live microphone), then times the release. No microphone, no insertion.
+    /// Plays `sourceURL` in real time through `MacDictationAudioCapture`'s DEBUG fixture (which needs
+    /// AFTERWORD_DICTATION_FIXTURE set to the same file) into a real dictation session, then times the release and its
+    /// adaptive tail. No microphone, no insertion.
     ///
     /// `--runs N` (5), `--dictation-engine parakeet|cohere-2b|cohere-nano|apple-speech`, `--parakeet-variant ID`,
-    /// `--locale ID`, `--dictation-via-capture` (through `MacDictationAudioCapture` and its adaptive tail),
-    /// `--release-before-end-ms N` (with it: release while still speaking), and `--dictation-contend <file>` with
+    /// `--release-before-end-ms N` (release while still speaking), and `--dictation-contend <file>` with
     /// `--contend-variant ID` (a library-style Parakeet transcription looping for the whole bench, as the hub's queue would).
     private static func verifyDictation(_ sourceURL: URL) async throws {
         let runs = try value("--runs").map { Int($0) ?? 0 } ?? 5
@@ -144,11 +142,12 @@ enum MacEngineVerifier {
         guard engines.count == 1, let engine = engines.first else {
             throw VerificationError("--verify-dictation takes one --dictation-engine.")
         }
-        // Release this long before the file ends (still speaking), so the adaptive tail runs.
         let releaseBeforeEndMs = try value("--release-before-end-ms").flatMap { Int($0) } ?? 0
-        let locale = try value("--locale").map { Locale(identifier: $0) }
-        let samples = try Audio16kReader.load(sourceURL)
-        let audioMs = samples.count / 16
+        guard let fixture = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_FIXTURE"],
+              URL(fileURLWithPath: fixture).standardizedFileURL == sourceURL.standardizedFileURL else {
+            throw VerificationError("--verify-dictation needs AFTERWORD_DICTATION_FIXTURE=\(sourceURL.path).")
+        }
+        let audioMs = try Audio16kReader.load(sourceURL).count / 16
         print("[OK] Loaded \(audioMs) ms of 16 kHz mono audio")
 
         let transcriber = MacDictationTranscriber(
@@ -196,20 +195,11 @@ enum MacEngineVerifier {
         }
 
         let warmUpStart = ContinuousClock.now
-        try await transcriber.warmUp(engine: engine, parakeetVariant: parakeetVariant, locale: locale)
+        try await transcriber.warmUp(engine: engine, parakeetVariant: parakeetVariant, locale: nil)
         print("[Dictation] warmUp \(ms(from: warmUpStart)) ms → \(await transcriber.status())")
 
-        // `--dictation-via-capture`: feed through `MacDictationAudioCapture`'s DEBUG fixture path
-        // (requires AFTERWORD_DICTATION_FIXTURE set to the same file) instead of direct appends.
-        var capture: MacDictationAudioCapture?
-        if has("--dictation-via-capture") {
-            guard let fixture = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_FIXTURE"],
-                  URL(fileURLWithPath: fixture).standardizedFileURL == sourceURL.standardizedFileURL else {
-                throw VerificationError("--dictation-via-capture needs AFTERWORD_DICTATION_FIXTURE=\(sourceURL.path).")
-            }
-            capture = MacDictationAudioCapture(log: log)
-        }
-        defer { capture?.shutdown() }
+        let capture = MacDictationAudioCapture(log: log)
+        defer { capture.shutdown() }
 
         var finishTimes: [Int] = []
         // G1: key-up → paste posted (tail + finish + pipeline + paste) and capture end → paste posted.
@@ -226,7 +216,7 @@ enum MacEngineVerifier {
             let session = try await transcriber.beginSession(
                 engine: engine,
                 parakeetVariant: parakeetVariant,
-                context: MacDictationRecognitionContext(locale: locale, contextualStrings: [])
+                context: MacDictationRecognitionContext(locale: nil, contextualStrings: [])
             )
             let beginMs = ms(from: beginStart)
             let partialCount = Task.detached { () -> Int in
@@ -237,31 +227,16 @@ enum MacEngineVerifier {
                 return count
             }
 
-            var captureDetail = ""
-            let keyUp: ContinuousClock.Instant
-            let captureEnd: ContinuousClock.Instant
-            if let capture {
-                // The capture's DEBUG fixture feeds the file (then silence) in real time; release
-                // when the file has played, then the adaptive tail runs as on a real release.
-                let levels = LevelCount()
-                capture.onLevel = { _ in levels.count += 1 }
-                try await capture.begin(sink: session)
-                try await Task.sleep(for: .milliseconds(max(0, audioMs - releaseBeforeEndMs)))
-                keyUp = .now
-                let summary = await capture.finish(tailMs: 250)
-                captureEnd = .now
-                captureDetail = ", adaptive tail \(ms(from: keyUp, to: captureEnd)) ms, captured \(summary.durationMs) ms, "
-                    + "peak \(String(format: "%.2f", summary.peakLevel)), levels \(levels.count), device \(summary.deviceName ?? "-")"
-            } else {
-                let start = ContinuousClock.now
-                for (chunk, index) in stride(from: 0, to: samples.count, by: 1_600).enumerated() {
-                    // A live tap delivers each chunk once its audio has been captured.
-                    try await Task.sleep(until: start.advanced(by: .milliseconds(100 * (chunk + 1))), clock: .continuous)
-                    session.append(Array(samples[index..<min(samples.count, index + 1_600)]))
-                }
-                keyUp = .now
-                captureEnd = keyUp
-            }
+            // The fixture feeds the file (then silence); release when it has played, as on a real key-up.
+            let levels = LevelCount()
+            capture.onLevel = { _ in levels.count += 1 }
+            try await capture.begin(sink: session)
+            try await Task.sleep(for: .milliseconds(max(0, audioMs - releaseBeforeEndMs)))
+            let keyUp = ContinuousClock.now
+            let captured = await capture.finish(tailMs: 250)
+            let captureEnd = ContinuousClock.now
+            let captureDetail = "adaptive tail \(ms(from: keyUp, to: captureEnd)) ms, captured \(captured.durationMs) ms, "
+                + "peak \(String(format: "%.2f", captured.peakLevel)), levels \(levels.count), device \(captured.deviceName ?? "-")"
             let finishStart = ContinuousClock.now
             let result = try await session.finish()
             let finishMs = ms(from: finishStart)
@@ -293,7 +268,7 @@ enum MacEngineVerifier {
                 captureEndToPasteTimes.append(captureEndToPaste)
             }
 
-            print("[Run \(run)/\(runs)] key-up→paste \(keyUpToPaste) ms, capture-end→paste \(captureEndToPaste) ms, finish \(finishMs) ms (session \(result.finishMs) ms), pipeline \(output.formatMs) ms, begin \(beginMs) ms, audio \(result.audioDurationMs) ms, partials \(await partialCount.value)\(captureDetail)")
+            print("[Run \(run)/\(runs)] key-up→paste \(keyUpToPaste) ms, capture-end→paste \(captureEndToPaste) ms, finish \(finishMs) ms (session \(result.finishMs) ms), pipeline \(output.formatMs) ms, begin \(beginMs) ms, audio \(result.audioDurationMs) ms, partials \(await partialCount.value), \(captureDetail)")
             // Never the transcript itself: bench logs end up on disk.
             print("    text \(result.rawText.count) chars\(result.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? " (EMPTY — counts as a failed run)" : "")")
         }
@@ -306,13 +281,12 @@ enum MacEngineVerifier {
         func summary(_ values: [Int]) -> String {
             "p50 \(percentile(values, 0.5)) ms, p95 \(percentile(values, 0.95)) ms, max \(values.max() ?? 0) ms"
         }
-        let mode = capture == nil ? "direct" : "via-capture"
-        print("[Dictation \(label)] \(audioMs) ms audio × \(runs) runs (\(mode)): finish \(summary(finishTimes))")
+        print("[Dictation \(label)] \(audioMs) ms audio × \(runs) runs: finish \(summary(finishTimes))")
         // Component latency: release → adaptive tail → recognition → pipeline → paste payload
         // written and ⌘V built. The production focus check and event post add a few ms and are
         // measured live by the app's own stage timings (Settings → Dictation → Performance).
         let gatePass = emptyRuns == 0 && !keyUpToPasteTimes.isEmpty && percentile(keyUpToPasteTimes, 0.95) < 300
-        print("[G1 \(label)] \(sourceURL.lastPathComponent) \(audioMs) ms × \(runs) (\(mode), component): key-up→paste \(summary(keyUpToPasteTimes)); capture-end→paste \(summary(captureEndToPasteTimes)); empty runs \(emptyRuns); gate p95 < 300 ms: \(gatePass ? "PASS" : "FAIL")")
+        print("[G1 \(label)] \(sourceURL.lastPathComponent) \(audioMs) ms × \(runs) (component): key-up→paste \(summary(keyUpToPasteTimes)); capture-end→paste \(summary(captureEndToPasteTimes)); empty runs \(emptyRuns); gate p95 < 300 ms: \(gatePass ? "PASS" : "FAIL")")
         await transcriber.unload()
     }
 
@@ -773,7 +747,7 @@ extension MacEngineVerifier {
 ///   to 30 s and its recording path beyond, the file for Parakeet and Apple Speech. `dictation`: the warm push-to-talk
 ///   decoders. `recording`: each file is handed whole to the engine's `TranscriptionEngine.transcribe(audioURL:)`,
 ///   as the library queue reads a recording.
-/// - `--bench-denoise [--denoise-quality v1.3|v1.2]` and `--bench-diarize` (recording path): the library queue's
+/// - `--bench-denoise` and `--bench-diarize` (recording path): the library queue's
 ///   LocalVQE and speaker stages before/around recognition; rows then carry `segments` and `turns` with speakers.
 /// - `--bench-repeats N`: each clip N times back to back; `distinct_hyps` counts the different texts (1 = deterministic).
 /// - `--bench-timing` (Cohere): rows carry `words` from the 10 ms alignment heads. It changes what is measured.
@@ -849,7 +823,7 @@ extension MacEngineVerifier {
         var meta = target.description
         meta["scratch_dir"] = scratch?.path
         if has("--bench-denoise") {
-            meta["denoise"] = ["quality": try benchDenoiseQuality().rawValue, "model_dir": benchModels("Denoiser").path]
+            meta["denoise"] = ["quality": DenoiseQuality.best.rawValue, "model_dir": benchModels("Denoiser").path]
         }
         if has("--bench-diarize") {
             meta["diarize"] = ["model_dir": benchModels("Diarizer").path]
@@ -1096,23 +1070,16 @@ extension MacEngineVerifier {
         }
     }
 
-    private static func benchDenoiseQuality() throws -> DenoiseQuality {
-        guard let quality = DenoiseQuality(rawValue: try value("--denoise-quality") ?? DenoiseQuality.best.rawValue) else {
-            throw VerificationError("--denoise-quality must be v1.3 or v1.2.")
-        }
-        return quality
-    }
-
     /// One recording through the library queue's stages, as `TranscriptionCoordinator` runs them: `--bench-denoise`,
     /// `--bench-diarize`, then `engine`, which reads the file itself.
     private static func benchPipeline(_ engine: any TranscriptionEngine, scratch: URL?) async throws -> (URL) async throws -> BenchOutput {
-        var denoiser: (service: AudioDenoiseService, quality: DenoiseQuality)?
+        var denoiser: AudioDenoiseService?
         if has("--bench-denoise") {
-            let service = AudioDenoiseService(modelsRootURL: benchModels("Denoiser"), log: log), quality = try benchDenoiseQuality()
-            guard await service.isModelInstalled(quality: quality) else {
-                throw VerificationError("--bench-denoise needs the \(quality.rawValue) noise cleaner installed (the bench never downloads).")
+            let service = AudioDenoiseService(modelsRootURL: benchModels("Denoiser"), log: log)
+            guard await service.isModelInstalled(quality: .best) else {
+                throw VerificationError("--bench-denoise needs the \(DenoiseQuality.best.rawValue) noise cleaner installed (the bench never downloads).")
             }
-            denoiser = (service, quality)
+            denoiser = service
         }
         var diarizer: SpeakerDiarizationService?
         if has("--bench-diarize") {
@@ -1131,7 +1098,7 @@ extension MacEngineVerifier {
             var tempDirectory: URL?
             defer { tempDirectory.map { try? FileManager.default.removeItem(at: $0) } }
             if let denoiser {
-                let cleaned = try await denoiser.service.denoiseToTemporaryWAV(from: url, quality: denoiser.quality, temporaryRoot: scratch)
+                let cleaned = try await denoiser.denoiseToTemporaryWAV(from: url, quality: .best, temporaryRoot: scratch)
                 tempDirectory = cleaned.tempDirectoryURL
                 workingURL = cleaned.audioURL
                 // LocalVQE's safety check may have kept the original audio.
@@ -1145,16 +1112,11 @@ extension MacEngineVerifier {
                 stages["diarize"] = seconds(since: stage)
             }
             let stage = ContinuousClock.now
-            var transcript: Transcript
-            if !turns.isEmpty, let parakeet = engine as? ParakeetTranscriptionEngine {
-                transcript = try await parakeet.transcribe(recordingId: UUID(), audioURL: workingURL, locale: english, diarizedTurns: turns)
-            } else if !turns.isEmpty, let cohere = engine as? CohereTranscriptionEngine {
-                transcript = try await cohere.transcribe(recordingId: UUID(), audioURL: workingURL, locale: english, diarizedTurns: turns)
-            } else {
-                transcript = try await engine.transcribe(recordingId: UUID(), audioURL: workingURL, locale: english)
-                if !turns.isEmpty {
-                    transcript = transcript.withSegments(SpeakerAlignment.assignSpeakers(to: transcript.segments, turns: turns))
-                }
+            var transcript = try await engine.transcribe(
+                recordingId: UUID(), audioURL: workingURL, locale: english, diarizedTurns: turns.isEmpty ? nil : turns
+            )
+            if !turns.isEmpty, !engine.supportsWordSpeakers {
+                transcript = transcript.withSegments(SpeakerAlignment.assignSpeakers(to: transcript.segments, turns: turns))
             }
             stages["asr"] = seconds(since: stage)
             let elapsed = seconds(since: start)
@@ -1173,7 +1135,7 @@ extension MacEngineVerifier {
         }
     }
 
-    /// A short temporary copy of `url`'s first seconds, to warm the recording path without paying for a whole meeting.
+    /// A short copy of `url`'s first seconds, to warm the recording path without paying for a whole meeting.
     private static func benchWarmupFile(from url: URL, seconds: Double) throws -> URL {
         let source = try AVAudioFile(forReading: url)
         let frames = AVAudioFrameCount(min(Double(source.length), seconds * source.processingFormat.sampleRate))
@@ -1181,17 +1143,11 @@ extension MacEngineVerifier {
             throw VerificationError("Could not read \(url.lastPathComponent) for warm-up.")
         }
         try source.read(into: buffer, frameCount: frames)
-        let out = FileManager.default.temporaryDirectory.appendingPathComponent("afterword-bench-warmup-\(UUID().uuidString).caf")
-        let writer = try AVAudioFile(
-            forWriting: out, settings: source.processingFormat.settings,
-            commonFormat: source.processingFormat.commonFormat, interleaved: source.processingFormat.isInterleaved
-        )
-        try writer.write(from: buffer)
-        return out
+        return try benchWarmupFile(buffer, in: nil)
     }
 
     /// Quiet deterministic noise, for warming the recording path when no clip is readable.
-    private static func benchSyntheticWarmupFile(seconds: Double, in directory: URL? = nil) throws -> URL {
+    private static func benchSyntheticWarmupFile(seconds: Double, in directory: URL?) throws -> URL {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(seconds * 16_000)),
               let channel = buffer.floatChannelData?[0] else {
@@ -1203,10 +1159,15 @@ extension MacEngineVerifier {
             state = state &* 1_664_525 &+ 1_013_904_223
             channel[index] = (Float(state >> 8) / Float(1 << 24) - 0.5) * 0.002
         }
+        return try benchWarmupFile(buffer, in: directory)
+    }
+
+    private static func benchWarmupFile(_ buffer: AVAudioPCMBuffer, in directory: URL?) throws -> URL {
         let out = (directory ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent("afterword-bench-warmup-\(UUID().uuidString).caf")
-        let writer = try AVAudioFile(forWriting: out, settings: format.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-        try writer.write(from: buffer)
+        let format = buffer.format
+        try AVAudioFile(forWriting: out, settings: format.settings, commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+            .write(from: buffer)
         return out
     }
 
