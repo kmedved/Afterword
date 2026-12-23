@@ -584,6 +584,54 @@ struct PendingRecordingDurabilityTests {
         #expect(FileManager.default.fileExists(atPath: otherWAV.path))
     }
 
+    // MARK: Records that can't be saved
+
+    @Test("A phrase the keyboard said it couldn't transcribe never types itself in when that can't be saved, and is called kept only if it is", arguments: [5.0, 120])
+    func unsavedReport(secondsAgo: TimeInterval) async throws {
+        let audio = directory.appendingPathComponent("audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+        let wav = KeyboardCaptureFiles.makeURL(in: audio)
+        try Data(repeating: 1, count: 4096).write(to: wav)
+        let record = KeyboardPendingRecording(
+            fileName: wav.lastPathComponent, document: UUID(), style: .clean, seconds: 4,
+            recordedAt: Date().timeIntervalSince1970 - secondsAgo
+        )
+        KeyboardPendingRecordingStore.begin(record, bridge: bridge, directory: audio)
+        try refuseWrites(to: bridge)
+        let isKept = KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: true, directory: audio)
+        try refuseWrites(to: bridge, false)
+        // The record still says it may type itself in for a minute: only after that is it safe to keep.
+        #expect(isKept == (secondsAgo > KeyboardPendingRecording.insertsWithin))
+        #expect(FileManager.default.fileExists(atPath: wav.path) == isKept)
+
+        // This keyboard's next retry, or a new one's: it goes by what's on disk either way.
+        KeyboardPendingRecordingStore.keyboardAppeared()
+        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio) == isKept)
+        guard KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio) else { return }
+        #expect(try await retryNext(bridge: bridge, audio: audio, text: "Said again since.").1 == .held)
+        #expect(bridge.heldDictation?.text == "Said again since." && bridge.heldDictation?.document == nil)
+    }
+
+    @Test("A last try whose text can't be held, nor its attempt given back, isn't called kept while the next sweep deletes it")
+    func unsavedAttempt() async throws {
+        let (_, wav) = try makeRecording(in: directory, bridge: bridge, attempts: KeyboardPendingRecording.maxAttempts - 1)
+        let audio = wav.deletingLastPathComponent()
+        let started = KeyboardPendingRecordingStore.retry(bridge: bridge, directory: audio, transcribe: { _, _ in
+            try? refuseWrites(to: bridge)
+            return .init(text: "Words.", style: .clean, keep: false)
+        })
+        #expect(await (try #require(started)).value == .discarded)
+        try refuseWrites(to: bridge, false)
+        KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge, directory: audio)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
+        #expect(bridge.pendingRecordings.isEmpty)
+    }
+
+    /// The App Group can be read, but takes no writes (as with a full disk).
+    private func refuseWrites(to bridge: KeyboardBridge, _ refused: Bool = true) throws {
+        try FileManager.default.setAttributes([.posixPermissions: refused ? 0o500 : 0o700], ofItemAtPath: bridge.directory.path)
+    }
+
     /// The App Group refuses every record from now on: a folder sits in its lock file's place.
     private func refuseRecords(_ bridge: KeyboardBridge) throws {
         let lock = bridge.directory.appendingPathComponent(".bridge.lock", isDirectory: true)

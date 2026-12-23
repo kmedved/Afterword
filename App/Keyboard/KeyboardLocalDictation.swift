@@ -1856,7 +1856,9 @@ enum KeyboardPendingRecordings {
                         bridge: bridge
                     )
                 }
-                if let finished = box.finished, case .text = finished.outcome {
+                if settlement == .discarded, box.finished?.outcome != .nothingHeard {
+                    settled(KeyboardFallbackNotice(title: "Couldn't keep the dictation", detail: "Dictate it again"))
+                } else if let finished = box.finished, case .text = finished.outcome {
                     settled(KeyboardLocalDictation.fallbackNotice(finished))
                 } else {
                     settled(nil)

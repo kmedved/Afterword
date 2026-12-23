@@ -53,15 +53,20 @@ public enum KeyboardPendingRecordingStore {
         if let bridge, !save(record, bridge: bridge) { log("unsaved", record) }
     }
 
-    /// Saves `record` and returns whether a later keyboard can find it: one saved earlier for the
-    /// same recording will do.
+    /// Saves `record` and returns whether a later keyboard can use what's on disk. When the save
+    /// fails, one saved earlier for the same recording will do if it's still to be tried, cleaned up
+    /// alike, and types itself into no field `record` wouldn't.
     private static func save(_ record: KeyboardPendingRecording, bridge: KeyboardBridge) -> Bool {
-        bridge.savePendingRecording(record) || bridge.pendingRecordings.contains { $0.id == record.id }
+        if bridge.savePendingRecording(record) { return true }
+        guard let saved = bridge.pendingRecordings.first(where: { $0.id == record.id }) else { return false }
+        let field = saved.insertDocument()
+        return saved.disposition() == .retry && saved.blocksCleanup == record.blocksCleanup
+            && (field == nil || field == record.insertDocument())
     }
 
     /// Its transcription ended without text to hold. Kept: the WAV and its record stay (marked as
-    /// reported) for another try. Otherwise (delivered, nothing heard, cancelled, or no record could
-    /// be saved to find the WAV by) they go. Returns whether it's kept.
+    /// reported) for another try. Otherwise (delivered, nothing heard, cancelled, or its record
+    /// couldn't be saved as it must be) they go. Returns whether it's kept.
     @discardableResult
     public static func end(
         _ record: KeyboardPendingRecording,
@@ -121,7 +126,7 @@ public enum KeyboardPendingRecordingStore {
         case holdFailed
         /// No text; kept for the next keyboard.
         case kept
-        /// The WAV went: there was no text, or no record could be saved to find it by.
+        /// The WAV went: there was no text, or its record couldn't be saved as it must be.
         case discarded
     }
 
@@ -157,7 +162,7 @@ public enum KeyboardPendingRecordingStore {
                         return .holdFailed
                     }
                 }
-                // Without a record nothing could find it again, and speech must not linger.
+                // Nothing could find it again, or the next sweep would drop it; speech must not linger.
                 discard(url)
                 return .discarded
             }
