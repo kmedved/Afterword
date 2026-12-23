@@ -579,13 +579,17 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// Reconciles local personal dictionary & optional per-app profile overrides into the `Library`-zone
     /// sync ledger and queues any changed/tombstoned per-entry records for CloudKit upload (the next
     /// `syncNow` sends them). Returns the ledger, for the caller to show on this device.
+    /// `startedFrom`: a Mac copy that ran beside the ledger's owner passes what it launched with.
     func recordLocalDictation(
         vocabulary: DictationVocabulary,
         appProfiles: DictationAppProfiles?,
-        atLaunch: Bool
+        atLaunch: Bool,
+        startedFrom: (vocabulary: DictationVocabulary, appProfiles: DictationAppProfiles)? = nil
     ) -> (ledger: DictationSyncLedger, hasLocalChanges: Bool) {
         let previous = dictationLedger
-        if atLaunch {
+        if let startedFrom {
+            dictationLedger.rebase(onto: startedFrom.vocabulary, appProfiles: startedFrom.appProfiles)
+        } else if atLaunch {
             dictationLedger.forgetMissingFromBase(vocabulary: vocabulary, appProfiles: appProfiles)
         }
         let dirty = dictationLedger.reconcileLocal(vocabulary: vocabulary, appProfiles: appProfiles)

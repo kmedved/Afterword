@@ -123,7 +123,15 @@ final class AfterwordStore: ObservableObject {
     private static let lastTrashPurgeKey = "afterword.mac.lastExpiredTrashPurgeAt"
     private var isPurgingExpiredTrash = false
     private var trashPurgeTimer: Timer?
+    /// Held from launch to exit by the one copy of Afterword that owns this library (`claimLibrary`).
+    private var libraryLock: ExclusiveFileLock?
+    /// The dictionary and per-app profiles this copy launched with, when another copy owned the library: what
+    /// changed here meanwhile is measured against them once this copy syncs (`runDictationExchange`).
+    private var dictationBeforeOwning: (vocabulary: DictationVocabulary, appProfiles: DictationAppProfiles)?
     #endif
+    /// False only on a Mac where another copy of Afterword has this library open. That copy runs launch recovery,
+    /// the transcription queue and iCloud sync; this one shows the library and saves what it records and imports.
+    private var ownsLibrary = true
     private var cancellables: Set<AnyCancellable> = []
 
     init(rootURL: URL? = nil) {
@@ -238,6 +246,9 @@ final class AfterwordStore: ObservableObject {
         guard !didStart else { return }
         didStart = true
         log.info("Starting Afterword on \(device.displayName) (\(ProcessInfo.processInfo.operatingSystemVersionString))")
+        #if os(macOS)
+        claimLibrary()
+        #endif
 
         #if os(watchOS)
         do {
@@ -285,77 +296,7 @@ final class AfterwordStore: ObservableObject {
         #endif
 
         #if os(iOS) || os(macOS)
-        if !DemoSeedService.shouldSeedOnLaunch {
-            // Mac: other Macs' pinned-project symbols feed this Mac's dictation (names only).
-            #if os(macOS)
-            let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = { [weak self] change in
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        self?.dictation?.applySyncedProjectSymbols(change)
-                    }
-                }
-            }
-            #else
-            let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = nil
-            #endif
-            do {
-                let sync = try AfterwordCloudSync(
-                    role: device == .iPhone ? .phone : .mac,
-                    repository: repository,
-                    rootURL: rootURL.appendingPathComponent("CloudKit", isDirectory: true),
-                    log: log,
-                    onLibraryChanged: { [weak self] in
-                        DispatchQueue.main.async {
-                            Task { @MainActor [weak self] in
-                                await self?.handleRemoteLibraryChange()
-                            }
-                        }
-                    },
-                    onStatusChanged: { [weak self] status in
-                        DispatchQueue.main.async {
-                            MainActor.assumeIsolated {
-                                self?.syncStatus = status
-                            }
-                        }
-                    },
-                    onRecordingsRemoved: { [weak self] recordingIDs in
-                        DispatchQueue.main.async {
-                            Task { @MainActor [weak self] in
-                                await self?.handleRemoteRemoval(of: recordingIDs)
-                            }
-                        }
-                    },
-                    onDictationLedgerChanged: { [weak self] in
-                        DispatchQueue.main.async {
-                            Task { @MainActor [weak self] in
-                                await self?.syncDictation(applyingLedger: true)
-                            }
-                        }
-                    },
-                    onProjectSymbolsChanged: projectSymbolsChanged
-                )
-                cloudSync = sync
-                // Start CKSyncEngine eagerly so silent push/background wakes process even before UI opens.
-                // Words the keyboard added while the app wasn't running are recorded first, before any
-                // remote change is fetched; `startIfNeeded` queues them for upload.
-                Task { [weak self] in
-                    await self?.exchangeDictation(applyingLedger: true, atLaunch: true)
-                    await sync.startIfNeeded()
-                }
-                #if os(macOS)
-                let watcher = ImportLibraryChangeWatcher(libraryRoot: rootURL) { [weak self] in
-                    Task { @MainActor [weak self] in await self?.handleExternalImportChange() }
-                }
-                watcher.start()
-                importChangeWatcher = watcher
-                #endif
-            } catch {
-                log.error("Failed initializing AfterwordCloudSync: \(error)")
-                syncStatus = .error(error.localizedDescription)
-            }
-        } else {
-            syncStatus = .synced(Date())
-        }
+        if ownsLibrary { startCloudSync() }
         #endif
 
         #if !os(watchOS)
@@ -372,7 +313,8 @@ final class AfterwordStore: ObservableObject {
         do {
             let coordinator = try TranscriptionCoordinator(
                 repository: repository,
-                stateFileURL: rootURL.appendingPathComponent("TranscriptionQueue.json"),
+                // The copy that owns the library is still writing the queue; `takeOverLibrary` opens it.
+                stateFileURL: ownsLibrary ? transcriptionQueueURL : nil,
                 modelsRootURL: modelsRoot.appendingPathComponent("WhisperKit", isDirectory: true),
                 parakeetModelsRootURL: parakeetModelsRoot,
                 cohereModelsRootURL: modelsRoot.appendingPathComponent("Cohere", isDirectory: true),
@@ -497,6 +439,9 @@ final class AfterwordStore: ObservableObject {
                 }
             }
             dictation = controller
+            if !ownsLibrary {
+                dictationBeforeOwning = (controller.preferences.vocabulary, controller.preferences.appProfiles)
+            }
             controller.start()
             if let coordinator = transcription {
                 // Settings' Remove unloads the model from dictation first; a download (or removal)
@@ -536,6 +481,147 @@ final class AfterwordStore: ObservableObject {
         }
         #endif
     }
+
+    #if os(macOS)
+    // MARK: - One library owner per Mac
+
+    /// Makes this copy the library's owner, or leaves that to the copy that already is and keeps trying. Launching a
+    /// second copy happens on purpose (a debug build beside the installed app) and in passing: after an update or a
+    /// restart the new copy starts while the old one is still quitting.
+    private func claimLibrary() {
+        #if DEBUG
+        // A verifier only reads its own files and exits. It never takes the library from the app.
+        if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--verify-") }) {
+            ownsLibrary = false
+            return
+        }
+        #endif
+        let lockURL = ExclusiveFileLock.libraryLockURL(libraryRoot: rootURL)
+        try? FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        switch ExclusiveFileLock.claim(lockURL) {
+        case .held(let lock):
+            libraryLock = lock
+        case .unavailable(let reason):
+            log.warning("Couldn't lock the library (\(reason)); starting without the lock")
+        case .inUse:
+            ownsLibrary = false
+            log.info("Another Afterword has this library open; recovery, transcription and iCloud sync wait for it to quit")
+            Task { @MainActor [weak self] in
+                while true {
+                    try? await Task.sleep(for: .seconds(2))
+                    guard let self else { return }
+                    if case .held(let lock) = ExclusiveFileLock.claim(lockURL) {
+                        self.takeOverLibrary(lock)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    /// The other copy quit: starts what `startServices` and launch recovery left to it.
+    private func takeOverLibrary(_ lock: ExclusiveFileLock) {
+        libraryLock = lock
+        ownsLibrary = true
+        log.info("This copy now owns the library; starting recovery, transcription and iCloud sync")
+        startCloudSync()
+        transcription?.openQueue(at: transcriptionQueueURL)
+        // What this Mac's pinned projects hold now, for the other Macs.
+        dictation?.rescanPinnedProjects()
+        Task { await performLaunchRecovery() }
+    }
+    #endif
+
+    #if !os(watchOS)
+    private var transcriptionQueueURL: URL {
+        rootURL.appendingPathComponent("TranscriptionQueue.json")
+    }
+
+    /// Edits and on-demand work are refused while another copy owns the library: that copy wouldn't see them, and
+    /// only it sends changes to iCloud.
+    private func requireLibrary() -> Bool {
+        if !ownsLibrary {
+            bannerMessage = "Another copy of Afterword has this library open. Quit it, then try again."
+        }
+        return ownsLibrary
+    }
+    #endif
+
+    #if os(iOS) || os(macOS)
+    private func startCloudSync() {
+        if !DemoSeedService.shouldSeedOnLaunch {
+            // Mac: other Macs' pinned-project symbols feed this Mac's dictation (names only).
+            #if os(macOS)
+            let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = { [weak self] change in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.dictation?.applySyncedProjectSymbols(change)
+                    }
+                }
+            }
+            #else
+            let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = nil
+            #endif
+            do {
+                let sync = try AfterwordCloudSync(
+                    role: device == .iPhone ? .phone : .mac,
+                    repository: repository,
+                    rootURL: rootURL.appendingPathComponent("CloudKit", isDirectory: true),
+                    log: log,
+                    onLibraryChanged: { [weak self] in
+                        DispatchQueue.main.async {
+                            Task { @MainActor [weak self] in
+                                await self?.handleRemoteLibraryChange()
+                            }
+                        }
+                    },
+                    onStatusChanged: { [weak self] status in
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                self?.syncStatus = status
+                            }
+                        }
+                    },
+                    onRecordingsRemoved: { [weak self] recordingIDs in
+                        DispatchQueue.main.async {
+                            Task { @MainActor [weak self] in
+                                await self?.handleRemoteRemoval(of: recordingIDs)
+                            }
+                        }
+                    },
+                    onDictationLedgerChanged: { [weak self] in
+                        DispatchQueue.main.async {
+                            Task { @MainActor [weak self] in
+                                await self?.syncDictation(applyingLedger: true)
+                            }
+                        }
+                    },
+                    onProjectSymbolsChanged: projectSymbolsChanged
+                )
+                cloudSync = sync
+                // Start CKSyncEngine eagerly so silent push/background wakes process even before UI opens.
+                // Words the keyboard added while the app wasn't running are recorded first, before any
+                // remote change is fetched; `startIfNeeded` queues them for upload.
+                Task { [weak self] in
+                    await self?.exchangeDictation(applyingLedger: true, atLaunch: true)
+                    await sync.startIfNeeded()
+                }
+                #if os(macOS)
+                let watcher = ImportLibraryChangeWatcher(libraryRoot: rootURL) { [weak self] in
+                    Task { @MainActor [weak self] in await self?.handleExternalImportChange() }
+                }
+                watcher.start()
+                importChangeWatcher = watcher
+                #endif
+            } catch {
+                log.error("Failed initializing AfterwordCloudSync: \(error)")
+                syncStatus = .error(error.localizedDescription)
+            }
+        } else {
+            syncStatus = .synced(Date())
+        }
+    }
+    #endif
 
     #if !os(watchOS)
     /// Where Parakeet's models live. On iPhone, in the App Group, so the keyboard can load them too
@@ -577,6 +663,14 @@ final class AfterwordStore: ObservableObject {
 
     func performLaunchRecovery() async {
         startServices()
+        #if os(macOS)
+        guard ownsLibrary else {
+            // `takeOverLibrary` runs the recovery. Until then, drafts may be the other copy's live recording.
+            await refreshLibrary()
+            await transcription?.refreshEngines()
+            return
+        }
+        #endif
         if let launchRecoveryTask {
             await launchRecoveryTask.value
             return
@@ -637,6 +731,12 @@ final class AfterwordStore: ObservableObject {
 
     func handleSceneBecameActive() async {
         startServices()
+        #if os(macOS)
+        guard ownsLibrary else {
+            await refreshLibrary()
+            return
+        }
+        #endif
         // On a cold launch, activation arrives while launch recovery runs: let it finish (it already syncs)
         // instead of racing it with a second drain and sync.
         if let launchRecoveryTask {
@@ -914,6 +1014,14 @@ final class AfterwordStore: ObservableObject {
     /// then applies the audio cache limit now that the upload may be confirmed).
     private func syncNewRecordingInBackground(_ id: UUID) {
         guard !DemoSeedService.shouldSeedOnLaunch else { return }
+        #if os(macOS)
+        guard ownsLibrary else {
+            // The copy that owns the library uploads and transcribes it, found by the same scan as an import. If that
+            // copy quits first, the next owner's launch scan finds it: anything iCloud never confirmed is uploaded.
+            _ = try? ImportLibraryChangeSignal.post(libraryRoot: rootURL, reason: "recording")
+            return
+        }
+        #endif
         Task { @MainActor [weak self] in
             guard let self else { return }
             #if os(iOS)
@@ -981,8 +1089,10 @@ final class AfterwordStore: ObservableObject {
         var (ledger, hasLocalChanges) = await cloudSync.recordLocalDictation(
             vocabulary: dictation.preferences.vocabulary,
             appProfiles: dictation.preferences.appProfiles,
-            atLaunch: atLaunch
+            atLaunch: atLaunch,
+            startedFrom: dictationBeforeOwning
         )
+        dictationBeforeOwning = nil
         guard applyingLedger else { return hasLocalChanges }
         dictation.applySyncedLedger(ledger)
         ledger.matchBase(vocabulary: dictation.preferences.vocabulary, appProfiles: dictation.preferences.appProfiles)
@@ -1062,7 +1172,7 @@ final class AfterwordStore: ObservableObject {
     func updateTags(ids: Set<UUID>, adding: [String], removing: [String] = []) async {
         let add = RecordingTags.normalized(adding)
         let remove = Set(RecordingTags.normalized(removing))
-        guard !add.isEmpty || !remove.isEmpty else { return }
+        guard !add.isEmpty || !remove.isEmpty, requireLibrary() else { return }
         var changed: [UUID] = []
         for id in ids {
             guard let current = (liveRecordings + trashedRecordings).first(where: { $0.id == id })?.manifest else { continue }
@@ -1083,6 +1193,7 @@ final class AfterwordStore: ObservableObject {
 
     /// Marks or unmarks recordings "Use for testing" (imports start unmarked).
     func setTesting(ids: Set<UUID>, marked: Bool) async {
+        guard requireLibrary() else { return }
         var changed: [UUID] = []
         for id in ids {
             guard let current = (liveRecordings + trashedRecordings).first(where: { $0.id == id })?.manifest,
@@ -1245,6 +1356,7 @@ final class AfterwordStore: ObservableObject {
     }
 
     private func downloadAudio(for recordingID: UUID) async -> StoredRecording? {
+        guard requireLibrary() else { return nil }
         downloadingAudioIDs.insert(recordingID)
         defer { downloadingAudioIDs.remove(recordingID) }
 
@@ -1354,6 +1466,7 @@ final class AfterwordStore: ObservableObject {
     // MARK: - Edit, Trash, Restore, Purge
 
     func renameRecording(id: UUID, title: String) async {
+        guard requireLibrary() else { return }
         let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             _ = try await repository.updateTitle(id: id, title: cleaned.isEmpty ? nil : cleaned, modifiedAt: Date())
@@ -1367,6 +1480,7 @@ final class AfterwordStore: ObservableObject {
     }
 
     func trashRecording(id: UUID) async {
+        guard requireLibrary() else { return }
         playback.stopIfPlaying(recordingID: id)
         do {
             // Persist Trash state BEFORE cancelling the transcription queue so the drain loop can never pick it up again.
@@ -1382,6 +1496,7 @@ final class AfterwordStore: ObservableObject {
     }
 
     func restoreRecording(id: UUID) async {
+        guard requireLibrary() else { return }
         do {
             _ = try await repository.restoreRecording(id: id)
             await refreshLibrary()
@@ -1397,6 +1512,7 @@ final class AfterwordStore: ObservableObject {
     }
 
     func deletePermanently(id: UUID, isAutoExpiry: Bool = false) async {
+        guard requireLibrary() else { return }
         guard let cloudSync, !DemoSeedService.shouldSeedOnLaunch else {
             playback.stopIfPlaying(recordingID: id)
             _ = try? await repository.purgeToTombstone(id: id)
@@ -1511,6 +1627,7 @@ final class AfterwordStore: ObservableObject {
         denoiseOverride: Bool? = nil,
         diarizeOverride: Bool? = nil
     ) async {
+        guard requireLibrary() else { return }
         inFlightProtectedAudioIDs.insert(recordingID)
         defer { inFlightProtectedAudioIDs.remove(recordingID) }
         if let local = try? await repository.loadRecording(id: recordingID), !local.hasLocalAudio {
@@ -1529,7 +1646,7 @@ final class AfterwordStore: ObservableObject {
 
     /// Runs on-device speaker identification on an existing transcript (downloading audio on demand first).
     func identifySpeakers(recordingID: UUID, engineID: String) async {
-        guard let transcription else { return }
+        guard let transcription, requireLibrary() else { return }
         inFlightProtectedAudioIDs.insert(recordingID)
         defer { inFlightProtectedAudioIDs.remove(recordingID) }
         guard await ensureLocalAudioDownloaded(for: recordingID) != nil else {
@@ -1564,6 +1681,7 @@ final class AfterwordStore: ObservableObject {
 
     /// Renames (or resets with `nil`) a diarized speaker label on one transcript and syncs it.
     func renameSpeaker(recordingID: UUID, engineID: String, rawSpeaker: String, newName: String?) async {
+        guard requireLibrary() else { return }
         do {
             guard let recording = try await repository.loadRecording(id: recordingID),
                   !recording.manifest.isTombstoned,

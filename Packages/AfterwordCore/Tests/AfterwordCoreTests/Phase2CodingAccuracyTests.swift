@@ -460,6 +460,28 @@ struct DictationSyncLedgerTests {
         #expect(phone.projectedVocabulary().terms == ["Afterword"])
     }
 
+    @Test("A second copy taking the ledger over adds only what changed in it, and brings no deleted word back")
+    func takeoverFromAnotherCopy() {
+        func key(_ term: String) -> String { SyncedDictationTerm.recordKey(for: term) }
+        let launched = DictationVocabulary(terms: ["Afterword", "Kubernetes", "SwiftUI", "NeverSynced"])
+        var ledger = DictationSyncLedger()
+        ledger.reconcileLocal(vocabulary: DictationVocabulary(terms: ["Afterword", "Kubernetes", "SwiftUI"]), now: t0)
+        // While the copy waited, the owner took a remote deletion and a remote word, and saved its base.
+        ledger.merge(remoteTerm: remote("Kubernetes", at: t0.addingTimeInterval(10), deleted: true))
+        ledger.merge(remoteTerm: remote("PostgreSQL", at: t0.addingTimeInterval(10)))
+        ledger.matchBase(vocabulary: DictationVocabulary(terms: ["Afterword", "SwiftUI", "PostgreSQL"]))
+
+        // Here the user added one word and removed another.
+        var local = DictationVocabulary(terms: ["Afterword", "Kubernetes", "NeverSynced", "Xcode"])
+        ledger.rebase(onto: launched, appProfiles: DictationAppProfiles(overrides: [:]))
+        let dirty = ledger.reconcileLocal(vocabulary: local, now: t0.addingTimeInterval(20))
+        #expect(dirty.termKeys == [key("SwiftUI"), key("NeverSynced"), key("Xcode")])
+        ledger.applyVocabulary(to: &local)
+        #expect(Set(local.terms) == ["Afterword", "NeverSynced", "PostgreSQL", "Xcode"])
+        #expect(ledger.terms[key("Kubernetes")]?.isDeleted == true)
+        #expect(ledger.terms[key("SwiftUI")]?.isDeleted == true)
+    }
+
     @Test("A remote deletion waiting to be shown isn't undone; adding the word again after it brings it back")
     func remoteDeletionThenLocalReadd() {
         let key = SyncedDictationTerm.recordKey(for: "Kubernetes")

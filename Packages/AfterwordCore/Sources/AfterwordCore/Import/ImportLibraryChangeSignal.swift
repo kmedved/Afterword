@@ -2,6 +2,7 @@ import Foundation
 
 /// Tells a running Afterword app that `afterword-import` changed the library behind its back (a commit added
 /// recordings, or `approve-upload` released a batch), so it reconciles and queues them for sync without a relaunch.
+/// A second copy of the app, open beside the one that owns the library, posts it for what it records or imports.
 ///
 /// The signal is a token file, `Imports/library-changed`, replaced atomically on every change; the app watches the
 /// `Imports/` directory. A relaunch reconciles everything anyway, so a missed signal only delays, never loses.

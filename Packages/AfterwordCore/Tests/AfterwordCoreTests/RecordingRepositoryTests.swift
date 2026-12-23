@@ -311,4 +311,26 @@ struct RecordingRepositoryTests {
         let customRetention = try await repo.expiredTrashedRecordings(retentionInterval: 60, now: now)
         #expect(Set(customRetention.map(\.id)) == [expired.id, atCutoff.id])
     }
+
+    @Test("One holder at a time owns a library; a lock that can't be opened is not mistaken for another copy")
+    func exclusiveFileLock() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AfterwordLockTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = ExclusiveFileLock.libraryLockURL(libraryRoot: root)
+
+        var owner: ExclusiveFileLock?
+        if case .held(let lock) = ExclusiveFileLock.claim(url) { owner = lock }
+        #expect(owner != nil)
+        if case .inUse = ExclusiveFileLock.claim(url) {} else { Issue.record("a second claim must be refused") }
+
+        owner = nil
+        if case .held = ExclusiveFileLock.claim(url) {} else { Issue.record("a released lock must be free") }
+
+        let missing = root.appendingPathComponent("missing", isDirectory: true)
+        if case .unavailable = ExclusiveFileLock.claim(ExclusiveFileLock.libraryLockURL(libraryRoot: missing)) {} else {
+            Issue.record("a folder that doesn't exist is not another copy")
+        }
+    }
 }

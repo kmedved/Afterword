@@ -317,6 +317,18 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
         base = known
     }
 
+    /// Replaces `base` with the preferences a second copy of the app on this Mac launched with, when that copy
+    /// takes the ledger over from the one that kept it. Only what changed in the copy counts as local then: a
+    /// word deleted elsewhere while it ran is not added again. A word the ledger never saw stays out of the
+    /// base, so it is still uploaded.
+    public mutating func rebase(onto vocabulary: DictationVocabulary, appProfiles localProfiles: DictationAppProfiles) {
+        base = Base(
+            terms: Self.termsByKey(vocabulary).filter { terms[$0.key] != nil },
+            replacements: Self.replacementsByID(vocabulary).filter { replacements[$0.key] != nil },
+            appProfiles: Self.overridesByKey(localProfiles).filter { appProfiles[$0.key] != nil }.mapValues(\.profile)
+        )
+    }
+
     /// Whether the preferences changed an entry since it was last in step with the ledger. A missing
     /// entry is a deletion only if it was in the base. When both sides gained the same entry with
     /// different values, the ledger's stands.
