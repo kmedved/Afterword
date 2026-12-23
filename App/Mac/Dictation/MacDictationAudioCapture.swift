@@ -585,7 +585,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     private func startFixture(_ url: URL, token: Int) throws {
         let samples: [Float]
         do {
-            samples = try fixtureSamples ?? MacDictationAudioFile.read16kMono(url)
+            samples = try fixtureSamples ?? Audio16kReader.load(url)
         } catch {
             throw CaptureError.microphoneFailed("Fixture: \(error.localizedDescription)")
         }
@@ -1037,40 +1037,9 @@ final class MacDictationStreamConverter: @unchecked Sendable {
 }
 
 enum MacDictationAudioFile {
-    /// 16 kHz mono Float32: what every dictation engine takes.
+    /// 16 kHz mono Float32: what every dictation engine takes, and what `Audio16kReader` reads files as.
     static let format = AVAudioFormat(
         commonFormat: .pcmFormatFloat32, sampleRate: MacDictationAudioCapture.sampleRate, channels: 1, interleaved: false
     )!
-
-    /// Reads any audio file AVFoundation can open as 16 kHz mono Float32 samples.
-    static func read16kMono(_ url: URL) throws -> [Float] {
-        let file = try AVAudioFile(forReading: url)
-        guard let converter = AVAudioConverter(from: file.processingFormat, to: format),
-              let input = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 16_384),
-              let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_384) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        converter.downmix = true
-        var samples: [Float] = []
-        var readError: Error?
-        while true {
-            var convertError: NSError?
-            let status = converter.convert(to: output, error: &convertError) { _, outStatus in
-                input.frameLength = 0
-                do {
-                    if file.framePosition < file.length { try file.read(into: input) }
-                } catch {
-                    readError = error
-                }
-                outStatus.pointee = input.frameLength > 0 ? .haveData : .endOfStream
-                return input.frameLength > 0 ? input : nil
-            }
-            if let error = readError ?? convertError { throw error }
-            if let channel = output.floatChannelData?[0] {
-                samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
-            }
-            if status == .endOfStream || status == .error { return samples }
-        }
-    }
 }
 #endif

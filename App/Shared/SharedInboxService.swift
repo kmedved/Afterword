@@ -1,4 +1,5 @@
 #if os(iOS)
+import AfterwordKeyboardKit
 import Foundation
 
 /// Reads audio and video files staged by the `Afterword-Share` iOS Share Extension inside the shared
@@ -18,28 +19,10 @@ enum SharedInboxService {
         let payloadDirectoryURL: URL
     }
 
-    static var appGroupIdentifier: String {
-        if let configured = Bundle.main.object(forInfoDictionaryKey: "AfterwordAppGroup") as? String,
-           !configured.isEmpty,
-           !configured.contains("$(") {
-            return configured
-        }
-        return "group.com.kmedved.afterword"
-    }
-
-    static func inboxDirectoryURL() -> URL? {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroupIdentifier
-        ) else {
-            return nil
-        }
-        return container.appendingPathComponent("SharedInbox", isDirectory: true)
-    }
-
     /// Lists all committed `.ready.json` manifests waiting in the shared inbox, oldest first,
     /// and sweeps abandoned partial folders older than one hour.
     static func pendingImports() -> [PendingImport] {
-        guard let inboxDir = inboxDirectoryURL() else { return [] }
+        guard let inboxDir = KeyboardKitStorage.containerURL?.appendingPathComponent("SharedInbox", isDirectory: true) else { return [] }
         let fm = FileManager.default
         guard fm.fileExists(atPath: inboxDir.path),
               let entries = try? fm.contentsOfDirectory(

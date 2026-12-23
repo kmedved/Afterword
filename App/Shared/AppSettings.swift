@@ -1,4 +1,7 @@
 import AfterwordCore
+#if os(iOS)
+import AfterwordKeyboardKit
+#endif
 import Foundation
 import Observation
 
@@ -30,9 +33,7 @@ final class AfterwordSettings {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         #if os(iOS)
-        modelListDefaults = defaults === UserDefaults.standard
-            ? KeyboardBridge.appGroupIdentifier().flatMap { UserDefaults(suiteName: $0) } ?? defaults
-            : defaults
+        modelListDefaults = defaults === UserDefaults.standard ? KeyboardKitStorage.defaults ?? defaults : defaults
         #else
         modelListDefaults = defaults
         #endif

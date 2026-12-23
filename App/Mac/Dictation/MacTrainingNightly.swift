@@ -127,7 +127,7 @@ private actor MacTrainingEngines {
         switch engine {
         case "cohere-2b":
             let store = try await cohereStore()
-            let samples = try MacDictationAudioFile.read16kMono(audio)
+            let samples = try Audio16kReader.load(audio)
             do {
                 // Any length, on the runner loaded above: never a download.
                 return try await store.transcribeInstalledClip(
@@ -138,7 +138,7 @@ private actor MacTrainingEngines {
             }
         case "parakeet":
             let (store, variant) = try await parakeetStore()
-            var samples = try MacDictationAudioFile.read16kMono(audio)
+            var samples = try Audio16kReader.load(audio)
             if samples.count < ParakeetModelStore.dictationMinimumSamples {
                 samples += [Float](repeating: 0, count: ParakeetModelStore.dictationMinimumSamples - samples.count)
             }

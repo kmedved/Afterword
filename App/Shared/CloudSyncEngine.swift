@@ -299,12 +299,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         let fm = FileManager.default
         try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try fm.createDirectory(at: serverRecordsDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         // Staging holds transient CloudKit asset copies (up to full audio files): never back them up.
-        var stagingValues = URLResourceValues()
-        stagingValues.isExcludedFromBackup = true
-        var mutableStagingDir = stagingDir
-        try? mutableStagingDir.setResourceValues(stagingValues)
+        try stagingDir.createBackupExcludedDirectory()
 
         let stateURL = rootURL.appendingPathComponent("SyncState.json")
         if fm.fileExists(atPath: stateURL.path) {

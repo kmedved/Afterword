@@ -342,15 +342,11 @@ actor CohereModelStore: LocalModelStore {
         }
         let start = ContinuousClock.now
         let runner = try CohereMetalRunner(modelDir: modelDir)
-        log.info("Loaded Cohere '\(variant)' \(role) runner (\(CohereModelCatalog.backendName)) in \(Self.milliseconds(since: start)) ms")
+        log.info("Loaded Cohere '\(variant)' \(role) runner (\(CohereModelCatalog.backendName)) in \((ContinuousClock.now - start).milliseconds) ms")
         if quantizedUpgrade == .background {
             upgradeQuantizedWeightsInBackground(variant: variant, modelDir: modelDir)
         }
         return runner
-    }
-
-    private static func milliseconds(since start: ContinuousClock.Instant) -> Int {
-        Int((ContinuousClock.now - start) / .milliseconds(1))
     }
 
     // MARK: Q8/Q4 upgrade
@@ -402,10 +398,10 @@ actor CohereModelStore: LocalModelStore {
             case .quantized:
                 log.info(String(
                     format: "Upgraded Cohere '%@' Metal 4 weights to Q8/Q4 in %d ms (%.1f MiB -> %.1f MiB)",
-                    variant, milliseconds(since: start), before, weightsMiB()
+                    variant, (ContinuousClock.now - start).milliseconds, before, weightsMiB()
                 ))
             case .rekeyed:
-                log.info("Re-keyed Cohere '\(variant)' Q8/Q4 index to .i8/.q4 tensor names in \(milliseconds(since: start)) ms")
+                log.info("Re-keyed Cohere '\(variant)' Q8/Q4 index to .i8/.q4 tensor names in \((ContinuousClock.now - start).milliseconds) ms")
             case .busy:
                 log.info("Cohere '\(variant)' Q8/Q4 upgrade is already running elsewhere; will retry on a later load")
             case .alreadyQuantized:

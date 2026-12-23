@@ -55,10 +55,7 @@ public enum SharedSpeechExport {
     /// Reads the shared-speech App Group identifier from `bundle`'s Info.plist, ignoring empty or
     /// unexpanded Xcode build settings (`$(...)`).
     public static func appGroupIdentifier(bundle: Bundle = .main) -> String? {
-        guard let value = bundle.object(forInfoDictionaryKey: appGroupInfoKey) as? String else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("$(") else { return nil }
-        return trimmed
+        bundle.buildSetting(appGroupInfoKey)
     }
 
     /// Resolves the shared-speech App Group container URL, or `nil` when unavailable/unprovisioned.
@@ -168,9 +165,7 @@ public enum SharedSpeechExport {
         restrictPermissions: Bool = false,
         fileManager: FileManager = .default
     ) throws -> Bool {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(vocabulary)
+        let data = try JSONEncoder(.sortedKeys).encode(vocabulary)
 
         let directory = url.deletingLastPathComponent()
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -185,33 +180,7 @@ public enum SharedSpeechExport {
             return false
         }
 
-        if restrictPermissions {
-            // Create temp file directly with mode 0600 before atomic rename so the file is never
-            // momentarily visible with looser umask permissions.
-            let tempURL = directory.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
-            var installed = false
-            defer {
-                if !installed {
-                    try? fileManager.removeItem(at: tempURL)
-                }
-            }
-            guard fileManager.createFile(
-                atPath: tempURL.path,
-                contents: data,
-                attributes: [.posixPermissions: 0o600]
-            ) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
-            if fileManager.fileExists(atPath: url.path) {
-                _ = try fileManager.replaceItemAt(url, withItemAt: tempURL)
-            } else {
-                try fileManager.moveItem(at: tempURL, to: url)
-            }
-            installed = true
-        } else {
-            try data.write(to: url, options: [.atomic])
-        }
+        if restrictPermissions { try data.writePrivately(to: url) } else { try data.write(to: url, options: .atomic) }
         return true
     }
 
@@ -235,9 +204,7 @@ public enum SharedSpeechExport {
            existing.cleanupTier == formatting.cleanupTier {
             return false
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(formatting)
+        let data = try JSONEncoder(.sortedKeys).encode(formatting)
         try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: [.atomic])
         return true
@@ -371,8 +338,7 @@ public enum SharedSpeechExport {
             return false
         }
 
-        try fileManager.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
-        excludeFromBackup(destinationRoot)
+        try destinationRoot.createBackupExcludedDirectory()
 
         let stagingDir = destinationRoot.appendingPathComponent(
             "\(folderName).staging-\(UUID().uuidString)",
@@ -460,13 +426,6 @@ public enum SharedSpeechExport {
         if fileManager.fileExists(atPath: destinationDir.path) {
             try fileManager.removeItem(at: destinationDir)
         }
-    }
-
-    private static func excludeFromBackup(_ url: URL) {
-        var mutableURL = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? mutableURL.setResourceValues(values)
     }
 }
 

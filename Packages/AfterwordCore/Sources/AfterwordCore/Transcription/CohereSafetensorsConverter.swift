@@ -993,9 +993,7 @@ public enum CohereMetalModelConverter {
     }
 
     private static func encodeIndex(_ index: CohereMetalIndex) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(index)
+        try JSONEncoder([.prettyPrinted, .sortedKeys]).encode(index)
     }
 
     /// Writes `data` to a new file at `url` and `fsync`s it before returning.

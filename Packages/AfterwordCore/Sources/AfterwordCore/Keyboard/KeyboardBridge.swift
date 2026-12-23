@@ -44,14 +44,11 @@ public final class KeyboardBridge: @unchecked Sendable {
 
     public let directory: URL
     private let lock = NSLock()
-    private let encoder: JSONEncoder
+    private let encoder = JSONEncoder(.sortedKeys)
     private let decoder = JSONDecoder()
 
     public init(directory: URL) {
         self.directory = directory
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        self.encoder = encoder
     }
 
     /// The bridge in the App Group named by `appGroup`, or nil when the container is unavailable
@@ -69,10 +66,7 @@ public final class KeyboardBridge: @unchecked Sendable {
 
     /// The App Group from `bundle`'s Info.plist, ignoring an unexpanded build setting.
     public static func appGroupIdentifier(bundle: Bundle = .main) -> String? {
-        guard let value = bundle.object(forInfoDictionaryKey: appGroupInfoKey) as? String else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("$(") else { return nil }
-        return trimmed
+        bundle.buildSetting(appGroupInfoKey)
     }
 
     // MARK: Preferences
@@ -148,8 +142,7 @@ public final class KeyboardBridge: @unchecked Sendable {
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 pruneHandoffs(in: folder, now: now)
-                try data.write(to: target, options: [.atomic])
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+                try data.writePrivately(to: target)
                 return true
             } catch {
                 return false
@@ -394,15 +387,10 @@ public final class KeyboardBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let lockPath = directory.appendingPathComponent(Self.lockFileName, isDirectory: false).path
-        let descriptor = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-        guard descriptor >= 0 else { return fallback() }
-        defer { close(descriptor) }
-        while flock(descriptor, LOCK_EX) != 0 {
-            guard errno == EINTR else { return fallback() }
+        guard case .held(let file) = ExclusiveFileLock.claim(directory.appendingPathComponent(Self.lockFileName), waiting: true) else {
+            return fallback()
         }
-        defer { _ = flock(descriptor, LOCK_UN) }
-        return body()
+        return withExtendedLifetime(file, body)
     }
 
     private func read<T: Decodable>(_ file: File) -> T? {
@@ -422,12 +410,8 @@ public final class KeyboardBridge: @unchecked Sendable {
         guard let data = try? encoder.encode(value) else { return }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let target = url(for: file)
-            try data.write(to: target, options: [.atomic])
-            if privateFile {
-                // Owner-only; the App Group's two processes run as the same user.
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
-            }
+            // Owner-only still reaches both processes: they run as the same user.
+            if privateFile { try data.writePrivately(to: url(for: file)) } else { try data.write(to: url(for: file), options: .atomic) }
         } catch {
             // The App Group can refuse writes (keyboard without Full Access); callers treat a
             // missing value as the default, so there is nothing more to do here.

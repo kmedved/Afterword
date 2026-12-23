@@ -125,8 +125,7 @@ public enum PinnedModelInstaller {
         preparing: @Sendable () -> Void = {}
     ) async throws -> URL {
         let fm = FileManager.default
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        excludeFromBackup(root)
+        try root.createBackupExcludedDirectory()
         let target = model.directory(in: root)
         if model.isInstalled(target) { return target }
         if let free = freeBytes(at: root), free < model.freeSpaceNeeded {
@@ -171,7 +170,7 @@ public enum PinnedModelInstaller {
             try? fm.removeItem(at: target.appendingPathComponent(completeMarker))
             if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
             try fm.moveItem(at: unpacked, to: target)
-            excludeFromBackup(target)
+            target.excludeFromBackup()
             try Data(model.sha256.utf8).write(to: target.appendingPathComponent(completeMarker), options: .atomic)
             try? fm.removeItem(at: partial)
             return target
@@ -258,13 +257,6 @@ public enum PinnedModelInstaller {
     /// Free space for important downloads on the volume holding `url`, nil if unknown.
     public static func freeBytes(at url: URL) -> Int64? {
         (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
-    }
-
-    private static func excludeFromBackup(_ url: URL) {
-        var folder = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? folder.setResourceValues(values)
     }
 
     private static func isDirectory(_ url: URL) -> Bool {

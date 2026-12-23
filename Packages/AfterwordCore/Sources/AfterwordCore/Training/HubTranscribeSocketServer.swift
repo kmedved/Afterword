@@ -208,9 +208,7 @@ public final class HubTranscribeSocketServer: Sendable {
     }
 
     private static func writeJSON<T: Encodable>(_ value: T, to fd: Int32) {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard let line = try? encoder.encode(value) + [0x0A] else { return }
+        guard let line = try? JSONEncoder([.sortedKeys, .withoutEscapingSlashes]).encode(value) + [0x0A] else { return }
         _ = PrivateUnixSocket.write(line, to: fd, timeoutMs: 5_000)
     }
 }

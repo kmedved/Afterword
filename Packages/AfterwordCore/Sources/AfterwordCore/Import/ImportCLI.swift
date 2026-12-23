@@ -108,10 +108,7 @@ public enum AfterwordImportCLI {
 
     static func privateDirectory(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var mutable = url
-        try? mutable.setResourceValues(values)
+        url.excludeFromBackup()
     }
 
     static func readers(from descriptors: [ImportSourceDescriptor], sourcesStaging: URL) -> [any ImportSourceReader] {
@@ -167,17 +164,12 @@ public enum AfterwordImportCLI {
         )
         planner.progress = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         let plan = planner.makePlan()
-        try writePrivate(AfterwordJSONCoding.makeEncoder().encode(plan), to: batchDir.appendingPathComponent("plan.json"))
+        try AfterwordJSONCoding.makeEncoder().encode(plan).writePrivately(to: batchDir.appendingPathComponent("plan.json"))
         let summary = ImportSummary.make(plan)
-        try writePrivate(AfterwordJSONCoding.makeEncoder().encode(summary), to: batchDir.appendingPathComponent("summary.json"))
+        try AfterwordJSONCoding.makeEncoder().encode(summary).writePrivately(to: batchDir.appendingPathComponent("summary.json"))
         let text = summary.renderText()
-        try writePrivate(Data(text.utf8), to: batchDir.appendingPathComponent("summary.txt"))
+        try Data(text.utf8).writePrivately(to: batchDir.appendingPathComponent("summary.txt"))
         return Output(stdout: text + "Plan: \(batchDir.lastPathComponent)/plan.json (private)\n")
-    }
-
-    static func writePrivate(_ data: Data, to url: URL) throws {
-        try data.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     static func loadPlan(_ flags: Flags) throws -> (ImportPlan, URL) {
@@ -210,7 +202,7 @@ public enum AfterwordImportCLI {
             changed += 1
         }
         guard changed > 0 else { throw CLIError(message: "no such review") }
-        try writePrivate(AfterwordJSONCoding.makeEncoder().encode(plan), to: url)
+        try AfterwordJSONCoding.makeEncoder().encode(plan).writePrivately(to: url)
         return Output(stdout: "Updated \(changed) review(s).\n")
     }
 

@@ -217,10 +217,8 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
     }
 
     public func save(to url: URL) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try AfterwordJSONCoding.makeEncoder().encode(self).write(to: url, options: [.atomic])
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try AfterwordJSONCoding.makeEncoder().encode(self).writePrivately(to: url)
     }
 }
 

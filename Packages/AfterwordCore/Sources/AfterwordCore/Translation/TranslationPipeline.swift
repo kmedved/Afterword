@@ -116,8 +116,7 @@ public enum TranslationPipeline {
         let raced = await DictationCleanupDeadlineGate.race(deadline: deadline, registry: registry) {
             try await run(prompt)
         }
-        let elapsed = started.duration(to: .now).components
-        let ms = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
+        let ms = started.duration(to: .now).milliseconds
         switch raced {
         case .value(.success(let raw)):
             switch TranslationValidator.accept(raw, source: source) {

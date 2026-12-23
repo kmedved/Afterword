@@ -10,11 +10,7 @@ enum SharedSpeechModels {
     /// can list `Library` inside a group container, not its root). Nil without an App Group (an
     /// unsigned Simulator build).
     static var modelsRoot: URL? {
-        guard let group = KeyboardBridge.appGroupIdentifier(),
-              let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
-            return nil
-        }
-        return container.appendingPathComponent("Library/Application Support/models", isDirectory: true)
+        KeyboardKitStorage.containerURL?.appendingPathComponent("Library/Application Support/models", isDirectory: true)
     }
 
     /// `models/parakeet`: FluidAudio's model folders.

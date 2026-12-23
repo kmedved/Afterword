@@ -50,9 +50,7 @@ public enum JSONValue: Sendable, Equatable {
 
     /// Single-line JSON (no pretty printing, so no raw newlines): the stdio framing for MCP.
     func compactJSONString() throws -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return String(decoding: try encoder.encode(self), as: UTF8.self)
+        String(decoding: try JSONEncoder([.sortedKeys, .withoutEscapingSlashes]).encode(self), as: UTF8.self)
     }
 
     static func parse(_ text: String) throws -> JSONValue {

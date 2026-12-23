@@ -147,7 +147,7 @@ enum MacEngineVerifier {
         // Release this long before the file ends (still speaking), so the adaptive tail runs.
         let releaseBeforeEndMs = try value("--release-before-end-ms").flatMap { Int($0) } ?? 0
         let locale = try value("--locale").map { Locale(identifier: $0) }
-        let samples = try MacDictationAudioFile.read16kMono(sourceURL)
+        let samples = try Audio16kReader.load(sourceURL)
         let audioMs = samples.count / 16
         print("[OK] Loaded \(audioMs) ms of 16 kHz mono audio")
 
@@ -368,7 +368,7 @@ enum MacEngineVerifier {
         // Preload audio samples once so all engines decode identical float buffers without disk noise.
         let folder = manifestURL.deletingLastPathComponent()
         let clips = try manifest.clips.map {
-            (clip: $0, samples: try MacDictationAudioFile.read16kMono(folder.appendingPathComponent($0.file)))
+            (clip: $0, samples: try Audio16kReader.load(folder.appendingPathComponent($0.file)))
         }
         var baselinePrefs = MacDictationPreferences()
         baselinePrefs.perAppProfiles = false
@@ -864,7 +864,7 @@ extension MacEngineVerifier {
 
         // Decoded ahead of the timing. The recording path hands each file to the engine whole.
         let samples: [Result<[Float], any Error>] = clips.map { clip in
-            path == .recording ? .success([]) : Result { try MacDictationAudioFile.read16kMono(clip.url) }
+            path == .recording ? .success([]) : Result { try Audio16kReader.load(clip.url) }
         }
 
         meta["footprint_before_load_mb"] = footprintMB().current
