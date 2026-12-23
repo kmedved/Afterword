@@ -192,9 +192,6 @@ final class CleanupTaggerTests: XCTestCase {
 
     func testSchema3ConfigAndSpanCRFGating() throws {
         XCTAssertNoThrow(try Self.testConfig())
-        XCTAssertEqual(CleanupTagger.Policy.punctuated.asr, .qwen3)
-        XCTAssertEqual(CleanupTagger.Policy.parakeet.asr, .parakeet)
-        XCTAssertEqual(CleanupTagger.Policy.apple.asr, .apple)
         XCTAssertFalse(CleanupV3Asr.parakeet.punctuated)
         XCTAssertTrue(CleanupV3Asr.apple.punctuated)
         XCTAssertTrue(CleanupV3Asr.qwen3.punctuated)
@@ -731,26 +728,18 @@ final class CleanupTaggerTests: XCTestCase {
     }
 
     func testEngineBudgetFailsOpenAndKeepsEveryLine() async throws {
-        XCTAssertEqual(CleanupV3Budget.forText("um so we ship", loaded: false), .loading)
-        XCTAssertEqual(CleanupV3Budget.forText("um so we ship", loaded: true), .warm(0.350))
-        let twoWindows = Array(repeating: "word", count: 301).joined(separator: " ")
-        XCTAssertEqual(CleanupV3Budget.forText(twoWindows, loaded: true), .warm(0.600))
-
-        let slow = CleanupV3Engine(
-            scorer: { words, _, _ in
-                Thread.sleep(forTimeInterval: 0.080)
-                return (Self.keepLogits(count: words.count), try Self.testConfig())
-            },
-            budget: 0.005
-        )
-        let timedOut = await slow.clean("Um, so we ship.", asr: .qwen3, casual: false, protectedTerms: [])
+        let slow = CleanupV3Engine(scorer: { words, _, _ in
+            Thread.sleep(forTimeInterval: 0.080)
+            return (Self.keepLogits(count: words.count), try Self.testConfig())
+        })
+        let timedOut = await slow.clean("Um, so we ship.", casual: false, protectedTerms: [], within: 0.005)
         XCTAssertNil(timedOut, "an expired budget fails open")
 
         let keepAll = CleanupV3Engine(scorer: { words, _, _ in
             (Self.keepLogits(count: words.count), try Self.testConfig())
         })
         let multiline = "First line stays.\n\nSecond line too."
-        let kept = await keepAll.clean(multiline, asr: .qwen3, casual: false, protectedTerms: [])
+        let kept = await keepAll.clean(multiline, casual: false, protectedTerms: [], within: 1)
         XCTAssertEqual(kept, multiline)
     }
 

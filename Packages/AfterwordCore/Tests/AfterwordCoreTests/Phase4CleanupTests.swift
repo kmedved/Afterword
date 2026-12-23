@@ -845,16 +845,16 @@ struct Phase4CleanupTests {
             Issue.record("Expected .deadline, got \(deadlineResult)")
         }
 
-        // 4. First delivery wins even if deliver() is called repeatedly.
-        let gate = DictationCleanupDeadlineGate()
-        gate.deliver(.value(.success("first")))
-        gate.deliver(.hidden)
-        gate.deliver(.deadline)
-        let first = await gate.value()
-        if case .value(.success(let text)) = first {
-            #expect(text == "first")
+        // 4. The first result wins, however many follow it.
+        let first = await DictationCleanupDeadlineGate.race(deadline: .seconds(5), registry: registry) {
+            registry.abortActiveForHide()
+            registry.abortActiveForHide()
+            return "late"
+        }
+        if case .hidden = first {
+            // expected
         } else {
-            Issue.record("Expected first delivered value to win, got \(first)")
+            Issue.record("Expected the first result to win, got \(first)")
         }
     }
 

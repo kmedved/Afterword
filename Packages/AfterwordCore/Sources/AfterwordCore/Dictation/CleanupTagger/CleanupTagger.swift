@@ -12,25 +12,6 @@ import Foundation
 /// One instance per process owns the loaded model. `cleanIfLoaded` never waits for a cold load:
 /// the first call starts loading and the dictation keeps its formatter's text.
 public final class CleanupTagger: @unchecked Sendable {
-    /// How the transcript the tagger reads was written. Afterword runs it after
-    /// `DictationFormatter`, whose output is always cased and punctuated (`punctuated`).
-    public enum Policy: String, CaseIterable, Sendable {
-        /// Cased, punctuated text: Hex's `qwen3` policy (Cohere, Whisper, formatted text).
-        case punctuated
-        /// Parakeet's raw output.
-        case parakeet
-        /// Apple Speech's raw output.
-        case apple
-
-        var asr: CleanupV3Asr {
-            switch self {
-            case .punctuated: .qwen3
-            case .parakeet: .parakeet
-            case .apple: .apple
-            }
-        }
-    }
-
     private let engine: CleanupV3Engine?
 
     /// `modelRoot`: the folder holding `cleanup-v3` (`CleanupTaggerModel.install(root:)`); nil
@@ -78,30 +59,15 @@ public final class CleanupTagger: @unchecked Sendable {
     }
 
     /// The cleaned text, or nil (keep the formatter's) when the model isn't loaded yet, which
-    /// starts it loading, or the budget runs out, or anything fails.
+    /// starts it loading, or `budget` runs out, or anything fails. The budget is generous next to
+    /// the tagger's few milliseconds, so it only trips when something is wrong.
     public func cleanIfLoaded(
         _ text: String,
         casual: Bool,
         protectedTerms: [String],
-        policy: Policy = .punctuated,
-        budget: TimeInterval? = nil
+        budget: TimeInterval = 0.2
     ) async -> String? {
-        await engine?.cleanIfLoaded(
-            text, asr: policy.asr, casual: casual, protectedTerms: protectedTerms, within: budget
-        )
-    }
-
-    /// As `cleanIfLoaded`, but a cold model loads inside the budget (benchmarks).
-    public func clean(
-        _ text: String,
-        casual: Bool,
-        protectedTerms: [String],
-        policy: Policy = .punctuated,
-        budget: TimeInterval? = nil
-    ) async -> String? {
-        await engine?.clean(
-            text, asr: policy.asr, casual: casual, protectedTerms: protectedTerms, within: budget
-        )
+        await engine?.cleanIfLoaded(text, casual: casual, protectedTerms: protectedTerms, within: budget)
     }
 }
 
@@ -121,7 +87,7 @@ public struct CleanupTaggerStage: DictationCleanupStage, Sendable {
         }
     }
 
-    /// Generous next to the tagger's few milliseconds, so it only trips when something is wrong.
+    /// Just past `cleanIfLoaded`'s own budget.
     public static let deadline: Duration = .milliseconds(250)
 
     public var displayName: String { "Fast Local" }
@@ -139,8 +105,7 @@ public struct CleanupTaggerStage: DictationCleanupStage, Sendable {
         guard let cleaned = await tagger.cleanIfLoaded(
             request.text,
             casual: request.style == .casual,
-            protectedTerms: request.vocabulary.recognitionHints,
-            budget: 0.2
+            protectedTerms: request.vocabulary.recognitionHints
         ) else {
             throw Failure.notReady
         }
