@@ -377,6 +377,7 @@ final class CleanupTaggerTests: XCTestCase {
             ("from 10 to 12, 15 to 17, 30 local", "from 10:00 to 12:15 to 17, 30 local"),
             ("at 0000", "at 00:00"),
             ("before 1800?", "before 18:00?"),
+            ("around 1200 local", "around 12:00 local"),
             ("2030 your time", "20:30 your time"),
             ("between 0 through 23, 05 utc", "between 0:00 through 23:05 utc"),
         ] {
@@ -386,6 +387,9 @@ final class CleanupTaggerTests: XCTestCase {
             "in 2026",
             "by 2030",
             "since 1800",
+            "around 1200",
+            "between 1000 and 1200",
+            "from 1500",
             "port 1800",
             "at 1800 ms",
             "trading at 2.30 today",
