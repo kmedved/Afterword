@@ -39,7 +39,7 @@ afterword-import decide  --plan ImportStaging/<batch>/plan.json review-3 merge  
 # 4. Commit. Rehearse into a scratch library first; the live library needs --allow-live-library.
 afterword-import commit --plan ImportStaging/<batch>/plan.json --library-root /tmp/scratch-library
 afterword-import commit --plan ImportStaging/<batch>/plan.json \
-  --library-root "$HOME/Library/Application Support/Afterword" --allow-live-library   # live import (not done yet)
+  --library-root "$HOME/Library/Application Support/Afterword" --allow-live-library   # live import (done 2026-12-15)
 
 # 5. Verify (re-hashes every imported file; exit 1 on any failure).
 afterword-import verify --plan ImportStaging/<batch>/plan.json --library-root "$HOME/Library/Application Support/Afterword"
@@ -157,7 +157,9 @@ re-hashes the audio of every target recording (new and existing), compares each 
 segment count, speaker labels and named speakers with the plan, cross-checks every date source (e.g. a JPR folder
 time no whole UTC offset explains fails), and fails when a source item's audio was never captured (`missingAudio`)
 or the Just Press Record archive holds audio files the plan never listed. A plan made before those were counted
-doesn't say; verify then tells you to plan the same archive again, whose summary has the count.
+doesn't say; verify then tells you to plan the same archive again, whose summary has the count. It also names, without
+failing, sources the plan couldn't read, and counts imports permanently deleted since and transcripts left out because
+their audio couldn't be read.
 
 - [ ] `afterword-import ledger` shows a final state for every planned item; re-planning the same sources yields only
       *alreadyImported*, *suppressed* or *skip* (no *createRecording*).
@@ -197,6 +199,12 @@ Analysis of 136 files (full decode) took ~70 s; planning is cached by SHA-256 af
 A rehearsal commit of that plan into a **temporary** library created 126 recordings, merged 2 copies, attached 108
 transcripts, and `afterword-import verify` passed (126 files re-hashed); re-planning against it proposed nothing new
 (128 already imported, 147 skips). The temporary library was deleted; nothing touched the live library or iCloud.
+
+## Live import (hub, 2026-12-15; counts only)
+
+126 recordings and 108 transcripts committed and verified, and all 126 uploads confirmed in iCloud. Retiring the
+sources waits on the last checklist item, the owner's spot check, and on the count of Just Press Record audio files
+under other names: that plan predates it, so plan the same archive again first.
 
 ## Known gaps
 

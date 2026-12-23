@@ -207,8 +207,9 @@ or from tap to the start of recording for historical warm sessions. `lowBandDB` 
 against +5 to +8 on the iPhone), so `micBySound` judges the mic from the sound rather than WebKit's
 device label. The nightly analysis skips these clips. On the hub, `training-pull.py calibration`
 scores them per round against `reference`, both the phone's text and a Cohere 2B re-transcription,
-in `reports/calibration-<run>.{json,md}`. Every pull does this for new runs, and calibration clips
-never raise an alert or go to blind listening.
+in `reports/calibration-<run>.{json,md}`. Every pull does this for new runs (asking Cohere 2B for a
+clip it hasn't heard at most 3 times, then leaving it to the nightly), and calibration clips never
+raise an alert or go to blind listening.
 
 #### `outcomes.jsonl`
 
@@ -309,8 +310,8 @@ the Mac), so a deletion on the Studio reaches the phone.
 ```
 TrainingVault/
   settings.json             retentionDays, fixtureCap, localDeviceID, hubHost (written by the Mac app)
-  ledger.jsonl              hash-only ingest ledger: deviceID, id, sha256, capturedAt, ingestedAt, purgedAt
-  pulls.jsonl               one line per pull attempt (spike evidence)
+  ledger.jsonl              what was forgotten: deviceID, kind, id, purgedAt
+  pulls.jsonl               one line per pull or handoff: counts and errors, no text
   nightly.jsonl             one line per nightly run: counts and errors, no text
   devices/<deviceID>/       device.json + the same day folders as the phone, plus per day:
     <day>/derived/<id>.asr.json    the Studio's transcripts of that clip (Phase 2)
@@ -332,11 +333,11 @@ pull holds the vault's lock at that moment (then at a later launch: launch never
 - `settings.json`: `{"schema":"afterword.training.vault-settings","v":1,"retentionDays":21,
   "fixtureCap":500,"purgeBefore":null,"localDeviceID":"<uuid>","hubHost":null,"updatedAt":…}`.
   A missing file means the defaults. `hubHost` is set only on a Mac that hands off.
-- `ledger.jsonl`: `{"deviceID","kind":"dictation|outcome|typing|keystrokes","id","sha256","capturedAt",
-  "ingestedAt"}` plus `{"deviceID","kind","id","purgedAt"}` lines for tombstoned records. It never
-  holds text or audio: `sha256` hashes the record's JSONL line. It lets a pull refuse a record it
-  already ingested or purged, so a stale copy on the phone can't bring it back. Lines are dropped
-  once their capture time is past the retention window (an expired record is refused anyway).
+- `ledger.jsonl`: `{"deviceID","kind":"dictation|outcome|typing|keystrokes","id","purgedAt"}`, one
+  line per record forgotten, never its text or audio, kept 90 days. It lets a pull refuse a record
+  that was purged, so a stale copy on the phone can't bring it back. What is filed needs no line: a
+  record already in its day file is skipped, and one that has expired is refused by its time.
+  (Until December 2026 it also held a line per record ingested; a sweep drops those.)
 - `fixtures/fixtures.json`: `{"schema":"afterword.training.fixtures","v":1,"fixtures":[{"id",
   "approvedAt","source","style","rawText","producedText","expectedText","note"}]}`, newest kept when
   over the cap. `id` is the dictation's id; `producedText` is what went into the field.
@@ -346,7 +347,7 @@ pull holds the vault's lock at that moment (then at a later launch: launch never
   forgotten, with it; a derived file whose dictation is gone is deleted by every sweep.
 - A report quotes dictations, so it carries a manifest (`<stem>.json`: `expiresAt`, the earliest
   expiry of anything it quotes, and `sources`, every dictation or typing record it quotes). Every
-  sweep (hourly in the Mac app, before and after every pull) deletes a report (both files) once it
+  sweep (hourly in the Mac app, after every pull) deletes a report (both files) once it
   has expired, once **any** of its sources is forgotten, purged or expired, once it is older than
   the window, or when its manifest is missing or unreadable. A report is written only while all its
   sources are kept (checked again after writing). `trends.jsonl` holds counts only (no text) and
@@ -373,22 +374,21 @@ python3 scripts/training-pull.py pull --device <devicectl identifier or name>
 python3 scripts/training-pull.py install-agent --device <identifier> [--interval 3600]
 python3 scripts/training-pull.py uninstall-agent
 
-# Expire the vault now; show pulls and spike progress; run the tool's own tests
+# Expire the vault now; list the devices and when each was last collected; run the tool's own tests
 python3 scripts/training-pull.py sweep
 python3 scripts/training-pull.py status
 python3 scripts/training-pull.py self-test
 ```
 
 Each pull:
-1. sweeps the vault, then copies `Library/Application Support/Training` off the phone
+1. copies `Library/Application Support/Training` off the phone
    (`devicectl device copy from --domain-type appGroupDataContainer`; the App Group comes from
    `App/Config/Signing.xcconfig`, honoring `Signing.local.xcconfig`);
-2. applies tombstones and generation bumps to the vault first;
-3. ingests every record still inside the window, skipping any WAV whose RIFF size doesn't match
-   its file size (still being written) and any JSONL line without a trailing newline;
-4. writes the hash-only ledger and the device's `collected.json` back
-   (`devicectl device copy to`);
-5. sweeps the vault and appends one line to `pulls.jsonl`.
+2. applies tombstones and generation bumps to the vault first (in the ledger too);
+3. ingests every record still inside the window that isn't filed yet, skipping any WAV whose RIFF
+   size doesn't match its file size (still being written) and any JSONL line without a trailing newline;
+4. writes the device's `collected.json` back (`devicectl device copy to`);
+5. sweeps the vault (a failed pull too) and appends one line to `pulls.jsonl`.
 
 The tool runs only against development-signed installs: `devicectl` can't read the App Group of
 an App Store or TestFlight build. A phone with no `Training` folder (a personal build not yet
@@ -399,34 +399,24 @@ copying a WAV and writing its line leaves no audio behind: tombstones and sweeps
 no dictation. A phone whose `generation` went backwards fails the pull
 rather than risk bringing back deleted records.
 
-### Spike: is an unattended wireless pull reliable? (pass bar)
+### Setting up a phone
 
-Setup on the Mac Studio: pair the iPhone once in Xcode (Devices and Simulators, "Connect via
-network"), install a personal Debug or Release build on it, open the app or the keyboard once (capture is on
-by default; check Settings › Keyboard › Training Capture), dictate a few times, then:
+Pair the iPhone once in Xcode (Devices and Simulators, "Connect via network"), install a personal
+Debug or Release build on it, open the app or the keyboard once (capture is on by default; check
+Settings › Keyboard › Training Capture), dictate a few times, then:
 
 ```bash
 python3 scripts/training-pull.py pull --device <name or identifier>   # once by hand: expect ingested > 0
 python3 scripts/training-pull.py install-agent --device <identifier>  # hourly from now on
 ```
 
-Run the LaunchAgent for **5 consecutive days**, use the phone normally (lock it, reboot it at least
-once, keep it off the cable), and then run `training-pull.py status`. It passes when:
+Every attempt is a line in `TrainingVault/pulls.jsonl`, and the agent's output is in
+`TrainingVault/logs/agent.log`.
 
-- every one of the 5 days has **at least one successful unattended pull** (run by the LaunchAgent,
-  not by hand) that **collected** from the phone (its folder was there and read: a phone that never
-  enrolled is a no-op, which doesn't count);
-- with **Xcode closed** and over the network (not `wired`);
-- with at least one such success while the phone was **locked** (`devicectl` lock state);
-- and at least one such success **after a reboot**, once the phone was unlocked once (seen as a
-  pull that reported `unlockedSinceBoot: false`, followed by a success).
-
-`status` judges each phone (`--device`) on its own pulls and prints PASS, FAIL (a past day had no
-qualifying pull) or INCOMPLETE for each, then the best of them. Every attempt is a line in
-`TrainingVault/pulls.jsonl`, and the agent's output is in `TrainingVault/logs/agent.log`.
-
-If it fails, the approved fallback is an isolated private CloudKit `TrainingSpool` zone (compile
-gated, with its own tombstones and expiry). It is not built: `devicectl` stays Plan A.
+The 5-day trial of these unattended pulls, which was to decide whether to build an isolated CloudKit
+`TrainingSpool` zone instead, is closed without a verdict. The hourly pulls worked on the home
+network and nowhere else, so the iPhones were given their own way in, over the tailnet (DEC-44), and
+a CloudKit zone was turned down ([DECISIONS.md §24](DECISIONS.md)). Its scoring is gone from `status`.
 
 ## Macs hand off to the hub (DEC-15)
 
@@ -440,9 +430,10 @@ from the hub.
 
 ### Setup
 
-On the hub, once (and again after updating the repo, so the agents and the SSH key run the new
-tool): `python3 scripts/training-pull.py install-agent --device <iPhone identifier> --nightly-at 03:30`.
-It copies the tool to `TrainingVault/bin/training-pull.py`.
+On the hub, once (and again after updating the repo, so the agents, the SSH key and the tailnet
+listener run the new tool): `python3 scripts/training-pull.py install-agent --device <iPhone identifier>
+--nightly-at 03:30`. It copies the tool to `TrainingVault/bin/training-pull.py` and restarts what runs
+it, an installed listener included (it keeps the code it started with until then).
 
 On each other Mac, with a personal build installed: **Settings › Dictation › Training › Hand Off
 To Hub**, type the hub's SSH host (an `~/.ssh/config` alias such as `m5max`, or its Tailscale
@@ -474,8 +465,8 @@ Remove the Mac's line from the hub's `authorized_keys` to revoke the key.
 
 | Request | Does | Reply |
 | --- | --- | --- |
-| `handoff` (a tar on stdin) | receives the Mac's store, files it with the same `pull` as a phone | `{"ok","receipt","ingested","reasons"}` |
-| `status` | read-only: the hub's settings, every device's counts and last collection, the latest daily and weekly reports (with proposals), up to 50 test cases to approve, up to 50 approved ones | `{"ok","hub","devices","daily","weekly","cases","fixtures"}` |
+| `handoff` (a tar on stdin) | receives the Mac's store, files it with the same `pull` as a phone | `{"ok","receipt","ingested","reasons"}`, and `hubURL` when the tailnet listener is installed: a Mac whose `hub.json` has another address asks for it again |
+| `status` | read-only: the hub's settings, every device's counts and last collection, the latest daily and weekly reports (with proposals), up to 50 test cases to approve | `{"ok","hub","devices","daily","weekly","cases"}` |
 | `promote <dictation id>` | approves one test case (text only), like `training-pull.py promote` | `{"ok","fixture"}` |
 | `delete-hub` | Delete Everything on the hub (below) | `{"ok","purgeBefore"}` |
 
@@ -490,10 +481,10 @@ links, devices and anything else are refused, and files are created with `O_EXCL
 upload that stops before the archive's end marker (a connection dropped between two entries) is
 refused whole. The upload's `device.json` must name the key's device id exactly (the ledger keys
 records by it) and must not be the hub's own. It is then
-filed by `pull` under the vault's lock: tombstones and generations first, the hash-only ledger,
-the hub's window and `purgeBefore`, a receipt naming the hub (`collectorID`, `collectorName`).
-`pulls.jsonl` records it as `mac:<device id>` (the spike counts phone pulls only). The temporary
-folder is always removed; a sweep removes one left more than an hour.
+filed by `pull` under the vault's lock: tombstones and generations first, the ledger of what was
+forgotten, the hub's window and `purgeBefore`, a receipt naming the hub (`collectorID`,
+`collectorName`). `pulls.jsonl` records it as `mac:<device id>`. The temporary folder is always
+removed; a sweep removes one left more than an hour.
 
 ### When a Mac hands off
 
@@ -504,7 +495,9 @@ one more. Each handoff:
 
 1. sweeps (the last receipt's window and purge apply first, so nothing already expired is sent),
    then copies (APFS clone) the store under its lock into `TrainingVault/.handoff/<uuid>/` — the
-   device file, tombstones, each day's JSONL and audio; never `derived/`, the receipt or the lock;
+   device file, tombstones, and the JSONL and audio of each day that changed since the last handoff
+   the hub filed or still holds audio (every day on the first handoff after launch or a failure, and
+   on the hourly one); never `derived/`, the receipt or the lock;
 2. tars it (`COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata`) and sends it on stdin to
    `ssh -i hub/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes <host> handoff`;
 3. saves the receipt the hub answers with, then sweeps: the audio the receipt lists is deleted
@@ -536,7 +529,7 @@ The home `devicectl` pull reaches an iPhone only on the home network. Away from 
 with Tailscale on sends its store to the hub itself, over HTTPS inside the tailnet: the keyboard
 and the app each upload in a background `URLSession`, so an upload outlives the keyboard closing
 and waits out a lift or a tunnel. The hub files it with the same `handoff` as a Mac (tombstones and
-generations first, the hash-only ledger, the window and `purgeBefore`) and answers with the
+generations first, the ledger, the window and `purgeBefore`) and answers with the
 receipt, which the phone saves; the phone then deletes the audio the receipt lists, exactly as
 after a home pull. The hourly home pull stays: it is the backstop, and it is how a phone is paired.
 
@@ -602,8 +595,10 @@ anything deleted (the ledger refuses purged ids, and a `generation` going backwa
   Training Capture › Away From Home, which also shows the hub, when it last sent, and why the
   last one failed). It sends the app's log too. When iOS ends the keyboard before an answer
   comes back, iOS wakes the app for it and the app files the receipt.
-- One upload at a time: another isn't started while one sent in the last 10 minutes is still out,
-  except by Forget, Delete Everything and Send to Hub Now.
+- One upload at a time: another isn't started while an earlier one from the same process isn't
+  answered yet (with the hub out of reach that can be hours), or while one the other process sent in
+  the last 10 minutes is still out, except by Forget, Delete Everything and Send to Hub Now. The
+  same goes for diagnostics.
 - **Cellular is fine** (about 2–10 MB a day: the day's keystrokes and dictation audio);
   **Low Data Mode waits** until it's off or the phone is on Wi-Fi
   (`allowsConstrainedNetworkAccess = false`). An upload gives up after 6 hours; the next trigger
@@ -615,8 +610,7 @@ anything deleted (the ledger refuses purged ids, and a `generation` going backwa
 The hub keeps diagnostics apart from training data, in `TrainingVault/diagnostics/<device id>/`,
 the latest copy of each file, for **7 days**; Delete Everything on the hub (from its Settings or
 `serve delete-hub`) removes them.
-`pulls.jsonl` records each upload as `tailnet:<device id>` (transport `https`); the spike counts
-home pulls only.
+`pulls.jsonl` records each upload as `tailnet:<device id>` (transport `https`).
 
 ### Warm Session clips
 
@@ -791,7 +785,8 @@ for it. The process below needs no labelling from him.
   word for word, as a message to the PM thread in T3 Code (`t3 thread send`, which queues behind a
   busy turn), and the PM relays it. `hub/t3.json` names the thread. An alert T3 has taken is
   marked `"t3": true` in `alerts.jsonl` and never sent again; one T3 didn't take (server down) is
-  tried again at every check for a day. Turning it on sends the last day's alerts it hasn't had.
+  tried again at every check for a day. Turning it on sends the last day's alerts it hasn't had. An
+  alert either one took is never raised again.
 
   ```bash
   python3 scripts/training-pull.py alerts-to-t3 --thread <T3 thread id> [--t3 ~/.local/bin/t3]
@@ -833,7 +828,9 @@ usage limit, rate limit, quota or 429) rests until the time it gives, else an ho
 `listen-state.json`, and the next one takes over; with none left the clips wait for a later run.
 Today there is only one: asked the same way, `gpt-6.2-sol` and `gpt-6.1-terra` answer that they
 can't hear audio, there is one Codex account, and no Gemini CLI on the hub. An answer that says it
-didn't hear the audio, or that doesn't parse, is a failed try; a clip is tried at most 3 times.
+didn't hear the audio, or that doesn't parse, is a failed try; a clip is tried at most 3 times. Codex
+failing outright (signed out, offline, no answer in 5 minutes) is one only in a run where it answered
+for another clip; two such failures in a row end the run, and those clips go last in the next.
 Clips over 3 minutes aren't sent. An empty queue calls no model.
 
 The same steps by hand, for another listener:
