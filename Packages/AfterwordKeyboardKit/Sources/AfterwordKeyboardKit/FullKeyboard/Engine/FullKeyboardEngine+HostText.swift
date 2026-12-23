@@ -159,7 +159,7 @@ extension FullKeyboardEngine {
     /// Whether `target.documentContextBeforeInput` has not yet caught up to Afterword's own recent edit.
     var isHostLagging: Bool {
         guard let shadow = hostShadow, clock() <= shadow.until else { return false }
-        return textBefore != shadow.expected
+        return !isReport(textBefore, of: shadow.expected)
     }
 
     /// Whether a `textDidChange()` notification is the host echoing (or still catching up to)

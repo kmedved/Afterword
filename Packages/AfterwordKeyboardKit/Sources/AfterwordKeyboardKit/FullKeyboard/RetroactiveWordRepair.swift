@@ -452,7 +452,7 @@ extension FullKeyboardEngine {
 
         // 4. Explicit-intent & vocabulary/suppression lock.
         guard !isProtectedFromRetroactive(finished),
-              before == finished.before + plainToken else {
+              follows(finished, token: plainToken, in: before) else {
             return nil
         }
 
@@ -590,7 +590,7 @@ extension FullKeyboardEngine {
         }
         return rawBefore.utf16.count >= rendered.utf16.count
             && rawBefore.utf16.suffix(rendered.utf16.count).elementsEqual(rendered.utf16)
-            && textBefore == before
+            && isReport(textBefore, of: before)
     }
 
     func commitRetroactiveRevision(
