@@ -177,8 +177,9 @@ opt-in, blocked for secure fields and deny-listed apps.
 
 New profiles use Automatic. In chat, mail and notes apps, a saved Google key enables
 Gemini 3.5 Flash-Lite with minimal thinking. Only the dictation text goes to cleanup by
-default. Surrounding text stays off. Offline or without the key, Automatic uses Apple
-Foundation Models when available and otherwise keeps the local formatter's text. Coding
+default. Surrounding text stays off. Offline, without a working key, or when the provider is
+out of quota or down, Automatic uses Apple Foundation Models when available and otherwise
+keeps the local formatter's text. Coding
 tools, terminals, browsers and remote viewers use local rules. Saved choices take precedence.
 
 Select-to-Rewrite Edit Mode is **off by default** (`editModeEnabled = false`, opt-in in

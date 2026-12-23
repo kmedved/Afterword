@@ -130,7 +130,7 @@ final class MacDictationController: ObservableObject {
     }
 
     /// Fired when the user modifies `vocabulary` or `appProfiles` locally so CloudKit syncs them.
-    var onSyncedPreferencesChanged: ((DictationVocabulary, DictationAppProfiles) -> Void)?
+    var onSyncedPreferencesChanged: (() -> Void)?
     /// Fired after this Mac scans its pinned project folders (empty when none are pinned) so
     /// CloudKit can share the symbols with the user's other Macs.
     var onLocalProjectSymbolsScanned: (([String]) -> Void)?
@@ -1083,7 +1083,7 @@ final class MacDictationController: ObservableObject {
                 rawText: rawText
             )
             kept.selectedEngine = selectedEngine
-            kept.actualEngine = engineID
+            kept.actualEngine = TrainingDictationRecord.macActualEngine(engineID: engineID, model: model)
             kept.style = style.rawValue
             kept.audioSeconds = Double(audioDurationMs) / 1_000
             kept.sampleRate = 16_000
@@ -1740,7 +1740,8 @@ final class MacDictationController: ObservableObject {
             targetWindowTitle: targetWindowTitle,
             isSecure: blocksCleanup,
             hasSelectionForEdit: hasSelection,
-            hasConfiguredCloudKey: hasSelectedCloudAPIKey
+            hasConfiguredCloudKey: hasSelectedCloudAPIKey,
+            log: log
         )
         if cleanupResolution.usesCloud && !hasSelectedCloudAPIKey {
             log.warning("Cloud cleanup skipped: no \(prefs.cloudCleanup.model.provider.displayName) API key saved in Keychain")
@@ -1857,7 +1858,7 @@ final class MacDictationController: ObservableObject {
            insertion != .notInserted {
             var kept = TrainingDictationRecord(capturedAt: entry.createdAt.timeIntervalSince1970, source: .macPushToTalk, rawText: raw)
             kept.selectedEngine = prefs.engine.rawValue
-            kept.actualEngine = transcription.engineID
+            kept.actualEngine = TrainingDictationRecord.macActualEngine(engineID: transcription.engineID, model: transcription.model)
             kept.style = output.style.rawValue
             kept.audioSeconds = Double(transcription.audioDurationMs) / 1_000
             kept.sampleRate = 16_000
@@ -2305,20 +2306,23 @@ final class MacDictationController: ObservableObject {
     }
 
     /// Applies remote personal-dictionary & per-app profile changes received from CloudKit without
-    /// re-triggering a local upload loop.
+    /// re-triggering a local upload loop. An edit made here that the ledger hasn't recorded yet stays.
     func applySyncedLedger(_ ledger: DictationSyncLedger) {
-        let projectedVocab = ledger.projectedVocabulary()
-        let projectedProfiles = ledger.projectedAppProfiles()
-        guard projectedVocab != preferences.vocabulary || projectedProfiles != preferences.appProfiles else { return }
+        var vocabulary = preferences.vocabulary
+        ledger.applyVocabulary(to: &vocabulary)
+        vocabulary = vocabulary.alphabetized()
+        var appProfiles = preferences.appProfiles
+        ledger.applyAppProfiles(to: &appProfiles)
+        guard vocabulary != preferences.vocabulary || appProfiles != preferences.appProfiles else { return }
         isApplyingSyncedLedger = true
         defer { isApplyingSyncedLedger = false }
-        if projectedVocab != preferences.vocabulary {
-            preferences.vocabulary = projectedVocab
+        if vocabulary != preferences.vocabulary {
+            preferences.vocabulary = vocabulary
         }
-        if projectedProfiles != preferences.appProfiles {
-            preferences.appProfiles = projectedProfiles
+        if appProfiles != preferences.appProfiles {
+            preferences.appProfiles = appProfiles
         }
-        log.info("Applied CloudKit dictation dictionary (\(projectedVocab.cleanedTerms.count) terms, \(projectedVocab.replacements.count) replacements)")
+        log.info("Applied CloudKit dictation dictionary (\(vocabulary.cleanedTerms.count) terms, \(vocabulary.replacements.count) replacements)")
     }
 
     // MARK: - Preferences
@@ -2331,7 +2335,7 @@ final class MacDictationController: ObservableObject {
         }
         if !isApplyingSyncedLedger,
            preferences.vocabulary != oldValue.vocabulary || preferences.appProfiles != oldValue.appProfiles {
-            onSyncedPreferencesChanged?(preferences.vocabulary, preferences.appProfiles)
+            onSyncedPreferencesChanged?()
         }
         if preferences.pinnedProjectPaths != oldValue.pinnedProjectPaths {
             rescanPinnedProjects()

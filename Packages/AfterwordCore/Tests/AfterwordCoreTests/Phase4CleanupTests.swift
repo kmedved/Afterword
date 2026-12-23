@@ -430,6 +430,63 @@ struct Phase4CleanupTests {
         ).accepted)
     }
 
+    /// Every opening the guard rejects, in a dictation that starts that way itself: the raw words, a good
+    /// cleanup, and a refusal or a preamble in its place.
+    private static let openingCases: [(dictated: String, cleaned: String, bad: String)] = [
+        ("I can't come to the the meeting tomorrow", "I can't come to the meeting tomorrow.", "I can't help with that request."),
+        ("I can't come to the the meeting tomorrow", "I can’t come to the meeting tomorrow.", "I can’t assist with that."),
+        ("I cannot wait to see you guys you guys this weekend", "I can't wait to see you guys this weekend", "I cannot assist with that."),
+        ("I'm sorry I can't make it on Friday", "I'm sorry, I can't make it on Friday.", "I'm sorry, I can't help with that."),
+        ("I'm sorry, I cannot make it on Friday", "I'm sorry, I cannot make it on Friday.", "I'm sorry, I cannot help with that."),
+        ("Here's the the address for the party", "Here's the address for the party.", "Here's the cleaned text: Here's the address for the party."),
+        ("Here is what I'm thinking for for the weekend", "Here is what I'm thinking for the weekend.", "Here is the cleaned transcript: Here is what I'm thinking for the weekend."),
+        ("Here's the the transcript from the call", "Here's the transcript from the call.", "Here's the transcript: Here's the transcript from the call."),
+        ("Sure I can pick up the kids at 3, actually 4", "Sure, I can pick up the kids at 4.", "Sure, here's the cleaned text: Sure, I can pick up the kids at 4."),
+        ("Certainly, let's do it uh on Monday then", "Certainly, let's do it on Monday then.", "Certainly, here is the cleaned text: Let's do it on Monday then."),
+        ("I apologize but I can't make it tonight", "I apologize, but I can't make it tonight.", "I apologize, but I can't assist with that."),
+        ("As an AI startup we need we need more GPUs", "As an AI startup, we need more GPUs.", "As an AI, I can't help with that."),
+        ("Cleaned text: is what the the label says", "Cleaned text: is what the label says.", "Cleaned text: Cleaned text: is what the label says."),
+        ("Cleaned: three rooms and and the hallway", "Cleaned: three rooms and the hallway.", "Cleaned: Cleaned: three rooms and the hallway."),
+        ("Output: three files and and a folder", "Output: three files and a folder.", "Output: Here are the files."),
+        ("Transcript: the the call with Maya", "Transcript: the call with Maya.", "Transcript: I have no audio."),
+        ("<transcript> is the tag we we use", "<transcript> is the tag we use.", "<transcript> Hello there."),
+        ("<rewritten> is the tag we we use", "<rewritten> is the tag we use.", "<rewritten> Hello there."),
+    ]
+
+    @Test("A dictation that starts like a refusal or a preamble keeps its cleanup, and never takes a real one",
+          arguments: [DictationStyle.casual, .clean, .polished, .notes])
+    func cleanupGuardOpenings(style: DictationStyle) {
+        for item in Self.openingCases {
+            let good = DictationCleanupGuard.accepts(original: item.dictated, candidate: item.cleaned, style: style)
+            #expect(good.accepted, "\(item.cleaned) was rejected: \(good.reason ?? "")")
+            let bad = DictationCleanupGuard.accepts(original: item.dictated, candidate: item.bad, style: style)
+            #expect(bad.reason == "preamble_or_refusal", "\(item.bad) replaced: \(item.dictated)")
+            // The same reply to a dictation that starts another way.
+            let other = DictationCleanupGuard.accepts(original: "Send the draft to Jordan", candidate: item.bad, style: style)
+            #expect(other.reason == "preamble_or_refusal", "\(item.bad)")
+        }
+
+        // Short dictations that share words with the refusal.
+        for dictated in ["I can't come", "I can't help", "I can't help tomorrow", "I can't help with the move",
+                         "I can't help with the move on Saturday", "I can't help with the move, sorry",
+                         "I can't help with the move on Saturday, actually Sunday", "I can't do that", "I can't go with you"] {
+            for refusal in ["I can't help with that request.", "I can't help with that.", "I cannot assist with that."] {
+                #expect(!DictationCleanupGuard.accepts(original: dictated, candidate: refusal, style: style).accepted,
+                        "\(refusal) replaced: \(dictated)")
+            }
+        }
+
+        // Stutters of the opening and self-corrections are what cleanup is for.
+        for (dictated, cleaned) in [
+            ("I can't I can't come tonight", "I can't come tonight"),
+            ("I can't do Thursday, actually Friday", "I can't do Friday"),
+            ("Here's the the address, meet me there at noon on Tuesday, wait no, Wednesday",
+             "Here's the address, meet me there at noon on Wednesday"),
+        ] {
+            #expect(DictationCleanupGuard.accepts(original: dictated, candidate: cleaned, style: style).accepted, "\(dictated)")
+        }
+    }
+
     @Test("Post-cleanup style enforcement strips spurious final periods on casual and no-period profiles")
     func postCleanupStyleEnforcement() {
         let casual = DictationFormatter.enforcePostCleanupStyle(
@@ -666,6 +723,114 @@ struct Phase4CleanupTests {
         #expect(!AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.secureTarget))
         #expect(!AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.deniedApp))
         #expect(!AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.refused("safety")))
+        for status in [401, 402, 403, 408, 429, 500, 503, 529, 599] {
+            #expect(AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.httpError(status, "")), "HTTP \(status)")
+        }
+        for status in [400, 404, 422] {
+            #expect(!AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.httpError(status, "")), "HTTP \(status)")
+        }
+    }
+
+    private struct CloudReply: DictationCleanupStage {
+        let model: DictationCloudModel
+        let status: Int
+        let body: String
+        var displayName: String { "Cloud" }
+
+        func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+            let client = CloudCleanupClient { urlRequest in
+                (Data(body.utf8), HTTPURLResponse(url: urlRequest.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+            }
+            return try await client.cleanup(
+                prompt: DictationCleanupPromptBuilder.build(request: request),
+                apiKey: "key",
+                config: DictationCloudCleanupConfig(model: model)
+            )
+        }
+    }
+
+    private struct LocalReply: DictationCleanupStage {
+        var displayName: String { "Local" }
+
+        func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+            "Let's meet Wednesday at the office."
+        }
+    }
+
+    @Test("Automatic cleans up on-device when the provider rejects the key, is out of quota or is down",
+          arguments: DictationCloudModel.allCases)
+    func automaticFallbackOnProviderErrors(model: DictationCloudModel) async {
+        let invalidGeminiKey = #"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}}"#
+        let noCredit = #"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#
+        var replies: [(status: Int, body: String, fallsBack: Bool)] = [
+            (401, "bad key", true), (402, "billing", true), (403, "forbidden", true), (429, "quota", true),
+            (500, "error", true), (503, "overloaded", true), (400, "malformed request", false), (404, "no such model", false),
+        ]
+        switch model.provider {
+        case .google: replies.append((400, invalidGeminiKey, true))
+        case .anthropic: replies.append((400, noCredit, true))
+        case .openai: break
+        }
+        let input = DictationPipeline.Input(
+            rawText: "let's meet Tuesday, actually Wednesday at the office",
+            appBundleID: "com.apple.mail",
+            textBefore: nil,
+            textAfter: nil,
+            preferences: MacDictationPreferences(),
+            applyCleanupGuards: true
+        )
+        for reply in replies {
+            let cloud = CloudReply(model: model, status: reply.status, body: reply.body)
+            let automatic = await DictationPipeline.process(
+                input, cleanup: AutomaticCleanupStage(cloud: cloud, local: { LocalReply() }), cleanupDeadline: .seconds(5)
+            )
+            #expect(automatic.cleanup == (reply.fallsBack ? .applied : .failed), "HTTP \(reply.status) \(reply.body)")
+            #expect((automatic.cleanedText == "Let's meet Wednesday at the office.") == reply.fallsBack)
+
+            // A provider chosen by hand never switches engine: the formatter's text goes in.
+            let explicit = await DictationPipeline.process(input, cleanup: cloud, cleanupDeadline: .seconds(5))
+            #expect(explicit.cleanup == .failed)
+            #expect(explicit.cleanedText == explicit.formattedText)
+        }
+    }
+
+    @Test("The on-device attempt after a provider error stays inside the cleanup deadline")
+    func automaticFallbackKeepsTheDeadline() async {
+        struct Stalled: DictationCleanupStage {
+            var displayName: String { "Local" }
+            func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+                try await Task.sleep(for: .seconds(10))
+                return "too late"
+            }
+        }
+        let started = ContinuousClock.now
+        let output = await DictationPipeline.process(
+            DictationPipeline.Input(
+                rawText: "let's meet Wednesday at the office", appBundleID: "com.apple.mail",
+                textBefore: nil, textAfter: nil, preferences: MacDictationPreferences()
+            ),
+            cleanup: AutomaticCleanupStage(cloud: CloudReply(model: .gemini35FlashLite, status: 401, body: "bad key"), local: { Stalled() }),
+            cleanupDeadline: .milliseconds(100)
+        )
+        #expect(output.cleanup == .timedOut)
+        #expect(output.cleanedText == output.formattedText)
+        #expect(started.duration(to: .now) < .seconds(5))
+    }
+
+    @Test("A provider's rejected key and empty balance keep their reason for the log")
+    func providerErrorReasons() {
+        func reason(_ parse: () throws -> String) -> String? {
+            do { _ = try parse() } catch { return TranslationPipeline.reason(for: error) }
+            return nil
+        }
+        let expired = Data(#"{"error":{"code":400,"message":"API key expired. Please renew the API key.","details":[{"reason":"API_KEY_INVALID"}]}}"#.utf8)
+        #expect(reason { try GeminiCleanupClient.parseResponse(data: expired, statusCode: 400) } == "http_401")
+        let malformed = Data(#"{"error":{"code":400,"message":"Invalid value at 'contents'","status":"INVALID_ARGUMENT"}}"#.utf8)
+        #expect(reason { try GeminiCleanupClient.parseResponse(data: malformed, statusCode: 400) } == "http_400")
+        let noCredit = Data(#"{"error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#.utf8)
+        #expect(reason { try AnthropicCleanupClient.parseResponse(data: noCredit, statusCode: 400) } == "http_402")
+        #expect(reason { try AnthropicCleanupClient.parseResponse(data: malformed, statusCode: 400) } == "http_400")
+        #expect(reason { try OpenAICleanupClient.parseResponse(data: Data(), statusCode: 401) } == "http_401")
     }
 
     @Test("DictationCleanupDeadlineGate aborts immediately on keyboard hide and settles normal/deadline outcomes once")

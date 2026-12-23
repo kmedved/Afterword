@@ -31,8 +31,9 @@ import Foundation
 ///   or inside a compound ("comma-separated"). The names that are everyday nouns ("period",
 ///   "point", "Punkt", "punto", "ponto", "question mark", "dash", "smiley", "dos puntos") need
 ///   command-like placement as well: the end of the line, a mark after them, or a next word that
-///   starts a clause ("I", "see", "thanks", "nos", "à", a capital outside German). A colon needs
-///   words after it.
+///   starts a clause ("I", "see", "thanks", "nos", "à", a capital outside German). English "period"
+///   also stays a word where it is a stretch of time ("a 10-day period", "the review period", "a
+///   longer period", "after that quiet period, …"). A colon needs words after it.
 enum SpokenPunctuation {
     static func format(_ text: String, language: String?) -> String {
         guard let table = Table.forLanguage(language), !text.isEmpty else { return text }
@@ -244,6 +245,8 @@ enum SpokenPunctuation {
                 // open closes after any word ("hello, their close quote").
                 guard let previous else { return false }
                 if !closes, isNounPhrase(before: previous, at: index, family: family) { return false }
+                if family == .period, command.strict, let words = table.timeSpans,
+                   isTimeSpan(from: index, to: end, words) { return false }
             } else if case .prefix = mark, let previous, isNounPhrase(before: previous, at: index, family: family) {
                 return false
             }
@@ -320,6 +323,112 @@ enum SpokenPunctuation {
                 return true
             }
             return false
+        }
+
+        /// Whether English "period" from `index` to `end`, with no mark before it, is a stretch of
+        /// time: "a 10-day period", "the review period", "a longer period". Words a clause may end
+        /// on make it one only inside a noun phrase, so "it took longer period", "send it for
+        /// review period" and "see you at 5 period" end as said.
+        private func isTimeSpan(from index: Int, to end: Int, _ words: TimeSpanWords) -> Bool {
+            guard joined(index - 1) else { return false }
+            let after = end < tokens.count ? tokens[end].text : ""
+            // The model heard it inside a sentence: "What is the retention period?", "After a
+            // stressful period, we rested."
+            if let mark = after.first(where: { $0 != " " }), ",?".contains(mark) { return true }
+
+            let last = index - 2
+            let word = tokens[last].folded
+            let pair = last >= 2 && joined(last - 1) ? tokens[last - 2].folded + " " + word : word
+            if words.names.contains(word) || words.names.contains(pair) { return true }
+            if words.units.contains(word), isCount(before: last, words) { return true }
+
+            // "the review period", "a two week cooling-off period".
+            if words.nouns.contains(word) || words.nouns.contains(pair) {
+                let start = words.nouns.contains(pair) ? last - 2 : last
+                if opensNounPhrase(before: start, words) { return true }
+                if start >= 2, joined(start - 1), words.units.contains(tokens[start - 2].folded),
+                   isCount(before: start - 2, words) { return true }
+            }
+
+            // "a much longer period", "this long and stressful period".
+            if words.adjectives.contains(word) {
+                var start = last
+                while start >= 2, joined(start - 1) {
+                    let earlier = tokens[start - 2].folded
+                    if words.adjectives.contains(earlier) || words.degrees.contains(earlier) {
+                        start -= 2
+                    } else if earlier == "and", start >= 4, joined(start - 3) {
+                        start -= 4
+                    } else {
+                        break
+                    }
+                }
+                if opensNounPhrase(before: start, words),
+                   !words.standalone.contains(word) || words.loneOpeners.contains(tokens[start - 2].folded) { return true }
+            }
+
+            // "the Q3 period", "the October-March period", "the 2019 to 2021 period".
+            if isDate(tokens[last], words) {
+                var start = last
+                while start >= 2, joined(start - 1), isDate(tokens[start - 2], words) || tokens[start - 2].folded == "to" {
+                    start -= 2
+                }
+                if start >= 2, joined(start - 1), tokens[start - 2].folded == "the" { return true }
+            }
+
+            // "A 20 period average", but "she's a 10 period".
+            let nextDirect = end + 1 < tokens.count && joined(end)
+            if nextDirect, isNumber(tokens[last]), opensNounPhrase(before: last, words) { return true }
+
+            // "The contract period will end Friday": no clause ends on "the contract" (one does on "my bad").
+            if nextDirect, words.modals.contains(tokens[end + 1].folded), end + 3 < tokens.count,
+               !words.standalone.contains(word) {
+                let subject = tokens[end + 3]
+                return !words.subjects.contains(subject.folded) && subject.text.first?.isUppercase == false
+                    && last >= 2 && joined(last - 1) && words.determiners.contains(tokens[last - 2].folded)
+                    && startsClause(last - 2, words)
+            }
+            return false
+        }
+
+        /// Whether the separator at `index` only joins two words of a phrase: spaces or a hyphen.
+        private func joined(_ index: Int) -> Bool {
+            tokens.indices.contains(index) && !tokens[index].isWord && tokens[index].text.allSatisfy { " \t-".contains($0) }
+        }
+
+        /// Whether a number before the unit at `index` makes it a length: "10-day", "six month". "One
+        /// week" may end a clause, "a one week" and "one-week" not.
+        private func isCount(before index: Int, _ words: TimeSpanWords) -> Bool {
+            guard index >= 2, joined(index - 1) else { return false }
+            let count = tokens[index - 2]
+            if ["1", "one"].contains(count.folded) {
+                return tokens[index - 1].text == "-" || opensNounPhrase(before: index - 2, words)
+            }
+            return isNumber(count) || words.counts.contains(count.folded)
+        }
+
+        /// A year, a capitalized month or holiday ("the March period", not "the march period") or a quarter.
+        private func isDate(_ token: Token, _ words: TimeSpanWords) -> Bool {
+            if let year = Int(token.text) { return (1800...2100).contains(year) }
+            return token.text.first?.isUppercase == true && words.dates.contains(token.folded)
+        }
+
+        /// Whether a word that starts a noun phrase comes right before `index`: "the", "our", "Sarah's".
+        /// "this", "that", "his" and "her" do so after a preposition or at a clause start ("during this
+        /// new period"), else they may stand alone ("make this longer period").
+        private func opensNounPhrase(before index: Int, _ words: TimeSpanWords) -> Bool {
+            guard index >= 2, joined(index - 1) else { return false }
+            let word = tokens[index - 2].folded
+            if words.determiners.contains(word) { return true }
+            if word.hasSuffix("'s"), !table.starters.contains(word) { return true }
+            guard words.pointers.contains(word) else { return false }
+            return startsClause(index - 2, words) || table.prepositions.contains(tokens[index - 4].folded)
+                || words.prepositions.contains(tokens[index - 4].folded)
+        }
+
+        /// Whether the word at `index` starts a clause: the text's start, after a mark, or after "and".
+        private func startsClause(_ index: Int, _ words: TimeSpanWords) -> Bool {
+            index < 2 || !joined(index - 1) || words.conjunctions.contains(tokens[index - 2].folded)
         }
 
         /// Writes the command's mark and returns where reading goes on.
@@ -476,6 +585,8 @@ enum SpokenPunctuation {
         let adjectivesBeforeNouns: Bool
         /// English "Sarah's colon".
         let possessives: Bool
+        /// English "period" as a stretch of time.
+        let timeSpans: TimeSpanWords?
 
         init(
             commands: [(String, Mark, Family, Placement)],
@@ -492,7 +603,8 @@ enum SpokenPunctuation {
             quotes: (open: Character, close: Character),
             capitalizesSentences: Bool = true,
             adjectivesBeforeNouns: Bool = false,
-            possessives: Bool = false
+            possessives: Bool = false,
+            timeSpans: TimeSpanWords? = nil
         ) {
             let fold = SpokenPunctuation.fold
             self.commands = commands
@@ -520,6 +632,7 @@ enum SpokenPunctuation {
             self.capitalizesSentences = capitalizesSentences
             self.adjectivesBeforeNouns = adjectivesBeforeNouns
             self.possessives = possessives
+            self.timeSpans = timeSpans
         }
 
         static func forLanguage(_ language: String?) -> Table? {
@@ -534,6 +647,67 @@ enum SpokenPunctuation {
             default: return nil
             }
         }
+    }
+
+    /// Words around English "period" that make it a stretch of time, not a full stop.
+    private struct TimeSpanWords {
+        /// Words that do so on their own: "retention period".
+        let names: Set<String> = [
+            "retention", "evaluation", "onboarding", "payback", "incubation", "vesting", "festive", "postwar",
+            "post war", "prewar", "pre war", "open enrollment", "this pay", "next pay", "last pay",
+        ]
+        /// Nouns that do so after a determiner or a length: "the review period", "a 30 day release
+        /// period".
+        let nouns: Set<String> = [
+            "review", "release", "pay", "enrollment", "observation", "quarantine", "blackout", "embargo", "cooldown",
+            "cooling off", "lookback", "look back",
+        ]
+        /// Dates that do so after "the".
+        let dates: Set<String> = [
+            "q1", "q2", "q3", "q4", "january", "february", "march", "april", "may", "june", "july", "august",
+            "september", "october", "november", "december", "christmas", "easter",
+        ]
+        /// Adjectives that do so inside a noun phrase: "a longer period".
+        let adjectives: Set<String> = [
+            "longer", "shorter", "good", "great", "bad", "nice", "new", "fun", "weird", "strange", "crazy", "hectic",
+            "intense", "stressful", "painful", "successful", "wonderful", "calm", "stable", "slow", "productive",
+            "challenging", "exciting", "interesting", "confusing", "chaotic", "turbulent", "volatile", "dangerous",
+            "critical", "important", "crucial", "formative", "unusual", "fixed", "finite", "indefinite", "continuous",
+            "sustained", "prolonged", "lengthy", "reasonable", "sufficient", "relevant", "comparable",
+            "corresponding", "equivalent", "similar", "different", "particular", "separate", "overlapping", "active",
+            "inactive", "interim", "intermediate", "preceding", "subsequent", "prior", "following", "upcoming",
+            "coming", "remaining",
+        ]
+        /// Adjectives that may stand alone after "the" or "my" ("the new", "my bad"), so they need
+        /// one of `loneOpeners`.
+        let standalone: Set<String> = ["good", "great", "bad", "nice", "new", "fun", "stable", "fixed", "active"]
+        let loneOpeners: Set<String> = ["a", "an", "another", "this", "that"]
+        let degrees: Set<String> = [
+            "very", "really", "pretty", "much", "quite", "fairly", "relatively", "extremely", "slightly",
+            "particularly", "especially", "rather", "somewhat", "even", "more", "less", "incredibly", "super",
+        ]
+        let units: Set<String> = [
+            "second", "minute", "hour", "day", "night", "week", "month", "quarter", "year", "decade",
+        ]
+        /// Counts said as words that the language's `numbers` leaves out.
+        let counts: Set<String> = [
+            "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "eighteen", "twenty", "thirty", "forty",
+            "fifty", "sixty", "ninety", "hundred", "multi", "several", "few", "couple",
+        ]
+        let determiners: Set<String> = [
+            "a", "an", "the", "my", "your", "our", "their", "its", "each", "every", "another", "per", "during",
+            "throughout",
+        ]
+        let pointers: Set<String> = ["this", "that", "his", "her"]
+        /// Prepositions of time the language's `prepositions` leaves out.
+        let prepositions: Set<String> = ["of", "during", "throughout", "through", "over", "after", "before", "within", "since", "until"]
+        let conjunctions: Set<String> = ["and", "but", "or", "so", "because", "if", "when", "while", "since", "that"]
+        /// "The contract period will end", but "The contract period will you sign it?"
+        let modals: Set<String> = ["will", "would", "can", "could"]
+        let subjects: Set<String> = [
+            "i", "you", "we", "he", "she", "they", "it", "this", "that", "there", "the", "a", "my", "your", "our",
+            "someone", "anyone", "everyone",
+        ]
     }
 
     private enum Placement {
@@ -657,7 +831,8 @@ enum SpokenPunctuation {
             "not", "great", "cool", "talk", "speak", "bye", "goodbye", "kind", "warm",
         ],
         quotes: ("“", "”"),
-        possessives: true
+        possessives: true,
+        timeSpans: TimeSpanWords()
     )
 
     private static let spanish = Table(

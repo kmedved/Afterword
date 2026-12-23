@@ -188,6 +188,7 @@ struct CloudCleanupStage: DictationCleanupStage, Sendable {
     let extraDeniedBundleIDs: [String]
     let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
     let client: CloudCleanupClient
+    let log: AppLog?
 
     init(
         config: DictationCloudCleanupConfig,
@@ -198,12 +199,14 @@ struct CloudCleanupStage: DictationCleanupStage, Sendable {
             defer { MacKeychainKeyCache.shared.refresh(provider) }
             return MacKeychainKeyCache.shared.key(for: provider)
         },
-        client: CloudCleanupClient = CloudCleanupClient()
+        client: CloudCleanupClient = CloudCleanupClient(),
+        log: AppLog? = nil
     ) {
         self.config = config
         self.extraDeniedBundleIDs = extraDeniedBundleIDs
         self.apiKeyProvider = apiKeyProvider
         self.client = client
+        self.log = log
     }
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
@@ -223,8 +226,16 @@ struct CloudCleanupStage: DictationCleanupStage, Sendable {
             request: request,
             includeSurroundingContext: config.sendSurroundingContext
         )
-        let text = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
-        return FoundationModelsCleanupStage.stripWrappers(text)
+        do {
+            let text = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
+            return FoundationModelsCleanupStage.stripWrappers(text)
+        } catch {
+            // Automatic cleans up on-device after most of these, so only this line shows a dead key.
+            if !Task.isCancelled {
+                log?.warning("Cloud cleanup failed (\(config.model.provider.shortName) \(TranslationPipeline.reason(for: error)))")
+            }
+            throw error
+        }
     }
 }
 
@@ -368,7 +379,8 @@ enum MacDictationCleanupFactory {
         targetWindowTitle: String? = nil,
         isSecure: Bool,
         hasSelectionForEdit: Bool,
-        hasConfiguredCloudKey: Bool = false
+        hasConfiguredCloudKey: Bool = false,
+        log: AppLog? = nil
     ) -> Resolution {
         guard !isSecure else {
             return Resolution(stage: nil, deadline: .milliseconds(1_500), usesCloud: false)
@@ -426,7 +438,8 @@ enum MacDictationCleanupFactory {
             }
             let cloud = CloudCleanupStage(
                 config: preferences.cloudCleanup,
-                extraDeniedBundleIDs: preferences.deniedCloudBundleIDs
+                extraDeniedBundleIDs: preferences.deniedCloudBundleIDs,
+                log: log
             )
             guard preferences.requestedCleanupTier(forBundleID: targetBundleID) == .automatic else {
                 return Resolution(stage: cloud, deadline: timeout, usesCloud: true)

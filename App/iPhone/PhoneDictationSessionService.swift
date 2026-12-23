@@ -23,8 +23,9 @@ import UIKit
 /// transcribed right away with Apple Speech (default), the installed Parakeet model, or Cohere
 /// Nano, never queued behind library jobs (Parakeet and Cohere Nano go through
 /// `TranscriptionCoordinator`'s admission, so they fail fast instead of loading beside a library
-/// model). A real recording always wins: starting one ends the warm session, and keyboard
-/// commands during one are refused.
+/// model). One that can't be transcribed goes to the keyboard, which tries again with its own
+/// engine (`KeyboardPendingRecordingStore.handOver`). A real recording always wins: starting one
+/// ends the warm session, and keyboard commands during one are refused.
 ///
 /// `afterword://keyboard/start` and `/record` links only open the microphone with the
 /// keyboard's single-use `KeyboardHandoffIntent`, so no other app or web page can start one.
@@ -122,7 +123,7 @@ final class PhoneDictationSessionService: ObservableObject {
         self.isCohereNanoInstalled = isCohereNanoInstalled
         self.transcribeWithCohereNano = transcribeWithCohereNano
         self.onWillStartWarmSession = onWillStartWarmSession
-        Self.sweepStaleFiles()
+        Self.sweepStaleFiles(bridge: bridge)
     }
 
     /// Starts listening for keyboard commands (Darwin notifications) and publishes the initial snapshot.
@@ -823,11 +824,24 @@ final class PhoneDictationSessionService: ObservableObject {
         }
         let cleanupTier = PhoneDictationCleanup.tier
         let cloudConfig = PhoneDictationCleanup.cloudConfig
+        // Saved before anything else: if it can't be transcribed here, or the app is ended first,
+        // the keyboard transcribes it. Its WAV stays here until then.
+        let record = KeyboardPendingRecording(
+            id: job.id, fileName: captured.url.lastPathComponent, place: .appGroup, document: job.document,
+            style: job.style, blocksCleanup: job.blocksCleanup, seconds: captured.duration, attempts: 0, reported: true
+        )
+        let bridge = bridge
+        let keyboardCanRetry = keyboardCanRetry
+        if keyboardCanRetry { bridge?.savePendingRecording(record) }
         // Finish and deliver even when the app goes to the background mid-transcription.
         let backgroundTask = WarmDictationBackgroundTask()
         transcription = Task { [weak self] in
+            var handedOver = false
             defer {
-                try? FileManager.default.removeItem(at: captured.url)
+                if !handedOver {
+                    try? FileManager.default.removeItem(at: captured.url)
+                    bridge?.clearPendingRecording(id: record.id)
+                }
                 backgroundTask.end()
             }
             guard let self else { return }
@@ -874,7 +888,8 @@ final class PhoneDictationSessionService: ObservableObject {
                         style: job.style,
                         vocabulary: preferences.vocabulary,
                         tier: cleanupTier,
-                        config: cloudConfig
+                        config: cloudConfig,
+                        log: self.log
                     )
                     guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
                     if cleaned.outcome == .applied, job.style != .verbatim {
@@ -962,16 +977,19 @@ final class PhoneDictationSessionService: ObservableObject {
                 self.publishSnapshot(signal: true, jobID: job.id)
             case .failure(let message):
                 calibrationResult?.save()
+                // What was said is kept: the keyboard has it before it hears about the failure.
+                handedOver = keyboardCanRetry && KeyboardPendingRecordingStore.handOver(captured.url, as: record, bridge: bridge)
+                if handedOver { self.log.info("Keyboard dictation handed to the keyboard to try again (\(message))") }
                 self.recordWarmTelemetry(
                     engine: job.engine,
                     parakeetVariant: job.parakeetVariant,
                     microphoneName: job.microphoneName,
                     audioSeconds: captured.duration,
                     stopToFieldMs: nil,
-                    result: .failed,
+                    result: handedOver ? .kept : .failed,
                     captureIncomplete: captured.hadWriteErrors
                 )
-                self.fail(message, jobID: job.id)
+                self.fail(handedOver ? "Couldn't transcribe yet. Kept to try again" : message, jobID: job.id)
             }
             if self.closesAfterTranscription {
                 self.closesAfterTranscription = false
@@ -982,6 +1000,13 @@ final class PhoneDictationSessionService: ObservableObject {
                 self.closeIfNotKeptWarm()
             }
         }
+    }
+
+    /// Whether the keyboard transcribes recordings kept to try again: it needs iOS 26, and doesn't
+    /// under Warm Session Only.
+    private var keyboardCanRetry: Bool {
+        guard #available(iOS 26.0, *) else { return false }
+        return preferences.captureMode == .automatic
     }
 
     private func recordWarmTelemetry(
@@ -1031,6 +1056,7 @@ final class PhoneDictationSessionService: ObservableObject {
         if let captured = writer.end() {
             try? FileManager.default.removeItem(at: captured.url)
         }
+        if let activeJob { bridge?.clearPendingRecording(id: activeJob.id) }
         activeJob = nil
         recordingStartedAt = nil
     }
@@ -1159,11 +1185,14 @@ final class PhoneDictationSessionService: ObservableObject {
         if signal { KeyboardBridgeSignal.snapshot.post() }
     }
 
-    /// Deletes dictation WAVs a terminated app left behind.
-    private static func sweepStaleFiles() {
+    /// Deletes dictation WAVs a terminated app left behind, once the keyboard has those the app
+    /// was still transcribing (or handing over).
+    private static func sweepStaleFiles(bridge: KeyboardBridge?) {
         let directory = FileManager.default.temporaryDirectory
+        if let bridge { KeyboardPendingRecordingStore.finishHandOvers(from: directory, bridge: bridge) }
+        let waiting = Set((bridge?.pendingRecordings ?? []).map(\.fileName))
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
-        for name in names where name.hasPrefix(filePrefix) {
+        for name in names where name.hasPrefix(filePrefix) && !waiting.contains(name) {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
         }
     }
@@ -1419,8 +1448,9 @@ final class PhoneCleanupTaggerInstaller: ObservableObject {
     }
 }
 
-/// Automatic tries text-only cleanup with the selected model, then Fast Local when offline
-/// or unkeyed. Explicit tiers stay pinned even if another provider has a saved key.
+/// Automatic tries text-only cleanup with the selected model, then Fast Local when offline,
+/// unkeyed, or the provider rejects the key, is out of quota or is down. Explicit tiers stay
+/// pinned even if another provider has a saved key.
 ///
 /// API keys stay strictly in Afterword's shared Keychain access group (never the App Group
 /// files, UserDefaults, logs, or CloudKit), so both the warm session and the keyboard extension
@@ -1489,12 +1519,13 @@ enum PhoneDictationCleanup {
         vocabulary: DictationVocabulary,
         tier: DictationCleanupTier,
         config: DictationCloudCleanupConfig,
-        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String? = { PhoneKeychainStore.loadAPIKey(for: $0) }
+        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String? = { PhoneKeychainStore.loadAPIKey(for: $0) },
+        log: AppLog? = nil
     ) async -> Result {
         let trimmed = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !DictationCleanupSkipPolicy.shouldSkipLLM(text: trimmed, style: style),
-              let resolved = stage(for: tier, config: config, apiKeyProvider: apiKeyProvider) else {
+              let resolved = stage(for: tier, config: config, apiKeyProvider: apiKeyProvider, log: log) else {
             return Result(text: formatted, outcome: .skipped, milliseconds: 0)
         }
         let request = DictationCleanupRequest(
@@ -1543,7 +1574,8 @@ enum PhoneDictationCleanup {
     static func stage(
         for tier: DictationCleanupTier,
         config: DictationCloudCleanupConfig,
-        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String?
+        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String?,
+        log: AppLog? = nil
     ) -> (stage: any DictationCleanupStage, deadline: Duration)? {
         let timeout = Duration.milliseconds(config.effectiveTimeoutMs)
         switch tier {
@@ -1560,7 +1592,7 @@ enum PhoneDictationCleanup {
             // The on-device model's first token can take a moment after a cold start.
             return (PhoneFoundationModelsCleanupStage(), max(timeout, .milliseconds(3_500)))
         case .automatic, .anthropicCloud:
-            let cloud = PhoneCloudCleanupStage(config: config, apiKeyProvider: apiKeyProvider)
+            let cloud = PhoneCloudCleanupStage(config: config, apiKeyProvider: apiKeyProvider, log: log)
             guard tier == .automatic else { return (cloud, timeout) }
             let automatic = AutomaticCleanupStage(cloud: cloud) {
                 stage(for: .localTagger, config: config, apiKeyProvider: apiKeyProvider)?.stage
@@ -1694,6 +1726,7 @@ struct PhoneCloudCleanupStage: DictationCleanupStage {
     let config: DictationCloudCleanupConfig
     let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
     var client = CloudCleanupClient()
+    var log: AppLog?
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         guard !request.isSecureTarget else { throw AnthropicCleanupError.secureTarget }
@@ -1701,8 +1734,16 @@ struct PhoneCloudCleanupStage: DictationCleanupStage {
             throw AnthropicCleanupError.missingAPIKey
         }
         let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
-        let text = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
-        return PhoneDictationCleanup.stripWrappers(text)
+        do {
+            let text = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
+            return PhoneDictationCleanup.stripWrappers(text)
+        } catch {
+            // Automatic runs Fast Local after most of these, so only this line shows a dead key.
+            if !Task.isCancelled {
+                log?.warning("Cloud cleanup failed (\(config.model.provider.shortName) \(TranslationPipeline.reason(for: error)))")
+            }
+            throw error
+        }
     }
 }
 

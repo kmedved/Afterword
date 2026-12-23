@@ -47,6 +47,9 @@ final class KeyboardViewController: UIInputViewController {
     private let delivery = KeyboardDictationDelivery()
     /// A retry of a saved recording is waiting for its model or running (the strip says so).
     private var savedRetryScheduled = false
+    /// Set once the keyboard has been up long enough for its engine to start loading: saved
+    /// recordings are then transcribed one after another (`retryNextSavedRecording`).
+    private var retriesSavedRecordings = false
     /// Whether Apple Speech's model is installed for in-keyboard dictation (iOS 26+), as last
     /// checked: unknown until the check run when the keyboard appears finishes.
     private enum SpeechAssets { case unknown, checking, ready, unavailable }
@@ -109,14 +112,14 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // A recording an earlier keyboard couldn't transcribe (or was ended during) is kept for
+        // Recordings an earlier keyboard couldn't transcribe (or was ended during) are kept for
         // `retryPendingRecording`; an expired one goes now.
         KeyboardPendingRecordings.installLog()
         KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge)
         // Any other WAV a keyboard iOS terminated mid-dictation left behind (speech) goes right
         // away. Only unprotected files: one an earlier controller in this process is still
         // capturing or transcribing is never touched. Without the App Group (Full Access off) the
-        // pending recording's record can't be read, so its WAV can't be told apart: none go.
+        // pending recordings' records can't be read, so their WAVs can't be told apart: none go.
         if bridge != nil { KeyboardCaptureFiles.sweepStale() }
         if #available(iOS 26.0, *) {
             KeyboardSpeechEngine.log = { KeyboardDiagnostics.log.info($0) }
@@ -265,9 +268,12 @@ final class KeyboardViewController: UIInputViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.warmUpEngine()
         }
-        // Then a recording an earlier keyboard couldn't transcribe (it waits for a model still loading).
+        // Then the recordings an earlier keyboard couldn't transcribe (they wait for a model still loading).
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            self?.retryPendingRecording()
+            guard let self, self.isShown else { return }
+            KeyboardPendingRecordingStore.keyboardAppeared()
+            self.retriesSavedRecordings = true
+            self.syncDictation()
         }
         // UIKit invokes this completion on com.apple.TextInput.lexicon-request (not main);
         // building the closure in a nonisolated helper prevents Swift 6's @MainActor thunk
@@ -303,6 +309,7 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         isShown = false
+        retriesSavedRecordings = false
         dictateAwaitsAssetCheck = false
         engineWarmUpRetry?.cancel()
         engineWarmUpRetry = nil
@@ -348,7 +355,7 @@ final class KeyboardViewController: UIInputViewController {
         #if AFTERWORD_BENCH
         guard !KeyboardBench.isActive else { return }
         #endif
-        let hasPendingRecovery = preferences.captureMode == .automatic && bridge?.pendingRecording != nil
+        let hasPendingRecovery = preferences.captureMode == .automatic && bridge?.pendingRecordings.isEmpty == false
         guard isShown, #available(iOS 26.0, *), hasFullAccess,
               allowsInKeyboardCapture || hasPendingRecovery else { return }
         switch preferences.warmEngine {
@@ -407,13 +414,24 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// Transcribes a recording an earlier keyboard left (`KeyboardPendingRecordingStore`): its
-    /// text is held (and read back) before its WAV goes, so it types itself into its own field
-    /// when that's safe, or is offered as Paste dictation, even if this controller is gone by
-    /// then. The strip's Retry calls it too.
-    private func retryPendingRecording(checks: Int = 0) {
+    /// The saved recordings are transcribed one at a time, oldest first, whenever the keyboard has
+    /// nothing else to do: as it appears, after one settles, when a dictation here ends, once held
+    /// text has been taken, or when the warm session hands one over. One this keyboard couldn't
+    /// transcribe waits for Retry or the next keyboard.
+    private func retryNextSavedRecording(bridge: KeyboardBridge) {
+        guard retriesSavedRecordings, !savedRetryScheduled, model.savedRecording?.isRetrying == false,
+              KeyboardPendingRecordingStore.canRetry(bridge: bridge) else { return }
+        retryPendingRecording()
+    }
+
+    /// Transcribes the next saved recording (`KeyboardPendingRecordingStore`): its text is held
+    /// (and read back) before its WAV goes, so it types itself into its own field when that's
+    /// safe, or is offered as Paste dictation, even if this controller is gone by then. The
+    /// strip's Retry calls it too (`again`: with one this keyboard already couldn't transcribe).
+    private func retryPendingRecording(again: Bool = false, checks: Int = 0) {
         guard #available(iOS 26.0, *), isShown, hasFullAccess, localDictation?.isActive != true,
-              preferences.captureMode == .automatic, let bridge, bridge.pendingRecording != nil else {
+              preferences.captureMode == .automatic, let bridge,
+              KeyboardPendingRecordingStore.canRetry(bridge: bridge, again: again) else {
             savedRetryScheduled = false
             return
         }
@@ -428,13 +446,13 @@ final class KeyboardViewController: UIInputViewController {
         if localEngineCanTake, !localLoaded, !speechModelIsLoading, checks < 20 {
             savedRetryScheduled = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                self?.retryPendingRecording(checks: checks + 1)
+                self?.retryPendingRecording(again: again, checks: checks + 1)
             }
             return
         }
         savedRetryScheduled = false
         // The store holds the bridge for the whole retry; this controller only hears about it.
-        KeyboardPendingRecordings.retry(bridge: bridge, preferences: preferences, typingState: typingModelState) { [weak self] notice in
+        KeyboardPendingRecordings.retry(bridge: bridge, preferences: preferences, typingState: typingModelState, again: again) { [weak self] notice in
             if let notice { self?.showFallbackNotice(notice) }
             self?.syncDictation()
         }
@@ -509,7 +527,7 @@ final class KeyboardViewController: UIInputViewController {
         model.onDismissOfferedDictation = { [weak self] in self?.dismissOffered() }
         model.onRetrySavedRecording = { [weak self] in
             guard let self, !self.savedRetryScheduled else { return }
-            self.retryPendingRecording()
+            self.retryPendingRecording(again: true)
         }
         model.onDismissSavedRecording = { [weak self] in
             guard let self, let saved = self.model.savedRecording, !saved.isRetrying else { return }
@@ -635,6 +653,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         syncTypingModel(now: now)
         schedulePoll()
+        retryNextSavedRecording(bridge: bridge)
     }
 
     /// Smart context autocorrect: about once a second while the keys show, offers the neural

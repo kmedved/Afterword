@@ -85,22 +85,16 @@ struct MacRootView: View {
         LibrarySelection.actionable(selection, visible: visibleRecordings.map(\.id))
     }
 
-    private var selectedRecording: StoredRecording? {
-        let ids = actionableSelection
-        guard ids.count == 1, let id = ids.first else { return nil }
-        return visibleRecordings.first { $0.id == id }
-    }
-
-    private var selectedRecordings: [StoredRecording] {
-        visibleRecordings.filter { actionableSelection.contains($0.id) }
-    }
-
     var body: some View {
+        // Worked out once and passed down: filtering a long library again for every use stalls the window.
+        let visible = visibleRecordings
+        let actionable = LibrarySelection.actionable(selection, visible: visible.map(\.id))
+        let selected = visible.filter { actionable.contains($0.id) }
         NavigationSplitView {
             MacLibrarySidebar(
                 store: store,
                 scope: $scope,
-                canTag: !actionableSelection.isEmpty && !scope.isTrash,
+                canTag: !selected.isEmpty && !scope.isTrash,
                 onAddTag: { presentTagSheet() }
             )
             .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 280)
@@ -109,14 +103,14 @@ struct MacRootView: View {
                 store: store,
                 scope: scope,
                 selection: $selection,
-                recordings: visibleRecordings,
+                recordings: visible,
                 actions: actions
             )
             .navigationSplitViewColumnWidth(min: 300, ideal: 350, max: 520)
         } detail: {
             VStack(spacing: 0) {
                 MacBannerStack(store: store)
-                detailContent
+                detailContent(visible: visible, selected: selected)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(Color(nsColor: .textBackgroundColor))
@@ -129,18 +123,18 @@ struct MacRootView: View {
                 } label: {
                     Label("Tag…", systemImage: "number")
                 }
-                .disabled(actionableSelection.isEmpty || scope.isTrash)
+                .disabled(selected.isEmpty || scope.isTrash)
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .help("Tag the selected recordings (⇧⌘T)")
 
-                let allMarked = !selectedRecordings.isEmpty && selectedRecordings.allSatisfy(\.manifest.isMarkedForTesting)
+                let allMarked = !selected.isEmpty && selected.allSatisfy(\.manifest.isMarkedForTesting)
                 Button {
                     let ids = actionableSelection
                     Task { await store.setTesting(ids: ids, marked: !allMarked) }
                 } label: {
                     Label(allMarked ? "Don’t Use for Testing" : "Use for Testing", systemImage: allMarked ? "flask.fill" : "flask")
                 }
-                .disabled(actionableSelection.isEmpty || scope.isTrash)
+                .disabled(selected.isEmpty || scope.isTrash)
                 .help("Mark the selected recordings as usable for test excerpts")
 
                 Button {
@@ -184,7 +178,7 @@ struct MacRootView: View {
             // Keeps a selection made together with the scope change (Follow-up link, import).
             ensureValidSelection()
         }
-        .onChange(of: visibleRecordings.map(\.id)) { _, _ in
+        .onChange(of: visible.map(\.id)) { _, _ in
             ensureValidSelection()
         }
         .sheet(item: $renameTarget) { recording in
@@ -219,14 +213,14 @@ struct MacRootView: View {
     }
 
     @ViewBuilder
-    private var detailContent: some View {
+    private func detailContent(visible: [StoredRecording], selected: [StoredRecording]) -> some View {
         VStack(spacing: 0) {
             if store.capture.isRecording, let live = store.liveRecordingTranscriber,
                live.isActive || live.statusNote != nil {
                 MacLiveRecordingPanel(live: live)
                 Divider()
             }
-            if let recording = selectedRecording {
+            if selected.count == 1, let recording = selected.first {
                 MacRecordingDetailView(
                     store: store,
                     recording: recording,
@@ -234,9 +228,9 @@ struct MacRootView: View {
                     actions: actions
                 )
                 .id(recording.id)
-            } else if actionableSelection.count > 1 {
+            } else if selected.count > 1 {
                 MacMultipleSelectionView(
-                    count: selectedRecordings.count,
+                    count: selected.count,
                     isTrash: scope.isTrash,
                     onTag: { presentTagSheet() },
                     onTesting: { marked in
@@ -286,7 +280,7 @@ struct MacRootView: View {
                 case .source, .tag:
                     ContentUnavailableView(scope.title, systemImage: scope.symbol, description: Text("No recordings here."))
                 }
-            } else if visibleRecordings.isEmpty {
+            } else if visible.isEmpty {
                 ContentUnavailableView.search(text: store.searchQuery)
             } else {
                 ContentUnavailableView(

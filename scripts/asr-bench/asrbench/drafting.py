@@ -29,10 +29,12 @@ def engine_key(name):
 
 
 def _base(app, engine, manifest, out, cohere_root, scratch):
+    # --seed-demo: the app opens its demo library, never the real one; it reads the installed models either way.
     # --bench-scratch-dir: the app warms up on synthetic audio and keeps any audio it writes under the vault's
     # scratch folder (never the system temp folder).
-    cmd = [str(app), "-ApplePersistenceIgnoreState", "YES", "--verify-asr-bench", str(manifest), "--bench-engine", engine,
-           "--json-out", str(out), "--bench-path", "recording", "--bench-scratch-dir", str(Path(scratch) / "app")]
+    cmd = [str(app), "--seed-demo", "-ApplePersistenceIgnoreState", "YES", "--verify-asr-bench", str(manifest),
+           "--bench-engine", engine, "--json-out", str(out), "--bench-path", "recording",
+           "--bench-scratch-dir", str(Path(scratch) / "app")]
     if cohere_root:
         cmd += ["--cohere-models-root", str(cohere_root)]
     return cmd

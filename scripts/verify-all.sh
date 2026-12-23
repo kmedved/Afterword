@@ -18,6 +18,8 @@ set -euo pipefail
 #      bundle carries its privacy manifest.
 #   6. Bench build: Afterword-iPhone with AFTERWORD_BENCH (scripts/keyboard-bench), unless --skip-bench.
 #
+# A compiler warning in our own Swift code fails the step that built it.
+#
 # Builds use per-worktree DerivedData under ~/Library/Developer/Xcode/DerivedData, so re-runs are
 # incremental; logs go there too and nothing is left in /tmp.
 
@@ -28,7 +30,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-bench) SKIP_BENCH=1; shift ;;
     --derived-data) DERIVED_DATA="${2:?--derived-data needs a directory}"; shift 2 ;;
-    -h|--help) sed -n '4,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '4,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -49,13 +51,32 @@ section() {
 done_step() { printf -- '---- [%d/6] OK (%ds)\n' "$STEP" $((SECONDS - STEP_STARTED)); }
 fail() { printf '\n**** [%d/6] FAILED: %s\n' "$STEP" "$1" >&2; exit 1; }
 
+# A compiler warning in our own Swift code fails the build step (packages we depend on don't count).
+# Builds are incremental and a file that isn't recompiled doesn't warn again, so each warned file is
+# touched: the warning comes back on every run until it's fixed.
+# UITextChecker is main-actor in the SDK; the keyboard's word check uses it off the main thread on purpose.
+KNOWN_WARNINGS='/CommonEnglishWords\.swift:[0-9:]* warning: call to main actor-isolated'
+own_warnings() {
+  { grep -hE "^$REPO_ROOT/(App|Packages/[^/]+/(Sources|Tests))/.*\.swift:[0-9]+:[0-9]+: warning:" "$1" || true; } \
+    | { grep -vE "$KNOWN_WARNINGS" || true; } | sort -u
+}
+
 # Runs a build or test quietly into a log; on failure prints the errors and the log's path.
 run_logged() {
-  local log="$1"; shift
-  if ! "$@" > "$log" 2>&1; then
+  local log="$1" status=0 warnings; shift
+  "$@" > "$log" 2>&1 || status=$?
+  warnings="$(own_warnings "$log")"
+  if [[ -n "$warnings" ]]; then
+    printf '%s\n' "$warnings" | sed -E 's/\.swift:[0-9]+:[0-9]+: warning:.*/.swift/' | sort -u | tr '\n' '\0' | xargs -0 touch
+  fi
+  if [[ "$status" != 0 ]]; then
     grep -E "error:|\*\* (BUILD|TEST) FAILED|Test .* failed|✘|FAIL" "$log" | head -40 >&2 || true
     tail -15 "$log" >&2
     fail "$* (log: $log)"
+  fi
+  if [[ -n "$warnings" ]]; then
+    printf '%s\n' "$warnings" >&2
+    fail "compiler warnings in our own code (log: $log)"
   fi
 }
 

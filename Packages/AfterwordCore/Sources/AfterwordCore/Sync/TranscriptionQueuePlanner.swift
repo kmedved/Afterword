@@ -95,6 +95,8 @@ public struct TranscriptionFailureRecord: Codable, Sendable, Equatable, Hashable
     public let attemptCount: Int
     /// The language explicitly requested for the failed manual attempt, so Retry can reuse it.
     public let localeIdentifier: String?
+    /// The user asked for the failed attempt; automatic work never repeats those. Nil in files from older builds.
+    public let wasManual: Bool?
 
     public init(
         key: TranscriptionJobKey,
@@ -102,7 +104,8 @@ public struct TranscriptionFailureRecord: Codable, Sendable, Equatable, Hashable
         message: String,
         failedAt: Date = Date(),
         attemptCount: Int = 1,
-        localeIdentifier: String? = nil
+        localeIdentifier: String? = nil,
+        wasManual: Bool? = nil
     ) {
         self.key = key
         self.kind = kind
@@ -110,6 +113,18 @@ public struct TranscriptionFailureRecord: Codable, Sendable, Equatable, Hashable
         self.failedAt = failedAt
         self.attemptCount = max(1, attemptCount)
         self.localeIdentifier = localeIdentifier
+        self.wasManual = wasManual
+    }
+
+    /// Waits before the second and third automatic attempt. After the third, only a manual retry runs it again.
+    static let automaticRetryDelays: [TimeInterval] = [3_600, 6 * 3_600]
+
+    /// When automatic work may try this job again; nil when only a manual retry can.
+    public var nextAutomaticRetryAt: Date? {
+        guard kind == .failed || kind == .engineUnavailable,
+              wasManual != true, localeIdentifier == nil,
+              Self.automaticRetryDelays.indices.contains(attemptCount - 1) else { return nil }
+        return failedAt.addingTimeInterval(Self.automaticRetryDelays[attemptCount - 1])
     }
 }
 
@@ -365,7 +380,8 @@ public actor TranscriptionQueuePlanner {
                 message: message,
                 failedAt: now,
                 attemptCount: previousAttempts + 1,
-                localeIdentifier: active.isManualRetry ? active.localeIdentifier : nil
+                localeIdentifier: active.isManualRetry ? active.localeIdentifier : nil,
+                wasManual: active.isManualRetry
             )
             return true
         }
@@ -427,6 +443,9 @@ public actor TranscriptionQueuePlanner {
     /// the import backfill lane, which runs when `importBackfill` is enabled (an explicit hub setting), takes the
     /// newest import first, and always yields to new recordings: it is consulted only when no manual retry and no
     /// automatic job is eligible.
+    ///
+    /// A recording whose automatic attempt failed for a reason that can pass (`nextAutomaticRetryAt`) is tried again
+    /// once its wait is over, after every recording that hasn't failed. Its failure stays recorded until one succeeds.
     public func nextAttempt(
         from recordings: [StoredRecording],
         defaultEngineID: String,
@@ -495,11 +514,16 @@ public actor TranscriptionQueuePlanner {
             return nil
         }
 
+        func failure(_ recording: StoredRecording) -> TranscriptionFailureRecord? {
+            failuresByKey[TranscriptionJobKey(recordingId: recording.id, engineId: defaultEngineID)]
+        }
         let eligible = recordings
             .filter { recording in
-                let key = TranscriptionJobKey(recordingId: recording.id, engineId: defaultEngineID)
-                return recording.isReadyForTranscription(engineID: defaultEngineID, preferredModel: preferredModel)
-                    && failuresByKey[key] == nil
+                guard recording.isReadyForTranscription(engineID: defaultEngineID, preferredModel: preferredModel) else {
+                    return false
+                }
+                guard let failure = failure(recording) else { return true }
+                return failure.nextAutomaticRetryAt.map { $0 <= now } ?? false
             }
         let (imports, native) = eligible.reduce(into: ([StoredRecording](), [StoredRecording]())) { acc, rec in
             if rec.manifest.isBulkImport { acc.0.append(rec) } else { acc.1.append(rec) }
@@ -520,7 +544,10 @@ public actor TranscriptionQueuePlanner {
             }
             : []
 
-        guard let chosen = nativeOldestFirst.first ?? backfillNewestFirst.first, let audioURL = chosen.audioURL else {
+        // In each lane, recordings that haven't failed come before retries that are due.
+        guard let chosen = nativeOldestFirst.first(where: { failure($0) == nil }) ?? nativeOldestFirst.first
+                ?? backfillNewestFirst.first(where: { failure($0) == nil }) ?? backfillNewestFirst.first,
+              let audioURL = chosen.audioURL else {
             return nil
         }
 

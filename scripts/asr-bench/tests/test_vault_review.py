@@ -219,6 +219,14 @@ class InFlightRunTests(AudioFixtures, unittest.TestCase):
         meta["private_clip_ids"] = [m["excerpt_id"] for m in v.excerpts()]
         meta["run_id"] = "r2"
         self.assertIsNotNone(run.record_run(v, v.ledger_dir, meta, [], {"clips": {}}, ""))
+        # The rows of a run whose scoring failed go with the excerpt too, also one that never got a row.
+        meta["run_id"] = "r3"
+        unscored = run.record_run(v, v.ledger_dir, meta, [], None, "")
+        v.prune()
+        self.assertTrue(unscored.exists())
+        fx.update_manifest(self.library, other, testing=False)
+        v.prune()
+        self.assertFalse(unscored.exists())
 
 
 class DirectReadRetentionTests(AudioFixtures, unittest.TestCase):

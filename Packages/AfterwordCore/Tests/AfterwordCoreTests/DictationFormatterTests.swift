@@ -84,6 +84,93 @@ struct DictationFormatterTests {
         #expect(DictationFormatter.format(technical, style: .casual) == "version 2.4.1 costs $4.99 at 7:15 on example.com")
     }
 
+    @Test("Fillers go in every style; ER, UM, UH, AH, ERM and the verb err stay")
+    func fillersAndWords() {
+        for style in DictationStyle.allCases where style != .verbatim {
+            for text in ["um so uh we er ship erm it ah now", "Um, so we ship, uh, it now", "Umm so we uhh ship errr it errm now"] {
+                let output = DictationFormatter.format(text, style: style)
+                #expect(output.lowercased().filter { $0.isLetter || $0 == " " } == "so we ship it now", "\(style): \(output)")
+            }
+            for text in ["Take her to the ER now", "ER visits are up", "To err is human", "Err on the side of caution",
+                         "He left UM for UH", "The year 556 AH", "The ERM collapsed"] {
+                let output = DictationFormatter.format(text, style: style)
+                #expect(output.lowercased().hasPrefix(text.lowercased()), "\(style): \(output)")
+            }
+        }
+    }
+
+    /// Each formats to itself: "period" is a stretch of time.
+    private static let timePeriods = [
+        "What is the retention period?", "Let's extend the data retention period.", "The payback period would be 2 years.",
+        "The evaluation period can last a month.", "The onboarding period will take 3 weeks.",
+        "During the review period, no one can merge.", "The review period will end Friday.", "Is there a review period?",
+        "The release period can slip.", "It's free for a 10-day period.", "We measured it over a six-month period.",
+        "Logs are kept for a 90 day period.", "She works a 12 hour period.", "It has a one week period.",
+        "Over a 5 year period, prices doubled.", "We have a 30 day evaluation period.", "It covers a multi-year period.",
+        "Revenue fell in the Q3 period.", "It covers the October-March period.", "We looked at the 2019 to 2021 period.",
+        "Use a 20 period moving average.", "We need a longer period.", "This is a much shorter period than last time.",
+        "It was a really good period for us.", "We hit a slow period.", "After a stressful period, I took a week off.",
+        "It was a long and painful period.", "In that critical period nobody was on call.", "Is that a different period?",
+        "Over a prolonged period it leaks memory.", "They pay twice each pay period.", "I'm short this pay period.",
+        "In the postwar period, houses were cheap.", "The policy has a two week cooling-off period.",
+        "The open enrollment period can be extended.", "We added a cooldown period.", "The contract period will end Friday.",
+        "The warranty period can be extended.", "How long is the notice period?", "The trial period ends Friday.",
+    ]
+
+    /// Each ends with a spoken "period": a clause may end on its last word.
+    private static let periodCommands = [
+        "Send me the report", "I left it at the store", "See you at 5", "Dinner is at 7", "The total is 450",
+        "We moved here in 2019", "He worked there from 2019 to 2021", "She's a 10", "We'll finish in Q3",
+        "Her birthday is in May", "We're meeting on the 22nd", "I'll be there at noon", "Have a great day",
+        "See you next week", "I work out every day", "I'll be back in one week", "I haven't seen her in a year",
+        "It took longer", "I can't wait any longer", "Wait a little longer", "Make this longer", "That sounds good",
+        "The food was great", "That's my bad", "This one is the most important", "The app is stable", "It's new",
+        "He's really stressed", "That was important", "The day was long and stressful", "Send it out for review",
+        "I finished the code review", "We'll fix it in the next release", "I'll pay", "Let's ship it",
+        "Please forward the email to Sam", "I signed the contract", "We are done for today", "The project is on hold",
+        "I like the blue one better", "Restart the server and try again",
+    ]
+
+    @Test("Period stays a word as a stretch of time and ends a clause as a command")
+    func spokenPeriod() {
+        for text in Self.timePeriods {
+            #expect(DictationFormatter.format(text, style: .clean) == text)
+        }
+        for clause in Self.periodCommands {
+            #expect(DictationFormatter.format(clause + " period", style: .clean) == clause + ".")
+            #expect(DictationFormatter.format(clause + ", period.", style: .clean) == clause + ".")
+        }
+        #expect(
+            DictationFormatter.format("I'm in the contract meeting period will you be home by six period", style: .clean)
+                == "I'm in the contract meeting. Will you be home by six."
+        )
+        #expect(
+            DictationFormatter.format("my bad period will be late", style: .clean) == "My bad. Will be late."
+        )
+        // "Full stop" is never a stretch of time.
+        #expect(DictationFormatter.format("We improved retention full stop", style: .clean) == "We improved retention.")
+    }
+
+    @Test("A counted or ordinal subject starts no list; spoken lists still do")
+    func listSubjects() {
+        for text in ["Number one is cost, number two is time.", "Step one was easy, step two was hard.",
+                     "Item one has a typo, item two isn't ready.", "Point one wasn’t clear, point two will be.",
+                     "First PR fixes login, second PR adds tests.", "First option is cheap, second option is fast.",
+                     "First email went out Monday, second email goes out Friday.",
+                     "First test passed, second test failed.", "First issue was the login, second issue was the logout."] {
+            #expect(DictationFormatter.format(text, style: .clean) == text)
+        }
+        for (text, list) in [
+            ("number one, cost, number two, time", "1. Cost.\n2. Time."),
+            ("step one open the app, step two tap record", "1. Open the app.\n2. Tap record."),
+            ("first milk, second eggs", "1. Milk.\n2. Eggs."),
+            ("first call Sam, second call Jo", "1. Call Sam.\n2. Call Jo."),
+            ("first email Sam, second test the build, third commit it", "1. Email Sam.\n2. Test the build.\n3. Commit it."),
+        ] {
+            #expect(DictationFormatter.format(text, style: .clean) == list)
+        }
+    }
+
     @Test("Ending without a period drops only the final full stop")
     func endsWithoutPeriod() {
         let options = DictationFormatter.Options(endsWithPeriod: false)

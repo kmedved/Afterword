@@ -1,8 +1,8 @@
 """The append-only run ledger: Bench/runs/<UTC>_<run_id>/{run.json, rows.jsonl, scores.json, app.log}.
 
 A run directory is created exclusively and its files with O_EXCL, so nothing is ever overwritten; `run.json` is
-written last, to a temporary name then renamed, so a directory without it is an interrupted run and is ignored
-(as is a run.json that can't be read, with a warning). Files are made read-only. The ledger may not live inside
+written last, to a temporary name then renamed, so a directory without it is an interrupted or unscored run and is
+ignored (as is a run.json that can't be read, with a warning). Files are made read-only. The ledger may not live inside
 a git checkout, so results can't be committed by accident.
 
 `run.json` records what was measured and under which conditions. Its timing is trusted (`timing_valid`) only if,
@@ -195,7 +195,8 @@ def find_cached(ledger, key):
 
 def write_run(ledger, run, rows, scores, app_log=""):
     """Writes one run into a new directory; refuses if it exists or the ledger is inside a git checkout. Returns
-    the directory."""
+    the directory. With `scores` None (scoring failed) it keeps rows.jsonl and app.log, and `run` as unscored.json
+    instead of run.json, so the transcripts survive but nothing ever reads it as a run."""
     if inside_git_checkout(ledger):
         raise ValueError(f"refusing to write bench results inside a git checkout ({ledger})")
     created = run["created"].replace(":", "").replace("-", "")
@@ -205,9 +206,12 @@ def write_run(ledger, run, rows, scores, app_log=""):
     write_jsonl_new(folder / "rows.jsonl", rows)
     with open(folder / "app.log", "x", encoding="utf-8") as handle:
         handle.write(app_log)
-    write_json_new(folder / "scores.json", scores)
-    for name in ("rows.jsonl", "app.log", "scores.json"):
+    outcome = "unscored.json" if scores is None else "scores.json"
+    write_json_new(folder / outcome, run if scores is None else scores)
+    for name in ("rows.jsonl", "app.log", outcome):
         os.chmod(folder / name, 0o444)
+    if scores is None:
+        return folder
     # run.json marks the run complete, so it appears whole or not at all.
     temporary = folder / ".run.json.tmp"
     with open(temporary, "x", encoding="utf-8") as handle:

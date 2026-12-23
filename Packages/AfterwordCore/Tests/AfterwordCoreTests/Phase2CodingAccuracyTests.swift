@@ -140,6 +140,25 @@ struct Phase2CodeFormattingTests {
         }
     }
 
+    @Test("Method and all-capitals project names never take over the English that spells them")
+    func projectSymbolsKeepProse() {
+        let symbols = ["isAvailable", "roundTrip", "readBack", "deleteEverything", "displayName", "setUp", "RESULT_REVIEW", "CloudSyncEngine"]
+        func format(_ raw: String, terms: [String] = []) -> String {
+            DictationFormatter.format(
+                raw, style: .clean, vocabulary: DictationVocabulary(terms: terms), options: codeOptions,
+                projectSymbols: symbols, isCommonWord: { $0 == "setup" }
+            )
+        }
+        for text in ["The model is available on the phone", "Do a round trip test", "Can you read back the last message",
+                     "Please delete everything in the scratch folder", "What is the display name of the user",
+                     "Send me the result review", "The setup is done"] {
+            #expect(format(text) == text)
+        }
+        // Exact names, type names, and the user's own terms still apply.
+        #expect(format("the displayname and result_review in cloud sync engine") == "The displayName and RESULT_REVIEW in CloudSyncEngine")
+        #expect(format("check is available and the setup", terms: ["isAvailable", "setUp"]) == "Check isAvailable and the setUp")
+    }
+
     @Test("Mid-sentence insertionText protects dictionary terms, code paths, flags, snake_case, and camelCase")
     func insertionProtection() {
         let alwaysWord: (String) -> Bool = { _ in true }
@@ -351,13 +370,17 @@ struct DictationSyncLedgerTests {
     @Test("Applying synced vocabulary to KeyboardPreferences uses targeted updates and keeps unrelated settings")
     func targetedKeyboardProjection() {
         let repID = UUID()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
         var ledger = DictationSyncLedger()
-        ledger.reconcileLocal(
-            vocabulary: DictationVocabulary(
-                terms: ["Afterword", "SwiftUI"],
-                replacements: [DictationReplacement(id: repID, from: "after word", to: "Afterword")]
-            )
-        )
+        ledger.reconcileLocal(vocabulary: DictationVocabulary(terms: ["OldTerm"]), now: t0)
+        for term in ["Afterword", "SwiftUI"] {
+            ledger.merge(remoteTerm: SyncedDictationTerm(id: SyncedDictationTerm.recordKey(for: term), term: term, modifiedAt: t0))
+        }
+        ledger.merge(remoteReplacement: SyncedDictationReplacement(id: repID, from: "after word", to: "Afterword", modifiedAt: t0))
+        let deletedAt = t0.addingTimeInterval(10)
+        ledger.merge(remoteTerm: SyncedDictationTerm(
+            id: SyncedDictationTerm.recordKey(for: "OldTerm"), term: "", modifiedAt: deletedAt, deletedAt: deletedAt
+        ))
 
         var kb = KeyboardPreferences(
             style: .casual,
@@ -377,5 +400,220 @@ struct DictationSyncLedgerTests {
         #expect(kb.warmDuration == .oneHour)
         #expect(kb.autocorrect == false)
         #expect(kb.swipeTyping == false)
+    }
+
+    private let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+    private func remote(_ term: String, at date: Date, deleted: Bool = false) -> SyncedDictationTerm {
+        SyncedDictationTerm(
+            id: SyncedDictationTerm.recordKey(for: term),
+            term: deleted ? "" : term,
+            modifiedAt: date,
+            deletedAt: deleted ? date : nil
+        )
+    }
+
+    @Test("A word and replacement the ledger never saw survive a remote change and are recorded, not removed")
+    func unsyncedLocalEntriesSurviveRemoteChange() {
+        let replacement = DictationReplacement(from: "med ved", to: "Medved")
+        var phone = DictationSyncLedger()
+        phone.reconcileLocal(vocabulary: DictationVocabulary(terms: ["Afterword"]), now: t0)
+
+        // The keyboard adds entries while the app isn't running, then a Mac's change is fetched.
+        var kb = KeyboardPreferences(vocabulary: DictationVocabulary(terms: ["Afterword", "Medvedovsky"], replacements: [replacement]))
+        phone.merge(remoteTerm: remote("Parakeet", at: t0.addingTimeInterval(10)))
+        phone.applyVocabulary(to: &kb)
+        #expect(kb.vocabulary.terms == ["Afterword", "Medvedovsky", "Parakeet"])
+        #expect(kb.vocabulary.replacements == [replacement])
+
+        let dirty = phone.reconcileLocal(vocabulary: kb.vocabulary, now: t0.addingTimeInterval(20))
+        #expect(dirty == DictationSyncLedger.DirtyKeys(
+            termKeys: [SyncedDictationTerm.recordKey(for: "Medvedovsky")], replacementIDs: [replacement.id]
+        ))
+        #expect(phone.projectedVocabulary().terms == ["Afterword", "Medvedovsky", "Parakeet"])
+    }
+
+    @Test("A synced word the preferences don't show yet is not a deletion; add then remove still is")
+    func unprojectedWordsAreNotDeletions() {
+        let key = SyncedDictationTerm.recordKey(for: "Parakeet")
+        var phone = DictationSyncLedger()
+        phone.reconcileLocal(vocabulary: DictationVocabulary(terms: ["Afterword"]), now: t0)
+        phone.merge(remoteTerm: remote("Parakeet", at: t0.addingTimeInterval(10)))
+
+        // The app's own preferences signal arrives with the vocabulary from before that word.
+        var kb = KeyboardPreferences(vocabulary: DictationVocabulary(terms: ["Afterword"]))
+        #expect(phone.reconcileLocal(vocabulary: kb.vocabulary, now: t0.addingTimeInterval(20)).isEmpty)
+        #expect(phone.terms[key]?.isDeleted == false)
+
+        phone.applyVocabulary(to: &kb)
+        #expect(kb.vocabulary.terms == ["Afterword", "Parakeet"])
+        #expect(phone.reconcileLocal(vocabulary: kb.vocabulary, now: t0.addingTimeInterval(30)).isEmpty)
+
+        kb.removeTerms(["Parakeet"])
+        #expect(phone.reconcileLocal(vocabulary: kb.vocabulary, now: t0.addingTimeInterval(40)).termKeys == [key])
+        #expect(phone.terms[key]?.isDeleted == true)
+
+        kb.addTerm("Nemotron")
+        #expect(phone.reconcileLocal(vocabulary: kb.vocabulary, now: t0.addingTimeInterval(50)).termKeys.count == 1)
+        kb.removeTerms(["Nemotron"])
+        #expect(phone.reconcileLocal(vocabulary: kb.vocabulary, now: t0.addingTimeInterval(60)).termKeys.count == 1)
+        #expect(phone.projectedVocabulary().terms == ["Afterword"])
+    }
+
+    @Test("A second copy taking the ledger over adds only what changed in it, and brings no deleted word back")
+    func takeoverFromAnotherCopy() {
+        func key(_ term: String) -> String { SyncedDictationTerm.recordKey(for: term) }
+        let launched = DictationVocabulary(terms: ["Afterword", "Kubernetes", "SwiftUI", "NeverSynced"])
+        var ledger = DictationSyncLedger()
+        ledger.reconcileLocal(vocabulary: DictationVocabulary(terms: ["Afterword", "Kubernetes", "SwiftUI"]), now: t0)
+        // While the copy waited, the owner took a remote deletion and a remote word, and saved its base.
+        ledger.merge(remoteTerm: remote("Kubernetes", at: t0.addingTimeInterval(10), deleted: true))
+        ledger.merge(remoteTerm: remote("PostgreSQL", at: t0.addingTimeInterval(10)))
+        ledger.matchBase(vocabulary: DictationVocabulary(terms: ["Afterword", "SwiftUI", "PostgreSQL"]))
+
+        // Here the user added one word and removed another.
+        var local = DictationVocabulary(terms: ["Afterword", "Kubernetes", "NeverSynced", "Xcode"])
+        ledger.rebase(onto: launched, appProfiles: DictationAppProfiles(overrides: [:]))
+        let dirty = ledger.reconcileLocal(vocabulary: local, now: t0.addingTimeInterval(20))
+        #expect(dirty.termKeys == [key("SwiftUI"), key("NeverSynced"), key("Xcode")])
+        ledger.applyVocabulary(to: &local)
+        #expect(Set(local.terms) == ["Afterword", "NeverSynced", "PostgreSQL", "Xcode"])
+        #expect(ledger.terms[key("Kubernetes")]?.isDeleted == true)
+        #expect(ledger.terms[key("SwiftUI")]?.isDeleted == true)
+    }
+
+    @Test("A Mac launching with older saved preferences takes the ledger's words and undoes nothing")
+    func launchWithStalePreferences() {
+        let stale = DictationVocabulary(terms: ["Kubernetis", "darko"])
+        var ledger = DictationSyncLedger()
+        ledger.reconcileLocal(vocabulary: stale, now: t0)
+        // Deleted and respelled on another device, and shown here.
+        ledger.merge(remoteTerm: remote("Kubernetis", at: t0.addingTimeInterval(10), deleted: true))
+        ledger.merge(remoteTerm: remote("DARKO", at: t0.addingTimeInterval(10)))
+        ledger.matchBase(vocabulary: DictationVocabulary(terms: ["DARKO"]))
+
+        // A second copy then saved the dictionary it had started with over this one's.
+        var local = stale
+        ledger.rebase(onto: stale, appProfiles: DictationAppProfiles(overrides: [:]))
+        #expect(ledger.reconcileLocal(vocabulary: local, now: t0.addingTimeInterval(20)).isEmpty)
+        ledger.applyVocabulary(to: &local)
+        #expect(local.terms == ["DARKO"])
+    }
+
+    @Test("A remote deletion waiting to be shown isn't undone; adding the word again after it brings it back")
+    func remoteDeletionThenLocalReadd() {
+        let key = SyncedDictationTerm.recordKey(for: "Kubernetes")
+        var phone = DictationSyncLedger()
+        var kb = KeyboardPreferences(vocabulary: DictationVocabulary(terms: ["Afterword", "Kubernetes"]))
+        phone.reconcileLocal(vocabulary: kb.vocabulary, now: t0)
+        let deletedAt = t0.addingTimeInterval(1_000)
+        phone.merge(remoteTerm: remote("Kubernetes", at: deletedAt, deleted: true))
+
+        #expect(phone.reconcileLocal(vocabulary: kb.vocabulary, now: t0.addingTimeInterval(20)).isEmpty)
+        phone.applyVocabulary(to: &kb)
+        #expect(kb.vocabulary.terms == ["Afterword"])
+        phone.matchBase(vocabulary: kb.vocabulary)
+
+        // Added again by the keyboard, on a clock behind the Mac's: it still beats the tombstone.
+        kb.addTerm("kubernetes")
+        phone.applyVocabulary(to: &kb)
+        #expect(kb.vocabulary.terms == ["Afterword", "kubernetes"])
+        #expect(phone.reconcileLocal(vocabulary: kb.vocabulary, now: t0.addingTimeInterval(30)).termKeys == [key])
+        #expect(phone.terms[key]?.term == "kubernetes")
+        #expect(phone.terms[key].map { $0.modifiedAt > deletedAt } == true)
+    }
+
+    @Test("A deletion made here but not recorded yet isn't put back by a remote change")
+    func unrecordedLocalDeletionStays() {
+        var ledger = DictationSyncLedger()
+        ledger.reconcileLocal(vocabulary: DictationVocabulary(terms: ["Afterword", "SwiftUI"]), now: t0)
+        ledger.merge(remoteTerm: remote("Parakeet", at: t0.addingTimeInterval(10)))
+
+        var vocabulary = DictationVocabulary(terms: ["Afterword"])
+        ledger.applyVocabulary(to: &vocabulary)
+        #expect(vocabulary.terms == ["Afterword", "Parakeet"])
+        ledger.matchBase(vocabulary: vocabulary)
+        #expect(ledger.reconcileLocal(vocabulary: vocabulary, now: t0.addingTimeInterval(20)).termKeys
+            == [SyncedDictationTerm.recordKey(for: "SwiftUI")])
+    }
+
+    @Test("A ledger from an older build has no base: local words are only added until the first match")
+    func olderLedgerWithoutBase() throws {
+        var older = DictationSyncLedger()
+        older.merge(remoteTerm: remote("Afterword", at: t0))
+        older.merge(remoteTerm: remote("Parakeet", at: t0))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ledger-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try older.save(to: url)
+        #expect(try !String(contentsOf: url, encoding: .utf8).contains("base"))
+
+        var ledger = DictationSyncLedger.load(from: url)
+        #expect(ledger == older)
+        var vocabulary = DictationVocabulary(terms: ["afterword", "Medvedovsky"])
+        #expect(ledger.reconcileLocal(vocabulary: vocabulary, now: t0.addingTimeInterval(10)).termKeys
+            == [SyncedDictationTerm.recordKey(for: "Medvedovsky")])
+        ledger.applyVocabulary(to: &vocabulary)
+        #expect(vocabulary.terms == ["Afterword", "Medvedovsky", "Parakeet"])
+        ledger.matchBase(vocabulary: vocabulary)
+        try ledger.save(to: url)
+
+        // From then on a deletion is one, across a relaunch too.
+        var relaunched = DictationSyncLedger.load(from: url)
+        #expect(relaunched == ledger)
+        vocabulary.terms.removeAll { $0 == "Parakeet" }
+        #expect(relaunched.reconcileLocal(vocabulary: vocabulary, now: t0.addingTimeInterval(20)).termKeys
+            == [SyncedDictationTerm.recordKey(for: "Parakeet")])
+    }
+
+    @Test("Words missing at launch are put back, not deleted everywhere")
+    func missingAtLaunchIsRestored() {
+        let replacement = DictationReplacement(from: "after word", to: "Afterword")
+        let known = DictationVocabulary(terms: ["Afterword", "SwiftUI"], replacements: [replacement])
+        var ledger = DictationSyncLedger()
+        ledger.reconcileLocal(vocabulary: known, appProfiles: DictationAppProfiles(overrides: ["com.example.ide": .prompt]), now: t0)
+
+        // The preferences were reset while the app wasn't running.
+        var vocabulary = DictationVocabulary(terms: ["Medvedovsky"])
+        var profiles = DictationAppProfiles()
+        ledger.forgetMissingFromBase(vocabulary: vocabulary, appProfiles: profiles)
+        let dirty = ledger.reconcileLocal(vocabulary: vocabulary, appProfiles: profiles, now: t0.addingTimeInterval(10))
+        #expect(dirty == DictationSyncLedger.DirtyKeys(termKeys: [SyncedDictationTerm.recordKey(for: "Medvedovsky")]))
+        ledger.applyVocabulary(to: &vocabulary)
+        ledger.applyAppProfiles(to: &profiles)
+        #expect(vocabulary.alphabetized() == DictationVocabulary(terms: ["Afterword", "Medvedovsky", "SwiftUI"], replacements: [replacement]))
+        #expect(profiles.overrides == ["com.example.ide": .prompt])
+    }
+
+    @Test("Replacements and per-app profiles follow the same three-way rules as terms")
+    func replacementsAndProfilesThreeWay() {
+        let mine = DictationReplacement(from: "post gress", to: "Postgres")
+        let theirs = SyncedDictationReplacement(id: UUID(), from: "after word", to: "Afterword", modifiedAt: t0)
+        var vocabulary = DictationVocabulary(replacements: [mine])
+        var profiles = DictationAppProfiles(overrides: ["com.example.ide": .prompt])
+        var mac = DictationSyncLedger()
+        mac.reconcileLocal(vocabulary: vocabulary, appProfiles: profiles, now: t0)
+
+        // Another Mac's replacement and profile, merged but not shown yet, are not deletions here.
+        mac.merge(remoteReplacement: theirs)
+        mac.merge(remoteProfile: SyncedDictationAppProfile(bundleID: "com.example.chat", profile: .chat, modifiedAt: t0))
+        vocabulary.replacements[0].to = "PostgreSQL"
+        let edited = mac.reconcileLocal(vocabulary: vocabulary, appProfiles: profiles, now: t0.addingTimeInterval(10))
+        #expect(edited == DictationSyncLedger.DirtyKeys(replacementIDs: [mine.id]))
+        #expect(mac.replacements[mine.id]?.to == "PostgreSQL")
+
+        mac.applyVocabulary(to: &vocabulary)
+        mac.applyAppProfiles(to: &profiles)
+        #expect(Set(vocabulary.replacements.map(\.to)) == ["PostgreSQL", "Afterword"])
+        #expect(profiles.overrides == ["com.example.ide": .prompt, "com.example.chat": .chat])
+        mac.matchBase(vocabulary: vocabulary, appProfiles: profiles)
+
+        // Once shown, removing them is a deletion.
+        vocabulary.replacements.removeAll { $0.id == theirs.id }
+        profiles.overrides["com.example.chat"] = nil
+        let removed = mac.reconcileLocal(vocabulary: vocabulary, appProfiles: profiles, now: t0.addingTimeInterval(20))
+        #expect(removed.replacementIDs == [theirs.id])
+        #expect(removed.profileKeys == [SyncedDictationAppProfile.recordKey(forBundleID: "com.example.chat")])
+        #expect(mac.projectedVocabulary().replacements.map(\.to) == ["PostgreSQL"])
+        #expect(mac.projectedAppProfiles().overrides == ["com.example.ide": .prompt])
     }
 }

@@ -252,8 +252,14 @@ public struct AutomaticCleanupStage: DictationCleanupStage {
         }
     }
 
+    /// Whether the provider can't be used now: no key, a rejected key, no credit or quota left, an outage, or no
+    /// network. A malformed request (400) or a retired model (404) is a fault to fix, so it stays a failure.
     public static func isUnavailable(_ error: any Error) -> Bool {
-        if error as? AnthropicCleanupError == .missingAPIKey { return true }
+        switch error as? AnthropicCleanupError {
+        case .missingAPIKey: return true
+        case .httpError(let status, _): return [401, 402, 403, 408, 429].contains(status) || (500...599).contains(status)
+        default: break
+        }
         guard let urlError = error as? URLError else { return false }
         switch urlError.code {
         case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff,
@@ -516,7 +522,8 @@ public enum DictationPipeline {
             in: text,
             preserveLowercase: options.preserveLowercaseTerms,
             extraTerms: input.projectSymbols,
-            joinSpokenIdentifiers: options.codeSymbols
+            joinSpokenIdentifiers: options.codeSymbols,
+            isCommonWord: input.isWord
         )
         return SoundAlikeSpelling.apply(
             vocabulary.cleanedTerms + input.projectSymbols,

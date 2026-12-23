@@ -1,10 +1,18 @@
+import argparse
+import contextlib
+import io
+import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import run
-from asrbench import ledger
-from tests.helpers import row, suite
+from asrbench import drafting, ledger
+from asrbench.util import read_jsonl
+from corpora import common
+from tests.helpers import normalizers, row, suite
 
 
 class OptionTests(unittest.TestCase):
@@ -57,6 +65,68 @@ class OptionTests(unittest.TestCase):
         self.assertNotEqual(first["model_sha256"], second["model_sha256"])
         key = ["e", None, "w", "s", "sel", ["kb/1", "wh/1"], "recording"]
         self.assertNotEqual(ledger.accuracy_cache_key(*key, first, None, "c"), ledger.accuracy_cache_key(*key, second, None, "c"))
+
+
+# Stands in for the app's --bench-describe and --verify-asr-bench: every clip is heard as the engine's name.
+APP = """#!%s -I
+import json, sys
+args = sys.argv
+engine, out = args[args.index("--bench-engine") + 1], args[args.index("--json-out") + 1]
+with open(out, "w") as f:
+    if "--bench-describe" in args:
+        json.dump({"engine_id": engine, "variant": None, "model_dir": None}, f)
+    else:
+        for line in open(args[args.index("--verify-asr-bench") + 1]):
+            f.write(json.dumps({"id": json.loads(line)["id"], "hyp": engine, "proc_s": 0.1, "dur": 5.0}) + "\\n")
+""" % sys.executable
+
+
+class ScoringFailureTests(unittest.TestCase):
+    def test_a_scoring_error_keeps_the_rows_and_the_next_engine_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, scratch, target = Path(tmp) / "app", Path(tmp) / "scratch", Path(tmp) / "ledger"
+            app.write_text(APP)
+            app.chmod(0o755)
+            scratch.mkdir()
+            s = suite([row("a", "good"), row("b", "good")])
+            args = argparse.Namespace(app=str(app), engine=["bad", "good"], suite="test-suite", ledger=str(target), mode="accuracy",
+                                      denoise=False, diarize=False, force=False, require_idle=False, repeats=1, label="",
+                                      cohere_models_root=None, no_meeteval=True)
+            norms = normalizers()
+            normalize = norms["keyboard-bench"].normalize_many
+
+            def failing(texts):
+                if "bad" in texts:
+                    raise ValueError("can't normalize")
+                return normalize(texts)
+
+            printed = io.StringIO()
+            with (mock.patch.object(norms["keyboard-bench"], "normalize_many", failing),
+                  mock.patch.object(ledger, "snapshot", return_value=None), contextlib.redirect_stdout(printed)):
+                status = run.run_engines(args, s, None, ["a", "b"], "sel", "auto", 5.0, norms, scratch)
+            self.assertEqual(status, 1)
+            self.assertEqual([r["engine_arg"] for r in ledger.list_runs(target)], ["good"], "an unscored run is never a run")
+            (unscored,) = (p.parent for p in (target / "runs").glob("*/unscored.json"))
+            self.assertEqual([(r["id"], r["hyp"]) for r in read_jsonl(unscored / "rows.jsonl")], [("a", "bad"), ("b", "bad")])
+            info = json.loads((unscored / "unscored.json").read_text())
+            self.assertEqual((info["engine_arg"], info["selection"]), ("bad", ["a", "b"]))
+            self.assertIn("can't normalize", info["error"])
+            self.assertIn("FAILED bad: scoring raised ValueError", printed.getvalue())
+            self.assertIn(str(unscored), printed.getvalue())
+
+
+class AppCommandTests(unittest.TestCase):
+    def test_every_app_run_opens_the_demo_library(self):
+        # Without --seed-demo the app opens the owner's real library.
+        args = argparse.Namespace(app="app", cohere_models_root=None, denoise=False, diarize=False, repeats=1)
+        self.assertIn("--seed-demo", run.app_command(args, "parakeet", "m", "o", "auto"))
+        self.assertIn("--seed-demo", drafting._base("app", "parakeet", "m", "o", None, "/scratch"))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(common, "WORK", Path(tmp)), \
+                mock.patch.object(common, "sha256_file", return_value="0" * 64), \
+                mock.patch.object(common.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="")) as launched:
+            with self.assertRaises(common.PrepError):
+                common.encode_clips([("a", Path(tmp) / "a.wav", Path(tmp) / "a.aac")], app="app")
+        self.assertIn("--seed-demo", launched.call_args.args[0])
 
 
 if __name__ == "__main__":

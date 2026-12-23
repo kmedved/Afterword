@@ -49,14 +49,16 @@ def ordinal_words(n):
 
 def spell_number(match):
     text = match.group(0)
-    if re.fullmatch(r"\d+(st|nd|rd|th)", text):
+    if re.fullmatch(r"\d[\d,]*(st|nd|rd|th)", text):
         return " " + ordinal_words(int(re.sub(r"\D", "", text))) + " "
     if ":" in text:
         hours, minutes = text.split(":")
         return " " + number_words(int(hours)) + ("" if int(minutes) == 0 else " " + number_words(int(minutes))) + " "
     if "." in text:
+        # The whole part can have thousands commas and the fraction an ordinal suffix ("2,000.0", "3.5th").
         whole, fraction = text.split(".", 1)
-        return " " + number_words(int(whole or 0)) + " point " + " ".join(ONES[int(d)] for d in fraction) + " "
+        digits = re.sub(r"\D", "", fraction)
+        return " " + number_words(int(whole.replace(",", ""))) + " point " + " ".join(ONES[int(d)] for d in digits) + " "
     return " " + number_words(int(text.replace(",", ""))) + " "
 
 
@@ -71,7 +73,8 @@ def normalize(text):
     text = re.sub(r"\$(\d[\d,]*(?:\.\d+)?)", r"\1 dollars", text)
     text = re.sub(r"(\d)%", r"\1 percent", text).replace("%", " percent")
     text = text.replace("&", " and ")
-    text = re.sub(r"\d[\d,]*(?:\.\d+)?(?:st|nd|rd|th)?|\d{1,2}:\d{2}", spell_number, text)
+    # A clock time comes first: the number pattern matches its hour too.
+    text = re.sub(r"\d{1,2}:\d{2}(?!\.?\d)|\d[\d,]*(?:\.\d+)?(?:st|nd|rd|th)?", spell_number, text)
     text = re.sub(r"[-–—/]", " ", text)
     text = re.sub(r"[^a-z0-9' ]", " ", text)
     words = [word.strip("'") for word in text.split()]

@@ -292,6 +292,7 @@ def build_normalized_suite(base_manifest: list[dict], work_dir: Path, max_gain_d
 def run_engine(app_bin: Path, manifest_path: Path, engine: str, out_jsonl: Path, extra_args: list[str]):
     cmd = [
         str(app_bin),
+        "--seed-demo",  # the app opens its demo library, never the real one
         "-ApplePersistenceIgnoreState",
         "YES",
         "--verify-asr-bench",

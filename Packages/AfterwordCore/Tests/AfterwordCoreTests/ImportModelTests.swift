@@ -279,6 +279,32 @@ struct LibraryOrganizationTests {
         #expect(LibraryScope.testing.includes(jpr))
     }
 
+    @Test("A search is reused until the query or the library changes, and is never stale")
+    func searchResultReuse() {
+        var library = ["Budget review", "Standup"]
+        var scans = 0
+        var result = LibrarySearchResult<String>()
+        func matches(_ query: String) -> [String] {
+            result.items(for: query) {
+                scans += 1
+                return library.filter { $0.localizedCaseInsensitiveContains(query) }
+            }
+        }
+        // Redraws with the same query and library share one scan, also when nothing matched.
+        #expect(matches("budget") == ["Budget review"])
+        #expect(matches("budget") == ["Budget review"])
+        #expect(scans == 1)
+        #expect(matches("offsite").isEmpty && matches("offsite").isEmpty)
+        #expect(scans == 2)
+        #expect(matches("standup") == ["Standup"])
+        #expect(scans == 3)
+
+        library = ["Budget review", "Standup", "Standup with Sam"]
+        result.invalidate()
+        #expect(matches("standup") == ["Standup", "Standup with Sam"])
+        #expect(scans == 4)
+    }
+
     @Test("Months newest first by recording date; paired captures fold into one row")
     func grouping() {
         var calendar = Calendar(identifier: .gregorian)

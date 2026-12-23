@@ -140,9 +140,23 @@ struct TrainingAttributionTests {
         #expect(agree.attribution.inferred)
         #expect(agree.attribution.spans.first?.evidence == "references-agree")
         // The engine that made the text isn't independent of itself.
-        let same = analyzed(record("meat at the calf a", engine: "Cohere 2B"), nil, references: ["cohere-2b": "meat at the calf a", "parakeet": "meet at the cafe"])
-        #expect(same.attribution.inferred)
-        #expect(same.attribution.spans.first?.evidence == "reference:parakeet")
+        for engine in [TrainingDictationRecord.macActualEngine(engineID: CohereModelCatalog.engineID, model: CohereModelCatalog.cohere2BID),
+                       HubTranscriptionClient.hubCohere2BEngineID] {
+            let same = analyzed(record("meat at the calf a", engine: engine, source: .macPushToTalk), nil,
+                                references: ["cohere-2b": "meat at the calf a", "parakeet": "meet at the cafe"])
+            #expect(same.attribution.inferred, "\(engine)")
+            #expect(same.attribution.spans.first?.evidence == "reference:parakeet")
+        }
+        // Nano is another engine than the Studio's 2B, and so is a bare `cohere` (Mac records made
+        // before the model was stored: either one).
+        for engine in [TrainingDictationRecord.macActualEngine(engineID: CohereModelCatalog.engineID, model: CohereModelCatalog.cohereNanoID),
+                       TrainingDictationRecord.macActualEngine(engineID: CohereModelCatalog.engineID, model: nil)] {
+            let other = analyzed(record("meat at the calf a", engine: engine, source: .macPushToTalk), nil,
+                                 references: ["cohere-2b": "meet at the cafe", "parakeet": "meet at the cafe"])
+            #expect(other.attribution.spans.first?.evidence == "references-agree", "\(engine)")
+        }
+        #expect(TrainingDictationRecord.macActualEngine(engineID: CohereModelCatalog.engineID, model: nil) == "cohere")
+        #expect(TrainingDictationRecord.macActualEngine(engineID: ParakeetModelCatalog.engineID, model: "fluid-speech-pro") == "parakeet")
         let weak = analyzed(record("meet at the cafe now"), .undone, references: ["parakeet": "meet at the cafe"])
         #expect(!weak.attribution.inferred && weak.attribution.spans.isEmpty)
         // A hesitation one engine writes and the other drops is no miss.

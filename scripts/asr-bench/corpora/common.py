@@ -212,8 +212,9 @@ def encode_clips(jobs, app=None, encoder="app"):
         for clip_id, src, dst in todo:
             handle.write(json.dumps({"id": clip_id, "wav": str(src), "out": str(dst)}) + "\n")
     log(f"encoding {len(todo)} clips with the app's importer")
-    proc = subprocess.run([str(app), "-ApplePersistenceIgnoreState", "YES", "--verify-asr-bench", str(manifest),
-                           "--bench-encode", "--json-out", str(results)], capture_output=True, text=True)
+    # --seed-demo: the app opens its demo library, never the real one.
+    proc = subprocess.run([str(app), "--seed-demo", "-ApplePersistenceIgnoreState", "YES", "--verify-asr-bench",
+                           str(manifest), "--bench-encode", "--json-out", str(results)], capture_output=True, text=True)
     failures = []
     if results.exists():
         for line in results.read_text().splitlines():

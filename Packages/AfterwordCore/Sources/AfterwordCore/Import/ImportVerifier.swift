@@ -12,6 +12,11 @@ public struct ImportVerificationReport: Codable, Sendable, Equatable {
     public var audioVerified = 0
     public var transcriptsVerified = 0
     public var failures: [String: Int] = [:]
+    /// Audio files in the Just Press Record archive that were never listed, so never imported; nil when the plan has
+    /// no such archive or doesn't say.
+    public var unlistedAudioFiles: Int?
+    /// The plan reads a Just Press Record archive but was made before those files were counted.
+    public var unlistedAudioNotCounted = false
 
     public var passed: Bool { failures.isEmpty }
 
@@ -28,6 +33,13 @@ public struct ImportVerificationReport: Codable, Sendable, Equatable {
             "Audio verified (SHA-256 on disk): \(audioVerified)",
             "Imported transcripts verified: \(transcriptsVerified)"
         ]
+        if let unlistedAudioFiles {
+            lines.append("Just Press Record audio files not listed: \(unlistedAudioFiles)"
+                + (unlistedAudioFiles > 0 ? " (named other than YYYY-MM-DD/HH-MM-SS.m4a, so never imported; keep the archive)" : ""))
+        } else if unlistedAudioNotCounted {
+            lines.append("Just Press Record audio files not listed: unknown, because this plan doesn't have the count. "
+                + "Run `afterword-import plan` on the same archive again; its summary says how many there are.")
+        }
         if failures.isEmpty {
             lines.append("PASSED: every source item maps to exactly one recording or an explained skip.")
         } else {
@@ -59,6 +71,14 @@ public struct ImportVerifier {
         let actions = ImportReviewResolution.apply(plan)
         var winners: [UUID: String] = [:]
         var audioChecked: [UUID: Bool] = [:]
+
+        report.unlistedAudioFiles = plan.unlistedAudioFiles
+        if let unlisted = plan.unlistedAudioFiles {
+            // Audio nobody listed is not an explained skip, and the archive must not be deleted.
+            if unlisted > 0 { report.failures["sourceAudioNotListed"] = unlisted }
+        } else {
+            report.unlistedAudioNotCounted = plan.sources.contains { $0.kind == .justPressRecord }
+        }
 
         for candidate in plan.candidates where !candidate.isExistingRecording {
             report.sourceItems += 1

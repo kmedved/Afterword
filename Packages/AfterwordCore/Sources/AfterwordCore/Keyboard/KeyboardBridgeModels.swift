@@ -313,12 +313,17 @@ public struct KeyboardHeldDictation: Codable, Equatable, Sendable {
         case expired
     }
 
+    /// Offered for as long as a result is; after that it's dropped.
+    public func isExpired(at now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        now - finishedAt >= KeyboardResult.offerWindow
+    }
+
     /// Goes straight in only into the very field it was started in: a field either side
     /// couldn't name is never the same one (`KeyboardDocument.isSameField`), so the text is
     /// offered there instead.
     public func delivery(in document: UUID?, at now: TimeInterval = Date().timeIntervalSince1970) -> Delivery {
+        guard !isExpired(at: now) else { return .expired }
         let age = now - finishedAt
-        guard age < KeyboardResult.offerWindow else { return .expired }
         let sameField = KeyboardDocument.isSameField(started: self.document, current: document)
         return sameField && age < Self.insertWindow ? .insert : .offer
     }

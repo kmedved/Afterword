@@ -203,4 +203,129 @@ struct TranscriptionQueuePlannerTests {
         #expect(await planner3.failure(for: key)?.kind == .crashedRepeatedly)
         #expect(try await planner3.nextAttempt(from: [rec], defaultEngineID: "parakeet", includeAutomatic: false) == nil)
     }
+
+    @Test("A transient automatic failure is retried after 1 hour, then 6, then left to a manual retry")
+    func transientFailureRetriesOnABackoff() async throws {
+        let stateURL = try makeTempStateURL()
+        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
+
+        let rec = makeRecording(createdAtOffset: 10)
+        let key = TranscriptionJobKey(recordingId: rec.id, engineId: "cohere")
+        let start = Date(timeIntervalSince1970: 1_796_060_000)
+        let hour: TimeInterval = 3_600
+
+        func fail(at now: Date, kind: TranscriptionFailureRecord.Kind) async throws {
+            // Each attempt runs after a relaunch, so the schedule must survive in the state file.
+            let planner = try TranscriptionQueuePlanner(stateFileURL: stateURL)
+            let attempt = try #require(await planner.nextAttempt(from: [rec], defaultEngineID: "cohere", now: now))
+            #expect(attempt.isManualRetry == false)
+            _ = try await planner.markFailed(attemptId: attempt.attemptId, kind: kind, message: "GPU error", now: now)
+        }
+        func next(at now: Date) async throws -> TranscriptionAttempt? {
+            let planner = try TranscriptionQueuePlanner(stateFileURL: stateURL)
+            let attempt = try await planner.nextAttempt(from: [rec], defaultEngineID: "cohere", now: now)
+            if let attempt { _ = try await planner.releaseActiveAttempt(attemptId: attempt.attemptId) }
+            return attempt
+        }
+
+        try await fail(at: start, kind: .failed)
+        #expect(try await next(at: start + hour - 1) == nil)
+
+        // The failure stays recorded (and visible) while its retry runs.
+        let planner = try TranscriptionQueuePlanner(stateFileURL: stateURL)
+        let retry = try #require(await planner.nextAttempt(from: [rec], defaultEngineID: "cohere", now: start + hour))
+        #expect(await planner.failure(for: key)?.attemptCount == 1)
+        _ = try await planner.releaseActiveAttempt(attemptId: retry.attemptId)
+
+        try await fail(at: start + hour, kind: .engineUnavailable)
+        #expect(try await next(at: start + 7 * hour - 1) == nil)
+        try await fail(at: start + 7 * hour, kind: .failed)
+        #expect(try await next(at: start + 1_000 * hour) == nil)
+
+        let reopened = try TranscriptionQueuePlanner(stateFileURL: stateURL)
+        #expect(await reopened.failure(for: key)?.attemptCount == 3)
+        try await reopened.requestRetry(recordingId: rec.id, engineId: "cohere")
+        #expect(try await reopened.nextAttempt(from: [rec], defaultEngineID: "cohere")?.isManualRetry == true)
+    }
+
+    @Test("A retry that succeeds clears the failure, and one that crashes twice stops at the crash guard")
+    func retryOutcomes() async throws {
+        let stateURL = try makeTempStateURL()
+        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
+
+        let rec = makeRecording(createdAtOffset: 10)
+        let key = TranscriptionJobKey(recordingId: rec.id, engineId: "cohere")
+        let start = Date(timeIntervalSince1970: 1_796_060_000)
+        let later = start + 3_600
+
+        let planner = try TranscriptionQueuePlanner()
+        let first = try #require(await planner.nextAttempt(from: [rec], defaultEngineID: "cohere", now: start))
+        _ = try await planner.markFailed(attemptId: first.attemptId, kind: .failed, message: "Disk full", now: start)
+        let retry = try #require(await planner.nextAttempt(from: [rec], defaultEngineID: "cohere", now: later))
+        _ = try await planner.markCompleted(attemptId: retry.attemptId)
+        #expect(await planner.allFailures().isEmpty)
+
+        let failed = try TranscriptionQueuePlanner(stateFileURL: stateURL)
+        let attempt = try #require(await failed.nextAttempt(from: [rec], defaultEngineID: "cohere", now: start))
+        _ = try await failed.markFailed(attemptId: attempt.attemptId, kind: .failed, message: "Disk full", now: start)
+        for crash in 1...2 {
+            let running = try TranscriptionQueuePlanner(stateFileURL: stateURL)
+            #expect(try await running.nextAttempt(from: [rec], defaultEngineID: "cohere", now: later) != nil)
+            let relaunched = try TranscriptionQueuePlanner(stateFileURL: stateURL)
+            _ = try await relaunched.recoverFromInterruptedLaunch(now: later)
+            #expect(await relaunched.failure(for: key)?.kind == (crash == 1 ? .failed : .crashedRepeatedly))
+        }
+        let guarded = try TranscriptionQueuePlanner(stateFileURL: stateURL)
+        #expect(try await guarded.nextAttempt(from: [rec], defaultEngineID: "cohere", now: later + 1_000_000) == nil)
+    }
+
+    @Test("A due retry runs after every new recording")
+    func newRecordingsBeforeRetries() async throws {
+        let planner = try TranscriptionQueuePlanner()
+        let start = Date(timeIntervalSince1970: 1_796_060_000)
+        let failed = makeRecording(createdAtOffset: 0)
+        let newer = [makeRecording(createdAtOffset: 10), makeRecording(createdAtOffset: 20)]
+
+        let first = try #require(await planner.nextAttempt(from: [failed], defaultEngineID: "cohere", now: start))
+        _ = try await planner.markFailed(attemptId: first.attemptId, kind: .failed, message: "GPU error", now: start)
+
+        // The failed recording is the oldest, which would otherwise put it first.
+        var order: [UUID] = []
+        var waiting = [failed] + newer
+        while let attempt = try await planner.nextAttempt(from: waiting, defaultEngineID: "cohere", now: start + 3_600) {
+            order.append(attempt.key.recordingId)
+            _ = try await planner.markCompleted(attemptId: attempt.attemptId)
+            waiting.removeAll { $0.id == attempt.key.recordingId }
+        }
+        #expect(order == newer.map(\.id) + [failed.id])
+    }
+
+    @Test("Failures a retry can't fix, and ones the user asked for, wait for a manual retry", arguments: [
+        TranscriptionFailureRecord.Kind.missingLanguageModel, .unreadableAudio, .crashedRepeatedly, .failed,
+    ])
+    func manualOnlyFailures(kind: TranscriptionFailureRecord.Kind) async throws {
+        let planner = try TranscriptionQueuePlanner()
+        let rec = makeRecording(createdAtOffset: 0)
+        let start = Date(timeIntervalSince1970: 1_796_060_000)
+        // `.failed` would be retried had automatic work failed; here the user asked for the attempt.
+        if kind == .failed { try await planner.requestRetry(recordingId: rec.id, engineId: "cohere") }
+        let attempt = try #require(await planner.nextAttempt(from: [rec], defaultEngineID: "cohere", now: start))
+        _ = try await planner.markFailed(attemptId: attempt.attemptId, kind: kind, message: "No", now: start)
+        #expect(try await planner.nextAttempt(from: [rec], defaultEngineID: "cohere", now: start + 1_000_000) == nil)
+    }
+
+    @Test("A failure saved by an older build loads and is retried")
+    func olderStateFile() async throws {
+        let stateURL = try makeTempStateURL()
+        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
+        let rec = makeRecording(createdAtOffset: 0)
+        try Data("""
+        {"crashCounts":[],"failures":[{"attemptCount":1,"failedAt":"2026-12-01T09:00:00.000Z","key":{"engineId":"cohere",\
+        "recordingId":"\(rec.id.uuidString)"},"kind":"failed","message":"GPU error"}],"manualRetries":[]}
+        """.utf8).write(to: stateURL)
+
+        let planner = try TranscriptionQueuePlanner(stateFileURL: stateURL)
+        #expect(await planner.allFailures().map(\.attemptCount) == [1])
+        #expect(try await planner.nextAttempt(from: [rec], defaultEngineID: "cohere") != nil)
+    }
 }

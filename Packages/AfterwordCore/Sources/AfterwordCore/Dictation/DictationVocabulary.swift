@@ -185,14 +185,22 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
     /// (prompt/terminal code mode), spaced spoken forms of multi-part identifiers (`"dictation
     /// pipeline"` -> `"DictationPipeline"`, `"cloud sync engine"` -> `"CloudSyncEngine"`) are also
     /// joined and cased, longest phrases first.
+    ///
+    /// Two kinds of `extraTerms` read as ordinary English once their words are apart, so their
+    /// spoken form is never joined: methods and properties (`"the model is available"` is no
+    /// `"isAvailable"`, `"a round trip test"` no `"roundTrip"`) and all-capitals names
+    /// (`"RESULT_REVIEW"`). One that spells a word `isCommonWord` knows leaves that word alone too
+    /// (`"the setup"` is no `"setUp"`). The user's own terms always apply.
     public func restoringTermSpellings(
         in text: String,
         preserveLowercase: Bool = false,
         extraTerms: [String] = [],
-        joinSpokenIdentifiers: Bool = false
+        joinSpokenIdentifiers: Bool = false,
+        isCommonWord: ((String) -> Bool)? = nil
     ) -> String {
         var output = text
         var candidates: [String] = []
+        var readsAsEnglish = Set<String>()
         var seen = Set<String>()
         for term in cleanedTerms {
             guard preserveLowercase || term != term.lowercased() else { continue }
@@ -205,6 +213,9 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
             guard !trimmed.isEmpty, trimmed != trimmed.lowercased(),
                   seen.insert(trimmed.lowercased()).inserted else { continue }
             candidates.append(trimmed)
+            if trimmed.first(where: \.isLetter)?.isLowercase == true || trimmed == trimmed.uppercased() {
+                readsAsEnglish.insert(trimmed)
+            }
         }
         if joinSpokenIdentifiers {
             let outputWords = Set(
@@ -213,7 +224,7 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
                     .map(String.init)
             )
             let multiPart: [(words: [String], phrase: String, canonical: String)] = candidates.compactMap { term in
-                guard let words = ProjectVocabularyScanner.spokenWords(of: term),
+                guard !readsAsEnglish.contains(term), let words = ProjectVocabularyScanner.spokenWords(of: term),
                       words.allSatisfy({ outputWords.contains($0) }) else { return nil }
                 return (words, words.joined(separator: " "), term)
             }.sorted { lhs, rhs in
@@ -233,6 +244,7 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
         let lowerOutput = output.lowercased()
         for term in candidates {
             guard lowerOutput.contains(term.lowercased()) else { continue }
+            if readsAsEnglish.contains(term), isCommonWord?(term.lowercased()) == true { continue }
             guard let regex = Self.wordRegex(for: term) else { continue }
             let range = NSRange(location: 0, length: (output as NSString).length)
             output = regex.stringByReplacingMatches(

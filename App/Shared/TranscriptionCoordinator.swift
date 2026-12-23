@@ -145,7 +145,7 @@ final class TranscriptionCoordinator: ObservableObject {
     }
 
     private let repository: FileRecordingRepository
-    private let queue: TranscriptionQueuePlanner
+    private var queue: TranscriptionQueuePlanner
     private let settings: AfterwordSettings
     private let modelStore: WhisperKitModelStore
     private let parakeetStore: ParakeetModelStore
@@ -185,9 +185,10 @@ final class TranscriptionCoordinator: ObservableObject {
     private static let denoiseDownloadRetryInterval: TimeInterval = 10 * 60
     private var cancellables: Set<AnyCancellable> = []
 
+    /// Without a `stateFileURL` the queue lives in memory and nothing is drained, until `openQueue` and `startup()`.
     init(
         repository: FileRecordingRepository,
-        stateFileURL: URL,
+        stateFileURL: URL?,
         modelsRootURL: URL,
         parakeetModelsRootURL: URL,
         cohereModelsRootURL: URL? = nil,
@@ -413,6 +414,16 @@ final class TranscriptionCoordinator: ObservableObject {
             return true
         }
         return false
+    }
+
+    /// Reads the saved queue once this copy owns the library. Read earlier, it could name a job the copy that owned it
+    /// was still running, and `startup()` would count that as a crash.
+    func openQueue(at stateFileURL: URL) {
+        do {
+            queue = try TranscriptionQueuePlanner(stateFileURL: stateFileURL)
+        } catch {
+            log.error("Failed opening the transcription queue: \(error)")
+        }
     }
 
     func startup() async {

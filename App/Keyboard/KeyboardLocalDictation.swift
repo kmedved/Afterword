@@ -360,7 +360,10 @@ final class KeyboardLocalDictation {
     /// the writer never closed (`KeyboardWAVRepair`), and transcribes it.
     private func checkpoint() {
         guard let pcm, checkpointRecord == nil else { return }
-        let record = KeyboardPendingRecording(fileName: pcm.url.lastPathComponent, document: jobDocument, style: style, seconds: pcm.duration)
+        let record = KeyboardPendingRecording(
+            fileName: pcm.url.lastPathComponent, document: jobDocument, style: style,
+            blocksCleanup: isSearchOrURLField, seconds: pcm.duration
+        )
         checkpointRecord = record
         KeyboardPendingRecordingStore.begin(record, bridge: heldDictationBridge() ?? retainedBridge)
         KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("dictation:", [
@@ -767,6 +770,7 @@ final class KeyboardLocalDictation {
             fileName: url.lastPathComponent,
             document: document,
             style: style,
+            blocksCleanup: isSearchOrURLField,
             seconds: pcm.duration,
             recordedAt: checkpoint?.recordedAt ?? Date().timeIntervalSince1970
         )
@@ -1926,7 +1930,7 @@ enum KeyboardFoundationCleanup {
 /// (`$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID)`, never App Group files or UserDefaults),
 /// enforces `DictationCleanupSkipPolicy`, races HTTPS cleanup against a strict 2.0 s deadline,
 /// validates output and restores spelling and style. Only Automatic can return nil, asking
-/// the caller to run Fast Local when the key or network is unavailable.
+/// the caller to run Fast Local when the key, the network or the provider is unavailable.
 enum KeyboardCloudCleanup {
     private static let keychainService = "com.kmedved.afterword.dictation"
     private static let deadline: Duration = .milliseconds(2_000)
@@ -1988,8 +1992,6 @@ enum KeyboardCloudCleanup {
                 wasCold: nil
             )
         case .value(.failure(let error)):
-            if preferences.hostCleanupTier == .automatic, !Task.isCancelled,
-               AutomaticCleanupStage.isUnavailable(error) { return nil }
             let reason: String
             if let cloudErr = error as? AnthropicCleanupError {
                 switch cloudErr {
@@ -2005,6 +2007,17 @@ enum KeyboardCloudCleanup {
             } else {
                 let ns = error as NSError
                 reason = "\(ns.domain):\(ns.code)"
+            }
+            if preferences.hostCleanupTier == .automatic, !Task.isCancelled,
+               AutomaticCleanupStage.isUnavailable(error) {
+                // The dictation's own line reports Fast Local, so only this one shows a dead key.
+                KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("cloud cleanup:", [
+                    ("result", "unavailable"),
+                    ("engine", model.rawValue),
+                    ("reason", reason),
+                    ("ms", String(ms)),
+                ]))
+                return nil
             }
             return KeyboardFoundationCleanup.Outcome(
                 text: formatted, status: "failed", milliseconds: ms, wasCold: nil, reason: reason
@@ -2073,23 +2086,25 @@ enum KeyboardPendingRecordings {
         var record: KeyboardPendingRecording?
     }
 
-    /// Transcribes the recording an earlier keyboard left, when there is one and it isn't under
-    /// way already. Its text is held durably before its WAV goes, whether or not the controller
-    /// that asked is still there; `settled` (held weakly by the caller) hears how it ended.
-    /// Returns whether a retry started.
+    /// Transcribes the next recording kept to try again, if any (`again`: one this keyboard
+    /// already couldn't transcribe too). Its text is held durably before its WAV goes, whether or
+    /// not the controller that asked is still there; `settled` (held weakly by the caller) hears
+    /// how it ended. Returns whether a retry started.
     @available(iOS 26.0, *)
     @discardableResult
     static func retry(
         bridge: KeyboardBridge?,
         preferences: KeyboardPreferences,
         typingState: String,
+        again: Bool,
         settled: @escaping @MainActor (KeyboardFallbackNotice?) -> Void
     ) -> Bool {
-        let context = KeyboardTranscriptionContext(peak: nil, typingState: typingState)
         let box = Box()
         let task = KeyboardPendingRecordingStore.retry(
             bridge: bridge,
+            again: again,
             transcribe: { url, record in
+                let context = KeyboardTranscriptionContext(peak: nil, typingState: typingState, isSearchOrURLField: record.blocksCleanup)
                 guard let finished = await KeyboardLocalDictation.transcribe(
                     url, record: record, preferences: preferences, context: context, retry: true
                 ) else { return nil }

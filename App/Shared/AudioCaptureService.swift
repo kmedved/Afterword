@@ -116,6 +116,8 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
     /// recording on Mac. When set, capture uses `.avAudioEngineADTS` first (still writing the exact
     /// same crash-safe ADTS `.aac` archive untouched).
     var livePCMObserver: (@Sendable ([Float]) -> Void)?
+    /// Held on the draft from its first moment until it is saved, so no copy of the app recovers it meanwhile.
+    private var draftLock: ExclusiveFileLock?
     #endif
 
     private var effectivePreferredBackends: [CaptureBackend] {
@@ -186,6 +188,10 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
         for directory in entries {
             guard let id = UUID(uuidString: directory.lastPathComponent) else { continue }
             if id == activeRecordingID { continue }
+            #if os(macOS)
+            // Still being recorded or saved, by this copy or by one that is waiting for the library.
+            if case .inUse = ExclusiveFileLock.claim(ExclusiveFileLock.draftLockURL(draftDirectory: directory)) { continue }
+            #endif
             do {
                 if let clip = try await finalizeDraftOffMain(
                     in: directory, id: id, reason: .recovered, knownMetadata: nil, knownWrittenFrames: nil
@@ -222,6 +228,11 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
         let directory = draftsDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
         do {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            #if os(macOS)
+            if case .held(let lock) = ExclusiveFileLock.claim(ExclusiveFileLock.draftLockURL(draftDirectory: directory)) {
+                draftLock = lock
+            }
+            #endif
             // Write draft metadata before audio starts so a crash in the first moments still recovers
             // `continuationOf` and the true start time.
             let firstBackend = effectivePreferredBackends[0]
@@ -278,6 +289,9 @@ final class AudioCaptureService: NSObject, ObservableObject, AVAudioRecorderDele
         }
         isStopping = true
         defer { isStopping = false }
+        #if os(macOS)
+        defer { draftLock = nil }
+        #endif
 
         stopWatchdog()
         stopMetering()

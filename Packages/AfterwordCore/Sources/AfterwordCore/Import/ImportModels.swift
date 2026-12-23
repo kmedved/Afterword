@@ -263,6 +263,10 @@ public struct ImportPlan: Codable, Sendable, Equatable {
     public var pairs: [ImportPair]
     /// Source access problems (e.g. Voice Memos needs Full Disk Access) — codes only, no paths.
     public var sourceProblems: [String]
+    /// Audio files in the Just Press Record archive that the reader didn't list, so they aren't in `candidates` and
+    /// won't be imported. A count only, never names. Nil without such an archive, and in plans made before it was
+    /// counted.
+    public var unlistedAudioFiles: Int?
 
     public func candidate(_ key: String) -> ImportCandidate? {
         candidates.first { $0.sourceKey == key }

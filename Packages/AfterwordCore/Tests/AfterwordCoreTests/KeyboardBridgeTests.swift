@@ -88,6 +88,19 @@ struct KeyboardBridgeTests {
         #expect(!bridge.clearHeldDictation(id: newer.id))
     }
 
+    @Test("Holding a dictation never replaces another's text still waiting to be pasted, only an expired one")
+    func holdNeverReplaces() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let waiting = KeyboardHeldDictation(text: "Still waiting.", document: nil, finishedAt: 1_000, style: .clean)
+        let next = KeyboardHeldDictation(text: "Next.", document: nil, finishedAt: 1_100, style: .clean)
+        #expect(bridge.holdDictation(waiting, at: 1_000))
+        #expect(!bridge.holdDictation(next, at: 1_100))
+        #expect(bridge.heldDictation == waiting)
+        #expect(bridge.holdDictation(next, at: 1_000 + KeyboardResult.offerWindow))
+        #expect(bridge.heldDictation == next)
+    }
+
     @Test("A result is pending until one keyboard claims it, and is never claimed twice")
     func resultClaim() throws {
         let (bridge, directory) = try makeBridge()
@@ -726,24 +739,55 @@ struct KeyboardPreferencesEditTests {
 
 @Suite("Keyboard Pending Recording and Diagnostics Lines")
 struct KeyboardPendingRecordingTests {
-    @Test("A pending recording round-trips, and only its own id clears it")
+    @Test("Pending recordings are kept beside each other, oldest first, and only its own id clears one")
     func bridgeRoundTrip() throws {
         let (writer, directory) = try makeBridge()
         defer { try? FileManager.default.removeItem(at: directory) }
         let reader = KeyboardBridge(directory: directory)
-        #expect(reader.pendingRecording == nil)
+        #expect(reader.pendingRecordings.isEmpty)
 
-        let older = KeyboardPendingRecording(id: "a", fileName: "afterword-keyboard-a.wav", document: UUID(), style: .clean, seconds: 4.2, recordedAt: 100)
-        writer.setPendingRecording(older)
-        #expect(reader.pendingRecording == older)
+        let newer = KeyboardPendingRecording(
+            id: "b", fileName: "afterword-dictation-b.wav", place: .appGroup, document: nil, style: .verbatim,
+            blocksCleanup: true, seconds: 2, recordedAt: 200, attempts: 2, reported: true
+        )
+        #expect(writer.savePendingRecording(newer))
+        #expect(reader.pendingRecordings == [newer])
+        var older = KeyboardPendingRecording(id: "a", fileName: "afterword-keyboard-a.wav", document: UUID(), style: .clean, seconds: 4.2, recordedAt: 100)
+        #expect(writer.savePendingRecording(older))
+        #expect(reader.pendingRecordings == [older, newer])
 
-        // A newer recording takes its place; clearing the older id leaves the newer one.
-        let newer = KeyboardPendingRecording(id: "b", fileName: "afterword-keyboard-b.wav", document: nil, style: .verbatim, seconds: 2, recordedAt: 200, attempts: 2, reported: true)
-        writer.setPendingRecording(newer)
-        #expect(!reader.clearPendingRecording(id: "a"))
-        #expect(reader.pendingRecording == newer)
+        // Saved again, it's updated in place.
+        older.attempts = 2
+        #expect(reader.savePendingRecording(older))
+        #expect(writer.pendingRecordings == [older, newer])
+
+        #expect(!reader.clearPendingRecording(id: "c"))
+        #expect(reader.clearPendingRecording(id: "a"))
+        #expect(writer.pendingRecordings == [newer])
         #expect(reader.clearPendingRecording(id: "b"))
-        #expect(writer.pendingRecording == nil)
+        #expect(writer.pendingRecordings.isEmpty)
+        #expect(!reader.clearPendingRecording(id: "b"))
+    }
+
+    @Test("The single record an older build wrote still loads, in the keyboard's folder, and stays beside a new one")
+    func olderSingleRecordLoads() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let field = UUID()
+        let written = """
+        {"attempts":1,"document":"\(field.uuidString)","fileName":"afterword-keyboard-a.wav","id":"a","recordedAt":100,"reported":true,"seconds":4.2,"style":"clean"}
+        """
+        try Data(written.utf8).write(to: directory.appendingPathComponent("pending-recording.json"))
+        // Its field's rules weren't noted, so it's left as heard.
+        let older = KeyboardPendingRecording(
+            id: "a", fileName: "afterword-keyboard-a.wav", place: .keyboard, document: field, style: .clean,
+            blocksCleanup: true, seconds: 4.2, recordedAt: 100, attempts: 1, reported: true
+        )
+        #expect(bridge.pendingRecordings == [older])
+        let newer = KeyboardPendingRecording(id: "b", fileName: "afterword-keyboard-b.wav", document: nil, style: .clean, seconds: 1, recordedAt: 200)
+        bridge.savePendingRecording(newer)
+        #expect(bridge.pendingRecordings == [older, newer])
     }
 
     @Test("Retried until expired or tried too often; only a fresh, interrupted first attempt types itself in")
@@ -792,7 +836,7 @@ struct KeyboardBridgeHardeningTests {
         let state = Mutex((writerDone: false, lost: [String](), cleared: 0))
     }
 
-    @Test("Saving and conditionally clearing the pending recording never lose a newer recording across processes (file lock)")
+    @Test("Saving and clearing pending recordings at the same moment never lose one across processes (file lock)")
     func pendingRecordingCrossProcessLock() throws {
         let (writer, directory) = try makeBridge()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -804,34 +848,30 @@ struct KeyboardBridgeHardeningTests {
         }
         let group = DispatchGroup()
         DispatchQueue.global().async(group: group) {
-            // The keyboard that finished "old-i" saves the newer "new-i" right behind it.
+            // A keyboard saves "new-i" right behind "old-i", which another keyboard clears meanwhile.
             for index in 0..<300 {
-                writer.setPendingRecording(recording("old-\(index)"))
-                writer.setPendingRecording(recording("new-\(index)"))
-                let current = writer.pendingRecording?.id
-                if current != "new-\(index)" {
-                    log.state.withLock { $0.lost.append("new-\(index) -> \(current ?? "nil")") }
+                writer.savePendingRecording(recording("old-\(index)"))
+                writer.savePendingRecording(recording("new-\(index)"))
+                if !writer.pendingRecordings.contains(where: { $0.id == "new-\(index)" }) {
+                    log.state.withLock { $0.lost.append("new-\(index)") }
                 }
+                if index > 0 { writer.clearPendingRecording(id: "new-\(index - 1)") }
             }
             log.state.withLock { $0.writerDone = true }
         }
         DispatchQueue.global().async(group: group) {
             // Another keyboard keeps clearing the older recording it just transcribed.
             while !log.state.withLock({ $0.writerDone }) {
-                if let id = clearer.pendingRecording?.id, id.hasPrefix("old-"), clearer.clearPendingRecording(id: id) {
+                for id in clearer.pendingRecordings.map(\.id) where id.hasPrefix("old-") && clearer.clearPendingRecording(id: id) {
                     log.state.withLock { $0.cleared += 1 }
                 }
             }
         }
         group.wait()
         let lost = log.state.withLock { $0.lost }
-        #expect(lost.isEmpty, "A conditional clear deleted a newer recording: \(lost.prefix(5))")
-        #expect(writer.pendingRecording?.id == "new-299")
+        #expect(lost.isEmpty, "Clearing one recording lost another: \(lost.prefix(5))")
+        #expect(writer.pendingRecordings.contains { $0.id == "new-299" })
         #expect(FileManager.default.fileExists(atPath: directory.appendingPathComponent(KeyboardBridge.lockFileName).path))
-
-        // Clearing with nil still forgets it, under the same lock.
-        writer.setPendingRecording(nil)
-        #expect(clearer.pendingRecording == nil)
     }
 
     @Test("When the lock file cannot be opened, pending-recording writes and clears fail closed")
@@ -839,15 +879,15 @@ struct KeyboardBridgeHardeningTests {
         let (bridge, directory) = try makeBridge()
         defer { try? FileManager.default.removeItem(at: directory) }
         let kept = KeyboardPendingRecording(id: "kept", fileName: "k.wav", document: nil, style: .clean, seconds: 1, recordedAt: 100)
-        bridge.setPendingRecording(kept)
+        bridge.savePendingRecording(kept)
         let lockURL = directory.appendingPathComponent(KeyboardBridge.lockFileName)
         try? FileManager.default.removeItem(at: lockURL)
         try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: true)
 
-        bridge.setPendingRecording(KeyboardPendingRecording(id: "unlocked", fileName: "u.wav", document: nil, style: .clean, seconds: 1, recordedAt: 200))
-        #expect(bridge.pendingRecording == kept)
+        #expect(!bridge.savePendingRecording(KeyboardPendingRecording(id: "unlocked", fileName: "u.wav", document: nil, style: .clean, seconds: 1, recordedAt: 200)))
+        #expect(bridge.pendingRecordings == [kept])
         #expect(!bridge.clearPendingRecording(id: "kept"))
-        #expect(bridge.pendingRecording == kept)
+        #expect(bridge.pendingRecordings == [kept])
     }
 
     @Test("The last dictation status round-trips through the bridge and never carries transcript text")
