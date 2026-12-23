@@ -585,6 +585,56 @@ struct DictationSyncLedgerTests {
             == [SyncedDictationEntry.termID("Parakeet")])
     }
 
+    @Test("The ledger file keeps the released builds' format, so a device can go back to one and lose nothing")
+    func releasedFileFormat() throws {
+        // Saved by e34bfcc: Parakeet, a replacement and a profile deleted here; Kubernetes deleted elsewhere, still in the base.
+        let saved = Data(#"""
+        {
+          "terms": {
+            "dterm-94abcb2d2773df65": {"id": "dterm-94abcb2d2773df65", "term": "", "modifiedAt": "2026-12-22T00:40:20.125Z", "deletedAt": "2026-12-22T00:40:20.125Z"},
+            "dterm-b63400e30ca13316": {"id": "dterm-b63400e30ca13316", "term": "SwiftUI", "modifiedAt": "2026-12-22T00:40:00.125Z"},
+            "dterm-ea6f44352cee3ddf": {"id": "dterm-ea6f44352cee3ddf", "term": "", "modifiedAt": "2026-12-22T00:40:10.125Z", "deletedAt": "2026-12-22T00:40:10.125Z"}
+          },
+          "replacements": [
+            "7D3F0C52-9A41-4E0B-8C6E-2F5B1A90D3E4",
+            {"id": "7D3F0C52-9A41-4E0B-8C6E-2F5B1A90D3E4", "from": "post gress", "to": "PostgreSQL", "modifiedAt": "2026-12-22T00:40:00.125Z"},
+            "1B9E6A70-3C2D-4F58-A1B7-60C4D8E2F913",
+            {"id": "1B9E6A70-3C2D-4F58-A1B7-60C4D8E2F913", "from": "", "to": "", "modifiedAt": "2026-12-22T00:40:10.125Z", "deletedAt": "2026-12-22T00:40:10.125Z"}
+          ],
+          "appProfiles": {
+            "dprof-52c2236cd7ac7db7": {"id": "dprof-52c2236cd7ac7db7", "bundleID": "com.example.ide", "modifiedAt": "2026-12-22T00:40:00.125Z",
+              "profile": {"style": "clean", "endsWithPeriod": false, "flattensNewlines": false, "codeSymbols": true, "preserveLowercaseTerms": true}},
+            "dprof-65d03ed62b889ad9": {"id": "dprof-65d03ed62b889ad9", "bundleID": "com.example.chat", "modifiedAt": "2026-12-22T00:40:10.125Z", "deletedAt": "2026-12-22T00:40:10.125Z"}
+          },
+          "base": {
+            "terms": {"dterm-94abcb2d2773df65": "Kubernetes", "dterm-b63400e30ca13316": "SwiftUI"},
+            "replacements": ["7D3F0C52-9A41-4E0B-8C6E-2F5B1A90D3E4", {"id": "7D3F0C52-9A41-4E0B-8C6E-2F5B1A90D3E4", "from": "post gress", "to": "PostgreSQL"}],
+            "appProfiles": {"dprof-52c2236cd7ac7db7": {"style": "clean", "endsWithPeriod": false, "flattensNewlines": false, "codeSymbols": true, "preserveLowercaseTerms": true}}
+          }
+        }
+        """#.utf8)
+        /// Replacements, keyed by UUID, are one list in any order.
+        func content(_ json: Data) throws -> NSDictionary {
+            var file = try #require(JSONSerialization.jsonObject(with: json) as? [String: Any])
+            file["replacements"] = NSSet(array: try #require(file["replacements"] as? [Any]))
+            return file as NSDictionary
+        }
+        let folder = TemporaryFolder(), url = folder.url.appendingPathComponent("DictationSyncLedger.json")
+        try saved.write(to: url)
+        var ledger = DictationSyncLedger.load(from: url)
+        try ledger.save(to: url)
+        #expect(try content(Data(contentsOf: url)) == content(saved))
+
+        #expect(ledger.entries.count == 7 && ledger.base?.count == 4)
+        #expect(ledger.projectedVocabulary().terms == ["SwiftUI"])
+        #expect(ledger.projectedVocabulary().replacements.map(\.to) == ["PostgreSQL"])
+        #expect(ledger.projectedAppProfiles().overrides == ["com.example.ide": .prompt])
+        var shown = DictationVocabulary(terms: ["Kubernetes", "SwiftUI"], replacements: ledger.projectedVocabulary().replacements)
+        #expect(ledger.reconcileLocal(vocabulary: shown, appProfiles: ledger.projectedAppProfiles(), now: t0).isEmpty)
+        ledger.applyVocabulary(to: &shown)
+        #expect(shown.terms == ["SwiftUI"])
+    }
+
     @Test("Words missing at launch are put back, not deleted everywhere")
     func missingAtLaunchIsRestored() {
         let replacement = DictationReplacement(from: "after word", to: "Afterword")
@@ -634,5 +684,7 @@ struct DictationSyncLedgerTests {
         #expect(removed == [SyncedDictationEntry.replacementID(theirs), SyncedDictationEntry.profileID("com.example.chat")])
         #expect(mac.projectedVocabulary().replacements.map(\.to) == ["PostgreSQL"])
         #expect(mac.projectedAppProfiles().overrides == ["com.example.ide": .prompt])
+        // Older builds take a profile's deletion only with its app named.
+        #expect(mac.entries[SyncedDictationEntry.profileID("com.example.chat")]?.bundleID == "com.example.chat")
     }
 }
