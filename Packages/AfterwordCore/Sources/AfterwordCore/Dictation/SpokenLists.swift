@@ -14,7 +14,8 @@ import Foundation
 ///   "paso"), or "one, … two, …" ("uno, … dos, …", "1. … 2. …") become "1. …" lines. The
 ///   markers count up from one, there are at least two items, none is empty, and every
 ///   marker starts a clause: the start, after a mark (".", ",", ";", ":", …) or a line break,
-///   or after "and"/"then"/"y"/"luego" that do. A bare number needs its comma ("one, …");
+///   or after "and"/"then"/"y"/"luego" that do. A marker that is the sentence's subject starts
+///   no item ("number one is cost", "first option is"). A bare number needs its comma ("one, …");
 ///   "finally" or "lastly" ("por último") ends a list of two or more.
 /// - Bullets: "bullet", "bullet point", "next bullet", "next item", "dash" ("viñeta",
 ///   "guion", "siguiente elemento") said at least twice become "- …" lines, as the Notes style
@@ -103,6 +104,13 @@ enum SpokenLists {
         /// The word right before `index`, when only spaces come between.
         func previousWord(before index: Int) -> String? {
             index >= 2 && spacesOnly(index - 1) && isWord(index - 2) ? tokens[index - 2].folded : nil
+        }
+
+        /// Whether the word at `index`, a noun and a verb, is the noun: words go on after it
+        /// ("email went out") and are no object ("email Sam", "test the build", "commit 3 files").
+        func isNoun(_ index: Int) -> Bool {
+            guard let next = nextWord(after: index + 1), let first = tokens[index + 2].text.first else { return false }
+            return !table.objectStarters.contains(next) && !first.isUppercase && !first.isNumber
         }
 
         /// Whether the word at `index` starts a clause: the text's start, after a mark or a
@@ -217,6 +225,8 @@ enum SpokenLists {
         }
         if table.keywords.contains(word), words.spacesOnly(index + 1), let value = words.number(at: index + 2),
            words.startsClause(index) {
+            // "Number one is cost, number two is time" is a sentence about each, not its item.
+            if let next = words.nextWord(after: index + 3), table.keywordFollowers.contains(next) { return nil }
             return Marker(family: .keyword(word), value: value, start: index, end: index + 3)
         }
         for (phrase, strict) in table.bullets {
@@ -232,7 +242,10 @@ enum SpokenLists {
             if words.spacesOnly(index + 1), words.phrase(table.ofAll, at: index + 2) != nil {
                 return Marker(family: .ordinal, value: value, start: index, end: index + 1 + 2 * table.ofAll.count)
             }
-            if let next = words.nextWord(after: index + 1), table.ordinalFollowers.contains(next) { return nil }
+            if let next = words.nextWord(after: index + 1) {
+                if table.ordinalFollowers.contains(next) { return nil }
+                if table.ordinalNounVerbs.contains(next), words.isNoun(index + 2) { return nil }
+            }
             return Marker(family: .ordinal, value: value, start: index, end: index + 1)
         }
         if let value = words.number(at: index), words.startsClause(index) {
@@ -571,6 +584,10 @@ enum SpokenLists {
         let ordinalPhrases: [([String], Int)]
         /// Words right after an ordinal that keep it prose: "first time", "second guess".
         let ordinalFollowers: Set<String>
+        /// Words that do so only as nouns: "first email went out", not "first email Sam".
+        let ordinalNounVerbs: Set<String>
+        /// Words that start a verb's object: "the", "it".
+        let objectStarters: Set<String>
         /// "first of all".
         let ofAll: [String]
         /// "finally", "lastly"; the flag asks for a comma after ("last, …").
@@ -578,6 +595,8 @@ enum SpokenLists {
         let cardinals: [String: Int]
         /// "number one", "step one".
         let keywords: Set<String>
+        /// Words right after a keyword's number that keep it prose: "number one is cost".
+        let keywordFollowers: Set<String>
         /// Bullet phrases, longest first; the flag asks for a clause start.
         let bullets: [([String], Bool)]
         /// Words right after "bullet" that keep it prose: "bullet points", "bullet train".
@@ -635,7 +654,12 @@ enum SpokenLists {
                 "on", "at", "and", "or", "is", "was", "came", "come", "served", "last", "of", "string", "fiddle",
                 "semester", "term", "born", "child", "son", "daughter", "baby", "wife", "husband", "job", "line",
                 "generation", "step", "steps", "officer", "lieutenant", "amendment", "street", "avenue", "best",
-                "most", "largest", "biggest",
+                "most", "largest", "biggest", "pr", "option", "bug", "version", "meeting",
+            ],
+            ordinalNounVerbs: ["interview", "issue", "test", "commit", "email"],
+            objectStarters: [
+                "a", "an", "the", "this", "that", "these", "those", "my", "your", "his", "her", "its", "our", "their",
+                "it", "them", "him", "me", "us", "everyone", "everything", "all", "every", "each", "any", "some",
             ],
             ofAll: ["of", "all"],
             finals: [(["last", "but", "not", "least"], false), (["finally"], false), (["lastly"], false), (["last"], true)],
@@ -644,6 +668,7 @@ enum SpokenLists {
                 "ten": 10,
             ],
             keywords: ["number", "step", "item", "point"],
+            keywordFollowers: ["is", "was", "are", "were", "isn't", "isn’t", "wasn't", "wasn’t", "has", "had", "will"],
             bullets: [
                 (["bullet", "point"], false), (["next", "bullet"], false), (["next", "item"], false),
                 (["bullet"], false), (["dash"], true),
@@ -684,6 +709,8 @@ enum SpokenLists {
                 "actor", "plano", "mundo", "tiempo", "ciclo", "curso", "nivel", "puesto", "de", "del", "en", "que",
                 "es", "fue", "y", "o", "a", "con", "amor", "intento", "capitulo", "temporada", "clase", "fila",
             ],
+            ordinalNounVerbs: [],
+            objectStarters: [],
             ofAll: ["de", "todo"],
             finals: [
                 (["en", "ultimo", "lugar"], false), (["por", "ultimo"], false), (["finalmente"], false),
@@ -693,6 +720,7 @@ enum SpokenLists {
                 "nueve": 9, "diez": 10,
             ],
             keywords: ["numero", "paso"],
+            keywordFollowers: ["es", "fue"],
             bullets: [
                 (["siguiente", "vineta"], false), (["siguiente", "elemento"], false), (["vineta"], false),
                 (["guion"], true),

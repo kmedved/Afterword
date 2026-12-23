@@ -151,6 +151,26 @@ struct DictationFormatterTests {
         #expect(DictationFormatter.format("We improved retention full stop", style: .clean) == "We improved retention.")
     }
 
+    @Test("A counted or ordinal subject starts no list; spoken lists still do")
+    func listSubjects() {
+        for text in ["Number one is cost, number two is time.", "Step one was easy, step two was hard.",
+                     "Item one has a typo, item two isn't ready.", "Point one wasn’t clear, point two will be.",
+                     "First PR fixes login, second PR adds tests.", "First option is cheap, second option is fast.",
+                     "First email went out Monday, second email goes out Friday.",
+                     "First test passed, second test failed.", "First issue was the login, second issue was the logout."] {
+            #expect(DictationFormatter.format(text, style: .clean) == text)
+        }
+        for (text, list) in [
+            ("number one, cost, number two, time", "1. Cost.\n2. Time."),
+            ("step one open the app, step two tap record", "1. Open the app.\n2. Tap record."),
+            ("first milk, second eggs", "1. Milk.\n2. Eggs."),
+            ("first call Sam, second call Jo", "1. Call Sam.\n2. Call Jo."),
+            ("first email Sam, second test the build, third commit it", "1. Email Sam.\n2. Test the build.\n3. Commit it."),
+        ] {
+            #expect(DictationFormatter.format(text, style: .clean) == list)
+        }
+    }
+
     @Test("Ending without a period drops only the final full stop")
     func endsWithoutPeriod() {
         let options = DictationFormatter.Options(endsWithPeriod: false)
