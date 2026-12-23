@@ -149,7 +149,6 @@ nonisolated struct CleanupV3Config: Equatable, Sendable {
     private struct RawConfig: Decodable {
         let schema_version: UInt32
         let max_seq_len: Int
-        let expected_folded_matmuls: Int
         let action_crf: CleanupV3CRF
         let punct_pair: CleanupV3PairReadout
         let prefix_tokens: Bool?
@@ -162,9 +161,7 @@ nonisolated struct CleanupV3Config: Equatable, Sendable {
         let heads: [String: [String]]
     }
 
-    var schemaVersion: UInt32
     var maxSeqLen: Int
-    var expectedFoldedMatmuls: Int
     var actionCRF: CleanupV3CRF
     var punctPair: CleanupV3PairReadout
     var prefixTokens: Bool
@@ -206,9 +203,7 @@ nonisolated struct CleanupV3Config: Equatable, Sendable {
             }
         }
         return CleanupV3Config(
-            schemaVersion: raw.schema_version,
             maxSeqLen: raw.max_seq_len,
-            expectedFoldedMatmuls: raw.expected_folded_matmuls,
             actionCRF: raw.action_crf,
             punctPair: raw.punct_pair,
             prefixTokens: raw.prefix_tokens ?? false,

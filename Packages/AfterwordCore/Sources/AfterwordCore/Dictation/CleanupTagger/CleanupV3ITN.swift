@@ -94,8 +94,6 @@ nonisolated enum CleanupV3ITN {
         pattern: "^(?:[$\u{20ac}\u{a3}]?\\d[\\d,]*(?:\\.\\d+)?(?:%|k|st|nd|rd|th)?|\\d{1,2}:\\d{2}(?:am|pm)?)$"
     )
     private static let hostTLDRegex = try! NSRegularExpression(pattern: "[a-z0-9]\\.([a-z]{2,})$")
-    private static let codeMarkRegex = try! NSRegularExpression(pattern: "[_/\\-.:@#=~+]")
-    private static let identifierRegex = try! NSRegularExpression(pattern: "^[a-z][a-z0-9]*$")
     private static let leadRegex = try! NSRegularExpression(pattern: "^[(\\[{\"\u{201c}\u{2018}\u{2014}\u{2013}]+")
     private static let trailRegex = try! NSRegularExpression(pattern: "[,.?!:;)\\]}\u{201d}\u{2019}\"]+$")
 

@@ -192,7 +192,6 @@ final class CleanupTaggerTests: XCTestCase {
 
     func testSchema3ConfigAndSpanCRFGating() throws {
         let config = try Self.testConfig()
-        XCTAssertEqual(config.expectedFoldedMatmuls, 45)
         XCTAssertEqual(CleanupTagger.Policy.punctuated.asr, .qwen3)
         XCTAssertEqual(CleanupTagger.Policy.parakeet.asr, .parakeet)
         XCTAssertEqual(CleanupTagger.Policy.apple.asr, .apple)
