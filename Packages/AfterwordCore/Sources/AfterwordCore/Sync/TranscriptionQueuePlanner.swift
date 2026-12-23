@@ -39,44 +39,20 @@ public struct TranscriptionJobKey: Codable, Sendable, Equatable, Hashable {
 }
 
 public struct TranscriptionAttempt: Codable, Sendable, Equatable, Hashable {
-    public let attemptId: UUID
+    public var attemptId = UUID()
     public let key: TranscriptionJobKey
     public let audioURL: URL
-    public let localeIdentifier: String?
-    public let startedAt: Date
-    public let isManualRetry: Bool
+    public var localeIdentifier: String?
+    public var startedAt = Date()
+    public var isManualRetry = false
 
-    public init(
-        attemptId: UUID = UUID(),
-        key: TranscriptionJobKey,
-        audioURL: URL,
-        localeIdentifier: String? = nil,
-        startedAt: Date = Date(),
-        isManualRetry: Bool = false
-    ) {
-        self.attemptId = attemptId
-        self.key = key
-        self.audioURL = audioURL
-        self.localeIdentifier = localeIdentifier
-        self.startedAt = startedAt
-        self.isManualRetry = isManualRetry
-    }
 }
 
 public struct PendingManualRetry: Codable, Sendable, Equatable, Hashable {
     public let key: TranscriptionJobKey
-    public let localeIdentifier: String?
-    public let requestedAt: Date
+    public var localeIdentifier: String?
+    public var requestedAt = Date()
 
-    public init(
-        key: TranscriptionJobKey,
-        localeIdentifier: String? = nil,
-        requestedAt: Date = Date()
-    ) {
-        self.key = key
-        self.localeIdentifier = localeIdentifier
-        self.requestedAt = requestedAt
-    }
 }
 
 public struct TranscriptionFailureRecord: Codable, Sendable, Equatable, Hashable {
@@ -91,30 +67,13 @@ public struct TranscriptionFailureRecord: Codable, Sendable, Equatable, Hashable
     public let key: TranscriptionJobKey
     public let kind: Kind
     public let message: String
-    public let failedAt: Date
-    public let attemptCount: Int
+    public var failedAt = Date()
+    public var attemptCount = 1
     /// The language explicitly requested for the failed manual attempt, so Retry can reuse it.
-    public let localeIdentifier: String?
+    public var localeIdentifier: String?
     /// The user asked for the failed attempt; automatic work never repeats those. Nil in files from older builds.
-    public let wasManual: Bool?
+    public var wasManual: Bool?
 
-    public init(
-        key: TranscriptionJobKey,
-        kind: Kind,
-        message: String,
-        failedAt: Date = Date(),
-        attemptCount: Int = 1,
-        localeIdentifier: String? = nil,
-        wasManual: Bool? = nil
-    ) {
-        self.key = key
-        self.kind = kind
-        self.message = message
-        self.failedAt = failedAt
-        self.attemptCount = max(1, attemptCount)
-        self.localeIdentifier = localeIdentifier
-        self.wasManual = wasManual
-    }
 
     /// Waits before the second and third automatic attempt. After the third, only a manual retry runs it again.
     static let automaticRetryDelays: [TimeInterval] = [3_600, 6 * 3_600]
@@ -130,31 +89,16 @@ public struct TranscriptionFailureRecord: Codable, Sendable, Equatable, Hashable
 
 public struct TranscriptionQueueSnapshot: Codable, Sendable, Equatable {
     public var inFlightAttempt: TranscriptionAttempt?
-    public var failures: [TranscriptionFailureRecord]
-    public var crashCounts: [CrashCountEntry]
-    public var manualRetries: [PendingManualRetry]
+    public var failures: [TranscriptionFailureRecord] = []
+    public var crashCounts: [CrashCountEntry] = []
+    public var manualRetries: [PendingManualRetry] = []
 
     public struct CrashCountEntry: Codable, Sendable, Equatable {
         public let key: TranscriptionJobKey
         public let count: Int
 
-        public init(key: TranscriptionJobKey, count: Int) {
-            self.key = key
-            self.count = count
-        }
     }
 
-    public init(
-        inFlightAttempt: TranscriptionAttempt? = nil,
-        failures: [TranscriptionFailureRecord] = [],
-        crashCounts: [CrashCountEntry] = [],
-        manualRetries: [PendingManualRetry] = []
-    ) {
-        self.inFlightAttempt = inFlightAttempt
-        self.failures = failures
-        self.crashCounts = crashCounts
-        self.manualRetries = manualRetries
-    }
 }
 
 /// Persisted serial queue planner for Mac transcription.

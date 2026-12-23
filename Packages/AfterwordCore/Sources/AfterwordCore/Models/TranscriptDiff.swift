@@ -13,12 +13,6 @@ public struct TranscriptDiffSpan: Sendable, Equatable, Hashable, Identifiable {
     public let text: String
     public let wordCount: Int
 
-    public init(id: Int, kind: Kind, text: String, wordCount: Int) {
-        self.id = id
-        self.kind = kind
-        self.text = text
-        self.wordCount = wordCount
-    }
 }
 
 /// Summary and ordered inline spans comparing a base transcript against another engine's transcript.
@@ -28,12 +22,6 @@ public struct TranscriptDiffResult: Sendable, Equatable {
     public let removedWords: Int
     public let addedWords: Int
 
-    public init(spans: [TranscriptDiffSpan], unchangedWords: Int, removedWords: Int, addedWords: Int) {
-        self.spans = spans
-        self.unchangedWords = unchangedWords
-        self.removedWords = removedWords
-        self.addedWords = addedWords
-    }
 
     public var isIdentical: Bool {
         removedWords == 0 && addedWords == 0

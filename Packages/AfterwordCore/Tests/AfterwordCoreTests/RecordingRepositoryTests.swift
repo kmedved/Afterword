@@ -201,7 +201,6 @@ struct RecordingRepositoryTests {
         #expect(loaded?.hasLocalAudio == true)
         #expect(loaded?.transcriptsByEngine["apple-speech"] == validTx)
         #expect(loaded?.transcriptsByEngine["whisperkit"] == nil)
-        #expect(loaded?.malformedTranscriptFiles == ["corrupt.json", "whisperkit.json"])
     }
 
     @Test("saveTranscript throws recordingNotFound instead of recreating a missing recording directory")

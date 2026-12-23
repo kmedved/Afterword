@@ -61,3 +61,27 @@ public enum AfterwordJSONCoding {
         return String(base.dropLast()) + String(format: ".%03dZ", Int(fraction))
     }
 }
+
+/// A stored value that decodes as empty (`[]`, `[:]`, `false`, `0`) when an older build's file doesn't have it.
+@propertyWrapper
+public struct OrEmpty<Value: Codable & EmptyByDefault>: Codable {
+    public var wrappedValue: Value
+
+    public init(wrappedValue: Value = Value()) { self.wrappedValue = wrappedValue }
+    public init(from decoder: Decoder) throws { wrappedValue = try Value(from: decoder) }
+    public func encode(to encoder: Encoder) throws { try wrappedValue.encode(to: encoder) }
+}
+
+extension OrEmpty: Sendable where Value: Sendable {}
+
+public protocol EmptyByDefault { init() }
+extension Set: EmptyByDefault {}
+extension Dictionary: EmptyByDefault {}
+extension Bool: EmptyByDefault {}
+extension Int: EmptyByDefault {}
+
+extension KeyedDecodingContainer {
+    public func decode<Value>(_: OrEmpty<Value>.Type, forKey key: Key) throws -> OrEmpty<Value> {
+        try decodeIfPresent(OrEmpty<Value>.self, forKey: key) ?? OrEmpty()
+    }
+}

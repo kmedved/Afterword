@@ -25,14 +25,6 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Hashable, Identif
         self.speaker = speaker
     }
 
-    public var startSeconds: TimeInterval {
-        TimeInterval(startMs) / 1000.0
-    }
-
-    public var endSeconds: TimeInterval {
-        TimeInterval(endMs) / 1000.0
-    }
-
     public var formattedStartTimestamp: String {
         Self.formatTimestamp(milliseconds: startMs)
     }
@@ -52,21 +44,21 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Hashable, Identif
 public struct Transcript: Codable, Sendable, Equatable, Hashable {
     public static let currentSchemaVersion = 2
 
-    public let schemaVersion: Int
-    public let recordingId: UUID
-    public let engine: String
-    public let model: String?
-    public let localeIdentifier: String
-    public let completedAt: Date
-    public let segments: [TranscriptSegment]
+    public private(set) var schemaVersion: Int
+    public private(set) var recordingId: UUID
+    public private(set) var engine: String
+    public private(set) var model: String?
+    public private(set) var localeIdentifier: String
+    public private(set) var completedAt: Date
+    public private(set) var segments: [TranscriptSegment]
     /// Optional user-assigned custom display names keyed by raw speaker label (e.g., `"Speaker 1": "Alex"`).
-    public let speakerNames: [String: String]?
+    public private(set) var speakerNames: [String: String]?
     /// When each speaker's name was last set or reset, keyed by raw speaker label. A reset keeps its timestamp
     /// (with no name), so merging with an older copy can't bring the old name back.
-    public let speakerNamesModifiedAt: [String: Date]?
+    public private(set) var speakerNamesModifiedAt: [String: Date]?
     /// Set for transcripts imported from another app (MacWhisper, Just Press Record). Optional and ignored by
     /// older builds.
-    public let provenance: TranscriptProvenance?
+    public private(set) var provenance: TranscriptProvenance?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -87,15 +79,7 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         self.model = model
         self.localeIdentifier = localeIdentifier
         self.completedAt = completedAt
-        self.segments = segments.enumerated().map { offset, segment in
-            TranscriptSegment(
-                index: offset,
-                startMs: segment.startMs,
-                endMs: segment.endMs,
-                text: segment.text,
-                speaker: segment.speaker
-            )
-        }
+        self.segments = Self.numbered(segments)
         let cleaned = speakerNames?.reduce(into: [String: String]()) { acc, pair in
             let key = pair.key.trimmingCharacters(in: .whitespacesAndNewlines)
             let value = pair.value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -136,11 +120,6 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         return ordered
     }
 
-    public func speakerOrdinal(for rawSpeaker: String) -> Int {
-        let trimmed = rawSpeaker.trimmingCharacters(in: .whitespacesAndNewlines)
-        return orderedSpeakers.firstIndex(of: trimmed) ?? 0
-    }
-
     public func renamingSpeaker(_ rawSpeaker: String, to newName: String?, updatedAt: Date = Date()) -> Transcript {
         let key = rawSpeaker.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return self }
@@ -154,18 +133,7 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         let nextTimestamp = max(updatedAt, completedAt.addingTimeInterval(0.001))
         var times = speakerNamesModifiedAt ?? [:]
         times[key] = nextTimestamp
-        return Transcript(
-            schemaVersion: schemaVersion,
-            recordingId: recordingId,
-            engine: engine,
-            model: model,
-            localeIdentifier: localeIdentifier,
-            completedAt: nextTimestamp,
-            segments: segments,
-            speakerNames: updated.isEmpty ? nil : updated,
-            speakerNamesModifiedAt: times,
-            provenance: provenance
-        )
+        return withSpeakerNames(updated, times, completedAt: nextTimestamp)
     }
 
     /// Keeps only names (and their timestamps) for speakers that still appear, e.g. after re-diarization.
@@ -175,18 +143,7 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         guard names.count != (speakerNames?.count ?? 0) || times.count != (speakerNamesModifiedAt?.count ?? 0) else {
             return self
         }
-        return Transcript(
-            schemaVersion: schemaVersion,
-            recordingId: recordingId,
-            engine: engine,
-            model: model,
-            localeIdentifier: localeIdentifier,
-            completedAt: completedAt,
-            segments: segments,
-            speakerNames: names,
-            speakerNamesModifiedAt: times,
-            provenance: provenance
-        )
+        return withSpeakerNames(names, times, completedAt: completedAt)
     }
 
     /// True when both transcripts have the same segments (times, text, and raw speaker labels), so raw labels
@@ -225,34 +182,30 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             }
         }
         guard names != ownNames || times != ownTimes else { return self }
-        return Transcript(
-            schemaVersion: schemaVersion,
-            recordingId: recordingId,
-            engine: engine,
-            model: model,
-            localeIdentifier: localeIdentifier,
-            completedAt: completedAt,
-            segments: segments,
-            speakerNames: names,
-            speakerNamesModifiedAt: times,
-            provenance: provenance
-        )
+        return withSpeakerNames(names, times, completedAt: completedAt)
     }
 
     public func withSegments(_ newSegments: [TranscriptSegment], updatedAt: Date = Date()) -> Transcript {
-        let nextTimestamp = max(updatedAt, completedAt.addingTimeInterval(0.001))
-        return Transcript(
-            schemaVersion: schemaVersion,
-            recordingId: recordingId,
-            engine: engine,
-            model: model,
-            localeIdentifier: localeIdentifier,
-            completedAt: nextTimestamp,
-            segments: newSegments,
-            speakerNames: speakerNames,
-            speakerNamesModifiedAt: speakerNamesModifiedAt,
-            provenance: provenance
-        )
+        var copy = self
+        copy.segments = Self.numbered(newSegments)
+        copy.completedAt = max(updatedAt, completedAt.addingTimeInterval(0.001))
+        return copy
+    }
+
+    private func withSpeakerNames(_ names: [String: String], _ times: [String: Date], completedAt: Date) -> Transcript {
+        var copy = self
+        copy.speakerNames = names.isEmpty ? nil : names
+        copy.speakerNamesModifiedAt = times.isEmpty ? nil : times
+        copy.completedAt = completedAt
+        return copy
+    }
+
+    private static func numbered(_ segments: [TranscriptSegment]) -> [TranscriptSegment] {
+        segments.enumerated().map { index, segment in
+            TranscriptSegment(
+                index: index, startMs: segment.startMs, endMs: segment.endMs, text: segment.text, speaker: segment.speaker
+            )
+        }
     }
 
     /// True for transcripts imported from another app (`imported.*` engine IDs).

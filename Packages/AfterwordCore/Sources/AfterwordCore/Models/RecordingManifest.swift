@@ -11,35 +11,35 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
     /// and older builds' synthesized decoders ignore unknown keys, so v1/v2 readers still decode v3 manifests.
     public static let currentSchemaVersion = 3
 
-    public let schemaVersion: Int
-    public let id: UUID
-    public let createdAt: Date
-    public let sourceDevice: SourceDevice
-    public let audioFilename: String
-    public let durationMs: Int
-    public let audioByteCount: Int64
-    public let audioSHA256: String
-    public let localeIdentifier: String?
-    public let endReason: RecordingEndReason
-    public let continuationOf: UUID?
-    public let title: String?
-    public let titleModifiedAt: Date?
-    public let trashedAt: Date?
-    public let trashedModifiedAt: Date?
-    public let deletedAt: Date?
+    public private(set) var schemaVersion: Int
+    public private(set) var id: UUID
+    public private(set) var createdAt: Date
+    public private(set) var sourceDevice: SourceDevice
+    public private(set) var audioFilename: String
+    public private(set) var durationMs: Int
+    public private(set) var audioByteCount: Int64
+    public private(set) var audioSHA256: String
+    public private(set) var localeIdentifier: String?
+    public private(set) var endReason: RecordingEndReason
+    public private(set) var continuationOf: UUID?
+    public private(set) var title: String?
+    public private(set) var titleModifiedAt: Date?
+    public private(set) var trashedAt: Date?
+    public private(set) var trashedModifiedAt: Date?
+    public private(set) var deletedAt: Date?
     /// v3: where the audio came from (nil for Afterword's own captures).
-    public let origin: RecordingOrigin?
+    public private(set) var origin: RecordingOrigin?
     /// v3: evidence for the original capture time (for imports, `createdAt` equals `recordedAt.date`).
-    public let recordedAt: RecordedAtEvidence?
+    public private(set) var recordedAt: RecordedAtEvidence?
     /// v3: user tags (last-writer-wins on `tagsModifiedAt` as one set).
-    public let tags: [String]?
-    public let tagsModifiedAt: Date?
+    public private(set) var tags: [String]?
+    public private(set) var tagsModifiedAt: Date?
     /// v3: "Use for testing" mark (last-writer-wins on `testingModifiedAt`). Imports start unmarked.
-    public let testing: Bool?
-    public let testingModifiedAt: Date?
+    public private(set) var testing: Bool?
+    public private(set) var testingModifiedAt: Date?
     /// v3: shared by simultaneous captures of the same event on different devices (e.g. Watch + iPhone), which
     /// are kept as separate recordings and shown as one paired row.
-    public let captureGroupID: UUID?
+    public private(set) var captureGroupID: UUID?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -84,8 +84,7 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
         self.deletedAt = deletedAt
         self.origin = origin
         self.recordedAt = recordedAt
-        let normalizedTags = RecordingTags.normalized(tags ?? [])
-        self.tags = normalizedTags.isEmpty ? nil : normalizedTags
+        setTags(tags)
         self.tagsModifiedAt = tagsModifiedAt
         self.testing = testing
         self.testingModifiedAt = testingModifiedAt
@@ -116,13 +115,6 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
         TimeInterval(durationMs) / 1000.0
     }
 
-    public var preferredLocale: Locale? {
-        guard let localeIdentifier, !localeIdentifier.isEmpty else {
-            return nil
-        }
-        return Locale(identifier: localeIdentifier)
-    }
-
     public var isTrashed: Bool {
         trashedAt != nil && deletedAt == nil
     }
@@ -148,26 +140,47 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
             || AudioCaptureConfiguration.archivalImportExtensions.contains(ext)
     }
 
-    /// `modifiedAt` always advances past the previous trash/restore edit (by at least 1 ms), so a later edit
+    /// `modifiedAt` always advances past the previous edit of the same field (by at least 1 ms), so a later edit
     /// never loses a last-writer-wins merge because of clock skew or same-millisecond edits.
     public func withTrashedAt(_ date: Date?, modifiedAt: Date? = nil) -> RecordingManifest {
-        updating(
-            title: title,
-            titleModifiedAt: titleModifiedAt,
-            trashedAt: date,
-            trashedModifiedAt: modifiedAt.map {
-                Self.monotonic($0, after: trashedModifiedAt ?? trashedAt)
-            }
-        )
+        var copy = self
+        copy.trashedAt = date
+        copy.trashedModifiedAt = modifiedAt.map { Self.monotonic($0, after: trashedModifiedAt ?? trashedAt) }
+        return copy
     }
 
     public func withTitle(_ title: String?, modifiedAt: Date? = nil) -> RecordingManifest {
-        updating(
-            title: title,
-            titleModifiedAt: modifiedAt.map { Self.monotonic($0, after: titleModifiedAt) },
-            trashedAt: trashedAt,
-            trashedModifiedAt: trashedModifiedAt
-        )
+        var copy = self
+        copy.title = title
+        copy.titleModifiedAt = modifiedAt.map { Self.monotonic($0, after: titleModifiedAt) }
+        return copy
+    }
+
+    public func withTags(_ newTags: [String], modifiedAt: Date) -> RecordingManifest {
+        var copy = self
+        copy.setTags(newTags)
+        copy.tagsModifiedAt = Self.monotonic(modifiedAt, after: tagsModifiedAt)
+        return copy
+    }
+
+    public func withTesting(_ marked: Bool, modifiedAt: Date) -> RecordingManifest {
+        var copy = self
+        copy.testing = marked
+        copy.testingModifiedAt = Self.monotonic(modifiedAt, after: testingModifiedAt)
+        return copy
+    }
+
+    /// Adds sources and alternative titles donated by duplicate copies (grow-only; no timestamps needed).
+    public func withOriginDonations(alsoIn: [RecordingOriginApp], alternateTitles: [AttributedTitle]) -> RecordingManifest {
+        var copy = self
+        copy.origin = (origin ?? RecordingOrigin(app: .afterword, captureDevice: CaptureDevice(sourceDevice)))
+            .adding(alsoIn: alsoIn, alternateTitles: alternateTitles)
+        return copy
+    }
+
+    private mutating func setTags(_ newTags: [String]?) {
+        let normalized = RecordingTags.normalized(newTags ?? [])
+        tags = normalized.isEmpty ? nil : normalized
     }
 
     static func millisecondRounded(_ date: Date) -> Date {
@@ -180,193 +193,78 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
         return max(rounded, millisecondRounded(previous.addingTimeInterval(0.001)))
     }
 
-    /// Deterministic, order-independent choice between two values: a present value beats a missing one, and
-    /// between two present values the greater one wins.
-    private static func valueTieBreak(_ lhs: String?, _ rhs: String?) -> String? {
-        switch (lhs, rhs) {
-        case let (l?, r?): return max(l, r)
-        case let (l?, nil): return l
-        case let (nil, r?): return r
-        case (nil, nil): return nil
+    /// Last writer wins at millisecond precision; `tie` decides equal (or missing) times without looking at which
+    /// side is which, so merge(a, b) == merge(b, a) and both devices converge without ping-pong.
+    private static func newer<Value>(
+        _ local: (value: Value, at: Date?), _ server: (value: Value, at: Date?), tie: (Value, Value) -> Value
+    ) -> (value: Value, at: Date?) {
+        let localTime = local.at.map(millisecondRounded), serverTime = server.at.map(millisecondRounded)
+        guard localTime == serverTime else {
+            return (localTime ?? .distantPast) > (serverTime ?? .distantPast) ? local : server
         }
+        return (tie(local.value, server.value), earlier(local.at, server.at))
     }
 
-    public func withTags(_ newTags: [String], modifiedAt: Date) -> RecordingManifest {
-        updating(
-            title: title,
-            titleModifiedAt: titleModifiedAt,
-            trashedAt: trashedAt,
-            trashedModifiedAt: trashedModifiedAt,
-            tags: newTags,
-            tagsModifiedAt: Self.monotonic(modifiedAt, after: tagsModifiedAt)
-        )
-    }
-
-    public func withTesting(_ marked: Bool, modifiedAt: Date) -> RecordingManifest {
-        updating(
-            title: title,
-            titleModifiedAt: titleModifiedAt,
-            trashedAt: trashedAt,
-            trashedModifiedAt: trashedModifiedAt,
-            testing: marked,
-            testingModifiedAt: Self.monotonic(modifiedAt, after: testingModifiedAt)
-        )
-    }
-
-    /// Adds sources and alternative titles donated by duplicate copies (grow-only; no timestamps needed).
-    public func withOriginDonations(alsoIn: [RecordingOriginApp], alternateTitles: [AttributedTitle]) -> RecordingManifest {
-        let base = origin ?? RecordingOrigin(app: .afterword, captureDevice: CaptureDevice(sourceDevice))
-        return updating(
-            title: title,
-            titleModifiedAt: titleModifiedAt,
-            trashedAt: trashedAt,
-            trashedModifiedAt: trashedModifiedAt,
-            origin: .some(base.adding(alsoIn: alsoIn, alternateTitles: alternateTitles))
-        )
-    }
-
-    private func updating(
-        title: String?,
-        titleModifiedAt: Date?,
-        trashedAt: Date?,
-        trashedModifiedAt: Date?,
-        tags newTags: [String]?? = nil,
-        tagsModifiedAt newTagsModifiedAt: Date?? = nil,
-        testing newTesting: Bool?? = nil,
-        testingModifiedAt newTestingModifiedAt: Date?? = nil,
-        origin newOrigin: RecordingOrigin?? = nil
-    ) -> RecordingManifest {
-        RecordingManifest(
-            schemaVersion: schemaVersion,
-            id: id,
-            createdAt: createdAt,
-            sourceDevice: sourceDevice,
-            audioFilename: audioFilename,
-            durationMs: durationMs,
-            audioByteCount: audioByteCount,
-            audioSHA256: audioSHA256,
-            localeIdentifier: localeIdentifier,
-            endReason: endReason,
-            continuationOf: continuationOf,
-            title: title,
-            titleModifiedAt: titleModifiedAt,
-            trashedAt: trashedAt,
-            trashedModifiedAt: trashedModifiedAt,
-            deletedAt: deletedAt,
-            origin: newOrigin ?? origin,
-            recordedAt: recordedAt,
-            tags: newTags ?? tags,
-            tagsModifiedAt: newTagsModifiedAt ?? tagsModifiedAt,
-            testing: newTesting ?? testing,
-            testingModifiedAt: newTestingModifiedAt ?? testingModifiedAt,
-            captureGroupID: captureGroupID
-        )
+    private static func earlier(_ a: Date?, _ b: Date?) -> Date? {
+        [a, b].compactMap { $0 }.min()
     }
 
     /// Field-by-field merge for CloudKit conflict resolution:
     /// - `deletedAt` is sticky (once tombstoned, never resurrects)
-    /// - `title` and `trashedAt` resolve last-writer-wins via `*ModifiedAt`
-    /// - v3: `tags` (one set) and `testing` resolve last-writer-wins via their `*ModifiedAt`; `origin` identity is
-    ///   write-once and its `alsoIn` / `alternateTitles` lists are unioned; `recordedAt` and `captureGroupID`
-    ///   are write-once (server first)
+    /// - `title`, `trashedAt`, `tags` (one set) and `testing` resolve last-writer-wins via their `*ModifiedAt`
+    /// - v3: `origin` identity is write-once and its `alsoIn` / `alternateTitles` lists are unioned;
+    ///   `recordedAt` and `captureGroupID` are write-once (server first)
     public static func merge(local: RecordingManifest, server: RecordingManifest) -> RecordingManifest {
         if let serverDeleted = server.deletedAt {
-            let earliest = local.deletedAt.map { min($0, serverDeleted) } ?? serverDeleted
-            return server.strippedTombstone(deletedAt: earliest)
+            return server.strippedTombstone(deletedAt: min(local.deletedAt ?? serverDeleted, serverDeleted))
         }
         if let localDeleted = local.deletedAt {
             return local.strippedTombstone(deletedAt: localDeleted)
         }
+        var merged = server
+        merged.schemaVersion = max(local.schemaVersion, server.schemaVersion)
+        if merged.audioFilename.isEmpty { merged.audioFilename = local.audioFilename }
+        if merged.durationMs == 0 { merged.durationMs = local.durationMs }
+        if merged.audioByteCount == 0 { merged.audioByteCount = local.audioByteCount }
+        if merged.audioSHA256.isEmpty { merged.audioSHA256 = local.audioSHA256 }
+        merged.localeIdentifier = server.localeIdentifier ?? local.localeIdentifier
+        merged.continuationOf = server.continuationOf ?? local.continuationOf
+        merged.recordedAt = server.recordedAt ?? local.recordedAt
+        merged.captureGroupID = server.captureGroupID ?? local.captureGroupID
+        merged.origin = RecordingOrigin.merge(server.origin, local.origin)
 
-        // Title: last-writer-wins on `titleModifiedAt`. Ties (equal times, or no times at all on either side)
-        // resolve by value, so merge(a, b) == merge(b, a) and both devices converge without ping-pong.
-        let chosenTitle: String?
-        let chosenTitleModifiedAt: Date?
-        let localTitleTime = local.titleModifiedAt.map(millisecondRounded)
-        let serverTitleTime = server.titleModifiedAt.map(millisecondRounded)
-        if localTitleTime != serverTitleTime {
-            let localWins = (localTitleTime ?? .distantPast) > (serverTitleTime ?? .distantPast)
-            chosenTitle = localWins ? local.title : server.title
-            chosenTitleModifiedAt = localWins ? local.titleModifiedAt : server.titleModifiedAt
-        } else {
-            chosenTitle = valueTieBreak(local.title, server.title)
-            chosenTitleModifiedAt = [local.titleModifiedAt, server.titleModifiedAt].compactMap { $0 }.min()
-        }
-
-        // Trash: last-writer-wins on the trash/restore edit time. On a tie the trashed state wins (restoring
-        // again is one tap; a lost trash would resurface a recording), with the earliest `trashedAt`.
-        let localTrashStamp = local.trashedModifiedAt ?? local.trashedAt
-        let serverTrashStamp = server.trashedModifiedAt ?? server.trashedAt
-        let localTrashTime = localTrashStamp.map(millisecondRounded)
-        let serverTrashTime = serverTrashStamp.map(millisecondRounded)
-        let chosenTrashedAt: Date?
-        let chosenTrashedModifiedAt: Date?
-        if localTrashTime != serverTrashTime {
-            let localWins = (localTrashTime ?? .distantPast) > (serverTrashTime ?? .distantPast)
-            let winner = localWins ? local : server
-            chosenTrashedAt = winner.trashedAt
-            chosenTrashedModifiedAt = winner.trashedModifiedAt ?? winner.trashedAt
-        } else {
-            chosenTrashedAt = [local.trashedAt, server.trashedAt].compactMap { $0 }.min()
-            chosenTrashedModifiedAt = [localTrashStamp, serverTrashStamp].compactMap { $0 }.min()
-        }
-
-        // Tags: last-writer-wins on `tagsModifiedAt` as one set; a tie (or no times) unions both sides so
-        // merge(a, b) == merge(b, a).
-        let chosenTags: [String]?
-        let chosenTagsModifiedAt: Date?
-        let localTagsTime = local.tagsModifiedAt.map(millisecondRounded)
-        let serverTagsTime = server.tagsModifiedAt.map(millisecondRounded)
-        if localTagsTime != serverTagsTime {
-            let localWins = (localTagsTime ?? .distantPast) > (serverTagsTime ?? .distantPast)
-            chosenTags = localWins ? local.tags : server.tags
-            chosenTagsModifiedAt = localWins ? local.tagsModifiedAt : server.tagsModifiedAt
-        } else {
-            chosenTags = (local.tags ?? []) + (server.tags ?? [])
-            chosenTagsModifiedAt = [local.tagsModifiedAt, server.tagsModifiedAt].compactMap { $0 }.min()
-        }
-
-        // Testing mark: last-writer-wins on `testingModifiedAt`; a tie resolves to unmarked (privacy-safe: a
-        // recording is only ever excerpted for tests when someone deliberately marked it).
-        let chosenTesting: Bool?
-        let chosenTestingModifiedAt: Date?
-        let localTestingTime = local.testingModifiedAt.map(millisecondRounded)
-        let serverTestingTime = server.testingModifiedAt.map(millisecondRounded)
-        if localTestingTime != serverTestingTime {
-            let localWins = (localTestingTime ?? .distantPast) > (serverTestingTime ?? .distantPast)
-            chosenTesting = localWins ? local.testing : server.testing
-            chosenTestingModifiedAt = localWins ? local.testingModifiedAt : server.testingModifiedAt
-        } else {
-            let both = [local.testing, server.testing].compactMap { $0 }
-            chosenTesting = both.isEmpty ? nil : both.allSatisfy { $0 }
-            chosenTestingModifiedAt = [local.testingModifiedAt, server.testingModifiedAt].compactMap { $0 }.min()
-        }
-
-        return RecordingManifest(
-            schemaVersion: max(local.schemaVersion, server.schemaVersion),
-            id: server.id,
-            createdAt: server.createdAt,
-            sourceDevice: server.sourceDevice,
-            audioFilename: server.audioFilename.isEmpty ? local.audioFilename : server.audioFilename,
-            durationMs: server.durationMs > 0 ? server.durationMs : local.durationMs,
-            audioByteCount: server.audioByteCount > 0 ? server.audioByteCount : local.audioByteCount,
-            audioSHA256: server.audioSHA256.isEmpty ? local.audioSHA256 : server.audioSHA256,
-            localeIdentifier: server.localeIdentifier ?? local.localeIdentifier,
-            endReason: server.endReason,
-            continuationOf: server.continuationOf ?? local.continuationOf,
-            title: chosenTitle,
-            titleModifiedAt: chosenTitleModifiedAt,
-            trashedAt: chosenTrashedAt,
-            trashedModifiedAt: chosenTrashedModifiedAt,
-            deletedAt: nil,
-            origin: RecordingOrigin.merge(server.origin, local.origin),
-            recordedAt: server.recordedAt ?? local.recordedAt,
-            tags: chosenTags,
-            tagsModifiedAt: chosenTagsModifiedAt,
-            testing: chosenTesting,
-            testingModifiedAt: chosenTestingModifiedAt,
-            captureGroupID: server.captureGroupID ?? local.captureGroupID
+        // A present title beats a missing one, then the greater one wins.
+        (merged.title, merged.titleModifiedAt) = newer(
+            (local.title, local.titleModifiedAt), (server.title, server.titleModifiedAt)
+        ) { [$0, $1].compactMap { $0 }.max() }
+        // On a tie the trashed state wins (restoring again is one tap; a lost trash would resurface a recording).
+        (merged.trashedAt, merged.trashedModifiedAt) = newer(
+            (local.trashedAt, local.trashedModifiedAt ?? local.trashedAt),
+            (server.trashedAt, server.trashedModifiedAt ?? server.trashedAt), tie: earlier
         )
+        let tags = newer((local.tags, local.tagsModifiedAt), (server.tags, server.tagsModifiedAt)) { ($0 ?? []) + ($1 ?? []) }
+        merged.setTags(tags.value)
+        merged.tagsModifiedAt = tags.at
+        // A tie resolves to unmarked (privacy-safe: a recording is only ever excerpted for tests when someone
+        // deliberately marked it).
+        (merged.testing, merged.testingModifiedAt) = newer(
+            (local.testing, local.testingModifiedAt), (server.testing, server.testingModifiedAt)
+        ) { a, b in a.map { $0 && b ?? true } ?? b }
+        return merged
+    }
+
+    /// Equal at the millisecond precision CloudKit and the JSON files keep, whichever schema version wrote each.
+    public func isSameContent(as other: RecordingManifest) -> Bool {
+        func comparable(_ manifest: RecordingManifest) -> RecordingManifest {
+            var copy = manifest
+            copy.schemaVersion = 0
+            copy.createdAt = Self.millisecondRounded(copy.createdAt)
+            for key in [\Self.titleModifiedAt, \.trashedAt, \.trashedModifiedAt, \.deletedAt, \.tagsModifiedAt, \.testingModifiedAt] {
+                copy[keyPath: key] = copy[keyPath: key].map(Self.millisecondRounded)
+            }
+            return copy
+        }
+        return comparable(self) == comparable(other)
     }
 
     /// Returns a stripped permanent tombstone manifest preserving only identity and deletion time.

@@ -59,8 +59,6 @@ struct SpeakerTranscriptTests {
         let named = original.renamingSpeaker("Speaker 2", to: "Morgan", updatedAt: original.completedAt)
         #expect(original.orderedSpeakers == ["Speaker 2", "Speaker 1"])
         #expect(named.orderedSpeakers == original.orderedSpeakers)
-        #expect(named.speakerOrdinal(for: "Speaker 2") == 0)
-        #expect(named.speakerOrdinal(for: " Speaker 1 ") == 1)
         #expect(named.matches(searchQuery: " morgan "))
         #expect(named.matches(searchQuery: "SPEAKER 2"))
         #expect(!named.matches(searchQuery: "Casey"))

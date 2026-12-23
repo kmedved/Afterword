@@ -45,7 +45,6 @@ struct ModelCodingTests {
         #expect(decoded == manifest)
         #expect(decoded.hasSafeAudioFilename)
         #expect(decoded.isLive)
-        #expect(decoded.preferredLocale?.identifier == "en_US")
 
         let tombstone = decoded.strippedTombstone(deletedAt: createdAt.addingTimeInterval(3_600))
         #expect(tombstone.isTombstoned)

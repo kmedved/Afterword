@@ -1235,7 +1235,7 @@ final class AfterwordStore: ObservableObject {
 
     @discardableResult
     func syncNow() async -> Bool {
-        let succeeded = await cloudSync?.syncNow(sendOnly: false) ?? false
+        let succeeded = await cloudSync?.syncNow() ?? false
         await refreshLibrary()
         return succeeded
     }

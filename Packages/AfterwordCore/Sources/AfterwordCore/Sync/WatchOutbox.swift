@@ -20,25 +20,6 @@ public struct WatchOutboxItem: Codable, Sendable, Equatable, Identifiable {
 
     public var id: UUID { manifest.id }
 
-    public init(
-        manifest: RecordingManifest,
-        localAudioFilename: String,
-        deliveryState: DeliveryState = .savedOnWatch,
-        enqueuedAt: Date = Date(),
-        lastTransferAttemptAt: Date? = nil,
-        deliveredAt: Date? = nil,
-        confirmedAt: Date? = nil,
-        reclaimedAt: Date? = nil
-    ) {
-        self.manifest = manifest
-        self.localAudioFilename = localAudioFilename
-        self.deliveryState = deliveryState
-        self.enqueuedAt = enqueuedAt
-        self.lastTransferAttemptAt = lastTransferAttemptAt
-        self.deliveredAt = deliveredAt
-        self.confirmedAt = confirmedAt
-        self.reclaimedAt = reclaimedAt
-    }
 
     public var isConfirmed: Bool {
         deliveryState == .confirmedByPhone || deliveryState == .reclaimed
