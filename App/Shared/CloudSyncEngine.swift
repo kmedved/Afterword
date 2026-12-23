@@ -518,11 +518,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// Call when this device made or changed the transcript for `(recordingID, engineID)`. Only records that it
     /// has to be uploaded; the next `syncNow` does it, so no caller waits for iCloud.
     func recordTranscriptCreated(recordingID: UUID, engineID: String) {
-        let safeEngine = RecordingStoreLayout.sanitizeEngineKey(engineID)
-        let key = "\(recordingID.uuidString.lowercased())|\(safeEngine)"
-        markTranscriptDirty(key)
-        let recordName = CloudKitSchema.RecordKind.transcript(recordingID: recordingID, engineKey: safeEngine).recordID.recordName
-        state.knownTranscriptNames[recordingID, default: []].insert(recordName)
+        markTranscriptDirty(recordingID, engineID)
         persistState()
         if let engine { enqueuePendingChanges(on: engine) }
     }
@@ -900,11 +896,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
             // Both Mac and iPhone transcribe (and rename speakers) locally, so either may hold an unsent transcript.
             for transcript in rec.transcriptsByEngine.values {
-                let safeEngine = RecordingStoreLayout.sanitizeEngineKey(transcript.engine)
-                let txID = CloudKitSchema.RecordKind.transcript(recordingID: rec.id, engineKey: safeEngine).recordID
+                let txID = CloudKitSchema.RecordKind.transcript(recordingID: rec.id, engineKey: transcript.engine).recordID
                 if !hasCachedServerRecord(txID) {
-                    markTranscriptDirty("\(rec.id.uuidString.lowercased())|\(safeEngine)")
-                    state.knownTranscriptNames[rec.id, default: []].insert(txID.recordName)
+                    markTranscriptDirty(rec.id, transcript.engine)
                     didMutate = true
                 }
             }
@@ -1020,14 +1014,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// For dirty transcripts whose server record we know only by cached system fields (e.g. after an app
     /// upgrade), fetch the server's `model` so the quality guard can run before anything is uploaded.
     private func resolveUnknownServerTranscriptModels() async {
-        var unknown: [CKRecord.ID] = []
-        for compoundKey in state.dirtyTranscriptKeys {
-            let parts = compoundKey.split(separator: "|", maxSplits: 1)
-            guard parts.count == 2, let uuid = UUID(uuidString: String(parts[0])) else { continue }
-            let recordID = CloudKitSchema.RecordKind.transcript(recordingID: uuid, engineKey: String(parts[1])).recordID
-            if state.serverTranscriptModels[recordID.recordName] == nil, hasCachedServerRecord(recordID) {
-                unknown.append(recordID)
-            }
+        let unknown = state.dirtyTranscriptKeys.compactMap(Self.transcript(fromKey:)).map(\.recordID).filter {
+            state.serverTranscriptModels[$0.recordName] == nil && hasCachedServerRecord($0)
         }
         guard !unknown.isEmpty else { return }
         do {
@@ -1113,13 +1101,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             }
 
             // 3. Pending per-engine Transcript uploads — ONLY once parent Recording is confirmed and settled on server
-            for compoundKey in state.dirtyTranscriptKeys {
-                let parts = compoundKey.split(separator: "|", maxSplits: 1)
-                guard parts.count == 2, let uuid = UUID(uuidString: String(parts[0])) else { continue }
-                let engineKey = String(parts[1])
-                let parentID = CloudKitSchema.RecordKind.recording(uuid).recordID
-                if !state.dirtyRecordings.contains(uuid), hasCachedServerRecord(parentID) {
-                    desired.append(.saveRecord(CloudKitSchema.RecordKind.transcript(recordingID: uuid, engineKey: engineKey).recordID))
+            for transcript in state.dirtyTranscriptKeys.compactMap(Self.transcript(fromKey:)) {
+                let parentID = CloudKitSchema.RecordKind.recording(transcript.recordingID).recordID
+                if !state.dirtyRecordings.contains(transcript.recordingID), hasCachedServerRecord(parentID) {
+                    desired.append(.saveRecord(transcript.recordID))
                 }
             }
 
@@ -1132,11 +1117,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         }
 
         // 4. Stray deletes (self-cleaning tombstoned audio/transcripts + purge step 2 deletes)
-        for entry in state.pendingStrayDeletes {
-            let parts = entry.split(separator: "|", maxSplits: 1)
-            guard parts.count == 2 else { continue }
-            let zoneID = CKRecordZone.ID(zoneName: String(parts[0]))
-            let recordID = CKRecord.ID(recordName: String(parts[1]), zoneID: zoneID)
+        for recordID in state.pendingStrayDeletes.compactMap(Self.recordID(fromToken:)) {
             if let kind = CloudKitSchema.RecordKind(recordID: recordID),
                let recordingID = kind.recordingID,
                !state.confirmedServerTombstones.contains(recordingID) {
@@ -1319,7 +1300,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         audioCountInBatch += 1
 
                     case .transcript(let id, let engineKey):
-                        let compound = "\(id.uuidString.lowercased())|\(engineKey)"
+                        let compound = Self.transcriptKey(id, engineKey)
                         guard !local.manifest.isTombstoned, !state.pendingPurges.contains(id),
                               let transcript = local.transcriptsByEngine.values.first(where: {
                                   RecordingStoreLayout.sanitizeEngineKey($0.engine) == engineKey
@@ -1336,7 +1317,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                             continue
                         }
                         if let serverModel = state.serverTranscriptModels[recordID.recordName],
-                           Self.isLowerQuality(localModel: transcript.model, than: serverModel, engine: transcript.engine) {
+                           TranscriptModelQuality.isLower(transcript.model, than: serverModel, engine: engineKey) {
                             // Never replace a higher-quality transcript (e.g. the Mac's Large v3 Turbo) with a
                             // lower-quality one (e.g. iPhone Compact). The local copy stays on this device.
                             state.dirtyTranscriptKeys.remove(compound)
@@ -1443,7 +1424,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     if let removedID = try await acceptFetchedRecord(modification.record, syncEngine: syncEngine) {
                         removedIDs.insert(removedID)
                     }
-                    state.pendingRefetches.removeValue(forKey: Self.refetchToken(recordID))
+                    state.pendingRefetches.removeValue(forKey: Self.token(recordID))
                     changed = true
                 } catch {
                     handleAcceptFailure(error, recordID: recordID)
@@ -1611,7 +1592,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 log.info("CloudKit confirmed AudioFile \(id)")
 
             case .transcript(let id, let engineKey):
-                let compound = "\(id.uuidString.lowercased())|\(engineKey)"
+                let compound = Self.transcriptKey(id, engineKey)
                 if sentTranscriptGeneration[compound] == nil
                     || sentTranscriptGeneration[compound] == transcriptEditGeneration[compound, default: 0] {
                     state.dirtyTranscriptKeys.remove(compound)
@@ -1632,8 +1613,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
         for deletedID in result.deletedRecordIDs {
             removeCachedServerRecord(deletedID)
-            let token = "\(deletedID.zoneID.zoneName)|\(deletedID.recordName)"
-            state.pendingStrayDeletes.remove(token)
+            state.pendingStrayDeletes.remove(Self.token(deletedID))
             state.serverTranscriptModels.removeValue(forKey: deletedID.recordName)
             if case .transcript(let id, _) = CloudKitSchema.RecordKind(recordID: deletedID) {
                 state.knownTranscriptNames[id]?.remove(deletedID.recordName)
@@ -1652,8 +1632,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         for (recordID, error) in result.failedRecordDeletes {
             if error.code == .unknownItem || error.code == .zoneNotFound {
                 // Already deleted on server (or its whole zone is gone) — treat as complete.
-                let token = "\(recordID.zoneID.zoneName)|\(recordID.recordName)"
-                state.pendingStrayDeletes.remove(token)
+                state.pendingStrayDeletes.remove(Self.token(recordID))
                 removeCachedServerRecord(recordID)
             } else {
                 log.warning("CloudKit delete failed for \(recordID.recordName): \(error.code)")
@@ -1744,7 +1723,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         markRecordingDirty(id)
                     }
                 } else {
-                    if Self.equivalentManifests(merged, serverManifest) {
+                    if merged.isSameContent(as: serverManifest) {
                         state.dirtyRecordings.remove(id)
                     } else {
                         markRecordingDirty(id)
@@ -1763,20 +1742,18 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 let localCompleted = failure.record["completedAt"] as? Date ?? .distantPast
                 let serverModel = serverRecord["model"] as? String
                 let localModel = failure.record["model"] as? String
-                let engine = failure.record["engine"] as? String ?? engineKey
-                let compound = "\(id.uuidString.lowercased())|\(engineKey)"
                 if let serverModel {
                     state.serverTranscriptModels[recordID.recordName] = serverModel
                 }
-                if Self.transcriptWins(
+                if TranscriptModelQuality.prefersLocal(
                     localModel: localModel, localCompletedAt: localCompleted,
-                    over: serverModel, remoteCompletedAt: serverCompleted,
-                    engine: engine
+                    remoteModel: serverModel, remoteCompletedAt: serverCompleted,
+                    engine: engineKey
                 ) {
                     // Re-enqueue on top of the updated server change tag.
-                    markTranscriptDirty(compound)
+                    markTranscriptDirty(id, engineKey)
                 } else {
-                    state.dirtyTranscriptKeys.remove(compound)
+                    state.dirtyTranscriptKeys.remove(Self.transcriptKey(id, engineKey))
                     cleanupTranscriptStagingFile(recordingID: id, engineKey: engineKey)
                 }
 
@@ -1869,7 +1846,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     enqueueStrayDeletes(forTombstoned: id)
                 }
             } else {
-                if !Self.equivalentManifests(merged, serverManifest) {
+                if !merged.isSameContent(as: serverManifest) {
                     markRecordingDirty(id)
                 }
                 if state.autoExpiryPurges.contains(id), !isAutoExpiryStillValid(id, for: merged) {
@@ -1989,13 +1966,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             for file in files {
                 do {
                     let incoming = try CloudKitSchema.decodeTranscript(from: file, expectedRecordingID: recordingID)
-                    let safeEngine = RecordingStoreLayout.sanitizeEngineKey(incoming.engine)
-                    let compound = "\(recordingID.uuidString.lowercased())|\(safeEngine)"
                     // Quality comparison, per-speaker name merge, and write happen in one repository actor turn,
                     // so a local re-transcription or speaker reset saved concurrently can't be clobbered.
                     let (storedTranscript, needsUpload) = try await repository.mergeRemoteTranscript(incoming)
                     if needsUpload {
-                        markTranscriptDirty(compound)
+                        markTranscriptDirty(recordingID, incoming.engine)
                     }
                     try? fm.removeItem(at: file)
                     log.info("Applied CloudKit Transcript \(recordingID) (\(storedTranscript.engine))\(needsUpload ? "; local copy kept and queued for upload" : "")")
@@ -2011,17 +1986,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     private func enqueuePurgeStepTwoAndPurgeLocally(recordingID: UUID) async {
         // Step 2: Delete AudioFile and all known Transcript records on server
-        enqueueStrayDelete(CloudKitSchema.RecordKind.audio(recordingID).recordID)
-        if let txNames = state.knownTranscriptNames[recordingID] {
-            for name in txNames {
-                enqueueStrayDelete(CKRecord.ID(recordName: name, zoneID: CloudKitSchema.libraryZoneID))
-            }
-        }
+        enqueueStrayDeletes(forTombstoned: recordingID)
         // Also check local transcript keys in case any weren't tracked yet
         if let local = try? await repository.loadRecording(id: recordingID) {
             for engineKey in local.transcriptsByEngine.keys {
-                let id = CloudKitSchema.RecordKind.transcript(recordingID: recordingID, engineKey: engineKey).recordID
-                enqueueStrayDelete(id)
+                enqueueStrayDelete(CloudKitSchema.RecordKind.transcript(recordingID: recordingID, engineKey: engineKey).recordID)
             }
         }
 
@@ -2048,8 +2017,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     }
 
     private func enqueueStrayDelete(_ recordID: CKRecord.ID) {
-        let token = "\(recordID.zoneID.zoneName)|\(recordID.recordName)"
-        state.pendingStrayDeletes.insert(token)
+        state.pendingStrayDeletes.insert(Self.token(recordID))
     }
 
     private func enqueueStrayDeletes(forTombstoned recordingID: UUID) {
@@ -2066,9 +2034,33 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         recordingEditGeneration[id, default: 0] += 1
     }
 
-    private func markTranscriptDirty(_ compound: String) {
-        state.dirtyTranscriptKeys.insert(compound)
-        transcriptEditGeneration[compound, default: 0] += 1
+    private func markTranscriptDirty(_ recordingID: UUID, _ engine: String) {
+        let key = Self.transcriptKey(recordingID, engine)
+        state.dirtyTranscriptKeys.insert(key)
+        transcriptEditGeneration[key, default: 0] += 1
+        let name = CloudKitSchema.RecordKind.transcript(recordingID: recordingID, engineKey: engine).recordID.recordName
+        state.knownTranscriptNames[recordingID, default: []].insert(name)
+    }
+
+    /// How the saved state names a transcript: "<recording>|<engine>".
+    private static func transcriptKey(_ recordingID: UUID, _ engine: String) -> String {
+        "\(recordingID.uuidString.lowercased())|\(RecordingStoreLayout.sanitizeEngineKey(engine))"
+    }
+
+    private static func transcript(fromKey key: String) -> (recordingID: UUID, recordID: CKRecord.ID)? {
+        let parts = key.split(separator: "|", maxSplits: 1)
+        guard parts.count == 2, let id = UUID(uuidString: String(parts[0])) else { return nil }
+        return (id, CloudKitSchema.RecordKind.transcript(recordingID: id, engineKey: String(parts[1])).recordID)
+    }
+
+    /// How the saved state names a server record: "<zone>|<record name>".
+    private static func token(_ recordID: CKRecord.ID) -> String {
+        "\(recordID.zoneID.zoneName)|\(recordID.recordName)"
+    }
+
+    private static func recordID(fromToken token: String) -> CKRecord.ID? {
+        let parts = token.split(separator: "|", maxSplits: 1).map(String.init)
+        return parts.count == 2 ? CKRecord.ID(recordName: parts[1], zoneID: CKRecordZone.ID(zoneName: parts[0])) : nil
     }
 
     private func dropDirtyTranscripts(for recordingID: UUID) {
@@ -2138,32 +2130,6 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         }
     }
 
-    /// Manifest equality at CloudKit's millisecond date precision, so sub-millisecond differences from JSON
-    /// round-trips never mark a recording dirty and re-upload it on every fetch.
-    private static func equivalentManifests(_ lhs: RecordingManifest, _ rhs: RecordingManifest) -> Bool {
-        lhs.isSameContent(as: rhs)
-    }
-
-    // MARK: - Transcript quality ordering
-
-    private static func isLowerQuality(localModel: String?, than serverModel: String?, engine: String) -> Bool {
-        TranscriptModelQuality.isLower(localModel, than: serverModel, engine: RecordingStoreLayout.sanitizeEngineKey(engine))
-    }
-
-    /// Whether the local transcript should win over the remote one: higher model quality first, then the newer
-    /// `completedAt` (re-transcriptions and speaker renames bump it).
-    private static func transcriptWins(
-        localModel: String?, localCompletedAt: Date,
-        over remoteModel: String?, remoteCompletedAt: Date,
-        engine: String
-    ) -> Bool {
-        TranscriptModelQuality.prefersLocal(
-            localModel: localModel, localCompletedAt: localCompletedAt,
-            remoteModel: remoteModel, remoteCompletedAt: remoteCompletedAt,
-            engine: RecordingStoreLayout.sanitizeEngineKey(engine)
-        )
-    }
-
     // MARK: - Server Record System-Fields Cache & Staging Helpers
 
     private func serverRecordURL(for recordID: CKRecord.ID) -> URL {
@@ -2207,16 +2173,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         }
     }
 
+    private func incomingStagingDir(for recordingID: UUID) -> URL {
+        stagingDir.appendingPathComponent("incoming-\(recordingID.uuidString.lowercased())", isDirectory: true)
+    }
+
     private func incomingAudioStagingURL(for recordingID: UUID) -> URL {
-        stagingDir
-            .appendingPathComponent("incoming-\(recordingID.uuidString.lowercased())", isDirectory: true)
-            .appendingPathComponent("audio")
+        incomingStagingDir(for: recordingID).appendingPathComponent("audio")
     }
 
     private func incomingTranscriptsDir(for recordingID: UUID) -> URL {
-        stagingDir
-            .appendingPathComponent("incoming-\(recordingID.uuidString.lowercased())", isDirectory: true)
-            .appendingPathComponent("transcripts", isDirectory: true)
+        incomingStagingDir(for: recordingID).appendingPathComponent("transcripts", isDirectory: true)
     }
 
     private func incomingTranscriptStagingURL(for recordingID: UUID, engineKey: String) -> URL {
@@ -2225,8 +2191,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     }
 
     private func cleanupIncomingStaging(for recordingID: UUID) {
-        let dir = stagingDir.appendingPathComponent("incoming-\(recordingID.uuidString.lowercased())", isDirectory: true)
-        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.removeItem(at: incomingStagingDir(for: recordingID))
     }
 
     private func cleanupTranscriptStagingFile(recordingID: UUID, engineKey: String) {
@@ -2244,10 +2209,6 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     // MARK: - Fetched-record apply failures & direct re-fetch
 
-    private static func refetchToken(_ recordID: CKRecord.ID) -> String {
-        "\(recordID.zoneID.zoneName)|\(recordID.recordName)"
-    }
-
     private static func isPermanentApplyError(_ error: Error) -> Bool {
         error is CloudKitSchema.SchemaError || error is DecodingError || error is RecordingRepositoryError
     }
@@ -2255,7 +2216,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// Quarantines only malformed records; transient local failures (disk full, I/O) are queued for a
     /// bounded number of direct re-fetches because the engine's change token has already moved past them.
     private func handleAcceptFailure(_ error: Error, recordID: CKRecord.ID) {
-        let token = Self.refetchToken(recordID)
+        let token = Self.token(recordID)
         if Self.isPermanentApplyError(error) {
             state.pendingRefetches.removeValue(forKey: token)
             state.quarantinedRecords.insert(recordID.recordName)
@@ -2279,24 +2240,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         hasRetriedQuarantined = true
         for name in state.quarantinedRecords {
             let zoneID = name.hasPrefix("audio-") ? CloudKitSchema.audioZoneID : CloudKitSchema.libraryZoneID
-            state.pendingRefetches[Self.refetchToken(CKRecord.ID(recordName: name, zoneID: zoneID))] = 0
+            state.pendingRefetches[Self.token(CKRecord.ID(recordName: name, zoneID: zoneID))] = 0
         }
         state.quarantinedRecords.removeAll()
     }
 
     private func retryPendingRefetches(on engine: CKSyncEngine) async {
         guard !paused, !state.pendingRefetches.isEmpty else { return }
-        let recordIDs: [CKRecord.ID] = state.pendingRefetches.keys.compactMap { token in
-            let parts = token.split(separator: "|", maxSplits: 1)
-            guard parts.count == 2 else { return nil }
-            let zoneID = CKRecordZone.ID(zoneName: String(parts[0]))
-            guard fetchZones.contains(zoneID) else { return nil }
-            return CKRecord.ID(recordName: String(parts[1]), zoneID: zoneID)
-        }
-        let invalidTokens = Set(state.pendingRefetches.keys).subtracting(recordIDs.map(Self.refetchToken))
-        for token in invalidTokens {
-            state.pendingRefetches.removeValue(forKey: token)
-        }
+        let recordIDs = state.pendingRefetches.keys.compactMap(Self.recordID(fromToken:)).filter { fetchZones.contains($0.zoneID) }
+        let tokens = Set(recordIDs.map(Self.token))
+        state.pendingRefetches = state.pendingRefetches.filter { tokens.contains($0.key) }
         guard !recordIDs.isEmpty else {
             persistState()
             return
@@ -2315,7 +2268,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         var removedIDs: Set<UUID> = []
         for missingID in missing {
             // Deleted on the server meanwhile: nothing left to apply.
-            state.pendingRefetches.removeValue(forKey: Self.refetchToken(missingID))
+            state.pendingRefetches.removeValue(forKey: Self.token(missingID))
         }
         for record in fetched.values {
             defer {
@@ -2325,7 +2278,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 if let removedID = try await acceptFetchedRecord(record, syncEngine: engine) {
                     removedIDs.insert(removedID)
                 }
-                state.pendingRefetches.removeValue(forKey: Self.refetchToken(record.recordID))
+                state.pendingRefetches.removeValue(forKey: Self.token(record.recordID))
                 changed = true
                 log.info("Applied re-fetched CloudKit record \(record.recordID.recordName)")
             } catch {
