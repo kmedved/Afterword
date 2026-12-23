@@ -130,6 +130,11 @@ public struct TrainingListenedClip: Codable, Equatable, Sendable {
     public var defects: [String]
     /// Seconds of digital silence inside the clip (`TrainingClipHealth.internalSilence`).
     public var gapSeconds: Double?
+    /// The clip's 10.7 kHz cliff (dB), speech over noise floor (dB), and whether voice processing
+    /// was requested for it (CBT-103); nil when not measured or not recorded.
+    public var callBandDropDB: Double?
+    public var snrDB: Double?
+    public var voiceProcessingRequested: Bool?
     /// `capture` (audio measurably lost: digital silence inside, time never recorded, or captured
     /// short; noise the listener heard is in `defects`, not here), `fallback`, `recognition`, `cleanup`.
     public var kinds: [String]
@@ -163,6 +168,9 @@ public struct TrainingListenedClip: Codable, Equatable, Sendable {
             scores: scores,
             defects: listening.defects,
             gapSeconds: item.gapSeconds,
+            callBandDropDB: item.callBandDropDB,
+            snrDB: TrainingClipHealth.snrDB(item.record),
+            voiceProcessingRequested: item.record.voiceProcessingRequested,
             kinds: kinds
         )
     }
@@ -179,10 +187,26 @@ extension TrainingClipHealth {
     /// "iPhone Microphone").
     public static let bluetoothCliffDB = -15.0
 
+    /// A noisy clip whose speech sits no more than this many dB over its noise floor is low SNR
+    /// (`MicCalibrationSoundProfile.noisyMaxSNRDB`, CBT-103).
+    public static let noisyMaxSNRDB = 22.0
+
     /// Which microphone the clip sounds like it came from, from its spectrum: `bluetooth` (a
     /// headset's call link) or `built-in`; nil when the clip is too short or too quiet to tell,
     /// or sampled below 24 kHz.
     public static func microphone(wav url: URL) -> String? {
+        microphone(callBandDropDB: callBandDropDB(wav: url))
+    }
+
+    /// The microphone a measured 10.7 kHz cliff points to (`microphone(wav:)`).
+    public static func microphone(callBandDropDB: Double?) -> String? {
+        callBandDropDB.map { $0 < bluetoothCliffDB ? "bluetooth" : "built-in" }
+    }
+
+    /// The clip's 10.7 kHz cliff: 11–11.9 kHz against 9.3–10.3 kHz over its speech frames, in dB
+    /// (a headset's call link sits far below zero); nil when the clip is too short or too quiet to
+    /// tell, or sampled below 24 kHz.
+    public static func callBandDropDB(wav url: URL) -> Double? {
         guard let (rate, samples) = pcm16Mono(url), rate >= 24_000 else { return nil }
         let n = 1024, log2n = vDSP_Length(10)
         guard samples.count >= n, let setup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2)) else { return nil }
@@ -225,7 +249,31 @@ extension TrainingClipHealth {
         }
         let below = band(9_300, 10_300), above = band(11_000, 11_900)
         guard below > 0 else { return nil }
-        return 10 * log10(max(above, .leastNonzeroMagnitude) / below) < bluetoothCliffDB ? "bluetooth" : "built-in"
+        return 10 * log10(max(above, .leastNonzeroMagnitude) / below)
+    }
+
+    /// Speech (active P90) over the noise floor the capture measured, in dB.
+    public static func snrDB(_ record: TrainingDictationRecord) -> Double? {
+        record.levels?.snrDB
+    }
+
+    /// A loud noise floor with the speech no more than `noisyMaxSNRDB` over it.
+    public static func isLowSNR(_ record: TrainingDictationRecord) -> Bool {
+        guard let floor = record.levels?.noiseFloorDBFS, let snr = snrDB(record) else { return false }
+        return floor > noisyFloorDBFS && snr <= noisyMaxSNRDB
+    }
+
+    /// On a headset's call link (its 10.7 kHz cliff, or the hub's own read of the microphone) with
+    /// no audio lost mid-clip: whatever went wrong, it wasn't a dropout to digital silence.
+    public static func isNonZeroHFP(_ item: TrainingAnalyzedDictation) -> Bool {
+        let callLink = (item.callBandDropDB.map { $0 < bluetoothCliffDB } ?? false) || item.microphone == "bluetooth"
+        return callLink && item.gapSeconds == nil && measuredLoss(item.record) == nil
+    }
+
+    /// Suspected non-zero HFP garble (CBT-103): a call-link clip with no audio lost, captured in
+    /// noise at low SNR. Passive: nothing routes on it.
+    public static func isSuspectedHFPGarble(_ item: TrainingAnalyzedDictation) -> Bool {
+        isNonZeroHFP(item) && isLowSNR(item.record)
     }
 
     /// A 16-bit PCM WAV's sample rate and first channel, as floats.

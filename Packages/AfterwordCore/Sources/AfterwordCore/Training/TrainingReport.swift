@@ -34,6 +34,17 @@ public struct TrainingReportGroup: Codable, Equatable, Sendable {
     public var gaps: Int?
     /// Clips by the microphone they sound like (`TrainingClipHealth.microphone`).
     public var microphones: [String: Int]?
+    /// Passive HFP telemetry (CBT-103; nil in older trend lines): call-link clips with no audio
+    /// lost (`TrainingClipHealth.isNonZeroHFP`), those of them at low SNR (suspected garble,
+    /// `isSuspectedHFPGarble`), and how many of those were undone or re-dictated.
+    public var hfpClips: Int?
+    public var hfpLowSNR: Int?
+    public var hfpLowSNRRejected: Int?
+    /// PR #39's processed/unprocessed alternation on non-zero HFP clips, keyed `on` / `off` by
+    /// whether voice processing was requested, and those undone or re-dictated. Counted on every
+    /// such clip, not only low-SNR ones: a processed clip's own audio can lift its SNR over the line.
+    public var voiceProcessing: [String: Int]?
+    public var voiceProcessingRejected: [String: Int]?
 
     public init() {}
 
@@ -60,6 +71,19 @@ public struct TrainingReportGroup: Codable, Equatable, Sendable {
         if TrainingClipHealth.isIncomplete(record) { incomplete = (incomplete ?? 0) + 1 }
         if item.gapSeconds != nil || TrainingClipHealth.measuredLoss(record) != nil { gaps = (gaps ?? 0) + 1 }
         if let microphone = item.microphone { microphones = (microphones ?? [:]).merging([microphone: 1], uniquingKeysWith: +) }
+        if TrainingClipHealth.isNonZeroHFP(item) {
+            let rejected = attribution.outcome == .undone || attribution.outcome == .redictated
+            hfpClips = (hfpClips ?? 0) + 1
+            if TrainingClipHealth.isLowSNR(record) {
+                hfpLowSNR = (hfpLowSNR ?? 0) + 1
+                if rejected { hfpLowSNRRejected = (hfpLowSNRRejected ?? 0) + 1 }
+            }
+            if let requested = record.voiceProcessingRequested {
+                let key = requested ? "on" : "off"
+                voiceProcessing = (voiceProcessing ?? [:]).merging([key: 1], uniquingKeysWith: +)
+                if rejected { voiceProcessingRejected = (voiceProcessingRejected ?? [:]).merging([key: 1], uniquingKeysWith: +) }
+            }
+        }
         if attribution.outcome == .unchanged, attribution.inferred { keptProbableMisses = (keptProbableMisses ?? 0) + 1 }
         for (engine, rate) in attribution.referenceErrorRates {
             referenceErrorSum[engine, default: 0] += rate
@@ -419,7 +443,7 @@ public enum TrainingReportBuilder {
 
         let health = report.groups.filter { group in
             [group.value.fellBack, group.value.noisy, group.value.incomplete, group.value.keptProbableMisses, group.value.gaps,
-             group.value.microphones?["bluetooth"]].contains { ($0 ?? 0) > 0 }
+             group.value.microphones?["bluetooth"], group.value.hfpClips].contains { ($0 ?? 0) > 0 }
         }
         if !health.isEmpty {
             lines.append("## Clip Health")
@@ -438,6 +462,17 @@ public enum TrainingReportBuilder {
                 if let microphones = group.microphones, !microphones.isEmpty {
                     let names = microphones.sorted { $0.key < $1.key }.map { "\($0.key == "bluetooth" ? "Bluetooth headset" : "built-in") ×\($0.value)" }
                     parts.append("microphone by its sound: \(names.joined(separator: ", "))")
+                }
+                if let hfp = group.hfpClips, hfp > 0 {
+                    let low = group.hfpLowSNR ?? 0
+                    var part = "\(hfp) on a headset call link (10.7 kHz cliff) with no audio lost; \(low) of them at low SNR "
+                        + "(noise floor above \(Int(TrainingClipHealth.noisyFloorDBFS)) dBFS, speech \(Int(TrainingClipHealth.noisyMaxSNRDB)) dB or less over it), "
+                        + "\(group.hfpLowSNRRejected ?? 0) of those undone or re-dictated"
+                    let trial = ["on", "off"].compactMap { key in
+                        group.voiceProcessing?[key].map { "\(key) ×\($0) (\(group.voiceProcessingRejected?[key] ?? 0) undone or re-dictated)" }
+                    }
+                    if !trial.isEmpty { part += "; voice processing requested on those call-link clips: \(trial.joined(separator: ", "))" }
+                    parts.append(part)
                 }
                 lines.append("- \(sourceName(source)): \(parts.joined(separator: "; ")).")
             }
@@ -475,6 +510,9 @@ public enum TrainingReportBuilder {
                 var line = "- \(sourceName(clip.source)) · \(clip.engine ?? "?") · \(stamp(clip.ref.capturedAt)) · \(clip.kinds.isEmpty ? "no trouble heard" : clip.kinds.joined(separator: ", "))"
                 line += " · \(clip.audibleWords) audible words, \(clip.uncertainWords) uncertain, \(clip.inaudibleStretches) inaudible: \(scores.joined(separator: ", "))"
                 if let gap = clip.gapSeconds { line += String(format: " · %.1f s of digital silence inside", gap) }
+                if let cliff = clip.callBandDropDB { line += String(format: " · cliff %.1f dB", cliff) }
+                if let snr = clip.snrDB { line += String(format: " · SNR %.1f dB", snr) }
+                if let requested = clip.voiceProcessingRequested { line += " · voiceProcessing \(requested ? "on" : "off")" }
                 if !clip.defects.isEmpty { line += " · heard: \(clip.defects.joined(separator: "; "))" }
                 if let reason = clip.fallbackReason { line += " · fell back: \(reason)" }
                 lines.append(line)

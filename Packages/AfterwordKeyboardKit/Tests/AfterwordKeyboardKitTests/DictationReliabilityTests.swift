@@ -1028,6 +1028,24 @@ struct AutomaticMicrophoneTests {
         #expect(report.winner == nil)
     }
 
+    @Test("A loud floor with speech 22 dB or less over it is noisy (CBT-103: was 20 dB), and the SNR is exposed")
+    func noisySNR() throws {
+        // 1 kHz tone in 20 ms frames: half at -40 dBFS (the floor), half `snr` dB louder.
+        func clip(snr: Double) -> [Float] {
+            (0..<80).flatMap { index -> [Float] in
+                let rms = pow(10, (index < 40 ? -40 : -40 + snr) / 20)
+                return (0..<320).map { Float(rms * 2.squareRoot() * sin(2 * .pi * 1_000 * Double($0) / 16_000)) }
+            }
+        }
+        #expect(MicCalibrationSoundProfile.noisyMaxSNRDB == 22 && MicCalibrationSoundProfile.noisyFloorDBFS == -50)
+        let low = try #require(MicCalibrationSoundProfile.measure(samples: clip(snr: 21), sampleRate: 16_000))
+        #expect(low.noisy)
+        #expect(abs((low.snrDB ?? 0) - 21) < 0.1)
+        let clear = try #require(MicCalibrationSoundProfile.measure(samples: clip(snr: 23), sampleRate: 16_000))
+        #expect(!clear.noisy)
+        #expect(abs((clear.snrDB ?? 0) - 23) < 0.1)
+    }
+
     @Test("Only a 40 ms gap between sounds counts, even with long startup padding and split buffers")
     func zeroRuns() {
         for rate in [16_000, 24_000, 48_000] {
