@@ -22,8 +22,10 @@ struct MacDictationTarget: @unchecked Sendable {
     /// Up to `contextLength` characters around the cursor (never from secure fields).
     var textBefore: String?
     var textAfter: String?
-    /// Currently selected text when non-empty (for Select-to-Rewrite Edit Mode; never from secure fields).
+    /// Currently selected text when non-empty (for Select-to-Rewrite Edit Mode; never from secure fields). Only the
+    /// beginning of a long selection, and nil when the app won't give it: `selectionLength` counts all of it.
     var selectedText: String?
+    var selectionLength = 0
 
     static let unknown = MacDictationTarget(
         appBundleID: nil, appName: nil, processID: nil, windowTitle: nil,
@@ -169,6 +171,7 @@ final class MacTextInserter {
             target.textBefore = focus.textBefore
             target.textAfter = focus.textAfter
             target.selectedText = readsSelection == nil ? nil : focus.selectedText
+            target.selectionLength = readsSelection == nil ? 0 : focus.selectionLength
         }
         return target
     }
@@ -755,6 +758,7 @@ private struct FocusSnapshot: @unchecked Sendable {
     var textBefore: String?
     var textAfter: String?
     var selectedText: String?
+    var selectionLength = 0
 }
 
 private enum AXInsertResult: Sendable {
@@ -847,6 +851,7 @@ private enum AXWorker {
             snapshot.textBefore = ctx.before
             snapshot.textAfter = ctx.after
             snapshot.selectedText = ctx.selected
+            snapshot.selectionLength = ctx.selectionLength
         }
         return snapshot
     }
@@ -856,9 +861,9 @@ private enum AXWorker {
         length: Int,
         readSelected: Bool,
         session: AXSession
-    ) -> (before: String?, after: String?, selected: String?) {
+    ) -> (before: String?, after: String?, selected: String?, selectionLength: Int) {
         guard let selection = session.range(element, kAXSelectedTextRangeAttribute), selection.location >= 0 else {
-            return (nil, nil, nil)
+            return (nil, nil, nil, 0)
         }
         let total = session.int(element, kAXNumberOfCharactersAttribute)
         let beforeStart = max(0, selection.location - length)
@@ -892,7 +897,8 @@ private enum AXWorker {
         return (
             before.map { trimSurrogates($0 as NSString) },
             after.map { trimSurrogates($0 as NSString) },
-            selected.map { trimSurrogates($0 as NSString) }
+            selected.map { trimSurrogates($0 as NSString) },
+            wantsSelected ? selection.length : 0
         )
     }
 

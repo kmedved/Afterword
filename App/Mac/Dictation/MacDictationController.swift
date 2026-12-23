@@ -1446,10 +1446,8 @@ final class MacDictationController: ObservableObject {
             bundleID: targetBundleID,
             isSecure: blocksCleanup
         )
-        let selectedForEdit: String? = (sameTarget && editModeAllowed)
-            ? keyDownTarget.selectedText
-            : nil
-        let hasSelection = selectedForEdit?.contains { !$0.isWhitespace } == true
+        let selection = sameTarget && editModeAllowed ? (keyDownTarget.selectedText, keyDownTarget.selectionLength) : (nil, 0)
+        let hasSelection = DictationPipeline.isSelectionToRewrite(selection.0, length: selection.1)
         let cleanupResolution = MacDictationCleanupFactory.resolve(
             preferences: prefs,
             targetBundleID: targetBundleID,
@@ -1470,7 +1468,8 @@ final class MacDictationController: ObservableObject {
                 appBundleID: targetBundleID,
                 textBefore: sameTarget && !blocksCleanup ? keyDownTarget.textBefore : nil,
                 textAfter: sameTarget && !blocksCleanup ? keyDownTarget.textAfter : nil,
-                selectedText: hasSelection ? selectedForEdit : nil,
+                selectedText: selection.0,
+                selectionLength: selection.1,
                 isSecureTarget: secureTarget,
                 preferences: prefs,
                 projectSymbols: projectSymbols,

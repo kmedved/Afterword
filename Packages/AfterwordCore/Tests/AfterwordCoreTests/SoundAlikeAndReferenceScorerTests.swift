@@ -516,6 +516,33 @@ struct DictationPipelineSpellingGuardTests {
         #expect(await rewrite(text + "\n", RecordingStage()).insertionText == text.uppercased() + "\n")
     }
 
+    @Test("A selection the app calls too long is refused, whatever was read of it; one of a few spaces is just replaced")
+    func longSelectionIsMeasuredNotRead() async {
+        var preferences = MacDictationPreferences()
+        preferences.editModeEnabled = true
+        func input(_ selected: String?, length: Int, editMode: Bool = true) -> DictationPipeline.Input {
+            var preferences = preferences
+            preferences.editModeEnabled = editMode
+            return .init(
+                rawText: "make this shorter", appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil,
+                selectedText: selected, selectionLength: length, preferences: preferences
+            )
+        }
+        // 4,002 spaces before a paragraph: only the spaces are read. Or the app gives a length and no text at all.
+        for selected in [String(repeating: " ", count: 4_002), "", nil] {
+            #expect(DictationPipeline.isSelectionToRewrite(selected, length: 4_022))
+            let stage = RecordingStage()
+            let out = await DictationPipeline.process(input(selected, length: 4_022), cleanup: stage)
+            #expect(out.selectionRewriteFailed && out.insertionText.isEmpty)
+            #expect(stage.requests.isEmpty)
+        }
+        #expect(!DictationPipeline.isSelectionToRewrite("   ", length: 3))
+        for replaced in [input("   ", length: 3), input(nil, length: 4_022, editMode: false)] {
+            let out = await DictationPipeline.process(replaced)
+            #expect(!out.selectionRewriteFailed && out.insertionText == "Make this shorter.")
+        }
+    }
+
     @Test("Cleanup output gets the personal dictionary's spellings back")
     func cleanupRestoresDictionarySpellings() async {
         var preferences = MacDictationPreferences()

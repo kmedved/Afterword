@@ -197,6 +197,9 @@ public enum DictationPipeline {
         public var textAfter: String?
         /// Currently selected text in the target (for Select-to-Rewrite Edit Mode; never from secure fields).
         public var selectedText: String?
+        /// The selection's length in UTF-16 units as the app reports it: of a long one `selectedText` is only the
+        /// beginning, and it's nil when the app wouldn't give the text.
+        public var selectionLength: Int
         public var isSecureTarget: Bool
         public var preferences: MacDictationPreferences
         /// Multi-part identifiers scanned from pinned project folders (separate budget from `vocabulary.maxHints`).
@@ -213,6 +216,7 @@ public enum DictationPipeline {
             textBefore: String?,
             textAfter: String?,
             selectedText: String? = nil,
+            selectionLength: Int = 0,
             isSecureTarget: Bool = false,
             preferences: MacDictationPreferences,
             projectSymbols: [String] = [],
@@ -224,6 +228,7 @@ public enum DictationPipeline {
             self.textBefore = textBefore
             self.textAfter = textAfter
             self.selectedText = selectedText
+            self.selectionLength = selectionLength
             self.isSecureTarget = isSecureTarget
             self.preferences = preferences
             self.projectSymbols = projectSymbols
@@ -275,6 +280,17 @@ public enum DictationPipeline {
     /// The longest selection Select-to-Rewrite takes, in UTF-16 units.
     public static let maxSelectionLength = 4_000
 
+    /// Measured as selected, not trimmed: of a longer selection only the beginning may have been read, or nothing.
+    private static func isTooLong(_ selected: String?, length: Int) -> Bool {
+        max(length, selected?.utf16.count ?? 0) > maxSelectionLength
+    }
+
+    /// Whether a selection is one to rewrite, or to refuse because it's too long. The dictation replaces any
+    /// other (none, or only spaces) as it would without Edit Mode.
+    public static func isSelectionToRewrite(_ selected: String?, length: Int) -> Bool {
+        isTooLong(selected, length: length) || selected?.contains { !$0.isWhitespace } == true
+    }
+
     /// Runs every stage. `cleanup` nil skips the slot. A cleanup stage that throws or misses
     /// `cleanupDeadline` falls back to the formatter's text; nothing is ever lost or blocked.
     ///
@@ -315,12 +331,10 @@ public enum DictationPipeline {
 
         // Select-to-Rewrite needs the user's opt-in, a non-secure field, and a target that isn't a
         // terminal (`flattensNewlines`): highlighted scrollback must never become an LLM rewrite.
-        let selection = preferences.editModeApplies(forBundleID: input.appBundleID, isSecureTarget: input.isSecureTarget)
-            ? input.selectedText ?? "" : ""
-        // Measured as selected, not trimmed: of a longer selection the caller may have read only the beginning.
-        let isTooLong = selection.utf16.count > maxSelectionLength
-        let trimmedSelection = selection.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveSelectedText = trimmedSelection.isEmpty && !isTooLong ? nil : trimmedSelection
+        let rewrites = preferences.editModeApplies(forBundleID: input.appBundleID, isSecureTarget: input.isSecureTarget)
+            && isSelectionToRewrite(input.selectedText, length: input.selectionLength)
+        let isTooLong = rewrites && isTooLong(input.selectedText, length: input.selectionLength)
+        let effectiveSelectedText = rewrites ? (input.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : nil
         let slot = DictationCleanup(
             DictationCleanupRequest(
                 text: formatted,
