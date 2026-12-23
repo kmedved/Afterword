@@ -1,6 +1,5 @@
 import AfterwordCore
 import Foundation
-import FoundationModels
 
 // Dictation cleanup on 205 synthetic pairs (corpus.jsonl, no private data), through the shipping
 // `DictationPipeline`: rules only, one cleanup stage, and what Automatic would do with that stage.
@@ -13,46 +12,12 @@ import FoundationModels
 
 // MARK: - Stages
 
-struct AppleStage: DictationCleanupStage {
-    let displayName = "On-Device AI"
-
-    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
-        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
-        let session = LanguageModelSession(instructions: built.systemPrompt)
-        return withoutWrappers(try await session.respond(to: built.userPrompt, options: GenerationOptions(temperature: 0.1)).content)
-    }
-}
-
-struct CloudStage: DictationCleanupStage {
-    let config: DictationCloudCleanupConfig
-    let apiKey: String
-    var displayName: String { config.model.rawValue }
-
-    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
-        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
-        return withoutWrappers(try await CloudTextClient().cleanup(prompt: built, apiKey: apiKey, config: config))
-    }
-}
-
-/// The apps' own clean-up of a model's reply: no code fence, no tags echoed from the prompt.
-func withoutWrappers(_ reply: String) -> String {
-    var text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-    let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-    if text.hasPrefix("```"), text.hasSuffix("```"), lines.count >= 3 {
-        text = lines.dropFirst().dropLast().joined(separator: "\n")
-    }
-    for tag in ["<transcript>", "</transcript>", "<rewritten>", "</rewritten>"] {
-        text = text.replacingOccurrences(of: tag, with: "")
-    }
-    return text.trimmingCharacters(in: .whitespacesAndNewlines)
-}
-
 /// The stage `--stage` names, or why it can't run here.
 func resolveStage(_ name: String) async -> (stage: (any DictationCleanupStage)?, status: String, deadline: Duration) {
     switch name {
     case "fm":
-        let availability = SystemLanguageModel.default.availability
-        return (availability == .available ? AppleStage() : nil, "\(availability)", .milliseconds(3_500))
+        let unavailable = AppleFoundationModels.unavailable()
+        return (unavailable == nil ? FoundationModelsCleanupStage() : nil, unavailable?.rawValue ?? "available", .milliseconds(3_500))
     case "tagger-prod":
         // The shipping stage exactly: punctuated policy, 200 ms tagger budget, fail-open. The pinned model
         // (30 MB, SHA-256 checked) is installed on first use.
@@ -82,7 +47,7 @@ func resolveStage(_ name: String) async -> (stage: (any DictationCleanupStage)?,
             return (nil, "Missing \(variable)", .zero)
         }
         let config = DictationCloudCleanupConfig(model: model, timeoutMs: 10_000)
-        return (CloudStage(config: config, apiKey: key), "Ready", .seconds(10))
+        return (CloudCleanupStage(config: config, extraDeniedBundleIDs: nil, apiKeyProvider: { _ in key }), "Ready", .seconds(10))
     }
 }
 

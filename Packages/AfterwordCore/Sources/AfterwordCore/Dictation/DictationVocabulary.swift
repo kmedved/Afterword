@@ -166,6 +166,30 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
         return Self.spellings.value(for: key) { PhraseReplacer(spellingRules(key), crossesLines: false) }.replacing(in: text, isCommonWord: isCommonWord)
     }
 
+    /// `restoringTermSpellings`, then sound-alike spellings (`SoundAlikeSpelling`): the formatter's last step, and
+    /// again on a model's cleanup, so it can't undo a dictionary spelling.
+    func restoringSpellings(
+        in text: String,
+        options: DictationFormatter.Options,
+        projectSymbols: [String],
+        isCommonWord: (@Sendable (String) -> Bool)?
+    ) -> String {
+        let spelled = restoringTermSpellings(
+            in: text,
+            preserveLowercase: options.preserveLowercaseTerms,
+            extraTerms: projectSymbols,
+            joinSpokenIdentifiers: options.codeSymbols,
+            isCommonWord: isCommonWord
+        )
+        return SoundAlikeSpelling.apply(
+            cleanedTerms + projectSymbols,
+            to: spelled,
+            language: options.language,
+            allowDistinctiveLowercaseTerms: options.preserveLowercaseTerms,
+            isCommonWord: isCommonWord
+        )
+    }
+
     private struct SpellingKey: Equatable, Sendable {
         let terms: [String]
         let extraTerms: [String]

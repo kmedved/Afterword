@@ -3,11 +3,7 @@ import AfterwordKeyboardKit
 import AVFAudio
 import Combine
 import Foundation
-#if canImport(FoundationModels)
-import FoundationModels
-#endif
 import os
-import Security
 import UIKit
 
 /// The iPhone app's warm dictation session for the Afterword keyboard.
@@ -766,8 +762,6 @@ final class PhoneDictationSessionService {
             fail(captured?.hadWriteErrors == true ? "Couldn't record the dictation" : "No speech heard", jobID: job.id)
             return
         }
-        let cleanupTier = PhoneDictationCleanup.tier
-        let cloudConfig = PhoneDictationCleanup.cloudConfig
         // Saved before anything else: if it can't be transcribed here, or the app is ended first,
         // the keyboard transcribes it. Its WAV stays here until then.
         let record = KeyboardPendingRecording(
@@ -821,39 +815,17 @@ final class PhoneDictationSessionService {
                 record.style = job.style.rawValue
                 record.audioSeconds = captured.duration
                 record.formattedText = formatted
-                record.cleanupTier = cleanupTier.rawValue
+                record.cleanupTier = preferences.hostCleanupTier.rawValue
                 training = record
                 #endif
                 // Text-only cleanup in the host app. If all available stages fail, keep the
                 // formatter's text.
                 // Never in a field that keeps dictation as heard (logins, URLs, search, terminals).
-                if let text = formatted, !text.isEmpty, cleanupTier != .rulesOnly, !job.blocksCleanup {
-                    let cleaned = await PhoneDictationCleanup.clean(
-                        text,
-                        style: job.style,
-                        vocabulary: preferences.vocabulary,
-                        tier: cleanupTier,
-                        config: cloudConfig,
-                        log: self.log
-                    )
+                if let text = formatted, !text.isEmpty, preferences.hostCleanupTier != .rulesOnly, !job.blocksCleanup {
+                    let cleaned = await PhoneDictationCleanup.clean(text, style: job.style, preferences: preferences, log: self.log)
                     guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
-                    if cleaned.outcome == .applied, job.style != .verbatim {
-                        let restored = preferences.vocabulary.restoringTermSpellings(
-                            in: cleaned.text,
-                            preserveLowercase: preferences.formatting.preserveLowercaseTerms,
-                            joinSpokenIdentifiers: preferences.formatting.codeSymbols
-                        )
-                        formatted = SoundAlikeSpelling.apply(
-                            preferences.vocabulary.cleanedTerms,
-                            to: restored,
-                            language: preferences.formatting.language,
-                            allowDistinctiveLowercaseTerms: preferences.formatting.preserveLowercaseTerms,
-                            isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
-                        )
-                    } else {
-                        formatted = cleaned.text
-                    }
-                    self.log.info("Keyboard dictation cleanup (\(cleanupTier.rawValue)): \(cleaned.outcome.rawValue) in \(cleaned.milliseconds) ms")
+                    formatted = cleaned.text
+                    self.log.info("Keyboard dictation cleanup (\(preferences.hostCleanupTier.rawValue)): \(cleaned.outcome.rawValue) in \(cleaned.milliseconds) ms")
                     #if AFTERWORD_OWNER_BUILD
                     training?.cleanedText = formatted
                     training?.cleanupStatus = cleaned.outcome.rawValue
@@ -1345,30 +1317,12 @@ final class PhoneCleanupTaggerInstaller: ObservableObject {
 enum PhoneDictationCleanup {
     /// Loads Fast Local's model ahead of a dictation when it's the tier (a no-op once loaded).
     static func prepareLocalTaggerIfSelected() {
-        let selected = tier
+        let selected = KeyboardBridge.shared()?.preferences.hostCleanupTier ?? .automatic
         guard selected == .localTagger || selected == .automatic else { return }
         SharedSpeechModels.cleanupTagger.prepare()
     }
 
-    /// Tiers the iPhone offers (no local LLM endpoint).
-    static let supportedTiers: [DictationCleanupTier] = [.automatic, .rulesOnly, .localTagger, .foundationModels, .anthropicCloud]
-
-    private static let tierKey = "AfterwordPhoneDictationCleanupTier"
     private static let cloudConfigKey = "AfterwordPhoneDictationCloudCleanup"
-
-    static var tier: DictationCleanupTier {
-        get {
-            guard let value = UserDefaults.standard.object(forKey: tierKey) else {
-                return KeyboardBridge.shared()?.preferences.hostCleanupTier ?? .automatic
-            }
-            guard let raw = value as? String, let stored = DictationCleanupTier(rawValue: raw),
-                  supportedTiers.contains(stored) else { return .localTagger }
-            return stored
-        }
-        set {
-            UserDefaults.standard.set(supportedTiers.contains(newValue) ? newValue.rawValue : DictationCleanupTier.localTagger.rawValue, forKey: tierKey)
-        }
-    }
 
     /// The iPhone never sends surrounding text.
     static var cloudConfig: DictationCloudCleanupConfig {
@@ -1388,303 +1342,59 @@ enum PhoneDictationCleanup {
         }
     }
 
-    struct Result: Sendable {
-        var text: String
-        var outcome: DictationCleanupOutcome
-        var milliseconds: Int
-    }
-
-    /// `formatted` cleaned up by `tier`, or `formatted` itself when the tier is off, the style is
-    /// verbatim, or the stage fails or misses its deadline.
+    /// The formatter's text cleaned up by the chosen tier, or as it is when there's no cleanup to run.
     static func clean(
-        _ formatted: String,
-        style: DictationStyle,
-        vocabulary: DictationVocabulary,
-        tier: DictationCleanupTier,
-        config: DictationCloudCleanupConfig,
-        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String? = { PhoneKeychainStore.loadAPIKey(for: $0) },
-        log: AppLog? = nil
-    ) async -> Result {
-        let trimmed = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              !DictationCleanupSkipPolicy.shouldSkipLLM(text: trimmed, style: style),
-              let resolved = stage(for: tier, config: config, apiKeyProvider: apiKeyProvider, log: log) else {
-            return Result(text: formatted, outcome: .skipped, milliseconds: 0)
-        }
-        let request = DictationCleanupRequest(
-            text: trimmed,
-            style: style,
-            appBundleID: nil,
-            vocabulary: vocabulary
+        _ formatted: String, style: DictationStyle, preferences: KeyboardPreferences, log: AppLog
+    ) async -> DictationCleanupResult {
+        let cleanup = DictationCleanup(
+            DictationCleanupRequest(text: formatted, style: style, appBundleID: nil, vocabulary: preferences.vocabulary),
+            options: preferences.formatting,
+            isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
         )
-        let started = ContinuousClock.now
-        let raced = await race(resolved.stage, request: request, deadline: resolved.deadline)
-        let milliseconds = started.duration(to: .now).milliseconds
-        switch raced {
-        case .some(.success(let text)):
-            let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard DictationCleanupGuard.accepts(
-                original: trimmed,
-                candidate: cleaned,
-                style: style,
-                glossaryTerms: vocabulary.cleanedTerms,
-                isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
-            ).accepted else {
-                return Result(text: formatted, outcome: .failed, milliseconds: milliseconds)
+        if let skipped = cleanup.skipped { return skipped }
+        let config = cloudConfig
+        let timeout = Duration.milliseconds(config.effectiveTimeoutMs)
+        let cloud = CloudCleanupStage(
+            config: config, extraDeniedBundleIDs: nil,
+            apiKeyProvider: { ProviderKeyStore.loadAPIKey(for: $0) }, warn: { log.warning($0) }
+        )
+        switch preferences.hostCleanupTier {
+        case .rulesOnly, .localLLM:
+            break
+        case .localTagger:
+            if let tagger = fastLocal() { return await cleanup.run(tagger, deadline: CleanupTaggerStage.deadline) }
+        case .foundationModels:
+            // The on-device model's first token can take a moment after a cold start.
+            if AppleFoundationModels.unavailable() == nil {
+                return await cleanup.run(FoundationModelsCleanupStage(), deadline: max(timeout, .milliseconds(3_500)))
             }
-            let restored = vocabulary.restoringTermSpellings(in: cleaned)
-            let soundAlike = SoundAlikeSpelling.apply(
-                vocabulary.cleanedTerms,
-                to: restored,
-                isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
-            )
-            let styled = DictationFormatter.enforcePostCleanupStyle(
-                soundAlike,
-                original: formatted,
-                style: style,
-                options: .standard
-            )
-            return Result(text: styled.isEmpty ? formatted : styled, outcome: .applied, milliseconds: milliseconds)
-        case .some(.failure):
-            return Result(text: formatted, outcome: .failed, milliseconds: milliseconds)
-        case .none:
-            return Result(text: formatted, outcome: .timedOut, milliseconds: milliseconds)
+        case .automatic:
+            return await cleanup.run(AutomaticCleanupStage(cloud: cloud, local: fastLocal), deadline: timeout)
+        case .anthropicCloud:
+            return await cleanup.run(cloud, deadline: timeout)
         }
+        return cleanup.keepingText(.skipped, nil)
     }
 
-    static func stage(
-        for tier: DictationCleanupTier,
-        config: DictationCloudCleanupConfig,
-        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String?,
-        log: AppLog? = nil
-    ) -> (stage: any DictationCleanupStage, deadline: Duration)? {
-        let timeout = Duration.milliseconds(config.effectiveTimeoutMs)
-        switch tier {
-        case .rulesOnly, .localLLM:
-            return nil
-        case .localTagger:
-            // Fails open (keeps the formatter's text) until the model is downloaded and loaded.
-            let tagger = SharedSpeechModels.cleanupTagger
-            guard tagger.isInstalled else { return nil }
-            tagger.prepare()
-            return (CleanupTaggerStage(tagger: tagger), CleanupTaggerStage.deadline)
-        case .foundationModels:
-            guard foundationModelsAvailability().available else { return nil }
-            // The on-device model's first token can take a moment after a cold start.
-            return (PhoneFoundationModelsCleanupStage(), max(timeout, .milliseconds(3_500)))
-        case .automatic, .anthropicCloud:
-            let cloud = PhoneCloudCleanupStage(config: config, apiKeyProvider: apiKeyProvider, log: log)
-            guard tier == .automatic else { return (cloud, timeout) }
-            let automatic = AutomaticCleanupStage(cloud: cloud) {
-                stage(for: .localTagger, config: config, apiKeyProvider: apiKeyProvider)?.stage
-            }
-            return (automatic, timeout)
-        }
+    /// Fails open (keeps the formatter's text) until the model is loaded. Nil until it's downloaded.
+    @Sendable private static func fastLocal() -> (any DictationCleanupStage)? {
+        let tagger = SharedSpeechModels.cleanupTagger
+        guard tagger.isInstalled else { return nil }
+        tagger.prepare()
+        return CleanupTaggerStage(tagger: tagger)
     }
 
     static func foundationModelsAvailability() -> (available: Bool, label: String) {
-        #if canImport(FoundationModels)
-        if #available(iOS 26.0, *) {
-            switch SystemLanguageModel.default.availability {
-            case .available:
-                return (true, "Ready (On-Device)")
-            case .unavailable(let reason):
-                switch reason {
-                case .appleIntelligenceNotEnabled: return (false, "Turn on Apple Intelligence in Settings")
-                case .deviceNotEligible: return (false, "This iPhone doesn't support Apple Intelligence")
-                case .modelNotReady: return (false, "Downloading the on-device model…")
-                @unknown default: return (false, "Unavailable on this iPhone")
-                }
-            }
-        }
-        #endif
-        return (false, "Requires iOS 26")
-    }
-
-    /// The stage's result, or nil when `deadline` passed (or the caller was cancelled) first.
-    /// A stage that overruns is cancelled and never awaited, so it can't hold up the dictation.
-    private static func race(
-        _ stage: any DictationCleanupStage,
-        request: DictationCleanupRequest,
-        deadline: Duration
-    ) async -> Swift.Result<String, any Error>? {
-        let race = CleanupDeadlineRace()
-        let work = Task {
-            do {
-                race.deliver(.success(try await stage.cleanup(request)))
-            } catch {
-                race.deliver(.failure(error))
-            }
-        }
-        let timer = Task {
-            try? await Task.sleep(for: deadline)
-            race.deliver(nil)
-        }
-        let result = await withTaskCancellationHandler {
-            await race.value()
-        } onCancel: {
-            race.deliver(nil)
-        }
-        work.cancel()
-        timer.cancel()
-        return result
-    }
-
-    static func stripWrappers(_ raw: String) -> String {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("```"), text.hasSuffix("```") {
-            let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-            if lines.count >= 3 {
-                text = lines.dropFirst().dropLast().joined(separator: "\n")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-        for tag in ["<transcript>", "</transcript>", "<rewritten>", "</rewritten>"] {
-            text = text.replacingOccurrences(of: tag, with: "")
-        }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
-
-/// The first of the stage's result, the deadline, or cancellation wins; the rest are ignored.
-private final class CleanupDeadlineRace: Sendable {
-    private struct State {
-        var continuation: CheckedContinuation<Swift.Result<String, any Error>?, Never>?
-        var decided = false
-        var value: Swift.Result<String, any Error>?
-    }
-
-    private let state = OSAllocatedUnfairLock(initialState: State())
-
-    func deliver(_ value: Swift.Result<String, any Error>?) {
-        let continuation: CheckedContinuation<Swift.Result<String, any Error>?, Never>? = state.withLockUnchecked { state in
-            guard !state.decided else { return nil }
-            state.decided = true
-            state.value = value
-            defer { state.continuation = nil }
-            return state.continuation
-        }
-        continuation?.resume(returning: value)
-    }
-
-    func value() async -> Swift.Result<String, any Error>? {
-        await withCheckedContinuation { continuation in
-            let decided: (Bool, Swift.Result<String, any Error>?) = state.withLockUnchecked { state in
-                if state.decided { return (true, state.value) }
-                state.continuation = continuation
-                return (false, nil)
-            }
-            if decided.0 { continuation.resume(returning: decided.1) }
+        switch AppleFoundationModels.unavailable() {
+        case nil: (true, "Ready (On-Device)")
+        case .appleIntelligenceOff: (false, "Turn on Apple Intelligence in Settings")
+        case .deviceNotEligible: (false, "This iPhone doesn't support Apple Intelligence")
+        case .modelNotReady: (false, "Downloading the on-device model…")
+        case .requiresNewerSystem: (false, "Requires iOS 26")
+        case .unsupportedLocale, .other: (false, "Unavailable on this iPhone")
         }
     }
 }
 
-/// On-device cleanup with Apple Foundation Models; never touches the network.
-struct PhoneFoundationModelsCleanupStage: DictationCleanupStage {
-    var displayName: String { "On-Device AI" }
-
-    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
-        #if canImport(FoundationModels)
-        guard #available(iOS 26.0, *), case .available = SystemLanguageModel.default.availability else {
-            throw PhoneCleanupError.unavailable
-        }
-        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
-        let session = LanguageModelSession(instructions: built.systemPrompt)
-        let response = try await session.respond(to: built.userPrompt, options: GenerationOptions(temperature: 0.1))
-        let cleaned = PhoneDictationCleanup.stripWrappers(response.content)
-        guard !cleaned.isEmpty else { throw PhoneCleanupError.emptyResponse }
-        return cleaned
-        #else
-        throw PhoneCleanupError.unavailable
-        #endif
-    }
-}
-
-/// Text-only multi-provider BYOK cloud cleanup with the user's own key (Keychain only).
-struct PhoneCloudCleanupStage: DictationCleanupStage {
-    var displayName: String { config.model.provider.shortName }
-
-    let config: DictationCloudCleanupConfig
-    let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
-    var client = CloudTextClient()
-    var log: AppLog?
-
-    func cleanup(_ request: DictationCleanupRequest) async throws -> String {
-        guard !request.isSecureTarget else { throw CloudTextError.secureTarget }
-        guard let apiKey = apiKeyProvider(config.model.provider), !apiKey.isEmpty else {
-            throw CloudTextError.missingAPIKey
-        }
-        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
-        do {
-            let text = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
-            return PhoneDictationCleanup.stripWrappers(text)
-        } catch {
-            // Automatic runs Fast Local after most of these, so only this line shows a dead key.
-            if !Task.isCancelled {
-                log?.warning("Cloud cleanup failed (\(config.model.provider.shortName) \(CloudTextError.label(for: error)))")
-            }
-            throw error
-        }
-    }
-}
-
-enum PhoneCleanupError: Error {
-    case unavailable
-    case emptyResponse
-}
-
-/// BYOK provider API keys for warm-session and in-keyboard cleanup, stored in Afterword's
-/// shared Keychain access group (`$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID)`). Uses the
-/// exact same service and per-provider account names as the Mac app so keys synced via iCloud
-/// Keychain work seamlessly across Mac, iPhone, and the iPhone Keyboard.
-/// Never stored in `UserDefaults`, App Group files, preferences, logs, or CloudKit.
-enum PhoneKeychainStore {
-    private static let service = "com.kmedved.afterword.dictation"
-
-    static func loadAPIKey(for provider: DictationCloudProvider) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: provider.keychainAccount,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        let key = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (key?.isEmpty == false) ? key : nil
-    }
-
-    static func configuredProviders() -> Set<DictationCloudProvider> {
-        Set(DictationCloudProvider.allCases.filter { loadAPIKey(for: $0) != nil })
-    }
-
-    @discardableResult
-    static func saveAPIKey(_ rawKey: String, for provider: DictationCloudProvider, synchronizable: Bool) -> Bool {
-        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        deleteAPIKey(for: provider)
-        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return true }
-        let attributes: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: provider.keychainAccount,
-            kSecAttrSynchronizable as String: synchronizable ? kCFBooleanTrue! : kCFBooleanFalse!,
-            // Warm sessions and keyboard dictations may run right after unlock or in background.
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-            kSecValueData as String: data,
-        ]
-        return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
-    }
-
-    static func deleteAPIKey(for provider: DictationCloudProvider) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: provider.keychainAccount,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
-        ]
-        SecItemDelete(query as CFDictionary)
-    }
-}
+/// The keys Settings saves and removes.
+typealias PhoneKeychainStore = ProviderKeyStore

@@ -2,10 +2,6 @@ import AfterwordCore
 import AfterwordKeyboardKit
 import AVFAudio
 import Foundation
-#if canImport(FoundationModels)
-import FoundationModels
-#endif
-import Security
 import UIKit
 import os
 
@@ -197,6 +193,12 @@ final class KeyboardLocalDictation {
 
     static var memoryHeadroom: UInt64 { UInt64(os_proc_available_memory()) }
 
+    /// Whether `bytes` are free before iOS ends the keyboard.
+    static func hasHeadroom(_ bytes: UInt64) -> Bool {
+        let available = memoryHeadroom
+        return available >= bytes || (allowsZeroHeadroom && available == 0)
+    }
+
     /// The memory guard's decision for starting a capture now: a web view already made needs less.
     var captureMemory: KeyboardMemoryGuard.Decision {
         Self.memoryDecision(for: capture == nil ? .coldCapture : .warmCapture)
@@ -341,7 +343,7 @@ final class KeyboardLocalDictation {
         } else if phase == .transcribing {
             // Abort any in-flight cloud/on-device cleanup wait immediately so the already-transcribed
             // text settles into `KeyboardHeldDictation` before iOS suspends the disappearing extension.
-            KeyboardFoundationCleanup.DeadlineGate.abortActiveForHide()
+            DictationCleanupDeadlineGate.abortActiveForHide()
             #if AFTERWORD_OWNER_BUILD
             HubTranscriptionClient.shared.abortActiveRequests()
             #endif
@@ -1206,36 +1208,27 @@ final class KeyboardLocalDictation {
                     trace.cleanup = "skipped"
                     trace.cleanupReason = "hidden"
                 } else {
-                    let cleaned: KeyboardFoundationCleanup.Outcome
+                    let cleanup = DictationCleanup(
+                        DictationCleanupRequest(text: formatted, style: record.style, appBundleID: nil, vocabulary: preferences.vocabulary),
+                        options: preferences.formatting,
+                        isSearchOrURLField: context.isSearchOrURLField,
+                        isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
+                    )
+                    let cleaned: DictationCleanupResult
                     if cleanupTier == .foundationModels {
-                        cleaned = await KeyboardFoundationCleanup.clean(
-                            formatted,
-                            style: record.style,
-                            preferences: preferences,
-                            isSearchOrURLField: context.isSearchOrURLField
-                        )
+                        cleaned = await KeyboardFoundationCleanup.run(cleanup)
                         trace.cleanupEngine = "apple-fm"
-                    } else if cleanupTier != .localTagger,
-                              let cloud = await KeyboardCloudCleanup.clean(
-                                formatted,
-                                style: record.style,
-                                preferences: preferences,
-                                isSearchOrURLField: context.isSearchOrURLField
-                              ) {
+                    } else if cleanupTier != .localTagger, let cloud = await KeyboardCloudCleanup.run(
+                        cleanup, model: preferences.hostCloudModel, isAutomatic: cleanupTier == .automatic
+                    ) {
                         cleaned = cloud
                         trace.cleanupEngine = preferences.hostCloudModel.rawValue
                     } else {
-                        cleaned = await KeyboardTaggerCleanup.clean(
-                            formatted,
-                            style: record.style,
-                            preferences: preferences,
-                            isSearchOrURLField: context.isSearchOrURLField,
-                            typingState: context.typingState
-                        )
+                        cleaned = await KeyboardTaggerCleanup.run(cleanup, typingState: context.typingState)
                         trace.cleanupEngine = "fast-local"
                     }
                     finalText = cleaned.text
-                    trace.cleanup = cleaned.status
+                    trace.cleanup = cleaned.outcome.rawValue
                     trace.cleanupMs = cleaned.milliseconds
                     trace.cleanupCold = cleaned.wasCold
                     trace.cleanupReason = cleaned.reason
@@ -1639,11 +1632,7 @@ enum KeyboardTaggerCleanup {
         if KeyboardCohereNano.shared.isLoading || KeyboardParakeet.shared.isLoading || typingState == "loading" {
             return "other_model_loading"
         }
-        let available = KeyboardLocalDictation.memoryHeadroom
-        if !(KeyboardLocalDictation.allowsZeroHeadroom && available == 0), available < loadHeadroom {
-            return "low_memory"
-        }
-        return nil
+        return KeyboardLocalDictation.hasHeadroom(loadHeadroom) ? nil : "low_memory"
     }
 
     /// Starts loading the model when nothing stands in the way (after a dictation's transcript).
@@ -1673,388 +1662,103 @@ enum KeyboardTaggerCleanup {
         tagger.unload()
     }
 
-    static func clean(
-        _ formatted: String,
-        style: DictationStyle,
-        preferences: KeyboardPreferences,
-        isSearchOrURLField: Bool,
-        typingState: String
-    ) async -> KeyboardFoundationCleanup.Outcome {
+    static func run(_ cleanup: DictationCleanup, typingState: String) async -> DictationCleanupResult {
         // The capture is over and the speech model is in memory: the moment to load, for this
         // dictation if it's quick enough, otherwise for the next.
         let blocker = loadBlocker(typingState: typingState)
         if !tagger.isLoaded, blocker == nil { prewarm(typingState: typingState) }
-        if DictationCleanupSkipPolicy.shouldSkipLLM(
-            text: formatted,
-            style: style,
-            isSecure: false,
-            isSearchOrURLField: isSearchOrURLField
-        ) {
-            let reason = isSearchOrURLField ? "search_or_url_field" : (style == .verbatim ? "verbatim" : "short_clean")
-            return .init(text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: reason)
-        }
-        guard isEligibleDevice else {
-            return .init(text: formatted, status: "unavailable", milliseconds: 0, wasCold: nil, reason: "device_memory")
-        }
-        guard tagger.isInstalled else {
-            return .init(text: formatted, status: "unavailable", milliseconds: 0, wasCold: nil, reason: "not_installed")
-        }
-        guard tagger.isLoaded else {
-            return .init(text: formatted, status: "skipped", milliseconds: 0, wasCold: true, reason: blocker ?? "loading")
-        }
-        let available = KeyboardLocalDictation.memoryHeadroom
-        if !(KeyboardLocalDictation.allowsZeroHeadroom && available == 0), available < runHeadroom {
-            return .init(text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: "low_memory")
-        }
+        if let skipped = cleanup.skipped { return skipped }
+        guard isEligibleDevice else { return cleanup.keepingText(.unavailable, "device_memory") }
+        guard tagger.isInstalled else { return cleanup.keepingText(.unavailable, "not_installed") }
+        guard tagger.isLoaded else { return cleanup.keepingText(.skipped, blocker ?? "loading", wasCold: true) }
+        guard KeyboardLocalDictation.hasHeadroom(runHeadroom) else { return cleanup.keepingText(.skipped, "low_memory") }
+        // Not `cleanup.run`: a hiding keyboard needn't cut a few milliseconds of work short.
         let started = ContinuousClock.now
         let cleaned = await tagger.cleanIfLoaded(
-            formatted,
-            casual: style == .casual,
-            protectedTerms: preferences.vocabulary.recognitionHints,
-            budget: 0.2
+            cleanup.request.text,
+            casual: cleanup.request.style == .casual,
+            protectedTerms: cleanup.request.vocabulary.recognitionHints
         )
-        let ms = started.duration(to: .now).milliseconds
+        let milliseconds = started.duration(to: .now).milliseconds
         guard let cleaned else {
-            return .init(text: formatted, status: "failed", milliseconds: ms, wasCold: false, reason: "tagger")
+            return cleanup.keepingText(.failed, "tagger", milliseconds: milliseconds, wasCold: false)
         }
-        return KeyboardFoundationCleanup.acceptAndRestore(
-            cleaned, formatted: formatted, style: style, preferences: preferences, ms: ms, wasCold: false
-        )
+        var result = cleanup.checked(cleaned, milliseconds: milliseconds)
+        result.wasCold = false
+        return result
     }
 }
 
-/// On-device Apple Foundation Models text cleanup directly inside the keyboard extension.
-///
-/// `FoundationModels.framework` runs out of process in Apple's system daemon (zero model weights
-/// inside the keyboard's 177 MB Jetsam limit). Every call is guarded by memory headroom, smart
-/// field/length skip rules (`DictationCleanupSkipPolicy`), locale support, prewarm-on-record, a
-/// strict 1.5 s deadline race, `DictationCleanupGuard` acceptance check, post-LLM personal
-/// dictionary & style enforcement, and deterministic fallback to the formatter's text.
+/// Apple's on-device model (`AppleFoundationModels`) for the keyboard's cleanup. It runs in Apple's
+/// own process, so none of its weights count against the keyboard's 177 MB Jetsam limit; the keyboard
+/// checks its free memory, warms the model as the recording starts, and waits 1.5 s at most.
+@MainActor
 enum KeyboardFoundationCleanup {
-    struct Outcome: Sendable {
-        let text: String
-        /// "applied", "skipped", "timedOut", "failed", or "unavailable".
-        let status: String
-        let milliseconds: Int
-        let wasCold: Bool?
-        let reason: String?
-    }
-
-    /// Minimum free memory before invoking an out-of-process FoundationModels XPC request.
-    private static let minAvailableBytes: UInt64 = 48 * 1024 * 1024
-    /// Tight interactive ceiling so a cold/stalled model never holds up a dictation.
+    /// Free memory a request to Apple's process needs.
+    private static let headroom: UInt64 = 48 * 1024 * 1024
+    /// Tight, so a cold or stalled model never holds up a dictation.
     private static let deadline: Duration = .milliseconds(1_500)
-    /// Tracks whether this keyboard process has completed a FoundationModels call yet (for cold/warm logging).
-    private static let hasWarmed = OSAllocatedUnfairLock(initialState: false)
+    /// Whether the model has answered this keyboard process yet, for the log's cold and warm.
+    private static var hasWarmed = false
 
-    @MainActor
     static func prewarm(style: DictationStyle, preferences: KeyboardPreferences) {
-        #if canImport(FoundationModels)
-        guard #available(iOS 26.0, *),
-              case .available = SystemLanguageModel.default.availability else { return }
-        let locale = preferences.formatting.language.map(Locale.init(identifier:)) ?? Locale.current
-        guard SystemLanguageModel.default.supportsLocale(locale) else { return }
-        let available = UInt64(os_proc_available_memory())
-        let allowZero = KeyboardLocalDictation.allowsZeroHeadroom
-        if !(allowZero && available == 0), available < minAvailableBytes { return }
-        let request = DictationCleanupRequest(
-            text: "",
-            style: style,
-            appBundleID: nil,
-            vocabulary: preferences.vocabulary
+        guard KeyboardLocalDictation.hasHeadroom(headroom) else { return }
+        FoundationModelsCleanupStage.prewarm(
+            style: style, vocabulary: preferences.vocabulary, locale: preferences.formatting.language.map(Locale.init(identifier:))
         )
-        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
-        let session = LanguageModelSession(instructions: built.systemPrompt)
-        session.prewarm()
-        #endif
     }
 
-    static func clean(
-        _ formatted: String,
-        style: DictationStyle,
-        preferences: KeyboardPreferences,
-        isSearchOrURLField: Bool
-    ) async -> Outcome {
-        if DictationCleanupSkipPolicy.shouldSkipLLM(
-            text: formatted,
-            style: style,
-            isSecure: false,
-            isSearchOrURLField: isSearchOrURLField
-        ) {
-            let reason = isSearchOrURLField ? "search_or_url_field" : (style == .verbatim ? "verbatim" : "short_clean")
-            return Outcome(text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: reason)
+    static func run(_ cleanup: DictationCleanup) async -> DictationCleanupResult {
+        if let skipped = cleanup.skipped { return skipped }
+        guard KeyboardLocalDictation.hasHeadroom(headroom) else { return cleanup.keepingText(.skipped, "low_memory") }
+        let stage = FoundationModelsCleanupStage(locale: cleanup.options.language.map(Locale.init(identifier:)))
+        var result = await cleanup.run(stage, deadline: deadline)
+        if let why = result.error as? AppleFoundationModels.Unavailable {
+            return cleanup.keepingText(why == .unsupportedLocale ? .skipped : .unavailable, why.rawValue)
         }
-        let available = await MainActor.run { KeyboardLocalDictation.memoryHeadroom }
-        let allowZero = await MainActor.run { KeyboardLocalDictation.allowsZeroHeadroom }
-        if !(allowZero && available == 0), available < minAvailableBytes {
-            return Outcome(text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: "low_memory")
-        }
-
-        #if canImport(FoundationModels)
-        guard #available(iOS 26.0, *) else {
-            return Outcome(text: formatted, status: "unavailable", milliseconds: 0, wasCold: nil, reason: "requires_ios26")
-        }
-        switch SystemLanguageModel.default.availability {
-        case .available:
-            break
-        case .unavailable(let reason):
-            let label: String = switch reason {
-            case .appleIntelligenceNotEnabled: "apple_intelligence_off"
-            case .deviceNotEligible: "device_not_eligible"
-            case .modelNotReady: "model_not_ready"
-            @unknown default: "unavailable"
-            }
-            return Outcome(text: formatted, status: "unavailable", milliseconds: 0, wasCold: nil, reason: label)
-        }
-        let locale = preferences.formatting.language.map(Locale.init(identifier:)) ?? Locale.current
-        guard SystemLanguageModel.default.supportsLocale(locale) else {
-            return Outcome(text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: "unsupported_locale")
-        }
-
-        let wasCold = hasWarmed.withLock { warmed -> Bool in
-            let cold = !warmed
-            return cold
-        }
-        let request = DictationCleanupRequest(
-            text: formatted,
-            style: style,
-            appBundleID: nil,
-            vocabulary: preferences.vocabulary
-        )
-        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
-        let started = ContinuousClock.now
-        let raced = await race(instructions: built.systemPrompt, prompt: built.userPrompt, deadline: deadline)
-        let ms = started.duration(to: .now).milliseconds
-
-        switch raced {
-        case .value(.success(let raw)):
-            hasWarmed.withLock { $0 = true }
-            let stripped = stripWrappers(raw)
-            return acceptAndRestore(
-                stripped,
-                formatted: formatted,
-                style: style,
-                preferences: preferences,
-                ms: ms,
-                wasCold: wasCold
-            )
-        case .value(.failure(let error)):
-            let ns = error as NSError
-            return Outcome(text: formatted, status: "failed", milliseconds: ms, wasCold: wasCold, reason: "\(ns.domain):\(ns.code)")
-        case .hidden:
-            return Outcome(text: formatted, status: "skipped", milliseconds: ms, wasCold: wasCold, reason: "hidden")
-        case .deadline:
-            return Outcome(text: formatted, status: "timedOut", milliseconds: ms, wasCold: wasCold, reason: "deadline")
-        }
-        #else
-        return Outcome(text: formatted, status: "unavailable", milliseconds: 0, wasCold: nil, reason: "no_framework")
-        #endif
-    }
-
-    static func acceptAndRestore(
-        _ candidate: String,
-        formatted: String,
-        style: DictationStyle,
-        preferences: KeyboardPreferences,
-        ms: Int,
-        wasCold: Bool?
-    ) -> Outcome {
-        let verdict = DictationCleanupGuard.accepts(
-            original: formatted,
-            candidate: candidate,
-            style: style,
-            glossaryTerms: preferences.vocabulary.cleanedTerms,
-            isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
-        )
-        guard verdict.accepted else {
-            return Outcome(text: formatted, status: "failed", milliseconds: ms, wasCold: wasCold, reason: verdict.reason ?? "rejected")
-        }
-        let restored = preferences.vocabulary.restoringTermSpellings(
-            in: candidate,
-            preserveLowercase: preferences.formatting.preserveLowercaseTerms,
-            joinSpokenIdentifiers: preferences.formatting.codeSymbols
-        )
-        let soundAlike = SoundAlikeSpelling.apply(
-            preferences.vocabulary.cleanedTerms,
-            to: restored,
-            language: preferences.formatting.language,
-            allowDistinctiveLowercaseTerms: preferences.formatting.preserveLowercaseTerms,
-            isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
-        )
-        let styled = DictationFormatter.enforcePostCleanupStyle(
-            soundAlike,
-            original: formatted,
-            style: style,
-            options: preferences.formatting
-        )
-        return Outcome(text: styled.isEmpty ? formatted : styled, status: "applied", milliseconds: ms, wasCold: wasCold, reason: nil)
-    }
-
-    typealias DeadlineGate = DictationCleanupDeadlineGate
-
-    #if canImport(FoundationModels)
-    @available(iOS 26.0, *)
-    private static func race(
-        instructions: String,
-        prompt: String,
-        deadline: Duration
-    ) async -> DeadlineGate.RaceResult {
-        await DeadlineGate.race(deadline: deadline) {
-            let session = LanguageModelSession(instructions: instructions)
-            let response = try await session.respond(to: prompt, options: GenerationOptions(temperature: 0.1))
-            return response.content
-        }
-    }
-    #endif
-
-    static func stripWrappers(_ raw: String) -> String {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("```"), text.hasSuffix("```") {
-            let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-            if lines.count >= 3 {
-                text = lines.dropFirst().dropLast().joined(separator: "\n")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-        for tag in ["<transcript>", "</transcript>", "<rewritten>", "</rewritten>"] {
-            text = text.replacingOccurrences(of: tag, with: "")
-        }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        result.wasCold = !hasWarmed
+        // It answered, whether or not the guard took the reply.
+        if result.outcome == .applied || (result.outcome == .failed && result.error == nil) { hasWarmed = true }
+        return result
     }
 }
 
-/// Text-only BYOK cleanup directly inside the keyboard extension.
-///
-/// Reads the selected provider's API key from Afterword's shared Keychain access group
-/// (`$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID)`, never App Group files or UserDefaults),
-/// enforces `DictationCleanupSkipPolicy`, races HTTPS cleanup against a strict 2.0 s deadline,
-/// validates output and restores spelling and style. Only Automatic can return nil, asking
-/// the caller to run Fast Local when the key, the network or the provider is unavailable.
+/// Text-only BYOK cleanup inside the keyboard, with the key from the Keychain group it shares with
+/// Afterword. Only Automatic can get nil back: run Fast Local, because the key, the network or the
+/// provider isn't there.
 enum KeyboardCloudCleanup {
-    private static let keychainService = "com.kmedved.afterword.dictation"
-    private static let deadline: Duration = .milliseconds(2_000)
-    private static let client = CloudTextClient()
+    private static let deadlineMs = 2_000
 
     /// Opens the provider's connection as a dictation starts, sending nothing of it, so its text
-    /// doesn't wait for the TLS handshake (about 150 ms on the iPhone Duo). `client` uses the
-    /// same session.
+    /// doesn't wait for the TLS handshake (about 150 ms on the iPhone Duo).
     static func openConnection(for model: CloudTextModel) {
         Task.detached(priority: .utility) {
-            if loadAPIKey(for: model.provider) != nil { CloudTextClient.openConnection(for: model) }
+            if ProviderKeyStore.loadAPIKey(for: model.provider) != nil { CloudTextClient.openConnection(for: model) }
         }
     }
 
-    static func clean(
-        _ formatted: String,
-        style: DictationStyle,
-        preferences: KeyboardPreferences,
-        isSearchOrURLField: Bool
-    ) async -> KeyboardFoundationCleanup.Outcome? {
-        if DictationCleanupSkipPolicy.shouldSkipLLM(
-            text: formatted,
-            style: style,
-            isSecure: false,
-            isSearchOrURLField: isSearchOrURLField
-        ) {
-            let reason = isSearchOrURLField ? "search_or_url_field" : (style == .verbatim ? "verbatim" : "short_clean")
-            return KeyboardFoundationCleanup.Outcome(
-                text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: reason
-            )
+    static func run(_ cleanup: DictationCleanup, model: CloudTextModel, isAutomatic: Bool) async -> DictationCleanupResult? {
+        if let skipped = cleanup.skipped { return skipped }
+        guard let apiKey = ProviderKeyStore.loadAPIKey(for: model.provider) else {
+            return isAutomatic ? nil : cleanup.keepingText(.skipped, "missing_key_\(model.provider.rawValue)")
         }
-
-        let model = preferences.hostCloudModel
-        guard let apiKey = loadAPIKey(for: model.provider) else {
-            if preferences.hostCleanupTier == .automatic { return nil }
-            return KeyboardFoundationCleanup.Outcome(
-                text: formatted, status: "skipped", milliseconds: 0, wasCold: nil, reason: "missing_key_\(model.provider.rawValue)"
-            )
-        }
-
-        let request = DictationCleanupRequest(
-            text: formatted,
-            style: style,
-            appBundleID: nil,
-            vocabulary: preferences.vocabulary
+        let stage = CloudCleanupStage(
+            config: DictationCloudCleanupConfig(model: model, timeoutMs: deadlineMs),
+            extraDeniedBundleIDs: nil,
+            apiKeyProvider: { _ in apiKey }
         )
-        let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
-        let config = DictationCloudCleanupConfig(
-            model: model,
-            timeoutMs: 2_000,
-            sendSurroundingContext: false
-        )
-
-        let started = ContinuousClock.now
-        let raced = await race(prompt: built, apiKey: apiKey, config: config, deadline: deadline)
-        let ms = started.duration(to: .now).milliseconds
-
-        /// In Automatic, true, after a log line: the dictation's own reports Fast Local, so only this one
-        /// shows a dead key or a slow network.
-        func runsFastLocalInstead(_ reason: String) -> Bool {
-            guard preferences.hostCleanupTier == .automatic, !Task.isCancelled else { return false }
-            KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("cloud cleanup:", [
-                ("result", "unavailable"),
-                ("engine", model.rawValue),
-                ("reason", reason),
-                ("ms", String(ms)),
-            ]))
-            return true
-        }
-
-        switch raced {
-        case .value(.success(let raw)):
-            let stripped = KeyboardFoundationCleanup.stripWrappers(raw)
-            return KeyboardFoundationCleanup.acceptAndRestore(
-                stripped,
-                formatted: formatted,
-                style: style,
-                preferences: preferences,
-                ms: ms,
-                wasCold: nil
-            )
-        case .value(.failure(let error)):
-            let reason = CloudTextError.label(for: error)
-            if AutomaticCleanupStage.isUnavailable(error), runsFastLocalInstead(reason) { return nil }
-            return KeyboardFoundationCleanup.Outcome(
-                text: formatted, status: "failed", milliseconds: ms, wasCold: nil, reason: reason
-            )
-        case .hidden:
-            return KeyboardFoundationCleanup.Outcome(
-                text: formatted, status: "skipped", milliseconds: ms, wasCold: nil, reason: "hidden"
-            )
-        case .deadline:
-            // Fast Local takes 10-20 ms, so a slow network still gets a cleanup.
-            if runsFastLocalInstead("deadline") { return nil }
-            return KeyboardFoundationCleanup.Outcome(
-                text: formatted, status: "timedOut", milliseconds: ms, wasCold: nil, reason: "deadline"
-            )
-        }
-    }
-
-    private static func loadAPIKey(for provider: DictationCloudProvider) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: provider.keychainAccount,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        let key = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (key?.isEmpty == false) ? key : nil
-    }
-
-    private static func race(
-        prompt: DictationCleanupPromptBuilder.BuiltPrompt,
-        apiKey: String,
-        config: DictationCloudCleanupConfig,
-        deadline: Duration
-    ) async -> KeyboardFoundationCleanup.DeadlineGate.RaceResult {
-        await KeyboardFoundationCleanup.DeadlineGate.race(deadline: deadline) {
-            try await client.cleanup(prompt: prompt, apiKey: apiKey, config: config)
-        }
+        let result = await cleanup.run(stage, deadline: .milliseconds(deadlineMs))
+        // Fast Local takes 10-20 ms, so a slow network still gets a cleanup.
+        let isUnusable = result.outcome == .timedOut || result.error.map(AutomaticCleanupStage.isUnavailable) == true
+        guard isAutomatic, isUnusable, !Task.isCancelled else { return result }
+        // The dictation's own line reports Fast Local, so only this one shows a dead key or a slow network.
+        KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("cloud cleanup:", [
+            ("result", "unavailable"),
+            ("engine", model.rawValue),
+            ("reason", result.reason),
+            ("ms", String(result.milliseconds)),
+        ]))
+        return nil
     }
 }
 
