@@ -20,7 +20,7 @@ import Foundation
 final class KeyboardCohereNano {
     static let shared = KeyboardCohereNano()
 
-    /// The engine's name in the diagnostics log and the bench.
+    /// The engine's name in the diagnostics log.
     static let engineID = "cohere-nano"
 
     enum State: Equatable {
@@ -370,9 +370,8 @@ final class KeyboardCohereNano {
         }
     }
 
-    /// Unloads the model and waits for it to go, a load under way included (the bench between
-    /// engines, and Parakeet before it loads). A transcription under way keeps its own reference
-    /// until it finishes.
+    /// Unloads the model and waits for it to go, a load under way included (before Parakeet
+    /// loads). A transcription under way keeps its own reference until it finishes.
     func unload() async {
         isQueued = false
         let inFlight = loadTask
