@@ -8,7 +8,7 @@ import Testing
 struct OrdinaryProseTests {
     private static let sentences = [
         // Abbreviations and initials end no sentence.
-        "We meet at 5 p.m. on Tuesday.", "The store opens at 9 a.m. and closes at 6.", "He moved to the U.S. in May.",
+        "We meet at 5 p.m. on Tuesday.", "We meet at 5p.m. on Tuesday.", "The store opens at 9 a.m. and closes at 6.", "He moved to the U.S. in May.",
         "Bring snacks, drinks, etc. for the kids.", "It was Dr. Patel who called.", "This is the old plan vs. the new plan.",
         "Use a real name, e.g. your own.", "She works for Acme Inc. in Boston.", "The bacteria was E. coli after all.",
         "See p. 329 for the chart.", "So do I. Then we left.",
@@ -96,7 +96,7 @@ struct OrdinaryProseTests {
         for (spoken, written) in [
             ("I don't know...", "i don't know..."), ("Dinner is at 5 p.m.", "dinner is at 5 p.m."),
             ("Ask Dr. Smith about it.", "ask Dr. Smith about it"), ("So do I. Then we left.", "so do i. then we left"),
-            ("It took 600 ms.", "it took 600 ms"),
+            ("It took 600 ms.", "it took 600 ms"), ("It starts on May 1st.", "it starts on May 1st"),
         ] {
             #expect(DictationFormatter.format(spoken, style: .casual) == written)
         }

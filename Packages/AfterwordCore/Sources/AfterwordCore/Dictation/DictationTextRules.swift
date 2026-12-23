@@ -309,16 +309,14 @@ enum DictationTextRules {
             kept += text[end..<filler.lowerBound]
             end = filler.upperBound
             let marks = text[filler].last!.isWhitespace ? "" : text[end...].prefix { ".!?".contains($0) }
-            let said = kept.trimmingCharacters(in: .whitespaces)
-            if said.last.map({ ".!?…\n".contains($0) }) ?? true {
+            while kept.last == " " || kept.last == "\t" { kept.removeLast() }
+            if kept.last.map({ ".!?…\n".contains($0) }) ?? true {
                 // "Um." is no sentence, so its mark goes too.
                 end = text.index(end, offsetBy: marks.count)
-            } else if said.last == "," {
+            } else if kept.last == "," {
                 // The pause before it goes where no comma belongs: "We should, uh, go", "It was great, uh."
-                let word = said.dropLast().split(whereSeparator: \.isWhitespace).last ?? ""
-                if !marks.isEmpty || CleanupReconstruction.noComma.contains(word.lowercased().replacingOccurrences(of: "’", with: "'")) {
-                    kept = String(said.dropLast())
-                }
+                let word = kept[(kept.lastIndex(where: \.isWhitespace) ?? kept.startIndex)...].trimmingCharacters(in: [" ", "\n", ","])
+                if !marks.isEmpty || CleanupReconstruction.noComma.contains(SpokenToken.fold(word)) { kept.removeLast() }
             }
             kept += " "
         }
@@ -396,16 +394,16 @@ enum DictationTextRules {
         return isInitial || isAbbreviation(word(in: chars, before: index))
     }
 
-    /// The word that ends at `stop`, without the digits or marks before it: "e.g" of "(e.g.", "p.m" of "5p.m.".
+    /// The word that ends at `stop`, without marks before it: "e.g" of "(e.g.".
     private static func word(in chars: [Character], before stop: Int) -> String {
         var start = stop
         while start > 0, !chars[start - 1].isWhitespace { start -= 1 }
-        return String(chars[start..<stop].drop { !$0.isLetter && $0 != "." })
+        return String(chars[start..<stop].drop { !$0.isLetter && !$0.isNumber && $0 != "." })
     }
 
-    /// "etc", or letters with dots between: "p.m", "U.S". "Ms" is, "600 ms" isn't.
+    /// "etc", or letters with dots between: "p.m", "5p.m", "U.S". "Ms" is, "600 ms" isn't.
     private static func isAbbreviation(_ word: String) -> Bool {
-        let letters = word.split(separator: ".", omittingEmptySubsequences: false)
+        let letters = word.drop { !$0.isLetter }.split(separator: ".", omittingEmptySubsequences: false)
         return (abbreviations.contains(word.lowercased()) && word != "ms")
             || (letters.count >= 2 && letters.allSatisfy { $0.count == 1 && $0.first!.isLetter })
     }
