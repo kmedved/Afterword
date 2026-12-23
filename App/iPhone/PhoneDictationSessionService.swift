@@ -52,8 +52,8 @@ final class PhoneDictationSessionService: ObservableObject {
     private let installedParakeetVariants: () -> Set<String>
     private let transcribeWithParakeet: (URL, Locale, String) async throws -> AfterwordCore.Transcript
     private let isCohereNanoInstalled: () -> Bool
-    /// Returns the raw text.
-    private let transcribeWithCohereNano: (URL) async throws -> String
+    /// Returns the raw text; `true`: every word as said, fillers included (Verbatim).
+    private let transcribeWithCohereNano: (URL, Bool) async throws -> String
     /// Called before the microphone opens: stops library playback, which the warm session
     /// never runs beside.
     private let onWillStartWarmSession: () -> Void
@@ -111,7 +111,7 @@ final class PhoneDictationSessionService: ObservableObject {
         installedParakeetVariants: @escaping () -> Set<String>,
         transcribeWithParakeet: @escaping (URL, Locale, String) async throws -> AfterwordCore.Transcript,
         isCohereNanoInstalled: @escaping () -> Bool,
-        transcribeWithCohereNano: @escaping (URL) async throws -> String,
+        transcribeWithCohereNano: @escaping (URL, Bool) async throws -> String,
         onWillStartWarmSession: @escaping () -> Void
     ) {
         self.bridge = KeyboardBridge.shared()
@@ -700,6 +700,8 @@ final class PhoneDictationSessionService: ObservableObject {
             begin(jobID: command.jobID, style: command.style, document: command.document, blocksCleanup: command.blocksCleanup)
         case .stop:
             guard activeJob?.id == command.jobID else { return }
+            // The style chip on the recording panel may have changed since the start.
+            activeJob?.style = command.style
             finish()
         case .cancel:
             guard activeJob?.id == command.jobID, state == .recording || state == .transcribing else { return }
@@ -846,7 +848,8 @@ final class PhoneDictationSessionService: ObservableObject {
             }
             guard let self else { return }
             let outcome = await self.transcribe(
-                captured.url, engine: job.engine, parakeetVariant: job.parakeetVariant, hints: preferences.vocabulary.recognitionHints
+                captured.url, engine: job.engine, parakeetVariant: job.parakeetVariant,
+                verbatim: job.style == .verbatim, hints: preferences.vocabulary.recognitionHints
             )
             // Still this session's job (not cancelled, nor replaced) at every step until it's
             // published; until then it stays the active job, so nothing starts beside it.
@@ -1066,7 +1069,9 @@ final class PhoneDictationSessionService: ObservableObject {
         case failure(String)
     }
 
-    private func transcribe(_ url: URL, engine: WarmSessionEngine, parakeetVariant: String, hints: [String]) async -> TranscriptionOutcome {
+    private func transcribe(
+        _ url: URL, engine: WarmSessionEngine, parakeetVariant: String, verbatim: Bool, hints: [String]
+    ) async -> TranscriptionOutcome {
         let locale = Locale(identifier: "en_US")
         do {
             switch engine {
@@ -1083,7 +1088,7 @@ final class PhoneDictationSessionService: ObservableObject {
                 return .success(transcript.plainText)
             case .cohereNano:
                 // The same model the keyboard loads in-process; English, whatever `locale` says.
-                return .success(try await transcribeWithCohereNano(url))
+                return .success(try await transcribeWithCohereNano(url, verbatim))
             }
         } catch let error as TranscriptionCoordinator.WarmDictationError {
             return .failure(error.localizedDescription)

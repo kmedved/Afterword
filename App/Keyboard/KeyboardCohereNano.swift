@@ -148,9 +148,8 @@ final class KeyboardCohereNano {
     func canTake() -> Bool { Self.isEligible && isInstalled() }
 
     /// Loads the model off the main thread when this iPhone, the App Group, and the keyboard's
-    /// memory allow it, unloading Parakeet first. `memoryWarned`: iOS warned this keyboard about
-    /// memory since it opened.
-    func warmUp(memoryWarned: Bool = false) {
+    /// memory allow it, unloading Parakeet first.
+    func warmUp() {
         isQueued = false
         if !notedLaunch {
             notedLaunch = true
@@ -184,7 +183,7 @@ final class KeyboardCohereNano {
             state = .unavailable(reason: "set aside after the keyboard closed while transcribing")
             return note("cohere-nano: set aside after two transcriptions ended the keyboard")
         }
-        if memoryWarned || memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
+        if memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
             state = .unavailable(reason: "memory warning")
             return note("cohere-nano: not loaded after a memory warning")
         }

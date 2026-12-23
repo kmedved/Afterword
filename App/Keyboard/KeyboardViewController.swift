@@ -20,8 +20,6 @@ final class KeyboardViewController: UIInputViewController {
     private var pollTimer: Timer?
     private var pollInterval: TimeInterval = 0
     private var isShown = false
-    /// iOS warned this keyboard process about memory (the typing model then waits before loading).
-    private var memoryWarned = false
     /// When the neural typing model's load was last offered (`syncTypingModel`), throttled to about 1 s.
     private var lastTypingModelSync: TimeInterval = 0
     private var cachedBridge: KeyboardBridge?
@@ -336,7 +334,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        memoryWarned = true
+        // Each model lets go, and waits five minutes before it loads again.
         host?.handleMemoryWarning()
         localDictation?.handleMemoryWarning()
         KeyboardParakeet.shared.handleMemoryWarning()
@@ -383,9 +381,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         switch preferences.warmEngine {
         case .parakeet:
-            KeyboardParakeet.shared.warmUp(variant: preferences.parakeetVariant, memoryWarned: memoryWarned)
+            KeyboardParakeet.shared.warmUp(variant: preferences.parakeetVariant)
         case .cohereNano:
-            KeyboardCohereNano.shared.warmUp(memoryWarned: memoryWarned)
+            KeyboardCohereNano.shared.warmUp()
         case .appleSpeech:
             break
         }
@@ -584,7 +582,6 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return false }
             return self.finishLocal(outcome)
         }
-        dictation.onHeld = { [weak self] in self?.syncDictation() }
         dictation.onFallback = { [weak self] notice in self?.showFallbackNotice(notice) }
         dictation.onLivePreview = { [weak self] text in self?.model.livePreviewText = text }
         dictation.heldDictationBridge = { [weak self] in self?.bridge }
@@ -657,8 +654,8 @@ final class KeyboardViewController: UIInputViewController {
         guard localDictation?.isActive != true else { return }
         // Never beside a speech model's load: the two would load at once (see `warmUpEngine`).
         guard !speechModelIsLoading else { return }
-        host.typingModelResumesAfterDictation(memoryWarned: memoryWarned)
-        host.syncTypingModel(hasFullAccess: hasFullAccess, memoryWarned: memoryWarned)
+        host.typingModelResumesAfterDictation()
+        host.syncTypingModel(hasFullAccess: hasFullAccess)
     }
 
     /// A dictation the warm session is recording that this keyboard didn't start (one handed to

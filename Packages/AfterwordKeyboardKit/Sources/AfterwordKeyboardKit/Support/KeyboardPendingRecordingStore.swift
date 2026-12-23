@@ -1,8 +1,9 @@
 import AfterwordCore
+import AVFAudio
 import Foundation
 
-/// The keyboard's `KeyboardPendingRecording`s: one is saved as each dictation starts transcribing
-/// (or the moment the keyboard hides mid-dictation), forgotten (and its WAV deleted) once its text
+/// The keyboard's `KeyboardPendingRecording`s: one is saved as each dictation starts recording,
+/// forgotten (and its WAV deleted) once its text
 /// is typed or durably held, and kept when no engine could transcribe it, for the keyboard to
 /// transcribe later, oldest first and one at a time (`retry`). A new dictation never takes an
 /// earlier one's place. The records live in the App Group bridge; the WAVs in the extension's
@@ -40,8 +41,8 @@ public enum KeyboardPendingRecordingStore {
         }
     }
 
-    /// A dictation starts transcribing (or is checkpointed as the keyboard hides): its record is
-    /// saved beside any others. Calling it again for the same record updates it (its final length).
+    /// A dictation started recording: its record is saved beside any others. Calling it again for
+    /// the same record updates it (its length, as the keyboard hides and as it's transcribed).
     public static func begin(
         _ record: KeyboardPendingRecording,
         bridge: KeyboardBridge?,
@@ -80,10 +81,13 @@ public enum KeyboardPendingRecordingStore {
     }
 
     /// Writes `held` to the bridge and reads it back: true only when it's on disk. Never over
-    /// another dictation's text that's still waiting there.
+    /// another dictation's text that's still waiting there. The keyboard on screen by then, which
+    /// may not be the one it was said in, hears about it at once.
     @discardableResult
     public static func persistHeld(_ held: KeyboardHeldDictation, bridge: KeyboardBridge?) -> Bool {
-        bridge?.holdDictation(held) ?? false
+        guard bridge?.holdDictation(held) == true else { return false }
+        KeyboardBridgeSignal.snapshot.post()
+        return true
     }
 
     /// How a finished transcription's text was taken care of.
@@ -277,8 +281,12 @@ public enum KeyboardPendingRecordingStore {
         retrying.insert(record.id)
         KeyboardCaptureFiles.protect(url)
         log("retrying", record)
-        // A keyboard iOS ended mid-dictation never finished its WAV's header.
+        // A keyboard iOS ended mid-dictation never finished its WAV's header, nor its record's length.
         if KeyboardWAVRepair.repairIfNeeded(url) { log("repaired", record) }
+        if let audio = try? AVAudioFile(forReading: url) {
+            record.seconds = Double(audio.length) / audio.fileFormat.sampleRate
+            bridge.savePendingRecording(record)
+        }
         return Task { @MainActor in
             let finished = await transcribe(url, record)
             let settlement: Settlement

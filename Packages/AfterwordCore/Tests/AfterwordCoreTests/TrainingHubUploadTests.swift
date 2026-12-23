@@ -260,6 +260,28 @@ struct TrainingHubUploadTests {
         }
     }
 
+    @Test("A hub that doesn't answer isn't waited for: the local text goes in at once")
+    func silentHub() async throws {
+        let client = HubTranscriptionClient()
+        // Nothing listens on port 1.
+        let endpoint = TrainingHubEndpoint(url: "http://127.0.0.1:1", token: "t", deviceID: "d")
+        #expect(!client.isAnswering(endpoint))
+        let attempt = await client.transcribe(pcm16kInt16: Data(count: 320), endpoint: endpoint)
+        #expect(attempt.missReason == .offline && !client.isAnswering(endpoint))
+
+        let started = ContinuousClock.now
+        let raced = try await HubTranscriptionRacer.race(
+            hubDeadline: .zero,
+            hub: {
+                try? await Task.sleep(for: .seconds(5))
+                return .miss(reason: .offline, totalMs: 5_000)
+            },
+            local: { "nano" }
+        )
+        guard case .local(let text, _) = raced else { Issue.record("Expected the local text"); return }
+        #expect(text == "nano" && started.duration(to: .now) < .seconds(2))
+    }
+
     #if os(macOS)
     @Test("HubTranscribeSocketServer handles warm and 16 kHz Int16 PCM round trip")
     func hubTranscribeSocketRoundTrip() async throws {

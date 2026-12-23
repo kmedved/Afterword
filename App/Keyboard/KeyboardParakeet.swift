@@ -103,8 +103,7 @@ final class KeyboardParakeet {
     }
 
     /// Loads `variant` off the main thread when it's installed and fits the keyboard's memory.
-    /// `memoryWarned`: iOS warned this keyboard about memory since it opened.
-    func warmUp(variant: String, memoryWarned: Bool = false) {
+    func warmUp(variant: String) {
         queuedVariant = nil
         guard let store else { return note("parakeet: no App Group") }
         if loadedVariant == variant || state == .loading(variant: variant) { return }
@@ -131,7 +130,7 @@ final class KeyboardParakeet {
             state = .unavailable(variant: variant, reason: "set aside after the keyboard closed while transcribing")
             return note("parakeet: \(variant) set aside after two transcriptions ended the keyboard")
         }
-        if memoryWarned || memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
+        if memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
             state = .unavailable(variant: variant, reason: "memory warning")
             return note("parakeet: \(variant) not loaded after a memory warning")
         }

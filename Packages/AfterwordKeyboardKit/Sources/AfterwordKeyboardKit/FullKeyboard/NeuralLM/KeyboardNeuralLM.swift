@@ -122,6 +122,8 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
     private var pendingKey: String?
     private var wantedKey: String?
     private var memoryWarnedAt: Date?
+    /// What `loadingKey` says while a load runs.
+    private var loadNote: String?
     /// Why the last try loaded nothing, so a keyboard that tries every second says it once.
     private var lastGaveUp: Reason?
     private var cachedPrefetchMS: Double?
@@ -214,6 +216,18 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
                 availMB: sample.available / TypingLMBudget.megabyte
             ))
         }
+    }
+
+    /// The keyboard hid while the model loads (the first load after an install compiles it). iOS
+    /// may end a hidden keyboard any moment, and that isn't a load that ended it: it mustn't keep
+    /// the model set aside for a week. The same rule as `KeyboardCohereNano.keyboardWillHide`.
+    func keyboardWillHide() {
+        lock.withLock { if loadNote != nil { shared?.removeObject(forKey: Self.loadingKey) } }
+    }
+
+    /// The keyboard is back with that load still under way: it counts again if it ends the keyboard.
+    func keyboardWillShow() {
+        lock.withLock { if let loadNote { shared?.set(loadNote, forKey: Self.loadingKey) } }
     }
 
     /// The keyboard starts dictating. Where its limit is tight (a 6 GB iPhone's 131 MB) the
@@ -411,8 +425,17 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
         }) else { return }
         // If iOS ends the keyboard while this loads, the next one finds the note and leaves
         // the model alone rather than end the same way again.
-        shared?.set("\(name)|\(started.timeIntervalSince1970)", forKey: Self.loadingKey)
-        defer { shared?.removeObject(forKey: Self.loadingKey) }
+        let mark = "\(name)|\(started.timeIntervalSince1970)"
+        lock.withLock {
+            loadNote = mark
+            shared?.set(mark, forKey: Self.loadingKey)
+        }
+        defer {
+            lock.withLock {
+                loadNote = nil
+                shared?.removeObject(forKey: Self.loadingKey)
+            }
+        }
         do {
             guard let tokenizer = TypingLMTokenizer.load(installed.tokenizer) else { throw LoadError.tokenizer }
             let configuration = MLModelConfiguration()

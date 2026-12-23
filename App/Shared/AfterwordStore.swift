@@ -361,11 +361,11 @@ final class AfterwordStore: ObservableObject {
                     return try await coordinator.transcribeWarmDictationWithParakeet(audioURL: url, locale: locale, variant: variant)
                 },
                 isCohereNanoInstalled: { CohereNanoModelStore.isInstalled() },
-                transcribeWithCohereNano: { [weak self] url in
+                transcribeWithCohereNano: { [weak self] url, verbatim in
                     guard let coordinator = self?.transcription else {
                         throw TranscriptionCoordinator.WarmDictationError.cohereNanoNotInstalled
                     }
-                    return try await coordinator.transcribeWarmDictationWithCohereNano(audioURL: url)
+                    return try await coordinator.transcribeWarmDictationWithCohereNano(audioURL: url, verbatim: verbatim)
                 },
                 // The warm session never opens the microphone under library playback.
                 onWillStartWarmSession: { [weak self] in
@@ -823,7 +823,7 @@ final class AfterwordStore: ObservableObject {
     #if os(iOS)
     /// Downloads the models keyboard dictation needs (Cohere Nano / Parakeet V2, plus the 30 MB
     /// Fast Local cleanup tagger when selected) when missing and the network is Wi-Fi or another
-    /// unmetered connection, once per launch per model, so the keyboard dictates with them without
+    /// unmetered connection, once per launch per model (Nano again when it was cut short), so the keyboard dictates with them without
     /// anyone tapping Download. Never on cellular or Low Data Mode; Settings › Keyboard still has
     /// the buttons.
     func ensureKeyboardModel() async {
@@ -871,7 +871,8 @@ final class AfterwordStore: ObservableObject {
             keyboardModelAutoDownloads.insert(model)
             log.info("Downloading the keyboard's \(model) model on an unmetered network")
             if wanted.engine == .cohereNano {
-                await coordinator.downloadCohereNanoModel()
+                // One cut short (Afterword left the front) goes on when it's back.
+                if !(await coordinator.downloadCohereNanoModel()) { keyboardModelAutoDownloads.remove(model) }
             } else {
                 await coordinator.downloadParakeetModel(variant: model)
             }

@@ -20,7 +20,17 @@ public struct TypingModelRuntimeSnapshot: Codable, Equatable, Sendable {
         self.footprintMB = footprintMB
     }
 
+    /// `state` is the typing model's status (`KeyboardNeuralLM.Status.logName`), or "off".
     public var displayDetail: String {
+        switch KeyboardNeuralLM.Reason(rawValue: state) {
+        case .notInstalled?: return "Model not installed"
+        case .shortOfMemory?: return "Waiting for the keyboard to have the memory"
+        case .memoryWarning?: return "Paused after memory warning"
+        case .notOnNeuralEngine?: return "Not used: it didn't run on the Neural Engine"
+        case .loadFailed?: return "Not used: it didn't load"
+        case .loadInterrupted?: return "Paused: the keyboard closed while loading it. Turn this off and on to try again"
+        case nil: break
+        }
         switch state {
         case "loaded":
             if let footprintMB { return "Active in keyboard (\(footprintMB) MB)" }
@@ -29,12 +39,6 @@ public struct TypingModelRuntimeSnapshot: Codable, Equatable, Sendable {
             return "Loading in keyboard…"
         case "yielded":
             return "Paused for dictation"
-        case "memory-warning":
-            return "Paused after memory warning"
-        case "interrupted":
-            return "Paused after interrupted load"
-        case "not-installed":
-            return "Model not installed"
         case "off":
             return "Off"
         default:
@@ -305,6 +309,7 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
         defaults.removeObject(forKey: Key.expiresAt)
         _ = drainPendingTyping()
         queue.async { [rootDirectory] in
+            Self.removeExports()
             guard let rootDirectory else { return }
             try? FileManager.default.removeItem(at: rootDirectory)
         }
@@ -507,8 +512,8 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
         let fm = FileManager.default
         guard fm.fileExists(atPath: rootDirectory.path) else { return nil }
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let outZip = fm.temporaryDirectory.appendingPathComponent("Afterword-Diagnostics-\(stamp).zip")
-        try? fm.removeItem(at: outZip)
+        Self.removeExports()
+        let outZip = fm.temporaryDirectory.appendingPathComponent("\(Self.exportPrefix)\(stamp).zip")
         var coordinatedError: NSError?
         var copied = false
         queue.sync {
@@ -522,9 +527,20 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
         return copied ? outZip : nil
     }
 
+    private static let exportPrefix = "Afterword-Diagnostics-"
+
+    /// Exported archives hold the same text and audio, so they go when it does.
+    private static func removeExports() {
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: fm.temporaryDirectory.path)) ?? [] where name.hasPrefix(exportPrefix) {
+            try? fm.removeItem(at: fm.temporaryDirectory.appendingPathComponent(name))
+        }
+    }
+
     public func purgeAll() {
         _ = drainPendingTyping()
         queue.sync {
+            Self.removeExports()
             guard let rootDirectory else { return }
             try? FileManager.default.removeItem(at: rootDirectory)
         }

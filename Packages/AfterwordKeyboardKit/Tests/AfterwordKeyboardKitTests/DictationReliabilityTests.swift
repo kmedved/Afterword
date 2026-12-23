@@ -403,6 +403,23 @@ struct PendingRecordingDurabilityTests {
         #expect(!FileManager.default.fileExists(atPath: secondWAV.path))
     }
 
+    @Test("A recording iOS ended the keyboard during is as long as its WAV, not as its record said when it began")
+    func retryReadsTheLength() async throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (saved, wav) = try makeRecording(in: directory, bridge: bridge)
+        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 40_000))
+        buffer.frameLength = 40_000
+        try AVAudioFile(forWriting: wav, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true).write(from: buffer)
+        var begun = saved
+        begun.seconds = 0
+        bridge.savePendingRecording(begun)
+        let (tried, settlement) = try await retryNext(bridge: bridge, audio: wav.deletingLastPathComponent(), text: "Heard.")
+        #expect(settlement == .held)
+        #expect(tried.seconds == 2.5)
+    }
+
     @Test("A recording this keyboard couldn't transcribe waits for Retry or the next keyboard; the others go on")
     func failedRetryIsSetAside() async throws {
         let (bridge, directory) = try makeBridge()

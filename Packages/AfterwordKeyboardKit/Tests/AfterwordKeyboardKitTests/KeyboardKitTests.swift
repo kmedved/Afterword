@@ -180,6 +180,20 @@ struct KeyboardDictationModelTests {
         #expect(inserted.hasPrefix(" "))
     }
 
+    @Test("A held dictation goes into the field, not into the emoji search or the translation bar the keys type in")
+    func dictationLeavesRoutedKeys() {
+        for open in [{ (keyboard: FullKeyboardView) in keyboard.openEmojiPanel(); keyboard.beginEmojiSearch() },
+                     { (keyboard: FullKeyboardView) in keyboard.beginTranslationCompose(reason: nil) }] {
+            let buffer = KeyboardTextBuffer(text: "Hello")
+            let host = AfterwordKeyboardHost(buffer: buffer, model: KeyboardDictationModel())
+            open(host.keyboard)
+            #expect(host.keyboard.routedTarget.isRouted)
+            let inserted = host.insertDictation("World.")
+            #expect(buffer.text == "Hello" + inserted && !inserted.isEmpty)
+            #expect(!host.keyboard.routedTarget.isRouted)
+        }
+    }
+
     @Test("An undo with no field never belongs anywhere; the keyboard's buffer always names its field")
     func undoNeedsNamedField() {
         let unnamed = DictationUndo(text: "x", before: "", after: "", document: nil)

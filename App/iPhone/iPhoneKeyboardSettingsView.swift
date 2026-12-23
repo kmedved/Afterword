@@ -279,7 +279,9 @@ struct iPhoneKeyboardSettingsView: View {
             if model.preferences.warmEngine == .parakeet {
                 parakeetModelStatus
             }
-            if model.preferences.warmEngine == .cohereNano {
+            // Under Automatic too: its download may be running, or have stopped.
+            if model.preferences.warmEngine == .cohereNano
+                || (model.preferences.automaticEngine && CohereNanoKeyboardPolicy.isEligible() && store.transcription?.isCohereNanoInstalled == false) {
                 cohereNanoModelStatus
             }
             Picker("Default Style", selection: model.binding(\.style)) {
@@ -390,7 +392,7 @@ struct iPhoneKeyboardSettingsView: View {
                         .font(.subheadline.weight(isSelected ? .semibold : .medium))
                         .foregroundStyle(.primary)
                     Text(isSelected
-                         ? "Using \(selectedKeyboardRef.shortName): the best engine installed on this iPhone. Afterword downloads a better one on Wi-Fi and switches by itself."
+                         ? "Using \(selectedKeyboardRef.shortName): the best engine installed on this iPhone. Afterword downloads a better one on Wi-Fi and switches by itself.\(hubSentence)"
                          : "Let Afterword pick the best engine installed on this iPhone.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -402,6 +404,16 @@ struct iPhoneKeyboardSettingsView: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    /// The personal build's Automatic also asks the paired Mac, whether or not Training Capture is on.
+    private var hubSentence: String {
+        #if AFTERWORD_OWNER_BUILD
+        if PhoneTrainingCapture.store?.hubEndpoint() != nil {
+            return " It also sends the audio to your Mac over your private network, and uses the Mac's text when that comes first."
+        }
+        #endif
+        return ""
     }
 
     private func keyboardEngineRow(_ choice: ModelChoice, list: ModelChoiceList) -> some View {
@@ -745,7 +757,7 @@ struct iPhoneKeyboardSettingsView: View {
                     }
                     configuredCloudProviders = PhoneKeychainStore.configuredProviders()
                 }
-            Text("The keyboard with Full Access and warm sessions send only the dictation text to your provider. Audio and text around the cursor stay out of cleanup requests.")
+            Text("The keyboard with Full Access and warm sessions send your provider only the dictation text and the words in your personal dictionary. Audio and text around the cursor stay out of cleanup requests.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

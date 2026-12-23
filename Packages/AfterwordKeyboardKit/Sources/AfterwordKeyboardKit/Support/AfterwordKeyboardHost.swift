@@ -81,6 +81,7 @@ public final class AfterwordKeyboardHost {
 
     /// The keyboard is about to show for a (possibly new) field.
     public func prepareForField() {
+        KeyboardNeuralLM.shared.keyboardWillShow()
         KeyboardKitPreferences.applyTypingSettings()
         #if !AFTERWORD_DISTRIBUTION
         if let tracked = outcomeTracker.current, tracked.document != keyboard.engine.target.documentIdentifier {
@@ -108,6 +109,7 @@ public final class AfterwordKeyboardHost {
         keyboard.tearDownKeyHaptics()
         TypingJournal.sharedIfEnabled()?.save()
         AdaptiveTouch.current?.save()
+        KeyboardNeuralLM.shared.keyboardWillHide()
         KeyboardNeuralLM.shared.clearPrefetch()
         KeyboardDiagnosticCapture.shared.flushAsync()
     }
@@ -154,13 +156,13 @@ public final class AfterwordKeyboardHost {
     private var lastRecordedTypingModelState: String?
     private var lastRecordedTypingModelAt: TimeInterval = 0
 
-    public func syncTypingModel(hasFullAccess: Bool, memoryWarned: Bool) {
+    public func syncTypingModel(hasFullAccess: Bool) {
         guard hasFullAccess, TypingLMHardwareGate.isEligible(),
               FullKeyboardSettings().smartContextAutocorrect else {
             recordTypingModelStateIfChanged("off")
             return
         }
-        KeyboardNeuralLM.shared.warmUp(memoryWarned: memoryWarned)
+        KeyboardNeuralLM.shared.warmUp()
         recordTypingModelStateIfChanged(KeyboardNeuralLM.shared.status.logName)
     }
 
@@ -196,8 +198,8 @@ public final class AfterwordKeyboardHost {
     }
 
     /// The keyboard's own dictation is over: a typing model set aside for it loads again.
-    public func typingModelResumesAfterDictation(memoryWarned: Bool) {
-        KeyboardNeuralLM.shared.resumeAfterDictation(memoryWarned: memoryWarned)
+    public func typingModelResumesAfterDictation() {
+        KeyboardNeuralLM.shared.resumeAfterDictation()
     }
 
     /// The typing model's state for the keyboard's diagnostics log: "off" where Smart context
@@ -251,6 +253,9 @@ public final class AfterwordKeyboardHost {
     public func insertDictation(_ formatted: String, style: DictationStyle? = nil) -> String {
         let trimmed = Self.insertableText(formatted, style: style)
         guard !trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        // The keys may be typing into the emoji search or the translation bar: it goes in the field.
+        if keyboard.routedTarget.isSearching { keyboard.closeEmojiPanel() }
+        keyboard.endTranslationCompose()
         #if !AFTERWORD_DISTRIBUTION
         // The dictation followed until now is read once more and then left alone, so nothing of
         // this one (kept or not) shows up in its outcome.

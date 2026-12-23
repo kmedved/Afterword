@@ -540,7 +540,7 @@ public final class KeyboardBridge: @unchecked Sendable {
 public enum KeyboardBridgeSignal: String, CaseIterable, Sendable {
     /// The keyboard wrote a new command.
     case command = "afterword.keyboard.command"
-    /// The app wrote a new snapshot or result.
+    /// The app wrote a new snapshot or result, or a keyboard held a dictation.
     case snapshot = "afterword.keyboard.snapshot"
     /// Either side changed preferences.
     case preferences = "afterword.keyboard.preferences"
