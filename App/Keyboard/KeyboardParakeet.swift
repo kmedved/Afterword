@@ -293,8 +293,8 @@ final class KeyboardParakeet {
         }
     }
 
-    /// Unloads the model and waits for it to go, a load under way included (the bench between
-    /// engines, and Cohere Nano before it loads).
+    /// Unloads the model and waits for it to go, a load under way included (before Cohere Nano
+    /// loads).
     func unload() async {
         queuedVariant = nil
         let inFlight = loadTask

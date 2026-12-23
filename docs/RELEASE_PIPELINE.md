@@ -54,7 +54,7 @@ xcrun devicectl device install app --device <identifier> <dir>/Build/Products/Re
 
 ```bash
 # 1. Full local verification gate (the preflight below, script and CLI checks, Core + KeyboardKit Simulator
-#    tests, Mac + iOS/Watch/Share/Keyboard + Bench builds, and verification that unused
+#    tests, Mac + iOS/Watch/Share/Keyboard builds, and verification that unused
 #    FluidAudio_LuxTtsG2pResources.bundle is stripped).
 ./scripts/verify-all.sh
 

@@ -1,7 +1,6 @@
 import Foundation
 
-/// Any JSON value: a node of the `afterword mcp` JSON-RPC layer, or one keystroke event Training Capture keeps.
-/// Integers keep their own case so request IDs echo back exactly as the client sent them.
+/// Any JSON value, such as one keystroke event Training Capture keeps.
 public enum JSONValue: Sendable, Equatable {
     case null
     case bool(Bool)
@@ -14,23 +13,12 @@ public enum JSONValue: Sendable, Equatable {
     public subscript(key: String) -> JSONValue? { objectValue?[key] }
 
     public var string: String? { if case .string(let value) = self { value } else { nil } }
-    public var bool: Bool? { if case .bool(let value) = self { value } else { nil } }
     public var objectValue: [String: JSONValue]? { if case .object(let fields) = self { fields } else { nil } }
-    public var arrayValue: [JSONValue]? { if case .array(let items) = self { items } else { nil } }
 
     public var number: Double? {
         switch self {
         case .integer(let value): Double(value)
         case .number(let value): value
-        default: nil
-        }
-    }
-
-    /// Whole numbers only: `20` and `20.0` read as 20, `20.5` does not.
-    public var integerValue: Int64? {
-        switch self {
-        case .integer(let value): value
-        case .number(let value) where value.rounded() == value && abs(value) <= 9_007_199_254_740_992: Int64(value)
         default: nil
         }
     }
@@ -46,15 +34,6 @@ public enum JSONValue: Sendable, Equatable {
         case (.object(let x), .object(let y)): x == y
         default: a.number != nil && a.number == b.number
         }
-    }
-
-    /// Single-line JSON (no pretty printing, so no raw newlines): the stdio framing for MCP.
-    func compactJSONString() throws -> String {
-        String(decoding: try JSONEncoder([.sortedKeys, .withoutEscapingSlashes]).encode(self), as: UTF8.self)
-    }
-
-    static func parse(_ text: String) throws -> JSONValue {
-        try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
     }
 
     /// A value built by `JSONSerialization` or a Swift literal (`[String: Any]`, numbers, strings, bools, arrays,
@@ -104,17 +83,5 @@ extension JSONValue: Codable {
         case .array(let value): try container.encode(value)
         case .object(let value): try container.encode(value)
         }
-    }
-}
-
-extension JSONValue: ExpressibleByStringLiteral, ExpressibleByBooleanLiteral, ExpressibleByIntegerLiteral,
-    ExpressibleByFloatLiteral, ExpressibleByArrayLiteral, ExpressibleByDictionaryLiteral {
-    public init(stringLiteral value: String) { self = .string(value) }
-    public init(floatLiteral value: Double) { self = .number(value) }
-    public init(booleanLiteral value: Bool) { self = .bool(value) }
-    public init(integerLiteral value: Int64) { self = .integer(value) }
-    public init(arrayLiteral elements: JSONValue...) { self = .array(elements) }
-    public init(dictionaryLiteral elements: (String, JSONValue)...) {
-        self = .object(Dictionary(elements, uniquingKeysWith: { _, last in last }))
     }
 }

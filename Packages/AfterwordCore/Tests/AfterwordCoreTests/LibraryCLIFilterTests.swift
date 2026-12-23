@@ -81,6 +81,9 @@ struct LibraryCLIFilterTests {
         #expect(try Self.ids(all) == [ids["native"]!, ids["jpr"]!])
         let jprOnly = await AfterwordCLI.run(arguments: ["search", "budget", "--source", "jpr", "--root", root.path, "--json"])
         #expect(try Self.ids(jprOnly) == [ids["jpr"]!])
+        let marked = await AfterwordCLI.run(arguments: ["search", "budget", "--testing", "--root", root.path, "--json"])
+        let match = try #require(try AfterwordJSONCoding.makeDecoder().decode([Item].self, from: Data(marked.stdout.utf8)).first)
+        #expect(match.id == ids["jpr"] && match.origin?.app == .justPressRecord && match.tags == ["meetings", "work"] && match.testing)
         let tagged = await AfterwordCLI.run(arguments: ["search", "budget", "--tag", "ideas", "--root", root.path, "--json"])
         #expect(try Self.ids(tagged) == [ids["native"]!])
     }

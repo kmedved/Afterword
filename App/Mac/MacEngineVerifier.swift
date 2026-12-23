@@ -753,9 +753,6 @@ extension MacEngineVerifier {
 /// - `--bench-timing` (Cohere): rows carry `words` from the 10 ms alignment heads. It changes what is measured.
 /// - `--cohere-models-root DIR`: `Cohere/` and `CohereMetal/` from another folder.
 /// - `--bench-describe`: writes the resolved engine and its model folder to `--json-out` and exits (no load).
-/// - `--bench-scratch-dir DIR`: denoised audio goes under DIR instead of the system temp folder and the recording
-///   path warms up on synthetic audio written there (never a copy of a clip); echoed as `scratch_dir`, so callers can
-///   refuse builds without it. The private gold set (`scripts/asr-bench/vault.py`) always passes it.
 /// - `--bench-encode`: the manifest's `{"id", "wav", "out"}` rows are imported through `AudioImportService`
 ///   (24 kHz mono 48 kbps ADTS AAC, the capture format) and moved to `out`; one result row per clip.
 extension MacEngineVerifier {
@@ -813,15 +810,9 @@ extension MacEngineVerifier {
             throw VerificationError("--bench-denoise and --bench-diarize need --bench-path recording; the dictation path has no such stages.")
         }
         let repeats = max(1, try value("--bench-repeats").flatMap { Int($0) } ?? 1)
-        let scratch = try value("--bench-scratch-dir").map { URL(fileURLWithPath: $0, isDirectory: true) }
-        if let scratch {
-            try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-        }
 
         let target = try await benchTarget(name, path: path)
         var meta = target.description
-        meta["scratch_dir"] = scratch?.path
         if has("--bench-denoise") {
             meta["denoise"] = ["quality": DenoiseQuality.best.rawValue, "model_dir": benchModels("Denoiser").path]
         }
@@ -857,7 +848,7 @@ extension MacEngineVerifier {
                 return BenchOutput(text: out.text, path: out.path, seconds: elapsed, fields: fields)
             }
         case .file(let recognizer):
-            let pipeline = try await benchPipeline(recognizer, scratch: scratch)
+            let pipeline = try await benchPipeline(recognizer)
             transcribe = { clip, _ in try await pipeline(clip.url) }
         }
         let loadSeconds = seconds(since: loadStart)
@@ -868,18 +859,14 @@ extension MacEngineVerifier {
         // path's models load lazily, so their load lands here rather than in load_s.
         let warmupStart = ContinuousClock.now
         if path == .recording, !clips.isEmpty {
-            // A missing or unreadable clip gets its own error row below; it must not stop the warm-up. With a
-            // scratch folder (private clips) the warm-up never copies a clip: synthetic audio, in that folder.
+            // A missing or unreadable clip gets its own error row below; it must not stop the warm-up.
             var warm: URL?
-            if scratch == nil {
-                for clip in clips {
-                    warm = try? benchWarmupFile(from: clip.url, seconds: 4)
-                    if warm != nil { break }
-                }
+            for clip in clips {
+                warm = try? benchWarmupFile(from: clip.url, seconds: 4)
+                if warm != nil { break }
             }
-            let warmURL = try warm ?? benchSyntheticWarmupFile(seconds: 4, in: scratch)
+            let warmURL = try warm ?? benchSyntheticWarmupFile(seconds: 4)
             defer { try? FileManager.default.removeItem(at: warmURL) }
-            meta["warmup_source"] = scratch == nil ? "first readable clip" : "synthetic"
             _ = try await transcribe(BenchClip(id: "warmup", wav: warmURL.path, out: nil), [])
         } else if let first = samples.firstIndex(where: { (try? $0.get())?.isEmpty == false }) {
             _ = try await transcribe(clips[first], Array(samples[first].get().prefix(4 * 16_000)))
@@ -1072,7 +1059,7 @@ extension MacEngineVerifier {
 
     /// One recording through the library queue's stages, as `TranscriptionCoordinator` runs them: `--bench-denoise`,
     /// `--bench-diarize`, then `engine`, which reads the file itself.
-    private static func benchPipeline(_ engine: any TranscriptionEngine, scratch: URL?) async throws -> (URL) async throws -> BenchOutput {
+    private static func benchPipeline(_ engine: any TranscriptionEngine) async throws -> (URL) async throws -> BenchOutput {
         var denoiser: AudioDenoiseService?
         if has("--bench-denoise") {
             let service = AudioDenoiseService(modelsRootURL: benchModels("Denoiser"), log: log)
@@ -1098,7 +1085,7 @@ extension MacEngineVerifier {
             var tempDirectory: URL?
             defer { tempDirectory.map { try? FileManager.default.removeItem(at: $0) } }
             if let denoiser {
-                let cleaned = try await denoiser.denoiseToTemporaryWAV(from: url, quality: .best, temporaryRoot: scratch)
+                let cleaned = try await denoiser.denoiseToTemporaryWAV(from: url, quality: .best)
                 tempDirectory = cleaned.tempDirectoryURL
                 workingURL = cleaned.audioURL
                 // LocalVQE's safety check may have kept the original audio.
@@ -1143,11 +1130,11 @@ extension MacEngineVerifier {
             throw VerificationError("Could not read \(url.lastPathComponent) for warm-up.")
         }
         try source.read(into: buffer, frameCount: frames)
-        return try benchWarmupFile(buffer, in: nil)
+        return try benchWarmupFile(buffer)
     }
 
     /// Quiet deterministic noise, for warming the recording path when no clip is readable.
-    private static func benchSyntheticWarmupFile(seconds: Double, in directory: URL?) throws -> URL {
+    private static func benchSyntheticWarmupFile(seconds: Double) throws -> URL {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(seconds * 16_000)),
               let channel = buffer.floatChannelData?[0] else {
@@ -1159,11 +1146,11 @@ extension MacEngineVerifier {
             state = state &* 1_664_525 &+ 1_013_904_223
             channel[index] = (Float(state >> 8) / Float(1 << 24) - 0.5) * 0.002
         }
-        return try benchWarmupFile(buffer, in: directory)
+        return try benchWarmupFile(buffer)
     }
 
-    private static func benchWarmupFile(_ buffer: AVAudioPCMBuffer, in directory: URL?) throws -> URL {
-        let out = (directory ?? FileManager.default.temporaryDirectory)
+    private static func benchWarmupFile(_ buffer: AVAudioPCMBuffer) throws -> URL {
+        let out = FileManager.default.temporaryDirectory
             .appendingPathComponent("afterword-bench-warmup-\(UUID().uuidString).caf")
         let format = buffer.format
         try AVAudioFile(forWriting: out, settings: format.settings, commonFormat: format.commonFormat, interleaved: format.isInterleaved)
