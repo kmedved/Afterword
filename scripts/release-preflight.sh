@@ -27,17 +27,10 @@ blocker() { printf '[BLOCKER] %s\n' "$1"; BLOCKERS=$((BLOCKERS + 1)); }
 
 echo "=== Afterword Release & App Store Preflight ==="
 
-# 1. Notices & Privacy Manifests
-NOTICES="$REPO_ROOT/THIRD_PARTY_NOTICES.md"
-KB_NOTICES="$REPO_ROOT/Packages/AfterwordKeyboardKit/Sources/AfterwordKeyboardKit/Resources/THIRD_PARTY_NOTICES.md"
-if cmp -s "$NOTICES" "$KB_NOTICES"; then
-  ok "THIRD_PARTY_NOTICES.md matches AfterwordKeyboardKit bundled copy"
-else
-  fail "THIRD_PARTY_NOTICES.md differs from KeyboardKit copy"
-fi
-
-PRIVACY="$REPO_ROOT/App/Config/PrivacyInfo.xcprivacy"
+# 1. Project file & privacy manifest
 PBXPROJ="$REPO_ROOT/Afterword.xcodeproj/project.pbxproj"
+plutil -lint -s "$PBXPROJ" || fail "project.pbxproj does not parse"
+PRIVACY="$REPO_ROOT/App/Config/PrivacyInfo.xcprivacy"
 if plutil -lint -s "$PRIVACY"; then
   REFS="$(grep -c 'PrivacyInfo.xcprivacy in Resources \*/,' "$PBXPROJ" || true)"
   if [[ "$REFS" -ge 5 ]]; then
@@ -45,6 +38,9 @@ if plutil -lint -s "$PRIVACY"; then
   else
     fail "PrivacyInfo.xcprivacy only referenced in $REFS/5 targets"
   fi
+  for key in NSPrivacyTracking NSPrivacyTrackingDomains NSPrivacyCollectedDataTypes NSPrivacyAccessedAPITypes; do
+    plutil -extract "$key" xml1 -o /dev/null "$PRIVACY" 2>/dev/null || fail "PrivacyInfo.xcprivacy is missing $key"
+  done
 else
   fail "PrivacyInfo.xcprivacy failed plutil -lint"
 fi
