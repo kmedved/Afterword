@@ -173,6 +173,38 @@ struct TrainingHubUploadTests {
         #expect(store.summary().audioFiles == 0 && store.summary().dictations == 1)
     }
 
+    @Test("While the hub doesn't answer, one handoff and one diagnostics archive wait, however old")
+    func waitsWhileTheHubIsAway() throws {
+        let (store, root) = phoneStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // A hub that takes connections and never answers.
+        let listener = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(listener) }
+        var address = sockaddr_in(sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET), sin_port: 0,
+                                  sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")), sin_zero: (0, 0, 0, 0, 0, 0, 0, 0))
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        try withUnsafeMutablePointer(to: &address) { pointer in
+            try pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                try #require(bind(listener, $0, length) == 0 && listen(listener, 8) == 0 && getsockname(listener, $0, &length) == 0)
+            }
+        }
+        let deviceID = try #require(store.device()?.deviceID)
+        #expect(store.saveHubEndpoint(TrainingHubEndpoint(url: "http://127.0.0.1:\(UInt16(bigEndian: address.sin_port))", token: "t", deviceID: deviceID)))
+        let uploader = TrainingHubUploader(store: store, configuration: .ephemeral)
+        let log = root.appendingPathComponent(TrainingStore.deviceFileName)
+        #expect(uploader.sendStore() == .started)
+        #expect(uploader.sendDiagnostics([log]) == .started)
+        // An hour on (the archives are old, the last diagnostics too), both still wait.
+        let folder = try #require(store.uploadFolder())
+        for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3_600)], ofItemAtPath: folder.appendingPathComponent(name).path)
+        }
+        store.updateUploadStatus { $0.lastDiagnosticsAt = Date().timeIntervalSince1970 - 3_600 }
+        #expect(uploader.sendStore() == .busy)
+        #expect(uploader.sendDiagnostics([log]) == .busy)
+        #expect(uploader.sendStore(force: true) == .started)
+    }
+
     @Test("saveHubEndpoint writes 0600 hub.json and removeHubEndpoint deletes it")
     func saveAndRemoveHubEndpoint() throws {
         let (store, root) = phoneStore()
