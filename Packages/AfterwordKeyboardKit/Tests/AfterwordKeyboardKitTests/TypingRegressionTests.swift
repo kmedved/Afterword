@@ -179,6 +179,8 @@ final class TypingRegressionTests: XCTestCase {
         XCTAssertEqual(expected, "I saw the fox and the dog ran to the barn ")
         for lag in [0.1, 0.2, 0.3] {
             XCTAssertEqual(try type(keys, host: SlowField(lag: lag)), expected, "lag \(lag)")
+            let field = SlowField(longDraft, lag: lag, window: 300)
+            XCTAssertEqual(try type(keys, host: field).dropFirst(longDraft.count), expected[...], "lag \(lag), window 300")
         }
     }
 

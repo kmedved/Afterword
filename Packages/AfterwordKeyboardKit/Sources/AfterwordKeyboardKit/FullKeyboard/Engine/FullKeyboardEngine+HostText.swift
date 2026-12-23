@@ -143,9 +143,9 @@ extension FullKeyboardEngine {
             }
         }
         guard let reported = textBefore else { return !shadow.expected.isEmpty }
-        if reported == shadow.expected { return false }
+        if isReport(reported, of: shadow.expected) { return false }
         let now = clock()
-        if reported == shadow.reported || shadow.earlier.contains(where: { $0.until >= now && $0.text == reported }) { return true }
+        if reported == shadow.reported || shadow.earlier.contains(where: { $0.until >= now && isReport(reported, of: $0.text) }) { return true }
         let baseCount = shadow.reported?.count ?? 0
         if shadow.expected.count >= baseCount {
             return reported.count >= baseCount && shadow.expected.hasPrefix(reported)
