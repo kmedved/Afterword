@@ -84,22 +84,12 @@ actor CohereModelStore: LocalModelStore {
         try? self.modelsRootURL.createBackupExcludedDirectory()
     }
 
-    static func descriptor(for variant: String) -> TranscriptionEngineDescriptor {
-        TranscriptionEngineDescriptor(
-            id: CohereModelCatalog.engineID,
-            displayName: "Cohere (\(CohereModelCatalog.shortName(for: variant)))",
-            supportsAutomaticLanguageDetection: true
-        )
-    }
-
+    static let catalog: any SpeechModelCatalog.Type = CohereModelCatalog.self
     static let supportsWordSpeakers = true
-
-    static func supportsLocale(_ locale: Locale?, for variant: String) -> Bool {
-        CohereModelCatalog.supportsLocale(locale)
-    }
+    static func engineName(for variant: String) -> String { "Cohere (\(CohereModelCatalog.shortName(for: variant)))" }
 
     nonisolated func metalModelDirectory(for variant: String) -> URL {
-        modelsRootURL.appendingPathComponent(CohereModelCatalog.preset(for: variant)?.folderName ?? variant, isDirectory: true)
+        modelsRootURL.appendingPathComponent(variant, isDirectory: true)
     }
 
     /// Whether `variant`'s files are on disk and this Mac can run them. Installs swap in a complete folder, and
@@ -140,10 +130,10 @@ actor CohereModelStore: LocalModelStore {
         try modelsRootURL.createBackupExcludedDirectory()
         let snapshot = try modelsRootURL.replacementDirectory()
         defer { try? FileManager.default.removeItem(at: snapshot) }
-        log.info("Downloading official Cohere '\(preset.repoID)' for Metal 4 conversion")
+        log.info("Downloading official Cohere '\(preset.repository)' for Metal 4 conversion")
         let required = ["config.json", "processor_config.json", "tokenizer.json", "model.safetensors"]
         let wanted = Set(required + ["generation_config.json", "alignment_tokenizer/tokenizer.json"])
-        try await HuggingFaceSnapshot.download(preset.repoID, into: snapshot, required: required, where: wanted.contains) {
+        try await HuggingFaceSnapshot.download(preset.repository, into: snapshot, required: required, where: wanted.contains) {
             progressHandler(0.80 * $0)
         }
         try Task.checkCancellation()
@@ -170,7 +160,7 @@ actor CohereModelStore: LocalModelStore {
         let index = try CohereMetalModelConverter.convert(
             sourceDirectory: snapshotDir,
             outputDirectory: converted,
-            modelID: preset.repoID,
+            modelID: preset.repository,
             quantization: quantization,
             progressHandler: progressHandler
         )

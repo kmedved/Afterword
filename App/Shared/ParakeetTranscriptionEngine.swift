@@ -85,17 +85,9 @@ actor ParakeetModelStore: LocalModelStore {
         try? modelsRootURL.createBackupExcludedDirectory()
     }
 
-    static func descriptor(for variant: String) -> TranscriptionEngineDescriptor {
-        TranscriptionEngineDescriptor(
-            id: ParakeetModelCatalog.engineID, displayName: "Parakeet (Built-in)", supportsAutomaticLanguageDetection: true
-        )
-    }
-
+    static let catalog: any SpeechModelCatalog.Type = ParakeetModelCatalog.self
     static let supportsWordSpeakers = true
-
-    static func supportsLocale(_ locale: Locale?, for variant: String) -> Bool {
-        ParakeetModelCatalog.supportsLocale(locale, for: variant)
-    }
+    static func engineName(for variant: String) -> String { "Parakeet (Built-in)" }
 
     // MARK: Folders
 
@@ -332,7 +324,7 @@ actor ParakeetModelStore: LocalModelStore {
         downloading progress: (@Sendable (Double) -> Void)? = nil,
         _ body: (AsrManager, inout TdtDecoderState, Language?) async throws -> ASRResult
     ) async throws -> ASRResult {
-        guard Self.supportsLocale(locale, for: variant) else {
+        guard ParakeetModelCatalog.supportsLocale(locale, for: variant) else {
             throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
         }
         let model = try await acquire(LoadKey(variant: variant, compute: compute), downloading: progress)

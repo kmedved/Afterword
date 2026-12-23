@@ -8,8 +8,6 @@ struct CohereAndCLITests {
     func catalogPresetsAndLanguages() {
         #expect(CohereModelCatalog.engineID == "cohere")
         #expect(CohereModelCatalog.presets.count == 2)
-        #expect(CohereModelCatalog.preset(for: CohereModelCatalog.cohere2BID)?.isNano == false)
-        #expect(CohereModelCatalog.preset(for: CohereModelCatalog.cohereNanoID)?.isNano == true)
         #expect(CohereModelCatalog.supportedLanguageCodes.count == 14)
 
         #expect(CohereModelCatalog.supportsLocale(nil))
@@ -131,8 +129,8 @@ struct CohereAndCLITests {
     func metalCatalogAndDictationChoice() throws {
         let twoB = try #require(CohereModelCatalog.preset(for: CohereModelCatalog.cohere2BID))
         let nano = try #require(CohereModelCatalog.preset(for: CohereModelCatalog.cohereNanoID))
-        #expect(twoB.repoID == "CohereLabs/cohere-transcribe-2.0")
-        #expect(nano.repoID == "CohereLabs/cohere-transcribe-2.0-nano")
+        #expect(twoB.repository == "CohereLabs/cohere-transcribe-2.0")
+        #expect(nano.repository == "CohereLabs/cohere-transcribe-2.0-nano")
 
         #expect(MacDictationEngineChoice.cohere2B.engineID == CohereModelCatalog.engineID)
         #expect(MacDictationEngineChoice.cohere2B.cohereVariantID == CohereModelCatalog.cohere2BID)

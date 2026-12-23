@@ -779,11 +779,14 @@ public enum CohereMetalModelConverter {
         return (quantized, scales)
     }
 
-    /// Calls `body` for every row, on several cores for a large matrix.
+    /// Calls `body` for every row, on several cores for a large matrix. Each row must write only its own output.
     private static func forEachRow(_ rows: Int, cols: Int, _ body: (Int) -> Void) {
         let chunks = rows * cols >= 65_536 ? min(rows, 16) : 1
-        DispatchQueue.concurrentPerform(iterations: chunks) { chunk in
-            for row in (rows * chunk / chunks)..<(rows * (chunk + 1) / chunks) { body(row) }
+        withoutActuallyEscaping(body) { body in
+            nonisolated(unsafe) let body = body
+            DispatchQueue.concurrentPerform(iterations: chunks) { chunk in
+                for row in (rows * chunk / chunks)..<(rows * (chunk + 1) / chunks) { body(row) }
+            }
         }
     }
 

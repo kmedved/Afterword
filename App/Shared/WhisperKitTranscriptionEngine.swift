@@ -26,17 +26,9 @@ actor WhisperKitModelStore: LocalModelStore {
         try? modelsRootURL.createBackupExcludedDirectory()
     }
 
-    static func descriptor(for variant: String) -> TranscriptionEngineDescriptor {
-        TranscriptionEngineDescriptor(
-            id: WhisperModelCatalog.engineID, displayName: "Whisper (Built-in)", supportsAutomaticLanguageDetection: true
-        )
-    }
-
+    static let catalog: any SpeechModelCatalog.Type = WhisperModelCatalog.self
     static let supportsWordSpeakers = false
-
-    static func supportsLocale(_ locale: Locale?, for variant: String) -> Bool {
-        WhisperModelCatalog.supportsLocale(locale, for: variant)
-    }
+    static func engineName(for variant: String) -> String { "Whisper (Built-in)" }
 
     // MARK: Installed models
 
@@ -215,7 +207,7 @@ actor WhisperKitModelStore: LocalModelStore {
         diarizedTurns: [DiarizedTurn]?,
         downloadProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> Transcript {
-        guard Self.supportsLocale(locale, for: variant) else {
+        guard WhisperModelCatalog.supportsLocale(locale, for: variant) else {
             throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
         }
         activeTranscriptionCount += 1

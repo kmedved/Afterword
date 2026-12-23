@@ -58,9 +58,10 @@ extension TranscriptionEngine {
 
 /// A store that downloads, keeps and runs the models of one engine (Cohere, Parakeet, Whisper).
 public protocol LocalModelStore: Actor {
-    static func descriptor(for variant: String) -> TranscriptionEngineDescriptor
+    static var catalog: any SpeechModelCatalog.Type { get }
     static var supportsWordSpeakers: Bool { get }
-    static func supportsLocale(_ locale: Locale?, for variant: String) -> Bool
+    /// The engine's name with `variant` in use.
+    static func engineName(for variant: String) -> String
 
     /// Downloads `variant` first when it isn't installed. Throws `unsupportedLocale` for a language it doesn't know.
     func transcribe(
@@ -89,9 +90,16 @@ public struct LocalModelEngine<Store: LocalModelStore>: TranscriptionEngine {
         self.downloadProgressHandler = downloadProgressHandler
     }
 
-    public var descriptor: TranscriptionEngineDescriptor { Store.descriptor(for: modelVariant) }
+    public var descriptor: TranscriptionEngineDescriptor {
+        TranscriptionEngineDescriptor(
+            id: Store.catalog.engineID,
+            displayName: Store.engineName(for: modelVariant),
+            supportsAutomaticLanguageDetection: true
+        )
+    }
+
     public var supportsWordSpeakers: Bool { Store.supportsWordSpeakers }
-    public func supportsLocale(_ locale: Locale?) -> Bool { Store.supportsLocale(locale, for: modelVariant) }
+    public func supportsLocale(_ locale: Locale?) -> Bool { Store.catalog.supportsLocale(locale, for: modelVariant) }
 
     public func transcribe(
         recordingId: UUID,
