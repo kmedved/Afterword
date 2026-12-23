@@ -874,7 +874,8 @@ final class PhoneDictationSessionService: ObservableObject {
                         style: job.style,
                         vocabulary: preferences.vocabulary,
                         tier: cleanupTier,
-                        config: cloudConfig
+                        config: cloudConfig,
+                        log: self.log
                     )
                     guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
                     if cleaned.outcome == .applied, job.style != .verbatim {
@@ -1419,8 +1420,9 @@ final class PhoneCleanupTaggerInstaller: ObservableObject {
     }
 }
 
-/// Automatic tries text-only cleanup with the selected model, then Fast Local when offline
-/// or unkeyed. Explicit tiers stay pinned even if another provider has a saved key.
+/// Automatic tries text-only cleanup with the selected model, then Fast Local when offline,
+/// unkeyed, or the provider rejects the key, is out of quota or is down. Explicit tiers stay
+/// pinned even if another provider has a saved key.
 ///
 /// API keys stay strictly in Afterword's shared Keychain access group (never the App Group
 /// files, UserDefaults, logs, or CloudKit), so both the warm session and the keyboard extension
@@ -1489,12 +1491,13 @@ enum PhoneDictationCleanup {
         vocabulary: DictationVocabulary,
         tier: DictationCleanupTier,
         config: DictationCloudCleanupConfig,
-        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String? = { PhoneKeychainStore.loadAPIKey(for: $0) }
+        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String? = { PhoneKeychainStore.loadAPIKey(for: $0) },
+        log: AppLog? = nil
     ) async -> Result {
         let trimmed = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !DictationCleanupSkipPolicy.shouldSkipLLM(text: trimmed, style: style),
-              let resolved = stage(for: tier, config: config, apiKeyProvider: apiKeyProvider) else {
+              let resolved = stage(for: tier, config: config, apiKeyProvider: apiKeyProvider, log: log) else {
             return Result(text: formatted, outcome: .skipped, milliseconds: 0)
         }
         let request = DictationCleanupRequest(
@@ -1543,7 +1546,8 @@ enum PhoneDictationCleanup {
     static func stage(
         for tier: DictationCleanupTier,
         config: DictationCloudCleanupConfig,
-        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String?
+        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String?,
+        log: AppLog? = nil
     ) -> (stage: any DictationCleanupStage, deadline: Duration)? {
         let timeout = Duration.milliseconds(config.effectiveTimeoutMs)
         switch tier {
@@ -1560,7 +1564,7 @@ enum PhoneDictationCleanup {
             // The on-device model's first token can take a moment after a cold start.
             return (PhoneFoundationModelsCleanupStage(), max(timeout, .milliseconds(3_500)))
         case .automatic, .anthropicCloud:
-            let cloud = PhoneCloudCleanupStage(config: config, apiKeyProvider: apiKeyProvider)
+            let cloud = PhoneCloudCleanupStage(config: config, apiKeyProvider: apiKeyProvider, log: log)
             guard tier == .automatic else { return (cloud, timeout) }
             let automatic = AutomaticCleanupStage(cloud: cloud) {
                 stage(for: .localTagger, config: config, apiKeyProvider: apiKeyProvider)?.stage
@@ -1694,6 +1698,7 @@ struct PhoneCloudCleanupStage: DictationCleanupStage {
     let config: DictationCloudCleanupConfig
     let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
     var client = CloudCleanupClient()
+    var log: AppLog?
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         guard !request.isSecureTarget else { throw AnthropicCleanupError.secureTarget }
@@ -1701,8 +1706,16 @@ struct PhoneCloudCleanupStage: DictationCleanupStage {
             throw AnthropicCleanupError.missingAPIKey
         }
         let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
-        let text = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
-        return PhoneDictationCleanup.stripWrappers(text)
+        do {
+            let text = try await client.cleanup(prompt: built, apiKey: apiKey, config: config)
+            return PhoneDictationCleanup.stripWrappers(text)
+        } catch {
+            // Automatic runs Fast Local after most of these, so only this line shows a dead key.
+            if !Task.isCancelled {
+                log?.warning("Cloud cleanup failed (\(config.model.provider.shortName) \(TranslationPipeline.reason(for: error)))")
+            }
+            throw error
+        }
     }
 }
 

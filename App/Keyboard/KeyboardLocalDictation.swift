@@ -1926,7 +1926,7 @@ enum KeyboardFoundationCleanup {
 /// (`$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID)`, never App Group files or UserDefaults),
 /// enforces `DictationCleanupSkipPolicy`, races HTTPS cleanup against a strict 2.0 s deadline,
 /// validates output and restores spelling and style. Only Automatic can return nil, asking
-/// the caller to run Fast Local when the key or network is unavailable.
+/// the caller to run Fast Local when the key, the network or the provider is unavailable.
 enum KeyboardCloudCleanup {
     private static let keychainService = "com.kmedved.afterword.dictation"
     private static let deadline: Duration = .milliseconds(2_000)
@@ -1988,8 +1988,6 @@ enum KeyboardCloudCleanup {
                 wasCold: nil
             )
         case .value(.failure(let error)):
-            if preferences.hostCleanupTier == .automatic, !Task.isCancelled,
-               AutomaticCleanupStage.isUnavailable(error) { return nil }
             let reason: String
             if let cloudErr = error as? AnthropicCleanupError {
                 switch cloudErr {
@@ -2005,6 +2003,17 @@ enum KeyboardCloudCleanup {
             } else {
                 let ns = error as NSError
                 reason = "\(ns.domain):\(ns.code)"
+            }
+            if preferences.hostCleanupTier == .automatic, !Task.isCancelled,
+               AutomaticCleanupStage.isUnavailable(error) {
+                // The dictation's own line reports Fast Local, so only this one shows a dead key.
+                KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("cloud cleanup:", [
+                    ("result", "unavailable"),
+                    ("engine", model.rawValue),
+                    ("reason", reason),
+                    ("ms", String(ms)),
+                ]))
+                return nil
             }
             return KeyboardFoundationCleanup.Outcome(
                 text: formatted, status: "failed", milliseconds: ms, wasCold: nil, reason: reason

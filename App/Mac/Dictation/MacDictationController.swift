@@ -1740,7 +1740,8 @@ final class MacDictationController: ObservableObject {
             targetWindowTitle: targetWindowTitle,
             isSecure: blocksCleanup,
             hasSelectionForEdit: hasSelection,
-            hasConfiguredCloudKey: hasSelectedCloudAPIKey
+            hasConfiguredCloudKey: hasSelectedCloudAPIKey,
+            log: log
         )
         if cleanupResolution.usesCloud && !hasSelectedCloudAPIKey {
             log.warning("Cloud cleanup skipped: no \(prefs.cloudCleanup.model.provider.displayName) API key saved in Keychain")

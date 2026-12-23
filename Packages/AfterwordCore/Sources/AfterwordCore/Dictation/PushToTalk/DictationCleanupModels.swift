@@ -970,7 +970,11 @@ public struct AnthropicCleanupClient: Sendable {
     public static func parseResponse(data: Data, statusCode: Int) throws -> String {
         guard (200...299).contains(statusCode) else {
             let msg = String(data: data, encoding: .utf8) ?? ""
-            throw AnthropicCleanupError.httpError(statusCode, msg)
+            // Anthropic answers an empty balance or a reached spend limit with 400. Reported as 402,
+            // so it isn't taken for a malformed request.
+            let outOfCredit = statusCode == 400
+                && (msg.contains("credit balance is too low") || msg.contains("API usage limits"))
+            throw AnthropicCleanupError.httpError(outOfCredit ? 402 : statusCode, msg)
         }
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw AnthropicCleanupError.invalidResponse
@@ -1080,7 +1084,10 @@ public struct GeminiCleanupClient: Sendable {
     public static func parseResponse(data: Data, statusCode: Int) throws -> String {
         guard (200...299).contains(statusCode) else {
             let msg = String(data: data, encoding: .utf8) ?? ""
-            throw AnthropicCleanupError.httpError(statusCode, msg)
+            // Gemini answers an invalid or expired key with 400. Reported as 401, like the other
+            // providers' rejected keys, so it isn't taken for a malformed request.
+            let rejectedKey = statusCode == 400 && msg.contains("API_KEY_INVALID")
+            throw AnthropicCleanupError.httpError(rejectedKey ? 401 : statusCode, msg)
         }
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw AnthropicCleanupError.invalidResponse

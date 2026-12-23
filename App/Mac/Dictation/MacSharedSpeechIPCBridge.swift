@@ -454,7 +454,8 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
                 targetWindowTitle: nil,
                 isSecure: false,
                 hasSelectionForEdit: false,
-                hasConfiguredCloudKey: hasSelectedCloudAPIKey
+                hasConfiguredCloudKey: hasSelectedCloudAPIKey,
+                log: log
             )
             let output = await DictationPipeline.process(
                 DictationPipeline.Input(
