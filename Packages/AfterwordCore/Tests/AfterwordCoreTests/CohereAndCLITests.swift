@@ -142,8 +142,6 @@ struct CohereAndCLITests {
         let encoded = try JSONEncoder().encode(prefs)
         let decoded = try JSONDecoder().decode(MacDictationPreferences.self, from: encoded)
         #expect(decoded.engine == .cohere2B)
-        #expect(LiveTranscriptionSession.Configuration.cohere2BDictation.maxSegmentSeconds == 20.0)
-        #expect(!LiveTranscriptionSession.Configuration.cohere2BDictation.emitTimingsOnFinalCommit)
     }
 
     @Test("Slaney mel filterbank and Hann window match HuggingFace CohereAsrFeatureExtractor reference")

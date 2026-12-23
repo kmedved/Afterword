@@ -1,7 +1,5 @@
 import Foundation
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: Core agent. Public API is frozen; bodies are stubs to implement.
-
 /// Per-app dictation behavior. Code- and prompt-aware behavior lives here as options, never as
 /// new `DictationStyle` cases (the iPhone keyboard persists and cycles those).
 public struct DictationAppProfile: Codable, Equatable, Sendable {
@@ -224,8 +222,6 @@ public struct DictationCleanupRequest: Sendable, Equatable {
 
 /// The async cleanup slot between the formatter and insertion. A no-op in v2.1.
 public protocol DictationCleanupStage: Sendable {
-    /// Short display name for the HUD ("On-device", "Claude").
-    var displayName: String { get }
     func cleanup(_ request: DictationCleanupRequest) async throws -> String
 }
 
@@ -239,8 +235,6 @@ public struct AutomaticCleanupStage: DictationCleanupStage {
         self.cloud = cloud
         self.local = local
     }
-
-    public var displayName: String { cloud.displayName }
 
     public func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         do {
@@ -338,6 +332,8 @@ public enum DictationPipeline {
         /// Joined to the surrounding text; what gets inserted. Empty means nothing to insert.
         public var insertionText: String
         public var cleanup: DictationCleanupOutcome
+        /// Why cleanup `failed` ("http_401", "over_trimmed", "timeout"); never any dictated text.
+        public var cleanupReason: String?
         public var formatMs: Int
         public var cleanupMs: Int
 
@@ -347,6 +343,7 @@ public enum DictationPipeline {
             cleanedText: String,
             insertionText: String,
             cleanup: DictationCleanupOutcome,
+            cleanupReason: String? = nil,
             formatMs: Int,
             cleanupMs: Int
         ) {
@@ -355,6 +352,7 @@ public enum DictationPipeline {
             self.cleanedText = cleanedText
             self.insertionText = insertionText
             self.cleanup = cleanup
+            self.cleanupReason = cleanupReason
             self.formatMs = formatMs
             self.cleanupMs = cleanupMs
         }
@@ -400,6 +398,7 @@ public enum DictationPipeline {
 
         var cleaned = formatted
         var outcome = DictationCleanupOutcome.skipped
+        var failure: String?
         var cleanupMs = 0
         let activeCustomMode = preferences.activeCustomMode
         // Select-to-Rewrite needs the user's opt-in, a non-secure field, and a target that isn't a
@@ -442,17 +441,17 @@ public enum DictationPipeline {
             case let .value(.success(text)):
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
-                    outcome = .failed
+                    (outcome, failure) = (.failed, "empty")
                 } else if effectiveSelectedText == nil, style != .verbatim {
-                    if input.applyCleanupGuards,
-                       !DictationCleanupGuard.accepts(
-                           original: formatted,
-                           candidate: trimmed,
-                           style: style,
-                           glossaryTerms: preferences.vocabulary.cleanedTerms,
-                           isCommonWord: input.isWord
-                       ).accepted {
-                        outcome = .failed
+                    let verdict = !input.applyCleanupGuards ? .ok : DictationCleanupGuard.accepts(
+                        original: formatted,
+                        candidate: trimmed,
+                        style: style,
+                        glossaryTerms: preferences.vocabulary.cleanedTerms,
+                        isCommonWord: input.isWord
+                    )
+                    if !verdict.accepted {
+                        (outcome, failure) = (.failed, verdict.reason)
                     } else {
                         // An LLM may re-case or "correct" dictionary words, or tack a final period
                         // onto a `.casual` / `endsWithPeriod == false` utterance; restore both.
@@ -469,8 +468,8 @@ public enum DictationPipeline {
                     cleaned = trimmed
                     outcome = .applied
                 }
-            case .value(.failure):
-                outcome = .failed
+            case let .value(.failure(error)):
+                (outcome, failure) = (.failed, TranslationPipeline.reason(for: error))
             case .deadline, .hidden:
                 outcome = Task.isCancelled ? .failed : .timedOut
             }
@@ -503,6 +502,7 @@ public enum DictationPipeline {
             cleanedText: cleaned,
             insertionText: insertion,
             cleanup: outcome,
+            cleanupReason: failure,
             formatMs: formatMs,
             cleanupMs: cleanupMs
         )

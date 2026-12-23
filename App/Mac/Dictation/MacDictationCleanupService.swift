@@ -1,17 +1,13 @@
 #if os(macOS)
 import AfterwordCore
 import Foundation
-#if canImport(FoundationModels)
 import FoundationModels
-#endif
 
 // MARK: - On-Device Apple Foundation Models Cleanup Stage
 
 /// Runs dictation cleanup & Select-to-Rewrite completely on-device via Apple Intelligence's
 /// `FoundationModels.framework` (`SystemLanguageModel.default`). Never touches the network.
 struct FoundationModelsCleanupStage: DictationCleanupStage, Sendable {
-    var displayName: String { "On-Device AI" }
-
     let includeSurroundingContext: Bool
     let locale: Locale?
 
@@ -26,11 +22,8 @@ struct FoundationModelsCleanupStage: DictationCleanupStage, Sendable {
         customMode: DictationCustomMode?,
         locale: Locale?
     ) {
-        #if canImport(FoundationModels)
-        guard #available(macOS 26.0, *),
-              case .available = SystemLanguageModel.default.availability else { return }
-        let targetLocale = locale ?? Locale.current
-        guard SystemLanguageModel.default.supportsLocale(targetLocale) else { return }
+        guard case .available = SystemLanguageModel.default.availability,
+              SystemLanguageModel.default.supportsLocale(locale ?? Locale.current) else { return }
         let request = DictationCleanupRequest(
             text: "",
             style: style,
@@ -41,37 +34,24 @@ struct FoundationModelsCleanupStage: DictationCleanupStage, Sendable {
         let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
         let session = LanguageModelSession(instructions: built.systemPrompt)
         session.prewarm()
-        #endif
     }
 
     static func availabilityDescription() -> (available: Bool, label: String) {
-        #if canImport(FoundationModels)
-        if #available(macOS 26.0, *) {
-            switch SystemLanguageModel.default.availability {
-            case .available:
-                return (true, "Ready (On-Device)")
-            case .unavailable(let reason):
-                switch reason {
-                case .appleIntelligenceNotEnabled:
-                    return (false, "Enable Apple Intelligence in System Settings")
-                case .deviceNotEligible:
-                    return (false, "Mac not eligible for Apple Intelligence")
-                case .modelNotReady:
-                    return (false, "Downloading on-device model…")
-                @unknown default:
-                    return (false, "Unavailable on this Mac")
-                }
-            }
+        switch SystemLanguageModel.default.availability {
+        case .available:
+            (true, "Ready (On-Device)")
+        case .unavailable(.appleIntelligenceNotEnabled):
+            (false, "Enable Apple Intelligence in System Settings")
+        case .unavailable(.deviceNotEligible):
+            (false, "Mac not eligible for Apple Intelligence")
+        case .unavailable(.modelNotReady):
+            (false, "Downloading on-device model…")
+        case .unavailable:
+            (false, "Unavailable on this Mac")
         }
-        #endif
-        return (false, "Requires macOS 26+")
     }
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
-        #if canImport(FoundationModels)
-        guard #available(macOS 26.0, *) else {
-            throw CleanupServiceError.unavailable("Apple Foundation Models requires macOS 26+.")
-        }
         guard case .available = SystemLanguageModel.default.availability else {
             throw CleanupServiceError.unavailable(Self.availabilityDescription().label)
         }
@@ -101,9 +81,6 @@ struct FoundationModelsCleanupStage: DictationCleanupStage, Sendable {
             throw CleanupServiceError.emptyResponse
         }
         return cleaned
-        #else
-        throw CleanupServiceError.unavailable("FoundationModels framework unavailable.")
-        #endif
     }
 
     static func stripWrappers(_ raw: String) -> String {
@@ -127,8 +104,6 @@ struct FoundationModelsCleanupStage: DictationCleanupStage, Sendable {
 /// Calls a local OpenAI-compatible `/v1/chat/completions` endpoint (loopback-only by default so
 /// dictated text never leaves the Mac unexpectedly).
 struct LocalLLMCleanupStage: DictationCleanupStage, Sendable {
-    var displayName: String { "Local LLM" }
-
     let config: DictationCloudCleanupConfig
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
@@ -182,8 +157,6 @@ struct LocalLLMCleanupStage: DictationCleanupStage, Sendable {
 /// Claude, or OpenAI), honoring the password-manager deny-list,
 /// secure-target guard, Keychain-only BYOK key, and refusal/offline fallback.
 struct CloudCleanupStage: DictationCleanupStage, Sendable {
-    var displayName: String { config.model.provider.shortName }
-
     let config: DictationCloudCleanupConfig
     let extraDeniedBundleIDs: [String]
     let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
@@ -207,6 +180,21 @@ struct CloudCleanupStage: DictationCleanupStage, Sendable {
         self.apiKeyProvider = apiKeyProvider
         self.client = client
         self.log = log
+    }
+
+    /// Opens the provider's connection while the user is still speaking, so the text doesn't wait for
+    /// a TLS handshake (about 150 ms). It sends nothing of the dictation, and no key; `client` uses
+    /// the same session.
+    static func openConnection(for model: DictationCloudModel) {
+        let endpoint = switch model.provider {
+        case .google: GeminiCleanupClient.endpointURL(for: model)
+        case .anthropic: AnthropicCleanupClient.endpointURL
+        case .openai: OpenAICleanupClient.endpointURL
+        }
+        guard let root = URL(string: "/", relativeTo: endpoint) else { return }
+        var request = URLRequest(url: root, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+        request.httpMethod = "HEAD"
+        URLSession.shared.dataTask(with: request).resume()
     }
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
@@ -238,8 +226,6 @@ struct CloudCleanupStage: DictationCleanupStage, Sendable {
         }
     }
 }
-
-typealias AnthropicCloudCleanupStage = CloudCleanupStage
 
 // MARK: - Factory
 

@@ -243,7 +243,7 @@ struct LiveSessionLastBatchTests {
         let speech = (0..<32_000).map { _ in Float.random(in: -0.2...0.2, using: &generator) }
         for emitPartial in [true, false] {
             let calls = Counter()
-            let session = LiveTranscriptionSession(configuration: .cohere2BDictation, decoder: { _, _ in
+            let session = LiveTranscriptionSession(configuration: .general, decoder: { _, _ in
                 calls.bump()
                 return LiveTranscriptionDecodeResult(text: "hello", words: [])
             }, onEvent: { _ in })

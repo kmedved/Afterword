@@ -6,6 +6,15 @@ import Testing
 import Darwin
 #endif
 
+private extension SharedSpeechIPCStreamParser {
+    /// `[Float]` as the little-endian IEEE-754 bytes a client sends.
+    static func encodeFloat32LE(_ samples: [Float]) -> Data {
+        samples.reduce(into: Data()) { data, sample in
+            withUnsafeBytes(of: sample.bitPattern.littleEndian) { data.append(contentsOf: $0) }
+        }
+    }
+}
+
 @Suite("Shared-Speech IPC Protocol & Lock")
 struct SharedSpeechIPCProtocolTests {
     @Test("Stream parser handles 1-byte splits across NDJSON and raw Float32LE audio")
@@ -28,7 +37,6 @@ struct SharedSpeechIPCProtocolTests {
         for byte in wire {
             events.append(contentsOf: try parser.feed(Data([byte])))
         }
-        #expect(!parser.hasIncompleteFrame)
         #expect(events.count == 4)
         #expect(events[0] == .message(.hello(v: 1, client: "t3-tabs", clientVersion: "2.5.0")))
         #expect(events[1] == .message(.begin(SharedSpeechIPCBeginRequest(
@@ -460,10 +468,8 @@ struct SharedSpeechIPCServerTests {
 
     private static var allowedPeer: SharedSpeechPeerIdentity {
         SharedSpeechPeerIdentity(
-            uid: geteuid(),
             pid: getpid(),
-            signingIdentifier: "local.t3tabs.desktop",
-            teamIdentifier: SharedSpeechIPCProtocol.defaultTeamIdentifier
+            signingIdentifier: "local.t3tabs.desktop"
         )
     }
 

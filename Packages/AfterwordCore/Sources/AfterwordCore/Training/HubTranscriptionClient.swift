@@ -168,6 +168,8 @@ public final class HubTranscriptionClient: @unchecked Sendable {
     private let session: URLSession
     private let lock = NSLock()
     private var lastWarmByURL: [String: ContinuousClock.Instant] = [:]
+    /// Whether each hub answered the last time it was asked (a ping, or a transcription).
+    private var answeredByURL: [String: Bool] = [:]
     private var activeTasks: [UUID: Task<(Data, URLResponse), any Error>] = [:]
     /// Monotonic counter bumped by `abortActiveRequests()` so a hide during encoding never starts a request.
     private var abortGeneration: UInt64 = 0
@@ -222,7 +224,21 @@ public final class HubTranscriptionClient: @unchecked Sendable {
         request.httpMethod = "GET"
         request.timeoutInterval = 1.5
         request.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
-        session.dataTask(with: request) { _, _, _ in }.resume()
+        session.dataTask(with: request) { [self] _, response, _ in
+            note(answered: response != nil, by: endpoint)
+        }.resume()
+    }
+
+    /// Whether `endpoint`'s hub answered when last asked (false until it has): a dictation waits
+    /// for its text only then. Away from home a silent hub would otherwise hold up every one.
+    public static func isAnswering(_ endpoint: TrainingHubEndpoint) -> Bool { shared.isAnswering(endpoint) }
+
+    func isAnswering(_ endpoint: TrainingHubEndpoint) -> Bool {
+        lock.withLock { answeredByURL[endpoint.url] ?? false }
+    }
+
+    private func note(answered: Bool, by endpoint: TrainingHubEndpoint) {
+        lock.withLock { answeredByURL[endpoint.url] = answered }
     }
 
     /// Sends raw 16 kHz mono little-endian Int16 PCM to `<hub>/v1/transcribe`.
@@ -277,9 +293,11 @@ public final class HubTranscriptionClient: @unchecked Sendable {
             let code = (error as? URLError)?.code
             let reason: HubTranscriptionMissReason = Task.isCancelled || error is CancellationError || code == .cancelled ? .cancelled
                 : code == .timedOut ? .deadlineExceeded : .offline
+            if reason != .cancelled { note(answered: false, by: endpoint) }
             return .miss(reason: reason, totalMs: started.elapsedMilliseconds)
         }
 
+        note(answered: true, by: endpoint)
         let totalMs = started.elapsedMilliseconds
         guard let http = response as? HTTPURLResponse else {
             return .miss(reason: .invalidReply, totalMs: totalMs)

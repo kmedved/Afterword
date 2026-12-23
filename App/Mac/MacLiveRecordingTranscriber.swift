@@ -36,10 +36,6 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         self.log = log
     }
 
-    var combinedPreviewText: String {
-        LiveTranscriptionSession.joinSegments(committedSegments + (partialText.isEmpty ? [] : [partialText]))
-    }
-
     /// Starts a live transcription session and returns a non-blocking 16 kHz PCM sink for
     /// `AudioCaptureService.livePCMObserver`, or `nil` if no fast local live model is installed.
     func startIfAvailable(
@@ -67,9 +63,6 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         }
 
         statusNote = nil
-        committedSegments = []
-        committedText = ""
-        partialText = ""
         activeLocale = locale
         activeEngineID = selected.engineID
         activeModelVariant = selected.modelVariant
@@ -126,9 +119,9 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         let log = self.log
         let feeder = LiveTranscriptionFeeder(
             priority: .utility,
-            onError: .continue({ error in
+            onError: { error in
                 log.warning("Live recording transcription chunk failed: \(error.localizedDescription)")
-            })
+            }
         ) { samples, emitPartial in
             try await liveSession.append(samples: samples, emitPartial: emitPartial)
         }
@@ -172,12 +165,7 @@ final class MacLiveRecordingTranscriber: ObservableObject {
             log.warning("Live recording transcription finish failed: \(error.localizedDescription)")
         }
 
-        self.session = nil
-        self.isActive = false
-        self.partialText = ""
-        self.activeEngineID = nil
-        self.activeModelVariant = nil
-        self.activeLocale = nil
+        endSession()
         await cohereStore.unloadDictationModel()
         _ = await parakeetStore.unloadDictationModel()
         return transcript
@@ -186,11 +174,15 @@ final class MacLiveRecordingTranscriber: ObservableObject {
     func cancel() {
         feeder?.cancel()
         feeder = nil
-        session = nil
-        isActive = false
+        endSession()
         engineLabel = nil
         committedSegments = []
         committedText = ""
+    }
+
+    private func endSession() {
+        session = nil
+        isActive = false
         partialText = ""
         activeEngineID = nil
         activeModelVariant = nil

@@ -1,7 +1,5 @@
 import Foundation
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: Core agent. Public API is frozen; bodies are stubs to implement.
-
 /// Stage timestamps for one dictation, in seconds on one monotonic clock
 /// (`ProcessInfo.systemUptime`). Unset stages are nil.
 public struct DictationStageTimings: Codable, Equatable, Sendable {

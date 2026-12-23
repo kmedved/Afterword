@@ -2,7 +2,6 @@
 import AfterwordCore
 import AppKit
 import Foundation
-import Speech
 import Synchronization
 
 /// Bridges `SharedSpeechIPCServer` (`~/Library/Application Support/Afterword/shared-speech/engine.sock`)
@@ -15,7 +14,6 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         var preferences: MacDictationPreferences
         var projectSymbols: [String]
         var hasSelectedCloudAPIKey: Bool
-        var transcriber: MacDictationTranscriber
         var isTrainingCapturing: Bool
     }
 
@@ -25,6 +23,7 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
     private let socketURL: URL
     private let log: AppLog
     private var server: SharedSpeechIPCServer?
+    private var didLogFailure = false
 
     init(
         controller: MacDictationController,
@@ -44,6 +43,7 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         server?.isRunning ?? false
     }
 
+    /// Safe to call again while another copy holds the socket (only the first failure is logged).
     func start() {
         guard server == nil else { return }
         let log = self.log
@@ -61,10 +61,9 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         do {
             try created.start()
             server = created
-        } catch SharedSpeechIPCServerError.alreadyOwnedByAnotherProcess {
-            log.info("Shared-speech IPC socket is owned by another Afterword instance; skipping bind")
         } catch {
-            log.warning("Could not start shared-speech IPC server: \(error.localizedDescription)")
+            if !didLogFailure { log.warning("Could not start shared-speech IPC server: \(error.localizedDescription)") }
+            didLogFailure = true
         }
     }
 
@@ -79,19 +78,10 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         let prefs: MacDictationPreferences = await MainActor.run { [weak controller] in
             controller?.preferences ?? MacDictationPreferences()
         }
-        let installedCohere = await transcriber.installedCohereVariants()
-        let installedParakeet = await transcriber.installedParakeetVariants()
-        let resolved = await transcriber.resolveEngine(prefs.engine, parakeetVariant: prefs.parakeetVariant)
-        let descriptor = Self.engineDescriptor(for: resolved)
-        let ready = Self.isEngineReady(
-            resolved: resolved,
-            installedCohere: installedCohere,
-            installedParakeet: installedParakeet
-        )
+        let model = await transcriber.resolveModel(prefs.engine, parakeetVariant: prefs.parakeetVariant)
+        let ready = await transcriber.isReady(model)
         if ready {
-            await MainActor.run { [weak controller] in
-                controller?.warmEngineForIPC()
-            }
+            await MainActor.run { [weak controller] in controller?.warmEngine(forIPC: true) }
         }
 
         #if AFTERWORD_OWNER_BUILD
@@ -101,9 +91,9 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         #endif
 
         return SharedSpeechIPCEngineInfo(
-            engine: descriptor.engine,
-            engineID: descriptor.engineID,
-            engineDisplayName: descriptor.displayName,
+            engine: model.variant ?? model.engineID,
+            engineID: model.engineID,
+            engineDisplayName: model.name,
             ready: ready,
             capabilities: capabilities
         )
@@ -117,11 +107,13 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         guard let lockToken = sessionLock.tryAcquire(.ipc(sessionID: request.id)) else {
             throw SharedSpeechIPCBackendError.busy("Afterword dictation is busy")
         }
+        // The handle lets go of the lock once there is one.
+        var hasBegun = false
+        defer { if !hasBegun { sessionLock.release(lockToken) } }
 
         guard let snapshot = await MainActor.run(body: { [weak controller] in
             controller?.ipcSessionSnapshot()
         }) else {
-            sessionLock.release(lockToken)
             throw SharedSpeechIPCBackendError.engineUnavailable("Afterword dictation controller unavailable")
         }
 
@@ -135,11 +127,7 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         }
 
         let effectiveBundleID = request.appBundleId ?? peer.signingIdentifier
-        let resolved = await snapshot.transcriber.resolveEngine(
-            sessionPrefs.engine,
-            parakeetVariant: sessionPrefs.parakeetVariant
-        )
-        let descriptor = Self.engineDescriptor(for: resolved)
+        let model = await transcriber.resolveModel(sessionPrefs.engine, parakeetVariant: sessionPrefs.parakeetVariant)
 
         if request.runPipeline {
             let resolvedTier = sessionPrefs.resolvedCleanupTier(
@@ -163,23 +151,16 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
 
         let session: any MacDictationRecognitionSession
         do {
-            session = try await snapshot.transcriber.beginSession(
+            session = try await transcriber.beginSession(
                 engine: sessionPrefs.engine,
                 parakeetVariant: sessionPrefs.parakeetVariant,
                 context: context
             )
-        } catch let error as MacDictationTranscriber.TranscriberError {
-            sessionLock.release(lockToken)
-            switch error {
-            case .modelNotInstalled, .modelBeingRemoved, .appleSpeechUnavailable,
-                 .appleSpeechModelInstalling, .unsupportedLocale:
-                throw SharedSpeechIPCBackendError.engineUnavailable(error.localizedDescription)
-            case .failed:
-                throw SharedSpeechIPCBackendError.transcriptionFailed(error.localizedDescription)
-            }
         } catch {
-            sessionLock.release(lockToken)
-            throw SharedSpeechIPCBackendError.transcriptionFailed(error.localizedDescription)
+            switch error as? MacDictationTranscriber.TranscriberError {
+            case nil, .failed: throw SharedSpeechIPCBackendError.transcriptionFailed(error.localizedDescription)
+            default: throw SharedSpeechIPCBackendError.engineUnavailable(error.localizedDescription)
+            }
         }
 
         #if AFTERWORD_OWNER_BUILD
@@ -197,85 +178,41 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         }
 
         let handle = MacSharedSpeechIPCSessionHandle(
-            request: request,
-            engine: descriptor.engine,
-            engineID: descriptor.engineID,
-            effectiveBundleID: effectiveBundleID,
-            peerAppName: peerAppName,
-            sessionPreferences: sessionPrefs,
-            projectSymbols: snapshot.projectSymbols,
-            hasSelectedCloudAPIKey: snapshot.hasSelectedCloudAPIKey,
+            context: .init(
+                request: request,
+                model: model,
+                bundleID: effectiveBundleID,
+                appName: peerAppName,
+                preferences: sessionPrefs,
+                projectSymbols: snapshot.projectSymbols,
+                hasSelectedCloudAPIKey: snapshot.hasSelectedCloudAPIKey,
+                keepsTrainingAudio: bufferTrainingAudio
+            ),
             session: session,
             sessionLock: sessionLock,
             lockToken: lockToken,
-            bufferTrainingAudio: bufferTrainingAudio,
             controller: controller,
             log: log
         )
+        hasBegun = true
         handle.startPartials(onPartial: onPartial)
         return handle
-    }
-
-    // MARK: - Helpers
-
-    private static func engineDescriptor(
-        for resolved: (engine: MacDictationEngineChoice, parakeetVariant: String)
-    ) -> (engine: String, engineID: String, displayName: String) {
-        switch resolved.engine {
-        case .cohere2B:
-            return (CohereModelCatalog.cohere2BID, CohereModelCatalog.engineID, "Cohere 2.0 (2B)")
-        case .cohereNano:
-            return (CohereModelCatalog.cohereNanoID, CohereModelCatalog.engineID, "Cohere 2.0 Nano")
-        case .parakeet:
-            let variant = resolved.parakeetVariant
-            let full = ParakeetModelCatalog.preset(for: variant)?.displayName ?? variant
-            let display = full.firstIndex(of: "(").map { full[..<$0].trimmingCharacters(in: .whitespaces) } ?? full
-            return (variant, ParakeetModelCatalog.engineID, display)
-        case .appleSpeech, .automatic:
-            return (AppleSpeechTranscriptionEngine.engineID, AppleSpeechTranscriptionEngine.engineID, "Apple Speech")
-        }
-    }
-
-    private static func isEngineReady(
-        resolved: (engine: MacDictationEngineChoice, parakeetVariant: String),
-        installedCohere: Set<String>,
-        installedParakeet: Set<String>
-    ) -> Bool {
-        switch resolved.engine {
-        case .cohere2B:
-            return installedCohere.contains(CohereModelCatalog.cohere2BID)
-        case .cohereNano:
-            return installedCohere.contains(CohereModelCatalog.cohereNanoID)
-        case .parakeet:
-            return installedParakeet.contains(resolved.parakeetVariant)
-        case .appleSpeech, .automatic:
-            if #available(macOS 26.0, *) { return SpeechTranscriber.isAvailable }
-            return false
-        }
     }
 }
 
 // MARK: - Per-Session Handle
 
 private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandle, @unchecked Sendable {
-    private struct PendingCommit: Sendable {
-        var text: String
-        var rawText: String
-        var formattedText: String
-        var cleanedText: String
-        var engineID: String
-        var model: String?
-        var selectedEngine: String
-        var style: DictationStyle
-        var cleanupOutcome: DictationCleanupOutcome
-        var cleanupMs: Int
-        var appBundleID: String?
-        var appName: String?
-        var audioDurationMs: Int
-        var timings: DictationStageTimings
-        var samples: [Float]
-        var historyAllowedAtStart: Bool
-        var trainingAllowedAtStart: Bool
+    /// What the session was begun with.
+    struct Context: Sendable {
+        var request: SharedSpeechIPCBeginRequest
+        var model: MacDictationModel
+        var bundleID: String
+        var appName: String
+        var preferences: MacDictationPreferences
+        var projectSymbols: [String]
+        var hasSelectedCloudAPIKey: Bool
+        var keepsTrainingAudio: Bool
     }
 
     private struct State {
@@ -283,143 +220,93 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
         var finished = false
         var lockToken: SharedSpeechSessionLock.Token?
         var partialsTask: Task<Void, Never>?
-        var capturedSamples: [Float] = []
-        var pendingCommit: PendingCommit?
+        var samples: [Float] = []
+        /// Saved once the client has the text (`commitDeliveredResult`).
+        var pendingCommit: MacFinishedDictation?
     }
 
-    let engine: String
-    let engineID: String
-
-    private let request: SharedSpeechIPCBeginRequest
-    private let effectiveBundleID: String
-    private let peerAppName: String
-    private let sessionPreferences: MacDictationPreferences
-    private let projectSymbols: [String]
-    private let hasSelectedCloudAPIKey: Bool
+    private let context: Context
     private let session: any MacDictationRecognitionSession
     private let sessionLock: SharedSpeechSessionLock
-    private let bufferTrainingAudio: Bool
     private weak var controller: MacDictationController?
     private let log: AppLog
     private let state: Mutex<State>
 
     init(
-        request: SharedSpeechIPCBeginRequest,
-        engine: String,
-        engineID: String,
-        effectiveBundleID: String,
-        peerAppName: String,
-        sessionPreferences: MacDictationPreferences,
-        projectSymbols: [String],
-        hasSelectedCloudAPIKey: Bool,
+        context: Context,
         session: any MacDictationRecognitionSession,
         sessionLock: SharedSpeechSessionLock,
         lockToken: SharedSpeechSessionLock.Token,
-        bufferTrainingAudio: Bool,
         controller: MacDictationController?,
         log: AppLog
     ) {
-        self.request = request
-        self.engine = engine
-        self.engineID = engineID
-        self.effectiveBundleID = effectiveBundleID
-        self.peerAppName = peerAppName
-        self.sessionPreferences = sessionPreferences
-        self.projectSymbols = projectSymbols
-        self.hasSelectedCloudAPIKey = hasSelectedCloudAPIKey
+        self.context = context
         self.session = session
         self.sessionLock = sessionLock
-        self.bufferTrainingAudio = bufferTrainingAudio
         self.controller = controller
         self.log = log
-        self.state = Mutex(State(lockToken: lockToken))
+        state = Mutex(State(lockToken: lockToken))
     }
 
-    deinit {
-        if let token = state.withLock({ s -> SharedSpeechSessionLock.Token? in
-            let t = s.lockToken
-            s.lockToken = nil
-            return t
-        }) {
-            sessionLock.release(token)
-        }
-    }
+    deinit { releaseLock() }
+
+    var engine: String { context.model.variant ?? context.model.engineID }
+    var engineID: String { context.model.engineID }
 
     func startPartials(onPartial: @escaping @Sendable (String) -> Void) {
         guard let partials = session.partials else { return }
         let task = Task.detached(priority: .userInitiated) { [weak self] in
             for await text in partials {
-                guard let self, !Task.isCancelled else { break }
-                let active = self.state.withLock { !$0.cancelled && !$0.finished }
-                guard active else { break }
+                guard let self, self.isActive else { break }
                 onPartial(text)
             }
         }
-        let installed = state.withLock { s -> Bool in
-            guard !s.cancelled && !s.finished else { return false }
-            s.partialsTask = task
-            return true
+        let isActive = state.withLock { state in
+            state.partialsTask = task
+            return !state.cancelled && !state.finished
         }
-        if !installed {
-            task.cancel()
-        }
+        if !isActive { task.cancel() }
     }
 
     func appendAudio(_ samples: [Float]) {
-        guard !samples.isEmpty else { return }
-        let mayAppend = state.withLock { s -> Bool in
-            guard !s.cancelled && !s.finished else { return false }
-            if bufferTrainingAudio,
-               s.capturedSamples.count + samples.count <= SharedSpeechIPCProtocol.maxSessionSamples {
-                s.capturedSamples.append(contentsOf: samples)
+        let isActive = state.withLock { state in
+            guard !state.cancelled, !state.finished else { return false }
+            if context.keepsTrainingAudio, state.samples.count + samples.count <= SharedSpeechIPCProtocol.maxSessionSamples {
+                state.samples += samples
             }
             return true
         }
-        guard mayAppend else { return }
-        session.append(samples)
+        if isActive, !samples.isEmpty { session.append(samples) }
     }
 
     func cancel() async {
-        let teardown = state.withLock { s -> (alreadyCancelled: Bool, token: SharedSpeechSessionLock.Token?, partials: Task<Void, Never>?) in
-            let wasCancelled = s.cancelled
-            s.cancelled = true
-            s.capturedSamples.removeAll(keepingCapacity: false)
-            s.pendingCommit = nil
-            let token = s.lockToken
-            s.lockToken = nil
-            let partials = s.partialsTask
-            s.partialsTask = nil
-            return (wasCancelled, token, partials)
+        let (isFirst, partialsTask) = state.withLock { state in
+            defer {
+                state.cancelled = true
+                state.samples = []
+                state.pendingCommit = nil
+            }
+            return (!state.cancelled, state.partialsTask)
         }
-        teardown.partials?.cancel()
-        if let token = teardown.token {
-            sessionLock.release(token)
-        }
-        if !teardown.alreadyCancelled {
-            session.cancel()
-        }
+        partialsTask?.cancel()
+        releaseLock()
+        if isFirst { session.cancel() }
     }
 
     func finish() async throws -> SharedSpeechIPCFinalPayload {
-        let partialsTask = state.withLock { s -> Task<Void, Never>? in
-            guard !s.cancelled && !s.finished else { return nil }
-            s.finished = true
-            let task = s.partialsTask
-            s.partialsTask = nil
-            return task
+        state.withLock { state in
+            state.finished = true
+            state.partialsTask?.cancel()
         }
-        partialsTask?.cancel()
-
-        defer {
-            releaseLockOnce()
-        }
-
-        guard !isCancelled, !Task.isCancelled else {
+        defer { releaseLock() }
+        guard !isCancelled else {
             session.cancel()
             throw CancellationError()
         }
 
-        let asrStart = ProcessInfo.processInfo.systemUptime
+        var timings = DictationStageTimings()
+        timings.asrStart = ProcessInfo.processInfo.systemUptime
+        (timings.keyUp, timings.captureEnd) = (timings.asrStart, timings.asrStart)
         let transcription: MacDictationTranscription
         do {
             transcription = try await session.finish()
@@ -428,135 +315,59 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
         } catch {
             throw SharedSpeechIPCBackendError.transcriptionFailed(error.localizedDescription)
         }
-        let asrEnd = ProcessInfo.processInfo.systemUptime
-
-        guard !isCancelled, !Task.isCancelled else {
-            throw CancellationError()
-        }
+        timings.asrEnd = ProcessInfo.processInfo.systemUptime
+        guard !isCancelled else { throw CancellationError() }
 
         let raw = transcription.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedEngine = transcription.model ?? engine
-        let resolvedEngineID = transcription.engineID
+        let usesPipeline = context.request.runPipeline && !raw.isEmpty
+        let pipelineStart = ContinuousClock.now
+        let output = usesPipeline ? await runPipeline(raw) : DictationPipeline.Output(
+            style: context.preferences.resolvedProfile(forBundleID: context.bundleID).style,
+            formattedText: raw, cleanedText: raw, insertionText: raw, cleanup: .skipped, formatMs: 0, cleanupMs: 0
+        )
+        let pipelineMs = usesPipeline ? MacDictationTranscriber.milliseconds(ContinuousClock.now - pipelineStart) : 0
+        let applied = usesPipeline ? SharedSpeechIPCAppliedStage.appliedStages(
+            runPipeline: true, style: output.style, cleanupOutcome: output.cleanup
+        ) : []
+        timings.formatEnd = ProcessInfo.processInfo.systemUptime
+        timings.insertEnd = timings.formatEnd
 
-        let finalText: String
-        let formattedText: String
-        let cleanedText: String
-        let style: DictationStyle
-        let cleanupOutcome: DictationCleanupOutcome
-        let cleanupMs: Int
-        let pipelineMs: Int
-        let applied: [String]
-
-        if request.runPipeline, !raw.isEmpty {
-            let pipelineStart = ContinuousClock.now
-            let cleanupResolution = MacDictationCleanupFactory.resolve(
-                preferences: sessionPreferences,
-                targetBundleID: effectiveBundleID,
-                targetWindowTitle: nil,
-                isSecure: false,
-                hasSelectionForEdit: false,
-                hasConfiguredCloudKey: hasSelectedCloudAPIKey,
-                log: log
-            )
-            let output = await DictationPipeline.process(
-                DictationPipeline.Input(
+        let text = output.insertionText
+        try state.withLock { state in
+            guard !state.cancelled, !Task.isCancelled else { throw CancellationError() }
+            defer { state.samples = [] }
+            guard context.request.captureHistory, !text.isEmpty else { return }
+            state.pendingCommit = MacFinishedDictation(
+                entry: DictationHistoryEntry(
+                    createdAt: Date(),
+                    text: text,
                     rawText: raw,
-                    appBundleID: effectiveBundleID,
-                    textBefore: request.draftContext?.textBefore,
-                    textAfter: request.draftContext?.textAfter,
-                    selectedText: nil,
-                    isSecureTarget: false,
-                    preferences: sessionPreferences,
-                    projectSymbols: projectSymbols,
-                    isWord: MacDictationController.continuationWordChecker(for: sessionPreferences),
-                    applyCleanupGuards: true
-                ),
-                cleanup: cleanupResolution.stage,
-                cleanupDeadline: cleanupResolution.deadline
-            )
-            pipelineMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - pipelineStart)
-            // Contract v1: return trimmed cleanedText with mid-sentence continuation lowercasing
-            // applied from draftContext, without leading/trailing join spaces.
-            finalText = output.insertionText.trimmingCharacters(in: .whitespacesAndNewlines)
-            formattedText = output.formattedText
-            cleanedText = output.cleanedText
-            style = output.style
-            cleanupOutcome = output.cleanup
-            cleanupMs = output.cleanupMs
-            applied = SharedSpeechIPCAppliedStage.appliedStages(
-                runPipeline: true,
-                style: output.style,
-                cleanupOutcome: output.cleanup
-            )
-        } else {
-            finalText = raw
-            formattedText = raw
-            cleanedText = raw
-            style = sessionPreferences.resolvedProfile(forBundleID: effectiveBundleID).style
-            cleanupOutcome = .skipped
-            cleanupMs = 0
-            pipelineMs = 0
-            applied = []
-        }
-
-        guard !isCancelled, !Task.isCancelled else {
-            throw CancellationError()
-        }
-
-        let formatEnd = ProcessInfo.processInfo.systemUptime
-        let staged: Bool = state.withLock { s in
-            guard !s.cancelled else {
-                s.capturedSamples.removeAll(keepingCapacity: false)
-                s.pendingCommit = nil
-                return false
-            }
-            let capturedSamples = s.capturedSamples
-            s.capturedSamples.removeAll(keepingCapacity: false)
-            if request.captureHistory, !finalText.isEmpty {
-                var timings = DictationStageTimings()
-                timings.keyUp = asrStart
-                timings.captureEnd = asrStart
-                timings.asrStart = asrStart
-                timings.asrEnd = asrEnd
-                timings.formatEnd = formatEnd
-                timings.insertEnd = formatEnd
-                s.pendingCommit = PendingCommit(
-                    text: finalText,
-                    rawText: raw,
-                    formattedText: formattedText,
-                    cleanedText: cleanedText,
-                    engineID: resolvedEngineID,
+                    engineID: transcription.engineID,
                     model: transcription.model,
-                    selectedEngine: sessionPreferences.engine.rawValue,
-                    style: style,
-                    cleanupOutcome: cleanupOutcome,
-                    cleanupMs: cleanupMs,
-                    appBundleID: effectiveBundleID,
-                    appName: peerAppName,
+                    style: output.style,
+                    appBundleID: context.bundleID,
+                    appName: context.appName,
                     audioDurationMs: transcription.audioDurationMs,
-                    timings: timings,
-                    samples: capturedSamples,
-                    historyAllowedAtStart: sessionPreferences.historyEnabled,
-                    trainingAllowedAtStart: bufferTrainingAudio
-                )
-            }
-            return true
-        }
-        guard staged else {
-            throw CancellationError()
+                    insertion: .accessibility,
+                    timings: timings
+                ),
+                output: output,
+                selectedEngine: context.preferences.engine,
+                samples: state.samples
+            )
         }
 
         log.info(
-            "Shared-speech IPC completed (\(effectiveBundleID)): \(finalText.count) chars, "
+            "Shared-speech IPC completed (\(context.bundleID)): \(text.count) chars, "
                 + "audio \(transcription.audioDurationMs) ms, asr \(transcription.finishMs) ms, "
                 + "pipeline \(pipelineMs) ms, applied=[\(applied.joined(separator: ","))]"
         )
 
         return SharedSpeechIPCFinalPayload(
-            text: finalText,
+            text: text,
             rawText: raw,
-            engine: resolvedEngine,
-            engineID: resolvedEngineID,
+            engine: transcription.model ?? engine,
+            engineID: transcription.engineID,
             applied: applied,
             audioDurationMs: transcription.audioDurationMs,
             asrMs: transcription.finishMs,
@@ -564,50 +375,50 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
         )
     }
 
+    /// Contract v1: the trimmed cleaned text, with mid-sentence continuation lowercasing applied from
+    /// `draftContext`, without leading/trailing join spaces.
+    private func runPipeline(_ raw: String) async -> DictationPipeline.Output {
+        let cleanup = MacDictationCleanupFactory.resolve(
+            preferences: context.preferences,
+            targetBundleID: context.bundleID,
+            targetWindowTitle: nil,
+            isSecure: false,
+            hasSelectionForEdit: false,
+            hasConfiguredCloudKey: context.hasSelectedCloudAPIKey,
+            log: log
+        )
+        var output = await DictationPipeline.process(
+            DictationPipeline.Input(
+                rawText: raw,
+                appBundleID: context.bundleID,
+                textBefore: context.request.draftContext?.textBefore,
+                textAfter: context.request.draftContext?.textAfter,
+                preferences: context.preferences,
+                projectSymbols: context.projectSymbols,
+                isWord: MacDictationController.continuationWordChecker(for: context.preferences),
+                applyCleanupGuards: true
+            ),
+            cleanup: cleanup.stage,
+            cleanupDeadline: cleanup.deadline
+        )
+        output.insertionText = output.insertionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return output
+    }
+
     func commitDeliveredResult() async {
-        let pending = state.withLock { s -> PendingCommit? in
-            guard !s.cancelled else {
-                s.pendingCommit = nil
-                return nil
-            }
-            let out = s.pendingCommit
-            s.pendingCommit = nil
-            return out
-        }
-        guard let pending else { return }
+        guard let finished = state.withLock({ $0.pendingCommit.take() }) else { return }
         await controller?.recordIPCDictation(
-            text: pending.text,
-            rawText: pending.rawText,
-            formattedText: pending.formattedText,
-            cleanedText: pending.cleanedText,
-            engineID: pending.engineID,
-            model: pending.model,
-            selectedEngine: pending.selectedEngine,
-            style: pending.style,
-            cleanupOutcome: pending.cleanupOutcome,
-            cleanupMs: pending.cleanupMs,
-            appBundleID: pending.appBundleID,
-            appName: pending.appName,
-            audioDurationMs: pending.audioDurationMs,
-            timings: pending.timings,
-            samples: pending.samples,
-            historyAllowedAtStart: pending.historyAllowedAtStart,
-            trainingAllowedAtStart: pending.trainingAllowedAtStart
+            finished, historyAllowed: context.preferences.historyEnabled, trainingAllowed: context.keepsTrainingAudio
         )
     }
 
-    private var isCancelled: Bool {
-        state.withLock { $0.cancelled }
-    }
+    private var isActive: Bool { state.withLock { !$0.cancelled && !$0.finished } }
 
-    private func releaseLockOnce() {
-        if let token = state.withLock({ s -> SharedSpeechSessionLock.Token? in
-            let t = s.lockToken
-            s.lockToken = nil
-            return t
-        }) {
-            sessionLock.release(token)
-        }
+    private var isCancelled: Bool { Task.isCancelled || state.withLock { $0.cancelled } }
+
+    /// Lets go of the shared session lock, once.
+    private func releaseLock() {
+        if let token = state.withLock({ $0.lockToken.take() }) { sessionLock.release(token) }
     }
 }
 #endif

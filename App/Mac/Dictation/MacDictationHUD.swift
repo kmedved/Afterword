@@ -4,8 +4,6 @@ import AppKit
 import Combine
 import SwiftUI
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: UI agent. API is frozen.
-
 /// The floating push-to-talk pill: a non-activating, click-through panel near the bottom of the
 /// active screen, shown while listening/transcribing and briefly after a result. It observes
 /// `MacDictationController` itself; the controller only creates it.
@@ -50,6 +48,13 @@ final class MacDictationHUD {
                 }
             }
             .store(in: &cancellables)
+        // Built and put on screen once, invisibly, so the first press doesn't spend about 30 ms on
+        // it inside the key event.
+        if controller.preferences.showsHUD, let panel = panelIfAvailable() {
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            panel.orderOut(nil)
+        }
     }
 
     /// Removes the panel and stops observing.
