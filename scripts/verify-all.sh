@@ -260,7 +260,10 @@ PIDS=()
 
 if [[ " ${FAILED[*]-} " != *" core "* ]]; then
   printf '\n==== AfterwordCore tests ====\n'
-  if (run_logged "$LOGS/core-tests.log" swift test --skip-build --package-path "$CORE" --scratch-path "$DERIVED_DATA/Core-personal"); then
+  # Swift Testing starts every test at once, and one with a deadline can miss it waiting for a thread. Eight at a time
+  # takes as long.
+  if (export SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH=8
+      run_logged "$LOGS/core-tests.log" swift test --skip-build --package-path "$CORE" --scratch-path "$DERIVED_DATA/Core-personal"); then
     grep -E "Test run with .* passed|Executed .* tests" "$LOGS/core-tests.log" | tail -2 || true
   else
     FAILED+=("AfterwordCore tests")
