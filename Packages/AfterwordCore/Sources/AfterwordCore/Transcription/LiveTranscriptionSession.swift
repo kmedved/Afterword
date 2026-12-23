@@ -326,7 +326,7 @@ public actor LiveTranscriptionSession {
         let keptWords = decoded.words.filter { $0.endMs <= cutoffMs }
 
         if let lastKept = keptWords.last {
-            let rawKeptText = Self.joinPieces(keptWords.map(\.text))
+            let rawKeptText = Self.joinSegments(keptWords.map(\.text))
             let stitched = Self.applyContinuation(text: rawKeptText, words: keptWords, continuing: continuing)
             let cutSample = max(config.frameSize, min(pcm.count, (lastKept.endMs * config.sampleRate) / 1_000))
             let absoluteWords = Self.offsetWords(
@@ -455,40 +455,20 @@ public actor LiveTranscriptionSession {
         return result
     }
 
-    /// Joins committed segments cleanly, omitting spaces between adjacent CJK characters.
+    /// Joins committed segments or words with spaces, except where Chinese, Japanese or Korean needs none.
     public static func joinSegments(_ segments: [String]) -> String {
-        joinPieces(segments)
-    }
-
-    public static func joinPieces(_ pieces: [String]) -> String {
-        var result = ""
-        for raw in pieces {
+        segments.reduce(into: "") { result, raw in
             let piece = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !piece.isEmpty else { continue }
-            if result.isEmpty {
-                result = piece
-            } else if let prev = result.last, let next = piece.first,
-                      isCJK(prev) && isCJK(next) {
-                result += piece
-            } else {
-                result += " " + piece
+            guard let next = piece.first else { return }
+            if let last = result.last, !TranscriptSegmentBuilder.joinsWithoutSpace(last, next), !(isCJK(last) && isCJK(next)) {
+                result += " "
             }
+            result += piece
         }
-        return result
     }
 
     private static func isCJK(_ character: Character) -> Bool {
-        guard let scalar = character.unicodeScalars.first else { return false }
-        switch scalar.value {
-        case 0x3040...0x30FF, // Hiragana & Katakana
-             0x3400...0x4DBF, // CJK Ext A
-             0x4E00...0x9FFF, // CJK Unified Ideographs
-             0xF900...0xFAFF, // CJK Compatibility Ideographs
-             0xAC00...0xD7AF: // Hangul Syllables
-            return true
-        default:
-            return false
-        }
+        character.isHanOrKana || (0xAC00...0xD7AF).contains(character.unicodeScalars.first!.value) // Hangul
     }
 }
 

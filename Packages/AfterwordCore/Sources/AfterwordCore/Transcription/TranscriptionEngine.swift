@@ -221,21 +221,40 @@ public enum TranscriptSegmentBuilder {
     }
 
     private static func endsSentence(_ text: String) -> Bool {
-        guard let last = text.last else { return false }
-        return last == "." || last == "?" || last == "!"
+        text.last.map { ".?!。？！".contains($0) } ?? false
     }
 
     private static func joinParts(_ parts: [String]) -> String {
-        var combined = ""
-        for part in parts {
-            if combined.isEmpty {
-                combined = part
-            } else if let first = part.first, ",.;:!?)]}".contains(first) {
-                combined += part
-            } else {
-                combined += " " + part
+        parts.reduce(into: "") { combined, part in
+            if let last = combined.last, let first = part.first,
+               !",.;:!?)]}".contains(first), !joinsWithoutSpace(last, first) {
+                combined += " "
             }
+            combined += part
         }
-        return combined
+    }
+
+    /// Chinese and Japanese are written without spaces: none between two Han or Kana characters, or beside
+    /// full-width punctuation.
+    static func joinsWithoutSpace(_ last: Character, _ first: Character) -> Bool {
+        (last.isHanOrKana && first.isHanOrKana) || last.isFullWidthPunctuation || first.isFullWidthPunctuation
+    }
+}
+
+extension Character {
+    var isHanOrKana: Bool {
+        switch unicodeScalars.first!.value {
+        case 0x3040...0x30FF, // Hiragana & Katakana
+             0x3400...0x4DBF, // CJK Ext A
+             0x4E00...0x9FFF, // CJK Unified Ideographs
+             0xF900...0xFAFF: // CJK Compatibility Ideographs
+            return true
+        default:
+            return false
+        }
+    }
+
+    fileprivate var isFullWidthPunctuation: Bool {
+        "、。〈〉《》「」『』【】〔〕（）！，：；？".contains(self)
     }
 }
