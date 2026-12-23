@@ -125,12 +125,10 @@
 		AF0000000000000000000275 /* KeyboardSpeechEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002C /* KeyboardSpeechEngine.swift */; };
 		AF0000000000000000000276 /* KeyboardLocalDictation.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002D /* KeyboardLocalDictation.swift */; };
 		AF00000000000000000007B0 /* KeyboardTrainingCapture.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007A0 /* KeyboardTrainingCapture.swift */; };
-		AF0000000000000000000C16 /* KeyboardBench.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C03 /* KeyboardBench.swift */; };
 		AF0000000000000000000C11 /* KeyboardParakeet.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C01 /* KeyboardParakeet.swift */; };
 		AF0000000000000000000C12 /* SharedSpeechModels.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C02 /* SharedSpeechModels.swift */; };
 		AF0000000000000000000C13 /* AppLog.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000002 /* AppLog.swift */; };
 		AF0000000000000000000C14 /* ParakeetTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */; };
-		AF0000000000000000000C17 /* KeyboardBenchHost.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C04 /* KeyboardBenchHost.swift */; };
 		AF0000000000000000000C15 /* SharedSpeechModels.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C02 /* SharedSpeechModels.swift */; };
 		AF0000000000000000000C21 /* FluidAudio in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000C22 /* FluidAudio */; };
 		AF0000000000000000000D11 /* CohereNanoModelStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000D01 /* CohereNanoModelStore.swift */; };
@@ -245,9 +243,7 @@
 		AF000000000000000000002C /* KeyboardSpeechEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardSpeechEngine.swift"; sourceTree = "<group>"; };
 		AF000000000000000000002D /* KeyboardLocalDictation.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardLocalDictation.swift"; sourceTree = "<group>"; };
 		AF00000000000000000007A0 /* KeyboardTrainingCapture.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardTrainingCapture.swift"; sourceTree = "<group>"; };
-		AF0000000000000000000C03 /* KeyboardBench.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardBench.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000C01 /* KeyboardParakeet.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardParakeet.swift"; sourceTree = "<group>"; };
-		AF0000000000000000000C04 /* KeyboardBenchHost.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardBenchHost.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000C02 /* SharedSpeechModels.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SharedSpeechModels.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000D01 /* CohereNanoModelStore.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CohereNanoModelStore.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000D04 /* CohereNanoInstaller.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CohereNanoInstaller.swift"; sourceTree = "<group>"; };
@@ -443,7 +439,6 @@
 				AF0000000000000000000031 /* PhoneDictationSessionService.swift */,
 				AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */,
 				AF00000000000000000007A3 /* iPhoneTrainingCaptureView.swift */,
-				AF0000000000000000000C04 /* KeyboardBenchHost.swift */,
 				AF0000000000000000000D04 /* CohereNanoInstaller.swift */,
 			);
 			path = iPhone;
@@ -476,7 +471,6 @@
 				AF000000000000000000002D /* KeyboardLocalDictation.swift */,
 				AF00000000000000000007A0 /* KeyboardTrainingCapture.swift */,
 				AF0000000000000000000C01 /* KeyboardParakeet.swift */,
-				AF0000000000000000000C03 /* KeyboardBench.swift */,
 				AF0000000000000000000D05 /* KeyboardCohereNano.swift */,
 			);
 			path = Keyboard;
@@ -783,7 +777,6 @@
 				AF00000000000000000007B4 /* iPhoneTrainingCaptureView.swift in Sources */,
 				AF00000000000000000007B2 /* TrainingCaptureLaunch.swift in Sources */,
 				AF0000000000000000000C15 /* SharedSpeechModels.swift in Sources */,
-				AF0000000000000000000C17 /* KeyboardBenchHost.swift in Sources */,
 				AF0000000000000000000D11 /* CohereNanoModelStore.swift in Sources */,
 				AF0000000000000000000D14 /* CohereNanoInstaller.swift in Sources */,
 				AF0000000000000000000201 /* AfterwordApp.swift in Sources */,
@@ -899,7 +892,6 @@
 				AF0000000000000000000275 /* KeyboardSpeechEngine.swift in Sources */,
 				AF0000000000000000000276 /* KeyboardLocalDictation.swift in Sources */,
 				AF0000000000000000000C11 /* KeyboardParakeet.swift in Sources */,
-				AF0000000000000000000C16 /* KeyboardBench.swift in Sources */,
 				AF0000000000000000000C12 /* SharedSpeechModels.swift in Sources */,
 				AF0000000000000000000C13 /* AppLog.swift in Sources */,
 				AF0000000000000000000C14 /* ParakeetTranscriptionEngine.swift in Sources */,

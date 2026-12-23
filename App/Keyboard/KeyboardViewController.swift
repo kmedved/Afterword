@@ -235,9 +235,6 @@ final class KeyboardViewController: UIInputViewController {
             self.reprobeCaptureIfBlocked()
             self.prepareCaptureIfUseful()
         }
-        #if AFTERWORD_BENCH
-        KeyboardBench.runIfRequested { [weak self] marker in self?.textDocumentProxy.insertText(marker) }
-        #endif
         // After the first frame and the keyboard's own launch work: Parakeet or Cohere Nano loads
         // off the main thread when it's the engine and fits (`KeyboardParakeet`, `KeyboardCohereNano`).
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -328,9 +325,6 @@ final class KeyboardViewController: UIInputViewController {
     private func warmUpEngine(waitingSince: Date? = nil) {
         engineWarmUpRetry?.cancel()
         engineWarmUpRetry = nil
-        #if AFTERWORD_BENCH
-        guard !KeyboardBench.isActive else { return }
-        #endif
         guard isShown, #available(iOS 26.0, *), hasFullAccess else { return }
         switch preferences.warmEngine {
         case .parakeet: KeyboardCohereNano.shared.releaseIfUnused()

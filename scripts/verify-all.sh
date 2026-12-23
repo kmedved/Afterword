@@ -3,7 +3,7 @@ set -euo pipefail
 
 # One-command local verification gate.
 #
-# Usage: scripts/verify-all.sh [--skip-bench] [--derived-data DIR]
+# Usage: scripts/verify-all.sh [--derived-data DIR]
 #
 # These run side by side:
 #   hygiene       release-preflight.sh (privacy manifest, plists, entitlements, CloudKit schema); personal builds
@@ -14,7 +14,6 @@ set -euo pipefail
 #   mac           Unsigned Mac build; the app carries its privacy manifest and notices.
 #   iphone        Unsigned iPhone + embedded Watch, Share, and Keyboard build for the iOS Simulator; every bundle
 #                 carries its privacy manifest.
-#   bench         Afterword-iPhone with AFTERWORD_BENCH (scripts/keyboard-bench), unless --skip-bench.
 #   core          Builds AfterwordCore and its tests; makes the distribution lane's check on a personal build.
 # Then the AfterwordCore tests run on their own: several have deadlines a Mac busy with builds can miss.
 #
@@ -25,13 +24,11 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE="$REPO_ROOT/Packages/AfterwordCore"
-SKIP_BENCH=0
 DERIVED_DATA=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --skip-bench) SKIP_BENCH=1; shift ;;
     --derived-data) DERIVED_DATA="${2:?--derived-data needs a directory}"; shift 2 ;;
-    -h|--help) sed -n '4,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '4,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -91,9 +88,9 @@ require_in_bundle() {
 
 # An unsigned Debug build of a scheme into its own DerivedData.
 build_app() {
-  local lane="$1" scheme="$2" destination="$3"; shift 3
+  local lane="$1" scheme="$2" destination="$3"
   run_logged "$LOGS/$lane-build.log" xcodebuild -project "$REPO_ROOT/Afterword.xcodeproj" -scheme "$scheme" \
-    -destination "$destination" -derivedDataPath "$DERIVED_DATA/$lane" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO "$@" build
+    -destination "$destination" -derivedDataPath "$DERIVED_DATA/$lane" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
 }
 
 # Training Capture is personal-build only (docs/TRAINING_CAPTURE.md): personal builds of every app
@@ -207,13 +204,6 @@ check_iphone() {
   echo "[OK] FluidAudio_LuxTtsG2pResources.bundle stripped from Afterword-iPhone.app and embedded targets"
 }
 
-check_bench() {
-  # The compilation condition applies to every target, packages included.
-  build_app Bench Afterword-iPhone 'generic/platform=iOS Simulator' \
-    'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) AFTERWORD_BENCH'
-  echo "[OK] Bench build compiled"
-}
-
 # ---------------------------------------------------------------------------------------------
 NAMES=()
 PIDS=()
@@ -242,7 +232,6 @@ lane distribution check_core distribution --product afterword -Xswiftc -DAFTERWO
 lane keyboard check_keyboard
 lane mac check_mac
 lane iphone check_iphone
-[[ "$SKIP_BENCH" == 1 ]] || lane bench check_bench
 echo "Running side by side: ${NAMES[*]} (output in $LOGS/lane-*.out)"
 
 FAILED=()

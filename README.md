@@ -29,7 +29,7 @@ Personal self-contained audio recorder, local on-device transcription suite, and
 
 ```bash
 # Full local verification gate (privacy manifest, CloudKit schema parity, script tests,
-# Core + KeyboardKit tests, and Mac / iPhone / Watch / Bench builds)
+# Core + KeyboardKit tests, and Mac / iPhone / Watch builds)
 ./scripts/verify-all.sh
 
 # Run core unit tests
