@@ -116,7 +116,10 @@ public struct LibrarySearch: Sendable, Equatable {
     public static func parse(_ raw: String) -> LibrarySearch {
         var result = LibrarySearch()
         var freeWords: [String] = []
-        for word in raw.split(whereSeparator: { $0.isWhitespace }).map(String.init) {
+        // A quoted tag may contain spaces (`tag:"team sync"`). A quote not closed yet runs to the end, so the
+        // results stay put while it is typed.
+        for match in raw.matches(of: /(tag:|#)["“”]([^"“”]*)["“”]?|\S+/.ignoresCase()) {
+            let word = if let key = match.1, let value = match.2 { "\(key)\(value)" } else { String(match.0) }
             let lower = word.lowercased()
             if lower.hasPrefix("source:"), let filter = LibrarySourceFilter.parse(String(word.dropFirst(7))) {
                 result.sources.append(filter)
@@ -161,6 +164,29 @@ public struct LibrarySearch: Sendable, Equatable {
         if testingOnly, !manifest.isMarkedForTesting { return false }
         if let captureDevice, manifest.captureDevice != captureDevice { return false }
         return true
+    }
+}
+
+/// The words and speaker names of a recording's transcripts, or what someone typed to find in them, folded once for
+/// case-insensitive search.
+public struct SearchText: Sendable, Equatable {
+    private let bytes: [UInt8]
+
+    public init(_ text: String) {
+        bytes = Array(text.precomposedStringWithCanonicalMapping.folding(options: .caseInsensitive, locale: .current).utf8)
+    }
+
+    public init(_ transcripts: some Sequence<Transcript>) {
+        self.init(transcripts.flatMap { transcript in
+            transcript.segments.map(\.text)
+                + transcript.orderedSpeakers.flatMap { [$0, transcript.displaySpeakerName(for: $0)] }
+        }.joined(separator: "\n"))
+    }
+
+    public func contains(_ needle: SearchText) -> Bool {
+        bytes.withUnsafeBytes { text in
+            needle.bytes.withUnsafeBytes { memmem(text.baseAddress, text.count, $0.baseAddress, $0.count) != nil }
+        }
     }
 }
 

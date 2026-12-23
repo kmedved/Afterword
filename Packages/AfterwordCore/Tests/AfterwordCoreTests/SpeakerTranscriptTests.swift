@@ -59,9 +59,17 @@ struct SpeakerTranscriptTests {
         let named = original.renamingSpeaker("Speaker 2", to: "Morgan", updatedAt: original.completedAt)
         #expect(original.orderedSpeakers == ["Speaker 2", "Speaker 1"])
         #expect(named.orderedSpeakers == original.orderedSpeakers)
-        #expect(named.matches(searchQuery: " morgan "))
-        #expect(named.matches(searchQuery: "SPEAKER 2"))
-        #expect(!named.matches(searchQuery: "Casey"))
+        let text = SearchText([named])
+        #expect(text.contains(SearchText("morgan")))
+        #expect(text.contains(SearchText("SPEAKER 2")))
+        #expect(!text.contains(SearchText("Casey")))
+    }
+
+    @Test("An excerpt is the start of the plain text on one line")
+    func excerpt() {
+        let transcript = makeTranscript()
+        let line = transcript.plainText.replacingOccurrences(of: "\n", with: " ")
+        for limit in [0, 5, line.count, 500] { #expect(transcript.excerpt(limit) == String(line.prefix(limit))) }
     }
 
     @Test("Version 1 transcript JSON decodes without a speaker name map")

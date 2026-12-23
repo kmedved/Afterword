@@ -180,7 +180,7 @@ struct TranscriptionEngineTests {
         #expect(tx.orderedSpeakers == ["Speaker 1", "Speaker 2"])
         #expect(tx.displaySpeakerName(for: "Speaker 1") == "Konstantin")
         #expect(tx.displaySpeakerName(for: "Speaker 2") == "Alex")
-        #expect(tx.matches(searchQuery: "Alex"))
+        #expect(SearchText([tx]).contains(SearchText("alex")))
         #expect(tx.timestampedText.contains("[00:00] Konstantin: Welcome everyone."))
         #expect(tx.srtText.contains("[Alex]: Thanks for having me."))
         #expect(tx.vttText.contains("<v Alex>Thanks for having me.</v>"))

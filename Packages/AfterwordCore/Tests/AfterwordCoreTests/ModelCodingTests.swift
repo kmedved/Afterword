@@ -103,8 +103,8 @@ struct ModelCodingTests {
         let reparsedVTT = try SubtitleTranscriptParser.parseVTT(decoded.vttText)
         #expect(reparsedVTT.count == 3)
         #expect(reparsedVTT[2].speaker == "Kyle")
-        #expect(decoded.matches(searchQuery: "DENTIST"))
-        #expect(!decoded.matches(searchQuery: "groceries"))
+        #expect(SearchText([decoded]).contains(SearchText("DENTIST")))
+        #expect(!SearchText([decoded]).contains(SearchText("groceries")))
     }
 
     @Test("Streaming SHA-256 digest matches in-memory hash")
