@@ -28,9 +28,17 @@ enum CohereNanoModelStore {
     static var directory: URL? { SharedSpeechModels.cohereNanoDirectory }
 
     /// Creates `root`, out of backups (the model downloads again).
-    static func prepareRoot(_ root: URL) throws { try root.createBackupExcludedDirectory() }
+    static func prepareRoot(_ root: URL) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        excludeFromBackup(root)
+    }
 
-    static func excludeFromBackup(_ url: URL) { url.excludeFromBackup() }
+    static func excludeFromBackup(_ url: URL) {
+        var folder = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? folder.setResourceValues(values)
+    }
 
     /// The installed model in the App Group, if any.
     static func installed() -> Installed? {
