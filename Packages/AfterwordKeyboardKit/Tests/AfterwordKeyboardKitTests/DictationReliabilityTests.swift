@@ -564,16 +564,61 @@ struct PendingRecordingDurabilityTests {
         KeyboardPendingRecordingStore.discardSaved(id: record.id, bridge: bridge, directory: directory)
     }
 
-    @Test("A hand-over that can't be saved says so, and leaves the audio and no record")
+    @Test("A hand-over whose WAV can't move keeps it and its record for the next launch; with no record there's none")
     func failedHandOver() throws {
-        let (record, wav) = try makeWarmRecording(in: directory.appendingPathComponent("app-tmp", isDirectory: true))
+        let temporary = directory.appendingPathComponent("app-tmp", isDirectory: true)
+        let (record, wav) = try makeWarmRecording(in: temporary)
         // The App Group refuses the audio (a file sits in the folder's place).
         try FileManager.default.createDirectory(at: bridge.directory, withIntermediateDirectories: true)
         try Data([1]).write(to: bridge.pendingAudioDirectory)
-        #expect(!KeyboardPendingRecordingStore.handOver(wav, as: record, bridge: bridge))
+        #expect(KeyboardPendingRecordingStore.handOver(wav, as: record, bridge: bridge))
         #expect(FileManager.default.fileExists(atPath: wav.path))
-        #expect(bridge.pendingRecordings.isEmpty)
-        #expect(!KeyboardPendingRecordingStore.handOver(wav, as: record, bridge: nil))
+        #expect(bridge.pendingRecordings == [record])
+
+        try FileManager.default.removeItem(at: bridge.pendingAudioDirectory)
+        KeyboardPendingRecordingStore.finishHandOvers(from: temporary, bridge: bridge)
+        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: directory))
+
+        let (other, otherWAV) = try makeWarmRecording(in: temporary)
+        #expect(!KeyboardPendingRecordingStore.handOver(otherWAV, as: other, bridge: nil))
+        #expect(FileManager.default.fileExists(atPath: otherWAV.path))
+    }
+
+    /// The App Group refuses every record from now on: a folder sits in its lock file's place.
+    private func refuseRecords(_ bridge: KeyboardBridge) throws {
+        let lock = bridge.directory.appendingPathComponent(".bridge.lock", isDirectory: true)
+        try? FileManager.default.removeItem(at: lock)
+        try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: true)
+    }
+
+    @Test("A dictation is kept only while a record of it is on disk, from now or from before", arguments: [false, true])
+    func keptNeedsARecord(heard: Bool) throws {
+        var logged: [String] = []
+        KeyboardPendingRecordingStore.log = { action, _ in logged.append(action) }
+        defer { KeyboardPendingRecordingStore.log = { _, _ in } }
+        // Its text can't be held, or there was none.
+        let delivery: KeyboardPendingRecordingStore.Delivery = heard
+            ? .hold(KeyboardHeldDictation(text: "Words.", document: nil, style: .clean)) : .none(keep: true)
+
+        let (saved, savedWAV) = try makeRecording(in: directory, bridge: bridge)
+        let audio = savedWAV.deletingLastPathComponent()
+        try refuseRecords(bridge)
+        KeyboardPendingRecordingStore.begin(saved, bridge: bridge, directory: audio)
+        #expect(KeyboardPendingRecordingStore.settle(saved, delivery: delivery, bridge: bridge, directory: audio) == (heard ? .holdFailed : .kept))
+        #expect(FileManager.default.fileExists(atPath: savedWAV.path))
+        #expect(logged == [heard ? "hold-failed" : "kept"])
+
+        logged = []
+        let wav = KeyboardCaptureFiles.makeURL(in: audio)
+        try Data(repeating: 2, count: 512).write(to: wav)
+        let unsaved = KeyboardPendingRecording(fileName: wav.lastPathComponent, document: nil, style: .clean, seconds: 2)
+        KeyboardPendingRecordingStore.begin(unsaved, bridge: bridge, directory: audio)
+        #expect(logged == ["unsaved"])
+        #expect(KeyboardPendingRecordingStore.settle(unsaved, delivery: delivery, bridge: bridge, directory: audio) == .discarded)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
+        #expect(!logged.contains("kept"))
+        #expect(bridge.pendingRecordings.map(\.id) == [saved.id])
+        KeyboardCaptureFiles.discard(savedWAV)
     }
 
     @Test("A recording checkpointed as the keyboard hid survives the next keyboard's sweep")

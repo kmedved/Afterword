@@ -50,18 +50,26 @@ public enum KeyboardPendingRecordingStore {
     ) {
         inFlight.insert(record.id)
         KeyboardCaptureFiles.protect(fileURL(for: record, in: directory, bridge: bridge))
-        bridge?.savePendingRecording(record)
+        if let bridge, !save(record, bridge: bridge) { log("unsaved", record) }
+    }
+
+    /// Saves `record` and returns whether a later keyboard can find it: one saved earlier for the
+    /// same recording will do.
+    private static func save(_ record: KeyboardPendingRecording, bridge: KeyboardBridge) -> Bool {
+        bridge.savePendingRecording(record) || bridge.pendingRecordings.contains { $0.id == record.id }
     }
 
     /// Its transcription ended without text to hold. Kept: the WAV and its record stay (marked as
-    /// reported) for another try. Otherwise (delivered, nothing heard, or cancelled) they go.
+    /// reported) for another try. Otherwise (delivered, nothing heard, cancelled, or no record could
+    /// be saved to find the WAV by) they go. Returns whether it's kept.
+    @discardableResult
     public static func end(
         _ record: KeyboardPendingRecording,
         bridge: KeyboardBridge?,
         keep: Bool,
         directory: URL = FileManager.default.temporaryDirectory,
         discard: (URL) -> Void = KeyboardCaptureFiles.discard
-    ) {
+    ) -> Bool {
         inFlight.remove(record.id)
         retrying.remove(record.id)
         let url = fileURL(for: record, in: directory, bridge: bridge)
@@ -70,14 +78,17 @@ public enum KeyboardPendingRecordingStore {
             var kept = record
             kept.reported = true
             if kept.disposition() == .retry {
-                bridge.savePendingRecording(kept)
-                setAside.insert(record.id)
-                log("kept", kept)
-                return
+                if save(kept, bridge: bridge) {
+                    setAside.insert(record.id)
+                    log("kept", kept)
+                    return true
+                }
+                log("unsaved", kept)
             }
         }
         discard(url)
         if bridge?.clearPendingRecording(id: record.id) == true, keep { log("discarded", record) }
+        return false
     }
 
     /// Writes `held` to the bridge and reads it back: true only when it's on disk. Never over
@@ -110,7 +121,7 @@ public enum KeyboardPendingRecordingStore {
         case holdFailed
         /// No text; kept for the next keyboard.
         case kept
-        /// No text; the WAV went.
+        /// The WAV went: there was no text, or no record could be saved to find it by.
         case discarded
     }
 
@@ -134,23 +145,26 @@ public enum KeyboardPendingRecordingStore {
                 // process), and so does its record, for the next keyboard.
                 inFlight.remove(record.id)
                 retrying.remove(record.id)
-                if let bridge, FileManager.default.fileExists(atPath: fileURL(for: record, in: directory, bridge: bridge).path) {
+                log("hold-failed", record)
+                let url = fileURL(for: record, in: directory, bridge: bridge)
+                if let bridge, FileManager.default.fileExists(atPath: url.path) {
                     var kept = record
                     kept.reported = true
                     // Its words were heard: `maxAttempts` never deletes it for this.
                     kept.attempts = min(kept.attempts, KeyboardPendingRecording.maxAttempts - 1)
-                    bridge.savePendingRecording(kept)
-                    setAside.insert(record.id)
+                    if save(kept, bridge: bridge) {
+                        setAside.insert(record.id)
+                        return .holdFailed
+                    }
                 }
-                log("hold-failed", record)
-                return .holdFailed
+                // Without a record nothing could find it again, and speech must not linger.
+                discard(url)
+                return .discarded
             }
             end(record, bridge: bridge, keep: false, directory: directory, discard: discard)
             return .held
         case .none(let keep):
-            end(record, bridge: bridge, keep: keep, directory: directory, discard: discard)
-            let stillPending = keep && bridge?.pendingRecordings.contains { $0.id == record.id } == true
-            return stillPending ? .kept : .discarded
+            return end(record, bridge: bridge, keep: keep, directory: directory, discard: discard) ? .kept : .discarded
         }
     }
 
@@ -306,16 +320,12 @@ public enum KeyboardPendingRecordingStore {
 
     /// Afterword's warm session couldn't transcribe `audio`: the keyboard gets it, as `record`
     /// (in `.appGroup`, named like `audio`). The record is on disk before the WAV moves, so a
-    /// hand-over the app is ended in the middle of is finished at its next launch
-    /// (`finishHandOvers`). Returns false when it couldn't be saved; `audio` then stays where it
-    /// was, with no record.
+    /// hand-over the app is ended in the middle of, or whose WAV can't move now, is finished at its
+    /// next launch (`finishHandOvers`): `audio` must stay where it is until then. Returns false when
+    /// the keyboard can't have it (no record on disk).
     public static func handOver(_ audio: URL, as record: KeyboardPendingRecording, bridge: KeyboardBridge?) -> Bool {
-        guard let bridge, bridge.savePendingRecording(record) else { return false }
-        guard moveIn(audio, for: record, bridge: bridge) else {
-            bridge.clearPendingRecording(id: record.id)
-            return false
-        }
-        return true
+        guard let bridge, save(record, bridge: bridge) else { return false }
+        return moveIn(audio, for: record, bridge: bridge) || FileManager.default.fileExists(atPath: audio.path)
     }
 
     /// As Afterword launches: the WAVs a warm session was ended before it could deliver or hand

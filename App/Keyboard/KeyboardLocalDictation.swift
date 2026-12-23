@@ -775,22 +775,23 @@ final class KeyboardLocalDictation {
             releaseCapture()
         }
         guard Self.memoryDecision(for: .transcription).isAllowed else {
+            let isKept = KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: true)
             KeyboardDiagnostics.log.warning(KeyboardDiagnosticsLine.render(
                 "dictation:",
-                [("engine", "none"), ("result", "kept"), ("reason", "short of memory"),
+                [("engine", "none"), ("result", isKept ? "kept" : "failed"), ("reason", "short of memory"),
                  ("audio", KeyboardDiagnosticsLine.seconds(record.seconds, places: 1))] + ProcessMemory.current().fields
             ))
-            KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: true)
             Self.recordTelemetry(
                 KeyboardLastDictation(
                     engineID: "none", engineLabel: "No engine",
                     selectedEngineLabel: Self.selectedEngineLabel(preferences), fallbackReason: "short of memory",
-                    audioSeconds: record.seconds, result: .kept, droppedChunks: ledger.droppedChunks
+                    audioSeconds: record.seconds, result: isKept ? .kept : .failed, droppedChunks: ledger.droppedChunks
                 ).noting(capture),
                 bridge: bridge
             )
             finishIdle()
             deliver(.blocked(.memory))
+            if !isKept { _ = onOutcome?(Self.notKept) }
             return
         }
         // Analyze a bounded prefix in parallel with recognition. WebKit labels can be
@@ -956,6 +957,8 @@ final class KeyboardLocalDictation {
             }
             if settlement == .holdFailed {
                 _ = self?.onOutcome?(.failed("Couldn't keep the dictation. Kept to try again"))
+            } else if settlement == .discarded, outcome != .nothingHeard {
+                _ = self?.onOutcome?(Self.notKept)
             }
             Self.recordTelemetry(
                 finished.telemetry(
@@ -970,6 +973,9 @@ final class KeyboardLocalDictation {
             )
         }
     }
+
+    /// Its audio went without its text: it couldn't be saved to try again.
+    private static let notKept = Outcome.failed("Couldn't keep the dictation. Dictate it again")
 
     /// Whether this dictation's loudness is measured for Training Capture (personal builds).
     private static func keepsForTraining(blocksCapture: Bool) -> Bool {
@@ -1063,7 +1069,7 @@ final class KeyboardLocalDictation {
             let result: KeyboardLastDictation.Result = switch (outcome, settlement) {
             case (.text, .typed): .typed
             case (.text, .held): .held
-            case (.text, _): .kept
+            case (.text, _): settlement == .discarded ? .failed : .kept
             case (.nothingHeard, _): .nothingHeard
             case (.blocked, _), (.failed, _): keep && settlement == .kept ? .kept : .failed
             }
