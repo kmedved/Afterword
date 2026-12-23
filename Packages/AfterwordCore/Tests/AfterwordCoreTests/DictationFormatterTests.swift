@@ -84,6 +84,21 @@ struct DictationFormatterTests {
         #expect(DictationFormatter.format(technical, style: .casual) == "version 2.4.1 costs $4.99 at 7:15 on example.com")
     }
 
+    @Test("Fillers go in every style; ER, UM, UH, AH, ERM and the verb err stay")
+    func fillersAndWords() {
+        for style in DictationStyle.allCases where style != .verbatim {
+            for text in ["um so uh we er ship erm it ah now", "Um, so we ship, uh, it now", "Umm so we uhh ship errr it errm now"] {
+                let output = DictationFormatter.format(text, style: style)
+                #expect(output.lowercased().filter { $0.isLetter || $0 == " " } == "so we ship it now", "\(style): \(output)")
+            }
+            for text in ["Take her to the ER now", "ER visits are up", "To err is human", "Err on the side of caution",
+                         "He left UM for UH", "The year 556 AH", "The ERM collapsed"] {
+                let output = DictationFormatter.format(text, style: style)
+                #expect(output.lowercased().hasPrefix(text.lowercased()), "\(style): \(output)")
+            }
+        }
+    }
+
     @Test("Ending without a period drops only the final full stop")
     func endsWithoutPeriod() {
         let options = DictationFormatter.Options(endsWithPeriod: false)

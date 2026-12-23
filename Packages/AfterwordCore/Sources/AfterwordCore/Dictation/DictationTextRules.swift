@@ -285,19 +285,20 @@ enum DictationTextRules {
     /// Norwegian, Danish, Swedish ("er" = is) and German, and "um" is one in Portuguese, so
     /// each language trims only its own; a language without a list trims nothing. Spanish
     /// trims "eh", "em" and "mmm" (never "e", which is "and"), German "äh", "ähm" and "öhm"
-    /// (never "eh", which is "anyway").
+    /// (never "eh", which is "anyway"). Each pattern sets its own case.
     static func fillerPattern(for language: String?) -> String? {
         let code = language.flatMap { Locale(identifier: $0).language.languageCode?.identifier } ?? "en"
         switch code {
         case "en":
-            // Desktop's list (`src/dictation/filler_words.rs`): um, umm, uh, uhh, erm, er, ah.
-            return "um+|uh+|er+m*|ah+"
+            // Desktop's list (`src/dictation/filler_words.rs`): um, umm, uh, uhh, erm, er, ah. Never
+            // all capitals ("the ER", "UM and UH play tonight"), and never the verb "err".
+            return "[Uu]m+|[Uu]h+|[Ee]r|[Ee]r+m+|[Ee]r{3,}|[Aa]h+"
         case "nb", "nn", "no", "da", "sv":
-            return "e+h+m*|ø+h+m*|ö+h+m*|hm+"
+            return "(?i:e+h+m*|ø+h+m*|ö+h+m*|hm+)"
         case "es":
-            return "e+h+m*|e+m+|m{2,}|hm+"
+            return "(?i:e+h+m*|e+m+|m{2,}|hm+)"
         case "de":
-            return "ä+h+m*|ö+h+m*|hm+"
+            return "(?i:ä+h+m*|ö+h+m*|hm+)"
         default:
             return nil
         }
@@ -305,7 +306,7 @@ enum DictationTextRules {
 
     private static func stripStandaloneFillers(in text: String, fillers: String?) -> String {
         guard let fillers else { return collapseHorizontalSpaces(in: text) }
-        let pattern = #"(?i)(?:^|(?<=[\s,]))(?:"# + fillers + #")(?=(?:[\s,.!?]|$)),?\s*"#
+        let pattern = #"(?:^|(?<=[\s,]))(?:"# + fillers + #")(?=(?:[\s,.!?]|$)),?\s*"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         let stripped = regex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
