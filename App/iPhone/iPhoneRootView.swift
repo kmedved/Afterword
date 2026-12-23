@@ -224,7 +224,10 @@ struct iPhoneRootView: View {
             .onChange(of: store.dictationSession?.state, initial: true) { old, state in
                 guard store.keyboardHandoffRequested else { return }
                 if state == .failed {
-                    handoffRefusal = store.dictationSession?.lastMessage
+                    // One that was recorded and is kept here has its own notice.
+                    if old != .transcribing || store.dictationSession?.recovery.kept.isEmpty != false {
+                        handoffRefusal = store.dictationSession?.lastMessage
+                    }
                     store.keyboardHandoffRequested = false
                 } else if state == .recording {
                     handoffRefusal = nil
@@ -250,6 +253,7 @@ struct iPhoneRootView: View {
         .task { TypingModelDownload.shared.startAutomaticallyIfNeeded() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             TypingModelDownload.shared.startAutomaticallyIfNeeded()
+            store.dictationSession?.recovery.dropExpired()
         }
     }
 
@@ -295,6 +299,9 @@ struct iPhoneRootView: View {
                 dismiss: { handoffRefusal = nil }
             ))
         }
+        if let session = store.dictationSession, let kept = session.recovery.kept.first {
+            notices.append(keptDictationNotice(kept, session: session))
+        }
         if let photoImportError {
             notices.append(AppNotice(
                 id: "photo", symbol: "exclamationmark.circle", tint: .orange, message: photoImportError,
@@ -304,6 +311,28 @@ struct iPhoneRootView: View {
         return notices + store.notices(resumeSync: { confirmsResumeSync = true }) {
             performCaptureAction { await store.startFollowUpAfterInterruption() }
         }
+    }
+
+    /// A keyboard dictation only Afterword can try again (`WarmDictationRecovery`), oldest first.
+    private func keptDictationNotice(_ kept: WarmDictationRecovery.Kept, session: PhoneDictationSessionService) -> AppNotice {
+        var notice = AppNotice(id: "dictation", symbol: "waveform.badge.exclamationmark", tint: .orange)
+        if let text = kept.text {
+            notice.title = "Your dictation"
+            notice.message = text
+            notice.action = ("Copy", {
+                UIPasteboard.general.string = text
+                session.recovery.finish(kept.record, as: .delivered)
+            })
+        } else if kept.isRetrying {
+            notice.title = "Transcribing your dictation…"
+            return notice
+        } else {
+            notice.title = kept.isSaved ? "Dictation kept to try again" : "Dictation couldn’t be saved"
+            notice.message = kept.problem + (kept.isSaved ? ". Afterword keeps it for a day." : ". Try again now: it’s lost when Afterword closes.")
+            notice.action = ("Try Again", { session.tryAgain(kept) })
+        }
+        notice.discard = { session.recovery.finish(kept.record, as: .cancelled) }
+        return notice
     }
 
     @ViewBuilder
@@ -1836,9 +1865,14 @@ private struct PhoneNotice: View {
                 Text(message).caption().padding(.bottom, 8)
             }
             if let action = notice.action {
-                Button(action.label, action: action.run)
-                    .buttonStyle(.bordered)
-                    .padding(.bottom, 12)
+                HStack {
+                    Button(action.label, action: action.run)
+                    if let discard = notice.discard {
+                        Button("Discard", role: .destructive, action: discard)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .padding(.bottom, 12)
             }
         }
         .padding(.leading, 12)

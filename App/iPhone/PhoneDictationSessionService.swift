@@ -20,8 +20,8 @@ import UIKit
 /// Nano, never queued behind library jobs (Parakeet and Cohere Nano go through
 /// `TranscriptionCoordinator`'s admission, so they fail fast instead of loading beside a library
 /// model). One that can't be transcribed goes to the keyboard, which tries again with its own
-/// engine (`KeyboardPendingRecordingStore.handOver`). A real recording always wins: starting one
-/// ends the warm session, and keyboard commands during one are refused.
+/// engine, or stays here for Afterword's notice (`WarmDictationRecovery`). A real recording always
+/// wins: starting one ends the warm session, and keyboard commands during one are refused.
 ///
 /// An `afterword://keyboard/record` link only opens the microphone with the keyboard's single-use
 /// `KeyboardHandoffIntent`, so no other app or web page can start one.
@@ -35,6 +35,7 @@ final class PhoneDictationSessionService {
     var isWarm: Bool { engine != nil }
 
     let bridge: KeyboardBridge?
+    let recovery: WarmDictationRecovery
     private let log: AppLog
     private let isRecordingLibraryAudio: () -> Bool
     private let isPlayingLibraryAudio: () -> Bool
@@ -89,8 +90,6 @@ final class PhoneDictationSessionService {
     /// deactivate an audio session that recording, playback, or a newer warm session just claimed.
     private let audioSessionGeneration = AudioSessionGeneration()
 
-    private static let filePrefix = "afterword-dictation-"
-
     init(
         log: AppLog,
         isRecordingLibraryAudio: @escaping () -> Bool,
@@ -101,7 +100,11 @@ final class PhoneDictationSessionService {
         transcribeWithCohereNano: @escaping (URL, Bool) async throws -> String,
         onWillStartWarmSession: @escaping () -> Void
     ) {
-        self.bridge = KeyboardBridge.shared()
+        bridge = KeyboardBridge.shared()
+        // The keyboard transcribes recordings kept to try again only from iOS 26.
+        let keyboardCanRetry: Bool
+        if #available(iOS 26.0, *) { keyboardCanRetry = true } else { keyboardCanRetry = false }
+        recovery = WarmDictationRecovery(bridge: bridge, keyboardCanRetry: keyboardCanRetry)
         self.log = log
         self.isRecordingLibraryAudio = isRecordingLibraryAudio
         self.isPlayingLibraryAudio = isPlayingLibraryAudio
@@ -110,7 +113,6 @@ final class PhoneDictationSessionService {
         self.isCohereNanoInstalled = isCohereNanoInstalled
         self.transcribeWithCohereNano = transcribeWithCohereNano
         self.onWillStartWarmSession = onWillStartWarmSession
-        Self.sweepStaleFiles(bridge: bridge)
     }
 
     /// Starts listening for keyboard commands (Darwin notifications) and publishes the initial snapshot.
@@ -670,9 +672,7 @@ final class PhoneDictationSessionService {
             fail(problem, jobID: jobID)
             return
         }
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(Self.filePrefix)\(UUID().uuidString)")
-            .appendingPathExtension("wav")
+        let url = recovery.makeAudioURL()
         let session = AVAudioSession.sharedInstance()
         let input = session.currentRoute.inputs.first
         let onHeadset = input?.portType == .bluetoothHFP || input?.portType == .bluetoothLE
@@ -761,23 +761,20 @@ final class PhoneDictationSessionService {
             return
         }
         // Saved before anything else: if it can't be transcribed here, or the app is ended first,
-        // the keyboard transcribes it. Its WAV stays here until then.
+        // it's tried again. Its WAV stays here until then.
         let record = KeyboardPendingRecording(
             id: job.id, fileName: captured.url.lastPathComponent, place: .appGroup, document: job.document,
             style: job.style, blocksCleanup: job.blocksCleanup, seconds: captured.duration, attempts: 0, reported: true
         )
-        let bridge = bridge
-        let keyboardCanRetry = keyboardCanRetry
-        if keyboardCanRetry { bridge?.savePendingRecording(record) }
+        let recovery = recovery
+        recovery.begin(record)
         // Finish and deliver even when the app goes to the background mid-transcription.
         let backgroundTask = WarmDictationBackgroundTask()
         transcription = Task { [weak self] in
-            var handedOver = false
+            // Until it's delivered or kept, this only returns early because it was cancelled.
+            var ending = WarmDictationRecovery.Ending.cancelled
             defer {
-                if !handedOver {
-                    try? FileManager.default.removeItem(at: captured.url)
-                    bridge?.clearPendingRecording(id: record.id)
-                }
+                recovery.finish(record, as: ending)
                 backgroundTask.end()
             }
             guard let self else { return }
@@ -793,16 +790,7 @@ final class PhoneDictationSessionService {
             var training: TrainingDictationRecord?
             #endif
             if case .success(let raw) = outcome {
-                // Formatting is pure string work; keep it off the main actor.
-                formatted = await Task.detached(priority: .userInitiated) {
-                    DictationFormatter.format(
-                        raw,
-                        style: job.style,
-                        vocabulary: preferences.vocabulary,
-                        options: preferences.formatting,
-                        isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
-                    )
-                }.value
+                formatted = await Self.format(raw, style: job.style, preferences: preferences)
                 guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
                 #if AFTERWORD_OWNER_BUILD
                 var record = TrainingDictationRecord(capturedAt: startedAt.timeIntervalSince1970, source: .iosWarmSession, rawText: raw)
@@ -836,6 +824,7 @@ final class PhoneDictationSessionService {
             let stopToFieldMs = stoppedAt.duration(to: .now).milliseconds
             switch outcome {
             case .success:
+                ending = .delivered
                 guard let text = formatted, !text.isEmpty else {
                     calibrationResult?.save()
                     self.recordWarmTelemetry(
@@ -890,18 +879,29 @@ final class PhoneDictationSessionService {
             case .failure(let message):
                 calibrationResult?.save()
                 // What was said is kept: the keyboard has it before it hears about the failure.
-                handedOver = keyboardCanRetry && KeyboardPendingRecordingStore.handOver(captured.url, as: record, bridge: bridge)
-                if handedOver { self.log.info("Keyboard dictation handed to the keyboard to try again (\(message))") }
+                ending = recovery.keep(record, problem: message)
+                let report: String
+                switch ending {
+                case .handedOver:
+                    self.log.info("Keyboard dictation handed to the keyboard to try again (\(message))")
+                    report = "Couldn't transcribe yet. Kept to try again"
+                case .keptHere:
+                    self.log.warning("Keyboard dictation kept in Afterword to try again (\(message))")
+                    report = "Couldn't transcribe. Try again in Afterword"
+                default:  // Not saved.
+                    self.log.error("Keyboard dictation couldn't be saved to try again (\(message))")
+                    report = "Couldn't save it. Try again in Afterword now"
+                }
                 self.recordWarmTelemetry(
                     engine: job.engine,
                     parakeetVariant: job.parakeetVariant,
                     microphoneName: job.microphoneName,
                     audioSeconds: captured.duration,
                     stopToFieldMs: nil,
-                    result: handedOver ? .kept : .failed,
+                    result: ending == .notSaved ? .failed : .kept,
                     captureIncomplete: captured.hadWriteErrors
                 )
-                self.fail(handedOver ? "Couldn't transcribe yet. Kept to try again" : message, jobID: job.id)
+                self.fail(report, jobID: job.id)
             }
             if self.closesAfterTranscription {
                 self.closesAfterTranscription = false
@@ -912,9 +912,33 @@ final class PhoneDictationSessionService {
         }
     }
 
-    /// Whether the keyboard transcribes recordings kept to try again: it needs iOS 26.
-    private var keyboardCanRetry: Bool {
-        if #available(iOS 26.0, *) { true } else { false }
+    /// The kept dictation's Try Again (`WarmDictationRecovery.kept`): with the engine chosen now, in
+    /// its own style, and without cleanup, like the keyboard's own retries.
+    func tryAgain(_ kept: WarmDictationRecovery.Kept) {
+        let preferences = preferences
+        Task {
+            await recovery.retry(kept.record.id) { url, record in
+                let heard = await self.transcribe(
+                    url, engine: preferences.warmEngine, parakeetVariant: preferences.parakeetVariant,
+                    verbatim: record.style == .verbatim, hints: preferences.vocabulary.recognitionHints
+                )
+                guard case .success(let raw) = heard else { return heard }
+                return .success(await Self.format(raw, style: record.style, preferences: preferences))
+            }
+        }
+    }
+
+    /// Pure string work, off the main actor.
+    private static func format(_ raw: String, style: DictationStyle, preferences: KeyboardPreferences) async -> String {
+        await Task.detached(priority: .userInitiated) {
+            DictationFormatter.format(
+                raw,
+                style: style,
+                vocabulary: preferences.vocabulary,
+                options: preferences.formatting,
+                isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
+            )
+        }.value
     }
 
     private func recordWarmTelemetry(
@@ -963,14 +987,9 @@ final class PhoneDictationSessionService {
         recordingStartedAt = nil
     }
 
-    private enum TranscriptionOutcome {
-        case success(String)
-        case failure(String)
-    }
-
     private func transcribe(
         _ url: URL, engine: WarmSessionEngine, parakeetVariant: String, verbatim: Bool, hints: [String]
-    ) async -> TranscriptionOutcome {
+    ) async -> WarmDictationRecovery.Transcription {
         let locale = Locale(identifier: "en_US")
         do {
             switch engine {
@@ -1052,18 +1071,6 @@ final class PhoneDictationSessionService {
         )
         bridge.writeSnapshot(snapshot)
         if signal { KeyboardBridgeSignal.snapshot.post() }
-    }
-
-    /// Deletes dictation WAVs a terminated app left behind, once the keyboard has those the app
-    /// was still transcribing (or handing over).
-    private static func sweepStaleFiles(bridge: KeyboardBridge?) {
-        let directory = FileManager.default.temporaryDirectory
-        if let bridge { KeyboardPendingRecordingStore.finishHandOvers(from: directory, bridge: bridge) }
-        let waiting = Set((bridge?.pendingRecordings ?? []).map(\.fileName))
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
-        for name in names where name.hasPrefix(filePrefix) && !waiting.contains(name) {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
-        }
     }
 }
 

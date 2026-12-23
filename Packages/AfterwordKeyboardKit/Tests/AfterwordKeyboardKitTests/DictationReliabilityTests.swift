@@ -564,16 +564,173 @@ struct PendingRecordingDurabilityTests {
         KeyboardPendingRecordingStore.discardSaved(id: record.id, bridge: bridge, directory: directory)
     }
 
-    @Test("A hand-over that can't be saved says so, and leaves the audio and no record")
+    @Test("A hand-over whose WAV can't move keeps it and its record for the next launch; with no record there's none")
     func failedHandOver() throws {
-        let (record, wav) = try makeWarmRecording(in: directory.appendingPathComponent("app-tmp", isDirectory: true))
+        let temporary = directory.appendingPathComponent("app-tmp", isDirectory: true)
+        let (record, wav) = try makeWarmRecording(in: temporary)
         // The App Group refuses the audio (a file sits in the folder's place).
         try FileManager.default.createDirectory(at: bridge.directory, withIntermediateDirectories: true)
         try Data([1]).write(to: bridge.pendingAudioDirectory)
-        #expect(!KeyboardPendingRecordingStore.handOver(wav, as: record, bridge: bridge))
+        #expect(KeyboardPendingRecordingStore.handOver(wav, as: record, bridge: bridge))
         #expect(FileManager.default.fileExists(atPath: wav.path))
-        #expect(bridge.pendingRecordings.isEmpty)
-        #expect(!KeyboardPendingRecordingStore.handOver(wav, as: record, bridge: nil))
+        #expect(bridge.pendingRecordings == [record])
+
+        try FileManager.default.removeItem(at: bridge.pendingAudioDirectory)
+        KeyboardPendingRecordingStore.finishHandOvers(from: temporary, bridge: bridge)
+        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: directory))
+
+        let (other, otherWAV) = try makeWarmRecording(in: temporary)
+        #expect(!KeyboardPendingRecordingStore.handOver(otherWAV, as: other, bridge: nil))
+        #expect(FileManager.default.fileExists(atPath: otherWAV.path))
+    }
+
+    /// The App Group refuses every record from now on: a folder sits in its lock file's place.
+    private func refuseRecords(_ bridge: KeyboardBridge) throws {
+        let lock = bridge.directory.appendingPathComponent(".bridge.lock", isDirectory: true)
+        try? FileManager.default.removeItem(at: lock)
+        try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: true)
+    }
+
+    @Test("A dictation is kept only while a record of it is on disk, from now or from before", arguments: [false, true])
+    func keptNeedsARecord(heard: Bool) throws {
+        var logged: [String] = []
+        KeyboardPendingRecordingStore.log = { action, _ in logged.append(action) }
+        defer { KeyboardPendingRecordingStore.log = { _, _ in } }
+        // Its text can't be held, or there was none.
+        let delivery: KeyboardPendingRecordingStore.Delivery = heard
+            ? .hold(KeyboardHeldDictation(text: "Words.", document: nil, style: .clean)) : .none(keep: true)
+
+        let (saved, savedWAV) = try makeRecording(in: directory, bridge: bridge)
+        let audio = savedWAV.deletingLastPathComponent()
+        try refuseRecords(bridge)
+        KeyboardPendingRecordingStore.begin(saved, bridge: bridge, directory: audio)
+        #expect(KeyboardPendingRecordingStore.settle(saved, delivery: delivery, bridge: bridge, directory: audio) == (heard ? .holdFailed : .kept))
+        #expect(FileManager.default.fileExists(atPath: savedWAV.path))
+        #expect(logged == [heard ? "hold-failed" : "kept"])
+
+        logged = []
+        let wav = KeyboardCaptureFiles.makeURL(in: audio)
+        try Data(repeating: 2, count: 512).write(to: wav)
+        let unsaved = KeyboardPendingRecording(fileName: wav.lastPathComponent, document: nil, style: .clean, seconds: 2)
+        KeyboardPendingRecordingStore.begin(unsaved, bridge: bridge, directory: audio)
+        #expect(logged == ["unsaved"])
+        #expect(KeyboardPendingRecordingStore.settle(unsaved, delivery: delivery, bridge: bridge, directory: audio) == .discarded)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
+        #expect(!logged.contains("kept"))
+        #expect(bridge.pendingRecordings.map(\.id) == [saved.id])
+        KeyboardCaptureFiles.discard(savedWAV)
+    }
+
+    // MARK: The warm session's failed dictations
+
+    enum WarmFault: Sendable { case appGroup, recordHere, move, save }
+    enum WarmLeftover: Sendable { case audioHere, recordHere, audioInGroup, recordInGroup }
+
+    struct WarmCase: Sendable, CustomTestStringConvertible {
+        let testDescription: String
+        var faults: [WarmFault] = []
+        var keyboardCanRetry = true
+        /// nil when it couldn't be transcribed.
+        var ended: WarmDictationRecovery.Ending?
+        let ending: WarmDictationRecovery.Ending
+        let left: Set<WarmLeftover>
+        let nextLaunch: Set<WarmLeftover>
+    }
+
+    @Test("A warm-session dictation's audio goes only once it's delivered or cancelled; the next launch finds the others", arguments: [
+        WarmCase(testDescription: "delivered", ended: .delivered, ending: .delivered, left: [], nextLaunch: []),
+        WarmCase(testDescription: "cancelled", ended: .cancelled, ending: .cancelled, left: [], nextLaunch: []),
+        WarmCase(testDescription: "failed", ending: .handedOver,
+                 left: [.audioInGroup, .recordInGroup], nextLaunch: [.audioInGroup, .recordInGroup]),
+        WarmCase(testDescription: "move fails", faults: [.move], ending: .handedOver,
+                 left: [.audioHere, .recordInGroup], nextLaunch: [.audioInGroup, .recordInGroup]),
+        WarmCase(testDescription: "save fails", faults: [.save], ending: .handedOver,
+                 left: [.audioInGroup, .recordInGroup], nextLaunch: [.audioInGroup, .recordInGroup]),
+        WarmCase(testDescription: "move and save fail", faults: [.move, .save], ending: .handedOver,
+                 left: [.audioHere, .recordInGroup], nextLaunch: [.audioInGroup, .recordInGroup]),
+        WarmCase(testDescription: "App Group unwritable", faults: [.appGroup], ending: .keptHere,
+                 left: [.audioHere, .recordHere], nextLaunch: [.audioHere, .recordHere]),
+        WarmCase(testDescription: "keyboard can't retry", keyboardCanRetry: false, ending: .keptHere,
+                 left: [.audioHere, .recordHere], nextLaunch: [.audioHere, .recordHere]),
+        WarmCase(testDescription: "nothing can be saved", faults: [.appGroup, .recordHere], ending: .notSaved,
+                 left: [.audioHere], nextLaunch: []),
+    ])
+    func warmEndings(_ warm: WarmCase) throws {
+        let files = FileManager.default
+        let temporary = directory.appendingPathComponent("app-tmp", isDirectory: true)
+        let recovery = WarmDictationRecovery(bridge: bridge, keyboardCanRetry: warm.keyboardCanRetry, directory: temporary)
+        let (record, wav) = try makeWarmRecording(in: temporary)
+        let recordHere = URL(fileURLWithPath: wav.path + ".json")
+        func leftovers() -> Set<WarmLeftover> {
+            var found: Set<WarmLeftover> = []
+            if files.fileExists(atPath: wav.path) { found.insert(.audioHere) }
+            if (try? Data(contentsOf: recordHere)) != nil { found.insert(.recordHere) }
+            if files.fileExists(atPath: bridge.pendingAudioDirectory.appendingPathComponent(record.fileName).path) { found.insert(.audioInGroup) }
+            if bridge.pendingRecordings.contains(where: { $0.id == record.id }) { found.insert(.recordInGroup) }
+            return found
+        }
+        if warm.faults.contains(.appGroup) { try Data([1]).write(to: bridge.directory) }
+        if warm.faults.contains(.recordHere) { try files.createDirectory(at: recordHere, withIntermediateDirectories: true) }
+
+        // What `PhoneDictationSessionService.finish` does.
+        recovery.begin(record)
+        if warm.faults.contains(.move) { try Data([1]).write(to: bridge.pendingAudioDirectory) }
+        if warm.faults.contains(.save) { try refuseRecords(bridge) }
+        let ending = warm.ended ?? recovery.keep(record, problem: "Couldn't transcribe")
+        recovery.finish(record, as: ending)
+
+        #expect(ending == warm.ending)
+        #expect(leftovers() == warm.left)
+        #expect(recovery.kept.map(\.isSaved) == (ending == .keptHere ? [true] : ending == .notSaved ? [false] : []))
+
+        for blocker in [bridge.directory, bridge.pendingAudioDirectory] where (try? Data(contentsOf: blocker)) != nil {
+            try files.removeItem(at: blocker)
+        }
+        let next = WarmDictationRecovery(bridge: bridge, keyboardCanRetry: warm.keyboardCanRetry, directory: temporary)
+        #expect(leftovers() == warm.nextLaunch)
+        #expect(next.kept.map(\.record) == (warm.nextLaunch.contains(.recordHere) ? [record] : []))
+        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: directory) == warm.nextLaunch.contains(.audioInGroup))
+    }
+
+    @Test("Try Again in Afterword shows the text and keeps the audio until it's copied; nothing reaches a keyboard")
+    func warmTryAgain() async throws {
+        let temporary = directory.appendingPathComponent("app-tmp", isDirectory: true)
+        let recovery = WarmDictationRecovery(bridge: bridge, keyboardCanRetry: false, directory: temporary)
+        let (record, wav) = try makeWarmRecording(in: temporary)
+        // Its record can't be saved at first; the next try saves it.
+        let blocker = URL(fileURLWithPath: wav.path + ".json")
+        try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+        #expect(recovery.keep(record, problem: "Busy") == .notSaved)
+        try FileManager.default.removeItem(at: blocker)
+        await recovery.retry(record.id) { url, retried in
+            #expect(url.path == wav.path && retried == record)
+            return .failure("Still busy")
+        }
+        #expect(recovery.kept.first?.problem == "Still busy" && recovery.kept.first?.isSaved == true)
+
+        let next = WarmDictationRecovery(bridge: bridge, keyboardCanRetry: false, directory: temporary)
+        await next.retry(record.id) { _, _ in .success("Said to Afterword.") }
+        #expect(next.kept.first?.text == "Said to Afterword.")
+        #expect(FileManager.default.fileExists(atPath: wav.path))
+        #expect(bridge.heldDictation == nil && bridge.pendingResult() == nil && bridge.pendingRecordings.isEmpty)
+        next.finish(record, as: .delivered)
+        #expect(next.kept.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: temporary.path).isEmpty)
+    }
+
+    @Test("A dictation kept in Afterword goes after a day, at launch or as it comes forward", arguments: [false, true])
+    func warmKeptExpires(atLaunch: Bool) throws {
+        let temporary = directory.appendingPathComponent("app-tmp", isDirectory: true)
+        let recovery = WarmDictationRecovery(bridge: nil, keyboardCanRetry: true, directory: temporary)
+        let (record, _) = try makeWarmRecording(in: temporary, recordedAt: Date().timeIntervalSince1970 - KeyboardPendingRecording.keptFor - 60)
+        #expect(recovery.keep(record, problem: "Busy") == .keptHere)
+        if atLaunch {
+            #expect(WarmDictationRecovery(bridge: nil, keyboardCanRetry: true, directory: temporary).kept.isEmpty)
+        } else {
+            recovery.dropExpired()
+            #expect(recovery.kept.isEmpty)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: temporary.path).isEmpty)
     }
 
     @Test("A recording checkpointed as the keyboard hid survives the next keyboard's sweep")
