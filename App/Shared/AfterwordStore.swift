@@ -823,9 +823,9 @@ final class AfterwordStore: ObservableObject {
     #if os(iOS)
     /// Downloads the models keyboard dictation needs (Cohere Nano / Parakeet V2, plus the 30 MB
     /// Fast Local cleanup tagger when selected) when missing and the network is Wi-Fi or another
-    /// unmetered connection, once per launch per model (Nano again when it was cut short), so the keyboard dictates with them without
-    /// anyone tapping Download. Never on cellular or Low Data Mode; Settings › Keyboard still has
-    /// the buttons.
+    /// unmetered connection, once per launch per model (Nano again when it was cut short), so the
+    /// keyboard dictates with them without anyone tapping Download. Never on cellular or Low Data
+    /// Mode; Settings › Keyboard still has the buttons.
     func ensureKeyboardModel() async {
         guard !Self.isDemoMode, let coordinator = transcription,
               let bridge = dictationSession?.bridge ?? KeyboardBridge.shared() else { return }

@@ -113,8 +113,8 @@ final class KeyboardViewController: UIInputViewController {
         // `retryPendingRecording`; an expired one goes now.
         KeyboardPendingRecordings.installLog()
         KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge)
-        // Any other WAV a keyboard iOS terminated mid-dictation left behind (speech) goes right
-        // away. Only unprotected files: one an earlier controller in this process is still
+        // Any other WAV an earlier keyboard left behind (a press that never became a dictation) goes
+        // right away. Only unprotected files: one an earlier controller in this process is still
         // capturing or transcribing is never touched. Without the App Group (Full Access off) the
         // pending recordings' records can't be read, so their WAVs can't be told apart: none go.
         if bridge != nil { KeyboardCaptureFiles.sweepStale() }
@@ -294,7 +294,7 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardCohereNano.shared.keyboardWillHide()
         if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: false) }
         // A dictation under way finishes without the keyboard; its text is held for the next one.
-        // First: iOS may end the keyboard at any moment now, and nothing has saved its record yet.
+        // First: iOS may end the keyboard at any moment now.
         localDictation?.keyboardWillHide()
         host?.keyboardWillDisappear()
         #if AFTERWORD_OWNER_BUILD
@@ -403,8 +403,7 @@ final class KeyboardViewController: UIInputViewController {
     /// safe, or is offered as Paste dictation, even if this controller is gone by then. The
     /// strip's Retry calls it too (`again`: with one this keyboard already couldn't transcribe).
     private func retryPendingRecording(again: Bool = false, checks: Int = 0) {
-        guard #available(iOS 26.0, *), isShown, hasFullAccess, localDictation?.isActive != true,
-              let bridge,
+        guard #available(iOS 26.0, *), isShown, hasFullAccess, localDictation?.isActive != true, let bridge,
               KeyboardPendingRecordingStore.canRetry(bridge: bridge, again: again) else {
             savedRetryScheduled = false
             return

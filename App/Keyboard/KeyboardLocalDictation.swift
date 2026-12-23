@@ -18,12 +18,14 @@ import os
 /// Each step checks `os_proc_available_memory()` first (`KeyboardMemoryGuard`); short headroom
 /// reports `.blocked(.memory)` so the controller can offer Afterword's warm session instead.
 /// A recording is never lost to a model that isn't ready, or to iOS ending the keyboard: it's
-/// saved as a `KeyboardPendingRecording` from its first chunk, a dictation with nothing else to take it waits for the chosen model to finish
-/// loading, and one no engine could transcribe (or that iOS ended the keyboard during) is
-/// transcribed by the next keyboard (`KeyboardPendingRecordingStore`). Its WAV goes only once its
-/// text is typed, or held and read back from the App Group.
-/// Apple Speech (only when its model is already installed, and with room to spare) shows the words in the recording panel as they're said;
-/// the chosen engine still transcribes the whole recording on Done (`KeyboardLivePreview`).
+/// saved as a `KeyboardPendingRecording` as it starts, a dictation with nothing else to take it
+/// waits for the chosen model to finish loading, and one no engine could transcribe (or that iOS
+/// ended the keyboard during) is transcribed by the next keyboard
+/// (`KeyboardPendingRecordingStore`). Its WAV goes only once its text is typed, or held and read
+/// back from the App Group.
+/// Apple Speech (only when its model is already installed, and with room to spare) shows the words
+/// in the recording panel as they're said; the chosen engine still transcribes the whole recording
+/// on Done (`KeyboardLivePreview`).
 @MainActor
 final class KeyboardLocalDictation {
     enum Phase: Equatable {
@@ -360,8 +362,7 @@ final class KeyboardLocalDictation {
         let record = KeyboardPendingRecording(
             id: checkpointRecord?.id ?? UUID().uuidString,
             fileName: pcm.url.lastPathComponent, document: jobDocument, style: style,
-            blocksCleanup: isSearchOrURLField, seconds: pcm.duration,
-            recordedAt: checkpointRecord?.recordedAt ?? Date().timeIntervalSince1970
+            blocksCleanup: isSearchOrURLField, seconds: pcm.duration
         )
         checkpointRecord = record
         KeyboardPendingRecordingStore.begin(record, bridge: heldDictationBridge() ?? retainedBridge)
@@ -407,9 +408,7 @@ final class KeyboardLocalDictation {
 
     /// Whether WebKit can open the microphone here, as the capture page last found it, kept in the
     /// App Group between keyboards (Hex #3765): Lockdown Mode turns it off.
-    static let captureAvailability = KeyboardCaptureAvailability(
-        defaults: KeyboardKitStorage.defaults
-    )
+    static let captureAvailability = KeyboardCaptureAvailability(defaults: KeyboardKitStorage.defaults)
 
     private func handle(_ event: KeyboardWebCapture.Event) {
         switch event {
@@ -766,8 +765,7 @@ final class KeyboardLocalDictation {
             document: document,
             style: style,
             blocksCleanup: isSearchOrURLField,
-            seconds: pcm.duration,
-            recordedAt: checkpoint?.recordedAt ?? Date().timeIntervalSince1970
+            seconds: pcm.duration
         )
         KeyboardPendingRecordingStore.begin(record, bridge: bridge)
         if !Self.memoryDecision(for: .transcription).isAllowed {
