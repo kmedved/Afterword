@@ -652,6 +652,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func setPhase(_ phase: KeyboardDictationModel.StagePhase) {
         if model.stagePhase != phase { model.stagePhase = phase }
+        if phase == .starting || phase == .recording, model.failureMessage != nil { model.failureMessage = nil }
     }
 
     private func syncWarmJob(_ job: String, snapshot: KeyboardSnapshot, now: TimeInterval) {
@@ -703,9 +704,9 @@ final class KeyboardViewController: UIInputViewController {
         setPhase(.failed)
         failureClear?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.model.stagePhase == .failed else { return }
+            guard let self else { return }
             self.model.failureMessage = nil
-            self.setPhase(.idle)
+            if self.model.stagePhase == .failed { self.setPhase(.idle) }
         }
         failureClear = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)

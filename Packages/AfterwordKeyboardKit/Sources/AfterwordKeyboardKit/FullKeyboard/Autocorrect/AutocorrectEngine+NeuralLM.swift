@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// Settings › Labs › Smart context autocorrect in autocorrect: which of the neural typing
 /// model's answers the decoder may read for a word, and the spellings of a finished word
@@ -20,7 +19,7 @@ extension AutocorrectEngine {
     /// `.hextm` and its own common words).
     ///
     /// Every candidate is checked twice over: the typing model must know the word (`index`),
-    /// so a piece or a name the language doesn't have never shows, and the snapshot must have
+    /// so a piece or a name it doesn't have never shows, and the snapshot must have
     /// single-token odds for the word itself (`logProb` with its rarity), which drops a token
     /// that mostly begins longer words ("con", "mart") and any word of several tokens.
     func neuralNextWords(
@@ -28,8 +27,7 @@ extension AutocorrectEngine {
     ) -> [String] {
         guard typingLMReadsField, limit > 0, let typingLM,
               let snapshot = typingLM.snapshot(leftContext: leftContext),
-              let model = model ?? contextModel ?? decoder?.model,
-              model.language == language.rawValue else { return [] }
+              let model = model ?? contextModel ?? decoder?.model else { return [] }
         var out: [String] = []
         for candidate in snapshot.allTopWords where out.count < limit {
             let word = stripSpelling(of: nextWordCase(candidate.text, model: model))
@@ -45,9 +43,8 @@ extension AutocorrectEngine {
 
     /// `word` in the case a next-word slot shows it: a capital that only a sentence's start put
     /// on a word the typing model spells lowercase ("The" for "the") comes out lowercase, as
-    /// the model's own words do; names and your own words keep theirs. English's "I" and its
-    /// contractions are the one word a sentence's start doesn't explain (and "i" is a word of
-    /// its own in Polish, Italian and Norwegian).
+    /// the model's own words do; names and your own words keep theirs. "I" and its contractions
+    /// are the one word a sentence's start doesn't explain.
     private func nextWordCase(_ word: String, model: TypingDecoderModel) -> String {
         if word == "I" || word == "i" { return "I" }
         if word.hasPrefix("i'") { return "I" + word.dropFirst() }
@@ -72,7 +69,7 @@ extension AutocorrectEngine {
             out += group.filter { $0.contains("'") && $0.replacingOccurrences(of: "'", with: "").lowercased() == lower }
         }
         if out.isEmpty, lower.count >= 4, lower.hasSuffix("s"), !lower.hasSuffix("ss"),
-           let model = contextModel ?? decoder?.model, model.language == language.rawValue,
+           let model = contextModel ?? decoder?.model,
            let stem = model.index(of: String(lower.dropLast())), model.unigramCost(stem) <= Self.possessiveStemCost {
             out.append(String(lower.dropLast()) + "'s")
         }

@@ -1,6 +1,5 @@
 import CoreHaptics
 import Foundation
-import AfterwordCore
 
 /// Key-tap haptics through Core Haptics (`CHHapticEngine`): one prebuilt crisp transient, no
 /// audio graph, `isAutoShutdownEnabled` (powers down when idle), and a lazy restart on the next

@@ -12,7 +12,7 @@ import UIKit
 public final class AfterwordKeyboardHost {
     public let model: KeyboardDictationModel
     let keyboard: FullKeyboardView
-    private lazy var wordChecker = SystemTextChecker(language: "en_US")
+    private lazy var wordChecker = SystemTextChecker()
 
     /// The keyboard's view, to mount edge to edge in the host's view.
     public var view: UIView { keyboard }

@@ -1,7 +1,6 @@
 import CoreGraphics
 import Darwin
 import Foundation
-import AfterwordCore
 
 /// The spatial decoder's word list and bigram language model, memory-mapped read-only from
 /// a file `scripts/build-typing-model.py` writes. Mapped pages are clean and file-backed, so
@@ -10,8 +9,6 @@ final class TypingDecoderModel: @unchecked Sendable {
     let wordCount: Int
     let bigramCount: Int
     let byteCount: Int
-    /// The language it was built for ("en", "es").
-    let language: String
     /// Letter codes (1…) by character, each letter's character, and its unaccented letter's code.
     let codes: [Character: UInt8]
     let characters: [Character]
@@ -39,7 +36,6 @@ final class TypingDecoderModel: @unchecked Sendable {
         guard magic == 0x4D54_5848, u32(4) == 3 else { munmap(mapped, size); return nil }  // "HXTM" v3
         let words = u32(8), bigrams = u32(12), blob = u32(16), letters = u32(20)
         guard letters < 255, 28 + 8 * letters <= size else { munmap(mapped, size); return nil }
-        let languageBytes = (0..<4).map { base.load(fromByteOffset: 24 + $0, as: UInt8.self) }.filter { $0 != 0 }
         var codes: [Character: UInt8] = [:]
         var characters = [Character](repeating: " ", count: letters + 1)
         var baseCodes = [UInt8](repeating: 0, count: letters + 1)
@@ -63,7 +59,6 @@ final class TypingDecoderModel: @unchecked Sendable {
         guard blobAt + blob == size else { munmap(mapped, size); return nil }
         self.base = base
         self.byteCount = size
-        self.language = String(decoding: languageBytes, as: UTF8.self)
         self.codes = codes
         self.characters = characters
         self.baseCodes = baseCodes
@@ -317,7 +312,6 @@ final class TypingDecoderModel: @unchecked Sendable {
         }
         return length(lo) == bytes.count ? lo : nil
     }
-
 }
 
 /// A word list sorted by letter codes, searchable letter by letter: the model's, or yours.
@@ -379,18 +373,11 @@ extension TypingDecoder {
 }
 
 extension TypingDecoderModel {
-    /// The model for a language in the keyboard's bundle (`Resources/<code>.hextm`,
-    /// built by `scripts/build-typing-model.py`), mapped once per process; nil when the build
-    /// has none. The app's keyboard preview finds it inside the embedded keyboard.
-    @MainActor static func bundled(_ language: String) -> TypingDecoderModel? {
-        if let cached = loaded[language] { return cached }
-        let url = KeyboardKitResources.url(forResource: language, withExtension: "hextm")
-        let model = url.flatMap { TypingDecoderModel(url: $0) }
-        loaded[language] = model
-        return model
-    }
-
-    @MainActor private static var loaded: [String: TypingDecoderModel?] = [:]
+    /// The model in the keyboard's bundle (`Resources/en.hextm`, built by
+    /// `scripts/build-typing-model.py`), mapped once per process. The app's keyboard preview
+    /// finds it inside the embedded keyboard.
+    static let bundled = KeyboardKitResources.url(forResource: KeyboardLanguage.code, withExtension: "hextm")
+        .flatMap { TypingDecoderModel(url: $0) }
 }
 
 /// Experiment (Spatial autocorrect): a noisy-channel word decoder. Each tap is scored against
@@ -405,7 +392,8 @@ struct TypingDecoder: Sendable {
         /// Touch spread as a share of the key pitch (key width plus gap; row height plus gap).
         var sigmaX = 0.29
         var sigmaY = 0.26
-        var lmWeight = 1.25
+        /// English leans on the word before: its pairs in Google Books are rich.
+        var lmWeight = 1.5
         var deletionCost = 7.0
         var insertionCost = 7.0
         var transpositionCost = 5.0
@@ -466,17 +454,6 @@ struct TypingDecoder: Sendable {
         /// Nats above `literalCost` within which single-word candidates for an unknown token are
         /// still surfaced in `Decision.nearMisses` for the suggestion strip (never auto-replaced).
         var nearMissSlack = 8.0
-
-        /// The settings tuned for a language's model on the benchmark's dev sentences: English
-        /// leans more on the word before (Google Books' English pairs are richer).
-        static func tuned(for language: String) -> Parameters {
-            var p = Parameters()
-            if language == "en" { p.lmWeight = 1.5 }
-            // Spanish's many one- and two-letter words ("a", "es", "va") make a letter read as
-            // a space too cheap a split ("vaxes" -> "va es"): there, only below the row's centre.
-            if language == "es" { p.spaceTapCost = .infinity }
-            return p
-        }
     }
 
     struct Keys: Equatable, Sendable {
@@ -576,7 +553,7 @@ struct TypingDecoder: Sendable {
         }
 
         /// `blocked`'s words and two-word phrases that are in `model`.
-        init(_ blocked: [String], model: TypingDecoderModel) {
+        init(_ blocked: Set<String>, model: TypingDecoderModel) {
             for entry in blocked {
                 let parts = entry.split(separator: " ").map(String.init)
                 switch parts.count {
@@ -597,7 +574,7 @@ struct TypingDecoder: Sendable {
     var parameters = Parameters()
     /// Your own words, searched beside the model's.
     var userWords = UserWords()
-    /// Words never offered; set by `AutocorrectEngine` for the language and Suggest swear words.
+    /// Words never offered; set by `AutocorrectEngine`.
     var neverSuggest = NeverSuggest()
     /// Labs › Smart context autocorrect: the neural model's odds for the word being typed,
     /// when they are ready (`TypingDecoder+NeuralLM`). Nil decides as without it.
@@ -628,9 +605,9 @@ struct TypingDecoder: Sendable {
     /// into strongly capitalised proper nouns require extra evidence without crossing actors.
     var properNouns: BundledWordList?
 
-    init(model: TypingDecoderModel, parameters: Parameters? = nil) {
+    init(model: TypingDecoderModel, parameters: Parameters = Parameters()) {
         self.model = model
-        self.parameters = parameters ?? Parameters.tuned(for: model.language)
+        self.parameters = parameters
     }
 
     func properNounCost(for word: String) -> Double {
@@ -691,8 +668,7 @@ struct TypingDecoder: Sendable {
                 readings.append(Reading(text: userWords.texts[word], cost: spatial + parameters.lmWeight * parameters.userWordCost))
             }
         }
-        if parameters.splits, letters.count >= 3,
-           !(model.language == "en" && Self.afterwordCompoundAllowlist.contains(typed)) {
+        if parameters.splits, letters.count >= 3, !Self.afterwordCompoundAllowlist.contains(typed) {
             readings += splitReadings(costs, taps: taps, letters: letters, keys: keys, prev: prev)
         }
         func ranked(_ list: [Reading]) -> [Reading] {
@@ -735,11 +711,9 @@ struct TypingDecoder: Sendable {
         // Nothing above could read a word that is no word and no dictionary's: a missed
         // space may still explain it, with a slip in the second word or three or more
         // words run together. Never second-guess a dictionary word, one of yours, or a
-        // likelier reading that only missed the margin. German is left out: its model is
-        // lowercase and its nouns take their capital in the single-word path.
+        // likelier reading that only missed the margin.
         if replacement == nil, literalIndex == nil, !literalIsValid, !literalIsYours,
-           model.language != "de", parameters.splits, letters.count >= 5,
-           !(model.language == "en" && Self.afterwordCompoundAllowlist.contains(typed)),
+           parameters.splits, letters.count >= 5, !Self.afterwordCompoundAllowlist.contains(typed),
            let fallback = missedSpaceReading(costs: costs, taps: taps, letters: letters, keys: keys, prev: prev, literalCost: literalCost) {
             let best = readings.first
             if best == nil || fallback.cost <= best!.cost
@@ -750,15 +724,14 @@ struct TypingDecoder: Sendable {
             }
         }
         // Afterword: guarded exact 2-word missed-space recovery (TypingDecoder+Afterword.swift).
-        if replacement == nil, !isKnownWord, model.language == "en", parameters.splits, letters.count >= 6 {
+        if replacement == nil, !isKnownWord, parameters.splits, letters.count >= 6 {
             applyAfterwordExactTwoWordSplit(
                 typed: typed, costs: costs, letters: letters, prev: prev,
                 replacement: &replacement, readings: &readings
             )
         }
         // Afterword: bounded diagonal-neighbor retry when beam search leaves an unknown short word empty.
-        if replacement == nil, readings.isEmpty, !isKnownWord, model.language == "en",
-           letters.count >= 4, letters.count <= 12 {
+        if replacement == nil, readings.isEmpty, !isKnownWord, letters.count >= 4, letters.count <= 12 {
             applyAfterwordDiagonalRetry(
                 typed: typed, costs: costs, letters: letters, keys: keys, prev: prev,
                 literalIndex: literalIndex, literalCost: literalCost, frame: frame,
@@ -772,7 +745,7 @@ struct TypingDecoder: Sendable {
                 : ranked(every.map { Reading(text: $0.text, cost: $0.cost - (neuralShare[$0.text] ?? 0)) })
             var bigramPick = choice(aloneReadings, checkNeural: false)
             if bigramPick == nil, literalIndex == nil, !literalIsValid, !literalIsYours,
-               model.language != "de", parameters.splits, letters.count >= 5,
+               parameters.splits, letters.count >= 5,
                let fallback = missedSpaceReading(costs: costs, taps: taps, letters: letters, keys: keys, prev: prev, literalCost: literalCost) {
                 let best = aloneReadings.first
                 if best == nil || fallback.cost <= best!.cost || best!.text.lowercased() == fallback.text.lowercased() {
@@ -839,7 +812,7 @@ struct TypingDecoder: Sendable {
             ?? (valid ? parameters.unknownValidCost : parameters.unknownCost)
         if valid, letters.count >= 4 {
             lm = min(lm, parameters.unknownValidCost)
-            if model.language == "en", letters.count >= 5, let stemLM = inflectedStemLM(letters) {
+            if letters.count >= 5, let stemLM = inflectedStemLM(letters) {
                 lm = min(lm, stemLM)
             }
         }
@@ -1068,7 +1041,7 @@ struct TypingDecoder: Sendable {
         // Afterword (CBT-36, DEC-21 Option 3): a short run that begins a longer word is likelier
         // the first half of a word with a stray space after it ("beauti" of "beauti ful") than
         // two words with a slip ("be auto"): there, only the letters as typed split.
-        let begunWord = model.language == "en" && n <= 7 && afterwordBeginsLongerWord(letters)
+        let begunWord = n <= 7 && afterwordBeginsLongerWord(letters)
         for k in 1..<n {
             pair(left: 0..<k, right: k..<n, extra: parameters.spaceOmissionCost, exact: begunWord)
             guard k < n - 1 else { continue }
@@ -1123,7 +1096,7 @@ struct TypingDecoder: Sendable {
         let reach = rowCost(of: space, keys: keys).flatMap { $0 <= parameters.mergeReach ? $0 : nil }
         // Afterword (CBT-36, DEC-21 Option 3): or the space was tapped by accident, anywhere on
         // the bar ("beau tiful"), when the two as typed aren't both words.
-        let rejoins = model.language == "en" && !(firstIsValid && secondIsValid) && parameters.straySpaceCost.isFinite
+        let rejoins = !(firstIsValid && secondIsValid) && parameters.straySpaceCost.isFinite
         guard reach != nil || rejoins else { return nil }
         let taps = firstTaps + [space] + secondTaps
         guard let costs = Self.tapCostMatrix(taps: taps, model: model, keys: keys, parameters: parameters) else { return nil }
@@ -1175,7 +1148,7 @@ struct TypingDecoder: Sendable {
     }
 
     /// A word that may stand alone in a split: two or more letters, or a common one-letter
-    /// word ("a" and "i" in English; "y", "a", "o" in Spanish).
+    /// word ("a" and "i").
     func canStandAlone(_ i: Int) -> Bool {
         model.length(i) >= 2 || model.unigramCost(i) < parameters.oneLetterWordCost
     }
@@ -1197,12 +1170,12 @@ struct TypingDecoder: Sendable {
         // Afterword (CBT-36, DEC-21 Option 3): a short run that begins a longer word is the
         // start of that word with a stray space after it ("beauti" of "beauti ful"), not a word
         // and a slipped one ("be auto").
-        if slipped != nil, model.language == "en", letters.count <= 7, afterwordBeginsLongerWord(letters) {
+        if slipped != nil, letters.count <= 7, afterwordBeginsLongerWord(letters) {
             slipped = nil
         }
         // Afterword: two words spelled exactly as typed, every tap a letter, are the exact
         // split's to take ("noticeswith" is "notices with", not "notice switch").
-        if let reading = slipped, model.language == "en",
+        if let reading = slipped,
            let exact = afterwordExactPairCost(costs, letters: letters, prev: prev), exact <= reading.cost {
             slipped = nil
         }
@@ -1212,7 +1185,7 @@ struct TypingDecoder: Sendable {
             let words = reading.text.split(separator: " ").count
             let wordsCost = reading.cost - parameters.spaceOmissionCost * Double(words - 1)
             // Afterword: two words may cost a little more than a long run nobody knows does.
-            let allowance = words == 2 && model.language == "en"
+            let allowance = words == 2
                 ? parameters.lmWeight * parameters.missedSpaceLengthAllowance * Double(max(0, letters.count - 6))
                 : 0
             return wordsCost <= literalCost + allowance ? reading : nil

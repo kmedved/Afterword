@@ -1,7 +1,7 @@
 import UIKit
 import AfterwordCore
 
-/// The Dictate key right of space. Warm session: a teal core, and a hold records here.
+/// The Dictate key, at the strip's trailing end. Warm session: a teal core, and a hold records here.
 /// Otherwise the plain mark: the keyboard dictates itself, says why it can't with Open
 /// Afterword, or (before iOS 26) opens Afterword's warm session to record.
 /// A tap dictates, a hold dictates until released (push to talk), and sliding opens the
@@ -9,16 +9,13 @@ import AfterwordCore
 @MainActor
 final class DictateKeyControl: UIControl {
     var palette = FullKeyboardPalette(isDark: false) { didSet { if palette != oldValue { setNeedsDisplay() } } }
-    /// Sits in the suggestion strip instead of the bottom row (prototype).
-    var inStrip = false { didSet { if inStrip != oldValue { setNeedsDisplay() } } }
     var isWarm = false { didSet { if isWarm != oldValue { setNeedsDisplay(); updateAccessibility() } } }
     /// A tap opens Afterword to record there (before iOS 26, where the keyboard can't dictate itself).
     var opensAppToDictate = false { didSet { if opensAppToDictate != oldValue { updateAccessibility() } } }
-    var cornerRadius: CGFloat = FullKeyboardPalette.cornerRadius { didSet { if cornerRadius != oldValue { setNeedsDisplay() } } }
     /// The drawn keycap inside the control's (larger) touch target.
     var keycapFrame: CGRect = .zero { didSet { if keycapFrame != oldValue { setNeedsDisplay() } } }
-    /// In the strip, the suggestions' line in this view's coordinates
-    /// (`KeyboardMetrics.stripTextCenter`): the mark centres on it, beside the words.
+    /// The suggestions' line in this view's coordinates (`KeyboardMetrics.stripTextCenter`): the
+    /// mark centres on it, beside the words.
     var markCenterY: CGFloat? { didSet { if markCenterY != oldValue { setNeedsDisplay() } } }
 
     /// The finger landed on the key, with when (wall clock, from the touch's own timestamp).
@@ -79,13 +76,9 @@ final class DictateKeyControl: UIControl {
         return true
     }
 
-    /// Drawn mark size: 30 pt in Apple's 34 pt strip capsule, 25–26 pt on docked iPad keycaps,
-    /// and 22 pt on 42–45 pt phone keycaps.
-    nonisolated static func markSize(inStrip: Bool, room: CGFloat) -> CGFloat {
-        if inStrip {
-            return min(30, min(room, max(room * 0.85, room - 4)))
-        }
-        return room >= 50 ? min(26, max(25, room * 0.44)) : min(22, room * 0.53)
+    /// Drawn mark size: 30 pt in Apple's 34 pt strip capsule.
+    nonisolated static func markSize(room: CGFloat) -> CGFloat {
+        min(30, min(room, max(room * 0.85, room - 4)))
     }
 
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
@@ -153,50 +146,23 @@ final class DictateKeyControl: UIControl {
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         let cap = keycapFrame == .zero ? bounds : keycapFrame
-        // In the strip the mark sits on the suggestions' line, as tall as fits evenly around it
-        // there (27 pt, the height of iOS's globe and dictation glyphs below the keyboard, or less
-        // where the line leaves less room), and so does its pressed chip.
-        let markMidY = inStrip ? (markCenterY ?? cap.midY) : cap.midY
-        let room = inStrip ? 2 * min(markMidY - cap.minY, cap.maxY - markMidY) : cap.height
-        if !inStrip {
-            context.fillKeycap(
-                cap,
-                fill: isHighlighted ? palette.keyPressedFill : palette.keyFill,
-                shadow: palette.keyShadow,
-                radius: cornerRadius
-            )
-        } else if isHighlighted {
-            // In the strip the mark floats on iOS's glass at rest; draw its capsule only while pressed.
+        // The mark sits on the suggestions' line, as tall as fits evenly around it there (27 pt,
+        // the height of iOS's globe and dictation glyphs below the keyboard, or less where the
+        // line leaves less room), and so does its pressed chip.
+        let markMidY = markCenterY ?? cap.midY
+        let room = 2 * min(markMidY - cap.minY, cap.maxY - markMidY)
+        if isHighlighted {
+            // The mark floats on iOS's glass at rest; draw its capsule only while pressed.
             let fill = isWarm ? palette.stripHexWarmPressedFill : palette.stripHexPressedFill
             fill.setFill()
             let chip = CGRect(x: cap.minX, y: markMidY - room / 2, width: cap.width, height: room)
             UIBezierPath(roundedRect: chip, cornerRadius: room / 2).fill()
         }
-        let markSize = Self.markSize(inStrip: inStrip, room: room)
+        let markSize = Self.markSize(room: room)
         let markRect = CGRect(x: cap.midX - markSize / 2, y: markMidY - markSize / 2, width: markSize, height: markSize)
-        if isWarm {
-            DictateMarkPath.draw(in: context, rect: markRect, color: ink, coreColor: palette.warmCore)
-        } else {
-            // A tap dictates inside the keyboard now, so no ↗ "opens Afterword" badge.
-            DictateMarkPath.draw(in: context, rect: markRect, color: ink, coreColor: nil)
-        }
+        // A tap dictates inside the keyboard now, so no ↗ "opens Afterword" badge.
+        DictateMarkPath.draw(in: context, rect: markRect, color: palette.textBase, coreColor: isWarm ? palette.warmCore : nil)
     }
-
-    /// The mark's colour: a key's label on its keycap, the glass's ink in the strip.
-    private var ink: UIColor { inStrip ? palette.textBase : palette.keyText }
-
-}
-
-/// Launch arguments for the snapshot stage's motion scenes (`ios/scripts/motion-capture.sh`):
-/// `--motion-slow 4` plays the strip at a quarter speed, `--motion-trace` writes per-frame
-/// samples, and `--reduce-motion` plays it as Reduce Motion would.
-enum MotionDebug {
-    nonisolated static let slow: Double = {
-        let args = ProcessInfo.processInfo.arguments
-        guard let i = args.firstIndex(of: "--motion-slow"), i + 1 < args.count else { return 1 }
-        return max(1, Double(args[i + 1]) ?? 1)
-    }()
-    nonisolated static let reduceMotion = ProcessInfo.processInfo.arguments.contains("--reduce-motion")
 }
 
 /// The recording strip's one spring family (Kit's motion tokens, no bounce): the bar, its
@@ -216,18 +182,10 @@ enum StripMotion {
     /// ✕, ✓ and the Dictate key start this much smaller and grow into place as they fade in.
     static let controlScale: CGFloat = 0.86
 
-    /// Settings › Keyboard › Animate suggestions, as the keyboard last synced it
-    /// (`FullKeyboardView.syncSettings`): off, everything here fades as under Reduce Motion.
-    @MainActor static var animatesSuggestions = true
+    @MainActor static var reduced: Bool { UIAccessibility.isReduceMotionEnabled }
 
-    @MainActor static var reduced: Bool {
-        !animatesSuggestions || UIAccessibility.isReduceMotionEnabled || MotionDebug.reduceMotion
-    }
-
-    /// A no-bounce spring. Durations stretch with `--motion-slow` through the window's layer
-    /// speed; UIKit counts delays in real time, so those are stretched here. `fresh`: the values
-    /// were only just set (nothing on screen yet), so the spring starts from them, not from what
-    /// the layer last showed.
+    /// A no-bounce spring. `fresh`: the values were only just set (nothing on screen yet), so the
+    /// spring starts from them, not from what the layer last showed.
     @MainActor static func animate(
         _ duration: TimeInterval,
         delay: TimeInterval = 0,
@@ -236,7 +194,7 @@ enum StripMotion {
         completion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) {
         UIView.animate(
-            springDuration: duration, bounce: 0, initialSpringVelocity: 0, delay: delay * MotionDebug.slow,
+            springDuration: duration, bounce: 0, initialSpringVelocity: 0, delay: delay,
             options: fresh ? [.allowUserInteraction] : [.beginFromCurrentState, .allowUserInteraction],
             animations: changes, completion: completion
         )
@@ -245,18 +203,15 @@ enum StripMotion {
 
 /// While recording, this replaces the suggestion strip only, so the keys stay put: a
 /// waveform well that takes the rest of the strip, then ✕ and Done, ✓ where the Dictate key was.
-/// With the Dictate key on the left it mirrors: ✓, ✕, then the well.
 @MainActor
 final class DictateRecordingPanel: UIView {
     var palette = FullKeyboardPalette(isDark: false) { didSet { if palette != oldValue { applyPalette() } } }
     var onDone: (() -> Void)?
     var onCancel: (() -> Void)?
-    var onCycleStyle: (() -> Void)?
 
     let scope = RecordingWaveformView()
     /// A live preview's words (`KeyboardLivePreview`), over a dimmed waveform; hidden without them.
     let previewLabel = UILabel()
-    private let styleButton = UIButton(type: .custom)
     private let well = UIView()
     #if !AFTERWORD_DISTRIBUTION
     /// Personal builds' Training Capture: a tray while this dictation will be kept; tapping it
@@ -268,8 +223,6 @@ final class DictateRecordingPanel: UIView {
     private let doneSpinner = UIActivityIndicatorView(style: .medium)
     private var currentPhase: RecordingPhase?
     private var showsSpinner = false
-    /// Width of one modifier key, so ✕ lines up with 123 + space's start.
-    var sideKeyWidth: CGFloat = 50 { didSet { setNeedsLayout() } }
     var horizontalInset: CGFloat = 0 { didSet { setNeedsLayout() } }
     var metrics = KeyboardMetrics.portrait { didSet { setNeedsLayout() } }
     /// The x's a live dictation keeps to on the split keyboard (`KeyboardLayout.liveColumn`):
@@ -279,11 +232,6 @@ final class DictateRecordingPanel: UIView {
     init(loudness: @escaping () -> Float) {
         super.init(frame: .zero)
         scope.loudnessProvider = loudness
-
-        styleButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
-        styleButton.semanticContentAttribute = .forceRightToLeft
-        styleButton.addTarget(self, action: #selector(cycleStyle), for: .touchUpInside)
-        styleButton.accessibilityHint = "Changes the dictation style"
 
         well.layer.cornerRadius = 20
         well.layer.cornerCurve = .continuous
@@ -313,7 +261,7 @@ final class DictateRecordingPanel: UIView {
         doneSpinner.hidesWhenStopped = true
         doneSpinner.color = palette.keyText
         doneSpinner.isUserInteractionEnabled = false
-        for view in [styleButton, well, cancelButton, doneButton, doneSpinner] {
+        for view in [well, cancelButton, doneButton, doneSpinner] {
             addSubview(view)
         }
         applyPalette()
@@ -327,7 +275,7 @@ final class DictateRecordingPanel: UIView {
         scope.tearDown()
     }
 
-    func update(phase: RecordingPhase, style: DictationStyle) {
+    func update(phase: RecordingPhase) {
         let wasShowingSpinner = showsSpinner
         let firstUpdate = currentPhase == nil
         currentPhase = phase
@@ -336,36 +284,22 @@ final class DictateRecordingPanel: UIView {
         // The scope, then two round buttons, ✕ and ✓; while starting (waiting for the first
         // audio buffer) and while transcribing, ✓'s spot shows the spinner so there's one place
         // to look and no checkmark before the mic is live, while ✕ still cancels.
-        doneButton.isPrimary = true
         doneButton.isEnabled = !showsSpinner
         doneButton.accessibilityLabel = switch phase {
         case .starting: String(localized: "Starting microphone")
         case .processing: String(localized: "Transcribing")
         default: String(localized: "Done")
         }
-        if firstUpdate {
-            doneButton.symbol = showsSpinner ? nil : "checkmark"
-            if showsSpinner {
-                doneSpinner.alpha = 1
-                doneSpinner.transform = .identity
-                doneSpinner.startAnimating()
-            } else {
-                doneSpinner.alpha = 0
-                doneSpinner.stopAnimating()
-            }
-        } else if showsSpinner != wasShowingSpinner {
+        if !firstUpdate, showsSpinner != wasShowingSpinner {
             swapDone(toSpinner: showsSpinner)
         } else {
             doneButton.symbol = showsSpinner ? nil : "checkmark"
         }
-        let config = UIImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
-        styleButton.setImage(
-            UIImage(systemName: "chevron.down", withConfiguration: config)?
-                .withTintColor(palette.textMuted, renderingMode: .alwaysOriginal),
-            for: .normal
-        )
-        styleButton.setTitle(style.displayName + " ", for: .normal)
-        styleButton.accessibilityLabel = "Style: \(style.displayName)"
+        if firstUpdate {
+            doneSpinner.alpha = showsSpinner ? 1 : 0
+            doneSpinner.transform = .identity
+            if showsSpinner { doneSpinner.startAnimating() } else { doneSpinner.stopAnimating() }
+        }
         #if !AFTERWORD_DISTRIBUTION
         syncKeepButton()
         #endif
@@ -463,7 +397,7 @@ final class DictateRecordingPanel: UIView {
         }
         UIView.animate(
             springDuration: StripMotion.settle, bounce: 0, initialSpringVelocity: 0,
-            delay: (toSpinner ? 0.06 : 0) * MotionDebug.slow,
+            delay: toSpinner ? 0.06 : 0,
             options: [.beginFromCurrentState, .allowUserInteraction], animations: changes
         ) { _ in
             if !toSpinner, !self.showsSpinner { self.doneSpinner.stopAnimating() }
@@ -471,7 +405,6 @@ final class DictateRecordingPanel: UIView {
     }
 
     private func applyPalette() {
-        styleButton.setTitleColor(palette.textMuted, for: .normal)
         previewLabel.textColor = palette.textBase
         scope.isDark = palette.isDark
         cancelButton.palette = palette
@@ -502,8 +435,6 @@ final class DictateRecordingPanel: UIView {
         }
         doneSpinner.center = CGPoint(x: doneRect.midX, y: doneRect.midY)
 
-        // No room for the style chip in the strip; the Dictate key's menu sets the style.
-        styleButton.isHidden = true
         well.frame = CGRect(x: innerLeft, y: rowY, width: max(24, cancelRect.minX - 6 - innerLeft), height: rowH)
         scope.frame = well.bounds
         previewLabel.frame = well.bounds.insetBy(dx: 12, dy: 0)
@@ -517,11 +448,6 @@ final class DictateRecordingPanel: UIView {
 
     @objc private func done() { onDone?() }
     @objc private func cancel() { onCancel?() }
-    @objc private func cycleStyle() { onCycleStyle?() }
-
-    private func view(_ v: UIView) -> Double {
-        v.isHidden ? 0 : Double((v.layer.presentation() ?? v.layer).opacity)
-    }
 }
 
 /// A keycap-styled button for the recording panel.
@@ -564,17 +490,11 @@ final class PanelKeyButton: UIControl {
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         if isHighlighted {
-            // A plain one (the emoji panel's ABC and delete) is on the glass, not a key.
-            context.fillKeycap(bounds, fill: isPlain ? palette.systemPressedFill : palette.keyPressedFill, radius: cornerRadius)
+            context.fillKeycap(bounds, fill: palette.keyPressedFill, radius: cornerRadius)
         } else if !isPlain {
             context.fillKeycap(bounds, fill: isPrimary ? palette.keyFill : palette.functionFill, radius: cornerRadius)
         }
-        // A label on a key's own fill takes the keys' label colour; on the glass, or the
-        // secondary fill over it, the glass's ink.
-        let onKey = !isPlain && (isHighlighted || isPrimary)
-        let ink = isEnabled
-            ? (onKey ? palette.keyText : palette.textBase)
-            : (onKey ? palette.textMuted : palette.textMuted)
+        let ink = isEnabled ? palette.textBase : palette.textMuted
         if let symbol {
             let config = drawsLikeKeys
                 ? UIImage.SymbolConfiguration(pointSize: bounds.height < 34 ? 16 : 18, weight: .regular)
@@ -604,8 +524,6 @@ final class PanelKeyButton: UIControl {
 /// which opens the app at Home.
 @MainActor
 final class DictationStyleMenuView: UIView {
-    enum Page { case styles }
-
     var palette = FullKeyboardPalette(isDark: false) { didSet { rebuild() } }
     var style: DictationStyle = .clean { didSet { rebuild() } }
     var onStyle: ((DictationStyle) -> Void)?
@@ -613,10 +531,9 @@ final class DictationStyleMenuView: UIView {
     var onOpenApp: (() -> Void)? { didSet { if (onOpenApp == nil) != (oldValue == nil) { rebuild() } } }
     var onDismiss: (() -> Void)?
     var onHoverChanged: (() -> Void)?
-    /// The Dictate key's keycap, in this view's coordinates; the panel opens above it.
+    /// The Dictate key's keycap, in this view's coordinates; the panel opens below it.
     var anchor: CGRect = .zero { didSet { setNeedsLayout() } }
 
-    private var page: Page = .styles
     private let panel = UIView()
     private var rows: [MenuRow] = []
     private var hoveredIndex: Int?
@@ -638,12 +555,6 @@ final class DictationStyleMenuView: UIView {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
-
-    func show(page: Page) {
-        self.page = page
-        hoveredIndex = nil
-        rebuild()
-    }
 
     /// Updates row highlight while the user holds the Dictate key and slides into the menu.
     func updateDrag(at point: CGPoint) {
@@ -684,12 +595,12 @@ final class DictationStyleMenuView: UIView {
         rows.forEach { $0.removeFromSuperview() }
         rows = []
         for option in DictationStyle.allCases {
-            rows.append(makeRow(title: option.displayName, detail: nil, selected: option == style) { [weak self] in
+            rows.append(MenuRow(palette: palette, title: option.displayName, selected: option == style) { [weak self] in
                 self?.onStyle?(option)
             })
         }
         if onOpenApp != nil {
-            rows.append(makeRow(title: "Open Afterword", selected: false, showsTopDivider: true) { [weak self] in
+            rows.append(MenuRow(palette: palette, title: "Open Afterword", showsTopDivider: true) { [weak self] in
                 self?.onOpenApp?()
             })
         }
@@ -697,82 +608,39 @@ final class DictationStyleMenuView: UIView {
         setNeedsLayout()
     }
 
-    private func makeRow(
-        title: String,
-        detail: String? = nil,
-        chevron: Bool = false,
-        selected: Bool,
-        showsTopDivider: Bool = false,
-        action: @escaping () -> Void
-    ) -> MenuRow {
-        let row = MenuRow(
-            palette: palette,
-            title: title,
-            detail: detail,
-            chevron: chevron,
-            selected: selected,
-            showsTopDivider: showsTopDivider,
-            onTrigger: action
-        )
-        return row
-    }
-
     override func layoutSubviews() {
         super.layoutSubviews()
         let width: CGFloat = 224
         let padding: CGFloat = 5
-        // Opens away from the edge the Dictate key sits on: down from the strip, up from the keys.
-        let opensDown = anchor.midY < bounds.midY
-        let available = opensDown ? max(80, bounds.height - anchor.maxY - 6 - 4) : max(80, anchor.minY - 6 - 4)
+        // Down from the strip, and leftward from the Dictate key's right edge.
+        let available = max(80, bounds.height - anchor.maxY - 6 - 4)
         let rowH = min(Self.rowHeight, (available - 2 * padding) / CGFloat(max(1, rows.count)))
         let height = CGFloat(rows.count) * rowH + 2 * padding
-        // Toward the screen's middle: from the key's right edge leftward on the right, from its
-        // left edge rightward on the left.
-        let towardRight = anchor.midX < bounds.midX
-        let x = min(bounds.width - 6 - width, max(6, towardRight ? anchor.minX : anchor.maxX - width))
-        let y = opensDown ? anchor.maxY + 6 : max(2, anchor.minY - 6 - height)
+        let x = min(bounds.width - 6 - width, max(6, anchor.maxX - width))
+        let y = anchor.maxY + 6
         panel.frame = CGRect(x: x, y: y, width: width, height: height)
         for (i, row) in rows.enumerated() {
             row.frame = CGRect(x: padding, y: padding + CGFloat(i) * rowH, width: width - 2 * padding, height: rowH)
         }
     }
 
-    /// Lets a drag that starts on a row scroll the list, as a table does.
     private final class MenuRow: UIControl {
         private let palette: FullKeyboardPalette
         private let title: String
-        private let detail: String?
-        private let chevron: Bool
         private let isChosen: Bool
         private let showsTopDivider: Bool
         private let onTrigger: () -> Void
-        private var removeButton: UIButton?
         var isSlideHovered = false { didSet { if isSlideHovered != oldValue { setNeedsDisplay() } } }
-        /// A long press on the row (a language's: Remove shows on it).
-        var onLongPress: (() -> Void)? {
-            didSet {
-                guard onLongPress != nil, longPress == nil else { return }
-                let recognizer = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
-                recognizer.minimumPressDuration = 0.45
-                addGestureRecognizer(recognizer)
-                longPress = recognizer
-            }
-        }
-        private var longPress: UILongPressGestureRecognizer?
 
         init(
             palette: FullKeyboardPalette,
             title: String,
-            detail: String?,
-            chevron: Bool,
-            selected: Bool,
-            showsTopDivider: Bool,
+            selected: Bool = false,
+            showsTopDivider: Bool = false,
             onTrigger: @escaping () -> Void
         ) {
             self.palette = palette
             self.title = title
-            self.detail = detail
-            self.chevron = chevron
             self.isChosen = selected
             self.showsTopDivider = showsTopDivider
             self.onTrigger = onTrigger
@@ -781,7 +649,7 @@ final class DictationStyleMenuView: UIView {
             backgroundColor = .clear
             contentMode = .redraw
             isAccessibilityElement = true
-            accessibilityLabel = detail.map { "\(title), \($0)" } ?? title
+            accessibilityLabel = title
             accessibilityTraits = isChosen ? [.button, .selected] : .button
             addAction(UIAction { [weak self] _ in self?.onTrigger() }, for: .touchUpInside)
             addTarget(self, action: #selector(redraw), for: [.touchDown, .touchDragEnter, .touchDragExit, .touchCancel, .touchUpInside, .touchUpOutside])
@@ -791,19 +659,6 @@ final class DictationStyleMenuView: UIView {
         required init?(coder: NSCoder) { fatalError() }
 
         func trigger() { onTrigger() }
-
-        @objc private func longPressed(_ recognizer: UILongPressGestureRecognizer) {
-            guard recognizer.state == .began else { return }
-            onLongPress?()
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            guard let removeButton else { return }
-            let size = removeButton.sizeThatFits(bounds.size)
-            let height = min(bounds.height - 6, 28)
-            removeButton.frame = CGRect(x: bounds.maxX - 4 - size.width, y: bounds.midY - height / 2, width: size.width, height: height)
-        }
 
         @objc private func redraw() { setNeedsDisplay() }
 
@@ -820,8 +675,7 @@ final class DictationStyleMenuView: UIView {
             let activeHover = isHighlighted || isSlideHovered
             let lit = isChosen || activeHover
             if lit {
-                // The menu is on the system look, so its pressed row is the system's grey.
-                let fill = activeHover ? palette.systemPressedFill : palette.selectFill
+                let fill = activeHover ? palette.keyPressedFill : palette.selectFill
                 fill.setFill()
                 UIBezierPath(roundedRect: bounds, cornerRadius: 8.5).fill()
             }
@@ -831,33 +685,14 @@ final class DictationStyleMenuView: UIView {
             let size = (title as NSString).size(withAttributes: attributes)
             (title as NSString).draw(at: CGPoint(x: 12, y: bounds.midY - size.height / 2), withAttributes: attributes)
 
-            var trailing = bounds.maxX - 12
-            if removeButton != nil { return }
-            if isChosen || chevron {
-                let config = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-                let name = chevron ? "chevron.right" : "checkmark"
-                if let image = UIImage(systemName: name, withConfiguration: config)?
-                    .withTintColor(chevron ? palette.textMuted : ink, renderingMode: .alwaysOriginal) {
-                    trailing -= image.size.width
-                    image.draw(at: CGPoint(x: trailing, y: bounds.midY - image.size.height / 2))
-                    trailing -= 6
-                }
-            }
-            if let detail {
-                let detailAttributes: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 14),
-                    .foregroundColor: palette.textMuted,
-                ]
-                let detailSize = (detail as NSString).size(withAttributes: detailAttributes)
-                guard trailing - detailSize.width > 12 + size.width + 8 else { return }
-                (detail as NSString).draw(
-                    at: CGPoint(x: trailing - detailSize.width, y: bounds.midY - detailSize.height / 2),
-                    withAttributes: detailAttributes
-                )
-            }
+            guard isChosen, let check = UIImage(
+                systemName: "checkmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            )?.withTintColor(ink, renderingMode: .alwaysOriginal) else { return }
+            check.draw(at: CGPoint(x: bounds.maxX - 12 - check.size.width, y: bounds.midY - check.size.height / 2))
         }
     }
 }
+
 /// A mask with one soft vertical edge: clear on one side, opaque on the other, and a
 /// `feather`-wide ramp between, so whatever it uncovers comes in behind a soft edge, never a
 /// hard crop. Move the edge with `place(bandStart:)` inside an animation.

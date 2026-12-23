@@ -1,6 +1,5 @@
 import CoreText
 import Foundation
-import AfterwordCore
 
 /// The emoji panel's categories, in the order its bar shows them.
 enum EmojiCategory: Int, CaseIterable, Sendable {
@@ -50,9 +49,8 @@ struct EmojiEntry: Equatable, Sendable {
     var hasTones: Bool { !tones.isEmpty }
 }
 
-/// The emoji catalog and its keyword index for one keyboard layout, read from
-/// `emoji-index-<lang>.txt` (built by scripts/build-emoji-data.py from Unicode's emoji-test.txt
-/// and CLDR, Unicode License v3, and Afterword's own chat words).
+/// The emoji catalog and its keyword index, read from `emoji-index-en.txt` (built by
+/// scripts/build-emoji-data.py from Unicode's emoji-test.txt and CLDR, Unicode License v3, and Afterword's own chat words).
 ///
 /// The file is memory-mapped and searched in place: names, keywords and postings stay in
 /// its clean pages, which iOS doesn't count against the keyboard's memory limit, and the
@@ -64,8 +62,7 @@ final class EmojiLibrary: @unchecked Sendable {
     }
 
     let entries: [EmojiEntry]
-    let language: String
-    /// Words too common to say anything about an emoji, in the layout's language and English.
+    /// Words too common to say anything about an emoji.
     let stopwords: Set<String>
     /// Every emoji and skin tone variant to its entry.
     let entryByEmoji: [String: Int]
@@ -86,47 +83,7 @@ final class EmojiLibrary: @unchecked Sendable {
     /// The file's entry numbers to ours; -1 for emoji this iOS doesn't draw.
     private let remap: [Int32]
 
-    private init(
-        data: Data,
-        language: String,
-        entries: [EmojiEntry],
-        stopwords: Set<String>,
-        families: [Int32],
-        nameStart: [Int32],
-        searchStart: [Int32],
-        searchSplit: [Int32],
-        searchEnd: [Int32],
-        wordLines: [Int32],
-        phraseLines: [Int32],
-        longestPhrase: Int,
-        remap: [Int32]
-    ) {
-        self.data = data
-        self.remap = remap
-        self.language = language
-        self.entries = entries
-        self.stopwords = stopwords
-        self.families = families
-        self.nameStart = nameStart
-        self.searchStart = searchStart
-        self.searchSplit = searchSplit
-        self.searchEnd = searchEnd
-        self.wordLines = wordLines
-        self.phraseLines = phraseLines
-        self.longestPhrase = longestPhrase
-        var byEmoji: [String: Int] = [:]
-        byEmoji.reserveCapacity(entries.count * 2)
-        for (index, entry) in entries.enumerated() {
-            byEmoji[entry.emoji] = index
-            for tone in entry.tones { byEmoji[tone] = index }
-        }
-        entryByEmoji = byEmoji
-    }
-
     // MARK: - Loading
-
-    /// The layouts with an index; any other language reads English's.
-    static let languages = ["en", "nb", "es", "de"]
 
     /// The newest emoji version every supported iOS draws; newer ones are listed only if
     /// the emoji font draws them.
@@ -134,34 +91,34 @@ final class EmojiLibrary: @unchecked Sendable {
 
     @MainActor private static var cached: EmojiLibrary?
 
-    /// The layout's index, kept once per process across keyboard presentations and dropped on a
-    /// memory warning (`evictCached`).
-    @MainActor static func bundled(language: String, bundle: Bundle = KeyboardKitResources.bundle) -> EmojiLibrary? {
-        let resolved = languages.contains(language) ? language : "en"
-        if let cached, cached.language == resolved { return cached }
-        let loaded = load(language: resolved, bundle: bundle)
-        cached = loaded
-        return loaded
+    /// The index, kept once per process across keyboard presentations and dropped on a memory
+    /// warning (`evictCached`).
+    @MainActor static var bundled: EmojiLibrary? {
+        if cached == nil { cached = load() }
+        return cached
+    }
+
+    /// Loads the index off the main thread, where it would stop the keys for a quarter of a
+    /// frame on the first word typed. A load asked for meanwhile doesn't wait for this one.
+    @MainActor static func preload() {
+        guard cached == nil else { return }
+        Task.detached(priority: .utility) {
+            let library = load()
+            await MainActor.run { if cached == nil { cached = library } }
+        }
     }
 
     @MainActor static func evictCached() {
         cached = nil
     }
 
-    /// Loads the index for a keyboard layout ("en", "nb", "es", "de"), whose words come
-    /// with English's.
-    static func load(
-        language: String,
-        bundle: Bundle = KeyboardKitResources.bundle,
-        isDrawable: (String) -> Bool = EmojiLibrary.fontDraws
-    ) -> EmojiLibrary? {
-        let language = languages.contains(language) ? language : "en"
-        guard let url = bundle.url(forResource: "emoji-index-\(language)", withExtension: "txt"),
-              let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return nil }
-        return load(data: data, language: language, isDrawable: isDrawable)
+    private static func load() -> EmojiLibrary? {
+        KeyboardKitResources.url(forResource: "emoji-index-en", withExtension: "txt")
+            .flatMap { try? Data(contentsOf: $0, options: .alwaysMapped) }
+            .flatMap { EmojiLibrary(data: $0) }
     }
 
-    static func load(data: Data, language: String, isDrawable: (String) -> Bool = EmojiLibrary.fontDraws) -> EmojiLibrary? {
+    init?(data: Data, isDrawable: (String) -> Bool = EmojiLibrary.fontDraws) {
         var entries: [EmojiEntry] = []
         var families: [Int32] = []
         var nameStart: [Int32] = []
@@ -217,7 +174,7 @@ final class EmojiLibrary: @unchecked Sendable {
                     }
                     let emoji = string(fields[0])
                     let version = Double(string(fields[2])) ?? 0
-                    guard version <= assumedVersion || isDrawable(emoji),
+                    guard version <= Self.assumedVersion || isDrawable(emoji),
                           let raw = Int(string(fields[1])),
                           let category = EmojiCategory(rawValue: raw) else {
                         remap.append(-1)
@@ -243,21 +200,25 @@ final class EmojiLibrary: @unchecked Sendable {
             }
         }
         guard !entries.isEmpty else { return nil }
-        return EmojiLibrary(
-            data: data,
-            language: language,
-            entries: entries,
-            stopwords: stopwords,
-            families: families,
-            nameStart: nameStart,
-            searchStart: searchStart,
-            searchSplit: searchSplit,
-            searchEnd: searchEnd,
-            wordLines: wordLines,
-            phraseLines: phraseLines,
-            longestPhrase: longestPhrase,
-            remap: remap
-        )
+        var byEmoji: [String: Int] = [:]
+        byEmoji.reserveCapacity(entries.count * 2)
+        for (index, entry) in entries.enumerated() {
+            byEmoji[entry.emoji] = index
+            for tone in entry.tones { byEmoji[tone] = index }
+        }
+        self.data = data
+        self.remap = remap
+        self.entries = entries
+        self.stopwords = stopwords
+        self.families = families
+        self.nameStart = nameStart
+        self.searchStart = searchStart
+        self.searchSplit = searchSplit
+        self.searchEnd = searchEnd
+        self.wordLines = wordLines
+        self.phraseLines = phraseLines
+        self.longestPhrase = longestPhrase
+        entryByEmoji = byEmoji
     }
 
     /// Whether the system emoji font itself draws `emoji` as one glyph: a sequence it doesn't

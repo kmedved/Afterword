@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// The words before the cursor, newest last, as the emoji suggester reads them.
 struct EmojiContext: Equatable, Sendable {
@@ -38,7 +37,6 @@ struct EmojiContext: Equatable, Sendable {
         }
         self.init(words: content.reversed(), tokens: tokens, partial: endsInWord ? tokens.last : nil)
     }
-
 }
 
 /// Ranks emoji for the text before the cursor, on the iPhone: the words' own emoji
@@ -63,7 +61,7 @@ enum EmojiSuggester {
 
         for word in context.words {
             var best: [Int: Float] = [:]
-            for (form, factor) in forms(of: word.text, language: library.language) {
+            for (form, factor) in forms(of: word.text) {
                 guard let hits = library.hits(forWord: form) else { continue }
                 for hit in hits {
                     let value = hit.weight * factor * word.weight
@@ -166,8 +164,7 @@ enum EmojiSuggester {
     }
 
     /// A finished word's own emoji for the suggestion strip ("pizza " → 🍕): only strong
-    /// matches (an emoji's whole name in the keyboard's language or English, or one of Afterword's
-    /// chat words), at most `limit`, one per family. Nothing after a stopword, a number or
+    /// matches (an emoji's whole name, or one of Afterword's chat words), at most `limit`, one per family. Nothing after a stopword, a number or
     /// punctuation.
     static func forFinishedWord(_ before: String?, library: EmojiLibrary, limit: Int = 3) -> [Int] {
         guard let before, before.hasSuffix(" ") else { return [] }
@@ -181,7 +178,7 @@ enum EmojiSuggester {
     /// ("smile" → 😊): `word` folded as `EmojiText.words` folds it; none for a stopword.
     static func forWord(_ word: String, library: EmojiLibrary, limit: Int = 3) -> [Int] {
         guard !library.stopwords.contains(word) else { return [] }
-        for (form, factor) in forms(of: word, language: library.language) {
+        for (form, factor) in forms(of: word) {
             guard let hits = library.hits(forWord: form) else { continue }
             var picked: [Int] = []
             var families: Set<Int32> = []
@@ -213,32 +210,24 @@ enum EmojiSuggester {
     static let defaults = ["😂", "❤️", "👍", "😊", "🙏", "😍", "🎉", "🔥", "😭", "🥰", "😘", "😅"]
 
     /// A word and the forms it may be listed under, with how much each counts: itself,
-    /// without a held-down letter ("soooo"), then English plurals and endings, or the
-    /// common endings of the other layouts' languages.
-    static func forms(of word: String, language: String) -> [(String, Float)] {
+    /// without a held-down letter ("soooo"), then English plurals and endings.
+    static func forms(of word: String) -> [(String, Float)] {
         var out: [(String, Float)] = [(word, 1)]
         func add(_ form: String, _ factor: Float = 0.85) {
             if form.count >= 2, !out.contains(where: { $0.0 == form }) { out.append((form, factor)) }
         }
         for collapsed in EmojiText.collapsingRepeats(word) { add(collapsed, 0.95) }
         guard word.count >= 4 else { return out }
-        switch language {
-        case "en":
-            if word.hasSuffix("ies") { add(String(word.dropLast(3)) + "y") }
-            if word.hasSuffix("es") { add(String(word.dropLast(2))) }
-            if word.hasSuffix("s"), !word.hasSuffix("ss") { add(String(word.dropLast())) }
-            for suffix in ["ing", "ed"] where word.hasSuffix(suffix) {
-                let stem = String(word.dropLast(suffix.count))
-                add(stem)
-                add(stem + "e")
-                if let last = stem.last, stem.dropLast().last == last { add(String(stem.dropLast())) }
-            }
-            if word.hasSuffix("y") { add(String(word.dropLast())) }
-        default:
-            for suffix in ["en", "er", "es", "e", "s", "n"] where word.hasSuffix(suffix) {
-                add(String(word.dropLast(suffix.count)))
-            }
+        if word.hasSuffix("ies") { add(String(word.dropLast(3)) + "y") }
+        if word.hasSuffix("es") { add(String(word.dropLast(2))) }
+        if word.hasSuffix("s"), !word.hasSuffix("ss") { add(String(word.dropLast())) }
+        for suffix in ["ing", "ed"] where word.hasSuffix(suffix) {
+            let stem = String(word.dropLast(suffix.count))
+            add(stem)
+            add(stem + "e")
+            if let last = stem.last, stem.dropLast().last == last { add(String(stem.dropLast())) }
         }
+        if word.hasSuffix("y") { add(String(word.dropLast())) }
         return out
     }
 }

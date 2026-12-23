@@ -15,7 +15,7 @@ final class TrackpadAndPasswordsTests: XCTestCase {
         let field = CursorField("see you at the park tomorrow morning ")
         let model = CountingTypingLM()
         let corrector = AutocorrectEngine()
-        corrector.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled("en")))
+        corrector.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled))
         corrector.typingLM = model
         let engine = FullKeyboardEngine(suggestionExecution: .immediate, target: field, autocorrect: corrector)
         var time = 100.0
@@ -60,7 +60,7 @@ final class TrackpadAndPasswordsTests: XCTestCase {
         let field = CursorField("see you at the park tomorrow morning ")
         let model = CountingTypingLM()
         let corrector = AutocorrectEngine()
-        corrector.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled("en")))
+        corrector.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled))
         corrector.typingLM = model
         let engine = FullKeyboardEngine(suggestionExecution: .immediate, target: field, autocorrect: corrector)
         engine.configureForField()

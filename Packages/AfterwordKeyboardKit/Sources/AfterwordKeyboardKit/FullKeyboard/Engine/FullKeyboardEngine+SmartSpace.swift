@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// The space after a word mid-sentence, where the text after the cursor already starts with a
 /// space or a closing mark (TestFlight: "Tapping on a word to select it, and then quickly

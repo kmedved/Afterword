@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// Autocorrect's built-in word lists (`AutocorrectEngine`).
 extension AutocorrectEngine {

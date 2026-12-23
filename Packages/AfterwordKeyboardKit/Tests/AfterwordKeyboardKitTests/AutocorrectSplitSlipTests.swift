@@ -97,7 +97,7 @@ final class AutocorrectSplitSlipTests: XCTestCase {
     func testARejoinThatMissesItsMarginDoesNotHideALetterMerge() throws {
         // "ba bing" with the space at the bar's top edge under "c": the space is a letter
         // ("batching"), though reading it away ("babing") alone is no word to take.
-        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let model = try XCTUnwrap(TypingDecoderModel.bundled)
         let layout = KeyboardLayout(width: 402)
         let keys = try XCTUnwrap(TypingDecoder.Keys(layout: layout))
         let bar = try XCTUnwrap(layout.key(.space)?.frame)

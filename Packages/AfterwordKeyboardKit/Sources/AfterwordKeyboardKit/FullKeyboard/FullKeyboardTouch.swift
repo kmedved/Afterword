@@ -1,10 +1,8 @@
 import QuartzCore
 import UIKit
-import AfterwordCore
 
 /// The full keyboard's touches, as data: one finger's key, where it started and where it is,
-/// and the state that makes a press an accent picker, a slide, a trackpad or a language
-/// swipe. Kept beside the engine, like `SwipedWord`, so the engine's own file stays readable.
+/// and the state that makes a press an accent picker, a slide or a trackpad. Kept beside the engine, like `SwipedWord`, so the engine's own file stays readable.
 @MainActor
 extension FullKeyboardEngine {
     /// One finger on the keys.
@@ -35,8 +33,6 @@ extension FullKeyboardEngine {
         var trackpadPath: [TrackpadCursor.Sample] = []
         /// The text the trackpad moves the cursor through (`TrackpadCursor.State`).
         var trackpad: TrackpadCursor.State?
-        /// UTF-16 units the trackpad has moved the cursor, for Record typing logs.
-        var trackpadOffset = 0
         /// True when the likelier next letter claimed this touch from the key under it; a
         /// small move then keeps it rather than sliding back (`letterReach`).
         var claimed = false

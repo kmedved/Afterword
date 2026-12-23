@@ -1,5 +1,4 @@
 import CoreGraphics
-import AfterwordCore
 
 /// Settings › Labs › Comma and period keys: the keys one space bar gives up at its ends.
 extension KeyboardLayout {

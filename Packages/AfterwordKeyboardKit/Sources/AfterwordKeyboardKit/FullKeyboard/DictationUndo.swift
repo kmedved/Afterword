@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// The dictation Undo dictation can take back, with the field's text either side of it when it
 /// went in, so it can still be found after the cursor moves: within it, before it or after it.

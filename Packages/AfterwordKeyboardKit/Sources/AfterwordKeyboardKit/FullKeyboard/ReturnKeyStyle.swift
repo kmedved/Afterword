@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// The return key for the field's `returnKeyType`, as Apple's keyboard draws it (iOS 27.2, seen
 /// in fields of every type: screenshots and the accessibility tree): a symbol on the blue key

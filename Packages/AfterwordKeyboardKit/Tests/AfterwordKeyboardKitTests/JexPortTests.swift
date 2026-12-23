@@ -174,7 +174,7 @@ final class JexPortTests: XCTestCase {
         try await super.setUp()
         field = Field()
         let corrector = AutocorrectEngine()
-        corrector.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled("en")))
+        corrector.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled))
         engine = FullKeyboardEngine(suggestionExecution: .immediate, target: field, autocorrect: corrector)
         engine.clock = { [unowned self] in self.time }
         engine.autoCapitalizes = false
@@ -225,7 +225,7 @@ final class JexPortTests: XCTestCase {
     /// CBT-57: the next-letter odds reach 12 pt into a key; a literal field (here a username with
     /// the default autocorrection trait) still types the key the finger came down on.
     func testALiteralFieldTypesTheKeyUnderTheFingerWhateverTheLetterOdds() throws {
-        engine.letterOdds = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        engine.letterOdds = try XCTUnwrap(TypingDecoderModel.bundled)
         let x = try XCTUnwrap(engine.layout.key(.character("x")))
         let point = CGPoint(x: x.hitFrame.maxX - 8, y: x.frame.midY)
         field.contentType = .username

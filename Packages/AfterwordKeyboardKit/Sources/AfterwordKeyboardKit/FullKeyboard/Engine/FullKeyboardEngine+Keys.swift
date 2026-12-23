@@ -1,6 +1,5 @@
 import QuartzCore
 import UIKit
-import AfterwordCore
 
 /// What the engine hands Spatial autocorrect and Record typing logs when the keys or the
 /// field change: the letter keys to read taps against, and the keys' and shift's state.
@@ -121,29 +120,14 @@ extension FullKeyboardEngine {
         Set(touches.values.flatMap { touch in [touch.key.kind] + (touch.slideKey.map { [$0.kind] } ?? []) })
     }
 
-    /// A key's label as the keys read it: upper case on the letters page with shift on, and the
-    /// Dvorak punctuation keys' `<`, `>` and `:` with a shift you pressed (the docked iPad draws
-    /// Apple's own pairs).
+    /// A key's label as its keycap and pop-up show it: upper case on the letters page with shift on.
     func displayLabel(for key: KeyboardKey) -> String {
         guard let character = key.character else { return key.label }
-        guard isUppercase, layerState.layer == .letters else { return character }
-        return character.uppercased()
-    }
-
-    /// Whether the letter keys read as capitals.
-    var keycapsUppercase: Bool { isUppercase }
-
-    /// A key's label as its keycap shows it (`keycapsUppercase`); pop-ups use `displayLabel`.
-    func keycapLabel(for key: KeyboardKey) -> String {
-        guard let character = key.character else { return key.label }
-        guard keycapsUppercase else { return character }
-        return character.uppercased()
+        return isUppercase ? character.uppercased() : character
     }
 
     /// The key a touch going down at `point` presses: the one under it, or a neighbouring
     /// letter within `letterReach` points that is enough likelier to come next in the word.
-    /// The number row's digits are never letters: a digit's tap stays a digit, and no digit
-    /// claims a row-1 letter's.
     func key(at point: CGPoint) -> KeyboardKey? {
         let point = pointOnKeys(point)
         guard let stock = layout.hitTest(point) else { return nil }

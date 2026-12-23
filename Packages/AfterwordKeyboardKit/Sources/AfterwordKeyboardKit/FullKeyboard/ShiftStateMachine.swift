@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import AfterwordCore
 
 enum ShiftState: Equatable, Sendable {
     case off
@@ -27,10 +26,6 @@ struct ShiftStateMachine: Equatable, Sendable {
     }
 
     var isUppercase: Bool { state != .off || isHeld }
-
-    /// Whether shift is yours (a press or caps lock) rather than auto-capitalization's. Letters
-    /// capitalize either way; only the Dvorak punctuation keys' `<`, `>` and `:` read it.
-    var isUserShift: Bool { isHeld || state == .locked || (state == .on && !isAutomatic) }
 
     mutating func shiftDown(now: TimeInterval) {
         isHeld = true
@@ -69,15 +64,6 @@ struct ShiftStateMachine: Equatable, Sendable {
             isAutomatic = false
         }
         lastTapDown = nil
-    }
-
-    /// Call after a key in a layout without capitals (Hangul) commits: shift is one key's,
-    /// and a lock lifts with it.
-    mutating func didTypeOneShot() {
-        didType()
-        if state == .locked {
-            state = .off
-        }
     }
 
     /// Auto-capitalization after an edit or a field change. Leaves caps lock, a held shift and a
@@ -123,9 +109,8 @@ enum AutoCapitalization {
 
     /// Whether the next letter should be a capital. `before` is the text before the cursor,
     /// which web views sometimes report as `nil` even when the field has text: only the
-    /// start of an empty field capitalizes then. In Greek, ; is the question mark and ends a
-    /// sentence too, as on the system Greek keyboard ("Τι κάνεις; Καλά").
-    static func shouldCapitalize(mode: Mode, before: String?, hasText: Bool, language: KeyboardLanguage = .english) -> Bool {
+    /// start of an empty field capitalizes then.
+    static func shouldCapitalize(mode: Mode, before: String?, hasText: Bool) -> Bool {
         switch mode {
         case .none:
             return false

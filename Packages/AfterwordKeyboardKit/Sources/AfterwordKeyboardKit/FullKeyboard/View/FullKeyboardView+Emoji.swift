@@ -1,47 +1,23 @@
 import QuartzCore
 import UIKit
-import AfterwordCore
 
-/// Settings › Keyboard › Emoji key and Emoji suggestions in the full keyboard: the emoji key,
-/// its panel, the emoji search (the letter keys type into it while the results sit above), and,
-/// on their own switch, the strip's emoji for the word typed or just finished ("pizza " offers
-/// 🍕). With the key off there is no way into the panel; the suggestions don't need it.
+/// Emoji in the full keyboard: the emoji key, its panel, the emoji search (the letter keys type
+/// into it while the results sit above), and the strip's emoji for the word typed or just finished
+/// ("pizza " offers 🍕).
 ///
-/// The index (`EmojiLibrary`, a memory-mapped file and about 0.7 MB of offsets) loads on
-/// the first emoji key press or finished word and stays while the keyboard runs, apart
-/// from memory warnings; the panel, its grid and the search go when the panel closes.
+/// The index (`EmojiLibrary`, a memory-mapped file and about 0.7 MB of offsets) loads off the
+/// main thread once the keyboard shows and stays while it runs, apart from memory warnings; the
+/// panel, its grid and the search go when the panel closes.
 extension FullKeyboardView {
-    var emojiEnabled: Bool {
-        emojiOverride ?? true
-    }
-
-    var emojiSuggestionsEnabled: Bool {
-        emojiOverride ?? true
-    }
-
     /// Emoji in text fields that take any text: not web addresses, email addresses or
-    /// ASCII-only fields. The key and the strip's suggestions each follow their own switch.
+    /// ASCII-only fields. The key and the strip's suggestions show in the same ones.
     func refreshEmojiKey() {
-        let document = routedTarget.document
-        let takesEmoji: Bool = {
-            guard case .keys(let kind, _) = KeyboardFieldRouting.route(for: document.keyboardType), kind.takesWords else { return false }
-            return document.keyboardType != .asciiCapable
-        }()
-        showsEmojiSuggestions = emojiSuggestionsEnabled && takesEmoji
-        let shows = emojiEnabled && takesEmoji
+        let type = routedTarget.document.keyboardType
+        let shows = KeyboardFieldRouting.route(for: type).field.takesWords && type != .asciiCapable
         guard engine.showsEmoji != shows else { return }
         engine.showsEmoji = shows
         plane.setNeedsDisplay()
         setNeedsLayout()
-    }
-
-    func loadEmojiLibrary() -> EmojiLibrary? {
-        let language = engine.language.rawValue
-        if let library = emojiLibrary, library.language == language || !EmojiLibrary.languages.contains(language) {
-            return library
-        }
-        emojiLibrary = EmojiLibrary.bundled(language: language, bundle: KeyboardKitResources.bundle)
-        return emojiLibrary
     }
 
     // MARK: - Panel
@@ -55,9 +31,8 @@ extension FullKeyboardView {
     }
 
     func openEmojiPanel() {
-        guard emojiPanel == nil, !showsRecording else { return }
-        endTranslationCompose()
-        guard let library = loadEmojiLibrary() else { return }
+        guard emojiPanel == nil, !showsRecording, let library = EmojiLibrary.bundled else { return }
+        setTranslationComposeCovered(true)
         dismissStyleMenu()
         plane.cancelAllTouches()
         let panel = EmojiPanelView(library: library, usage: currentEmojiUsage)
@@ -97,6 +72,7 @@ extension FullKeyboardView {
             view.isHidden = false
             view.alpha = 1
         }
+        setTranslationComposeCovered(false)
         engine.textDidChange()
         refreshReturnKey()
         refreshStrip()
@@ -104,22 +80,21 @@ extension FullKeyboardView {
     }
 
     func insertEmoji(_ text: String, entry: Int, source: String) {
-        // An emoji ends a Hangul run, whether the keys search emoji first or not.
         if routedTarget.isSearching {
-            // The keys type into the search; the emoji goes into the field.
-            routedTarget.document.insertText(text)
-            onTextEdit?()
+            // The keys type into the search; the emoji goes into the field, or the compose bar.
+            routedTarget.insertPastSearch(text)
+            if routedTarget.isComposing { refreshTranslationCompose() } else { onTextEdit?() }
         } else {
             engine.insertEmoji(text, source: "emoji_\(source)")
         }
-        if let library = emojiPanel?.library ?? emojiLibrary, entry < library.entries.count {
-            emojiPanel?.usage.record(library.entries[entry].emoji)
+        if let panel = emojiPanel, entry < panel.library.entries.count {
+            panel.usage.record(panel.library.entries[entry].emoji)
         }
     }
 
     /// An emoji picked from the strip: counted like one from the panel.
     func recordEmojiUse(_ emoji: String) {
-        guard let library = emojiLibrary, let entry = library.entryByEmoji[emoji] else { return }
+        guard let library = EmojiLibrary.bundled, let entry = library.entryByEmoji[emoji] else { return }
         currentEmojiUsage.record(library.entries[entry].emoji)
     }
 
@@ -137,15 +112,6 @@ extension FullKeyboardView {
         let item = library.entries[entry]
         let tone = item.hasTones ? usage.tone(for: item.emoji) : 0
         return tone > 0 ? item.tones[tone - 1] : item.emoji
-    }
-
-    /// Your emoji use as a score per index entry, for ranking shortcode matches.
-    func emojiUsageScores(_ usage: EmojiUsageStore, library: EmojiLibrary) -> [Int: Float] {
-        var scores: [Int: Float] = [:]
-        for (emoji, score) in usage.ranked() {
-            if let entry = library.entryByEmoji[emoji] { scores[entry] = score }
-        }
-        return scores
     }
 
     // MARK: - Search
@@ -240,23 +206,19 @@ extension FullKeyboardView {
 
     /// Up to three emoji for the word just finished, when the strip would be empty.
     func emojiForFinishedWord() -> [KeyboardSuggestion] {
-        guard showsEmojiSuggestions, emojiPanel == nil, !routedTarget.isSearching,
+        guard engine.showsEmoji, emojiPanel == nil, !routedTarget.isSearching,
               engine.target.autocorrectionType != .no else { return [] }
         let before = engine.typingContext ?? routedTarget.document.documentContextBeforeInput
         guard let before, before.hasSuffix(" "), !before.hasSuffix("  ") else { return [] }
-        guard let library = loadEmojiLibrary() else { return [] }
-        let usage = currentEmojiUsage
+        guard let library = EmojiLibrary.bundled else { return [] }
         return EmojiSuggester.forFinishedWord(before, library: library).map { entry in
-            let item = library.entries[entry]
-            let tone = item.hasTones ? usage.tone(for: item.emoji) : 0
-            let emoji = tone > 0 ? item.tones[tone - 1] : item.emoji
+            let emoji = emojiText(entry, library: library, usage: currentEmojiUsage)
             return KeyboardSuggestion(displayText: emoji, replacement: emoji, kind: .emoji)
         }
     }
 
-    /// The strip's suggestions with its emoji (`refreshStrip`): in an
-    /// empty strip or one of next words, the finished word's, unless `quiet` (Undo, a status or
-    /// a clipboard chip has the strip, and the next words go too); else the typed word's.
+    /// The strip's suggestions with its emoji (`refreshStrip`): in an empty strip or one of next
+    /// words, the finished word's, unless `quiet` (Undo, a status or a clipboard chip has the strip, and the next words go too); else the typed word's.
     func withStripEmoji(_ suggestions: [KeyboardSuggestion], quiet: Bool) -> [KeyboardSuggestion] {
         guard suggestions.isEmpty || suggestions.first?.kind == .nextWord else {
             return withTypedWordEmoji(suggestions) ?? suggestions
@@ -279,13 +241,13 @@ extension FullKeyboardView {
     /// shows its readings). Nil leaves the strip as it is. A tap puts the emoji in the word's
     /// place (`FullKeyboardEngine.acceptEmoji`).
     func withTypedWordEmoji(_ suggestions: [KeyboardSuggestion]) -> [KeyboardSuggestion]? {
-        guard showsEmojiSuggestions, emojiPanel == nil, !routedTarget.isSearching, allowsWordEmoji,
+        guard engine.showsEmoji, emojiPanel == nil, !routedTarget.isSearching, allowsWordEmoji,
               !suggestions.contains(where: { $0.kind == .swiped }),
               let token = AutocorrectEngine.currentToken(in: engine.typingContext ?? engine.textBefore),
               token.count >= 2, token.allSatisfy(\.isLetter),
               !(engine.target.documentContextAfterInput?.first.map { $0.isLetter || $0.isNumber } ?? false),
               !suggestions.contains(where: { $0.willAutoReplace && $0.replacement.caseInsensitiveCompare(token) != .orderedSame }),
-              let library = loadEmojiLibrary(),
+              let library = EmojiLibrary.bundled,
               let entry = EmojiSuggester.forWord(EmojiText.fold(token), library: library, limit: 1).first else { return nil }
         let emoji = emojiText(entry, library: library, usage: currentEmojiUsage)
         let chip = KeyboardSuggestion(displayText: emoji, replacement: emoji, kind: .emoji)

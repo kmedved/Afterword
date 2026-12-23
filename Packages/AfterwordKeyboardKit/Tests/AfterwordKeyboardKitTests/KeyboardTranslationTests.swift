@@ -556,6 +556,34 @@ struct TranslateKeyTests {
         #expect(field.text == "Hi there. See you soon.你好")
     }
 
+    @Test("The emoji panel and hiding the keyboard keep the compose bar's English; ✕ drops it")
+    func composeKeepsItsEnglish() throws {
+        let field = Field("")
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
+        keyboard.translation.translator = StubTranslator(chinese: "嗨")
+        keyboard.translation.settingsOverride = enabled
+        keyboard.syncTranslationSettings()
+        keyboard.translateKeyTapped()
+        keyboard.engine.target.insertText("Party tonight ")
+        keyboard.openEmojiPanel()
+        keyboard.insertEmoji("🎉", entry: 0, source: "grid")
+        keyboard.beginEmojiSearch()
+        keyboard.engine.target.insertText("cake")
+        keyboard.insertEmoji("🎂", entry: 0, source: "search")
+        keyboard.closeEmojiPanel()
+        #expect(keyboard.routedTarget.compose == "Party tonight 🎉🎂")
+        #expect(keyboard.translation.composeBar?.isHidden == false)
+        #expect(field.text.isEmpty)
+
+        keyboard.translationKeyboardWillDisappear()
+        #expect(!keyboard.routedTarget.isComposing)
+        keyboard.translateKeyTapped()
+        #expect(keyboard.routedTarget.compose == "Party tonight 🎉🎂")
+        keyboard.translation.composeBar?.onClose?()
+        keyboard.translateKeyTapped()
+        #expect(keyboard.routedTarget.compose?.isEmpty == true)
+    }
+
     @Test("Moving to another field closes the compose bar")
     func composeClosesOnFieldSwitch() {
         let field = Field("")
@@ -674,6 +702,39 @@ struct TranslateHoldTests {
         await waitUntil { buffer.text.hasSuffix("在路上了") }
         #expect(translator.asked == ["On my way", "On my way"])
         #expect(buffer.text == "Private earlier text. 在路上了")
+    }
+
+    @Test("A second hold while the first translation is on its way is translated after it")
+    func secondHoldWaits() async {
+        let translator = StubTranslator { $0 == "Yes." ? .translated("是的", engine: .cloud(.sonnet55), milliseconds: 5) : .translated("待会见", engine: .cloud(.sonnet55), milliseconds: 5) }
+        translator.delay = .milliseconds(100)
+        let (host, buffer, model) = host(translator: translator)
+        for words in ["Yes.", "See you soon"] {
+            host.keyboard.translateKeyHeld()
+            model.stagePhase = .recording
+            host.keyboard.syncTranslationHold()
+            host.insertDictation(words)
+            model.stagePhase = .idle
+        }
+        await waitUntil { buffer.text.hasSuffix("待会见") }
+        #expect(translator.asked == ["Yes.", "See you soon"])
+        #expect(buffer.text == "Yes. 待会见")
+    }
+
+    @Test("A dictation that types itself in leaves the emoji search and the compose bar first")
+    func dictationLeavesTheKeyboardsOwnFields() {
+        for composing in [false, true] {
+            let (host, buffer, _) = host(translator: StubTranslator(chinese: "嗨"))
+            if composing {
+                host.keyboard.translateKeyTapped()
+            } else {
+                host.keyboard.openEmojiPanel()
+                host.keyboard.beginEmojiSearch()
+            }
+            #expect(host.keyboard.routedTarget.isRouted)
+            host.insertDictation("Kept.")
+            #expect(buffer.text == "Kept.")
+        }
     }
 
     @Test("The normal Dictate key never translates")

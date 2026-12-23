@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// The keys' side of learning your own words without asking (`AutocorrectEngine.noteStood`):
 /// a word typed as it is waits here until the next word is finished right after it, which

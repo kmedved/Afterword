@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import AfterwordCore
 
 /// Exponentially weighted sufficient statistics for one thumb zone (left or right half of a
 /// keyboard plane), measured in key pitches from each key's stock drawn centre.

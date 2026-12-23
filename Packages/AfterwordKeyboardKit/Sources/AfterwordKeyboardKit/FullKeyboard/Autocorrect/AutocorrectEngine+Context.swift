@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// English words chosen by the words around them rather than as typos: the same letters
 /// with and without an apostrophe ("id" or "I'd", "were" or "we're", "well" or "we'll",
@@ -158,13 +157,12 @@ extension AutocorrectEngine {
     private static let trustedApostropheLean = 1.0
 
     /// The word of `word`'s group (`contextGroups`) that the words around it make clearly
-    /// likelier, cased as `word` is, or nil to keep it. English only, with the layout's
-    /// model, and never a word you kept or Afterword learned not to change. Your own fixes between
+    /// likelier, cased as `word` is, or nil to keep it. Never a word you kept or
+    /// Afterword learned not to change. Your own fixes between
     /// a word and its apostrophe spelling ("its" and "it's") lean the choice their way
     /// (`TypingLearning.apostropheLean`); one keep there no longer blocks the word for good.
     func contextChoice(for word: String, previous: String?, next: String?, startsSentence: Bool = false) -> String? {
         guard isEnabled, let model = contextModel ?? decoder?.model,
-              model.language == language.rawValue,
               let group = Self.contextGroupOf[word.lowercased()] else { return nil }
         let lower = word.lowercased()
         let leansByHistory = TypingLearning.apostropheKey(lower) != nil

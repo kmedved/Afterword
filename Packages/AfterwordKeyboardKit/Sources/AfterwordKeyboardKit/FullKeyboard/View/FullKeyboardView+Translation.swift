@@ -1,5 +1,5 @@
-import AfterwordCore
 import UIKit
+import AfterwordCore
 
 /// The 中 key's state, kept by `FullKeyboardView` (`translation`).
 @MainActor
@@ -30,6 +30,9 @@ final class KeyboardTranslationState {
     var pendingHold: PendingHold? {
         didSet { onPendingHoldChange?(pendingHold != nil) }
     }
+    /// A dictation that went in while another translation was on its way, translated after it,
+    /// with the keys' edit count (`keyEdits`) when it did.
+    var queuedDictation: (span: DictationSpan, edits: Int)?
     /// Mirrors `pendingHold` into the dictation model (`translatesNextDictation`).
     var onPendingHoldChange: ((Bool) -> Void)?
     var composeBar: TranslationComposeBar?
@@ -38,6 +41,9 @@ final class KeyboardTranslationState {
     var composeResult: (english: String, chinese: String, engine: TranslationEngine)?
     /// The field the compose bar opened over; another field closes it.
     var composeDocument: UUID?
+    /// The compose bar's English (and its translation, if made) when something other than ✕ or
+    /// Insert closed it: it comes back the next time the bar opens in that field.
+    var composeDraft: (text: String, result: (english: String, chinese: String, engine: TranslationEngine)?, document: UUID?)?
 
     enum NoticeAction: Equatable {
         case none
@@ -56,7 +62,6 @@ final class KeyboardTranslationState {
         let after: String
         let document: UUID?
     }
-
 
     /// Counts the keys' own edits in the field, so a hold's translation coming back after more
     /// typing never replaces text by where it happens to sit.
@@ -107,9 +112,10 @@ extension FullKeyboardView {
             translation.task?.cancel()
             translation.task = nil
             if translation.isBusy { setTranslationBusy(false) }
-            endTranslationCompose()
+            endTranslationCompose(keepingDraft: false)
             hideTranslationResult()
             translation.pendingHold = nil
+            translation.queuedDictation = nil
         }
         setNeedsLayout()
         refreshStrip()
@@ -211,9 +217,12 @@ extension FullKeyboardView {
     func performTranslationNoticeAction() {
         keyFeedback()
         let action = translation.noticeAction
-        if case .insert = action, routedTarget.document.selectedText?.isEmpty == false {
+        if case .insert(_, let chinese, _) = action, routedTarget.document.selectedText?.isEmpty == false {
             // Insert would type over a selection made meanwhile: it waits for a plain cursor.
-            return showTranslationStatus(String(localized: "Tap where it goes first"), clearAfter: 2)
+            return showTranslationNotice(
+                KeyboardStripNotice(title: String(localized: "Tap where it goes, then Insert"), detail: chinese, button: String(localized: "Insert"), dismissible: true),
+                action: action
+            )
         }
         hideTranslationNotice()
         switch action {
@@ -222,12 +231,12 @@ extension FullKeyboardView {
         case .retry:
             translateKeyTapped()
         case .retryDictation(let span):
-            translateDictation(span)
+            translateDictation(span, edits: translation.keyEdits)
         case .openApp:
             model.onOpenURL?(KeyboardLaunchRequest.home.url)
         case .insert(_, let chinese, let engine):
             // The English is still in the field: Undo takes only the inserted Chinese back.
-            insertTranslationAtCursor(chinese, english: "", engine: engine, kind: .compose)
+            insertTranslationAtCursor(chinese, english: "", engine: engine)
         }
     }
 
@@ -341,6 +350,10 @@ extension FullKeyboardView {
             self.translation.task = nil
             self.setTranslationBusy(false)
             finish(outcome)
+            if let queued = self.translation.queuedDictation {
+                self.translation.queuedDictation = nil
+                self.translateDictation(queued.span, edits: queued.edits)
+            }
         }
     }
 
@@ -549,15 +562,22 @@ extension FullKeyboardView {
         let document = routedTarget.document.documentIdentifier
         guard pending.document == document else { return }
         hideUndo()
-        translateDictation(KeyboardTranslationState.DictationSpan(inserted: inserted, before: before, after: after, document: document))
+        translateDictation(
+            KeyboardTranslationState.DictationSpan(inserted: inserted, before: before, after: after, document: document),
+            edits: translation.keyEdits
+        )
     }
 
     /// Translates a dictation where it went in (`span`); its Retry does the same, never more.
-    private func translateDictation(_ span: KeyboardTranslationState.DictationSpan) {
-        guard translation.settings.enabled, !fieldBlocksTranslation, !translation.isBusy else { return }
+    /// `edits`: the keys' edit count as it went in.
+    private func translateDictation(_ span: KeyboardTranslationState.DictationSpan, edits: Int) {
+        guard translation.settings.enabled, !fieldBlocksTranslation else { return }
+        guard !translation.isBusy else {
+            translation.queuedDictation = (span, edits)
+            return
+        }
         let english = span.inserted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !english.isEmpty else { return }
-        let edits = translation.keyEdits
         runTranslation(english) { [weak self] outcome in
             guard let self else { return }
             guard case .translated(let chinese, let engine, _) = outcome else {
@@ -585,23 +605,31 @@ extension FullKeyboardView {
         guard !routedTarget.isRouted else { return }
         closeEmojiPanel()
         hideTranslationNotice()
-        routedTarget.compose = ""
-        translation.composeDocument = routedTarget.document.documentIdentifier
-        translation.composeResult = nil
+        let document = routedTarget.document.documentIdentifier
+        let draft = translation.composeDraft.flatMap { $0.document == document ? $0 : nil }
+        translation.composeDraft = nil
+        routedTarget.compose = draft?.text ?? ""
+        translation.composeDocument = document
+        translation.composeResult = draft?.result
         routedTarget.onComposeReturn = { [weak self] in self?.translateComposeText() }
 
         let bar = TranslationComposeBar()
         bar.palette = palette
         bar.onClose = { [weak self] in
             self?.keyFeedback()
-            self?.endTranslationCompose()
+            self?.endTranslationCompose(keepingDraft: false)
         }
         bar.onTranslate = { [weak self] in self?.translateComposeText() }
+        bar.text = routedTarget.compose ?? ""
         addSubview(bar)
         translation.composeBar = bar
         let row = TranslationPreviewRow()
         row.palette = palette
         row.message = Self.composeMessage(reason)
+        if let result = draft?.result {
+            row.onDevice = result.engine.isOnDevice
+            row.translation = result.chinese
+        }
         row.onInsert = { [weak self] in self?.insertComposeResult() }
         addSubview(row)
         translation.previewRow = row
@@ -617,9 +645,9 @@ extension FullKeyboardView {
 
     static func composeMessage(_ reason: TranslationComposeReason?) -> String {
         switch reason {
-        case .multiLine: String(localized: "Several lines: select them and tap 中, or type the part to translate here")
-        case .severalSentences: String(localized: "Several sentences: select one at a time and tap 中, or type the message here")
-        case .long, .partial: String(localized: "Long message: select it and tap 中, or type the part to translate here")
+        case .multiLine: String(localized: "Several lines: close this, then select one sentence at a time and tap 中, or type it here")
+        case .severalSentences: String(localized: "Several sentences: close this, then select one at a time and tap 中, or type it here")
+        case .long, .partial: String(localized: "Long message: close this, then select one sentence at a time and tap 中, or type it here")
         case nil: String(localized: "Type in English, then tap Translate")
         }
     }
@@ -678,25 +706,29 @@ extension FullKeyboardView {
             UIAccessibility.post(notification: .announcement, argument: notice)
             return
         }
-        endTranslationCompose()
-        insertTranslationAtCursor(result.chinese, english: result.english, engine: result.engine, kind: .compose)
+        endTranslationCompose(keepingDraft: false)
+        insertTranslationAtCursor(result.chinese, english: result.english, engine: result.engine)
     }
 
     /// Types `chinese` at the cursor (the compose bar's Insert, or a translation offered after
     /// the field changed), with Undo putting the English there instead.
-    private func insertTranslationAtCursor(_ chinese: String, english: String, engine: TranslationEngine, kind: TranslationApplied.Kind) {
+    private func insertTranslationAtCursor(_ chinese: String, english: String, engine: TranslationEngine) {
         let field = routedTarget.document
         guard !fieldBlocksTranslation else { return }
         field.insertText(chinese)
         let applied = TranslationApplied(
-            kind: kind, original: english, translation: chinese, trailing: "",
+            original: english, translation: chinese, trailing: "",
             document: field.documentIdentifier, after: field.documentContextAfterInput ?? "", cursorBack: 0, engine: engine
         )
         didApplyTranslation(applied, tipEligible: false)
     }
 
-    func endTranslationCompose() {
+    /// `keepingDraft`: false where the person is done with the English (✕, Insert, 中 turned off).
+    func endTranslationCompose(keepingDraft: Bool = true) {
         guard routedTarget.isComposing || translation.composeBar != nil else { return }
+        if keepingDraft, let text = routedTarget.compose, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            translation.composeDraft = (text, translation.composeResult, translation.composeDocument)
+        }
         if translation.isBusy {
             translation.generation += 1
             translation.task?.cancel()
@@ -721,6 +753,18 @@ extension FullKeyboardView {
         setNeedsLayout()
     }
 
+    /// The emoji panel covers the compose bar, or uncovers it: its English waits, and takes the
+    /// emoji picked.
+    func setTranslationComposeCovered(_ covered: Bool) {
+        guard routedTarget.isComposing else { return }
+        translation.composeBar?.isHidden = covered
+        translation.previewRow?.isHidden = covered
+        translation.composeLift = covered ? 0 : engine.layout.metrics.stripHeight
+        stripView.isHidden = true
+        onPreferredHeightChange?()
+        setNeedsLayout()
+    }
+
     // MARK: - Lifecycle
 
     /// The keyboard is going away: a translation on its way can't go in, and the compose bar closes.
@@ -732,12 +776,14 @@ extension FullKeyboardView {
         if translation.isBusy { setTranslationBusy(false) }
         endTranslationCompose()
         translation.pendingHold = nil
+        translation.queuedDictation = nil
     }
 
     /// A (possibly new) field: nothing of the last one's translation carries over.
     func translationPrepareForField() {
         syncTranslationSettings()
         endTranslationCompose()
+        translation.queuedDictation = nil
         hideTranslationResult()
         hideTranslationNotice()
         if translation.status != nil { showTranslationStatus(nil) }

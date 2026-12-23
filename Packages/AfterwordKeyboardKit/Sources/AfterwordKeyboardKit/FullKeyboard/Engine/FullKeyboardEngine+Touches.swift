@@ -1,8 +1,6 @@
 import UIKit
-import AfterwordCore
 
-/// Touch bookkeeping that is no key's own: dropping a selection's finger, and dropping every
-/// finger when the keyboard goes away or the field changes under it.
+/// Drops every finger when the keyboard goes away or the field changes under it.
 @MainActor
 extension FullKeyboardEngine {
     func cancelAllTouches() {

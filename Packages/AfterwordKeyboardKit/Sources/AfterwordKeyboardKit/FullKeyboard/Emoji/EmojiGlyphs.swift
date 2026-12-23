@@ -1,6 +1,5 @@
 import CoreText
 import UIKit
-import AfterwordCore
 
 /// One emoji drawn for the panel: its bitmap and where it sits, in points, from the centre
 /// of the box a centred `UILabel` would lay the emoji's line in.

@@ -1,5 +1,5 @@
-import AfterwordCore
 import Foundation
+import AfterwordCore
 
 /// The field as the keys read it: the text around the cursor, a selection, and which field.
 struct TranslationFieldSnapshot: Equatable {
@@ -54,11 +54,6 @@ enum TranslationComposeReason: Equatable {
 /// A translation that went into the field, and how to take it back (Undo puts the exact
 /// English back).
 struct TranslationApplied: Equatable {
-    enum Kind: Equatable {
-        case selection, draft, dictation, compose
-    }
-
-    let kind: Kind
     /// The English the translation replaced, put back by Undo.
     let original: String
     /// What went in for it.
@@ -132,7 +127,7 @@ enum KeyboardTranslationEdit {
         case .selection(let selected):
             target.insertText(translation)
             return .applied(TranslationApplied(
-                kind: .selection, original: selected, translation: translation, trailing: "",
+                original: selected, translation: translation, trailing: "",
                 document: snapshot.document, after: target.documentContextAfterInput ?? "", cursorBack: 0, engine: engine
             ))
         case .draft(let draft):
@@ -204,7 +199,7 @@ enum KeyboardTranslationEdit {
             return .rejected
         }
         return .applied(TranslationApplied(
-            kind: .draft, original: pending.draft, translation: translation, trailing: "",
+            original: pending.draft, translation: translation, trailing: "",
             document: pending.document, after: "", cursorBack: pending.afterUnits, engine: engine
         ))
     }
@@ -244,7 +239,7 @@ enum KeyboardTranslationEdit {
             return nil
         }
         return TranslationApplied(
-            kind: .dictation, original: core, translation: translation, trailing: trailing,
+            original: core, translation: translation, trailing: trailing,
             document: document, after: after, cursorBack: 0, engine: engine
         )
     }

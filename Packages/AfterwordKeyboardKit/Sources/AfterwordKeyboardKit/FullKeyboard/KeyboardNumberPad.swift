@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import AfterwordCore
 
 /// Afterword's own number pad, for the fields that ask for one (`.numberPad`, `.asciiCapableNumberPad`
 /// and `.decimalPad`; iOS never gives a third-party keyboard `.phonePad` or `.namePhonePad`, or a
@@ -50,12 +49,10 @@ enum KeyboardNumberPad {
 }
 
 extension KeyboardLayout {
-    /// Whether this layout is Afterword's number pad rather than its key rows (never on an iPad, whose
-    /// number fields keep the 123 page, as Apple's iPad keyboard does).
+    /// Whether this layout is Afterword's number pad rather than its key rows.
     var isNumberPad: Bool { field.isNumberPad }
 
-    /// The pad's keys: four rows in the letter keys' band (with Settings › Keyboard › Number
-    /// row, its band too), Apple's columns, the Dictate key in the strip, and on a Home-button
+    /// The pad's keys: four rows in the letter keys' band, Apple's columns, the Dictate key in the strip, and on a Home-button
     /// iPhone, where iOS draws no globe of its own, Afterword's globe in the blank corner (beside the
     /// separator on the decimal pad).
     static func buildNumberPadKeys(
@@ -130,7 +127,7 @@ extension KeyboardLayout {
         return keys
     }
 
-    /// The Dictate key in the strip, at its leading or trailing end: a subtle capsule centred on the
+    /// The Dictate key in the strip, at its trailing end: a subtle capsule centred on the
     /// words' line, with a 4 pt dead buffer on its suggestion-adjacent edge so tapping the adjacent
     /// word never starts dictation.
     static func stripDictateKey(width: CGFloat, metrics m: KeyboardMetrics, inset: CGFloat) -> KeyboardKey {

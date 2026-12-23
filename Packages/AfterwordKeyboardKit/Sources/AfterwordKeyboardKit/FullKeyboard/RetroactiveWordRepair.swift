@@ -1,7 +1,6 @@
 import CoreGraphics
 import Foundation
 import UIKit
-import AfterwordCore
 
 /// Retroactive word `t-1` context repair: caches a compact spatial candidate snapshot when word
 /// `t-1` commits on Space, evaluates trigram + spatial noisy-channel gain once word `t` commits,
@@ -24,7 +23,6 @@ enum RetroactiveWordRepair {
     struct UndoUnit: Equatable {
         var wrong: String
         var right: String
-        var next: String
         var restoredPlain: String
         var correctedPlain: String
         var ending: String
@@ -33,11 +31,9 @@ enum RetroactiveWordRepair {
         var prefixPlain: String
         var expectedBefore: String
         var restoredExpectedBefore: String
-        var charBeforeSpan: Character?
         var after: String?
         var document: UUID?
         var holdsSpace: Bool
-        var language: KeyboardLanguage?
     }
 
     struct SuppressedPair: Equatable {
@@ -63,12 +59,6 @@ enum RetroactiveWordRepair {
 
         mutating func resetForField() {
             clearTransient()
-            selectionEpoch &+= 1
-        }
-
-        mutating func resetForLanguage() {
-            clearTransient()
-            suppressed.removeAll()
             selectionEpoch &+= 1
         }
 
@@ -370,11 +360,11 @@ extension FullKeyboardEngine {
         if word.caseInsensitiveCompare(typed) == .orderedSame, !typed.contains("'"),
            autocorrect.isEnabled, field == .text, target.autocorrectionType != .no {
             let model = autocorrect.decoder?.model ?? autocorrect.contextModel ?? letterOdds
-            if let model, model.language == autocorrect.language.rawValue {
+            if let model {
                 let keys = autocorrect.decoderBaselineKeys
                     ?? autocorrect.decoderKeys
                     ?? TypingDecoder.Keys(layout: layout, offsets: tapOffsets)
-                let params = autocorrect.decoder?.parameters ?? TypingDecoder.Parameters.tuned(for: model.language)
+                let params = autocorrect.decoder?.parameters ?? TypingDecoder.Parameters()
                 let never = autocorrect.decoder?.neverSuggest ?? TypingDecoder.NeverSuggest()
                 candidates = RetroactiveWordRepair.snapshotCandidates(
                     typed: typed, taps: taps, model: model, keys: keys,
@@ -551,11 +541,10 @@ extension FullKeyboardEngine {
 
         // Spatial / transposition runner-up candidates from `t-1`'s actual tap sequence.
         guard !finished.candidates.isEmpty,
-              let model = autocorrect.decoder?.model ?? autocorrect.contextModel ?? letterOdds,
-              model.language == autocorrect.language.rawValue else {
+              let model = autocorrect.decoder?.model ?? autocorrect.contextModel ?? letterOdds else {
             return nil
         }
-        let lmWeight = (autocorrect.decoder?.parameters ?? TypingDecoder.Parameters.tuned(for: model.language)).lmWeight
+        let lmWeight = (autocorrect.decoder?.parameters ?? TypingDecoder.Parameters()).lmWeight
         let never = autocorrect.decoder?.neverSuggest ?? TypingDecoder.NeverSuggest()
         guard let rawChoice = RetroactiveWordRepair.chooseCandidate(
             from: finished.candidates, literal: finished.text, previous: finished.previous,
@@ -573,12 +562,14 @@ extension FullKeyboardEngine {
     }
 
     var activeRetroactiveUndo: RetroactiveWordRepair.UndoUnit? {
-        guard let unit = retroactiveRepair.liveUndo, isRetroactiveUndoIntact(unit) else { return nil }
+        guard let unit = retroactiveRepair.liveUndo,
+              isIntact(unit, rendered: unit.renderedCorrectedFull, before: unit.expectedBefore) else { return nil }
         return unit
     }
 
     var activeRetroactiveReapply: RetroactiveWordRepair.UndoUnit? {
-        guard let unit = retroactiveRepair.reapplyUnit, isRetroactiveReapplyIntact(unit) else { return nil }
+        guard let unit = retroactiveRepair.reapplyUnit,
+              isIntact(unit, rendered: unit.renderedRestoredFull, before: unit.restoredExpectedBefore) else { return nil }
         return unit
     }
 
@@ -587,7 +578,9 @@ extension FullKeyboardEngine {
         return suggestion.replacement == unit.correctedPlain
     }
 
-    private func isRetroactiveUndoIntact(_ unit: RetroactiveWordRepair.UndoUnit) -> Bool {
+    /// Whether the field still reads as `unit` left it: `rendered` right before the cursor, and
+    /// `before` in all.
+    private func isIntact(_ unit: RetroactiveWordRepair.UndoUnit, rendered: String, before: String) -> Bool {
         guard (target.selectedText ?? "").isEmpty,
               target.documentContextAfterInput == unit.after,
               target.documentIdentifier == unit.document,
@@ -595,24 +588,9 @@ extension FullKeyboardEngine {
               let rawBefore = target.documentContextBeforeInput, !isHostLagging else {
             return false
         }
-        let expected = unit.renderedCorrectedFull
-        return rawBefore.utf16.count >= expected.utf16.count
-            && rawBefore.utf16.suffix(expected.utf16.count).elementsEqual(expected.utf16)
-            && textBefore == unit.expectedBefore
-    }
-
-    private func isRetroactiveReapplyIntact(_ unit: RetroactiveWordRepair.UndoUnit) -> Bool {
-        guard (target.selectedText ?? "").isEmpty,
-              target.documentContextAfterInput == unit.after,
-              target.documentIdentifier == unit.document,
-              unit.holdsSpace == spacePending,
-              let rawBefore = target.documentContextBeforeInput, !isHostLagging else {
-            return false
-        }
-        let expected = unit.renderedRestoredFull
-        return rawBefore.utf16.count >= expected.utf16.count
-            && rawBefore.utf16.suffix(expected.utf16.count).elementsEqual(expected.utf16)
-            && textBefore == unit.restoredExpectedBefore
+        return rawBefore.utf16.count >= rendered.utf16.count
+            && rawBefore.utf16.suffix(rendered.utf16.count).elementsEqual(rendered.utf16)
+            && textBefore == before
     }
 
     func commitRetroactiveRevision(
@@ -620,7 +598,6 @@ extension FullKeyboardEngine {
         token: String,
         word: String,
         fix: (original: String, replacement: String)?,
-        fixLanguage: KeyboardLanguage?,
         ending: String,
         before: String
     ) -> Bool {
@@ -664,32 +641,30 @@ extension FullKeyboardEngine {
             if !insertSlice.isEmpty { target.insertText(insertSlice) }
         }
 
-        let revLanguage = autocorrect.language
         var changes: [AutocorrectEngine.AppliedCorrection.Change] = [
-            .init(from: revised.from, to: revised.to, language: revLanguage, isRetroactiveRevision: true),
+            .init(from: revised.from, to: revised.to, isRetroactiveRevision: true),
         ]
-        learning?.record(.autocorrected, typed: revised.from, final: revised.to, language: revLanguage.rawValue)
+        learning?.record(.autocorrected, typed: revised.from, final: revised.to)
         if let fix {
-            changes.append(.init(from: fix.original, to: word, language: fixLanguage))
-            learning?.record(.autocorrected, typed: fix.original, final: word, language: fixLanguage?.rawValue)
+            changes.append(.init(from: fix.original, to: word))
+            learning?.record(.autocorrected, typed: fix.original, final: word)
         }
-        recordCorrection(original: original, corrected: correctedPlain, ending: ending, changes: changes)
+        recordCorrection(original: original, corrected: correctedPlain, changes: changes)
         retroactiveRepair.liveUndo = RetroactiveWordRepair.UndoUnit(
-            wrong: revised.from, right: revised.to, next: word,
+            wrong: revised.from, right: revised.to,
             restoredPlain: restoredPlain, correctedPlain: correctedPlain, ending: ending,
             renderedCorrectedFull: renderedCorrectedFull, renderedRestoredFull: renderedRestoredFull,
             prefixPlain: prefixPlain,
             expectedBefore: prefixPlain + SmartPunctuation.plain(renderedCorrectedFull),
             restoredExpectedBefore: prefixPlain + SmartPunctuation.plain(renderedRestoredFull),
-            charBeforeSpan: revised.charBeforeSpan, after: target.documentContextAfterInput,
-            document: target.documentIdentifier, holdsSpace: ending.isEmpty, language: revLanguage
+            after: target.documentContextAfterInput,
+            document: target.documentIdentifier, holdsSpace: ending.isEmpty
         )
         return true
     }
 
-    func replaceRetroactiveSpan(from oldFull: String, to newFull: String, plainInserted: String, prefixPlain: String, prefixCap: Int) {
+    func replaceRetroactiveSpan(from oldFull: String, to newFull: String, prefixPlain: String, prefixCap: Int) {
         let shared = RetroactiveWordRepair.sharedASCIIPrefixLength(oldFull, newFull, limit: prefixCap)
-        let _ = plainInserted
         rememberTypingContext(before: prefixPlain, inserted: newFull)
         let slice = String(newFull.dropFirst(shared))
         withOwnEdit {
@@ -709,7 +684,7 @@ extension FullKeyboardEngine {
         lastSpaceAt = nil
         replaceRetroactiveSpan(
             from: unit.renderedCorrectedFull, to: unit.renderedRestoredFull,
-            plainInserted: unit.restoredPlain + unit.ending, prefixPlain: unit.prefixPlain,
+            prefixPlain: unit.prefixPlain,
             prefixCap: min(unit.right.count, unit.wrong.count)
         )
         retroactiveRepair.suppress(wrong: unit.wrong, right: unit.right)
@@ -718,7 +693,7 @@ extension FullKeyboardEngine {
             TypingLogField("inserted", .string(unit.wrong)),
             TypingLogField("src", .string(fromStrip ? "strip_retroactive" : "backspace_retroactive")),
         ])
-        learning?.record(.undone, typed: unit.right, final: unit.wrong, language: unit.language?.rawValue)
+        learning?.record(.undone, typed: unit.right, final: unit.wrong)
         if var swiped = swipedWord, unit.ending.isEmpty {
             swiped.before = unit.restoredExpectedBefore
             swiped.after = target.documentContextAfterInput
@@ -739,13 +714,13 @@ extension FullKeyboardEngine {
         lastSpaceAt = nil
         replaceRetroactiveSpan(
             from: unit.renderedRestoredFull, to: unit.renderedCorrectedFull,
-            plainInserted: unit.correctedPlain + unit.ending, prefixPlain: unit.prefixPlain,
+            prefixPlain: unit.prefixPlain,
             prefixCap: min(unit.wrong.count, unit.right.count)
         )
         retroactiveRepair.unsuppress(wrong: unit.wrong, right: unit.right)
         recordCorrection(
-            original: unit.restoredPlain, corrected: unit.correctedPlain, ending: unit.ending,
-            changes: [.init(from: unit.wrong, to: unit.right, language: unit.language, isRetroactiveRevision: true)]
+            original: unit.restoredPlain, corrected: unit.correctedPlain,
+            changes: [.init(from: unit.wrong, to: unit.right, isRetroactiveRevision: true)]
         )
         if var swiped = swipedWord, unit.ending.isEmpty {
             swiped.before = unit.expectedBefore

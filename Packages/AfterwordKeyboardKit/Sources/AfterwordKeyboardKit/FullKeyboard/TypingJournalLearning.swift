@@ -1,8 +1,4 @@
 import Foundation
-import AfterwordCore
-
-
-
 
 /// What the keys learn from your corrections: typos you fix the same way, and
 /// autocorrections you keep turning down.
@@ -14,8 +10,6 @@ struct TypingLearning: Equatable, Sendable {
     /// Lowercased words you explicitly kept as typed (undoing autocorrect with
     /// backspace, or tapping what you typed); autocorrect never rewrites them again.
     var rejected: Set<String> = []
-    /// Single-word spellings proven across dictations, carried over to typing.
-    var dictationWords: [String] = []
     /// How far your own fixes lean a word the same letters spell with and without an
     /// apostrophe (`apostropheWords`) toward the apostrophe, in nats: ln((times you ended
     /// with the apostrophe + 1) / (times you ended without + 1)), keyed by its plain letters
@@ -44,7 +38,6 @@ struct TypingLearning: Equatable, Sendable {
               !from.contains("'"), !from.contains("’"), to.contains("'") || to.contains("’") else { return 0 }
         return apostropheLeans[key] ?? 0
     }
-
 
     static func derive(from corrections: [TypingJournalCorrection]) -> TypingLearning {
         // A fix, an undo or a keep between "its" and "it's" counts toward the one you ended with.
@@ -150,11 +143,5 @@ extension TypingJournalCorrection {
     /// mind ("Sunda" → "Saturday") teaches nothing, in a journal written before this check too.
     var teaches: Bool {
         kind != .retyped || TypingLearning.isSlip(typed: typed, final: final)
-    }
-
-    /// Whether this correction counts as a word fix (excluding undone or kept-as-typed
-    /// rejections and non-slip retypes) under Words you fix most.
-    var isTypingFix: Bool {
-        kind != .undone && kind != .keptTyped && teaches
     }
 }

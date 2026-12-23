@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import AfterwordCore
 
 /// Experiment (Swipe typing): reads a finger's path across the letter keys as a word.
 ///
@@ -169,27 +168,12 @@ struct SwipeDecoder: Sendable {
         }
     }
 
-    struct Reading: Equatable, Sendable {
-        var candidates: [Candidate]
-        var scored: Int
-    }
-
     struct ExtraWords: Sendable {
         private(set) var codes: [[UInt8]] = []
         private(set) var texts: [String] = []
         private(set) var costs: [Double] = []
         private(set) var modelIndex: [Int?] = []
         private(set) var heads: [Int?] = []
-
-        init() {}
-
-        init(_ words: [String], cost: Double, model: TypingDecoderModel) {
-            add(words, cost: cost, model: model)
-        }
-
-        init(_ words: [String], cost: (String) -> Double, model: TypingDecoderModel) {
-            add(words, cost: cost, model: model)
-        }
 
         var count: Int { texts.count }
 
@@ -233,7 +217,7 @@ struct SwipeDecoder: Sendable {
     init(model: TypingDecoderModel, parameters: Parameters = Parameters(), keyGaussians: KeyGaussians? = nil) {
         self.model = model
         self.parameters = parameters
-        self.keyGaussians = keyGaussians ?? KeyGaussians.bundled(model.language)
+        self.keyGaussians = keyGaussians ?? KeyGaussians.bundled
     }
 
     mutating func configureWords(neverSuggest: TypingDecoder.NeverSuggest, extraWords: ExtraWords) {
@@ -268,27 +252,15 @@ struct SwipeDecoder: Sendable {
         startsSentence: Bool = false,
         limit: Int = 4
     ) -> [Candidate] {
-        read(path, times: times, keys: keys, previous: previous, startsSentence: startsSentence, limit: limit).candidates
-    }
-
-    func read(
-        _ path: [CGPoint],
-        times: [TimeInterval]? = nil,
-        keys: TypingDecoder.Keys,
-        previous: String? = nil,
-        startsSentence: Bool = false,
-        limit: Int = 4
-    ) -> Reading {
         let p = parameters
-        let none = Reading(candidates: [], scored: 0)
         let pitch = Vec(x: Double(keys.pitch.width), y: Double(keys.pitch.height))
-        guard pitch.x > 0, pitch.y > 0, path.count >= 2, limit > 0, p.samples >= 4 else { return none }
+        guard pitch.x > 0, pitch.y > 0, path.count >= 2, limit > 0, p.samples >= 4 else { return [] }
         let activeGaussians = (keyGaussians != nil && Self.isStandardQwerty(keys)) ? keyGaussians : nil
         let grid = KeyGrid(keys, model: model, pitch: pitch, gaussians: activeGaussians, centroidScale: p.keyCentroidScale)
         let keyCount = grid.centres.count
-        guard keyCount >= 2, keyCount <= 64 else { return none }
+        guard keyCount >= 2, keyCount <= 64 else { return [] }
         guard let gesture = Gesture(path, times: times, pitch: pitch, parameters: p), gesture.length >= p.minimumLength,
-              let start = gesture.raw.first, let end = gesture.raw.last else { return none }
+              let start = gesture.raw.first, let end = gesture.raw.last else { return [] }
 
         let nearSq = Self.polylineDistancesSq(from: grid.centres, toPolyline: gesture.raw)
         let nearRadiusSq = p.nearRadius * p.nearRadius
@@ -306,7 +278,7 @@ struct SwipeDecoder: Sendable {
         let startCost = endpoints.startCost
         let endCost = endpoints.endCost
         let endMask = endpoints.endMask
-        guard !starts.isEmpty, endMask != 0 else { return none }
+        guard !starts.isEmpty, endMask != 0 else { return [] }
         let closedReturnKey = Self.closedReturnStartKey(
             centres: grid.centres, rawCentres: grid.rawCentres,
             starts: starts, start: start, end: end, parameters: p
@@ -415,7 +387,7 @@ struct SwipeDecoder: Sendable {
                 }
             }
         }
-        guard !words.isEmpty else { return none }
+        guard !words.isEmpty else { return [] }
 
         let previousWord = previous.flatMap { model.index(of: $0.lowercased()) }
         let quickPrev = p.shortlistUsesPrevious ? previousWord : nil
@@ -579,7 +551,7 @@ struct SwipeDecoder: Sendable {
                 isOwnWord: isOwn
             ))
         }
-        return Reading(candidates: candidates, scored: words.count)
+        return candidates
     }
 
     // MARK: - Geometry, in key pitches
@@ -602,19 +574,6 @@ struct SwipeDecoder: Sendable {
         var found = Array(sorted.prefix(limit).filter { $0.1 <= radius * radius })
         if found.count < 2 { found = Array(sorted.prefix(min(2, limit))) }
         return found
-    }
-
-    static func distance(from point: Vec, toPolyline line: [Vec]) -> Double {
-        var best = Double.infinity
-        for i in 1..<line.count {
-            let a = line[i - 1], b = line[i]
-            let dx = b.x - a.x, dy = b.y - a.y
-            let span = dx * dx + dy * dy
-            var t = span > 0 ? ((point.x - a.x) * dx + (point.y - a.y) * dy) / span : 0
-            t = min(1, max(0, t))
-            best = min(best, squared(point, Vec(x: a.x + t * dx, y: a.y + t * dy)))
-        }
-        return best.squareRoot()
     }
 
     @inline(__always)
@@ -768,7 +727,6 @@ extension KeyboardLayout {
         return CGPoint(x: split.leftEdge + across * SplitGeometry.gap, y: point.y)
     }
 
-    /// The distance between neighbouring letter keys' centres across: uses letterWidth so
-    /// 11-column layouts (German, Spanish, Norwegian, Swedish) and Dvorak match the drawn keys.
+    /// The distance between neighbouring letter keys' centres across.
     var swipePitch: CGFloat { isSplit ? SplitGeometry.pitch : letterWidth + metrics.gap }
 }

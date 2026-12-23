@@ -296,7 +296,6 @@ extension TypingLogger {
         }
         training?.edit(op, fields, layout: lastLayoutKey, segment: keystrokes?.segmentID)
     }
-
 }
 
 extension FullKeyboardEngine {

@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// Two fixes the taps alone can't decide, each kept to cases with nothing to weigh against it:
 /// a misspelling typed as it was meant, which only the dictionary can name, and the word
@@ -28,7 +27,7 @@ extension AutocorrectEngine {
     func spellingFix(for token: String) -> String? {
         let lower = token.lowercased()
         guard token.count >= Self.spellingFixLength, !token.contains("'"), let model = decoder?.model,
-              model.language == language.rawValue, model.index(of: lower) == nil, !knowsAsTyped(token),
+              model.index(of: lower) == nil, !knowsAsTyped(token),
               properNoun(for: token) == nil else { return nil }
         let before = beforeInput ?? ""
         guard before.hasSuffix(token), before.dropLast(token.count).last.map({ $0.isWhitespace || "([{\"'".contains($0) }) ?? true else { return nil }
@@ -67,7 +66,7 @@ extension AutocorrectEngine {
         let lower = token.lowercased()
         guard !suppressedInSession.contains(lower), !learning.rejected.contains(lower), !learnedWords.contains(lower),
               !Self.shorthandAllowlist.contains(lower), !knowsAsTyped(token), properNoun(for: token) == nil else { return nil }
-        if let model = contextModel ?? decoder?.model, model.language == language.rawValue, model.index(of: lower) != nil { return nil }
+        if (contextModel ?? decoder?.model)?.index(of: lower) != nil { return nil }
         self.beforeInput = before
         // A slash's fix is judged by its taps against the typing model's own costs
         // (`isSureBeforeSlash`): the neural model stays out of this one decision.
@@ -86,7 +85,7 @@ extension AutocorrectEngine {
         if learning.typos[lower]?.lowercased() == fixed { return true }
         if Self.unambiguousFixes[lower]?.lowercased() == fixed { return true }
         // This language's own reading of the taps, when they landed that near its letters.
-        guard lastFixLanguage == language, let decoder, let decision = decoderDecision(for: token),
+        guard lastFixIsOwn, let decoder, let decision = decoderDecision(for: token),
               decision.replacement?.lowercased() == fixed,
               let reading = decision.readings.first(where: { $0.text.lowercased() == fixed }) else { return false }
         let previous = Self.previousWord(beforeInput ?? "", token: token)

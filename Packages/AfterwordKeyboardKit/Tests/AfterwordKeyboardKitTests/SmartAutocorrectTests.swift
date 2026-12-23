@@ -67,7 +67,7 @@ final class SmartAutocorrectTests: XCTestCase {
     func testPolicySuitesLeaveLiteralTokensAlone() throws {
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("TypingPolicySuites", isDirectory: true)
-        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let model = try XCTUnwrap(TypingDecoderModel.bundled)
         let keys = try XCTUnwrap(TypingDecoder.Keys(layout: KeyboardLayout(width: 402)))
         var literalTraps = 0
         for suite in ["false-correction-traps-en", "missed-space-en", "contested-context-en"] {

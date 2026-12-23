@@ -12,8 +12,8 @@ The 2026-12-12 sync (`25604a4d` → `88f6e3bb`) brought in:
 - **Labs, off by default:** Hold space to dictate (#3775; the hold starts the Dictate key's own
   dictation instead of the trackpad), Punctuation on the period key (#3805; a held period offers
   `?` and `!`), No comma key (#3774), Emoji favourites (#3777) and Numbers on row 1 (#3727).
-  Settings › Keyboard › Labs offers the first two (`Support/KeyboardLabsSection.swift`); the
-  other three stay in `FullKeyboardSettings` without a switch, like Comma and period keys.
+  Settings › Keyboard › Labs offers the first two (`Support/KeyboardLabsSection.swift`), with Comma
+  and period keys; the other three were later left out (below).
 - **The unfolded Duo's rows on Apple's lines (#3764)** in full (Afterword had ported its numbers
   before), German `ae`/`oe`/`ue` → `ä`/`ö`/`ü` (#3713), and the engine's touch bookkeeping moved to
   `Engine/FullKeyboardEngine+Touches.swift` (#3792).
@@ -57,20 +57,33 @@ The 2026-12-08 sync brought in Hex's autocorrect work from Dec 2–8, 2026:
 
 ## Left out on purpose
 
-These stay out and are kept compiling as inert hooks
-(`TypingLogStub.swift`, `View/FullKeyboardView+AfterwordOmissions.swift`):
+Afterword deleted Hex code its keyboard can't reach: it types English, ships for iPhone, and offers
+only the switches in Settings › Keyboard. The sync script skips the files that went whole (`SKIP`)
+and, where Hex edits code deleted from a file that stays, keeps the deletion and prints Hex's version
+as "still dropped". Read those for English or iPhone changes, and leave the rest out:
 
-- **Typing logs:** Hex's research recording.
-- **Live translation.**
-- **In-keyboard Parakeet's model notice.**
-- **Multi-language input-mode signals:** Afterword's keyboard types English only.
-- **Clipboard history:** the code came along with the sync but stays off
-  (`experiments.clipboardHistory`) and isn't offered in Settings.
+- **Other languages and letter layouts** (English's long-press accents stay): French, German, Greek and Czech rules, Korean
+  (`HangulComposer`), Dvorak, bilingual autocorrect's partner engine, learning per language, the
+  space bar's language swipe. `KeyboardLanguage.swift` is Afterword's own short file.
+- **iPad:** docked and floating rows, key flicks, the hide-keyboard key.
+- **Switches Settings doesn't offer:** clipboard history (the Paste chip stays), two-thumb selection
+  (the one-thumb trackpad and its haptics stay), the number row, numbers on row 1, no comma key, the
+  joined unfolded Duo, the Dictate key on the left, key colours, quick accents, emoji shortcodes and
+  favourites, hidden suggestions, swear words, haptic strength. `FullKeyboardSettings.swift` is
+  Afterword's own short file: the script prints Hex's changes to it, so a new switch is noticed.
+- **Typing logs:** Hex's research recording. `TypingLogStub.swift` keeps the call sites compiling and
+  feeds Afterword's own capture.
+- **Live translation** (Afterword has its own 中 key), **in-keyboard Parakeet's model notice**, and
+  snapshot, probe and motion-trace hooks.
 - **Editing typing fixes from Typing insights (#3740):** Hex's app-side
   `TypingJournal.removeTypingFix` / `updateTypingFix` and `TypingJournalSnapshot.typingFixes`
-  (Afterword has no Typing insights screen). Resolve those two conflict regions to Afterword's side.
+  (Afterword has no Typing insights screen).
 
-Afterword also keeps its own dictation recording panel, with the style button that Hex removed.
+`AdaptiveTouchGeometry` writes the literal `stripTrailing` into the key of the saved touch profile,
+where Hex writes the Dictate key's placement. Any other text there throws away what a phone has
+learned about its owner's taps.
+
+Afterword also keeps its own dictation recording panel.
 
 ## Afterword fixes on top of Hex
 
@@ -91,9 +104,9 @@ Keep these when merging Hex again (they are small edits inside upstream files):
   "Switch for passwords" stays out.
 - **Typing model waits for the trackpad:** `refreshSuggestions` calls
   `syncTypingLMUnlessTrackpad` (`Engine/FullKeyboardEngine+Trackpad.swift`), which holds the
-  boundary while `typingLMWaitsForTrackpad` (`NeuralTyping.heldForTrackpad`). The lift, the
-  two-thumb selection's end, cancel or action, and a cancelled touch call
-  `resumeTypingLMAfterTrackpad`, so the model reads the field once where the cursor stopped.
+  boundary while `typingLMWaitsForTrackpad` (`NeuralTyping.heldForTrackpad`). The lift and a
+  cancelled touch call `resumeTypingLMAfterTrackpad`, so the model reads the field once where the
+  cursor stopped.
 - `TypingJournal.blockedContentTypes`: also blocks every postal-address and payment-card
   content type, so the typing model and learning stay out of them as Settings promises.
 - The archive writer (`PinnedModelInstaller` in AfterwordCore, which installs all three Hex models): keeps a completion that
@@ -110,13 +123,28 @@ Keep these when merging Hex again (they are small edits inside upstream files):
   trapping in `UUID._unconditionallyBridgeFromObjectiveC(_:)`.
 - `FullKeyboardView.applyRecordingPanelLayout(_:)` and reveal-mask cleanup on open completion
   (in `View/FullKeyboardView.swift` and `View/FullKeyboardView+Recording.swift`): syncs the
-  recording panel's `metrics`, `horizontalInset`, `sideKeyWidth`, and split `column` before the
+  recording panel's `metrics`, `horizontalInset`, and split `column` before the
   initial `layoutIfNeeded()` and `beginReveal`, and clears the reveal mask once open so a
   mid-recording Duo fold/unfold never clips the waveform.
-- **Unfolded iPhone Duo geometry & iPadOS 27 clearance (Hex PR #3764 selective port):**
+- **Unfolded iPhone Duo geometry (Hex PR #3764 selective port):**
   `KeyboardLayout.swift` ports Hex PR `#3764` (`unfoldedTall` 49.6 pt keycap / 14.1 pt rowGap /
-  9 pt gap / 3.3 pt bottom; `unfoldedWide` 41.7 pt keycap / 13.4 pt rowGap / 4 pt bottom;
-  `padKeepsShortcutBarClear = systemMajorVersion < 27`).
+  9 pt gap / 3.3 pt bottom; `unfoldedWide` 41.7 pt keycap / 13.4 pt rowGap / 4 pt bottom).
+- **Held keys are layers:** `KeyboardKeyPlaneView.showHeld` tints a held key and moves the space bar's
+  colour with layers, and `KeyCalloutView` is only as big as its bubble. UIKit redraws a whole view
+  whatever rect is invalidated (iOS 27.2), so Hex's per-key invalidation redrew all 34 keys on every
+  press and release. Shift, delete, return and the number pads still draw.
+- **Names folded once:** `AutocorrectEngine.lexiconWords` / `lexiconLower` hold contact names and the
+  dictionary in lowercase, which Hex lowercases on every key.
+- **Emoji index off the main thread:** `EmojiLibrary.preload` as the keyboard appears; Hex loads it on
+  the first word typed.
+- **Fields that lag, show a window or have a selection (Hex bugs, fixed here 2026-12-23):**
+  `HostShadowText.earlier` (a report more than one edit old), suffix comparisons in `isOwnEditEcho` and
+  `follows(_:token:in:)`, `deleteBackward`'s selection case, `currentToken` after a closing single
+  quote, `touchCancelled` on Shift, `isOrdinaryPhraseWord` (a dictionary phrase's ordinary words keep
+  their case), and `LearnedWordsStore.learn` merging the stored list. `TypingRegressionTests` types the
+  same script into a lagged, windowed and selecting field.
+- **Dictate key back to full size:** `setRecording`'s non-travelling close resets its transform, for a
+  dictation that ends while the keyboard has no window.
 - **Split Duo spacebar gap hit-frame & lift-time slide-to-space:** `KeyboardLayout+Split.swift`
   populates `gapHitFrame` for both left and right split spacebars (matching portrait
   `KeyboardLayout.swift`), and `KeyboardKeyPlaneView.ended(id:sample:)` checks
@@ -141,7 +169,7 @@ Keep these when merging Hex again (they are small edits inside upstream files):
   (`canPullUndo`), and `undoCorrectionFromPull` in `Engine/FullKeyboardEngine+Revert.swift`. A pull
   right after the correcting space restores the word and keeps the space; while the revert shows it
   takes the revert. Afterword-only guards: no pull over dictation's notices (Retry, Paste
-  dictation, why dictation can't start), Undo dictation, a status line, the clipboard chips, or while
+  dictation, why dictation can't start), Undo dictation, a status line, the Paste chip, or while
   the recording panel and its Live Word Preview cover the strip (`holdsStill`); the view also checks
   `showsRecording`, and the engine refuses under `needsLiteralText`.
 - **Wider anchored letter odds (CBT-57 / DEC-47):** `letterReach` 12 pt and `letterOddsPerPoint` 0.5
@@ -165,14 +193,19 @@ scripts/sync-hex-keyboard.py /tmp/hex-src <last-synced-commit> dev
 ```
 
 The script three-way merges each upstream file. It applies Afterword's renames to both sides,
-so the renames never conflict, and leaves real conflicts marked for hand resolution.
+so the renames never conflict, keeps Afterword's deletions, and leaves real conflicts marked for
+hand resolution. Replayed on 2026-12-23 against the slimmed tree (from Afterword's own commits before
+and after them), the last two syncs left 30 and 37 conflict regions, most of them parameters or
+checks of a language, layout or iPad branch that is gone here.
 
 After it runs:
 
-1. Add `import AfterwordCore` to any new file.
-2. Build and test the package on an iPhone 17 simulator. To run the model-backed tests, pass
+1. Read what was still dropped, what changed in Afterword's own two files, and the skipped files'
+   names. Resolve the conflicts.
+2. Add `import AfterwordCore` to a new file only if it doesn't compile without it.
+3. Build and test the package on an iPhone 17 simulator. To run the model-backed tests, pass
    `TEST_RUNNER_HEX_TYPING_LM_ZIP=<HexTypingLM-38M-v1-fp16.zip>`.
-3. Update the commit above.
+4. Update the commit above.
 
 ## Cohere Nano dictation (outside this package)
 

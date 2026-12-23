@@ -62,7 +62,7 @@ extension FullKeyboardView {
         keyFeedback()
         clipboard.markPasted()
         if !pointsToSetting && readDuration < KeyboardClipboardTracker.askedReadDuration {
-            clipboard.recordSilentPaste(pasteboard: pasteboard)
+            clipboard.recordSilentPaste()
         }
         engine.forgetTextAroundKeys()
         engine.target.insertText(text)

@@ -78,7 +78,7 @@ final class TypingMissBenchTests: XCTestCase {
         return wordList?.index(of: text) != nil || SystemTextChecker().isWordValid(text)
     }
 
-    static let wordList = TypingDecoderModel.bundled("en")
+    static let wordList = TypingDecoderModel.bundled
 
     static func plan(_ words: [String], slip: Slip, rng: inout SplitMix64) -> [Tap]? {
         var taps: [[Tap]] = words.map { $0.map(Tap.letter) }

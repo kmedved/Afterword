@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import AfterwordCore
 
 extension SwipeDecoder {
     /// A local micro-loop or deliberate key-hold signaling a repeated letter ("too", "off", "poll").

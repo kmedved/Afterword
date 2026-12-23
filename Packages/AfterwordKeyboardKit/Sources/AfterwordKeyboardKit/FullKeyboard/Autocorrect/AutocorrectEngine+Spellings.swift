@@ -1,18 +1,15 @@
 import Foundation
-import AfterwordCore
 
-/// The typing model's own spellings (`Resources/<lang>.spellings`, written by
+/// The typing model's own spellings (`Resources/en.spellings`, written by
 /// `scripts/build-typing-model.py` and byte-identical to Android's): words people write with
 /// capitals the model's lowercase word list can't hold ("chatgpt" -> "ChatGPT", "github" ->
 /// "GitHub", "figma" -> "Figma"), whatever the phone's dictionary knows.
 @MainActor
 extension AutocorrectEngine {
-    /// `word`, all lowercase, as the layout language's model spells it; nil when it has no
-    /// spelling of its own.
+    /// `word`, all lowercase, as the typing model spells it; nil when it has no spelling of its own.
     func modelSpelling(of word: String) -> String? {
-        guard word == word.lowercased(), let model = contextModel ?? decoder?.model,
-              model.language == language.rawValue else { return nil }
-        return BundledWordList.bundled(model.language, "spellings")?.text(of: word)
+        guard word == word.lowercased(), (contextModel ?? decoder?.model) != nil else { return nil }
+        return BundledWordList.spellings?.text(of: word)
     }
 
     /// A model word (lowercase) as the strip offers it before it is cased like what you typed:
