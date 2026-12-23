@@ -26,12 +26,6 @@ public struct LiveTranscriptionSummary: Sendable, Equatable {
     public let fullText: String
     public let words: [TimedTextPiece]
     public let segments: [TranscriptSegment]
-
-    public init(fullText: String, words: [TimedTextPiece], segments: [TranscriptSegment]) {
-        self.fullText = fullText
-        self.words = words
-        self.segments = segments
-    }
 }
 
 /// Engine-agnostic live transcription state machine (`16 kHz` mono Float32 PCM).

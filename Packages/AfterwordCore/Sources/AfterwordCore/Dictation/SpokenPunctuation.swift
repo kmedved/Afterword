@@ -64,11 +64,6 @@ enum SpokenPunctuation {
         var capitalizeNext = false
         var lowercaseNext = false
 
-        init(tokens: [Token], table: Table) {
-            self.tokens = tokens
-            self.table = table
-        }
-
         mutating func write() -> String {
             var index = 0
             while index < tokens.count {

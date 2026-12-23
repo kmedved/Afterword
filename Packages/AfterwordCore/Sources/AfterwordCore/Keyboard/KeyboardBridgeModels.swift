@@ -40,34 +40,16 @@ public enum KeyboardCommandKind: String, Codable, Sendable {
 
 /// A command from the keyboard to the containing app's warm session.
 public struct KeyboardCommand: Codable, Equatable, Sendable {
-    public let id: String
+    public var id = UUID().uuidString
     public let kind: KeyboardCommandKind
     public let jobID: String
-    public let style: DictationStyle
-    public let sentAt: TimeInterval
+    public var style: DictationStyle = .polished
+    public var sentAt = Date().timeIntervalSince1970
     /// The field the dictation started in, carried to its result.
-    public let document: UUID?
+    public var document: UUID?
     /// The field leaves dictation as heard (`KeyboardFieldPolicy.blocksTextCleanup`: logins,
     /// URLs, search boxes, number pads, terminals), so the app runs no cleanup tier on it.
-    public let blocksCleanup: Bool
-
-    public init(
-        id: String = UUID().uuidString,
-        kind: KeyboardCommandKind,
-        jobID: String,
-        style: DictationStyle = .polished,
-        sentAt: TimeInterval = Date().timeIntervalSince1970,
-        document: UUID? = nil,
-        blocksCleanup: Bool = false
-    ) {
-        self.id = id
-        self.kind = kind
-        self.jobID = jobID
-        self.style = style
-        self.sentAt = sentAt
-        self.document = document
-        self.blocksCleanup = blocksCleanup
-    }
+    public var blocksCleanup = false
 
     /// Commands older than this are ignored by the app (it was suspended when it was sent).
     public static let staleAfter: TimeInterval = 15
@@ -310,94 +292,58 @@ public struct KeyboardHandoffIntent: Codable, Equatable, Sendable {
 /// Settings shared by the containing app (which edits them) and the keyboard (which reads them).
 /// Decoding is tolerant: a missing key keeps its default, so older files keep working.
 public struct KeyboardPreferences: Codable, Equatable, Sendable {
-    public var style: DictationStyle
-    public var warmEngine: WarmSessionEngine
+    public var style: DictationStyle = .clean
+    public var warmEngine = CohereNanoKeyboardPolicy.recommendedEngine()
     /// Automatic engine (CBT-86, on by default): the app sets `warmEngine` (and `parakeetVariant`)
     /// to the best engine installed for this iPhone (`KeyboardAutomaticEngine`) and downloads the
     /// best one on Wi-Fi. Picking an engine in Settings turns it off. Missing in older files: on.
-    public var automaticEngine: Bool
+    public var automaticEngine = true
     /// The Parakeet model keyboard dictation uses (in the keyboard, or in the warm session) when
     /// `warmEngine` is `.parakeet`. The keyboard loads it only once Afterword has downloaded it.
-    public var parakeetVariant: String
-    public var autocorrect: Bool
-    public var swipeTyping: Bool
-    public var haptics: Bool
-    public var autoCapitalization: Bool
-    public var formatting: DictationFormatter.Options
-    public var vocabulary: DictationVocabulary
+    public var parakeetVariant = ParakeetModelCatalog.keyboardDefault
+    public var autocorrect = true
+    public var swipeTyping = true
+    public var haptics = true
+    public var autoCapitalization = true
+    public var formatting: DictationFormatter.Options = .standard
+    public var vocabulary = DictationVocabulary()
     /// Automatic uses the selected text-only provider when keyed and falls back to Fast Local.
     /// Missing tiers are unconfigured. Unknown saved choices stay on device.
-    public var hostCleanupTier: DictationCleanupTier
+    public var hostCleanupTier: DictationCleanupTier = .automatic
     /// Selected model for Automatic and Cloud AI in the keyboard and warm session.
-    public var hostCloudModel: CloudTextModel
+    public var hostCloudModel: CloudTextModel = .gemini35FlashLite
     /// Settings › Keyboard › Translation: the 中 key (off by default) and how it translates.
     /// Missing in older files, it reads as the defaults (off).
-    public var translation: KeyboardTranslationSettings
-
-    public init(
-        style: DictationStyle = .clean,
-        warmEngine: WarmSessionEngine = CohereNanoKeyboardPolicy.recommendedEngine(),
-        automaticEngine: Bool = true,
-        parakeetVariant: String = ParakeetModelCatalog.keyboardDefault,
-        autocorrect: Bool = true,
-        swipeTyping: Bool = true,
-        haptics: Bool = true,
-        autoCapitalization: Bool = true,
-        formatting: DictationFormatter.Options = .standard,
-        vocabulary: DictationVocabulary = DictationVocabulary(),
-        hostCleanupTier: DictationCleanupTier = .automatic,
-        hostCloudModel: CloudTextModel = .gemini35FlashLite,
-        translation: KeyboardTranslationSettings = .default
-    ) {
-        self.style = style
-        self.warmEngine = warmEngine
-        self.automaticEngine = automaticEngine
-        self.parakeetVariant = parakeetVariant
-        self.autocorrect = autocorrect
-        self.swipeTyping = swipeTyping
-        self.haptics = haptics
-        self.autoCapitalization = autoCapitalization
-        self.formatting = formatting
-        self.vocabulary = vocabulary
-        self.hostCleanupTier = hostCleanupTier
-        self.hostCloudModel = hostCloudModel
-        self.translation = translation
-    }
+    public var translation: KeyboardTranslationSettings = .default
 
     public static let `default` = KeyboardPreferences()
-
-    private enum CodingKeys: String, CodingKey {
-        case style, warmEngine, parakeetVariant, autocorrect, swipeTyping, haptics
-        case autoCapitalization, formatting, vocabulary, hostCleanupTier, hostCloudModel, translation
-        case automaticEngine
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let defaults = KeyboardPreferences()
-        func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
-            (try? container.decodeIfPresent(T.self, forKey: key)) ?? fallback
-        }
-        style = value(.style, defaults.style)
-        warmEngine = value(.warmEngine, defaults.warmEngine)
-        automaticEngine = value(.automaticEngine, defaults.automaticEngine)
-        let variant = value(.parakeetVariant, defaults.parakeetVariant)
-        parakeetVariant = ParakeetModelCatalog.preset(for: variant) == nil ? defaults.parakeetVariant : variant
-        autocorrect = value(.autocorrect, defaults.autocorrect)
-        swipeTyping = value(.swipeTyping, defaults.swipeTyping)
-        haptics = value(.haptics, defaults.haptics)
-        autoCapitalization = value(.autoCapitalization, defaults.autoCapitalization)
-        formatting = value(.formatting, defaults.formatting)
-        vocabulary = value(.vocabulary, defaults.vocabulary)
-        hostCleanupTier = container.contains(.hostCleanupTier)
-            ? value(.hostCleanupTier, .localTagger) : defaults.hostCleanupTier
-        let rawCloudModel = (try? container.decodeIfPresent(String.self, forKey: .hostCloudModel)) ?? nil
-        hostCloudModel = CloudTextModel(saved: rawCloudModel, among: CloudTextModel.forCleanup) ?? defaults.hostCloudModel
-        translation = value(.translation, defaults.translation)
-    }
 }
 
 extension KeyboardPreferences {
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        saved.read(.style, into: &style)
+        saved.read(.warmEngine, into: &warmEngine)
+        saved.read(.automaticEngine, into: &automaticEngine)
+        saved.read(.parakeetVariant, into: &parakeetVariant)
+        if ParakeetModelCatalog.preset(for: parakeetVariant) == nil { parakeetVariant = Self.default.parakeetVariant }
+        saved.read(.autocorrect, into: &autocorrect)
+        saved.read(.swipeTyping, into: &swipeTyping)
+        saved.read(.haptics, into: &haptics)
+        saved.read(.autoCapitalization, into: &autoCapitalization)
+        saved.read(.formatting, into: &formatting)
+        saved.read(.vocabulary, into: &vocabulary)
+        if saved.contains(.hostCleanupTier) {
+            hostCleanupTier = .localTagger
+            saved.read(.hostCleanupTier, into: &hostCleanupTier)
+        }
+        var cloudModel: String?
+        saved.read(.hostCloudModel, into: &cloudModel)
+        hostCloudModel = CloudTextModel(saved: cloudModel, among: CloudTextModel.forCleanup) ?? hostCloudModel
+        saved.read(.translation, into: &translation)
+    }
+
     // Targeted edits, each applied inside `KeyboardBridge.updatePreferences` to the stored
     // preferences, so an edit never writes back a stale copy (a word deleted on one side can't
     // come back from the other side's cached list).

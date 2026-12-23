@@ -4,12 +4,6 @@ public struct TranscriptionEngineDescriptor: Codable, Sendable, Equatable, Hasha
     public let id: String
     public let displayName: String
     public let supportsAutomaticLanguageDetection: Bool
-
-    public init(id: String, displayName: String, supportsAutomaticLanguageDetection: Bool) {
-        self.id = id
-        self.displayName = displayName
-        self.supportsAutomaticLanguageDetection = supportsAutomaticLanguageDetection
-    }
 }
 
 public enum TranscriptionError: Error, Sendable, Equatable {

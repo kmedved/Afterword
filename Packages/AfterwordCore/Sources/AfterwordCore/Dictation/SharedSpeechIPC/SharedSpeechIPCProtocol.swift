@@ -38,11 +38,6 @@ public struct SharedSpeechIPCDraftContext: Codable, Equatable, Sendable {
     public var textBefore: String?
     public var textAfter: String?
 
-    public init(textBefore: String? = nil, textAfter: String? = nil) {
-        self.textBefore = textBefore
-        self.textAfter = textAfter
-    }
-
     /// Bounded copy keeping the characters nearest the cursor (suffix of `textBefore`, prefix of `textAfter`).
     public func bounded(maxChars: Int = SharedSpeechIPCProtocol.maxDraftContextChars) -> SharedSpeechIPCDraftContext {
         let boundedBefore = textBefore.map { value -> String in
@@ -83,33 +78,13 @@ public enum SharedSpeechIPCAppliedStage: String, Codable, Equatable, Sendable {
 
 public struct SharedSpeechIPCBeginRequest: Equatable, Sendable {
     public var id: String
-    public var sampleRate: Int
+    public var sampleRate = SharedSpeechIPCProtocol.expectedSampleRate
     public var locale: String?
     public var appBundleId: String?
-    public var hints: [String]
+    public var hints: [String] = []
     public var draftContext: SharedSpeechIPCDraftContext?
-    public var runPipeline: Bool
-    public var captureHistory: Bool
-
-    public init(
-        id: String,
-        sampleRate: Int = SharedSpeechIPCProtocol.expectedSampleRate,
-        locale: String? = nil,
-        appBundleId: String? = nil,
-        hints: [String] = [],
-        draftContext: SharedSpeechIPCDraftContext? = nil,
-        runPipeline: Bool = true,
-        captureHistory: Bool = true
-    ) {
-        self.id = id
-        self.sampleRate = sampleRate
-        self.locale = locale
-        self.appBundleId = appBundleId
-        self.hints = hints
-        self.draftContext = draftContext
-        self.runPipeline = runPipeline
-        self.captureHistory = captureHistory
-    }
+    public var runPipeline = true
+    public var captureHistory = true
 }
 
 public enum SharedSpeechIPCClientMessage: Equatable, Sendable {

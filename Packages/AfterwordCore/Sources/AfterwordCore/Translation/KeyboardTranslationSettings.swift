@@ -81,39 +81,19 @@ public struct TranslationGlossaryEntry: Codable, Equatable, Hashable, Sendable, 
 /// default, so an older preferences file (no `translation` at all) reads as "off".
 public struct KeyboardTranslationSettings: Codable, Equatable, Sendable {
     /// Shows the 中 key. Off by default, so nobody's keyboard changes until they turn it on.
-    public var enabled: Bool
-    public var script: ChineseScript
-    public var tone: TranslationTone
+    public var enabled = false
+    public var script: ChineseScript = .simplified
+    public var tone: TranslationTone = .casual
     /// One of `CloudTextModel.forTranslation`.
-    public var model: CloudTextModel
+    public var model: CloudTextModel = .sonnet55
     /// With no key, no connection, or a failed cloud reply, Apple Foundation Models translates on
     /// the iPhone instead (DEC-19), and the strip says "On-device".
-    public var onDeviceFallback: Bool
-    public var glossary: [TranslationGlossaryEntry]
+    public var onDeviceFallback = true
+    public var glossary: [TranslationGlossaryEntry] = []
     /// Shows the translation's Pinyin in the strip after it goes in.
-    public var showPinyin: Bool
+    public var showPinyin = false
     /// Translates the Chinese back to English in a second call and shows it in the strip.
-    public var showReadBack: Bool
-
-    public init(
-        enabled: Bool = false,
-        script: ChineseScript = .simplified,
-        tone: TranslationTone = .casual,
-        model: CloudTextModel = .sonnet55,
-        onDeviceFallback: Bool = true,
-        glossary: [TranslationGlossaryEntry] = [],
-        showPinyin: Bool = false,
-        showReadBack: Bool = false
-    ) {
-        self.enabled = enabled
-        self.script = script
-        self.tone = tone
-        self.model = model
-        self.onDeviceFallback = onDeviceFallback
-        self.glossary = glossary
-        self.showPinyin = showPinyin
-        self.showReadBack = showReadBack
-    }
+    public var showReadBack = false
 
     public static let `default` = KeyboardTranslationSettings()
 
@@ -128,27 +108,21 @@ public struct KeyboardTranslationSettings: Codable, Equatable, Sendable {
         }
         return result
     }
+}
 
-    private enum CodingKeys: String, CodingKey {
-        case enabled, script, tone, model, onDeviceFallback, glossary, showPinyin, showReadBack
-    }
-
+extension KeyboardTranslationSettings {
     public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let defaults = KeyboardTranslationSettings()
-        func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
-            (try? container.decodeIfPresent(T.self, forKey: key)) ?? fallback
-        }
-        func raw<T: RawRepresentable>(_ key: CodingKeys, _ fallback: T) -> T where T.RawValue == String {
-            ((try? container.decodeIfPresent(String.self, forKey: key)) ?? nil).flatMap(T.init(rawValue:)) ?? fallback
-        }
-        enabled = value(.enabled, defaults.enabled)
-        script = raw(.script, defaults.script)
-        tone = raw(.tone, defaults.tone)
-        model = CloudTextModel(saved: value(.model, nil), among: CloudTextModel.forTranslation) ?? defaults.model
-        onDeviceFallback = value(.onDeviceFallback, defaults.onDeviceFallback)
-        glossary = value(.glossary, defaults.glossary)
-        showPinyin = value(.showPinyin, defaults.showPinyin)
-        showReadBack = value(.showReadBack, defaults.showReadBack)
+        self.init()
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        saved.read(.enabled, into: &enabled)
+        saved.read(.script, into: &script)
+        saved.read(.tone, into: &tone)
+        var savedModel: String?
+        saved.read(.model, into: &savedModel)
+        model = CloudTextModel(saved: savedModel, among: CloudTextModel.forTranslation) ?? model
+        saved.read(.onDeviceFallback, into: &onDeviceFallback)
+        saved.read(.glossary, into: &glossary)
+        saved.read(.showPinyin, into: &showPinyin)
+        saved.read(.showReadBack, into: &showReadBack)
     }
 }

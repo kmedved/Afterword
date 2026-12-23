@@ -218,13 +218,6 @@ public enum TrainingCandidates {
         var seen = 0
         var sources: Set<TrainingSourceRef> = []
 
-        init(kind: TrainingCandidate.Kind, from: String?, to: String?, source: String? = nil) {
-            self.kind = kind
-            self.from = from
-            self.to = to
-            self.source = source
-        }
-
         var key: String { [kind.rawValue, from ?? "", to ?? "", source ?? ""].joined(separator: "\u{1F}") }
     }
 

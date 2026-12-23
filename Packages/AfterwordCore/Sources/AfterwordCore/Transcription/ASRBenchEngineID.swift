@@ -17,11 +17,6 @@ public struct ASRBenchEngineID: Sendable, Equatable, Hashable {
     /// The catalog preset ID; nil for Apple Speech.
     public let variant: String?
 
-    public init(family: Family, variant: String?) {
-        self.family = family
-        self.variant = variant
-    }
-
     /// `family:preset`, or `apple-speech`. `resolve(canonical)` returns this value again.
     public var canonical: String {
         variant.map { "\(family.rawValue):\($0)" } ?? family.rawValue

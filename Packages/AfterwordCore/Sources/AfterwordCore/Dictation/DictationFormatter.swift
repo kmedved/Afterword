@@ -20,60 +20,20 @@ public enum DictationFormatter {
         /// BCP 47 language of the transcript; nil is English.
         public var language: String?
         /// "new line", "bullet", "first … second …" become lines.
-        public var formatsLists: Bool
+        public var formatsLists = true
         /// "comma", "question mark", "open quote" become marks.
-        public var spokenPunctuation: Bool
+        public var spokenPunctuation = true
         /// "twenty five" becomes "25" (English).
-        public var numbersAsDigits: Bool
+        public var numbersAsDigits = true
         /// Off, no line ends with a full stop (questions and exclamations keep theirs).
-        public var endsWithPeriod: Bool
+        public var endsWithPeriod = true
         /// Spoken code symbols and casing commands ("dash dash verbose" -> "--verbose",
         /// "main dot swift" -> "main.swift", "docs slash decisions dot md" -> "docs/decisions.md",
         /// "camel case foo bar" -> "fooBar"). On for prompt and terminal profiles.
-        public var codeSymbols: Bool
+        public var codeSymbols = false
         /// When true, all-lowercase personal dictionary terms ("kubectl", "swift") keep their
         /// lowercase spelling even at sentence starts.
-        public var preserveLowercaseTerms: Bool
-
-        public init(
-            language: String? = nil,
-            formatsLists: Bool = true,
-            spokenPunctuation: Bool = true,
-            numbersAsDigits: Bool = true,
-            endsWithPeriod: Bool = true,
-            codeSymbols: Bool = false,
-            preserveLowercaseTerms: Bool = false
-        ) {
-            self.language = language
-            self.formatsLists = formatsLists
-            self.spokenPunctuation = spokenPunctuation
-            self.numbersAsDigits = numbersAsDigits
-            self.endsWithPeriod = endsWithPeriod
-            self.codeSymbols = codeSymbols
-            self.preserveLowercaseTerms = preserveLowercaseTerms
-        }
-
-        private enum CodingKeys: String, CodingKey {
-            case language
-            case formatsLists
-            case spokenPunctuation
-            case numbersAsDigits
-            case endsWithPeriod
-            case codeSymbols
-            case preserveLowercaseTerms
-        }
-
-        /// Tolerant: older JSON without `codeSymbols` / `preserveLowercaseTerms` decodes cleanly.
-        public init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            language = (try? container.decodeIfPresent(String.self, forKey: .language)) ?? nil
-            formatsLists = ((try? container.decodeIfPresent(Bool.self, forKey: .formatsLists)) ?? nil) ?? true
-            spokenPunctuation = ((try? container.decodeIfPresent(Bool.self, forKey: .spokenPunctuation)) ?? nil) ?? true
-            numbersAsDigits = ((try? container.decodeIfPresent(Bool.self, forKey: .numbersAsDigits)) ?? nil) ?? true
-            endsWithPeriod = ((try? container.decodeIfPresent(Bool.self, forKey: .endsWithPeriod)) ?? nil) ?? true
-            codeSymbols = ((try? container.decodeIfPresent(Bool.self, forKey: .codeSymbols)) ?? nil) ?? false
-            preserveLowercaseTerms = ((try? container.decodeIfPresent(Bool.self, forKey: .preserveLowercaseTerms)) ?? nil) ?? false
-        }
+        public var preserveLowercaseTerms = false
 
         public static let standard = Options()
     }
@@ -202,5 +162,19 @@ public enum DictationFormatter {
     /// Whether text before the cursor leaves the next words at a sentence start.
     public static func startsSentence(after before: String?) -> Bool {
         DictationTextRules.startsSentence(after: before)
+    }
+}
+
+extension DictationFormatter.Options {
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        saved.read(.language, into: &language)
+        saved.read(.formatsLists, into: &formatsLists)
+        saved.read(.spokenPunctuation, into: &spokenPunctuation)
+        saved.read(.numbersAsDigits, into: &numbersAsDigits)
+        saved.read(.endsWithPeriod, into: &endsWithPeriod)
+        saved.read(.codeSymbols, into: &codeSymbols)
+        saved.read(.preserveLowercaseTerms, into: &preserveLowercaseTerms)
     }
 }

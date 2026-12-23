@@ -81,6 +81,12 @@ extension Bool: EmptyByDefault {}
 extension Int: EmptyByDefault {}
 
 extension KeyedDecodingContainer {
+    /// Reads a saved setting into `value`, which keeps what it has (its default) when the key is missing or holds
+    /// something this build can't read. So neither an older file nor a newer one loses the other settings.
+    func read<Value: Decodable>(_ key: Key, into value: inout Value) {
+        if let saved = try? decodeIfPresent(Value.self, forKey: key) { value = saved }
+    }
+
     public func decode<Value>(_: OrEmpty<Value>.Type, forKey key: Key) throws -> OrEmpty<Value> {
         try decodeIfPresent(OrEmpty<Value>.self, forKey: key) ?? OrEmpty()
     }
