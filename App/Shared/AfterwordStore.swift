@@ -616,12 +616,15 @@ final class AfterwordStore {
         await transcription?.startup()
         let syncedLive = await sync()
         lastLaunchSyncAt = Date()
+        if syncedLive {
+            #if os(macOS)
+            // Only auto-purge 30-day expired Trash AFTER a fresh CloudKit fetch AND only on the designated hub Mac.
+            await purgeExpiredTrashIfNeeded()
+            #endif
+        }
         #if os(macOS)
-        // Only auto-purge 30-day expired Trash AFTER a fresh CloudKit fetch AND only on the designated hub Mac.
-        if syncedLive { await purgeExpiredTrashIfNeeded() }
         await ensureMacDefaultModels()
         #elseif os(iOS)
-        _ = syncedLive
         await ingestSharedInboxIfNeeded()
         await enforcePhoneAudioCacheLimit()
         await refreshLibrary()
@@ -659,13 +662,10 @@ final class AfterwordStore {
         #endif
         let syncedRecently = lastLaunchSyncAt.map { Date().timeIntervalSince($0) < 15 } ?? false
         if !syncedRecently {
-            let syncedLive = await sync()
             #if os(macOS)
-            if syncedLive {
-                await purgeExpiredTrashIfDue(requireFreshSync: false)
-            }
+            if await sync() { await purgeExpiredTrashIfDue(requireFreshSync: false) }
             #else
-            _ = syncedLive
+            await sync()
             await enforcePhoneAudioCacheLimit()
             await refreshLibrary()
             #endif
