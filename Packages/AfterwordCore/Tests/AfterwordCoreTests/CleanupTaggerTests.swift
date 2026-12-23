@@ -191,7 +191,7 @@ final class CleanupTaggerTests: XCTestCase {
     // MARK: - 3. Schema-3 Config, Head Validation & Span-CRF Posterior Gating
 
     func testSchema3ConfigAndSpanCRFGating() throws {
-        let config = try Self.testConfig()
+        XCTAssertNoThrow(try Self.testConfig())
         XCTAssertEqual(CleanupTagger.Policy.punctuated.asr, .qwen3)
         XCTAssertEqual(CleanupTagger.Policy.parakeet.asr, .parakeet)
         XCTAssertEqual(CleanupTagger.Policy.apple.asr, .apple)
