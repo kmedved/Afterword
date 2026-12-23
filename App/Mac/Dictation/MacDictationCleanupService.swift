@@ -182,6 +182,21 @@ struct CloudCleanupStage: DictationCleanupStage, Sendable {
         self.log = log
     }
 
+    /// Opens the provider's connection while the user is still speaking, so the text doesn't wait for
+    /// a TLS handshake (about 150 ms). It sends nothing of the dictation, and no key; `client` uses
+    /// the same session.
+    static func openConnection(for model: DictationCloudModel) {
+        let endpoint = switch model.provider {
+        case .google: GeminiCleanupClient.endpointURL(for: model)
+        case .anthropic: AnthropicCleanupClient.endpointURL
+        case .openai: OpenAICleanupClient.endpointURL
+        }
+        guard let root = URL(string: "/", relativeTo: endpoint) else { return }
+        var request = URLRequest(url: root, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+        request.httpMethod = "HEAD"
+        URLSession.shared.dataTask(with: request).resume()
+    }
+
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         guard !request.isSecureTarget else {
             throw AnthropicCleanupError.secureTarget

@@ -383,7 +383,11 @@ final class MacTextInserter {
 
         // Back-to-back dictations inside the restore window: the pasteboard still holds our
         // previous item, so keep the user's original snapshot instead of snapshotting ourselves.
-        var snapshot = pendingRestore.flatMap { pasteboard.changeCount == $0.changeCount ? $0.snapshot : nil }
+        // A remote viewer's echo of it is still ours.
+        var snapshot = pendingRestore.flatMap { pending in
+            PasteboardMarker.holdsOurPaste(pasteboard, changeCount: pending.changeCount, remoteEchoText: pending.remoteEchoText)
+                ? pending.snapshot : nil
+        }
         if restoreClipboard, snapshot == nil {
             // Nothing is touched before this read succeeds: a clipboard that can't be read is
             // never cleared (restoring an empty snapshot would erase it for good).

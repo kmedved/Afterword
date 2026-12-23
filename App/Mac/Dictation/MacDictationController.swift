@@ -97,8 +97,8 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var isDownloadingVocabularyBoost = false
     @Published private(set) var vocabularyBoostDownloadProgress: Double = 0
     @Published private(set) var vocabularyBoostError: String?
-    /// True when the active cleanup tier will send text to BYOK Cloud AI (always surfaced in HUD).
-    @Published private(set) var isCloudCleanupActive = false
+    /// Whether the dictation being cleaned up now goes to BYOK Cloud AI; nil between dictations.
+    @Published private var cleansUpInCloud: Bool?
     /// True when Select-to-Rewrite Edit Mode is rewriting a non-empty selection.
     @Published private(set) var isEditModeActive = false
     @Published private(set) var configuredCloudProviders: Set<DictationCloudProvider> = []
@@ -162,6 +162,7 @@ final class MacDictationController: ObservableObject {
     private var isStarted = false
     private var lockDescriptor: Int32 = -1
     private var didPromptForAccessibility = false
+    private var didLogHubSocketFailure = false
     private var pollTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
     private var warmTask: Task<Void, Never>?
@@ -172,9 +173,6 @@ final class MacDictationController: ObservableObject {
     private var capturing: Dictation?
     /// Bumped for every dictation; stale async work checks it before touching shared state.
     private var generation: UInt64 = 0
-    /// Microphone operations run strictly in order (begin → finish/cancel → begin …), so a rapid
-    /// press/cancel can never leave the microphone running.
-    private var audioChain: Task<Void, Never>?
     /// Dictations still transcribing or inserting.
     private var finishingCount = 0
     /// Insertions commit in release order: each finishing dictation waits for the previous one.
@@ -247,28 +245,16 @@ final class MacDictationController: ObservableObject {
         // Keys load on the Keychain's own queue (CBT-92); a prompt there never holds up launch.
         self.configuredCloudProviders = MacKeychainKeyCache.shared.configuredProviders
         self.foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
-        self.isCloudCleanupActive = Self.cloudCleanupCanRun(
-            preferences: preferences,
-            configuredProviders: configuredCloudProviders
-        )
         // Opt-in diagnostics past their 7 days are deleted at launch, whether or not they're still on.
         diagnostics.enforceExpiry()
         self.diagnosticSummary = diagnostics.summary()
         mirrorSharedSpeechVocabulary()
-        MacKeychainKeyCache.shared.setOnChange { [weak self] providers, allRead in
-            self?.applyCloudKeys(providers, allRead: allRead)
+        // The Keychain queue finished a read, save, delete or sync change (CBT-92). The cloud model is
+        // never moved to another provider here: without its key, cleanup stays local (Option B).
+        MacKeychainKeyCache.shared.setOnChange { [weak self] providers in
+            self?.configuredCloudProviders = providers
         }
         MacKeychainKeyCache.shared.refresh()
-    }
-
-    /// The Keychain queue finished a read, save, delete or sync change (CBT-92). The cloud model is
-    /// never moved to another provider here: without its key, cleanup stays local (Option B).
-    private func applyCloudKeys(_ providers: Set<DictationCloudProvider>, allRead _: Bool) {
-        configuredCloudProviders = providers
-        isCloudCleanupActive = Self.cloudCleanupCanRun(
-            preferences: preferences,
-            configuredProviders: configuredCloudProviders
-        )
     }
 
     private func mirrorSharedSpeechVocabulary() {
@@ -309,15 +295,12 @@ final class MacDictationController: ObservableObject {
         diagnosticSummary = diagnostics.summary()
     }
 
-    static func cloudCleanupCanRun(
-        preferences: MacDictationPreferences,
-        configuredProviders: Set<DictationCloudProvider>
-    ) -> Bool {
+    /// True when the active cleanup tier will send text to BYOK Cloud AI (always surfaced in HUD).
+    var isCloudCleanupActive: Bool {
+        if let cleansUpInCloud { return cleansUpInCloud }
         let tier = preferences.effectiveCleanupTier
-        if tier.usesCloud { return true }
-        return tier == .automatic
-            && preferences.cloudCleanup.useCloudInAutomatic
-            && configuredProviders.contains(preferences.cloudCleanup.model.provider)
+        return tier.usesCloud
+            || (tier == .automatic && preferences.cloudCleanup.useCloudInAutomatic && hasSelectedCloudAPIKey)
     }
 
     /// True when the user selected a cloud-capable cleanup tier (`Cloud AI` or `Automatic` with
@@ -419,7 +402,7 @@ final class MacDictationController: ObservableObject {
             MainActor.assumeIsolated { self?.handleWake() }
         })
         observers.append(center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshPermissions() }
+            MainActor.assumeIsolated { self?.poll() }
         })
         // A quit inside the clipboard-restore delay must still give the user's clipboard back.
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
@@ -428,7 +411,7 @@ final class MacDictationController: ObservableObject {
                 self?.stopSharedSpeechIPC()
             }
         })
-        startSharedSpeechIPCIfAllowed()
+        startSharedSpeechIPC()
         applyEnabledState()
         MacCleanupTaggerService.shared.sync(with: preferences)
         // Even when push-to-talk is disabled on this Mac (e.g. an always-on transcription hub),
@@ -443,8 +426,14 @@ final class MacDictationController: ObservableObject {
 
     /// Starts the private shared-speech Unix-domain socket (`engine.sock`) unconditionally on launch
     /// (including silent `open -g -j` launches and Macs where global hotkey is off or Accessibility
-    /// isn't granted), skipped only for headless CLI verifier/snapshot/nightly runs.
-    private func startSharedSpeechIPCIfAllowed() {
+    /// isn't granted), skipped only for headless CLI verifier/snapshot/nightly runs. Another copy of
+    /// Afterword can hold it, so the poll tries again until it is ours.
+    private func startSharedSpeechIPC() {
+        #if AFTERWORD_OWNER_BUILD
+        guard isStarted, sharedSpeechBridge?.isRunning != true || hubTranscribeServer == nil else { return }
+        #else
+        guard isStarted, sharedSpeechBridge?.isRunning != true else { return }
+        #endif
         let args = ProcessInfo.processInfo.arguments
         let isHeadlessToolRun = args.contains { arg in
             if arg.hasPrefix("--verify-") || arg == "--snapshot-dir" || arg == "--seed-demo" {
@@ -487,7 +476,10 @@ final class MacDictationController: ObservableObject {
                 try server.start()
                 hubTranscribeServer = server
             } catch {
-                log.warning("Could not start hub transcribe socket: \(error.localizedDescription)")
+                if !didLogHubSocketFailure {
+                    log.warning("Could not start hub transcribe socket: \(error.localizedDescription)")
+                }
+                didLogHubSocketFailure = true
             }
         }
         #endif
@@ -512,8 +504,8 @@ final class MacDictationController: ObservableObject {
             self.log.warning("Dictation hotkey stopped: \(reason)")
             self.isHotkeyActive = false
             // The release may never arrive now: keep what was said rather than recording on.
-            self.endCaptureForLostHotkey(reason: "hotkey stopped")
-            self.refreshPermissions()
+            self.finishEarly("hotkey stopped")
+            self.poll()
         }
         audio.onLevel = { [weak self] level in
             guard let self else { return }
@@ -524,10 +516,10 @@ final class MacDictationController: ObservableObject {
             }
         }
         audio.onInterruption = { [weak self] reason in
-            self?.handleAudioInterruption(reason)
+            self?.finishEarly(reason)
         }
         audio.onLimitReached = { [weak self] in
-            self?.handleLimitReached()
+            self?.finishEarly("maximum length")
         }
         audio.onDeviceChange = { [weak self] name, isBluetooth in
             guard let self else { return }
@@ -579,10 +571,10 @@ final class MacDictationController: ObservableObject {
         if hud == nil {
             hud = MacDictationHUD(controller: self)
         }
+        startPolling()
         guard acquireOwnership() else {
             stopHotkey()
             setPhase(.unavailable(ownershipProblem ?? "Dictation is owned by another Afterword"))
-            startPolling()
             return
         }
         reloadPersistedState()
@@ -597,9 +589,10 @@ final class MacDictationController: ObservableObject {
         startHotkeyIfPossible()
         warmEngine()
         rescanPinnedProjects()
-        // Loads the spelling dictionary off the main thread so the first dictation doesn't pay it.
+        // What the first dictation would otherwise wait for: the spelling dictionary, and the
+        // keyboard layout its paste needs (about 34 ms once).
         Task.detached(priority: .utility) { _ = MacEnglishWordChecker.shared.isWord("the") }
-        startPolling()
+        Task { @MainActor in _ = MacTextInserter.keyCodeForV() }
     }
 
     private func disable() {
@@ -610,8 +603,7 @@ final class MacDictationController: ObservableObject {
         pasteLastShortcut?.unregister()
         pasteLastShortcut = nil
         isPasteLastShortcutRegistered = false
-        pollTask?.cancel()
-        pollTask = nil
+        startPolling()
         warmTask?.cancel()
         warmTask = nil
         audio.shutdown()
@@ -632,12 +624,13 @@ final class MacDictationController: ObservableObject {
         guard preferences.isEnabled else { return }
         log.info("Dictation: Mac woke; re-arming the hotkey and microphone")
         refreshPermissions()
-        if isHotkeyActive {
-            monitor.stop()
-            isHotkeyActive = false
-        }
-        startHotkeyIfPossible()
+        // Not while the key is held: a new tap would never see its release.
         if capturing == nil {
+            if isHotkeyActive {
+                monitor.stop()
+                isHotkeyActive = false
+            }
+            startHotkeyIfPossible()
             audio.prepare()
         }
         warmEngine()
@@ -704,15 +697,30 @@ final class MacDictationController: ObservableObject {
 
     // MARK: - Permissions and the hotkey
 
+    /// Everything Settings shows about permissions, the microphone, API keys and on-device models.
+    /// Too slow for the poll: the microphone's status alone asks another process (about 4 ms), and
+    /// each Keychain read could bring back a prompt the user just denied.
     func refreshPermissions() {
+        let microphone = MacDictationAudioCapture.authorizationStatus
+        if microphone != permissions.microphone { permissions.microphone = microphone }
         audio.refreshActiveDeviceInfo()
-        let state = PermissionState(
-            accessibility: MacDictationPermissions.isAccessibilityTrusted,
-            microphone: MacDictationAudioCapture.authorizationStatus,
-            secureInputActive: MacDictationPermissions.isSecureInputActive,
-            needsInputMonitoring: isHotkeyActive && !monitor.receivesKeyEvents
-                && !MacDictationPermissions.isInputMonitoringGranted
-        )
+        MacKeychainKeyCache.shared.refresh()
+        let models = FoundationModelsCleanupStage.availabilityDescription().label
+        if models != foundationModelsStatus { foundationModelsStatus = models }
+        poll()
+    }
+
+    /// What macOS has no notification for, every 2 s (under 0.1 ms, and nothing is published when
+    /// nothing changed): Accessibility and Secure Event Input, and whether another copy that held
+    /// the hotkey or the shared-speech socket has quit.
+    private func poll() {
+        startSharedSpeechIPC()
+        monitor.checkHealth()
+        var state = permissions
+        state.accessibility = MacDictationPermissions.isAccessibilityTrusted
+        state.secureInputActive = MacDictationPermissions.isSecureInputActive
+        state.needsInputMonitoring = isHotkeyActive && !monitor.receivesKeyEvents
+            && !MacDictationPermissions.isInputMonitoringGranted
         if state != permissions {
             if state.secureInputActive != permissions.secureInputActive {
                 log.info("Dictation: Secure Event Input \(state.secureInputActive ? "on (hotkey can't receive keys)" : "off")")
@@ -722,21 +730,23 @@ final class MacDictationController: ObservableObject {
             }
             permissions = state
         }
-        guard preferences.isEnabled, lockDescriptor >= 0 else { return }
+        guard preferences.isEnabled else { return }
+        guard lockDescriptor >= 0 else {
+            if acquireOwnership() {
+                log.info("Dictation hotkey ownership acquired")
+                enable()
+            }
+            return
+        }
         if state.accessibility {
             startHotkeyIfPossible()
         } else if isHotkeyActive {
             // Permission revoked while running: the release can't arrive any more.
-            endCaptureForLostHotkey(reason: "Accessibility revoked")
+            finishEarly("Accessibility revoked")
             stopHotkey()
         }
-        MacKeychainKeyCache.shared.refresh()
-        foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
-        isCloudCleanupActive = Self.cloudCleanupCanRun(
-            preferences: preferences,
-            configuredProviders: configuredCloudProviders
-        )
         updateIdlePhase()
+        pruneHistoryIfDue()
     }
 
     // MARK: - Phase 4 Cleanup, Keychain, & Custom Modes
@@ -744,14 +754,7 @@ final class MacDictationController: ObservableObject {
     /// Keychain writes run on the Keychain's own queue (CBT-92); Settings updates when they finish.
     func saveCloudAPIKey(_ key: String, for provider: DictationCloudProvider) {
         let sync = preferences.cloudCleanup.syncKeyInICloudKeychain
-        MacKeychainKeyCache.shared.save(key, for: provider, synchronizable: sync) { [weak self] _, providers in
-            guard let self else { return }
-            configuredCloudProviders = providers
-            isCloudCleanupActive = Self.cloudCleanupCanRun(
-                preferences: preferences,
-                configuredProviders: configuredCloudProviders
-            )
-        }
+        MacKeychainKeyCache.shared.save(key, for: provider, synchronizable: sync)
     }
 
     func clearCloudAPIKey(for provider: DictationCloudProvider) {
@@ -808,7 +811,8 @@ final class MacDictationController: ObservableObject {
     }
 
     func requestMicrophone() async {
-        switch MacDictationAudioCapture.authorizationStatus {
+        refreshPermissions()
+        switch permissions.microphone {
         case .notDetermined:
             _ = await MacDictationAudioCapture.requestAccess()
         case .denied, .restricted:
@@ -832,6 +836,8 @@ final class MacDictationController: ObservableObject {
         monitor.hotkey = preferences.hotkey
         if monitor.start() {
             isHotkeyActive = true
+            // A new tap knows nothing of a key already down.
+            if capturing == nil { machine = PushToTalkMachine(configuration: preferences.machineConfiguration) }
             log.info("Dictation hotkey active (\(preferences.hotkey.rawValue), \(preferences.activation.rawValue))")
             if !monitor.receivesKeyEvents, !MacDictationPermissions.isInputMonitoringGranted {
                 // Only modifier changes arrive: the hotkey works; Space/Escape/chords need this too.
@@ -871,24 +877,13 @@ final class MacDictationController: ObservableObject {
         }
     }
 
-    /// Polls what macOS has no notification for: Accessibility grants/revocations, Secure Event
-    /// Input, and (when another copy owns the hotkey) whether it has quit.
     private func startPolling() {
-        guard pollTask == nil else { return }
+        pollTask?.cancel()
+        // With push-to-talk off, only the shared-speech socket is left to look after.
+        let interval: Duration = preferences.isEnabled ? .seconds(2) : .seconds(30)
         pollTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                guard let self, !Task.isCancelled else { return }
-                guard self.preferences.isEnabled else { continue }
-                if self.lockDescriptor < 0 {
-                    if self.acquireOwnership() {
-                        self.log.info("Dictation hotkey ownership acquired")
-                        self.enable()
-                    }
-                    continue
-                }
-                self.refreshPermissions()
-                self.pruneHistoryIfDue()
+            while (try? await Task.sleep(for: interval)) != nil {
+                self?.poll()
             }
         }
     }
@@ -1261,11 +1256,28 @@ final class MacDictationController: ObservableObject {
 
     // MARK: - Capture
 
+    /// From the last look at the permission (launch, wake, Settings); asked again only when that
+    /// said no. Says why in the HUD, and prompts the first time.
+    private func mayUseMicrophone() -> Bool {
+        if permissions.microphone != .authorized {
+            permissions.microphone = MacDictationAudioCapture.authorizationStatus
+        }
+        switch permissions.microphone {
+        case .authorized:
+            return true
+        case .notDetermined:
+            fail("Allow microphone access, then try again")
+            Task { @MainActor [weak self] in await self?.requestMicrophone() }
+        default:
+            fail("Allow Afterword to use the microphone in System Settings → Privacy & Security")
+        }
+        return false
+    }
+
     private func startCapture(keyDownAt: TimeInterval) {
         guard preferences.isEnabled, lockDescriptor >= 0 else { return }
         guard let sessionToken = sharedSessionLock.acquireOrReplaceHotkey() else {
             _ = machine.handle(.reset)
-            isLatched = false
             log.info("Dictation hotkey skipped: shared-speech IPC session is active")
             fail("Dictation busy in another app")
             return
@@ -1274,55 +1286,36 @@ final class MacDictationController: ObservableObject {
             // Shouldn't happen (the machine starts one capture at a time); never leak a microphone.
             discard(previous)
         }
-        switch MacDictationAudioCapture.authorizationStatus {
-        case .authorized:
-            break
-        case .notDetermined:
+        guard mayUseMicrophone() else {
             sharedSessionLock.release(sessionToken)
             _ = machine.handle(.reset)
-            fail("Allow microphone access, then try again")
-            Task { @MainActor [weak self] in await self?.requestMicrophone() }
-            return
-        default:
-            sharedSessionLock.release(sessionToken)
-            _ = machine.handle(.reset)
-            fail("Allow Afterword to use the microphone in System Settings → Privacy & Security")
             return
         }
 
+        // 1. The microphone, before anything that takes time (this runs inside the key event): every
+        //    sample from now on is kept, buffered until the session attaches.
         generation &+= 1
-        var captureDiagSamples = diagnostics.isActive
+        var keepsSamples = diagnostics.isActive
         #if AFTERWORD_OWNER_BUILD
-        // Training Capture keeps the samples too (its privacy checks run at the end).
-        captureDiagSamples = captureDiagSamples || MacTrainingCapture.shared.isCapturing
-        let hubEndpoint: TrainingHubEndpoint?
-        if preferences.engine == .automatic,
-           resolvedEngineChoice.engine != .cohere2B,
-           let endpoint = MacTrainingCapture.shared.vault.localStore().hubEndpoint() {
-            hubEndpoint = endpoint
-            captureDiagSamples = true
-            HubTranscriptionClient.shared.warmUp(endpoint: endpoint)
-        } else {
-            hubEndpoint = nil
-        }
+        // Training Capture keeps the samples too (its privacy checks run at the end), and the hub
+        // race sends them.
+        let mayRaceHub = preferences.engine == .automatic && resolvedEngineChoice.engine != .cohere2B
+        keepsSamples = keepsSamples || mayRaceHub || MacTrainingCapture.shared.isCapturing
         #endif
+        let sink = DictationForwardingSink(keepsSamples: keepsSamples)
         let dictation = Dictation(
             generation: generation,
             epoch: ownershipEpoch,
             preferences: preferences,
-            captureDiagnosticSamples: captureDiagSamples,
-            sessionLockToken: sessionToken
+            sessionLockToken: sessionToken,
+            sink: sink,
+            // Also ends the previous dictation's tail, so these first words never go to it.
+            microphone: audio.start(sink: sink)
         )
-        #if AFTERWORD_OWNER_BUILD
-        dictation.hubEndpoint = hubEndpoint
-        #endif
         dictation.timings.keyDown = keyDownAt
+        // A cold start is timed from here to its first audio (automatic keep-warm, CBT-86).
+        coldStartBegan = isMicrophoneKeptWarm ? nil : .now
         capturing = dictation
-        if finishingCount > 0 {
-            // The previous dictation may still be recording its tail: end it now, so this
-            // dictation's first words never go to the previous one.
-            audio.endTailNow()
-        }
         phaseResetTask?.cancel()
         phaseResetTask = nil
         level = 0
@@ -1331,25 +1324,17 @@ final class MacDictationController: ObservableObject {
         listeningSince = Date()
         setPhase(.listening)
         signposter.emitEvent("Dictation start")
-
-        // 1. Microphone first: every sample from now on is kept (buffered until the session attaches).
-        let audio = audio
-        let sink = dictation.sink
-        let previousAudio = audioChain
-        // A cold start is timed from here to its first audio (automatic keep-warm, CBT-86).
-        coldStartBegan = isMicrophoneKeptWarm ? nil : .now
-        dictation.audioStarted = Task { @MainActor in
-            await previousAudio?.value
-            do {
-                // A Space held before the stream existed is honored from its first sample.
-                try await audio.begin(sink: sink, muted: dictation.isMuted)
-                if dictation.isMuted { audio.setMuted(true) }
-                return nil
-            } catch {
-                return error.localizedDescription
+        #if AFTERWORD_OWNER_BUILD
+        if mayRaceHub {
+            let vault = MacTrainingCapture.shared.vault
+            // Reads files other work can hold locked, so not on the main thread.
+            dictation.hubEndpoint = Task.detached(priority: .userInitiated) {
+                let endpoint = vault.localStore().hubEndpoint()
+                HubTranscriptionClient.shared.warmUp(endpoint: endpoint)
+                return endpoint
             }
         }
-        audioChain = Task { _ = await dictation.audioStarted?.value }
+        #endif
 
         // 2. The recognition session and the key-down target, concurrently.
         let transcriber = transcriber
@@ -1394,15 +1379,18 @@ final class MacDictationController: ObservableObject {
                     // A no-op once loaded; otherwise it loads while the user speaks.
                     MacCleanupTaggerService.sharedTagger.prepare()
                 }
-                if !target.isSecure,
-                   resolvedProfile.style != .verbatim,
-                   keyDownTier == .foundationModels {
+                guard !target.isSecure, resolvedProfile.style != .verbatim else { return target }
+                if keyDownTier == .foundationModels {
                     FoundationModelsCleanupStage.prewarm(
                         style: resolvedProfile.style,
                         vocabulary: dictation.preferences.vocabulary,
                         customMode: dictation.preferences.activeCustomMode,
                         locale: dictation.preferences.locale
                     )
+                } else if keyDownTier.usesCloud, self.hasSelectedCloudAPIKey, !DictationPrivacyDenyList.isDenied(
+                    bundleID: target.appBundleID, extraDenied: dictation.preferences.deniedCloudBundleIDs
+                ) {
+                    CloudCleanupStage.openConnection(for: dictation.preferences.cloudCleanup.model)
                 }
             }
             return target
@@ -1410,18 +1398,14 @@ final class MacDictationController: ObservableObject {
 
         // 3. The maximum length counts wall time (muted time included), so a lost release or a
         //    long mute can never keep the microphone open indefinitely.
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(MacDictationPreferences.maxUtteranceSeconds))
-            guard let self, self.capturing === dictation else { return }
-            self.log.info("Dictation reached its maximum length; finishing")
-            _ = self.machine.handle(.reset)
-            self.isLatched = false
-            self.finishCapture(keyUpAt: ProcessInfo.processInfo.systemUptime)
+        dictation.lengthLimit = Task { @MainActor [weak self] in
+            guard (try? await Task.sleep(for: .seconds(MacDictationPreferences.maxUtteranceSeconds))) != nil else { return }
+            self?.finishEarly("maximum length")
         }
 
         // 4. Fail fast (in the HUD) when the microphone or the engine can't start.
         Task { @MainActor [weak self] in
-            if let problem = await dictation.audioStarted?.value {
+            if let problem = await dictation.microphone.problem.value {
                 self?.abort(dictation, message: problem)
                 return
             }
@@ -1474,6 +1458,7 @@ final class MacDictationController: ObservableObject {
     /// Stops the microphone and session for `dictation` and forgets it.
     private func discard(_ dictation: Dictation) {
         dictation.isDiscarded = true
+        dictation.lengthLimit?.cancel()
         dictation.sink.close()
         if let token = dictation.sessionLockToken {
             dictation.sessionLockToken = nil
@@ -1486,14 +1471,8 @@ final class MacDictationController: ObservableObject {
             listeningSince = nil
             partialText = nil
         }
-        let audio = audio
-        let sink = dictation.sink
-        let previousAudio = audioChain
-        audioChain = Task { @MainActor in
-            await previousAudio?.value
-            // Only this dictation's stream: a newer dictation's recording is never touched.
-            audio.cancel(ifSink: sink)
-        }
+        // Only this dictation's stream: a newer dictation's recording is never touched.
+        audio.cancel(ifSink: dictation.sink)
         Task { @MainActor in
             if case .success(let session) = await dictation.session?.value {
                 session.cancel()
@@ -1501,30 +1480,12 @@ final class MacDictationController: ObservableObject {
         }
     }
 
-    private func handleAudioInterruption(_ reason: String) {
-        guard capturing != nil else { return }
-        log.warning("Dictation microphone interrupted: \(reason)")
-        // Keep what was said: finish with the audio captured so far.
-        _ = machine.handle(.reset)
-        isLatched = false
-        finishCapture(keyUpAt: ProcessInfo.processInfo.systemUptime)
-    }
-
-    private func handleLimitReached() {
-        guard capturing != nil else { return }
-        log.info("Dictation reached its maximum length; finishing")
-        _ = machine.handle(.reset)
-        isLatched = false
-        finishCapture(keyUpAt: ProcessInfo.processInfo.systemUptime)
-    }
-
-    /// The event tap or Accessibility went away mid-dictation: the release can't arrive, so
-    /// finish with what was said instead of recording on.
-    private func endCaptureForLostHotkey(reason: String) {
+    /// Something other than the key ends the dictation (the microphone went away, the release can't
+    /// arrive any more, the maximum length): keep what was said.
+    private func finishEarly(_ reason: String) {
         guard capturing != nil else { return }
         log.warning("Dictation ended early: \(reason)")
         _ = machine.handle(.reset)
-        isLatched = false
         finishCapture(keyUpAt: ProcessInfo.processInfo.systemUptime)
     }
 
@@ -1533,7 +1494,7 @@ final class MacDictationController: ObservableObject {
     private func finishCapture(keyUpAt: TimeInterval) {
         guard let dictation = capturing else { return }
         capturing = nil
-        dictation.isFinishing = true
+        dictation.lengthLimit?.cancel()
         dictation.timings.keyUp = keyUpAt
         // The app in front at the release instant (no IPC): the AX read of the release target can
         // queue behind slower reads, so it must still agree with this.
@@ -1546,28 +1507,27 @@ final class MacDictationController: ObservableObject {
         finishingCount += 1
 
         let audio = audio
-        let previousAudio = audioChain
-        let captureDone = Task { @MainActor () -> MacDictationCaptureSummary? in
-            await previousAudio?.value
-            // The microphone never started: nothing to finish.
-            if await dictation.audioStarted?.value != nil { return nil }
-            let summary = await audio.finish(tailMs: dictation.preferences.effectiveTailPaddingMs)
+        let captureDone = Task { @MainActor in
+            let summary = await audio.finish(dictation.microphone, tailMs: dictation.preferences.effectiveTailPaddingMs)
             dictation.timings.captureEnd = ProcessInfo.processInfo.systemUptime
             return summary
         }
-        audioChain = Task { _ = await captureDone.value }
 
         // Recognition runs concurrently; insertions commit in release order.
         let previousCommit = commitChain
         let completion = Task { @MainActor [weak self] in
             await self?.complete(dictation, captureDone: captureDone, after: previousCommit)
         }
-        commitChain = Task { await completion.value }
+        // Also behind the earlier ones: one that ends without text doesn't wait for them itself.
+        commitChain = Task {
+            await previousCommit?.value
+            await completion.value
+        }
     }
 
     private func complete(
         _ dictation: Dictation,
-        captureDone: Task<MacDictationCaptureSummary?, Never>,
+        captureDone: Task<MacDictationCaptureSummary, Never>,
         after previousCommit: Task<Void, Never>?
     ) async {
         defer {
@@ -1588,7 +1548,7 @@ final class MacDictationController: ObservableObject {
         let sessionResult = await dictation.session?.value
         let summary = await captureDone.value
         dictation.sink.close()
-        let diagSamples = dictation.sink.takeDiagnosticSamples()
+        let diagSamples = dictation.sink.takeSamples()
         guard !dictation.isDiscarded else { return }
         guard case .success(let session) = sessionResult else {
             // `abort` already reported the engine error.
@@ -1603,20 +1563,20 @@ final class MacDictationController: ObservableObject {
         #if AFTERWORD_OWNER_BUILD
         var hubSummary: String?
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let allowHubRace = dictation.hubEndpoint != nil
-            && prefs.engine == .automatic
-            && !diagSamples.isEmpty
+        let hubEndpoint = await dictation.hubEndpoint?.value
+        let allowHubRace = !diagSamples.isEmpty
             && !keyDownTarget.isSecure
             && !MacDictationPermissions.isSecureInputActive
             && !DictationPrivacyDenyList.isDenied(bundleID: keyDownTarget.appBundleID, extraDenied: prefs.deniedCloudBundleIDs)
             && !DictationPrivacyDenyList.isDenied(bundleID: frontBundle, extraDenied: prefs.deniedCloudBundleIDs)
-        if allowHubRace, let endpoint = dictation.hubEndpoint {
+        if allowHubRace, let endpoint = hubEndpoint {
             let pcm = HubTranscriptionClient.encodePCM16kInt16(fromFloatSamples: diagSamples)
             let localeID = prefs.locale?.identifier
             let audioMs = Int((Double(diagSamples.count) / 16.0).rounded())
             do {
                 let raced = try await HubTranscriptionRacer.race(
-                    hubDeadline: HubTranscriptionClient.defaultMacDeadline,
+                    // A hub that didn't answer the press's ping isn't waited for.
+                    hubDeadline: HubTranscriptionClient.isAnswering(endpoint) ? HubTranscriptionClient.defaultMacDeadline : .zero,
                     hub: {
                         await HubTranscriptionClient.shared.transcribe(
                             pcm16kInt16: pcm,
@@ -1675,8 +1635,8 @@ final class MacDictationController: ObservableObject {
         let raw = transcription.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let releaseTarget = await releaseTargetRead
         guard !raw.isEmpty else {
-            log.info("Dictation produced no text (\(summary?.durationMs ?? 0) ms of audio)")
-            showResult(.failed("No speech detected"), for: dictation)
+            log.info("Dictation produced no text (\(summary.durationMs) ms of audio)")
+            showResult(.failed(summary.sentNoAudio ? "The microphone sent no audio" : "No speech detected"), for: dictation)
             return
         }
 
@@ -1715,7 +1675,7 @@ final class MacDictationController: ObservableObject {
         if cleanupResolution.usesCloud && !hasSelectedCloudAPIKey {
             log.warning("Cloud cleanup skipped: no \(prefs.cloudCleanup.model.provider.displayName) API key saved in Keychain")
         }
-        isCloudCleanupActive = cleanupResolution.usesCloud && hasSelectedCloudAPIKey
+        cleansUpInCloud = cleanupResolution.usesCloud && hasSelectedCloudAPIKey
         isEditModeActive = hasSelection && cleanupResolution.stage != nil
         let output = await DictationPipeline.process(
             DictationPipeline.Input(
@@ -1734,10 +1694,7 @@ final class MacDictationController: ObservableObject {
             cleanupDeadline: cleanupResolution.deadline
         )
         isEditModeActive = false
-        isCloudCleanupActive = Self.cloudCleanupCanRun(
-            preferences: prefs,
-            configuredProviders: configuredCloudProviders
-        )
+        cleansUpInCloud = nil
         dictation.timings.formatEnd = ProcessInfo.processInfo.systemUptime
         activeStyle = output.style
 
@@ -2631,30 +2588,32 @@ private final class Dictation {
     var releaseProcessID: pid_t?
     var sessionLockToken: SharedSpeechSessionLock.Token?
     let sink: DictationForwardingSink
+    let microphone: MacDictationAudioCapture.Start
     var timings = DictationStageTimings()
     var isMuted = false
-    var isFinishing = false
     var isDiscarded = false
-    /// nil on success, else why the microphone couldn't start.
-    var audioStarted: Task<String?, Never>?
+    /// Ends the dictation at the maximum length; cancelled when it ends before that.
+    var lengthLimit: Task<Void, Never>?
     var session: Task<Result<any MacDictationRecognitionSession, SessionFailure>, Never>?
     var keyDownTarget: Task<MacDictationTarget, Never>?
     #if AFTERWORD_OWNER_BUILD
-    var hubEndpoint: TrainingHubEndpoint?
+    var hubEndpoint: Task<TrainingHubEndpoint?, Never>?
     #endif
 
     init(
         generation: UInt64,
         epoch: UInt64,
         preferences: MacDictationPreferences,
-        captureDiagnosticSamples: Bool = false,
-        sessionLockToken: SharedSpeechSessionLock.Token? = nil
+        sessionLockToken: SharedSpeechSessionLock.Token,
+        sink: DictationForwardingSink,
+        microphone: MacDictationAudioCapture.Start
     ) {
         self.generation = generation
         self.epoch = epoch
         self.preferences = preferences
         self.sessionLockToken = sessionLockToken
-        self.sink = DictationForwardingSink(captureDiagnosticSamples: captureDiagnosticSamples)
+        self.sink = sink
+        self.microphone = microphone
     }
 }
 
@@ -2663,16 +2622,16 @@ private final class Dictation {
 final class DictationForwardingSink: MacDictationSampleSink, @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock()
     private var pending: [Float] = []
-    private var diagnosticSamples: [Float] = []
-    private let captureDiagnosticSamples: Bool
+    private var keptSamples: [Float] = []
+    private let keepsSamples: Bool
     private var target: (any MacDictationRecognitionSession)?
     private var isClosed = false
     /// The pre-attach buffer holds up to a whole dictation (the session normally attaches within
     /// milliseconds, but a cold model load must not silently drop audio).
     private let maxPendingSamples = Int(16_000 * MacDictationPreferences.maxUtteranceSeconds)
 
-    init(captureDiagnosticSamples: Bool = false) {
-        self.captureDiagnosticSamples = captureDiagnosticSamples
+    init(keepsSamples: Bool = false) {
+        self.keepsSamples = keepsSamples
     }
 
     func append(_ samples: [Float]) {
@@ -2681,8 +2640,8 @@ final class DictationForwardingSink: MacDictationSampleSink, @unchecked Sendable
             lock.unlock()
             return
         }
-        if captureDiagnosticSamples, diagnosticSamples.count + samples.count <= maxPendingSamples {
-            diagnosticSamples.append(contentsOf: samples)
+        if keepsSamples, keptSamples.count + samples.count <= maxPendingSamples {
+            keptSamples.append(contentsOf: samples)
         }
         if let target {
             lock.unlock()
@@ -2695,12 +2654,12 @@ final class DictationForwardingSink: MacDictationSampleSink, @unchecked Sendable
         lock.unlock()
     }
 
-    /// Returns and clears captured 16 kHz samples when opt-in diagnostics were enabled for this dictation.
-    func takeDiagnosticSamples() -> [Float] {
+    /// Returns and clears the whole dictation's 16 kHz samples, when it keeps them (`keepsSamples`).
+    func takeSamples() -> [Float] {
         lock.lock()
         defer { lock.unlock() }
-        let out = diagnosticSamples
-        diagnosticSamples = []
+        let out = keptSamples
+        keptSamples = []
         return out
     }
 

@@ -133,7 +133,6 @@ final class MacHotkeyMonitor {
         case true?, nil:
             receivesKeyEvents = true
         }
-        startHealthChecks()
         log.info("Hotkey: event tap started (\(hotkey.rawValue))")
         return true
     }
@@ -243,8 +242,7 @@ final class MacHotkeyMonitor {
                 hotkeyState = .down
                 _ = emit(.hotkeyDown, at: now)
             }
-            // Reconcile at the held-key pace from now on.
-            startHealthChecks()
+            checkHealthWhileHeld()
         case (.down, false), (.suppressed, false):
             releaseHotkey(at: now)
         case (.down, true), (.suppressed, true), (.up, false):
@@ -325,28 +323,19 @@ final class MacHotkeyMonitor {
         reconcileHotkeyWithCurrentFlags(afterEventLoss: true)
     }
 
-    /// Health checks every 2 s; every 250 ms while the hotkey is held (bounds how long a missed
-    /// release keeps the microphone open). Restarted on each press so the faster pace applies
-    /// at once.
-    private func startHealthChecks() {
+    /// Every 250 ms while the hotkey is held: how long a missed release can keep the microphone open.
+    private func checkHealthWhileHeld() {
         healthTask?.cancel()
         healthTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let interval = self?.healthCheckInterval else { return }
-                try? await Task.sleep(for: interval)
-                guard !Task.isCancelled, let self else { return }
+            while (try? await Task.sleep(for: .milliseconds(250))) != nil, let self, self.hotkeyState != .up {
                 self.checkHealth()
             }
         }
     }
 
-    private var healthCheckInterval: Duration {
-        hotkeyState == .up ? .seconds(2) : .milliseconds(250)
-    }
-
     /// Catches a revoked permission, a tap that went away without a disable event, and a held
-    /// hotkey whose release never arrived.
-    private func checkHealth() {
+    /// hotkey whose release never arrived. The controller's 2 s poll calls it too.
+    func checkHealth() {
         guard isRunning, let tap else { return }
         guard AXIsProcessTrusted() else {
             fail("Accessibility permission was turned off")

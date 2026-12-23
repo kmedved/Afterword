@@ -25,6 +25,7 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
     private let socketURL: URL
     private let log: AppLog
     private var server: SharedSpeechIPCServer?
+    private var didLogFailure = false
 
     init(
         controller: MacDictationController,
@@ -44,6 +45,7 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         server?.isRunning ?? false
     }
 
+    /// Safe to call again while another copy holds the socket (only the first failure is logged).
     func start() {
         guard server == nil else { return }
         let log = self.log
@@ -61,10 +63,9 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         do {
             try created.start()
             server = created
-        } catch SharedSpeechIPCServerError.alreadyOwnedByAnotherProcess {
-            log.info("Shared-speech IPC socket is owned by another Afterword instance; skipping bind")
         } catch {
-            log.warning("Could not start shared-speech IPC server: \(error.localizedDescription)")
+            if !didLogFailure { log.warning("Could not start shared-speech IPC server: \(error.localizedDescription)") }
+            didLogFailure = true
         }
     }
 

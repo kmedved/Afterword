@@ -884,10 +884,6 @@ final class MacAppleSpeechDictationSession: MacDictationRecognitionSession, @unc
     private let pipeline: Task<String, Error>
     private let state = OSAllocatedUnfairLock(uncheckedState: (closed: false, samples: 0))
 
-    private static func makeSourceFormat() -> AVAudioFormat? {
-        AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
-    }
-
     init(locale: Locale, contextualStrings: [String]) {
         let (partials, partialsContinuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
         self.partials = partials
@@ -913,7 +909,7 @@ final class MacAppleSpeechDictationSession: MacDictationRecognitionSession, @unc
     static func prewarm(locale: Locale) async {
         let transcriber = makeTranscriber(locale: locale)
         let analyzer = SpeechAnalyzer(modules: [transcriber], options: analyzerOptions)
-        let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber], considering: makeSourceFormat())
+        let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber], considering: MacDictationAudioFile.format)
         try? await analyzer.prepareToAnalyze(in: format)
     }
 
@@ -969,7 +965,6 @@ final class MacAppleSpeechDictationSession: MacDictationRecognitionSession, @unc
         chunks: AsyncStream<[Float]>,
         partials: AsyncStream<String>.Continuation
     ) async throws -> String {
-        guard let sourceFormat = makeSourceFormat() else { throw MacDictationTranscriber.TranscriberError.appleSpeechUnavailable }
         let transcriber = makeTranscriber(locale: locale)
         let analyzer = SpeechAnalyzer(modules: [transcriber], options: analyzerOptions)
         if !contextualStrings.isEmpty {
@@ -979,11 +974,11 @@ final class MacAppleSpeechDictationSession: MacDictationRecognitionSession, @unc
         }
         guard let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
             compatibleWith: [transcriber],
-            considering: sourceFormat
+            considering: MacDictationAudioFile.format
         ) else {
             throw MacDictationTranscriber.TranscriberError.appleSpeechUnavailable
         }
-        guard let converter = MacDictationStreamConverter(from: sourceFormat, to: targetFormat) else {
+        guard let converter = MacDictationStreamConverter(from: MacDictationAudioFile.format, to: targetFormat) else {
             throw MacDictationTranscriber.TranscriberError.failed("Apple Speech can't take this audio format")
         }
 
@@ -1006,7 +1001,7 @@ final class MacAppleSpeechDictationSession: MacDictationRecognitionSession, @unc
             try await analyzer.start(inputSequence: analyzerInput)
             for await chunk in chunks {
                 try Task.checkCancellation()
-                if let buffer = converter.convert(chunk) {
+                if let captured = AVAudioPCMBuffer(chunk), let buffer = converter.convert(captured) {
                     analyzerContinuation.yield(AnalyzerInput(buffer: buffer))
                 }
             }
@@ -1023,46 +1018,13 @@ final class MacAppleSpeechDictationSession: MacDictationRecognitionSession, @unc
     }
 }
 
-/// Streaming format conversion for the Apple Speech feed (keeps resampler state across chunks).
-private final class MacDictationStreamConverter {
-    private let converter: AVAudioConverter?
-    private let source: AVAudioFormat
-    private let target: AVAudioFormat
-
-    init?(from source: AVAudioFormat, to target: AVAudioFormat) {
-        self.source = source
-        self.target = target
-        if source == target {
-            converter = nil
-        } else {
-            guard let converter = AVAudioConverter(from: source, to: target) else { return nil }
-            self.converter = converter
-        }
-    }
-
-    func convert(_ samples: [Float]) -> AVAudioPCMBuffer? {
-        guard !samples.isEmpty,
-              let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(samples.count)),
-              let channel = input.floatChannelData?[0] else { return nil }
-        input.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: samples.count) }
-        guard let converter else { return input }
-        let ratio = target.sampleRate / max(1, source.sampleRate)
-        let capacity = AVAudioFrameCount((Double(samples.count) * ratio).rounded(.up)) + 64
-        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
-        var provided = false
-        var error: NSError?
-        let status = converter.convert(to: output, error: &error) { _, outStatus in
-            if provided {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            provided = true
-            outStatus.pointee = .haveData
-            return input
-        }
-        guard error == nil, status != .error, output.frameLength > 0 else { return nil }
-        return output
+private extension AVAudioPCMBuffer {
+    /// 16 kHz mono samples as a buffer.
+    convenience init?(_ samples: [Float]) {
+        self.init(pcmFormat: MacDictationAudioFile.format, frameCapacity: AVAudioFrameCount(samples.count))
+        guard let channel = floatChannelData?[0] else { return nil }
+        channel.update(from: samples, count: samples.count)
+        frameLength = AVAudioFrameCount(samples.count)
     }
 }
 
