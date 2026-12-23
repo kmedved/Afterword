@@ -253,7 +253,7 @@ struct iPhoneRootView: View {
         .task { TypingModelDownload.shared.startAutomaticallyIfNeeded() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             TypingModelDownload.shared.startAutomaticallyIfNeeded()
-            store.dictationSession?.recovery.dropExpired()
+            store.dictationSession?.recovery.resume()
         }
     }
 

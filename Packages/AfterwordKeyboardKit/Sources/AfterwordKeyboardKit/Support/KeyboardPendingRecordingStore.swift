@@ -53,15 +53,20 @@ public enum KeyboardPendingRecordingStore {
         if let bridge, !save(record, bridge: bridge) { log("unsaved", record) }
     }
 
-    /// Saves `record` and returns whether a later keyboard can find it: one saved earlier for the
-    /// same recording will do.
+    /// Saves `record` and returns whether a later keyboard can use what's on disk. When the save
+    /// fails, one saved earlier for the same recording will do if it's still to be tried, cleaned up
+    /// alike, and types itself into no field `record` wouldn't.
     private static func save(_ record: KeyboardPendingRecording, bridge: KeyboardBridge) -> Bool {
-        bridge.savePendingRecording(record) || bridge.pendingRecordings.contains { $0.id == record.id }
+        if bridge.savePendingRecording(record) { return true }
+        guard let saved = bridge.pendingRecordings.first(where: { $0.id == record.id }) else { return false }
+        let field = saved.insertDocument()
+        return saved.disposition() == .retry && saved.blocksCleanup == record.blocksCleanup
+            && (field == nil || field == record.insertDocument())
     }
 
     /// Its transcription ended without text to hold. Kept: the WAV and its record stay (marked as
-    /// reported) for another try. Otherwise (delivered, nothing heard, cancelled, or no record could
-    /// be saved to find the WAV by) they go. Returns whether it's kept.
+    /// reported) for another try. Otherwise (delivered, nothing heard, cancelled, or its record
+    /// couldn't be saved as it must be) they go. Returns whether it's kept.
     @discardableResult
     public static func end(
         _ record: KeyboardPendingRecording,
@@ -121,7 +126,7 @@ public enum KeyboardPendingRecordingStore {
         case holdFailed
         /// No text; kept for the next keyboard.
         case kept
-        /// The WAV went: there was no text, or no record could be saved to find it by.
+        /// The WAV went: there was no text, or its record couldn't be saved as it must be.
         case discarded
     }
 
@@ -157,7 +162,7 @@ public enum KeyboardPendingRecordingStore {
                         return .holdFailed
                     }
                 }
-                // Without a record nothing could find it again, and speech must not linger.
+                // Nothing could find it again, or the next sweep would drop it; speech must not linger.
                 discard(url)
                 return .discarded
             }
@@ -170,13 +175,15 @@ public enum KeyboardPendingRecordingStore {
 
     /// As a keyboard loads, before the capture-file sweep: every pending recording's WAV is kept
     /// from the sweep, or deleted with its record when it's expired, tried too often, or gone. A
-    /// WAV the warm session has yet to hand over isn't gone.
+    /// WAV the warm session has yet to hand over isn't gone. Returns whether the sweep may run: not
+    /// without the App Group (Full Access off), nor while the records can't be read, since nothing
+    /// then tells a pending recording's WAV from one left behind.
     public static func protectFromSweep(
         bridge: KeyboardBridge?,
         directory: URL = FileManager.default.temporaryDirectory
-    ) {
-        guard let bridge else { return }
-        for record in bridge.pendingRecordings where !inFlight.contains(record.id) {
+    ) -> Bool {
+        guard let bridge, let records = bridge.readPendingRecordings() else { return false }
+        for record in records where !inFlight.contains(record.id) {
             let url = fileURL(for: record, in: directory, bridge: bridge)
             let isGone = record.place == .keyboard && !FileManager.default.fileExists(atPath: url.path)
             if record.disposition() == .discard || isGone {
@@ -187,6 +194,7 @@ public enum KeyboardPendingRecordingStore {
                 KeyboardCaptureFiles.protect(url)
             }
         }
+        return true
     }
 
     /// What the strip says about the recordings kept to try again: the one being tried now, or the
@@ -318,41 +326,21 @@ public enum KeyboardPendingRecordingStore {
 
     // MARK: - From the warm session
 
-    /// Afterword's warm session couldn't transcribe `audio`: the keyboard gets it, as `record`
-    /// (in `.appGroup`, named like `audio`). The record is on disk before the WAV moves, so a
-    /// hand-over the app is ended in the middle of, or whose WAV can't move now, is finished at its
-    /// next launch (`finishHandOvers`): `audio` must stay where it is until then. Returns false when
-    /// the keyboard can't have it (no record on disk).
+    /// Gives the keyboard a dictation Afterword's warm session couldn't transcribe, as `record` (in
+    /// `.appGroup`, named like `audio`). The record goes first, so a hand-over the app is ended in
+    /// the middle of is finished at its next launch. Returns whether the keyboard has it: the
+    /// record, and all of the WAV. If not, `audio` is still where it was.
     public static func handOver(_ audio: URL, as record: KeyboardPendingRecording, bridge: KeyboardBridge?) -> Bool {
-        guard let bridge, save(record, bridge: bridge) else { return false }
-        return moveIn(audio, for: record, bridge: bridge) || FileManager.default.fileExists(atPath: audio.path)
+        guard let bridge, let size = byteCount(audio), save(record, bridge: bridge) else { return false }
+        // Speech: never in a backup, like the folder it comes from.
+        try? bridge.pendingAudioDirectory.createBackupExcludedDirectory()
+        let shared = fileURL(for: record, bridge: bridge)
+        try? FileManager.default.moveItem(at: audio, to: shared)
+        return byteCount(shared) == size
     }
 
-    /// As Afterword launches: the WAVs a warm session was ended before it could deliver or hand
-    /// over move from `temporary` to the keyboard, and one kept past its day goes (no keyboard may
-    /// load to drop it).
-    public static func finishHandOvers(from temporary: URL, bridge: KeyboardBridge) {
-        for record in bridge.pendingRecordings where record.place == .appGroup {
-            if record.isExpired() {
-                KeyboardCaptureFiles.discard(fileURL(for: record, bridge: bridge))
-                bridge.clearPendingRecording(id: record.id)
-                continue
-            }
-            let audio = temporary.appendingPathComponent(record.fileName)
-            if FileManager.default.fileExists(atPath: audio.path) {
-                _ = moveIn(audio, for: record, bridge: bridge)
-            }
-        }
-    }
-
-    private static func moveIn(_ audio: URL, for record: KeyboardPendingRecording, bridge: KeyboardBridge) -> Bool {
-        var folder = bridge.pendingAudioDirectory
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        // Speech: never in a backup, like the temporary folders it comes from.
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? folder.setResourceValues(values)
-        return (try? FileManager.default.moveItem(at: audio, to: fileURL(for: record, bridge: bridge))) != nil
+    private static func byteCount(_ url: URL) -> Int? {
+        try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int
     }
 }
 

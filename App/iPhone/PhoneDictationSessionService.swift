@@ -14,12 +14,12 @@ import UIKit
 /// `KeyboardBridge` with a Darwin notification; state goes back as `KeyboardSnapshot` heartbeats
 /// and the text as a `KeyboardResult`.
 ///
-/// Dictation audio is never a recording: it goes to a temporary WAV, never `Recordings/`, the
-/// `FileRecordingRepository`, or CloudKit, and is deleted as soon as it's transcribed. It is
-/// transcribed right away with Apple Speech (default), the installed Parakeet model, or Cohere
-/// Nano, never queued behind library jobs (Parakeet and Cohere Nano go through
-/// `TranscriptionCoordinator`'s admission, so they fail fast instead of loading beside a library
-/// model). One that can't be transcribed goes to the keyboard, which tries again with its own
+/// Dictation audio is never a recording: it goes to its own folder (`WarmDictationRecovery.folder`),
+/// never `Recordings/`, the `FileRecordingRepository`, or CloudKit, and is deleted once the keyboard
+/// can read its text. It is transcribed right away with Apple Speech (default), the installed
+/// Parakeet model, or Cohere Nano, never queued behind library jobs (Parakeet and Cohere Nano go
+/// through `TranscriptionCoordinator`'s admission, so they fail fast instead of loading beside a
+/// library model). One that can't be transcribed goes to the keyboard, which tries again with its own
 /// engine, or stays here for Afterword's notice (`WarmDictationRecovery`). A real recording always
 /// wins: starting one ends the warm session, and keyboard commands during one are refused.
 ///
@@ -62,7 +62,7 @@ final class PhoneDictationSessionService {
     /// transcribes with those, whatever Settings says by then.
     private var activeJob: (
         id: String, style: DictationStyle, document: UUID?, blocksCleanup: Bool, microphoneName: String?,
-        engine: WarmSessionEngine, parakeetVariant: String
+        engine: WarmSessionEngine, parakeetVariant: String, record: KeyboardPendingRecording
     )?
     private var recordingStartedAt: Date?
     /// Mic Calibration (CBT-75): the round's sentence for the dictation under way, the keyboard's
@@ -682,7 +682,13 @@ final class PhoneDictationSessionService {
         }
         let micName = AudioRouteDiagnostics.sanitize(input?.portName) ?? activeMicrophoneName
         activeMicrophoneName = micName
-        activeJob = (jobID, style, document, blocksCleanup, micName, preferences.warmEngine, preferences.parakeetVariant)
+        // Saved as it starts: one iOS ends Afterword in the middle of is found at the next launch.
+        let record = KeyboardPendingRecording(
+            id: jobID, fileName: url.lastPathComponent, place: .appGroup, document: document,
+            style: style, blocksCleanup: blocksCleanup, seconds: 0, attempts: 0, reported: true
+        )
+        recovery.begin(record)
+        activeJob = (jobID, style, document, blocksCleanup, micName, preferences.warmEngine, preferences.parakeetVariant, record)
         recordingStartedAt = Date()
         let fromTapMs = startCommandAt.map { Int((Date().timeIntervalSince($0) * 1_000).rounded()) }
         startCommandAt = nil
@@ -747,7 +753,7 @@ final class PhoneDictationSessionService {
         guard let captured, captured.duration >= WarmDictationPolicy.minimumDuration,
               !WarmDictationPolicy.isSilent(loudestPeak: captured.loudestPeak) else {
             calibrationResult?.save()
-            if let captured { try? FileManager.default.removeItem(at: captured.url) }
+            recovery.finish(job.record, as: .cancelled)
             activeJob = nil
             recordWarmTelemetry(
                 engine: job.engine,
@@ -762,15 +768,14 @@ final class PhoneDictationSessionService {
         }
         // Saved before anything else: if it can't be transcribed here, or the app is ended first,
         // it's tried again. Its WAV stays here until then.
-        let record = KeyboardPendingRecording(
-            id: job.id, fileName: captured.url.lastPathComponent, place: .appGroup, document: job.document,
-            style: job.style, blocksCleanup: job.blocksCleanup, seconds: captured.duration, attempts: 0, reported: true
-        )
+        var record = job.record
+        record.seconds = captured.duration
+        record.recordedAt = Date().timeIntervalSince1970
         let recovery = recovery
         recovery.begin(record)
         // Finish and deliver even when the app goes to the background mid-transcription.
         let backgroundTask = WarmDictationBackgroundTask()
-        transcription = Task { [weak self] in
+        transcription = Task { [weak self, record] in
             // Until it's delivered or kept, this only returns early because it was cancelled.
             var ending = WarmDictationRecovery.Ending.cancelled
             defer {
@@ -824,8 +829,8 @@ final class PhoneDictationSessionService {
             let stopToFieldMs = stoppedAt.duration(to: .now).milliseconds
             switch outcome {
             case .success:
-                ending = .delivered
                 guard let text = formatted, !text.isEmpty else {
+                    ending = .delivered
                     calibrationResult?.save()
                     self.recordWarmTelemetry(
                         engine: job.engine,
@@ -839,24 +844,37 @@ final class PhoneDictationSessionService {
                     self.fail("No speech heard", jobID: job.id)
                     break
                 }
-                #if AFTERWORD_OWNER_BUILD
-                // Training Capture: the clip waits (moved, not deleted) for the keyboard to say the
-                // text went into a field capture allows; never from a search or URL field.
                 var heard = calibrationResult
                 heard?.text = text
-                if !job.blocksCleanup, var record = training {
-                    record.totalMs = stopToFieldMs
-                    record.calibration = calibration?.session.trainingTag(heard)
-                    PhoneTrainingCapture.stageWarm(record, audio: captured.url, jobID: job.id)
+                let result = KeyboardResult(jobID: job.id, text: text, style: job.style, document: job.document)
+                ending = recovery.deliver(text, of: record) {
+                    let publish = { self.bridge?.publishResult(result) == true }
+                    #if AFTERWORD_OWNER_BUILD
+                    // Training Capture: the clip waits (moved, not deleted) for the keyboard to say the
+                    // text went into a field capture allows; never from a search or URL field.
+                    if !job.blocksCleanup, var record = training {
+                        record.totalMs = stopToFieldMs
+                        record.calibration = calibration?.session.trainingTag(heard)
+                        return PhoneTrainingCapture.stageWarm(record, audio: captured.url, jobID: job.id, once: publish)
+                    }
+                    #endif
+                    return publish()
                 }
-                #else
-                var heard = calibrationResult
-                heard?.text = text
-                #endif
-                self.bridge?.publishResult(
-                    KeyboardResult(jobID: job.id, text: text, style: job.style, document: job.document)
-                )
                 heard?.save()
+                guard ending == .delivered else {
+                    self.log.error("Keyboard dictation's text couldn't be given to the keyboard")
+                    self.recordWarmTelemetry(
+                        engine: job.engine,
+                        parakeetVariant: job.parakeetVariant,
+                        microphoneName: job.microphoneName,
+                        audioSeconds: captured.duration,
+                        stopToFieldMs: nil,
+                        result: ending == .notSaved ? .failed : .kept,
+                        captureIncomplete: captured.hadWriteErrors
+                    )
+                    self.fail("Couldn't reach the keyboard. Copy the text in Afterword", jobID: job.id)
+                    break
+                }
                 #if AFTERWORD_OWNER_BUILD
                 // By then the keyboard has kept (or dropped) the clip: what changed goes to the hub.
                 Task { @MainActor in
@@ -887,7 +905,7 @@ final class PhoneDictationSessionService {
                     report = "Couldn't transcribe yet. Kept to try again"
                 case .keptHere:
                     self.log.warning("Keyboard dictation kept in Afterword to try again (\(message))")
-                    report = "Couldn't transcribe. Try again in Afterword"
+                    report = "Couldn't transcribe. Open Afterword to try again"
                 default:  // Not saved.
                     self.log.error("Keyboard dictation couldn't be saved to try again (\(message))")
                     report = "Couldn't save it. Try again in Afterword now"
@@ -979,10 +997,8 @@ final class PhoneDictationSessionService {
     private func cancelActiveJob() {
         transcription?.cancel()
         transcription = nil
-        if let captured = writer.end() {
-            try? FileManager.default.removeItem(at: captured.url)
-        }
-        if let activeJob { bridge?.clearPendingRecording(id: activeJob.id) }
+        _ = writer.end()
+        if let activeJob { recovery.finish(activeJob.record, as: .cancelled) }
         activeJob = nil
         recordingStartedAt = nil
     }

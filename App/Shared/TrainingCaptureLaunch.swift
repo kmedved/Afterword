@@ -135,10 +135,16 @@ enum PhoneTrainingCapture {
         return true
     }
 
-    /// Holds a finished Warm Session clip (moved) for the keyboard's verdict; false leaves it the caller's.
-    @discardableResult
-    static func stageWarm(_ record: TrainingDictationRecord, audio: URL, jobID: String) -> Bool {
-        store?.stageWarmDictation(record, audio: audio, jobID: jobID) ?? false
+    /// Runs `publish`, which gives the keyboard the dictation's text, and if that worked holds its
+    /// clip (moved) for the keyboard's verdict. Returns what `publish` did.
+    static func stageWarm(_ record: TrainingDictationRecord, audio: URL, jobID: String, once publish: () -> Bool) -> Bool {
+        var published: Bool?
+        store?.stageWarmDictation(record, audio: audio, jobID: jobID) {
+            let worked = publish()
+            published = worked
+            return worked
+        }
+        return published ?? publish()
     }
 
     /// The app's and the keyboard's logs and the last dictation's timings (never text).

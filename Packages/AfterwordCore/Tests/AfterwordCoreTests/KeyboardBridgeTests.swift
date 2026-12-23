@@ -716,6 +716,56 @@ struct KeyboardPendingRecordingTests {
         #expect(bridge.pendingRecordings == [older, newer])
     }
 
+    @Test("A list that can't be read isn't an empty one: nothing is written over it, and it's back once it can be")
+    func unreadableList() throws {
+        #expect(bridge.readPendingRecordings() == [])
+        let earlier = KeyboardPendingRecording(id: "a", fileName: "a.wav", document: nil, style: .clean, seconds: 4, recordedAt: 100)
+        let later = KeyboardPendingRecording(id: "b", fileName: "b.wav", document: nil, style: .clean, seconds: 4, recordedAt: 200)
+        bridge.savePendingRecording(earlier)
+        let list = directory.appendingPathComponent("pending-recording.json")
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: list.path)
+        #expect(bridge.readPendingRecordings() == nil && bridge.pendingRecordings.isEmpty)
+        #expect(!bridge.savePendingRecording(later))
+        #expect(!bridge.clearPendingRecording(id: "a"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: list.path)
+        #expect(bridge.pendingRecordings == [earlier])
+        #expect(bridge.savePendingRecording(later))
+        #expect(bridge.pendingRecordings == [earlier, later])
+    }
+
+    @Test("What reads but doesn't decode counts as gone, never as unreadable: the other records stay, and new ones are saved")
+    func damagedList() throws {
+        let earlier = KeyboardPendingRecording(id: "a", fileName: "a.wav", document: nil, style: .clean, seconds: 4, recordedAt: 100)
+        let later = KeyboardPendingRecording(id: "b", fileName: "b.wav", document: nil, style: .clean, seconds: 4, recordedAt: 200)
+        bridge.savePendingRecording(earlier)
+        let list = directory.appendingPathComponent("pending-recording.json")
+        let written = try String(contentsOf: list, encoding: .utf8)
+        // Beside it, one in a style only a newer build knows.
+        try Data("[\(written.dropFirst().dropLast().replacingOccurrences(of: "clean", with: "newer")),\(written.dropFirst())".utf8).write(to: list)
+        #expect(bridge.readPendingRecordings() == [earlier])
+        #expect(bridge.savePendingRecording(later))
+        #expect(bridge.pendingRecordings == [earlier, later])
+
+        try Data("[{\"attempts\":1,".utf8).write(to: list)
+        #expect(bridge.readPendingRecordings() == [])
+        #expect(bridge.savePendingRecording(later))
+        #expect(bridge.pendingRecordings == [later])
+    }
+
+    @Test("A record or a result counts as saved only when what's on disk is what was given")
+    func savesReadBack() throws {
+        var recording = KeyboardPendingRecording(id: "a", fileName: "a.wav", document: UUID(), style: .clean, seconds: 4)
+        let result = KeyboardResult(jobID: "a", text: "Said.", style: .clean)
+        #expect(bridge.savePendingRecording(recording) && bridge.publishResult(result))
+        // The App Group takes no more writes.
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        recording.reported = true
+        #expect(!bridge.savePendingRecording(recording))
+        #expect(!bridge.publishResult(KeyboardResult(jobID: "b", text: "Said later.", style: .clean)))
+        #expect(bridge.pendingResult() == result)
+    }
+
     @Test("Retried until expired or tried too often; only a fresh, interrupted first attempt types itself in")
     func dispositionAndInsertion() {
         let field = UUID()
