@@ -225,11 +225,6 @@ public final class AfterwordKeyboardHost {
         keyboard.loadLexicon(lexicon)
     }
 
-    /// Supplies extracted lexicon entries (`userInput`, `documentText`) to autocorrect.
-    public func loadLexiconEntries(_ entries: [(userInput: String, documentText: String)]) {
-        keyboard.loadLexiconEntries(entries)
-    }
-
     // MARK: - Dictation
 
     /// The personal dictionary's terms, which a dictation going in mid-sentence never
@@ -251,6 +246,9 @@ public final class AfterwordKeyboardHost {
     public func insertDictation(_ formatted: String, style: DictationStyle? = nil) -> String {
         let trimmed = Self.insertableText(formatted, style: style)
         guard !trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        // The keys may be typing into the emoji search or the translation bar: it goes in the field.
+        if keyboard.routedTarget.isSearching { keyboard.closeEmojiPanel() }
+        keyboard.endTranslationCompose()
         #if !AFTERWORD_DISTRIBUTION
         // The dictation followed until now is read once more and then left alone, so nothing of
         // this one (kept or not) shows up in its outcome.
@@ -260,7 +258,6 @@ public final class AfterwordKeyboardHost {
         }
         outcomeTracker.freeze()
         #endif
-        keyboard.leaveKeyboardInput()
         let before = keyboard.engine.target.documentContextBeforeInput ?? ""
         let after = keyboard.engine.target.documentContextAfterInput ?? ""
         let isWord: (String) -> Bool

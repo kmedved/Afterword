@@ -321,7 +321,7 @@ struct KeyboardSimulatorFlowTests {
     @Test("Live Simulator typing, autocorrect, accents, numbers, emoji panel, and dictation states")
     func fullInteractiveFlows() throws {
         let (window, buffer, model, host) = makeMountedHost(style: .light)
-        host.loadLexiconEntries([(userInput: "omw", documentText: "On my way!")])
+        host.keyboard.loadLexiconEntries([(userInput: "omw", documentText: "On my way!")])
         layout(host, in: window)
         #expect(host.preferredHeight > 200)
         saveSnapshot("01-qwerty-light", view: host.view)

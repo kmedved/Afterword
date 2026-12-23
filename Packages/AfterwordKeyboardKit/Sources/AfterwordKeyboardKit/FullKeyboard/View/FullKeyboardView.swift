@@ -498,13 +498,6 @@ final class FullKeyboardView: UIView {
         }
     }
 
-    /// The keys type into the field again, not the emoji search or the compose bar: a dictation is
-    /// about to go in.
-    func leaveKeyboardInput() {
-        if routedTarget.isSearching { closeEmojiPanel() }
-        endTranslationCompose()
-    }
-
     /// Afterword inserted a dictation between `before` and `after`; offer to take it back until the
     /// next edit, or until it can't be found from the cursor.
     func didInsertDictation(_ text: String, before: String = "", after: String = "") {
