@@ -352,16 +352,12 @@ enum SpokenLists {
         return FormattedList(text: output, itemsEnd: itemsEnd < tokens.count ? itemsEnd : nil, tailBreak: tailBreak)
     }
 
-    private static let abbreviations: Set<String> = [
-        "mr", "mrs", "ms", "dr", "st", "jr", "sr", "prof", "vs", "etc", "inc", "ltd", "approx", "sra", "dra", "ud", "uds",
-    ]
-
     /// Whether `separator` ends a sentence after `word`: ".", "!", "?" or "…" then a space,
     /// never after "Dr" or an initial.
     private static func endsSentence(_ separator: String, after word: String) -> Bool {
         guard let markIndex = separator.firstIndex(where: { ".!?…".contains($0) }),
               separator[separator.index(after: markIndex)...].first?.isWhitespace == true else { return false }
-        if separator[markIndex] == "." && (abbreviations.contains(word) || (word.count == 1 && word.first?.isLetter == true)) {
+        if separator[markIndex] == "." && (DictationTextRules.abbreviations.contains(word) || (word.count == 1 && word.first?.isLetter == true)) {
             return false
         }
         return true
@@ -465,7 +461,8 @@ enum SpokenLists {
             determiners: [
                 "a", "an", "the", "this", "that", "these", "those", "my", "your", "his", "her", "its", "our", "their",
                 "one", "another", "every", "each", "any", "some", "no", "to", "of", "in", "on", "with", "for", "at",
-                "by", "from", "silver", "magic", "rubber", "plastic", "stray", "whole", "entire",
+                "by", "from", "silver", "magic", "rubber", "plastic", "stray", "whole", "entire", "extra", "trailing",
+                "complete", "single", "double",
             ],
             breakFollowers: [
                 "of", "items", "item", "is", "was", "are", "were", "has", "had", "will", "would", "that", "which",

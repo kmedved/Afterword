@@ -273,18 +273,22 @@ enum SpokenCleanupRules {
                 let address = (local.joined(separator: ".") + "@" + domain.labels.joined(separator: ".")).lowercased()
                 edits.append((tokens[start].range.lowerBound..<tokens[domain.end].range.upperBound, address + domain.trailing))
                 index = domain.end + 1
-            } else if !marker.ambiguous, bare(tokens[safe: next]?.word ?? "") != "language" {
-                // "good at sign language" is no symbol.
+            } else {
                 let last = tokens[marker.end].word
                 let trailing = String(last.reversed().prefix { closingMarks.contains($0) }.reversed())
-                edits.append((tokens[index].range.lowerBound..<tokens[marker.end].range.upperBound, "@" + trailing))
-                index = marker.end + 1
-            } else {
+                // "Good at sign language" and "look at sign in" are no symbol.
+                let isVerb = trailing.isEmpty && signFollowers.contains(bare(tokens[safe: next]?.word ?? ""))
+                if !marker.ambiguous, !isVerb {
+                    edits.append((tokens[index].range.lowerBound..<tokens[marker.end].range.upperBound, "@" + trailing))
+                }
                 index = marker.end + 1
             }
         }
         return text.replacing(edits)
     }
+
+    /// Words that make "sign" after "at" its own word: "look at sign up", "good at sign language".
+    private static let signFollowers: Set<String> = ["language", "in", "up", "on", "off", "out", "post", "posts"]
 
     private struct SymbolToken {
         let word: String

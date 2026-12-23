@@ -20,7 +20,7 @@ import Foundation
 ///   their words ("well-known", "John's", "ana@gmail"; English "at sign" is
 ///   `SpokenCleanupRules.spokenSymbols`'s), "hashtag" and "dollar sign" go on the next word
 ///   ("#blessed"), and a word after ".", "?" or "!" starts with a capital.
-/// - Quotes and brackets open and close: “ ” (« » in French, „ “ in German), ( ). A closing name
+/// - Quotes and brackets open and close: “ ” (« » in French, „ “ in German, " in code), ( ). A closing name
 ///   counts only while one is open, and a bare "quote" ("comillas", "guillemets",
 ///   "Anführungszeichen", "virgolette", "aspas") opens only with a closing name later, never in
 ///   "quote unquote".
@@ -35,9 +35,10 @@ import Foundation
 ///   also stays a word where it is a stretch of time ("a 10-day period", "the review period", "a
 ///   longer period", "after that quiet period, …"). A colon needs words after it.
 enum SpokenPunctuation {
-    static func format(_ text: String, language: String?) -> String {
+    /// `straightQuotes`: a shell or a compiler reads only `"`.
+    static func format(_ text: String, language: String?, straightQuotes: Bool = false) -> String {
         guard let table = Table.forLanguage(language), !text.isEmpty else { return text }
-        var writer = Writer(tokens: SpokenToken.tokens(in: text), table: table)
+        var writer = Writer(tokens: SpokenToken.tokens(in: text), table: table, quotes: straightQuotes ? ("\"", "\"") : table.quotes)
         return writer.write()
     }
 
@@ -57,13 +58,15 @@ enum SpokenPunctuation {
     private struct Writer {
         let tokens: [Token]
         let table: Table
+        let quotes: (open: Character, close: Character)
         var out = ""
         var capitalizeNext = false
         var lowercaseNext = false
 
-        init(tokens: [Token], table: Table) {
+        init(tokens: [Token], table: Table, quotes: (open: Character, close: Character)) {
             self.tokens = tokens
             self.table = table
+            self.quotes = quotes
         }
 
         mutating func write() -> String {
@@ -144,7 +147,7 @@ enum SpokenPunctuation {
             case .paren:
                 return count("(") > count(")")
             case .quote:
-                return count(table.quotes.open) > count(table.quotes.close) || count("\"") % 2 == 1
+                return count(quotes.open) > count(quotes.close) || count("\"") % 2 == 1
             }
         }
 
@@ -421,7 +424,7 @@ enum SpokenPunctuation {
                 out += rest(dropping: " \t\n" + pauseMarks)
                 capitalizeNext = true
             case .open(let mark):
-                openWith(mark)
+                openWith(command.family == .quote ? String(quotes.open) : mark)
                 out += rest(dropping: " \t" + pauseMarks)
             case .close(let pair):
                 closeWith(pair)
@@ -431,7 +434,7 @@ enum SpokenPunctuation {
                     closeWith(.quote)
                     out += spaced(after)
                 } else {
-                    openWith(String(table.quotes.open))
+                    openWith(String(quotes.open))
                     out += rest(dropping: " \t" + pauseMarks)
                 }
             case .join(let mark):
@@ -463,7 +466,7 @@ enum SpokenPunctuation {
         /// An opening mark with a space before it, none after.
         private mutating func openWith(_ mark: String) {
             trimEnd(" \t")
-            if let last = out.last, !last.isNewline, !openers.contains(last) {
+            if let last = out.last, !last.isNewline, !openers.contains(last) || (last == "\"" && !isOpen(.quote)) {
                 out += " "
             }
             out += mark
@@ -475,7 +478,7 @@ enum SpokenPunctuation {
             trimEnd(" \t,;:")
             switch pair {
             case .paren: out += ")"
-            case .quote: out.append(straight ? "\"" : table.quotes.close)
+            case .quote: out.append(straight ? "\"" : quotes.close)
             }
         }
     }
@@ -679,6 +682,9 @@ enum SpokenPunctuation {
         case lenient, strict, following, strictFollowing
     }
 
+    /// Words before a mark named as a thing: "the trailing comma", "use semicolons", "add dash".
+    private static let namedMark = ["trailing", "leading", "middle", "use", "add", "show", "unquoted"]
+
     private static let english = Table(
         commands: [
             ("question mark", .attach("?"), .question, .strict),
@@ -733,7 +739,9 @@ enum SpokenPunctuation {
         prepositions: ["in", "on", "at", "to", "for", "with", "by", "from", "about", "into", "than", "like", "without", "per"],
         prepositionsEndSentences: true,
         familyBlockers: [
-            .comma: ["oxford", "serial", "decimal"],
+            .comma: ["oxford", "serial", "decimal"] + namedMark,
+            .semicolon: namedMark,
+            .ellipsis: namedMark,
             .period: [
                 "trial", "grace", "time", "free", "waiting", "cooling", "notice", "billing", "school", "class",
                 "study", "rest", "transition", "transitional", "warranty", "introductory", "honeymoon", "probation",
@@ -749,7 +757,7 @@ enum SpokenPunctuation {
                 "desperate", "frantic", "yard", "metre", "meter", "hundred", "fifty", "mile", "i", "you", "we",
                 "they", "he", "she", "i'll", "we'll", "you'll", "they'll", "i'd", "will", "must", "gotta", "gonna",
                 "can", "could", "should", "would", "might", "let's", "and",
-            ],
+            ] + namedMark,
             .hashtag: [
                 "i", "you", "we", "they", "he", "she", "will", "can", "can't", "don't", "do", "didn't", "would",
                 "should", "could", "must", "never", "always", "just", "popular", "trending", "viral", "new", "own",
