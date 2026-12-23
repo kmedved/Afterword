@@ -41,19 +41,9 @@ final class TypingMissBenchTests: XCTestCase {
 
     /// The bench's sentences: natural, lowercase, letters only, five words or more.
     static func sentences(limit: Int, suites: [String] = ["missed-space-en", "contested-context-en"]) throws -> [[String]] {
-        struct Item: Decodable { let expected: String }
-        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("TypingPolicySuites", isDirectory: true)
-        var out: [[String]] = []
-        for suite in suites {
-            let text = try String(contentsOf: folder.appendingPathComponent(suite + ".jsonl"), encoding: .utf8)
-            for line in text.split(separator: "\n") {
-                let item = try JSONDecoder().decode(Item.self, from: Data(line.utf8))
-                let words = item.expected.split(separator: " ").map(String.init)
-                guard words.count >= 5, words.allSatisfy({ $0.allSatisfy { $0.isASCII && $0.isLowercase } }) else { continue }
-                out.append(words)
-            }
-        }
+        var out = try suites.flatMap(TypingPolicyItem.suite)
+            .map { $0.expected.split(separator: " ").map(String.init) }
+            .filter { $0.count >= 5 && $0.allSatisfy { $0.allSatisfy { $0.isASCII && $0.isLowercase } } }
         // Spread over both suites, the same every run.
         var rng = SplitMix64(seed: 0xAF7E_2D01)
         out.sort { $0.joined(separator: " ") < $1.joined(separator: " ") }
@@ -146,52 +136,16 @@ final class TypingMissBenchTests: XCTestCase {
         CGFloat(min(0.3, max(-0.3, rng.gaussian() * 0.1)))
     }
 
-    /// One keyboard, set up like the probe's: 402 pt wide, typing model off, no auto-capitals.
-    @MainActor
-    final class Keyboard {
-        let buffer = KeyboardTextBuffer()
-        let host: AfterwordKeyboardHost
-        let window: UIWindow
-
-        init() {
-            let dictation = KeyboardDictationModel()
-            dictation.hasFullAccess = true
-            host = AfterwordKeyboardHost(buffer: buffer, model: dictation)
-            host.prepareForField()
-            window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: max(host.preferredHeight, 260)))
-            host.view.frame = window.bounds
-            window.addSubview(host.view)
-            window.makeKeyAndVisible()
-            host.keyboardDidAppear()
-            host.view.layoutIfNeeded()
-            host.keyboard.engine.autocorrect.typingLM = nil
-            host.keyboard.engine.autoCapitalizes = false
-        }
-
-        /// An empty field, as if just focused.
-        func reset() {
-            buffer.replace(with: "")
-            host.prepareForField()
-            host.keyboard.engine.autocorrect.typingLM = nil
-            host.keyboard.engine.autoCapitalizes = false
-        }
-    }
-
-    func type(_ plan: [Tap], on keyboard: Keyboard, rng: inout SplitMix64) throws -> String {
+    func type(_ plan: [Tap], on keyboard: MountedKeyboard, rng: inout SplitMix64) throws -> String {
         keyboard.reset()
-        let host = keyboard.host
-        let buffer = keyboard.buffer
-        let engine = host.keyboard.engine
-        let layout = engine.layout
-        let bar = try XCTUnwrap(layout.key(.space)?.frame)
-        var touch = 0
-        var clock = 0.0
+        let layout = keyboard.engine.layout
+        let bar = try keyboard.frame(of: .space)
         for tap in plan {
             var point: CGPoint
             var frame: CGRect
             switch tap {
             case .letter(let c):
-                frame = try XCTUnwrap(layout.key(.character(String(c)))?.frame, "missing key \(c)")
+                frame = try keyboard.frame(of: .character(String(c)))
                 point = CGPoint(x: frame.midX, y: frame.midY)
             case .space:
                 frame = bar
@@ -210,15 +164,9 @@ final class TypingMissBenchTests: XCTestCase {
                 // Still on the letter: low on it, not past its bottom edge.
                 point.y = min(point.y, frame.maxY - 2)
             }
-            touch += 1
-            clock += 0.16
-            host.keyboard.plane.began(id: touch, sample: KeyTouchSample(point: point, timestamp: clock))
-            host.keyboard.plane.ended(id: touch, sample: KeyTouchSample(point: point, timestamp: clock + 0.05))
-            if case .letter = tap { continue }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            keyboard.tap(at: point)
         }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        return buffer.text.trimmingCharacters(in: .whitespaces)
+        return keyboard.text.trimmingCharacters(in: .whitespaces)
     }
 
     /// Word-level edit distance.
@@ -238,8 +186,8 @@ final class TypingMissBenchTests: XCTestCase {
         let sentences = try Self.sentences(limit: limit)
         let technical = try Self.sentences(limit: limit, suites: ["false-correction-traps-en"])
         var results: [Slip: Result] = [:]
-        let keyboard = Keyboard()
-        defer { keyboard.window.isHidden = true }
+        let keyboard = MountedKeyboard()
+        defer { keyboard.close() }
         for slip in Slip.allCases {
             var rng = SplitMix64(seed: 0xB0_0000 &+ UInt64(Slip.allCases.firstIndex(of: slip)!))
             var result = Result()
@@ -264,8 +212,8 @@ final class TypingMissBenchTests: XCTestCase {
     /// Gates (CBT-36): before DEC-21's Options 2 and 3 the classes read clean 79/80 (1 word
     /// error), clean technical 75/79 (6), bottom-row space 41/80, with a dropped letter 0/70,
     /// with a swap 0/78, missed space with a dropped letter 23/74, stray space 0/78. After:
-    /// 79/80 (1), 75/79 (6), 78/80, 50/70, 69/78, 47/74, 50/78. A change may move these a
-    /// little, never add a false correction.
+    /// 79/80 (1), 75/79 (6), 78/80, 50/70 (49 today), 69/78, 47/74, 50/78. A change may move
+    /// these a little, never add a false correction.
     func testMissBench() throws {
         let results = try run(limit: 80)
         func exact(_ slip: Slip) -> Int { results[slip]?.exact ?? 0 }
