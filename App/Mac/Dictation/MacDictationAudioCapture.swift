@@ -347,7 +347,8 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         if let fixtureURL { return try startFixture(fixtureURL, token: token) }
         #endif
         listenForDevices()
-        if microphone == nil || (needsReopen && !isCapturing) { try openMicrophone() }
+        let opensNow = microphone == nil || (needsReopen && !isCapturing)
+        if opensNow { try openMicrophone() }
         guard let microphone else { throw CaptureError.noInputDevice }
         let wasRunning = microphone.isRunning
         guard stream.withLockUnchecked({
@@ -356,7 +357,13 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         guard !wasRunning else { return }
         let start = ContinuousClock.now
         do {
-            try microphone.start()
+            do {
+                try microphone.start()
+            } catch where !opensNow {
+                // Opened long ago, perhaps before the Mac slept: once more with a new one.
+                try openMicrophone()
+                try self.microphone?.start()
+            }
         } catch {
             stream.withLockUnchecked { state in
                 if state.streamToken == token { state.endStream() }
