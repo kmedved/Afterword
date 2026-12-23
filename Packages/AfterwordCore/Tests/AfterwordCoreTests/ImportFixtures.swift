@@ -1,4 +1,5 @@
 #if canImport(AVFoundation)
+import Accelerate
 import AVFoundation
 import Foundation
 @testable import AfterwordCore
@@ -41,13 +42,17 @@ enum ImportFixtures {
                 k += 1
             }
             let norm = harmonics.reduce(0) { $0 + $1.gain }
-            for i in 0..<syllable where position + i < total {
-                let t = Double(i) / sampleRate
-                let env = 0.5 - 0.5 * cos(2 * .pi * Double(i) / Double(syllable))
-                var v = 0.0
-                for h in harmonics { v += h.gain * sin(2 * .pi * h.freq * t) }
-                v = v / norm + 0.05 * (rng.next() * 2 - 1)
-                samples[position + i] = Float(amp * env * v)
+            // Vectorized: a loop per harmonic and sample takes seconds in an unoptimized test build.
+            let audible = min(syllable, total - position)
+            let ramp = (0..<audible).map { 2 * .pi * Double($0) }
+            var voice = [Double](repeating: 0, count: audible)
+            for h in harmonics {
+                vDSP.add(multiplication: (vForce.sin(vDSP.multiply(h.freq / sampleRate, ramp)), h.gain), voice, result: &voice)
+            }
+            let envelope = vForce.cos(vDSP.divide(ramp, Double(syllable)))
+            for i in 0..<audible {
+                let v = voice[i] / norm + 0.05 * (rng.next() * 2 - 1)
+                samples[position + i] = Float(amp * (0.5 - 0.5 * envelope[i]) * v)
             }
             position += syllable
             let pause = rng.next() < 0.15 ? 0.4 + rng.next() * 0.8 : 0.02 + rng.next() * 0.25
@@ -96,7 +101,7 @@ enum ImportFixtures {
                 let count = min(chunk, samples.count - offset)
                 let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count))!
                 buffer.frameLength = AVAudioFrameCount(count)
-                for i in 0..<count { buffer.floatChannelData![0][i] = samples[offset + i] }
+                samples.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress! + offset, count: count) }
                 try file.write(from: buffer)
                 offset += count
             }
@@ -121,7 +126,7 @@ enum ImportFixtures {
             let file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
             let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count))!
             buffer.frameLength = AVAudioFrameCount(samples.count)
-            for i in 0..<samples.count { buffer.floatChannelData![0][i] = samples[i] }
+            samples.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
             try file.write(from: buffer)
         }
         return url

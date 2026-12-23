@@ -8,15 +8,17 @@ import Testing
 /// 1. nothing lost, doubled, or resurrected across interrupted and repeated runs (including trash/purge replays);
 /// 2. zero destructive false merges on re-wrapped files, trims, silence, and simultaneous captures;
 /// 3. zero unapproved uploads, automatic transcription jobs, or iPhone audio downloads in a pilot.
-final class ImportScenario {
+///
+/// The sources are written and encoded once; each scenario works on its own copy of them.
+final class ImportScenario: Sendable {
     let root: URL
-    let library: URL
-    let staging: URL
-    let jprDir: URL
-    let memosDir: URL
-    let snapshot: ImportSourceFixtures.MacWhisperSnapshot
-    let existingID = UUID()
-    var keys: [String: String] = [:]   // role → source key
+    let existingID: UUID
+
+    var library: URL { root.appendingPathComponent("Library", isDirectory: true) }
+    var staging: URL { root.appendingPathComponent("ImportStaging", isDirectory: true) }
+    var jprDir: URL { root.appendingPathComponent("JPR", isDirectory: true) }
+    var memosDir: URL { root.appendingPathComponent("VoiceMemosExport", isDirectory: true) }
+    var snapshotDirectory: URL { root.appendingPathComponent("MacWhisperSnapshot", isDirectory: true) }
 
     /// The UTC start of a Just Press Record folder recorded on a device at UTC-5 (folder = local wall clock).
     static func jprStart(_ folder: String) -> Date {
@@ -29,14 +31,28 @@ final class ImportScenario {
 
     static let t1 = jprStart("2025-03-03/09-40-12")
 
-    init() throws {
-        root = ImportFixtures.tempDirectory("ImportScenario")
-        library = root.appendingPathComponent("Library", isDirectory: true)
-        staging = root.appendingPathComponent("ImportStaging", isDirectory: true)
-        jprDir = root.appendingPathComponent("JPR", isDirectory: true)
-        memosDir = root.appendingPathComponent("VoiceMemosExport", isDirectory: true)
+    private static let template: Result<ImportScenario, any Error> = Result {
+        atexit { try? FileManager.default.removeItem(at: ImportScenario.template.get().root) }
+        let scenario = ImportScenario(root: ImportFixtures.tempDirectory("ImportScenario"), existingID: UUID())
+        try scenario.writeSources()
+        return scenario
+    }
+
+    private init(root: URL, existingID: UUID) {
+        self.root = root
+        self.existingID = existingID
+    }
+
+    convenience init() throws {
+        let template = try Self.template.get()
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("ImportScenario-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.copyItem(at: template.root, to: copy)
+        self.init(root: copy, existingID: template.existingID)
+    }
+
+    private func writeSources() throws {
         try FileManager.default.createDirectory(at: memosDir, withIntermediateDirectories: true)
-        snapshot = try ImportSourceFixtures.MacWhisperSnapshot(directory: root.appendingPathComponent("MacWhisperSnapshot"))
+        let snapshot = try ImportSourceFixtures.MacWhisperSnapshot(directory: snapshotDirectory)
         let scratch = root.appendingPathComponent("scratch", isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         let hour: TimeInterval = 3_600
@@ -120,7 +136,7 @@ final class ImportScenario {
         return [
             AfterwordLibrarySource(libraryRoot: library),
             JustPressRecordSource(path: jprDir, stagingDirectory: sources),
-            MacWhisperSource(snapshotDirectory: snapshot.directory),
+            MacWhisperSource(snapshotDirectory: snapshotDirectory),
             VoiceMemosSource(path: memosDir, stagingDirectory: sources)
         ]
     }
@@ -575,7 +591,7 @@ struct ImportSourceTests {
         let env = ["AFTERWORD_DATA_DIR": scenario.library.path]
         let planOutput = await AfterwordImportCLI.run(arguments: [
             "plan", "--library-root", scenario.library.path, "--jpr", scenario.jprDir.path,
-            "--macwhisper", scenario.snapshot.directory.path, "--voice-memos", scenario.memosDir.path,
+            "--macwhisper", scenario.snapshotDirectory.path, "--voice-memos", scenario.memosDir.path,
             "--staging", scenario.staging.path, "--batch", "cli-batch"
         ], environment: env)
         #expect(planOutput.exitCode == 0)
