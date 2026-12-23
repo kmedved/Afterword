@@ -112,12 +112,10 @@ final class KeyboardViewController: UIInputViewController {
         // Recordings an earlier keyboard couldn't transcribe (or was ended during) are kept for
         // `retryPendingRecording`; an expired one goes now.
         KeyboardPendingRecordings.installLog()
-        KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge)
         // Any other WAV an earlier keyboard left behind (a press that never became a dictation) goes
         // right away. Only unprotected files: one an earlier controller in this process is still
-        // capturing or transcribing is never touched. Without the App Group (Full Access off) the
-        // pending recordings' records can't be read, so their WAVs can't be told apart: none go.
-        if bridge != nil { KeyboardCaptureFiles.sweepStale() }
+        // capturing or transcribing is never touched.
+        if KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge) { KeyboardCaptureFiles.sweepStale() }
         if #available(iOS 26.0, *) {
             KeyboardSpeechEngine.log = { KeyboardDiagnostics.log.info($0) }
         }
