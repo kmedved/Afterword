@@ -62,7 +62,7 @@ only the switches in Settings › Keyboard. The sync script skips the files that
 and, where Hex edits code deleted from a file that stays, keeps the deletion and prints Hex's version
 as "still dropped". Read those for English or iPhone changes, and leave the rest out:
 
-- **Other languages and letter layouts:** accents, French, German, Greek and Czech rules, Korean
+- **Other languages and letter layouts** (English's long-press accents stay): French, German, Greek and Czech rules, Korean
   (`HangulComposer`), Dvorak, bilingual autocorrect's partner engine, learning per language, the
   space bar's language swipe. `KeyboardLanguage.swift` is Afterword's own short file.
 - **iPad:** docked and floating rows, key flicks, the hide-keyboard key.
@@ -143,6 +143,8 @@ Keep these when merging Hex again (they are small edits inside upstream files):
   quote, `touchCancelled` on Shift, `isOrdinaryPhraseWord` (a dictionary phrase's ordinary words keep
   their case), and `LearnedWordsStore.learn` merging the stored list. `TypingRegressionTests` types the
   same script into a lagged, windowed and selecting field.
+- **Dictate key back to full size:** `setRecording`'s non-travelling close resets its transform, for a
+  dictation that ends while the keyboard has no window.
 - **Split Duo spacebar gap hit-frame & lift-time slide-to-space:** `KeyboardLayout+Split.swift`
   populates `gapHitFrame` for both left and right split spacebars (matching portrait
   `KeyboardLayout.swift`), and `KeyboardKeyPlaneView.ended(id:sample:)` checks
@@ -193,7 +195,7 @@ scripts/sync-hex-keyboard.py /tmp/hex-src <last-synced-commit> dev
 The script three-way merges each upstream file. It applies Afterword's renames to both sides,
 so the renames never conflict, keeps Afterword's deletions, and leaves real conflicts marked for
 hand resolution. Replayed on 2026-12-23 against the slimmed tree (from Afterword's own commits before
-and after them), the last two syncs left 31 and 37 conflict regions, most of them parameters or
+and after them), the last two syncs left 30 and 37 conflict regions, most of them parameters or
 checks of a language, layout or iPad branch that is gone here.
 
 After it runs:
