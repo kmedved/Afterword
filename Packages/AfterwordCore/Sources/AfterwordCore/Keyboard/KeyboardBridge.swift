@@ -141,7 +141,8 @@ public final class KeyboardBridge: @unchecked Sendable {
             let folder = target.deletingLastPathComponent()
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                pruneHandoffs(in: folder, now: now)
+                // Those past every window, and abandoned claims, go.
+                Self.removeFiles(in: folder, before: now.addingTimeInterval(-(KeyboardHandoffIntent.maxAge + 2 * KeyboardHandoffIntent.maxFutureSkew)))
                 try data.writePrivately(to: target)
                 return true
             } catch {
@@ -185,16 +186,12 @@ public final class KeyboardBridge: @unchecked Sendable {
             .appendingPathComponent("\(id).json", isDirectory: false)
     }
 
-    /// Handoffs (and abandoned claims) past every window are deleted.
-    private func pruneHandoffs(in folder: URL, now: Date) {
-        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
-        ) else { return }
-        let cutoff = now.addingTimeInterval(-(KeyboardHandoffIntent.maxAge + 2 * KeyboardHandoffIntent.maxFutureSkew))
-        for file in files {
-            let modified = (try? file.resourceValues(forKeys: keys))?.contentModificationDate ?? .distantPast
-            if modified < cutoff { try? FileManager.default.removeItem(at: file) }
+    /// Deletes the files in `folder` last written before `cutoff`.
+    private static func removeFiles(in folder: URL, before cutoff: Date) {
+        let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles])
+        for file in files ?? [] {
+            let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            if modified ?? .distantPast < cutoff { try? FileManager.default.removeItem(at: file) }
         }
     }
 
@@ -234,12 +231,9 @@ public final class KeyboardBridge: @unchecked Sendable {
     public func claimResult(_ resultID: String) -> Bool {
         guard let claim = claimURL(for: resultID) else { return false }
         let claims = claim.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(at: claims, withIntermediateDirectories: true)
-        } catch {
-            return false
-        }
-        pruneClaims(in: claims)
+        guard (try? FileManager.default.createDirectory(at: claims, withIntermediateDirectories: true)) != nil else { return false }
+        // Claims outlive their result's offer window by a minute.
+        Self.removeFiles(in: claims, before: Date().addingTimeInterval(-(KeyboardResult.offerWindow + 60)))
         let descriptor = open(claim.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard descriptor >= 0 else { return false }
         close(descriptor)
@@ -252,19 +246,6 @@ public final class KeyboardBridge: @unchecked Sendable {
         return directory
             .appendingPathComponent(Self.claimsFolder, isDirectory: true)
             .appendingPathComponent("\(resultID).claim", isDirectory: false)
-    }
-
-    /// Claims outlive their result's offer window by a minute, then go.
-    private func pruneClaims(in claims: URL, now: Date = Date()) {
-        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: claims, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
-        ) else { return }
-        let cutoff = now.addingTimeInterval(-(KeyboardResult.offerWindow + 60))
-        for file in files where file.pathExtension == "claim" {
-            let modified = (try? file.resourceValues(forKeys: keys))?.contentModificationDate ?? .distantPast
-            if modified < cutoff { try? FileManager.default.removeItem(at: file) }
-        }
     }
 
     // MARK: Held dictation (keyboard -> next keyboard)
@@ -294,12 +275,7 @@ public final class KeyboardBridge: @unchecked Sendable {
     public func clearHeldDictation(id: String) -> Bool {
         withExclusiveAccess(onLockFailure: { false }) {
             guard let current: KeyboardHeldDictation = unlockedRead(.heldDictation), current.id == id else { return false }
-            do {
-                try FileManager.default.removeItem(at: url(for: .heldDictation))
-            } catch {
-                return false
-            }
-            return true
+            return (try? FileManager.default.removeItem(at: url(for: .heldDictation))) != nil
         }
     }
 

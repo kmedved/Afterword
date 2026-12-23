@@ -59,12 +59,8 @@ public enum SharedSpeechExport {
     }
 
     /// Resolves the shared-speech App Group container URL, or `nil` when unavailable/unprovisioned.
-    public static func containerURL(
-        bundle: Bundle = .main,
-        fileManager: FileManager = .default
-    ) -> URL? {
-        guard let group = appGroupIdentifier(bundle: bundle) else { return nil }
-        return fileManager.containerURL(forSecurityApplicationGroupIdentifier: group)
+    public static func containerURL(bundle: Bundle = .main) -> URL? {
+        appGroupIdentifier(bundle: bundle).flatMap(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:))
     }
 
     public static func parakeetModelsDirectory(in containerURL: URL) -> URL {
@@ -114,13 +110,9 @@ public enum SharedSpeechExport {
     /// Copies one word list (`source`, named as `CommonEnglishWords` expects) into the shared-speech
     /// group unless an identical copy is there. Returns `true` if it wrote.
     @discardableResult
-    public static func mirrorWordList(_ source: URL, to containerURL: URL, fileManager: FileManager = .default) throws -> Bool {
+    public static func mirrorWordList(_ source: URL, to containerURL: URL) throws -> Bool {
         let destination = wordListsDirectory(in: containerURL).appendingPathComponent(source.lastPathComponent)
-        let data = try Data(contentsOf: source)
-        if let existing = try? Data(contentsOf: destination), existing == data { return false }
-        try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: destination, options: [.atomic])
-        return true
+        return try write(Data(contentsOf: source), to: destination)
     }
 
     #if os(iOS)
@@ -137,50 +129,38 @@ public enum SharedSpeechExport {
     #endif
 
     public static func macVocabularyFileURL(appSupportRoot: URL) -> URL {
-        appSupportRoot
-            .appendingPathComponent(macSharedSpeechFolderName, isDirectory: true)
-            .appendingPathComponent(vocabularyFilename, isDirectory: false)
+        macFolder(appSupportRoot).appendingPathComponent(vocabularyFilename, isDirectory: false)
     }
 
     public static func macEngineSocketURL(appSupportRoot: URL) -> URL {
-        appSupportRoot
-            .appendingPathComponent(macSharedSpeechFolderName, isDirectory: true)
-            .appendingPathComponent(engineSocketFilename, isDirectory: false)
+        macFolder(appSupportRoot).appendingPathComponent(engineSocketFilename, isDirectory: false)
     }
 
-    public static func macEngineSocketLockURL(appSupportRoot: URL) -> URL {
-        appSupportRoot
-            .appendingPathComponent(macSharedSpeechFolderName, isDirectory: true)
-            .appendingPathComponent(engineSocketLockFilename, isDirectory: false)
+    private static func macFolder(_ appSupportRoot: URL) -> URL {
+        appSupportRoot.appendingPathComponent(macSharedSpeechFolderName, isDirectory: true)
     }
 
     // MARK: - Vocabulary Mirror
 
-    /// Encodes `vocabulary` as deterministic `DictationVocabulary` JSON and writes it atomically to `url`.
-    /// Skips writing when existing bytes are already identical. Returns `true` if the file was written.
+    /// Encodes `vocabulary` as deterministic `DictationVocabulary` JSON and writes it atomically to `url` (with
+    /// `restrictPermissions`, for its owner only). Skips writing when existing bytes are already identical. Returns
+    /// `true` if the file was written.
     @discardableResult
-    public static func writeVocabulary(
-        _ vocabulary: DictationVocabulary,
-        to url: URL,
-        restrictPermissions: Bool = false,
-        fileManager: FileManager = .default
-    ) throws -> Bool {
-        let data = try JSONEncoder(.sortedKeys).encode(vocabulary)
-
-        let directory = url.deletingLastPathComponent()
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+    public static func writeVocabulary(_ vocabulary: DictationVocabulary, to url: URL, restrictPermissions: Bool = false) throws -> Bool {
+        let wrote = try write(JSONEncoder(.sortedKeys).encode(vocabulary), to: url, privately: restrictPermissions)
         if restrictPermissions {
-            try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            let fm = FileManager.default
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.deletingLastPathComponent().path)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
+        return wrote
+    }
 
-        if let existing = try? Data(contentsOf: url), existing == data {
-            if restrictPermissions {
-                try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            }
-            return false
-        }
-
-        if restrictPermissions { try data.writePrivately(to: url) } else { try data.write(to: url, options: .atomic) }
+    /// Writes `data` in one step unless `url` already holds it. Returns whether it wrote.
+    private static func write(_ data: Data, to url: URL, privately: Bool = false) throws -> Bool {
+        if let existing = try? Data(contentsOf: url), existing == data { return false }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if privately { try data.writePrivately(to: url) } else { try data.write(to: url, options: .atomic) }
         return true
     }
 
@@ -195,19 +175,12 @@ public enum SharedSpeechExport {
     /// Writes `formatting` atomically to `url` unless the file already holds the same style and
     /// options. Returns `true` if the file was written.
     @discardableResult
-    public static func writeFormatting(
-        _ formatting: SharedSpeechFormatting,
-        to url: URL,
-        fileManager: FileManager = .default
-    ) throws -> Bool {
+    public static func writeFormatting(_ formatting: SharedSpeechFormatting, to url: URL) throws -> Bool {
         if let existing = readFormatting(from: url), existing.style == formatting.style, existing.options == formatting.options,
            existing.cleanupTier == formatting.cleanupTier {
             return false
         }
-        let data = try JSONEncoder(.sortedKeys).encode(formatting)
-        try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: [.atomic])
-        return true
+        return try write(JSONEncoder(.sortedKeys).encode(formatting), to: url)
     }
 
     /// Decodes a `formatting.json` written by `writeFormatting`; nil when missing or another schema.
@@ -220,33 +193,10 @@ public enum SharedSpeechExport {
 
     // MARK: - Complete Parakeet Bundle Mirror
 
-    /// Validates that `folderName` is a single safe, non-hidden, non-staging directory name.
-    public static func isSafeBundleFolderName(_ folderName: String) -> Bool {
-        guard !folderName.isEmpty,
-              !folderName.hasPrefix("."),
-              !folderName.contains("/"),
-              !folderName.contains("\\"),
-              !folderName.contains("\0"),
-              !folderName.contains(".staging-"),
-              folderName != ".",
-              folderName != ".." else {
-            return false
-        }
-        return true
-    }
-
-    /// Removes interrupted `*.staging-*` remnants inside `destinationRoot` without touching complete bundles.
-    public static func sweepStagingDirectories(
-        in destinationRoot: URL,
-        fileManager: FileManager = .default
-    ) {
-        guard let entries = try? fileManager.contentsOfDirectory(
-            at: destinationRoot,
-            includingPropertiesForKeys: nil,
-            options: []
-        ) else { return }
-        for entry in entries where entry.lastPathComponent.contains(".staging-") {
-            try? fileManager.removeItem(at: entry)
+    /// A single, non-hidden folder name that isn't a staging leftover's.
+    private static func checkFolderName(_ name: String) throws {
+        guard !name.isEmpty, !name.hasPrefix("."), !name.contains(where: { "/\\\0".contains($0) }), !name.contains(".staging-") else {
+            throw ExportError.unsafeFolderName(name)
         }
     }
 
@@ -263,20 +213,11 @@ public enum SharedSpeechExport {
         named folderName: String,
         from sourceRoot: URL,
         to destinationRoot: URL,
-        forceRefresh: Bool = false,
-        fileManager: FileManager = .default
+        forceRefresh: Bool = false
     ) throws -> Bool {
-        guard isSafeBundleFolderName(folderName) else {
-            throw ExportError.unsafeFolderName(folderName)
-        }
-
+        try checkFolderName(folderName)
         return try mirrorBundle(
-            named: folderName,
-            from: sourceRoot,
-            to: destinationRoot,
-            sourceMarkerName: completeMarkerName,
-            forceRefresh: forceRefresh,
-            fileManager: fileManager
+            named: folderName, from: sourceRoot, to: destinationRoot, sourceMarkerName: completeMarkerName, forceRefresh: forceRefresh
         )
     }
 
@@ -286,11 +227,7 @@ public enum SharedSpeechExport {
     /// release's checksum. Skips when the destination already holds that release. Returns `true`
     /// if it mirrored.
     @discardableResult
-    public static func mirrorCohereNanoBundle(
-        from sourceRoot: URL,
-        to destinationRoot: URL,
-        fileManager: FileManager = .default
-    ) throws -> Bool {
+    public static func mirrorCohereNanoBundle(from sourceRoot: URL, to destinationRoot: URL) throws -> Bool {
         let source = sourceRoot.appendingPathComponent(cohereNanoFolderName, isDirectory: true)
         guard let release = try? Data(contentsOf: source.appendingPathComponent(cohereNanoSourceMarkerName)) else {
             return false
@@ -302,12 +239,7 @@ public enum SharedSpeechExport {
             return false
         }
         return try mirrorBundle(
-            named: cohereNanoFolderName,
-            from: sourceRoot,
-            to: destinationRoot,
-            sourceMarkerName: cohereNanoSourceMarkerName,
-            forceRefresh: true,
-            fileManager: fileManager
+            named: cohereNanoFolderName, from: sourceRoot, to: destinationRoot, sourceMarkerName: cohereNanoSourceMarkerName, forceRefresh: true
         )
     }
 
@@ -320,112 +252,49 @@ public enum SharedSpeechExport {
         from sourceRoot: URL,
         to destinationRoot: URL,
         sourceMarkerName: String,
-        forceRefresh: Bool,
-        fileManager: FileManager
+        forceRefresh: Bool
     ) throws -> Bool {
-        let sourceDir = sourceRoot.appendingPathComponent(folderName, isDirectory: true)
-        let sourceMarker = sourceDir.appendingPathComponent(sourceMarkerName, isDirectory: false)
-        var isDir: ObjCBool = false
-        guard fileManager.fileExists(atPath: sourceDir.path, isDirectory: &isDir),
-              isDir.boolValue,
-              fileManager.fileExists(atPath: sourceMarker.path) else {
-            return false
-        }
-
-        let destinationDir = destinationRoot.appendingPathComponent(folderName, isDirectory: true)
-        let destinationMarker = destinationDir.appendingPathComponent(completeMarkerName, isDirectory: false)
-        if !forceRefresh, fileManager.fileExists(atPath: destinationMarker.path) {
-            return false
-        }
+        let fm = FileManager.default
+        let source = sourceRoot.appendingPathComponent(folderName, isDirectory: true)
+        guard let marker = try? Data(contentsOf: source.appendingPathComponent(sourceMarkerName)) else { return false }
+        let destination = destinationRoot.appendingPathComponent(folderName, isDirectory: true)
+        if !forceRefresh, fm.fileExists(atPath: destination.appendingPathComponent(completeMarkerName).path) { return false }
 
         try destinationRoot.createBackupExcludedDirectory()
-
-        let stagingDir = destinationRoot.appendingPathComponent(
-            "\(folderName).staging-\(UUID().uuidString)",
-            isDirectory: true
-        )
-        var stagingInstalled = false
-        defer {
-            if !stagingInstalled {
-                try? fileManager.removeItem(at: stagingDir)
-            }
+        let staging = destinationRoot.appendingPathComponent("\(folderName).staging-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) } // gone already once it is swapped in
+        for name in try fm.contentsOfDirectory(atPath: source.path) where name != completeMarkerName && !name.contains(".staging-") {
+            try fm.copyItem(at: source.appendingPathComponent(name), to: staging.appendingPathComponent(name))
         }
-
-        try fileManager.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-        let children = try fileManager.contentsOfDirectory(
-            at: sourceDir,
-            includingPropertiesForKeys: nil,
-            options: []
-        )
-        for child in children {
-            let name = child.lastPathComponent
-            if name == completeMarkerName || name.contains(".staging-") { continue }
-            try fileManager.copyItem(at: child, to: stagingDir.appendingPathComponent(name))
-        }
-
-        // Write completion marker last inside staging before atomic swap into destination.
-        let markerData = (try? Data(contentsOf: sourceMarker)) ?? Data()
-        try markerData.write(to: stagingDir.appendingPathComponent(completeMarkerName), options: [.atomic])
-
-        if fileManager.fileExists(atPath: destinationDir.path) {
-            _ = try fileManager.replaceItemAt(destinationDir, withItemAt: stagingDir)
+        try marker.write(to: staging.appendingPathComponent(completeMarkerName), options: .atomic)
+        if fm.fileExists(atPath: destination.path) {
+            _ = try fm.replaceItemAt(destination, withItemAt: staging)
         } else {
-            try fileManager.moveItem(at: stagingDir, to: destinationDir)
+            try fm.moveItem(at: staging, to: destination)
         }
-        stagingInstalled = true
         return true
     }
 
-    /// Mirrors every complete allowlisted Parakeet bundle from `sourceRoot` into `destinationRoot`.
-    /// Never deletes unknown complete folders already in `destinationRoot`.
+    /// Mirrors every complete allowlisted Parakeet bundle from `sourceRoot` into `destinationRoot`, after removing what
+    /// interrupted mirrors left. Never deletes unknown complete folders already in `destinationRoot`.
     @discardableResult
     public static func syncAllCompleteParakeetBundles(
-        from sourceRoot: URL,
-        to destinationRoot: URL,
-        allowedFolderNames: Set<String>,
-        fileManager: FileManager = .default
+        from sourceRoot: URL, to destinationRoot: URL, allowedFolderNames: Set<String>
     ) -> Int {
-        sweepStagingDirectories(in: destinationRoot, fileManager: fileManager)
-        guard let entries = try? fileManager.contentsOfDirectory(
-            at: sourceRoot,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else { return 0 }
-
-        var mirrored = 0
-        for entry in entries {
-            let folderName = entry.lastPathComponent
-            guard allowedFolderNames.contains(folderName),
-                  (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-                continue
-            }
-            if (try? mirrorParakeetBundle(
-                named: folderName,
-                from: sourceRoot,
-                to: destinationRoot,
-                forceRefresh: false,
-                fileManager: fileManager
-            )) == true {
-                mirrored += 1
-            }
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: destinationRoot.path)) ?? [] where name.contains(".staging-") {
+            try? fm.removeItem(at: destinationRoot.appendingPathComponent(name))
         }
-        return mirrored
+        return allowedFolderNames.count { (try? mirrorParakeetBundle(named: $0, from: sourceRoot, to: destinationRoot)) == true }
     }
 
     /// Removes a specific mirrored bundle (a Parakeet variant or `cohere-nano-v1`) from
     /// `destinationRoot` when removed in Afterword.
-    public static func removeMirroredParakeetBundle(
-        named folderName: String,
-        in destinationRoot: URL,
-        fileManager: FileManager = .default
-    ) throws {
-        guard isSafeBundleFolderName(folderName) else {
-            throw ExportError.unsafeFolderName(folderName)
-        }
-        let destinationDir = destinationRoot.appendingPathComponent(folderName, isDirectory: true)
-        if fileManager.fileExists(atPath: destinationDir.path) {
-            try fileManager.removeItem(at: destinationDir)
-        }
+    public static func removeMirroredParakeetBundle(named folderName: String, in destinationRoot: URL) throws {
+        try checkFolderName(folderName)
+        let destination = destinationRoot.appendingPathComponent(folderName, isDirectory: true)
+        if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
     }
 }
 
