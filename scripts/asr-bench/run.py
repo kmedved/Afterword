@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -149,9 +150,9 @@ def app_command(args, engine, manifest, out, bench_path):
 
 
 def record_run(vault, ledger_dir, run, rows, scores, app_log):
-    """Writes a ledger run. A private run is written under the vault lock and only if every excerpt it used still
-    exists (one deleted mid-run discards the run: retention already removed everything else derived from it).
-    Returns the run folder, or None when discarded."""
+    """Writes a ledger run (with `scores` None, just its rows; see ledger.write_run). A private run is written under
+    the vault lock and only if every excerpt it used still exists (one deleted mid-run discards the run: retention
+    already removed everything else derived from it). Returns the run folder, or None when discarded."""
     if vault is None:
         return ledger.write_run(ledger_dir, run, rows, scores, app_log)
     with vault.locked():
@@ -236,7 +237,7 @@ def main():
         else:
             work = CACHE / "work" if (CACHE / "work").exists() else None
             scratch = Path(tempfile.mkdtemp(prefix="run-", dir=str(work) if work else None))
-            stack.callback(shutil.rmtree, scratch, True)  # the ledger holds the rows now
+            stack.callback(shutil.rmtree, scratch, True)  # the ledger holds the rows now, scored or not
         status = run_engines(args, suite, vault, selection, selection_hash, bench_path, max_clip_s, normalizers,
                              scratch)
     sys.exit(status)
@@ -300,8 +301,30 @@ def run_engines(args, suite, vault, selection, selection_hash, bench_path, max_c
         rows = read_jsonl(rows_path) if rows_path.exists() else []
         meta_path = Path(str(rows_path) + ".meta.json")
         app_meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
-        scores = scoring.score_run(suite, rows, normalizers, selection, described.get("engine_id"),
-                                   latency=args.mode == "latency", meeteval=not args.no_meeteval)
+        try:
+            scores = scoring.score_run(suite, rows, normalizers, selection, described.get("engine_id"),
+                                       latency=args.mode == "latency", meeteval=not args.no_meeteval)
+        except Exception as error:  # keep the transcripts, and let the other engines run
+            status = 1
+            unscored = {
+                "run_id": ledger.new_run_id(), "created": created, "label": args.label, "mode": args.mode, "engine_arg": engine,
+                "engine_id": described.get("engine_id"), "variant": described.get("variant"), "weights_sha256": weights,
+                "bench_path": bench_path, "suite_id": suite.suite_id, "suite_sha256": suite.sha256, "selection": selection,
+                "app_exit": proc.returncode, "error": traceback.format_exc(),
+            }
+            if vault is not None:
+                unscored["private_clip_ids"] = list(selection)
+            folder = record_run(vault, args.ledger, unscored, rows, None, proc.stdout + proc.stderr)
+            print(f"FAILED {engine}: scoring raised {type(error).__name__}: {error}")
+            if folder is None:
+                print("  excerpts were deleted by retention while this ran; nothing was kept")
+                continue
+            print(f"  not recorded as a run; its {len(rows)} rows and the full error are in {folder}")
+            print(f"  once scoring is fixed: score.py --suite {args.suite} --rows {folder}/rows.jsonl"
+                  f" --engine-family {described.get('engine_id')}"
+                  + (" --latency" if args.mode == "latency" else "")
+                  + (" --clip-ids <its selection, in unscored.json>" if len(selection) < len(suite.rows) else ""))
+            continue
         problems = ledger.timing_problems(pre, post, app_meta, failed_clips=len(scores["failures"]))
         if proc.returncode != 0:
             problems.append(f"app exited {proc.returncode}")

@@ -10,6 +10,21 @@ class TextNormTests(unittest.TestCase):
         self.assertRegex(norm.version, r"^keyboard-bench/[0-9a-f]{12}$")
         self.assertEqual(norm.normalize_many(["Hello, World!", None]), [["hello", "world"], []])
 
+    def test_keyboard_normalizer_spells_every_number_format(self):
+        normalize = textnorm.load([textnorm.KEYBOARD])[textnorm.KEYBOARD].normalize_many
+        cases = {
+            "$1,234.56": "one thousand two hundred thirty four point five six dollars",
+            "2,000.0": "two thousand point zero",
+            "3.5th": "three point five",
+            "1,000th": "one thousandth",
+            "12,500": "twelve thousand five hundred",
+            "5:00": "five",
+            "10:30": "ten thirty",
+            "1:23.5": "one twenty three point five",
+        }
+        self.assertEqual({text: " ".join(normalize([text])[0]) for text in cases}, cases)
+        self.assertEqual(*normalize(["at 10:00 p.m.", "at 10 p.m."]))
+
     def test_keyboard_version_is_stable_across_processes(self):
         import subprocess
         import sys

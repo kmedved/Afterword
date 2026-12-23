@@ -882,9 +882,10 @@ def prune_if_vault_ledger(ledger_dir):
 
 
 def run_excerpt_ids(folder):
-    """Every excerpt id a private ledger run names: run.json's private_clip_ids, scores.json's clips, rows."""
+    """Every excerpt id a private ledger run names: run.json's (or unscored.json's) private_clip_ids, scores.json's
+    clips, rows."""
     folder = Path(folder)
-    ids = set((_read_json(folder / "run.json") or {}).get("private_clip_ids") or [])
+    ids = set((_read_json(folder / "run.json") or _read_json(folder / "unscored.json") or {}).get("private_clip_ids") or [])
     ids.update(((_read_json(folder / "scores.json") or {}).get("clips") or {}).keys())
     try:
         ids.update(row.get("id") for row in read_jsonl(folder / "rows.jsonl"))

@@ -105,12 +105,13 @@ this check. Push-to-talk p95 comes only from runs on the `dictation` path over c
 Each run is a new directory `Bench/runs/<UTC>_<run_id>/` holding `rows.jsonl` (the app's rows), `scores.json`,
 `app.log` and `run.json`. A directory is created exclusively and its files are written once and made read-only;
 `run.json` is written last, by rename, so a directory without it was interrupted and is ignored (an unreadable
-`run.json` is skipped with a warning). `run.json` records the git
-commit and whether the tree was dirty, the bench scripts' SHA-256, the build configuration and optimization, the app
-binary's SHA-256, the engine, variant, backend, model folder and its SHA-256, the bench path, LocalVQE and
-diarization, the Mac's model, chip, RAM and macOS build, power source, `pmset` thermal state, GPU busy and load
-average before and after, the app's thermal state before and after, the suite ID, suite and corpus SHA-256, the
-clip selection and its longest clip, the normalizer versions and the mode.
+`run.json` is skipped with a warning). If scoring a run fails, its directory keeps the rows, `app.log` and
+`unscored.json` (what ran and the error) but no `run.json`; `run.py` goes on with the next engine and exits non-zero.
+`run.json` records the git commit and whether the tree was dirty, the bench scripts' SHA-256, the build
+configuration and optimization, the app binary's SHA-256, the engine, variant, backend, model folder and its
+SHA-256, the bench path, LocalVQE and diarization, the Mac's model, chip, RAM and macOS build, power source, `pmset`
+thermal state, GPU busy and load average before and after, the app's thermal state before and after, the suite ID,
+suite and corpus SHA-256, the clip selection and its longest clip, the normalizer versions and the mode.
 
 ## Reading reports
 
