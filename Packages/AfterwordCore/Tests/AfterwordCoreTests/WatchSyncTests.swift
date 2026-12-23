@@ -4,6 +4,9 @@ import Testing
 
 @Suite("Watch Outbox and iPhone Intake Ledger")
 struct WatchSyncTests {
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url }
+
     @Test("Versioned JSON WatchTransferMetadata and digest-bound WatchTransferAck round-trip")
     func transferMetadataAndAckRoundTrip() throws {
         let id = UUID()
@@ -33,9 +36,6 @@ struct WatchSyncTests {
 
     @Test("WatchOutbox delivered state prevents re-send storms and persists confirmation before audio reclaim")
     func watchOutboxDeliveredAndConfirmBeforeReclaim() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-
         let outboxDir = root.appendingPathComponent("outbox", isDirectory: true)
         let stagedAudio = root.appendingPathComponent("staged.aac")
         let audioData = Data(repeating: 0x33, count: 1_500)
@@ -112,8 +112,6 @@ struct WatchSyncTests {
 
     @Test("A metadata-only Watch recording receives a receipt only after audio and ledger writes")
     func watchInboxCompletesMetadataOnlyRecording() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("library"))
         let ledger = root.appendingPathComponent("ledger.json")
         let inbox = try WatchInboxHandler(repository: repo, ledgerFileURL: ledger)
@@ -145,8 +143,6 @@ struct WatchSyncTests {
 
     @Test("A retry after a new Watch recording was saved but its ledger write failed reports it as new")
     func watchInboxRetryAfterLedgerFailureReportsNew() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("library"))
         let ledger = root.appendingPathComponent("ledger.json")
         let inbox = try WatchInboxHandler(repository: repo, ledgerFileURL: ledger)
@@ -177,9 +173,6 @@ struct WatchSyncTests {
 
     @Test("WatchInboxHandler refuses corrupt audio, deduplicates matching retries, and blocks resurrection after purge")
     func watchInboxIntegrityAndLedger() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-
         let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("library", isDirectory: true))
         let inbox = try WatchInboxHandler(
             repository: repo,

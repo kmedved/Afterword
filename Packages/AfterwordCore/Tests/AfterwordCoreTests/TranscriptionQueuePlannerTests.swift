@@ -4,12 +4,8 @@ import Testing
 
 @Suite("Persisted Mac Transcription Queue Planner")
 struct TranscriptionQueuePlannerTests {
-    private func makeTempStateURL() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AfterwordQueueTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("queue-state.json")
-    }
+    private let folder = TemporaryFolder()
+    private var stateURL: URL { folder.url.appendingPathComponent("queue-state.json") }
 
     private func makeRecording(
         id: UUID = UUID(),
@@ -43,9 +39,6 @@ struct TranscriptionQueuePlannerTests {
 
     @Test("Schedules oldest live recording per engine serially and fences stale completions by attemptId")
     func serialOrderingAndAttemptFencing() async throws {
-        let stateURL = try makeTempStateURL()
-        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
-
         let missingAudio = makeRecording(createdAtOffset: 0, hasAudio: false)
         let doneApple = makeRecording(createdAtOffset: 5, hasAudio: true, transcribedEngines: ["apple-speech"])
         let olderReady = makeRecording(createdAtOffset: 10, hasAudio: true)
@@ -71,9 +64,6 @@ struct TranscriptionQueuePlannerTests {
 
     @Test("Persisted crash-loop guard stops automatic retries after two interrupted launches")
     func crashLoopGuardPersistsAcrossLaunches() async throws {
-        let stateURL = try makeTempStateURL()
-        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
-
         let rec = makeRecording(createdAtOffset: 10, hasAudio: true)
         let key = TranscriptionJobKey(recordingId: rec.id, engineId: "whisperkit")
 
@@ -119,9 +109,6 @@ struct TranscriptionQueuePlannerTests {
 
     @Test("Manual retry requested while audio is still downloading waits instead of being dropped")
     func manualRetryWaitsForAudioDownload() async throws {
-        let stateURL = try makeTempStateURL()
-        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
-
         let id = UUID()
         let downloading = makeRecording(id: id, createdAtOffset: 10, hasAudio: false)
         let downloaded = makeRecording(id: id, createdAtOffset: 10, hasAudio: true)
@@ -141,9 +128,6 @@ struct TranscriptionQueuePlannerTests {
 
     @Test("Auto-transcribe off skips automatic jobs while running manual retries, and graceful quit does not penalize crashes")
     func manualOnlyModeAndGracefulShutdown() async throws {
-        let stateURL = try makeTempStateURL()
-        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
-
         let rec = makeRecording(createdAtOffset: 10, hasAudio: true)
         let key = TranscriptionJobKey(recordingId: rec.id, engineId: "apple-speech")
         let planner = try TranscriptionQueuePlanner(stateFileURL: stateURL, maxCrashAttempts: 2)
@@ -170,9 +154,6 @@ struct TranscriptionQueuePlannerTests {
 
     @Test("Interrupted manual retries re-queue once before hitting crash-loop guard, and attempt-fenced release preserves retries")
     func interruptedManualRetryAndAttemptFencedRelease() async throws {
-        let stateURL = try makeTempStateURL()
-        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
-
         let rec = makeRecording(createdAtOffset: 10, hasAudio: true)
         let key = TranscriptionJobKey(recordingId: rec.id, engineId: "parakeet")
 
@@ -206,9 +187,6 @@ struct TranscriptionQueuePlannerTests {
 
     @Test("A transient automatic failure is retried after 1 hour, then 6, then left to a manual retry")
     func transientFailureRetriesOnABackoff() async throws {
-        let stateURL = try makeTempStateURL()
-        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
-
         let rec = makeRecording(createdAtOffset: 10)
         let key = TranscriptionJobKey(recordingId: rec.id, engineId: "cohere")
         let start = Date(timeIntervalSince1970: 1_796_060_000)
@@ -250,9 +228,6 @@ struct TranscriptionQueuePlannerTests {
 
     @Test("A retry that succeeds clears the failure, and one that crashes twice stops at the crash guard")
     func retryOutcomes() async throws {
-        let stateURL = try makeTempStateURL()
-        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
-
         let rec = makeRecording(createdAtOffset: 10)
         let key = TranscriptionJobKey(recordingId: rec.id, engineId: "cohere")
         let start = Date(timeIntervalSince1970: 1_796_060_000)
@@ -316,8 +291,6 @@ struct TranscriptionQueuePlannerTests {
 
     @Test("A failure saved by an older build loads and is retried")
     func olderStateFile() async throws {
-        let stateURL = try makeTempStateURL()
-        defer { try? FileManager.default.removeItem(at: stateURL.deletingLastPathComponent()) }
         let rec = makeRecording(createdAtOffset: 0)
         try Data("""
         {"crashCounts":[],"failures":[{"attemptCount":1,"failedAt":"2026-12-01T09:00:00.000Z","key":{"engineId":"cohere",\

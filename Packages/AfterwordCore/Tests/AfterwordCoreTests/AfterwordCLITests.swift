@@ -4,10 +4,10 @@ import Testing
 
 @Suite("Afterword CLI and Fluid Speech Pro Catalog")
 struct AfterwordCLITests {
+    private let folder = TemporaryFolder()
+
     private func makeFixtureLibrary(now: Date) async throws -> (root: URL, olderID: UUID, newerID: UUID, trashedID: UUID) {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AfterwordCLITests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let root = folder.url
         let repo = FileRecordingRepository(rootURL: root)
 
         let olderID = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
@@ -103,7 +103,6 @@ struct AfterwordCLITests {
     func cliListAndFilters() async throws {
         let now = Date(timeIntervalSince1970: 1_796_220_000)
         let fixture = try await makeFixtureLibrary(now: now)
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
 
         let liveAll = await AfterwordCLI.run(arguments: ["list", "--root", fixture.root.path], now: now)
         #expect(liveAll.exitCode == 0)
@@ -131,7 +130,6 @@ struct AfterwordCLITests {
     func cliShowFormats() async throws {
         let now = Date(timeIntervalSince1970: 1_796_220_000)
         let fixture = try await makeFixtureLibrary(now: now)
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
 
         let latestText = await AfterwordCLI.run(arguments: ["show", "latest", "--format", "text", "--root", fixture.root.path], now: now)
         #expect(latestText.exitCode == 0)
@@ -160,7 +158,6 @@ struct AfterwordCLITests {
     func cliSearchAndReadOnlyStatus() async throws {
         let now = Date(timeIntervalSince1970: 1_796_220_000)
         let fixture = try await makeFixtureLibrary(now: now)
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
 
         let bySpeaker = await AfterwordCLI.run(arguments: ["search", "alex", "--root", fixture.root.path], now: now)
         #expect(bySpeaker.exitCode == 0)
@@ -171,8 +168,7 @@ struct AfterwordCLITests {
         #expect(byText.exitCode == 0)
         #expect(byText.stdout.contains("Architecture Sync"))
 
-        let missingDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AfterwordCLIMissing-\(UUID().uuidString)", isDirectory: true)
+        let missingDir = folder.url.appendingPathComponent("Missing", isDirectory: true)
         let status = await AfterwordCLI.run(arguments: ["status", "--root", missingDir.path], now: now)
         #expect(status.exitCode == 0)
         #expect(!FileManager.default.fileExists(atPath: missingDir.path))

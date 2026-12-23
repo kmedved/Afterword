@@ -95,11 +95,12 @@ final class CleanupTaggerTests: XCTestCase {
         return String(decoding: data, as: UTF8.self)
     }
 
-    private static func tempDir(_ suffix: String) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hex-cleanup-v3-\(suffix)-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+    /// A new empty folder, deleted when the test ends.
+    private func temporaryFolder() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("hex-cleanup-v3-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
     }
 
     // MARK: - 1. Lossless Atomizer (`CleanupV3Atoms`)
@@ -794,7 +795,7 @@ final class CleanupTaggerTests: XCTestCase {
         }
 
         // No model on disk: the stage fails at once and the pipeline keeps the formatter's text.
-        let missing = CleanupTaggerStage(tagger: CleanupTagger(modelRoot: try Self.tempDir("missing")))
+        let missing = CleanupTaggerStage(tagger: CleanupTagger(modelRoot: try temporaryFolder()))
         do {
             _ = try await missing.cleanup(request("We can, uh, ship today."))
             XCTFail("an uninstalled tagger must fail open")
@@ -857,7 +858,7 @@ final class CleanupTaggerTests: XCTestCase {
             PackedEntry(name: Data("cleanup-v3/tokenizer.json".utf8), contents: Data(try Self.tinyTokenizerJSON().utf8)),
             PackedEntry(name: Data("cleanup-v3/CleanupTaggerV3.mlpackage/Manifest.json".utf8), contents: Data("{}".utf8)),
         ])
-        let root = try Self.tempDir("store")
+        let root = try temporaryFolder()
         let target = CleanupTaggerModel.directory(in: root)
         func assertNothingInstalled(_ message: String) {
             XCTAssertNil(CleanupTaggerModel.installed(in: target), message)
@@ -942,8 +943,7 @@ final class CleanupTaggerTests: XCTestCase {
             throw XCTSkip("set AFTERWORD_CLEANUP_TAGGER_ZIP to the release's zip")
         }
         let archive = try Data(contentsOf: URL(fileURLWithPath: path))
-        let root = try Self.tempDir("real")
-        defer { try? FileManager.default.removeItem(at: root) }
+        let root = try temporaryFolder()
         let installed = try await CleanupTaggerModel.install(root: root, session: StubDownload.session(serving: archive))
         XCTAssertNotNil(CleanupTaggerModel.installed(in: installed))
 

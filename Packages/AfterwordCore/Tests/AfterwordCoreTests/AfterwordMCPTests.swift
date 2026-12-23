@@ -6,6 +6,9 @@ import Testing
 /// dictation history, Training Capture files, audio, paths) against a synthetic library.
 @Suite("Afterword MCP server")
 struct AfterwordMCPTests {
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url }
+
     static let now = Date(timeIntervalSince1970: 1_796_220_000)
     static let utc = TimeZone(identifier: "UTC")!
 
@@ -371,8 +374,6 @@ struct AfterwordMCPTests {
 
     @Test("list_recordings caps its page at 100 and pages the rest")
     func listRecordingsCap() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AfterwordMCPCap-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root)
         for index in 0..<130 {
             try await repo.saveManifestOnly(RecordingManifest(
@@ -451,8 +452,6 @@ struct AfterwordMCPTests {
 
     @Test("search bounds: at most 3 snippets of 280 characters per recording, centered on the match, and 50 recordings")
     func searchBounds() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AfterwordMCPSearch-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root)
         let filler = String(repeating: "lorem ipsum dolor sit amet ", count: 40)
         for index in 0..<60 {
@@ -589,8 +588,6 @@ struct AfterwordMCPTests {
 
     @Test("get_transcript pages long transcripts at line breaks; the parts rebuild the whole export")
     func transcriptPaging() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AfterwordMCPPaging-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root)
         let id = UUID()
         try await repo.saveManifestOnly(RecordingManifest(

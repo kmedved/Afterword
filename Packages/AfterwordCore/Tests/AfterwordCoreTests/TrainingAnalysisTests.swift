@@ -285,10 +285,11 @@ struct TrainingProposalTests {
 
 @Suite("Training nightly: expiry and reports", .serialized)
 struct TrainingNightlyTests {
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url.appendingPathComponent("Training", isDirectory: true) }
     private let deviceID = "11111111-2222-3333-4444-555555555555"
 
-    private func vault() -> (TrainingVault, URL) {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("TrainingNightlyTests-\(UUID().uuidString)", isDirectory: true)
+    private func vault() -> TrainingVault {
         let vault = TrainingVault(root: root)
         vault.updateSettings(now: now) { $0.retentionDays = 21 }
         let store = vault.store(deviceID: deviceID)
@@ -296,7 +297,7 @@ struct TrainingNightlyTests {
             $0.enrolled = true
             $0.retentionDays = 21
         }, now: now)
-        return (vault, root)
+        return vault
     }
 
     private func keep(_ vault: TrainingVault, _ record: TrainingDictationRecord, outcome kind: TrainingOutcome? = nil, final: String? = nil, audio: Bool = true) throws -> TrainingDictationRecord {
@@ -314,7 +315,7 @@ struct TrainingNightlyTests {
         return kept
     }
 
-    private func derived(_ root: URL, _ record: TrainingDictationRecord) -> [String] {
+    private func derived(_ record: TrainingDictationRecord) -> [String] {
         let dir = root.appendingPathComponent("devices/\(deviceID)/\(TrainingCapture.dayFolderName(for: Date(timeIntervalSince1970: record.capturedAt)))/derived")
         return ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasPrefix(record.id) }.sorted()
     }
@@ -326,8 +327,7 @@ struct TrainingNightlyTests {
 
     @Test("A nightly run transcribes kept clips, writes derived files beside them, a report and trends; nothing for expired clips")
     func run() async throws {
-        let (vault, root) = vault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = vault()
         let edited = try keep(vault, record("meet at the kafe", engine: "cohere-nano"), outcome: .edited, final: "meet at the cafe")
         let fresh = try keep(vault, record("please call me later", at: now.timeIntervalSince1970 - 600))
         let calls = Calls()
@@ -343,8 +343,8 @@ struct TrainingNightlyTests {
         #expect(result.transcribed == 4 && result.failed == 0 && result.skipped == 0)
         #expect(result.attributed == 2)
         #expect(await calls.list.count == 4)
-        #expect(derived(root, edited) == ["\(edited.id).asr.json", "\(edited.id).attr.json"])
-        #expect(derived(root, fresh) == ["\(fresh.id).asr.json", "\(fresh.id).attr.json"])
+        #expect(derived(edited) == ["\(edited.id).asr.json", "\(edited.id).attr.json"])
+        #expect(derived(fresh) == ["\(fresh.id).asr.json", "\(fresh.id).attr.json"])
         let attribution = vault.store(deviceID: deviceID).readDerived(
             TrainingAttribution.self, id: edited.id, capturedAt: edited.capturedAt, suffix: TrainingAttribution.fileSuffix
         )
@@ -376,15 +376,14 @@ struct TrainingNightlyTests {
             return ""
         })
         #expect(expired.dictations == 0 && expired.transcribed == 0)
-        #expect(derived(root, edited).isEmpty)
+        #expect(derived(edited).isEmpty)
         #expect(vault.reports(now: later).allSatisfy { $0.sources.isEmpty })
         #expect(vault.trends().contains { $0.sources["ios-keyboard"]?.dictations == 2 })
     }
 
     @Test("A clip forgotten during its transcription gets no derived file; an unavailable engine is asked once")
     func forgottenAndUnavailable() async throws {
-        let (vault, root) = vault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = vault()
         let first = try keep(vault, record("one two three", at: now.timeIntervalSince1970 - 900))
         let second = try keep(vault, record("four five six", at: now.timeIntervalSince1970 - 600))
         let store = vault.store(deviceID: deviceID)
@@ -398,16 +397,15 @@ struct TrainingNightlyTests {
         #expect(await calls.list.filter { $0 == "cohere-2b" }.count == 1)
         #expect(result.notes.contains { $0.contains("cohere-2b") && $0.contains("not installed") })
         #expect(result.skipped == 1)
-        #expect(derived(root, second).isEmpty)
-        #expect(derived(root, first).contains("\(first.id).asr.json"))
+        #expect(derived(second).isEmpty)
+        #expect(derived(first).contains("\(first.id).asr.json"))
         let refs = store.readDerived(TrainingReferenceTranscripts.self, id: first.id, capturedAt: first.capturedAt, suffix: TrainingReferenceTranscripts.fileSuffix)
         #expect(refs?.transcripts.map(\.engine) == ["parakeet"])
     }
 
     @Test("At most maxClips clips are transcribed per run, newest first; the rest wait")
     func maxClips() async throws {
-        let (vault, root) = vault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = vault()
         _ = try keep(vault, record("old one", at: now.timeIntervalSince1970 - 900))
         let newest = try keep(vault, record("new one", at: now.timeIntervalSince1970 - 60))
         let result = await TrainingNightly.run(
@@ -422,8 +420,7 @@ struct TrainingNightlyTests {
 
     @Test("A report is deleted once anything it quotes is forgotten or expires; one with no manifest is deleted; derived files go with their dictation")
     func reportSweep() async throws {
-        let (vault, root) = vault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = vault()
         let kept = try keep(vault, record("meet at the kafe"), outcome: .edited, final: "meet at the cafe")
         _ = await TrainingNightly.run(vault: vault, options: .init(retranscribe: false), clock: { now }, transcribe: nil)
         #expect(vault.reports(now: now).count == 1)
@@ -438,7 +435,7 @@ struct TrainingNightlyTests {
         #expect(vault.reports(now: now).count == 1)
 
         #expect(vault.store(deviceID: deviceID).forget(id: kept.id, now: now))
-        #expect(derived(root, kept).isEmpty)
+        #expect(derived(kept).isEmpty)
         // Unreadable at once, before any sweep deletes it.
         #expect(vault.reports(now: now).isEmpty)
         vault.sweep(now: now)
@@ -448,8 +445,7 @@ struct TrainingNightlyTests {
 
     @Test("A report is written only while everything it quotes is still kept")
     func writeChecksSources() throws {
-        let (vault, root) = vault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = vault()
         let kept = try keep(vault, record("hello there"))
         let ref = TrainingSourceRef(deviceID: deviceID, id: kept.id, capturedAt: kept.capturedAt)
         let gone = TrainingSourceRef(deviceID: deviceID, id: UUID().uuidString, capturedAt: kept.capturedAt)
@@ -475,8 +471,7 @@ struct TrainingNightlyTests {
 
     @Test("Approved test cases keep what the pipeline produced, and Delete Everything removes reports and trends")
     func fixturesAndDelete() async throws {
-        let (vault, root) = vault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = vault()
         let fixture = TrainingFixture(id: "f1", approvedAt: 5, source: "ios-keyboard", rawText: "open after word", producedText: "Open after word.", expectedText: "Open Afterword.")
         #expect(vault.addFixture(fixture))
         #expect(vault.fixtures().first?.producedText == "Open after word.")
@@ -489,8 +484,7 @@ struct TrainingNightlyTests {
 
     @Test("maxClips picks the newest clip across every device, not per device")
     func newestAcrossDevices() async throws {
-        let (vault, root) = vault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = vault()
         let newest = try keep(vault, record("new one", at: now.timeIntervalSince1970 - 60))
         let otherID = "22222222-3333-4444-5555-666666666666"
         let other = vault.store(deviceID: otherID)
@@ -510,8 +504,7 @@ struct TrainingNightlyTests {
 
     @Test("A day's trend counts outlive its dictations when a device's window is shorter than the vault's")
     func trendsOutliveSources() async throws {
-        let (vault, root) = vault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = vault()
         vault.store(deviceID: deviceID).updateDevice(creating: TrainingDeviceInfo(deviceID: deviceID, platform: "ios", name: "iPhone"), {
             $0.retentionDays = 7
         }, now: now)
@@ -527,8 +520,7 @@ struct TrainingNightlyTests {
 
     @Test("A report that can't be written makes the run fail")
     func reportWriteFailure() async throws {
-        let (vault, root) = vault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = vault()
         _ = try keep(vault, record("meet at the kafe"), outcome: .edited, final: "meet at the cafe")
         try Data("not a folder".utf8).write(to: root.appendingPathComponent(TrainingVault.reportsFolderName))
         let result = await TrainingNightly.run(vault: vault, options: .init(retranscribe: false), clock: { now }, transcribe: nil)

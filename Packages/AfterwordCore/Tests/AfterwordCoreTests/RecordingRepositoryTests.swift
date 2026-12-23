@@ -4,11 +4,11 @@ import Testing
 
 @Suite("Local Recording Repository and Deletion Invariants")
 struct RecordingRepositoryTests {
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url }
+
     @Test("Save verifies SHA-256, supports multi-engine transcripts, and enforces trash/purge tombstones")
     func saveMultiEngineAndPurge() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-
         let repo = FileRecordingRepository(rootURL: root)
         let sourceAudio = root.appendingPathComponent("capture.aac")
         let audioBytes = Data(repeating: 0xAB, count: 2_048)
@@ -90,8 +90,6 @@ struct RecordingRepositoryTests {
 
     @Test("Purge writes the tombstone before removing files, and a later purge sweeps a crash's leftovers")
     func purgeSweepsLeftoversAfterTombstone() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root)
         let fm = FileManager.default
         let sourceAudio = root.appendingPathComponent("capture.aac")
@@ -128,9 +126,6 @@ struct RecordingRepositoryTests {
 
     @Test("saveRecording rejects corrupted SHA-256 and zero-byte audio")
     func rejectsDigestMismatchAndEmptyAudio() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-
         let repo = FileRecordingRepository(rootURL: root)
         let sourceAudio = root.appendingPathComponent("capture.aac")
         let bytes = Data(repeating: 0x01, count: 1_024)
@@ -154,9 +149,6 @@ struct RecordingRepositoryTests {
 
     @Test("Malformed or mismatched-UUID transcript files do not hide a valid recording or its audio")
     func malformedTranscriptDoesNotHideRecording() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-
         let repo = FileRecordingRepository(rootURL: root)
         let sourceAudio = root.appendingPathComponent("capture.aac")
         let bytes = Data(repeating: 0x22, count: 512)
@@ -206,9 +198,6 @@ struct RecordingRepositoryTests {
 
     @Test("saveTranscript throws recordingNotFound instead of recreating a missing recording directory")
     func saveTranscriptNeverRecreatesMissingDirectory() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-
         let repo = FileRecordingRepository(rootURL: root)
         let missingID = UUID()
         let tx = Transcript(
@@ -227,8 +216,6 @@ struct RecordingRepositoryTests {
 
     @Test("Title updates preserve recording metadata and audio eviction preserves the manifest and transcripts")
     func updateTitleAndEvictLocalAudio() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root)
         let sourceAudio = root.appendingPathComponent("capture.aac")
         let bytes = Data([1, 2, 3])
@@ -284,8 +271,6 @@ struct RecordingRepositoryTests {
 
     @Test("Trash expiration excludes live recordings, tombstones, and the exact cutoff")
     func expiredTrash() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root)
         let now = Date(timeIntervalSince1970: 1_796_060_000)
         let cutoff = now.addingTimeInterval(-30 * 24 * 60 * 60)
@@ -314,10 +299,6 @@ struct RecordingRepositoryTests {
 
     @Test("One holder at a time owns a library; a lock that can't be opened is not mistaken for another copy")
     func exclusiveFileLock() throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AfterwordLockTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
         let url = ExclusiveFileLock.libraryLockURL(libraryRoot: root)
 
         var owner: ExclusiveFileLock?

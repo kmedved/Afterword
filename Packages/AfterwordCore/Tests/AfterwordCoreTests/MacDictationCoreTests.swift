@@ -623,6 +623,7 @@ struct DictationLatencyTests {
 
 @Suite("Dictation History")
 struct DictationHistoryTests {
+    private let folder = TemporaryFolder()
     private let now = Date(timeIntervalSince1970: 1_800_000_000.123)
     private let day: TimeInterval = 86_400
 
@@ -641,11 +642,6 @@ struct DictationHistoryTests {
             insertion: .paste,
             timings: DictationStageTimings(keyDown: 1, keyUp: 2.5, captureEnd: 2.75, asrStart: 2.75, asrEnd: 2.875, insertEnd: 3)
         )
-    }
-
-    private func temporaryFolder() -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("afterword-history-tests-\(UUID().uuidString)", isDirectory: true)
     }
 
     @Test("Add inserts newest first; last skips blank text")
@@ -699,17 +695,14 @@ struct DictationHistoryTests {
 
     @Test("A missing file loads empty without creating anything")
     func loadMissing() {
-        let folder = temporaryFolder()
-        let url = folder.appendingPathComponent("history.json")
+        let url = folder.url.appendingPathComponent("Dictation/history.json")
         #expect(DictationHistory.load(from: url) == DictationHistory())
-        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        #expect(!FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path))
     }
 
     @Test("Save round-trips, creates the folder, and is owner-only and excluded from backup")
     func saveAndLoad() throws {
-        let folder = temporaryFolder()
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let url = folder.appendingPathComponent("Dictation/history.json")
+        let url = folder.url.appendingPathComponent("Dictation/history.json")
         var history = DictationHistory()
         history.add(entry("Older.", age: 60), now: now, retention: 30 * day)
         history.add(entry("Newer."), now: now, retention: 30 * day)
@@ -739,15 +732,12 @@ struct DictationHistoryTests {
 
     @Test("A corrupt file is moved aside and loads empty")
     func corruptFile() throws {
-        let folder = temporaryFolder()
-        defer { try? FileManager.default.removeItem(at: folder) }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let url = folder.appendingPathComponent("history.json")
+        let url = folder.url.appendingPathComponent("history.json")
         try Data("{ not json".utf8).write(to: url)
 
         #expect(DictationHistory.load(from: url) == DictationHistory())
         #expect(!FileManager.default.fileExists(atPath: url.path))
-        let contents = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        let contents = try FileManager.default.contentsOfDirectory(atPath: folder.url.path)
         #expect(contents.count == 1)
         #expect(contents.first?.hasPrefix("history.corrupt-") == true)
         #expect(contents.first?.hasSuffix(".json") == true)

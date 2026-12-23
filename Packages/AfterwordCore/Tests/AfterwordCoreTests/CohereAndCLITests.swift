@@ -4,6 +4,9 @@ import Testing
 
 @Suite("Cohere Model Catalog, Quality Ranking, and CLI Extensions")
 struct CohereAndCLITests {
+    private let folder = TemporaryFolder()
+    private var tmp: URL { folder.url }
+
     @Test("Cohere catalog defines 2B GPU and 2.0 Nano ANE presets and 14 supported languages")
     func catalogPresetsAndLanguages() {
         #expect(CohereModelCatalog.engineID == "cohere")
@@ -31,15 +34,11 @@ struct CohereAndCLITests {
 
     @Test("AfterwordCLI supports --engine cohere and `dictation last`")
     func cliCohereAndDictationLast() async throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("afterword-cli-cohere-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-
+        let root = tmp
         let repo = FileRecordingRepository(rootURL: root)
         let id = UUID()
         let created = Date(timeIntervalSince1970: 1_760_000_000)
         let audioTmp = root.appendingPathComponent("clip.aac")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let sampleBytes = Data([0xFF, 0xF1, 0x50, 0x80])
         try sampleBytes.write(to: audioTmp)
         let digest = AudioDigest.sha256Hex(data: sampleBytes)
@@ -164,11 +163,8 @@ struct CohereAndCLITests {
 
     @Test("Pure-Swift SafetensorsFile and CohereMetalModelConverter convert mini checkpoint with BatchNorm fold and alignment heads")
     func safetensorsAndMetalConverterRoundTrip() throws {
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("afterword-cohere-metal-conv-\(UUID().uuidString)", isDirectory: true)
         let srcDir = tmp.appendingPathComponent("src", isDirectory: true)
         let outDir = tmp.appendingPathComponent("out", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
 
         // Known values to test the BatchNorm fold and the bridge matmul.
         let D = 8, ks = CohereMiniSnapshot.kernel
@@ -267,11 +263,6 @@ struct CohereAndCLITests {
 
     @Test("SafetensorsFile throws cleanly on malformed headers, negative/overflowing shapes, bounds, and dtypes")
     func safetensorsErrorPaths() throws {
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("afterword-sf-err-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-
         func writeRaw(_ name: String, headerLen: UInt64, body: Data = Data()) throws -> URL {
             let url = tmp.appendingPathComponent(name)
             var data = Data()
@@ -378,11 +369,8 @@ struct CohereAndCLITests {
         for j in 0..<16 { #expect(packed[16 + j] == 0) }
 
         // 3. Full FP16 -> Q8/Q4 atomic directory upgrade (DD = 32 so Q4 decoder + dec.head.w are exercised)
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("afterword-cohere-q8q4-upgrade-\(UUID().uuidString)", isDirectory: true)
         let srcDir = tmp.appendingPathComponent("src", isDirectory: true)
         let fp16Dir = tmp.appendingPathComponent("fp16", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
         try CohereMiniSnapshot.write(to: srcDir)
 
         let fp16Index = try CohereMetalModelConverter.convert(
