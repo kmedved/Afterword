@@ -120,6 +120,13 @@ extension FullKeyboardEngine {
         return body()
     }
 
+    /// Whether the host's `reported` is of `text`: all of it, or its end, from a host that shows only the last
+    /// few hundred characters. Fewer than 64 could end any text.
+    func isReport(_ reported: String?, of text: String) -> Bool {
+        guard let reported else { return false }
+        return reported == text || reported.count >= 64 && text.hasSuffix(reported)
+    }
+
     /// Whether the host proxy is still behind Afterword's most recent edit.
     var hostIsBehind: Bool {
         guard let shadow = hostShadow, !shadow.sawExpected, clock() <= shadow.until,
@@ -172,8 +179,8 @@ extension FullKeyboardEngine {
         }
         guard target.hasText, let reported = textBefore, !reported.isEmpty else { return false }
         // The whole of it, or its end: a host that shows only the last few hundred characters
-        // drops the front of a long text as it grows.
-        return shadow.expected.hasSuffix(reported)
+        // drops the front of a long text as it grows. Once it has shown the edit, a short end is someone else's.
+        return isReport(reported, of: shadow.expected) || !shadow.sawExpected && shadow.expected.hasSuffix(reported)
     }
 
     /// The text before the cursor as word boundaries, suggestions, and casing read it: the host's,
@@ -249,10 +256,11 @@ extension FullKeyboardEngine {
     }
 
     /// Marks `hostShadow` settled once the host catches up, keeping it so duplicate UIKit
-    /// `textDidChange()` notifications for the same edit remain recognized as echoes.
+    /// `textDidChange()` notifications for the same report remain recognized as echoes.
     func settleTypingContext() {
         guard hostShadow != nil, !hostIsBehind else { return }
         if target.hasText { hostShadow?.sawHasText = true }
         hostShadow?.sawExpected = true
+        hostShadow?.expected = textBefore ?? ""
     }
 }

@@ -189,6 +189,19 @@ final class TypingRegressionTests: XCTestCase {
         )
     }
 
+    /// The app taking away the front of the text (a name made a chip) is its own edit, though the end it leaves is what
+    /// the keys typed: the space left starts a sentence.
+    func testTextTheAppTakesAwayIsItsOwnEdit() throws {
+        let keys = try TestEngine()
+        try keys.type("hello ")
+        keys.engine.textDidChange()
+        keys.field.text = " "
+        keys.field.cursor = 1
+        keys.engine.textDidChange()
+        try keys.type("teh ")
+        XCTAssertEqual(keys.field.text, " The ")
+    }
+
     func testDeletingASelectionKeepsTheTextBeforeIt() throws {
         XCTAssertEqual(try type("⌫moon", host: SlowField("Hello there. ", selected: "Sun", after: " is big")), "Hello there. Moon")
         XCTAssertEqual(try type("⌫ ", host: SlowField("I saw teh ", selected: "big", after: " fox")), "I saw teh  ")
