@@ -66,6 +66,20 @@ enum DictationLanguageCode {
     }
 }
 
+/// The English number words, for every rule that reads them.
+enum EnglishNumbers {
+    static let digits: [String: Int] = [
+        "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    ]
+    static let teens: [String: Int] = [
+        "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+        "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    ]
+    static let tens: [String: Int] = [
+        "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+    ]
+}
+
 /// Alternating words (letters, digits, apostrophes) and the separators between them.
 struct SpokenToken {
     let text: String
@@ -75,21 +89,24 @@ struct SpokenToken {
 
     static func tokens(in text: String) -> [SpokenToken] {
         var tokens: [SpokenToken] = []
-        var rest = text[...]
+        var start = text.startIndex
         func isWord(_ character: Character) -> Bool {
             character.isLetter || character.isNumber || character == "'" || character == "’"
         }
-        while let first = rest.first {
-            let word = isWord(first)
-            let run = String(rest.prefix { isWord($0) == word })
+        while start < text.endIndex {
+            let word = isWord(text[start])
+            let end = text[start...].firstIndex { isWord($0) != word } ?? text.endIndex
+            let run = String(text[start..<end])
             tokens.append(SpokenToken(text: run, isWord: word, folded: word ? fold(run) : run))
-            rest = rest.dropFirst(run.count)
+            start = end
         }
         return tokens
     }
 
     static func fold(_ text: String) -> String {
-        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).replacingOccurrences(of: "’", with: "'")
+        // Nearly every word is ASCII, where lowercasing is all there is to fold.
+        if text.utf8.allSatisfy({ $0 < 0x80 }) { return text.lowercased() }
+        return text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).replacingOccurrences(of: "’", with: "'")
     }
 }
 

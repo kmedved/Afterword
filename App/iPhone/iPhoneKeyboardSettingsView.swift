@@ -623,7 +623,7 @@ struct iPhoneKeyboardSettingsView: View {
             .accessibilityLabel("Warm session: \(title)")
     }
 
-    private func selectCloudModel(_ choice: DictationCloudModel) {
+    private func selectCloudModel(_ choice: CloudTextModel) {
         if model.preferences.hostCloudModel.provider != choice.provider { cloudKeyDraft = "" }
         var config = PhoneDictationCleanup.cloudConfig
         config.model = choice
@@ -692,7 +692,7 @@ struct iPhoneKeyboardSettingsView: View {
                 get: { model.preferences.hostCloudModel },
                 set: selectCloudModel
             )) {
-                ForEach(DictationCloudModel.allCases) { choice in
+                ForEach(CloudTextModel.forCleanup) { choice in
                     Text(choice.displayName).tag(choice)
                 }
             }
@@ -1161,7 +1161,7 @@ private struct KeyboardTranslationSettingsView: View {
         let onDevice = PhoneDictationCleanup.foundationModelsAvailability()
         Section {
             Picker("Translator", selection: model.binding(\.translation.model)) {
-                ForEach(TranslationCloudModel.allCases) { Text($0.displayName).tag($0) }
+                ForEach(CloudTextModel.forTranslation) { Text($0.translationName).tag($0) }
             }
             .onChange(of: settings.model.provider) { _, _ in keyDraft = "" }
             if hasKey {

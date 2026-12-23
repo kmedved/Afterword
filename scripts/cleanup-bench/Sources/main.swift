@@ -30,7 +30,7 @@ struct CloudStage: DictationCleanupStage {
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
-        return withoutWrappers(try await CloudCleanupClient().cleanup(prompt: built, apiKey: apiKey, config: config))
+        return withoutWrappers(try await CloudTextClient().cleanup(prompt: built, apiKey: apiKey, config: config))
     }
 }
 
@@ -69,8 +69,8 @@ func resolveStage(_ name: String) async -> (stage: (any DictationCleanupStage)?,
             ? (CleanupTaggerStage(tagger: tagger), "Ready (CleanupTaggerStage)", CleanupTaggerStage.deadline)
             : (nil, "The model did not load", CleanupTaggerStage.deadline)
     default:
-        guard let model = DictationCloudModel(rawValue: name) else {
-            let models = DictationCloudModel.allCases.map(\.rawValue).joined(separator: ", ")
+        guard let model = CloudTextModel(rawValue: name) else {
+            let models = CloudTextModel.forCleanup.map(\.rawValue).joined(separator: ", ")
             return (nil, "Unknown --stage \(name) (fm, tagger-prod, \(models))", .zero)
         }
         let variable = switch model.provider {

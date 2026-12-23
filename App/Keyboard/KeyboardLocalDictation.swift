@@ -1933,23 +1933,14 @@ enum KeyboardFoundationCleanup {
 enum KeyboardCloudCleanup {
     private static let keychainService = "com.kmedved.afterword.dictation"
     private static let deadline: Duration = .milliseconds(2_000)
-    private static let client = CloudCleanupClient()
+    private static let client = CloudTextClient()
 
     /// Opens the provider's connection as a dictation starts, sending nothing of it, so its text
     /// doesn't wait for the TLS handshake (about 150 ms on the iPhone Duo). `client` uses the
     /// same session.
-    static func openConnection(for model: DictationCloudModel) {
+    static func openConnection(for model: CloudTextModel) {
         Task.detached(priority: .utility) {
-            guard loadAPIKey(for: model.provider) != nil else { return }
-            let endpoint = switch model.provider {
-            case .google: GeminiCleanupClient.endpointURL(for: model)
-            case .anthropic: AnthropicCleanupClient.endpointURL
-            case .openai: OpenAICleanupClient.endpointURL
-            }
-            guard let root = URL(string: "/", relativeTo: endpoint) else { return }
-            var request = URLRequest(url: root, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
-            request.httpMethod = "HEAD"
-            _ = try? await URLSession.shared.data(for: request)
+            if loadAPIKey(for: model.provider) != nil { CloudTextClient.openConnection(for: model) }
         }
     }
 
@@ -1996,6 +1987,19 @@ enum KeyboardCloudCleanup {
         let raced = await race(prompt: built, apiKey: apiKey, config: config, deadline: deadline)
         let ms = started.duration(to: .now).milliseconds
 
+        /// In Automatic, true, after a log line: the dictation's own reports Fast Local, so only this one
+        /// shows a dead key or a slow network.
+        func runsFastLocalInstead(_ reason: String) -> Bool {
+            guard preferences.hostCleanupTier == .automatic, !Task.isCancelled else { return false }
+            KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("cloud cleanup:", [
+                ("result", "unavailable"),
+                ("engine", model.rawValue),
+                ("reason", reason),
+                ("ms", String(ms)),
+            ]))
+            return true
+        }
+
         switch raced {
         case .value(.success(let raw)):
             let stripped = KeyboardFoundationCleanup.stripWrappers(raw)
@@ -2008,33 +2012,8 @@ enum KeyboardCloudCleanup {
                 wasCold: nil
             )
         case .value(.failure(let error)):
-            let reason: String
-            if let cloudErr = error as? AnthropicCleanupError {
-                switch cloudErr {
-                case .missingAPIKey: reason = "missing_key"
-                case .deniedApp: reason = "denied_app"
-                case .secureTarget: reason = "secure_target"
-                case .httpError(let code, _): reason = "http_\(code)"
-                case .refused(let why): reason = "refused_\(why)"
-                case .unexpectedStopReason(let why): reason = "stop_\(why)"
-                case .emptyOutput: reason = "empty"
-                case .invalidResponse: reason = "invalid_json"
-                }
-            } else {
-                let ns = error as NSError
-                reason = "\(ns.domain):\(ns.code)"
-            }
-            if preferences.hostCleanupTier == .automatic, !Task.isCancelled,
-               AutomaticCleanupStage.isUnavailable(error) {
-                // The dictation's own line reports Fast Local, so only this one shows a dead key.
-                KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("cloud cleanup:", [
-                    ("result", "unavailable"),
-                    ("engine", model.rawValue),
-                    ("reason", reason),
-                    ("ms", String(ms)),
-                ]))
-                return nil
-            }
+            let reason = CloudTextError.label(for: error)
+            if AutomaticCleanupStage.isUnavailable(error), runsFastLocalInstead(reason) { return nil }
             return KeyboardFoundationCleanup.Outcome(
                 text: formatted, status: "failed", milliseconds: ms, wasCold: nil, reason: reason
             )
@@ -2043,6 +2022,8 @@ enum KeyboardCloudCleanup {
                 text: formatted, status: "skipped", milliseconds: ms, wasCold: nil, reason: "hidden"
             )
         case .deadline:
+            // Fast Local takes 10-20 ms, so a slow network still gets a cleanup.
+            if runsFastLocalInstead("deadline") { return nil }
             return KeyboardFoundationCleanup.Outcome(
                 text: formatted, status: "timedOut", milliseconds: ms, wasCold: nil, reason: "deadline"
             )

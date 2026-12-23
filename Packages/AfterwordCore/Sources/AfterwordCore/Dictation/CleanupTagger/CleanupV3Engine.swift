@@ -158,11 +158,6 @@ nonisolated final class CleanupV3Engine: @unchecked Sendable {
         }
     }
 
-    /// Blocks until the queue has finished any load in flight (tests and benchmarks).
-    func waitForQueue() {
-        queue.sync {}
-    }
-
     /// The cleaned text, or nil when the model isn't loaded yet (it starts loading; this call
     /// never waits for it), the budget runs out, or anything fails.
     func cleanIfLoaded(

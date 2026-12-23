@@ -767,7 +767,7 @@ struct TranslateHoldTests {
 struct KeyboardTranslatorTests {
     @Test("The keyboard's translator sends the message to the chosen model with the saved key")
     func cloudPath() async {
-        let client = CloudTranslationClient { request in
+        let client = CloudTextClient { request in
             #expect(request.value(forHTTPHeaderField: "x-api-key") == "sk-ant-test")
             let data = try JSONSerialization.data(withJSONObject: ["stop_reason": "end_turn", "content": [["type": "text", "text": "在路上了。"]]])
             return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
@@ -783,7 +783,7 @@ struct KeyboardTranslatorTests {
 
     @Test("Offline with the fallback off, the English stays and nothing else is tried")
     func offline() async {
-        let client = CloudTranslationClient { _ in throw URLError(.notConnectedToInternet) }
+        let client = CloudTextClient { _ in throw URLError(.notConnectedToInternet) }
         let translator = KeyboardTranslator(client: client, loadKey: { _ in "key" }, registry: .init())
         var settings = enabled
         settings.onDeviceFallback = false

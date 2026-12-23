@@ -108,7 +108,7 @@ struct LocalLLMCleanupStage: DictationCleanupStage, Sendable {
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         guard !request.isSecureTarget else {
-            throw AnthropicCleanupError.secureTarget
+            throw CloudTextError.secureTarget
         }
         guard let url = URL(string: config.localLLMEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             throw CleanupServiceError.invalidEndpoint("Invalid local LLM URL.")
@@ -160,7 +160,7 @@ struct CloudCleanupStage: DictationCleanupStage, Sendable {
     let config: DictationCloudCleanupConfig
     let extraDeniedBundleIDs: [String]
     let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
-    let client: CloudCleanupClient
+    let client: CloudTextClient
     let log: AppLog?
 
     init(
@@ -172,7 +172,7 @@ struct CloudCleanupStage: DictationCleanupStage, Sendable {
             defer { MacKeychainKeyCache.shared.refresh(provider) }
             return MacKeychainKeyCache.shared.key(for: provider)
         },
-        client: CloudCleanupClient = CloudCleanupClient(),
+        client: CloudTextClient = CloudTextClient(),
         log: AppLog? = nil
     ) {
         self.config = config
@@ -182,33 +182,18 @@ struct CloudCleanupStage: DictationCleanupStage, Sendable {
         self.log = log
     }
 
-    /// Opens the provider's connection while the user is still speaking, so the text doesn't wait for
-    /// a TLS handshake (about 150 ms). It sends nothing of the dictation, and no key; `client` uses
-    /// the same session.
-    static func openConnection(for model: DictationCloudModel) {
-        let endpoint = switch model.provider {
-        case .google: GeminiCleanupClient.endpointURL(for: model)
-        case .anthropic: AnthropicCleanupClient.endpointURL
-        case .openai: OpenAICleanupClient.endpointURL
-        }
-        guard let root = URL(string: "/", relativeTo: endpoint) else { return }
-        var request = URLRequest(url: root, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
-        request.httpMethod = "HEAD"
-        URLSession.shared.dataTask(with: request).resume()
-    }
-
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         guard !request.isSecureTarget else {
-            throw AnthropicCleanupError.secureTarget
+            throw CloudTextError.secureTarget
         }
         guard !DictationPrivacyDenyList.isDenied(
             bundleID: request.appBundleID,
             extraDenied: extraDeniedBundleIDs
         ) else {
-            throw AnthropicCleanupError.deniedApp
+            throw CloudTextError.deniedApp
         }
         guard let apiKey = apiKeyProvider(config.model.provider), !apiKey.isEmpty else {
-            throw AnthropicCleanupError.missingAPIKey
+            throw CloudTextError.missingAPIKey
         }
         let built = DictationCleanupPromptBuilder.build(
             request: request,
@@ -220,7 +205,7 @@ struct CloudCleanupStage: DictationCleanupStage, Sendable {
         } catch {
             // Automatic cleans up on-device after most of these, so only this line shows a dead key.
             if !Task.isCancelled {
-                log?.warning("Cloud cleanup failed (\(config.model.provider.shortName) \(TranslationPipeline.reason(for: error)))")
+                log?.warning("Cloud cleanup failed (\(config.model.provider.shortName) \(CloudTextError.label(for: error)))")
             }
             throw error
         }

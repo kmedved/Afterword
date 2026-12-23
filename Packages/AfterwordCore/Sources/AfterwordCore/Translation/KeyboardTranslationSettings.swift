@@ -47,74 +47,6 @@ public enum TranslationTone: String, Codable, CaseIterable, Sendable, Identifiab
     }
 }
 
-/// The cloud models the 中 key can translate with, through the same BYOK keys as cloud cleanup.
-/// Chosen from the CBT-12 and CBT-14 bake-offs (30 casual texts, interleaved runs): Claude Sonnet
-/// 5.5 read most like a native texter and is the default (DEC-19); Haiku is the fastest; GPT-6.2
-/// Sol matched Sonnet's tone with no slips but is about 0.4 s slower; Gemini 3.5 Flash-Lite is
-/// the slangiest and once changed a name; GPT-6.1 Terra is the slowest and most literal.
-public enum TranslationCloudModel: String, Codable, CaseIterable, Sendable, Identifiable {
-    case sonnet55 = "claude-sonnet-5-5"
-    case haiku55 = "claude-haiku-5-5"
-    case gpt62Sol = "gpt-6.2-sol"
-    case gemini35FlashLite = "gemini-3.5-flash-lite"
-    case gpt61Terra = "gpt-6.1-terra"
-
-    public static let `default`: TranslationCloudModel = .sonnet55
-
-    public var id: String { rawValue }
-
-    public var provider: DictationCloudProvider {
-        switch self {
-        case .sonnet55, .haiku55: .anthropic
-        case .gpt62Sol, .gpt61Terra: .openai
-        case .gemini35FlashLite: .google
-        }
-    }
-
-    public var displayName: String {
-        switch self {
-        case .sonnet55: "Claude Sonnet 5.5 (Most natural · Recommended)"
-        case .haiku55: "Claude Haiku 5.5 (Fastest)"
-        case .gpt62Sol: "GPT-6.2 Sol (Natural · Slower)"
-        case .gemini35FlashLite: "Gemini 3.5 Flash-Lite (Slangy)"
-        case .gpt61Terra: "GPT-6.1 Terra (Literal · Slowest)"
-        }
-    }
-
-    public var shortName: String {
-        switch self {
-        case .sonnet55: "Sonnet 5.5"
-        case .haiku55: "Haiku 5.5"
-        case .gpt62Sol: "GPT-6.2 Sol"
-        case .gemini35FlashLite: "Gemini Flash-Lite"
-        case .gpt61Terra: "GPT-6.1 Terra"
-        }
-    }
-
-    /// Anthropic `thinking.type` (no standalone thinking, as cleanup sends).
-    public var anthropicThinkingType: String? {
-        switch self {
-        case .sonnet55: "between_tools"
-        case .haiku55: "disabled"
-        default: nil
-        }
-    }
-
-    /// Gemini `thinkingConfig.thinkingLevel`.
-    public var geminiThinkingLevel: String? {
-        self == .gemini35FlashLite ? "MINIMAL" : nil
-    }
-
-    /// OpenAI Responses `reasoning.effort`. Sol rejects "none" (CBT-14), so it runs at "low".
-    public var openAIReasoningEffort: String? {
-        switch self {
-        case .gpt62Sol: "low"
-        case .gpt61Terra: "none"
-        default: nil
-        }
-    }
-}
-
 /// One name or family term the translation keeps consistent: "Lily" kept as written (an empty
 /// `chinese`), or "Grandma" always as 奶奶.
 public struct TranslationGlossaryEntry: Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -152,7 +84,8 @@ public struct KeyboardTranslationSettings: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var script: ChineseScript
     public var tone: TranslationTone
-    public var model: TranslationCloudModel
+    /// One of `CloudTextModel.forTranslation`.
+    public var model: CloudTextModel
     /// With no key, no connection, or a failed cloud reply, Apple Foundation Models translates on
     /// the iPhone instead (DEC-19), and the strip says "On-device".
     public var onDeviceFallback: Bool
@@ -166,7 +99,7 @@ public struct KeyboardTranslationSettings: Codable, Equatable, Sendable {
         enabled: Bool = false,
         script: ChineseScript = .simplified,
         tone: TranslationTone = .casual,
-        model: TranslationCloudModel = .default,
+        model: CloudTextModel = .sonnet55,
         onDeviceFallback: Bool = true,
         glossary: [TranslationGlossaryEntry] = [],
         showPinyin: Bool = false,
@@ -212,7 +145,7 @@ public struct KeyboardTranslationSettings: Codable, Equatable, Sendable {
         enabled = value(.enabled, defaults.enabled)
         script = raw(.script, defaults.script)
         tone = raw(.tone, defaults.tone)
-        model = raw(.model, defaults.model)
+        model = CloudTextModel(saved: value(.model, nil), among: CloudTextModel.forTranslation) ?? defaults.model
         onDeviceFallback = value(.onDeviceFallback, defaults.onDeviceFallback)
         glossary = value(.glossary, defaults.glossary)
         showPinyin = value(.showPinyin, defaults.showPinyin)

@@ -14,7 +14,7 @@ enum CleanupReconstruction {
 
     /// Words that never keep a trailing comma when the filler after them is removed:
     /// "Can you, um, send" -> "Can you send".
-    private static let noComma: Set<String> = [
+    static let noComma: Set<String> = [
         "a", "an", "the", "to", "of", "for", "with", "at", "in", "on", "from", "by", "about", "into", "onto", "my",
         "your", "his", "her", "our", "their", "its", "i", "we", "you", "he", "she", "they", "can",
         "could", "would", "will", "should", "shall", "may", "might", "must", "do", "does", "did", "is",

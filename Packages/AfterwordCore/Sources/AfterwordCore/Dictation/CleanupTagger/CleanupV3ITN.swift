@@ -16,17 +16,9 @@ nonisolated enum CleanupV3SpanKind: CaseIterable, Equatable, Sendable {
 /// Only intact surviving spans tagged by the model are formatted; unrecognized spans return `nil`
 /// so the caller keeps the words as heard.
 nonisolated enum CleanupV3ITN {
-    private static let onesTable: [String: UInt64] = [
-        "zero": 0, "oh": 0, "one": 1, "two": 2, "three": 3, "four": 4,
-        "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
-        "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
-        "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
-    ]
-
-    private static let tensTable: [String: UInt64] = [
-        "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
-        "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
-    ]
+    private static let onesTable = EnglishNumbers.digits.merging(EnglishNumbers.teens) { $1 }.merging(["oh": 0]) { $1 }
+        .mapValues { UInt64($0) }
+    private static let tensTable = EnglishNumbers.tens.mapValues { UInt64($0) }
 
     private static let scalesTable: [String: UInt64] = [
         "thousand": 1_000,
@@ -94,8 +86,6 @@ nonisolated enum CleanupV3ITN {
         pattern: "^(?:[$\u{20ac}\u{a3}]?\\d[\\d,]*(?:\\.\\d+)?(?:%|k|st|nd|rd|th)?|\\d{1,2}:\\d{2}(?:am|pm)?)$"
     )
     private static let hostTLDRegex = try! NSRegularExpression(pattern: "[a-z0-9]\\.([a-z]{2,})$")
-    private static let codeMarkRegex = try! NSRegularExpression(pattern: "[_/\\-.:@#=~+]")
-    private static let identifierRegex = try! NSRegularExpression(pattern: "^[a-z][a-z0-9]*$")
     private static let leadRegex = try! NSRegularExpression(pattern: "^[(\\[{\"\u{201c}\u{2018}\u{2014}\u{2013}]+")
     private static let trailRegex = try! NSRegularExpression(pattern: "[,.?!:;)\\]}\u{201d}\u{2019}\"]+$")
 

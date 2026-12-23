@@ -329,7 +329,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     /// Missing tiers are unconfigured. Unknown saved choices stay on device.
     public var hostCleanupTier: DictationCleanupTier
     /// Selected model for Automatic and Cloud AI in the keyboard and warm session.
-    public var hostCloudModel: DictationCloudModel
+    public var hostCloudModel: CloudTextModel
     /// Settings › Keyboard › Translation: the 中 key (off by default) and how it translates.
     /// Missing in older files, it reads as the defaults (off).
     public var translation: KeyboardTranslationSettings
@@ -346,7 +346,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         formatting: DictationFormatter.Options = .standard,
         vocabulary: DictationVocabulary = DictationVocabulary(),
         hostCleanupTier: DictationCleanupTier = .automatic,
-        hostCloudModel: DictationCloudModel = .gemini35FlashLite,
+        hostCloudModel: CloudTextModel = .gemini35FlashLite,
         translation: KeyboardTranslationSettings = .default
     ) {
         self.style = style
@@ -392,7 +392,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         hostCleanupTier = container.contains(.hostCleanupTier)
             ? value(.hostCleanupTier, .localTagger) : defaults.hostCleanupTier
         let rawCloudModel = (try? container.decodeIfPresent(String.self, forKey: .hostCloudModel)) ?? nil
-        hostCloudModel = rawCloudModel.flatMap(DictationCloudModel.init(rawValue:)) ?? defaults.hostCloudModel
+        hostCloudModel = CloudTextModel(saved: rawCloudModel, among: CloudTextModel.forCleanup) ?? defaults.hostCloudModel
         translation = value(.translation, defaults.translation)
     }
 }

@@ -19,14 +19,20 @@ import Foundation
 ///   flags (`-v`, `-m`) require a known CLI command or preceding flag context (`git commit -m`).
 enum SpokenCodeSymbols {
     private struct Token {
-        var text: String
+        let core: String
+        /// Kept, not computed: every step asks for it several times a word.
+        let lower: String
         var trailingPunctuation: String
-        var leadingPunctuation: String
+        let leadingPunctuation: String
 
-        var core: String { text }
-        var lower: String { text.lowercased() }
+        init(_ core: String, trailingPunctuation: String, leadingPunctuation: String) {
+            self.core = core
+            self.lower = core.lowercased()
+            self.trailingPunctuation = trailingPunctuation
+            self.leadingPunctuation = leadingPunctuation
+        }
 
-        var raw: String { leadingPunctuation + text + trailingPunctuation }
+        var raw: String { leadingPunctuation + core + trailingPunctuation }
     }
 
     private static let leadingMarks: Set<Character> = ["(", "[", "{", "\"", "“", "‘", "'", "`"]
@@ -94,17 +100,25 @@ enum SpokenCodeSymbols {
         "swiftformat", "swiftlint", "claude", "codex", "github", "vscode",
     ]
 
-    /// Common CLI executables after which `"dash <single-letter>"` is a short option flag.
-    private static let knownCLICommands: Set<String> = [
-        "git", "swift", "xcodebuild", "xcrun", "ls", "grep", "rg", "find", "fd", "curl", "ssh", "scp", "rsync",
-        "rm", "cp", "mv", "mkdir", "chmod", "chown", "tar", "zip", "unzip", "gzip", "sed", "awk", "sort", "uniq",
-        "head", "tail", "wc", "cat", "ps", "kill", "lsof", "open", "say", "afconvert", "ffmpeg", "python", "python3",
-        "pytest", "pip", "uv", "node", "npm", "npx", "pnpm", "yarn", "bun", "cargo", "rustc", "go", "docker",
-        "kubectl", "helm", "terraform", "gh", "jq", "make", "cmake", "ninja", "afterword", "claude", "codex",
+    /// CLI executables that are nothing but that, after which even "dash a" is a flag ("ls dash a").
+    private static let knownExecutables: Set<String> = [
+        "git", "xcodebuild", "xcrun", "ls", "grep", "rg", "fd", "ssh", "scp", "rsync", "rm", "cp", "mv", "mkdir", "chmod",
+        "chown", "tar", "unzip", "gzip", "sed", "awk", "uniq", "wc", "ps", "lsof", "afconvert", "ffmpeg", "python3",
+        "pytest", "pip", "uv", "npm", "npx", "pnpm", "rustc", "docker", "kubectl", "gh", "jq", "cmake",
+    ]
+
+    /// Those, and commands and subcommands that are also everyday words ("make", "status"), after which
+    /// `"dash <single-letter>"` is a short option flag, but "dash a" and "dash I" are not.
+    private static let knownCLICommands = knownExecutables.union([
+        "swift", "find", "curl", "zip", "sort", "head", "tail", "cat", "kill", "open", "say", "python", "node", "yarn",
+        "bun", "cargo", "go", "helm", "terraform", "make", "ninja", "afterword", "claude", "codex", "cd",
         // Common git / swift / docker subcommands that precede short flags
         "commit", "checkout", "switch", "branch", "log", "diff", "status", "push", "pull", "fetch", "rebase",
         "merge", "stash", "reset", "add", "test", "build", "run", "exec", "apply", "delete", "get", "describe",
-    ]
+    ])
+
+    /// Folders at the top of the disk: "cat slash etc slash hosts" is "cat /etc/hosts".
+    private static let absoluteRoots: Set<String> = ["usr", "etc", "tmp", "var", "opt", "private", "Applications", "Users", "Library"]
 
     /// Formats spoken code symbols and casing commands line by line (preserving line breaks).
     static func format(_ text: String, language: String?) -> String {
@@ -139,7 +153,7 @@ enum SpokenCodeSymbols {
         let leading = raw.dropLast(core.count)
         let unmarked = core
         while core.count > 1, let last = core.last, trailingMarks.contains(last) { core.removeLast() }
-        return Token(text: String(core), trailingPunctuation: String(unmarked.dropFirst(core.count)), leadingPunctuation: String(leading))
+        return Token(String(core), trailingPunctuation: String(unmarked.dropFirst(core.count)), leadingPunctuation: String(leading))
     }
 
     private static func isIdentifierWord(_ text: String) -> Bool {
@@ -181,7 +195,7 @@ enum SpokenCodeSymbols {
     }
 
     private static func joined(_ text: String, opening: Token, closing: Token) -> Token {
-        Token(text: text, trailingPunctuation: closing.trailingPunctuation, leadingPunctuation: opening.leadingPunctuation)
+        Token(text, trailingPunctuation: closing.trailingPunctuation, leadingPunctuation: opening.leadingPunctuation)
     }
 
     // MARK: Casing commands
@@ -268,14 +282,18 @@ enum SpokenCodeSymbols {
             else if ["dash", "double"].contains(where: { isBare($0, tokens, i, mayOpen: true) }), isBare("dash", tokens, i + 1) { 2 }
             else { nil }
         if let long, i + long < tokens.count, tokens[i + long].leadingPunctuation.isEmpty,
-           let (words, end) = chain(tokens, from: i + long, joiners: ["dash", "hyphen"], accepts: { token, _ in isValidFlagToken(token.core) }) {
+           let (words, end) = chain(tokens, from: i + long, joiners: ["dash", "hyphen"], accepts: { token, number in
+               // "dash dash parallel dash dash verbose" is two flags, and "dash dash force dash m" too.
+               isValidFlagToken(token.core) && (number == 0 || (token.lower != "dash" && token.core.count > 1))
+           }) {
             // A pause the engine heard before the flag ("run tests, dash dash verbose") goes.
             if output.last?.trailingPunctuation == "," { output[output.count - 1].trailingPunctuation = "" }
             let name = words.map { $0.core.lowercased() }.joined(separator: "-")
             return (joined("--" + name, opening: tokens[i], closing: words[words.count - 1]), end)
         }
         guard isBare("dash", tokens, i, mayOpen: true), i + 1 < tokens.count, tokens[i + 1].leadingPunctuation.isEmpty,
-              tokens[i + 1].core.count == 1, isValidFlagToken(tokens[i + 1].core), hasCLIContext(preceding: output) else { return nil }
+              tokens[i + 1].core.count == 1, isValidFlagToken(tokens[i + 1].core), tokens[i + 1].core != "I",
+              hasCLIContext(preceding: output, commands: tokens[i + 1].lower == "a" ? knownExecutables : knownCLICommands) else { return nil }
         return (joined("-" + tokens[i + 1].core, opening: tokens[i], closing: tokens[i + 1]), i + 2)
     }
 
@@ -284,11 +302,11 @@ enum SpokenCodeSymbols {
         return word.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
     }
 
-    private static func hasCLIContext(preceding output: [Token]) -> Bool {
+    private static func hasCLIContext(preceding output: [Token], commands: Set<String>) -> Bool {
         guard !output.isEmpty else { return false }
         for token in output.suffix(4).reversed() {
             if token.core.hasPrefix("-") && token.core.count >= 2 { return true }
-            if knownCLICommands.contains(token.lower) { return true }
+            if commands.contains(token.lower) { return true }
             if !token.trailingPunctuation.isEmpty && token.trailingPunctuation != "," { break }
         }
         return false
@@ -307,11 +325,21 @@ enum SpokenCodeSymbols {
         return (joined(name, opening: tokens[i], closing: words[words.count - 1]), end)
     }
 
-    /// "docs slash decisions" -> docs/decisions, when it looks like a path.
+    /// "docs slash decisions" -> docs/decisions, when it looks like a path; "slash etc slash hosts" -> /etc/hosts.
     private static func slashes(_ tokens: [Token], _ i: Int, _: inout [Token]) -> (Token, Int)? {
-        guard let (words, end) = chain(tokens, from: i, joiners: ["slash"], accepts: { token, _ in
+        let isAbsolute = isBare("slash", tokens, i, mayOpen: true) && i + 1 < tokens.count
+            && tokens[i + 1].leadingPunctuation.isEmpty && absoluteRoots.contains(tokens[i + 1].core)
+        guard let (words, end) = chain(tokens, from: isAbsolute ? i + 1 : i, joiners: ["slash"], accepts: { token, _ in
             isPathToken(token.core) && !slashStopwords.contains(token.lower)
-        }), words.count > 1 else { return nil }
+        }) else { return nil }
+        if isAbsolute, words.count > 1 || words[0].core == "tmp" {
+            return (joined("/" + words.map(\.core).joined(separator: "/"), opening: tokens[i], closing: words[words.count - 1]), end)
+        }
+        guard words.count > 1 else { return nil }
+        // The path after a command starts at the top of the disk, unless the "command" is a folder ("build").
+        if absoluteRoots.contains(words[1].core), knownCLICommands.contains(words[0].lower), !knownPathRoots.contains(words[0].lower) {
+            return nil
+        }
         let looksLikePath = words.count > 2 || knownPathRoots.contains(words[0].lower) || words.contains {
             $0.core.contains(where: { "._-".contains($0) }) || $0.core.dropFirst().contains(where: \.isUppercase)
         }

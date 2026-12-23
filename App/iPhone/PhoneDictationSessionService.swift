@@ -1606,13 +1606,13 @@ struct PhoneCloudCleanupStage: DictationCleanupStage {
 
     let config: DictationCloudCleanupConfig
     let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
-    var client = CloudCleanupClient()
+    var client = CloudTextClient()
     var log: AppLog?
 
     func cleanup(_ request: DictationCleanupRequest) async throws -> String {
-        guard !request.isSecureTarget else { throw AnthropicCleanupError.secureTarget }
+        guard !request.isSecureTarget else { throw CloudTextError.secureTarget }
         guard let apiKey = apiKeyProvider(config.model.provider), !apiKey.isEmpty else {
-            throw AnthropicCleanupError.missingAPIKey
+            throw CloudTextError.missingAPIKey
         }
         let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
         do {
@@ -1621,7 +1621,7 @@ struct PhoneCloudCleanupStage: DictationCleanupStage {
         } catch {
             // Automatic runs Fast Local after most of these, so only this line shows a dead key.
             if !Task.isCancelled {
-                log?.warning("Cloud cleanup failed (\(config.model.provider.shortName) \(TranslationPipeline.reason(for: error)))")
+                log?.warning("Cloud cleanup failed (\(config.model.provider.shortName) \(CloudTextError.label(for: error)))")
             }
             throw error
         }

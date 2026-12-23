@@ -32,7 +32,7 @@ public final class KeyboardTranslator: KeyboardTranslating {
     /// Free memory a Foundation Models request needs in the keyboard (as cleanup's check).
     static let onDeviceMinimumBytes: UInt64 = 48 * 1024 * 1024
 
-    private let client: CloudTranslationClient
+    private let client: CloudTextClient
     private let loadKey: @MainActor (DictationCloudProvider) -> String?
     /// Where its waits register: `TranslationPipeline.abortAll` (the keyboard hiding) ends them.
     private let registry: DictationCleanupDeadlineGate.Registry
@@ -40,7 +40,7 @@ public final class KeyboardTranslator: KeyboardTranslating {
     public var log: ((String) -> Void)?
 
     public init(
-        client: CloudTranslationClient = CloudTranslationClient(),
+        client: CloudTextClient = CloudTextClient(),
         loadKey: @escaping @MainActor (DictationCloudProvider) -> String? = KeyboardTranslator.loadAPIKey(for:),
         registry: DictationCleanupDeadlineGate.Registry = TranslationPipeline.registry
     ) {

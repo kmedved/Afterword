@@ -188,6 +188,8 @@ public enum ProjectVocabularyScanner {
     ) -> Int {
         let fm = FileManager.default
         var filesVisited = 0
+        // Folders full of data files don't use up `maxFiles`, but still end the walk.
+        var itemsLeft = maxFiles * 25
 
         func record(_ symbol: String, weight: Int) {
             guard isMultiPartIdentifier(symbol) else { return }
@@ -217,7 +219,8 @@ public enum ProjectVocabularyScanner {
 
             let sorted = items.sorted { $0.lastPathComponent < $1.lastPathComponent }
             for item in sorted {
-                guard filesVisited < maxFiles else { return }
+                guard filesVisited < maxFiles, itemsLeft > 0 else { return }
+                itemsLeft -= 1
                 let name = item.lastPathComponent
                 let relPath = relativePrefix.isEmpty ? name : "\(relativePrefix)/\(name)"
                 guard let values = try? item.resourceValues(forKeys: keys) else { continue }
@@ -233,13 +236,12 @@ public enum ProjectVocabularyScanner {
 
                 if isDir {
                     walk(directory: item, relativePrefix: relPath, inheritedRules: localRules)
-                } else if values.isRegularFile == true {
+                } else if values.isRegularFile == true, sourceCodeExtensions.contains(ext) {
                     filesVisited += 1
                     let stem = item.deletingPathExtension().lastPathComponent
                     record(stem, weight: 10)
 
-                    guard sourceCodeExtensions.contains(ext),
-                          let size = values.fileSize,
+                    guard let size = values.fileSize,
                           size > 0, size <= maxFileBytes,
                           let source = try? Data(contentsOf: item, options: .mappedIfSafe) else {
                         continue

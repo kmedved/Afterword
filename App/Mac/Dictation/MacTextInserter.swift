@@ -869,8 +869,12 @@ private enum AXWorker {
 
         var before = session.string(element, forRange: beforeRange)
         var after = session.string(element, forRange: afterRange)
-        let wantsSelected = readSelected && selection.length > 0 && selection.length <= 4_000
-        var selected: String? = wantsSelected ? session.string(element, kAXSelectedTextAttribute) : nil
+        let wantsSelected = readSelected && selection.length > 0
+        // Too long to rewrite: one character past the limit is enough for the pipeline to refuse it.
+        let limit = DictationPipeline.maxSelectionLength + 1
+        var selected: String? = !wantsSelected ? nil : selection.length < limit
+            ? session.string(element, kAXSelectedTextAttribute)
+            : session.string(element, forRange: CFRange(location: selection.location, length: limit))
         if before == nil, after == nil, let total, total <= maxContextFallbackLength,
            let value = session.string(element, kAXValueAttribute) {
             let ns = value as NSString

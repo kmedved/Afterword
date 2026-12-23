@@ -186,19 +186,19 @@ struct TranslationSettingsTests {
         #expect(round.translation == settings)
     }
 
-    @Test("Sol runs at reasoning effort low (it rejects none); Terra at none; Claude without thinking")
-    func modelSettings() {
-        #expect(TranslationCloudModel.gpt62Sol.openAIReasoningEffort == "low")
-        #expect(TranslationCloudModel.gpt61Terra.openAIReasoningEffort == "none")
-        #expect(TranslationCloudModel.sonnet55.anthropicThinkingType == "between_tools")
-        #expect(TranslationCloudModel.haiku55.anthropicThinkingType == "disabled")
-        #expect(TranslationCloudModel.gemini35FlashLite.geminiThinkingLevel == "MINIMAL")
-        #expect(TranslationCloudModel.default == .sonnet55)
+    @Test("A cleanup-only model is no translator")
+    func modelSettings() throws {
+        let settings = try JSONDecoder().decode(KeyboardTranslationSettings.self, from: Data(#"{"model": "claude-opus-5-5"}"#.utf8))
+        #expect(settings.model == .sonnet55)
+        for model in CloudTextModel.forTranslation {
+            let saved = try JSONDecoder().decode(KeyboardTranslationSettings.self, from: Data(#"{"model": "\#(model.rawValue)"}"#.utf8))
+            #expect(saved.model == model)
+        }
     }
 }
 
 @Suite("Keyboard translation: cloud client")
-struct CloudTranslationClientTests {
+struct CloudTranslationTests {
     private static func json(_ object: [String: Any]) -> Data {
         try! JSONSerialization.data(withJSONObject: object)
     }
@@ -208,14 +208,14 @@ struct CloudTranslationClientTests {
         let anthropic = Self.json(["stop_reason": "max_tokens", "content": [["type": "text", "text": "我晚到10分"]]])
         let gemini = Self.json(["candidates": [["finishReason": "MAX_TOKENS", "content": ["parts": [["text": "我晚到"]]]]]])
         let openai = Self.json(["status": "incomplete", "output": [["type": "message", "content": [["type": "output_text", "text": "我晚"]]]]])
-        #expect(throws: CloudTranslationError.truncated("max_tokens")) {
-            try CloudTranslationClient.parseResponse(data: anthropic, statusCode: 200, provider: .anthropic)
+        #expect(throws: CloudTextError.truncated("max_tokens")) {
+            try CloudTextClient.text(in: anthropic, status: 200, from: .anthropic, acceptsTruncated: false)
         }
-        #expect(throws: CloudTranslationError.truncated("MAX_TOKENS")) {
-            try CloudTranslationClient.parseResponse(data: gemini, statusCode: 200, provider: .google)
+        #expect(throws: CloudTextError.truncated("MAX_TOKENS")) {
+            try CloudTextClient.text(in: gemini, status: 200, from: .google, acceptsTruncated: false)
         }
-        #expect(throws: CloudTranslationError.truncated("incomplete")) {
-            try CloudTranslationClient.parseResponse(data: openai, statusCode: 200, provider: .openai)
+        #expect(throws: CloudTextError.truncated("incomplete")) {
+            try CloudTextClient.text(in: openai, status: 200, from: .openai, acceptsTruncated: false)
         }
     }
 
@@ -224,37 +224,40 @@ struct CloudTranslationClientTests {
         let anthropic = Self.json(["stop_reason": "end_turn", "content": [["type": "text", "text": "在路上了"]]])
         let gemini = Self.json(["candidates": [["finishReason": "STOP", "content": ["parts": [["text": "在路上了"]]]]]])
         let openai = Self.json(["status": "completed", "output": [["type": "message", "content": [["type": "output_text", "text": "在路上了"]]]]])
-        #expect(try CloudTranslationClient.parseResponse(data: anthropic, statusCode: 200, provider: .anthropic) == "在路上了")
-        #expect(try CloudTranslationClient.parseResponse(data: gemini, statusCode: 200, provider: .google) == "在路上了")
-        #expect(try CloudTranslationClient.parseResponse(data: openai, statusCode: 200, provider: .openai) == "在路上了")
+        #expect(try CloudTextClient.text(in: anthropic, status: 200, from: .anthropic, acceptsTruncated: false) == "在路上了")
+        #expect(try CloudTextClient.text(in: gemini, status: 200, from: .google, acceptsTruncated: false) == "在路上了")
+        #expect(try CloudTextClient.text(in: openai, status: 200, from: .openai, acceptsTruncated: false) == "在路上了")
     }
 
     @Test("Requests carry the translation prompt and each model's settings, with the key in a header")
-    func requests() throws {
+    func requests() async throws {
         let prompt = TranslationPromptBuilder.build(text: "On my way", settings: .default)
-        func body(_ model: TranslationCloudModel) throws -> [String: Any] {
-            let request = try CloudTranslationClient.buildRequest(prompt: prompt, model: model, apiKey: "k", timeoutSeconds: 5)
-            #expect(request.url?.query == nil)
+        func body(_ model: CloudTextModel) async throws -> [String: Any] {
+            nonisolated(unsafe) var sent: URLRequest?
+            let client = CloudTextClient { request in
+                sent = request
+                throw URLError(.cancelled)
+            }
+            _ = try? await client.translate(prompt: prompt, model: model, apiKey: "secret", timeoutSeconds: 5)
+            let request = try #require(sent)
+            #expect(request.url?.absoluteString.contains("secret") == false)
             return try #require(try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any])
         }
-        let sonnet = try body(.sonnet55)
+        let sonnet = try await body(.sonnet55)
         #expect(sonnet["model"] as? String == "claude-sonnet-5-5")
         #expect((sonnet["thinking"] as? [String: Any])?["type"] as? String == "between_tools")
         #expect(((sonnet["messages"] as? [[String: Any]])?.first?["content"] as? String) == prompt.user)
-        let sol = try body(.gpt62Sol)
+        let sol = try await body(.gpt62Sol)
         #expect((sol["reasoning"] as? [String: Any])?["effort"] as? String == "low")
         #expect(sol["input"] as? String == prompt.user)
         #expect(sol["instructions"] as? String == prompt.system)
-        let gemini = try body(.gemini35FlashLite)
+        let gemini = try await body(.gemini35FlashLite)
         #expect(((gemini["generationConfig"] as? [String: Any])?["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String == "MINIMAL")
-        let geminiRequest = try CloudTranslationClient.buildRequest(prompt: prompt, model: .gemini35FlashLite, apiKey: "secret", timeoutSeconds: 5)
-        #expect(geminiRequest.value(forHTTPHeaderField: "x-goog-api-key") == "secret")
-        #expect(geminiRequest.url?.absoluteString.contains("secret") == false)
     }
 
     @Test("The client sends one request through its loader and returns the reply")
     func roundTrip() async throws {
-        let client = CloudTranslationClient { request in
+        let client = CloudTextClient { request in
             #expect(request.value(forHTTPHeaderField: "x-api-key") == "sk-ant-test")
             let data = try JSONSerialization.data(withJSONObject: ["stop_reason": "end_turn", "content": [["type": "text", "text": "收到👍"]]])
             return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
@@ -262,7 +265,7 @@ struct CloudTranslationClientTests {
         let prompt = TranslationPromptBuilder.build(text: "Got it 👍", settings: .default)
         let text = try await client.translate(prompt: prompt, model: .sonnet55, apiKey: " sk-ant-test ", timeoutSeconds: 5)
         #expect(text == "收到👍")
-        await #expect(throws: CloudTranslationError.missingAPIKey) {
+        await #expect(throws: CloudTextError.missingAPIKey) {
             try await client.translate(prompt: prompt, model: .sonnet55, apiKey: "  ", timeoutSeconds: 5)
         }
     }
@@ -315,7 +318,7 @@ struct TranslationPipelineTests {
     func truncatedFallsBack() async {
         let outcome = await TranslationPipeline.run(
             source: "On my way", settings: .default,
-            cloud: Self.failing(CloudTranslationError.truncated("max_tokens")), onDevice: .unavailable("apple_intelligence_off")
+            cloud: Self.failing(CloudTextError.truncated("max_tokens")), onDevice: .unavailable("apple_intelligence_off")
         )
         #expect(outcome == .failed(cloud: "truncated", onDevice: "apple_intelligence_off"))
     }
@@ -335,7 +338,7 @@ struct TranslationPipelineTests {
     func bothFail() async {
         let outcome = await TranslationPipeline.run(
             source: "On my way", settings: .default,
-            cloud: Self.failing(AnthropicCleanupError.httpError(401, "bad key")), onDevice: Self.failing(Boom())
+            cloud: Self.failing(CloudTextError.httpError(401, "bad key")), onDevice: Self.failing(Boom())
         )
         guard case .failed(let cloud, let onDevice) = outcome else { Issue.record("\(outcome)"); return }
         #expect(cloud == "http_401")

@@ -115,7 +115,8 @@ public enum DictationFormatter {
             language: options.language,
             lists: options.formatsLists,
             punctuation: options.spokenPunctuation,
-            endsWithPeriod: options.endsWithPeriod
+            endsWithPeriod: options.endsWithPeriod,
+            straightQuotes: options.codeSymbols
         )
         let spelled = vocabulary.restoringTermSpellings(
             in: styled,
