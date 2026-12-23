@@ -283,7 +283,14 @@ struct ProjectVocabularyScannerTests {
             encoding: .utf8
         )
 
-        let result = ProjectVocabularyScanner.scan(folderPaths: [root.path])
+        // Data files neither count nor are named: they come first by name and would use up the limit below.
+        for number in 0..<5 {
+            try "{}".write(to: root.appendingPathComponent("BigDataFile\(number).json"), atomically: true, encoding: .utf8)
+        }
+
+        let result = ProjectVocabularyScanner.scan(folderPaths: [root.path], maxFilesPerFolder: 2)
+        #expect(result.scannedFiles == 1)
+        #expect(!result.symbols.contains("BigDataFile0"))
         #expect(result.foldersScanned == 1)
         #expect(result.symbols.contains("DictationPipeline"))
         #expect(result.symbols.contains("CloudSyncEngine"))
