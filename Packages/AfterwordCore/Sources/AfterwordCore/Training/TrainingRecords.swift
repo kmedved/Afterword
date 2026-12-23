@@ -488,13 +488,6 @@ public struct TrainingTombstone: Codable, Equatable, Sendable {
     public var id: String?
     public var all: Bool?
     public var generation: Int
-
-    public init(at: Double, id: String? = nil, all: Bool? = nil, generation: Int) {
-        self.at = at
-        self.id = id
-        self.all = all
-        self.generation = generation
-    }
 }
 
 /// `collected.json`: written only by the hub's pull or handoff (`scripts/training-pull.py`);
@@ -511,26 +504,6 @@ public struct TrainingCollectionReceipt: Codable, Equatable, Sendable {
     /// The hub that collected it: its own device id (its vault's `localDeviceID`) and name.
     public var collectorID: String?
     public var collectorName: String?
-
-    public init(
-        collectedAt: Double,
-        deviceID: String,
-        generation: Int,
-        audioIDs: [String],
-        studioRetentionDays: Int? = nil,
-        purgeBefore: Double? = nil,
-        collectorID: String? = nil,
-        collectorName: String? = nil
-    ) {
-        self.collectedAt = collectedAt
-        self.deviceID = deviceID
-        self.generation = generation
-        self.audioIDs = audioIDs
-        self.studioRetentionDays = studioRetentionDays
-        self.purgeBefore = purgeBefore
-        self.collectorID = collectorID
-        self.collectorName = collectorName
-    }
 }
 
 /// A typing record, as `TrainingStore` files it.

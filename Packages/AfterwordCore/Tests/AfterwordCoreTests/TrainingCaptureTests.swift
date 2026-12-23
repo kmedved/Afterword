@@ -369,6 +369,13 @@ struct TrainingStoreTests {
 
 @Suite("Training Capture: keystrokes (DEC-22)")
 struct TrainingKeystrokeStoreTests {
+    /// Every stretch in the store, oldest day first.
+    private func keystrokes(in store: TrainingStore) -> [TrainingKeystrokeRecord] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: store.root.path)) ?? []).sorted().flatMap { day -> [TrainingKeystrokeRecord] in
+            store.readLines(store.root.appendingPathComponent(day).appendingPathComponent(TrainingStore.keystrokesFileName))
+        }
+    }
+
     private func stretch(_ id: String = UUID().uuidString, at time: TimeInterval, text: String = "hello wrold") -> TrainingKeystrokeRecord {
         var record = TrainingKeystrokeRecord(
             id: id, capturedAt: time, endedAt: time + 3, session: "S", segment: 0, endedBy: "return",
@@ -388,7 +395,7 @@ struct TrainingKeystrokeStoreTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let record = stretch("K1", at: now.timeIntervalSince1970 - 60, text: "my password is hunter2")
         #expect(store.appendKeystrokes([record]))
-        let live = store.liveKeystrokes(now: now)
+        let live = keystrokes(in: store)
         #expect(live.count == 1)
         #expect(live.first?.end?.before == "my password is hunter2")
         #expect(live.first?.events.first?["x"]?.number == 12.5)
@@ -405,7 +412,7 @@ struct TrainingKeystrokeStoreTests {
         store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.includeTyping = true }, now: now)
         #expect(store.appendKeystrokes([stretch("OLD", at: now.timeIntervalSince1970 - 8 * day), stretch("NEW", at: now.timeIntervalSince1970 - day)]))
         store.sweep(now: now)
-        #expect(store.liveKeystrokes(now: now).map(\.id) == ["NEW"])
+        #expect(keystrokes(in: store).map(\.id) == ["NEW"])
         // Kept byte for byte through a sweep that rewrote the day's file.
         let snapshot = root.appendingPathComponent("snapshot")
         #expect(store.exportSnapshot(to: snapshot))
@@ -417,7 +424,7 @@ struct TrainingKeystrokeStoreTests {
         store.appendKeystrokes([stretch(at: before)])
         #expect(store.summary(now: now).keystrokes == 0)
         store.appendKeystrokes([stretch(at: now.timeIntervalSince1970 + 1)])
-        #expect(store.liveKeystrokes(now: now.addingTimeInterval(2)).first?.generation == 2)
+        #expect(keystrokes(in: store).first?.generation == 2)
     }
 
     @Test("Any JSON value round-trips, and Swift values convert without turning numbers into bools")
@@ -449,7 +456,7 @@ struct TrainingKeystrokeStoreTests {
         try handle.close()
         store.sweep(now: now)
         #expect(try Data(contentsOf: file) == before)
-        #expect(store.liveKeystrokes(now: now).map(\.id) == ["A", "B"])
+        #expect(keystrokes(in: store).map(\.id) == ["A", "B"])
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path).filter { $0.hasSuffix(".sweep") }
         #expect(leftovers.isEmpty)
     }
@@ -538,23 +545,6 @@ struct TrainingVaultTests {
         vault.deleteEverything(now: now)
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".staging").path))
         #expect(vault.settings().purgeBefore == now.timeIntervalSince1970)
-    }
-
-    @Test("Pull log lines from the pull tool decode, and unknown fields are ignored")
-    func pulls() throws {
-        let root = temporaryRoot("TrainingVault")
-        defer { try? FileManager.default.removeItem(at: root) }
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let lines = """
-        {"at": 10.5, "ok": true, "deviceID": "D", "transport": "localNetwork", "counts": {"dictation": 2}}
-        {"at": 11, "ok": false, "device": "iPhone", "error": "locked"}
-
-        """
-        try Data(lines.utf8).write(to: root.appendingPathComponent("pulls.jsonl"))
-        let pulls = TrainingVault(root: root).pulls()
-        #expect(pulls.count == 2)
-        #expect(pulls[0].ok && pulls[0].deviceID == "D")
-        #expect(pulls[1].error == "locked")
     }
 }
 

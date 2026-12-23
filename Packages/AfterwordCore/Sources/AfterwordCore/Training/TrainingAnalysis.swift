@@ -102,64 +102,60 @@ public enum TrainingText {
         return Double(distance(hyp, ref)) / Double(ref.count)
     }
 
-    /// The changes that turn `a` into `b` (longest common subsequence).
-    public static func hunks(_ a: [String], _ b: [String]) -> [Hunk] {
+    /// A longest-common-subsequence alignment of `a` and `b`: matched pairs, and indices only one
+    /// side has.
+    static func alignment(_ a: [String], _ b: [String]) -> [(a: Int?, b: Int?)] {
         let n = a.count, m = b.count
-        var lcs = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
-        if n > 0, m > 0 {
-            for i in stride(from: n - 1, through: 0, by: -1) {
-                for j in stride(from: m - 1, through: 0, by: -1) {
-                    lcs[i][j] = a[i] == b[j] ? lcs[i + 1][j + 1] + 1 : max(lcs[i + 1][j], lcs[i][j + 1])
-                }
+        // Row by row: the longest common subsequence of `a[i...]` and `b[j...]`.
+        var lcs = [Int](repeating: 0, count: (n + 1) * (m + 1))
+        func at(_ i: Int, _ j: Int) -> Int { i * (m + 1) + j }
+        for i in (0..<n).reversed() {
+            for j in (0..<m).reversed() {
+                lcs[at(i, j)] = a[i] == b[j] ? lcs[at(i + 1, j + 1)] + 1 : max(lcs[at(i + 1, j)], lcs[at(i, j + 1)])
             }
         }
-        enum Op { case equal(String), removed(String), added(String) }
-        var ops: [Op] = []
+        var out: [(a: Int?, b: Int?)] = []
         var i = 0, j = 0
         while i < n || j < m {
             if i < n, j < m, a[i] == b[j] {
-                ops.append(.equal(a[i])); i += 1; j += 1
-            } else if j == m || (i < n && lcs[i + 1][j] >= lcs[i][j + 1]) {
-                ops.append(.removed(a[i])); i += 1
+                out.append((i, j)); i += 1; j += 1
+            } else if j == m || (i < n && lcs[at(i + 1, j)] >= lcs[at(i, j + 1)]) {
+                out.append((i, nil)); i += 1
             } else {
-                ops.append(.added(b[j])); j += 1
+                out.append((nil, j)); j += 1
             }
         }
+        return out
+    }
+
+    /// The changes that turn `a` into `b`.
+    public static func hunks(_ a: [String], _ b: [String]) -> [Hunk] {
+        let steps = alignment(a, b)
+        func unchanged(_ k: Int) -> Bool { steps[k].a != nil && steps[k].b != nil }
         /// Up to two unchanged tokens next to a change, stopping at another change.
         func context(from index: Int, step: Int) -> [String] {
             var out: [String] = []
-            var at = index
-            while out.count < 2, at >= 0, at < ops.count, case .equal(let token) = ops[at] {
-                out.append(token)
-                at += step
+            var k = index
+            while out.count < 2, steps.indices.contains(k), unchanged(k) {
+                out.append(a[steps[k].a!])
+                k += step
             }
             return step < 0 ? out.reversed() : out
         }
         var hunks: [Hunk] = []
-        var k = 0
-        while k < ops.count {
-            if case .equal = ops[k] { k += 1; continue }
-            let start = k
-            var removed: [String] = [], added: [String] = []
-            scan: while k < ops.count {
-                switch ops[k] {
-                case .equal: break scan
-                case .removed(let token): removed.append(token)
-                case .added(let token): added.append(token)
-                }
-                k += 1
-            }
+        var end = 0
+        while let start = steps.indices[end...].first(where: { !unchanged($0) }) {
+            end = steps.indices[start...].first(where: unchanged) ?? steps.count
             hunks.append(Hunk(
                 before: context(from: start - 1, step: -1),
-                removed: removed,
-                added: added,
-                after: context(from: k, step: 1)
+                removed: steps[start..<end].compactMap { $0.a.map { a[$0] } },
+                added: steps[start..<end].compactMap { $0.b.map { b[$0] } },
+                after: context(from: end, step: 1)
             ))
         }
         return hunks
     }
 
-    /// Whether `needle` occurs as a contiguous run in `haystack`.
     /// Whether `needle` appears contiguously in `haystack`; with `atStart` / `atEnd`, only
     /// right at its start / end.
     public static func contains(_ haystack: [String], _ needle: [String], atStart: Bool = false, atEnd: Bool = false) -> Bool {
@@ -186,13 +182,6 @@ public struct TrainingReferenceTranscripts: Codable, Equatable, Sendable {
         public var text: String?
         public var error: String?
         public var ms: Int?
-
-        public init(engine: String, text: String?, error: String? = nil, ms: Int? = nil) {
-            self.engine = engine
-            self.text = text
-            self.error = error
-            self.ms = ms
-        }
     }
 
     public static let fileSuffix = "asr.json"
@@ -204,14 +193,6 @@ public struct TrainingReferenceTranscripts: Codable, Equatable, Sendable {
     public var generation: Int
     public var at: Double
     public var transcripts: [Entry]
-
-    public init(id: String, capturedAt: Double, generation: Int, at: Double, transcripts: [Entry]) {
-        self.id = id
-        self.capturedAt = capturedAt
-        self.generation = generation
-        self.at = at
-        self.transcripts = transcripts
-    }
 
     /// Engines with a usable transcript.
     public var texts: [(engine: String, text: String)] {
@@ -235,16 +216,6 @@ public enum TrainingErrorBucket: String, Codable, Sendable, CaseIterable {
     /// The user reworded what they said: not a mistake, excluded from error counts.
     case rewording
 
-    /// The report's four groups.
-    public var group: String {
-        switch self {
-        case .asrMiss: "asr"
-        case .formatting, .soundAlike: "formatting"
-        case .cleanupOverEdit, .cleanupUnderEdit: "cleanup"
-        case .rewording: "rewording"
-        }
-    }
-
     public var isError: Bool { self != .rewording }
 }
 
@@ -258,14 +229,6 @@ public struct TrainingAttributedSpan: Codable, Equatable, Sendable {
     /// Why: `reference:<engine>`, `raw`, `formatted`, `filler`, `sounds-alike`, `references-agree`, …
     public var evidence: String?
     public var words: Int
-
-    public init(bucket: TrainingErrorBucket, produced: String, expected: String, evidence: String?, words: Int) {
-        self.bucket = bucket
-        self.produced = produced
-        self.expected = expected
-        self.evidence = evidence
-        self.words = words
-    }
 }
 
 /// `derived/<id>.attr.json`: one dictation's attribution. Expires and is forgotten with the
@@ -495,7 +458,7 @@ public enum TrainingAttributor {
     private static func agreedSpans(_ raw: String, best: String, others: [String], typed: String) -> [TrainingAttributedSpan] {
         let heard = TrainingText.words(raw), reference = TrainingText.words(best)
         func matched(_ text: String) -> Set<Int> {
-            Set(alignment(reference, TrainingText.words(text)).compactMap { $0.a != nil && $0.b != nil ? $0.a : nil })
+            Set(TrainingText.alignment(reference, TrainingText.words(text)).compactMap { $0.b == nil ? nil : $0.a })
         }
         let agreed = others.map(matched)
         let typedRight = matched(typed)
@@ -518,7 +481,7 @@ public enum TrainingAttributor {
                 words: max(removed.count, high - low + 1)
             ))
         }
-        for step in alignment(heard, reference) {
+        for step in TrainingText.alignment(heard, reference) {
             switch (step.a, step.b) {
             case (_?, _?): flush()
             case let (i?, nil): removed.append(heard[i])
@@ -528,32 +491,6 @@ public enum TrainingAttributor {
         }
         flush()
         return spans
-    }
-
-    /// A longest-common-subsequence alignment of `a` and `b`: matched pairs, and indices only one
-    /// side has.
-    static func alignment(_ a: [String], _ b: [String]) -> [(a: Int?, b: Int?)] {
-        let n = a.count, m = b.count
-        var lcs = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
-        if n > 0, m > 0 {
-            for i in stride(from: n - 1, through: 0, by: -1) {
-                for j in stride(from: m - 1, through: 0, by: -1) {
-                    lcs[i][j] = a[i] == b[j] ? lcs[i + 1][j + 1] + 1 : max(lcs[i + 1][j], lcs[i][j + 1])
-                }
-            }
-        }
-        var out: [(a: Int?, b: Int?)] = []
-        var i = 0, j = 0
-        while i < n || j < m {
-            if i < n, j < m, a[i] == b[j] {
-                out.append((i, j)); i += 1; j += 1
-            } else if j == m || (i < n && lcs[i + 1][j] >= lcs[i][j + 1]) {
-                out.append((i, nil)); i += 1
-            } else {
-                out.append((nil, j)); j += 1
-            }
-        }
-        return out
     }
 
     /// `Cohere 2B`, `cohere-2b`, `cohere-2.0`, `hub-cohere-2.0` and `cohere2B` are the same engine.

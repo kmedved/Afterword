@@ -12,15 +12,7 @@ public struct TrainingHubEndpoint: Codable, Equatable, Sendable {
     public var token: String
     public var deviceID: String
     public var hubName: String?
-    public var updatedAt: Double
-
-    public init(url: String, token: String, deviceID: String, hubName: String? = nil, updatedAt: Double = Date().timeIntervalSince1970) {
-        self.url = url
-        self.token = token
-        self.deviceID = deviceID
-        self.hubName = hubName
-        self.updatedAt = updatedAt
-    }
+    public var updatedAt: Double = Date().timeIntervalSince1970
 
     /// HTTPS with a token (plain HTTP only to this machine, for the local check).
     var isUsable: Bool {

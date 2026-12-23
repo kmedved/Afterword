@@ -52,7 +52,6 @@ public final class TrainingStore: @unchecked Sendable {
         public var removedLines = 0
         public var removedAudio = 0
         public var collectedAudio = 0
-        public var cappedBytes: Int64 = 0
     }
 
     public let root: URL
@@ -186,7 +185,7 @@ public final class TrainingStore: @unchecked Sendable {
         }
     }
 
-    /// Saves a hub endpoint (`hub.json`, mode `0600`, created `0600` before rename) for this device only.
+    /// Saves a hub endpoint (`hub.json`, its token readable by the owner only) for this device only.
     @discardableResult
     public func saveHubEndpoint(_ endpoint: TrainingHubEndpoint) -> Bool {
         withLock(orElse: false) {
@@ -194,26 +193,10 @@ public final class TrainingStore: @unchecked Sendable {
                   endpoint.deviceID == info.deviceID,
                   let data = try? Self.encoder.encode(endpoint) else { return false }
             let url = root.appendingPathComponent(Self.hubEndpointFileName)
-            let tmp = root.appendingPathComponent(".\(Self.hubEndpointFileName).\(UUID().uuidString).tmp")
-            let fd = Darwin.open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-            guard fd >= 0 else { return false }
-            let written = data.withUnsafeBytes { raw -> Bool in
-                guard let base = raw.baseAddress else { return false }
-                var offset = 0
-                while offset < data.count {
-                    let n = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
-                    if n < 0 {
-                        if errno == EINTR { continue }
-                        return false
-                    }
-                    if n == 0 { return false }
-                    offset += n
-                }
-                return true
-            }
-            let closed = Darwin.close(fd) == 0
-            guard written, closed, Darwin.rename(tmp.path, url.path) == 0 else {
-                Darwin.unlink(tmp.path)
+            let tmp = root.appendingPathComponent(".\(Self.hubEndpointFileName).tmp")
+            guard fileManager.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]),
+                  rename(tmp.path, url.path) == 0 else {
+                try? fileManager.removeItem(at: tmp)
                 return false
             }
             protect(url)
@@ -387,18 +370,6 @@ public final class TrainingStore: @unchecked Sendable {
         }
     }
 
-    /// Every stretch of keystrokes of the current generation inside the window.
-    public func liveKeystrokes(now: Date = Date(), retentionDays override: Int? = nil, purgeBefore extraPurge: Double? = nil) -> [TrainingKeystrokeRecord] {
-        withLock(orElse: []) {
-            let (floor, _) = windowFloor(now: now, override: override, extraPurge: extraPurge)
-            let generation = readDevice()?.generation
-            return dayFolders().flatMap { day -> [TrainingKeystrokeRecord] in
-                let records: [TrainingKeystrokeRecord] = readLines(day.appendingPathComponent(Self.keystrokesFileName))
-                return records.filter { record in record.capturedAt > floor && (generation.map { record.generation == $0 } ?? true) }
-            }
-        }
-    }
-
     // MARK: Forget & Delete
 
     /// Forgets one dictation: its line, its outcomes, its audio and anything derived from it.
@@ -505,9 +476,7 @@ public final class TrainingStore: @unchecked Sendable {
 
             removeOld(in: root.appendingPathComponent(Self.warmFolderName, isDirectory: true), before: now.timeIntervalSince1970 - Self.warmKeepSeconds)
             removeOld(in: root.appendingPathComponent(Self.uploadFolderName, isDirectory: true), before: now.timeIntervalSince1970 - Self.uploadKeepSeconds)
-            if let storageCapBytes {
-                result.cappedBytes = enforceCap(storageCapBytes)
-            }
+            if let storageCapBytes { enforceCap(storageCapBytes) }
             let tombstoneCutoff = now.timeIntervalSince1970 - Double(TrainingCapture.tombstoneRetentionDays) * 86_400
             let tombstonesURL = root.appendingPathComponent(Self.tombstonesFileName)
             let tombstones: [TrainingTombstone] = readLines(tombstonesURL)
@@ -696,7 +665,12 @@ public final class TrainingStore: @unchecked Sendable {
             return fallback
         }
         excludeFromBackup(root)
-        let descriptor = open(root.appendingPathComponent(Self.lockFileName).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        return Self.withFileLock(root.appendingPathComponent(Self.lockFileName), body)
+    }
+
+    /// Runs `body` holding an exclusive `flock` on `url` (unlocked if it can't be opened).
+    static func withFileLock<T>(_ url: URL, _ body: () -> T) -> T {
+        let descriptor = open(url.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { return body() }
         defer { close(descriptor) }
         while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
@@ -862,14 +836,12 @@ public final class TrainingStore: @unchecked Sendable {
     }
 
     /// Deletes the oldest audio (by capture time), then the oldest days, until the folder fits.
-    private func enforceCap(_ cap: Int64) -> Int64 {
+    private func enforceCap(_ cap: Int64) {
         var total = directorySize(root)
-        guard total > cap else { return 0 }
-        let start = total
+        guard total > cap else { return }
         for day in dayFolders() {
             let captured = Dictionary(
-                (readLines(day.appendingPathComponent(Self.dictationsFileName)) as [TrainingDictationRecord]).map { ($0.id, $0.capturedAt) },
-                uniquingKeysWith: min
+                stamps(day.appendingPathComponent(Self.dictationsFileName)).map { ($0.id, $0.capturedAt) }, uniquingKeysWith: min
             )
             let oldestFirst = audioFiles(in: day).sorted {
                 captured[$0.deletingPathExtension().lastPathComponent, default: 0] < captured[$1.deletingPathExtension().lastPathComponent, default: 0]
@@ -883,7 +855,6 @@ public final class TrainingStore: @unchecked Sendable {
             let size = directorySize(day)
             if (try? fileManager.removeItem(at: day)) != nil { total -= size }
         }
-        return start - total
     }
 
     // MARK: File I/O
