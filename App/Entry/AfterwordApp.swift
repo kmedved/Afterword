@@ -77,6 +77,8 @@ struct AfterwordApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         Task { await store.handleSceneBecameActive() }
+                    } else if phase == .background {
+                        Task { await store.handleWatchEnteredBackground() }
                     }
                 }
         }

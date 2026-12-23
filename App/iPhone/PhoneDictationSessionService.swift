@@ -642,8 +642,6 @@ final class PhoneDictationSessionService {
             begin(jobID: command.jobID, style: command.style, document: command.document, blocksCleanup: command.blocksCleanup)
         case .stop:
             guard activeJob?.id == command.jobID else { return }
-            // The style chip on the recording panel may have changed since the start.
-            activeJob?.style = command.style
             finish()
         case .cancel:
             guard activeJob?.id == command.jobID, state == .recording || state == .transcribing else { return }

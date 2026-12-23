@@ -127,6 +127,13 @@ final class WatchTransferService: NSObject, WCSessionDelegate {
         }
     }
 
+    /// The app is about to be suspended, which stops the waits between resends: hands every waiting clip to
+    /// WatchConnectivity, which goes on sending without the app.
+    func handOverWaitingClips() async {
+        failedSends.removeAll()
+        await resume()
+    }
+
     func waitForBackgroundDelivery() async {
         let deadline = ContinuousClock.now + .seconds(15)
         var quiet = false

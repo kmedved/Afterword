@@ -130,6 +130,7 @@ LISTEN_MAX = 20  # clips per run
 LISTEN_MAX_SECONDS = 180.0  # longer clips aren't sent (the listener is handed the whole clip at once)
 LISTEN_TIMEOUT = 300
 LISTEN_TRIES = 3  # a clip that failed this often isn't sent again
+LISTEN_RUNS = 48  # nor one Codex failed on in this many runs, answered for another or not (hourly: two days)
 LISTEN_BLOCK = 3600.0  # how long a listener out of usage rests when it doesn't say
 USAGE_RE = re.compile(r"usage limit|rate.?limit|quota|too many requests|\b429\b|insufficient.?credits", re.I)
 HEAR_PY = "import base64, sys\nprint(base64.b64encode(open(sys.argv[1], 'rb').read()).decode())\n"
@@ -725,6 +726,7 @@ def ingest(vault, src, dev_dir, dev_id, gen_now, tombs, floor, now, rec):
         path = os.path.join(dev_dir, day, fname)
         if path not in kept:
             data = read_bytes(path)
+            data = data[:data.rfind(b"\n") + 1]  # a line cut short by a crash isn't filed
             kept[path] = (set(LINE_RE.findall(data)), set(ID_IN_LINE.findall(data)))
         return path, *kept[path]
 
@@ -1675,16 +1677,18 @@ def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_r
         blocked = {k: v for k, v in (state.get("outOfUsage") or {}).items()
                    if isinstance(v, dict) and is_num(v.get("until")) and v["until"] > now}
         tries = {k: v for k, v in (state.get("tries") or {}).items() if is_int(v)}
-        refused = set(state.get("refused") or [])  # what Codex failed on in the last run: heard last in this one
+        # In how many runs Codex has failed on each clip. The most-failed go last.
+        failed_runs = {k: v for k, v in (state.get("refused") or {}).items() if is_int(v)}
         queue = listen_queue(vault, days, now)
         rec["queued"] = len(queue)
         todo = []
         for clip in queue:
-            if tries.get(clip["id"], 0) >= LISTEN_TRIES or (is_num(clip["seconds"]) and clip["seconds"] > LISTEN_MAX_SECONDS):
+            if (tries.get(clip["id"], 0) >= LISTEN_TRIES or failed_runs.get(clip["id"], 0) >= LISTEN_RUNS
+                    or (is_num(clip["seconds"]) and clip["seconds"] > LISTEN_MAX_SECONDS)):
                 rec["skipped"] += 1
             else:
                 todo.append(clip)
-        todo = sorted(todo, key=lambda clip: clip["id"] in refused)[:max_clips]
+        todo = sorted(todo, key=lambda clip: failed_runs.get(clip["id"], 0))[:max_clips]
         refused, in_a_row, answered = [], 0, False
         while todo and in_a_row < 2:
             name, model = next((x for x in LISTENERS if x[0] not in blocked), (None, None))
@@ -1705,6 +1709,7 @@ def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_r
                 listen_record(vault, clip["id"], name, body, now=now + (clock() - started))
                 rec["heard"] += 1
                 tries.pop(clip["id"], None)
+                failed_runs.pop(clip["id"], None)
             except OutOfUsage as e:
                 until = now + (clock() - started) + usage_retry_after(str(e))
                 blocked[name] = {"until": until, "reason": "out of usage"}
@@ -1722,13 +1727,16 @@ def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_r
                 rec["listeners"].append(name)
         if in_a_row == 2:
             rec["note"] = "Codex isn't answering; the clips wait for a later run"
-        for rid in refused if answered else []:
-            tries[rid] = tries.get(rid, 0) + 1
+        for rid in refused:
+            failed_runs[rid] = failed_runs.get(rid, 0) + 1
+            if answered:
+                tries[rid] = tries.get(rid, 0) + 1
         rec["outOfUsage"] = {k: round(v["until"]) for k, v in blocked.items()}
         if not dry_run:
             live = {clip["id"] for clip in queue}
             write_json(vault.p(LISTEN_STATE), {
-                "schema": "afterword.training.listen-state", "v": 1, "outOfUsage": blocked, "refused": refused,
+                "schema": "afterword.training.listen-state", "v": 1, "outOfUsage": blocked,
+                "refused": {k: v for k, v in failed_runs.items() if k in live},
                 "tries": {k: v for k, v in tries.items() if k in live}})
     finally:
         os.close(fd)
@@ -3205,6 +3213,17 @@ class TrainingPullTests(unittest.TestCase):
         self.pull()
         self.assertEqual(self.ids("keystrokes.jsonl"), [])
 
+    def test_a_line_cut_short_in_the_hubs_own_file_is_filed_again(self):
+        self.dictation(1, NOW - 60)
+        self.pull()
+        path = self.vault.p("devices", DEV, utc_day(NOW - 60), "dictations.jsonl")
+        whole = read_bytes(path)
+        with open(path, "wb") as f:  # the hub lost power while writing the line; its audio was filed before
+            f.write(whole[:-20])
+        self.pull()
+        self.assertEqual(read_bytes(path), whole)
+        self.assertEqual(self.receipt()["audioIDs"], [uid(1)])
+
     def test_truncated_wav_and_unterminated_lines(self):
         fresh = self.dictation(1, NOW - 60, wav=make_wav()[:30])
         stale = self.dictation(2, NOW - 2 * DAY, wav=make_wav()[:30])
@@ -3529,6 +3548,12 @@ class TrainingPullTests(unittest.TestCase):
         rec = listen_auto(self.vault, codex="codex", now=now, run=fake, out=io.StringIO())
         self.assertEqual((rec["heard"], rec["failed"], len(sent)), (2, 1, 3))
         self.assertEqual(list(read_json(self.vault.p(LISTEN_STATE))["tries"].values()), [1])
+        works, sent = [], []  # the one left never works, and Codex never answers for another: not sent for ever
+        for _ in range(LISTEN_RUNS):
+            listen_auto(self.vault, codex="codex", now=now, run=fake, out=io.StringIO())
+        sent = []
+        rec = listen_auto(self.vault, codex="codex", now=now, run=fake, out=io.StringIO())
+        self.assertEqual((rec["skipped"], sent), (1, []))
 
     def test_calibration_asks_for_a_clip_three_times(self):
         app, log = os.path.join(self.tmp.name, "Afterword-Mac"), os.path.join(self.tmp.name, "log")

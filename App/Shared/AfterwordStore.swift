@@ -778,6 +778,11 @@ final class AfterwordStore {
     func handleWatchBackgroundDelivery() async {
         startServices()
         await watchTransfer?.waitForBackgroundDelivery()
+        await watchTransfer?.handOverWaitingClips()
+    }
+
+    func handleWatchEnteredBackground() async {
+        await watchTransfer?.handOverWaitingClips()
     }
 
     var watchOutboxItems: [WatchOutboxItem] {

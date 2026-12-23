@@ -488,6 +488,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         markRecordingDirty(id)
         state.pendingAudioUploads.insert(id)
         persistState()
+        queueForAutomaticSync()
+    }
+
+    /// Hands what is pending to `CKSyncEngine`, which sends it by itself once it can. `syncNow` stops before that
+    /// while offline or signed out, and then nothing else would send it when the network is back.
+    private func queueForAutomaticSync() {
+        if let engine { enqueuePendingChanges(on: engine) }
     }
 
     /// `afterword-import` added recordings or approved a batch outside the app: rescan the library (as at launch) and
@@ -516,7 +523,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     func recordTranscriptCreated(recordingID: UUID, engineID: String) {
         markTranscriptDirty(recordingID, engineID)
         persistState()
-        if let engine { enqueuePendingChanges(on: engine) }
+        queueForAutomaticSync()
     }
 
     /// Reconciles local personal dictionary & optional per-app profile overrides into the `Library`-zone
@@ -617,6 +624,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         // Drop any unsent transcripts for this recording.
         dropDirtyTranscripts(for: recordingID)
         let persisted = persistState()
+        queueForAutomaticSync()
         // Intent-only callers purge locally next, which is only safe once the intent is durably on disk.
         guard syncImmediately else { return persisted }
         await sendPending()
