@@ -1,3 +1,4 @@
+import AfterwordCore
 import Foundation
 import QuartzCore
 import UIKit
@@ -41,9 +42,7 @@ final class SmartAutocorrectTests: XCTestCase {
     /// that lands before it starts waiting, which Hex's waited on forever; that ordering is
     /// timing-dependent, so this guards cancellation in general rather than reproducing it.)
     func testTypingModelDownloadCancelledAsItStartsFinishes() async throws {
-        let release = TypingLMModelStore.Release(
-            tag: "test", asset: "stub.zip", bytes: 4096, sha256: String(repeating: "0", count: 64)
-        )
+        let model = TypingLMModelStore.pinned
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubArchiveProtocol.self]
         let session = URLSession(configuration: configuration)
@@ -53,7 +52,7 @@ final class SmartAutocorrectTests: XCTestCase {
         for attempt in 0..<60 {
             let partial = folder.appendingPathComponent("\(attempt).partial")
             let fetch = Task.detached {
-                try await TypingLMInstaller.fetchArchive(release: release, to: partial, session: session)
+                try await PinnedModelInstaller.download(model, to: partial, session: session)
             }
             fetch.cancel()
             let finished = expectation(description: "cancelled fetch \(attempt) finished")
@@ -109,6 +108,13 @@ final class SmartAutocorrectTests: XCTestCase {
         XCTAssertGreaterThan(literalTraps, 200)
     }
 
+    /// Installs the release from a zip on disk, as a download that has every byte already.
+    static func install(zip path: String, root: URL) async throws -> URL {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: TypingLMModelStore.pinned.partialURL(in: root))
+        return try await PinnedModelInstaller.install(TypingLMModelStore.pinned, root: root)
+    }
+
     /// The pinned release itself, through everything Afterword's download does after its last
     /// byte: the zip must be the pinned file (size and digest), unpack with nothing left over,
     /// compile, and load in the keyboard's runtime, which then answers a word boundary and a
@@ -124,8 +130,7 @@ final class SmartAutocorrectTests: XCTestCase {
         let release = TypingLMModelStore.release
         let root = scratch.appendingPathComponent("models", isDirectory: true)
         let started = CACurrentMediaTime()
-        let copy: @Sendable (URL) async throws -> Void = { try FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: $0) }
-        let target = try await TypingLMInstaller.install(release: release, root: root, fetch: copy)
+        let target = try await Self.install(zip: path, root: root)
         let installSeconds = CACurrentMediaTime() - started
         let installed = try XCTUnwrap(TypingLMModelStore.installed(in: target, release: release, requiresMarker: true))
         XCTAssertEqual(installed.model.lastPathComponent, release.compiledName)
@@ -168,10 +173,10 @@ final class SmartAutocorrectTests: XCTestCase {
         print(String(
             format: "AFTERWORD-TYPING-LM-RELEASE bytes=%lld quantization=%@ install=%.2fs load=%.2fs this-thus=%.1f moms=%.1f on-disk=%lld",
             release.bytes, installed.quantization ?? "?", installSeconds, loadSeconds, this - thus, answer.gain,
-            TypingLMInstaller.bytesOnDisk(target)
+            PinnedModelInstaller.bytesOnDisk(target)
         ))
         model.unload()
-        XCTAssertGreaterThan(TypingLMInstaller.remove(release: release, root: root), 60_000_000)
+        XCTAssertGreaterThan(PinnedModelInstaller.remove(TypingLMModelStore.pinned, root: root), 60_000_000)
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
     }
 
@@ -188,8 +193,7 @@ final class SmartAutocorrectTests: XCTestCase {
             .appendingPathComponent("typing-keys-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
         let root = scratch.appendingPathComponent("models", isDirectory: true)
-        let copy: @Sendable (URL) async throws -> Void = { try FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: $0) }
-        let target = try await TypingLMInstaller.install(root: root, fetch: copy)
+        let target = try await Self.install(zip: path, root: root)
         let installed = try XCTUnwrap(TypingLMModelStore.installed(in: target, requiresMarker: true))
         let suite = "SmartAutocorrectKeys-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

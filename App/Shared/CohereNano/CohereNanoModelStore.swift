@@ -15,30 +15,12 @@ enum CohereNanoModelStore {
 
     static var release: Release { CohereNanoModel.release }
     static var folderName: String { CohereNanoModel.folderName }
-    static var encoderPackageName: String { CohereNanoModel.encoderPackageName }
-    static var decoderPackageName: String { CohereNanoModel.decoderPackageName }
-    static var completeMarker: String { CohereNanoModel.completeMarker }
-    static var requiredFiles: [String] { CohereNanoModel.requiredFiles }
-    static var archiveEntries: [String] { CohereNanoModel.archiveEntries }
 
     /// `models` in the App Group; nil without one (an unsigned Simulator build).
     static var modelsRoot: URL? { SharedSpeechModels.modelsRoot }
 
     /// `models/cohere-nano-v1` in the App Group.
     static var directory: URL? { SharedSpeechModels.cohereNanoDirectory }
-
-    /// Creates `root`, out of backups (the model downloads again).
-    static func prepareRoot(_ root: URL) throws {
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        excludeFromBackup(root)
-    }
-
-    static func excludeFromBackup(_ url: URL) {
-        var folder = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? folder.setResourceValues(values)
-    }
 
     /// The installed model in the App Group, if any.
     static func installed() -> Installed? {

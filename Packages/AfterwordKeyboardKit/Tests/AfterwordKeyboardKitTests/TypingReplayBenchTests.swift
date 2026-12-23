@@ -105,8 +105,7 @@ final class TypingReplayBenchTests: XCTestCase {
     static func typingModel(zip: String?, scratch: URL) async throws -> KeyboardNeuralLM? {
         guard let zip, !zip.isEmpty else { return nil }
         let root = scratch.appendingPathComponent("models", isDirectory: true)
-        let copy: @Sendable (URL) async throws -> Void = { try FileManager.default.copyItem(at: URL(fileURLWithPath: zip), to: $0) }
-        let target = try await TypingLMInstaller.install(root: root, fetch: copy)
+        let target = try await SmartAutocorrectTests.install(zip: zip, root: root)
         let installed = try XCTUnwrap(TypingLMModelStore.installed(in: target, requiresMarker: true))
         let suite = "TypingReplay-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -399,10 +399,7 @@ final class TranscriptionCoordinator: ObservableObject {
                 await SharedSpeechModels.parakeetMirror.mirrorCohereNano(log: log)
             }
         } catch {
-            let isNetwork = error is URLError || {
-                if case CohereNanoInstaller.InstallError.badStatus = error { return true }
-                return false
-            }()
+            let isNetwork = PinnedModelInstaller.isDownloadFailure(error)
             isSettled = !isNetwork && !(error is CancellationError)
             cohereNanoDownloadError = isNetwork
                 ? "Cohere Nano didn't download. Check your connection and try again."

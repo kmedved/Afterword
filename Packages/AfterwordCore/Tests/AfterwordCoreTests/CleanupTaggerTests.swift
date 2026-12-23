@@ -422,7 +422,7 @@ final class CleanupTaggerTests: XCTestCase {
         var name: Data
         var contents: Data
         var deflate: Bool = true
-        var mode: UInt32 = CleanupV3Archive.regularFileMode | 0o644
+        var mode: UInt32 = ModelZipArchive.regularFileMode | 0o644
         var declaredSize: UInt32?
         var crcOverride: UInt32?
         var flags: UInt16 = 0
@@ -482,9 +482,9 @@ final class CleanupTaggerTests: XCTestCase {
         var directory = Data()
         for entry in entries {
             let packed = entry.deflate ? try rawDeflate(entry.contents) : entry.contents
-            let crc = entry.crcOverride ?? CleanupV3Archive.computeCRC32(entry.contents)
+            let crc = entry.crcOverride ?? ModelZipArchive.computeCRC32(entry.contents)
             let size = entry.declaredSize ?? UInt32(entry.contents.count)
-            let method = entry.deflate ? CleanupV3Archive.deflated : CleanupV3Archive.stored
+            let method = entry.deflate ? ModelZipArchive.deflated : ModelZipArchive.stored
             let offset = UInt32(out.count)
 
             var shared = Data()
@@ -498,13 +498,13 @@ final class CleanupTaggerTests: XCTestCase {
             appendLE16(UInt16(entry.name.count), to: &shared)
             appendLE16(0, to: &shared)
 
-            appendLE32(CleanupV3Archive.localHeader, to: &out)
+            appendLE32(ModelZipArchive.localHeader, to: &out)
             out.append(shared)
             out.append(entry.name)
             out.append(packed)
 
-            appendLE32(CleanupV3Archive.centralHeader, to: &directory)
-            appendLE16((CleanupV3Archive.unixCreator << 8) | 20, to: &directory)
+            appendLE32(ModelZipArchive.centralHeader, to: &directory)
+            appendLE16((ModelZipArchive.unixCreator << 8) | 20, to: &directory)
             directory.append(shared)
             appendLE16(0, to: &directory)
             appendLE16(0, to: &directory)
@@ -516,7 +516,7 @@ final class CleanupTaggerTests: XCTestCase {
 
         let cdStart = UInt32(out.count)
         out.append(directory)
-        appendLE32(CleanupV3Archive.endOfCentral, to: &out)
+        appendLE32(ModelZipArchive.endOfCentral, to: &out)
         appendLE16(0, to: &out)
         appendLE16(0, to: &out)
         appendLE16(UInt16(entries.count), to: &out)
@@ -868,7 +868,7 @@ final class CleanupTaggerTests: XCTestCase {
             try await CleanupTaggerModel.install(root: root, release: wrongSize, session: StubDownload.session(serving: archive))
             XCTFail("size mismatch must fail")
         } catch {
-            XCTAssertEqual(error as? CleanupTaggerModel.InstallError, .sizeMismatch(got: Int64(archive.count), expected: Int64(archive.count) + 1))
+            XCTAssertEqual((error as? PinnedModelInstaller.InstallError)?.reason, .sizeMismatch(got: Int64(archive.count), expected: Int64(archive.count) + 1))
         }
         assertNothingInstalled("size mismatch")
 
@@ -879,7 +879,7 @@ final class CleanupTaggerTests: XCTestCase {
             )
             XCTFail("checksum mismatch must fail")
         } catch {
-            XCTAssertEqual(error as? CleanupTaggerModel.InstallError, .checksumMismatch)
+            XCTAssertEqual((error as? PinnedModelInstaller.InstallError)?.reason, .checksumMismatch)
         }
         assertNothingInstalled("checksum mismatch")
 
@@ -887,7 +887,7 @@ final class CleanupTaggerTests: XCTestCase {
             try await CleanupTaggerModel.install(root: root, release: Self.release(for: archive), session: StubDownload.session(serving: archive, status: 404))
             XCTFail("HTTP error must fail")
         } catch {
-            XCTAssertEqual(error as? CleanupTaggerModel.InstallError, .badStatus(404))
+            XCTAssertEqual((error as? PinnedModelInstaller.InstallError)?.reason, .badStatus(404))
         }
         assertNothingInstalled("HTTP 404")
 
@@ -901,9 +901,23 @@ final class CleanupTaggerTests: XCTestCase {
             try await CleanupTaggerModel.install(root: root, release: Self.release(for: incomplete), session: StubDownload.session(serving: incomplete))
             XCTFail("a bundle missing files must fail")
         } catch {
-            XCTAssertEqual(error as? CleanupTaggerModel.InstallError, .invalidBundle)
+            XCTAssertEqual((error as? PinnedModelInstaller.InstallError)?.reason, .invalidBundle)
         }
         assertNothingInstalled("missing tokenizer")
+
+        // A download that stopped halfway goes on from there: its checksum matches, so only the
+        // missing file stops it.
+        let half = incomplete.count / 2
+        try incomplete.prefix(half).write(to: CleanupTaggerModel.model(Self.release(for: incomplete)).partialURL(in: root))
+        do {
+            try await CleanupTaggerModel.install(
+                root: root, release: Self.release(for: incomplete),
+                session: StubDownload.session(serving: Data(incomplete.dropFirst(half)), status: 206)
+            )
+            XCTFail("a bundle missing files must fail")
+        } catch {
+            XCTAssertEqual((error as? PinnedModelInstaller.InstallError)?.reason, .invalidBundle)
+        }
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: root.path)
         XCTAssertEqual(leftovers, [], "no partial zip or staging folder is left behind")
 

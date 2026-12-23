@@ -79,15 +79,6 @@ enum TypingLMModelStore {
         overrideDirectory ?? modelsRoot.appendingPathComponent(folderName, isDirectory: true)
     }
 
-    /// Creates `root`, out of backups (the model downloads again).
-    static func prepareRoot(_ root: URL = modelsRoot) throws {
-        var folder = root
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? folder.setResourceValues(values)
-    }
-
     /// A model ready to load: its compiled folder and its tokenizer.
     struct Installed: Equatable, Sendable {
         let directory: URL
