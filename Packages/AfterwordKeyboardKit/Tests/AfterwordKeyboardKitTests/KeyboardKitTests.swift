@@ -127,14 +127,14 @@ struct KeyboardDictationModelTests {
         let model = KeyboardDictationModel()
         model.hasFullAccess = false
         model.isWarmAvailable = true
-        #expect(model.route == .setUp)
+        #expect(model.route == .needsFullAccess)
         model.hasFullAccess = true
-        #expect(model.route == .warm)
+        #expect(model.route == .warmSession)
         model.isWarmAvailable = false
         model.canDictateInKeyboard = true
         #expect(model.route == .inKeyboard)
         model.canDictateInKeyboard = false
-        #expect(model.route == .opensApp)
+        #expect(model.route == .openAppForWarmSession)
     }
 
     @Test("A dictation block's action runs once and clears it")
@@ -335,7 +335,7 @@ struct KeyboardSimulatorFlowTests {
     @Test("Live Simulator typing, autocorrect, accents, numbers, emoji panel, and dictation states")
     func fullInteractiveFlows() throws {
         let (window, buffer, model, host) = makeMountedHost(style: .light)
-        host.loadLexiconEntries([(userInput: "omw", documentText: "On my way!")])
+        host.keyboard.loadLexiconEntries([(userInput: "omw", documentText: "On my way!")])
         layout(host, in: window)
         #expect(host.preferredHeight > 200)
         saveSnapshot("01-qwerty-light", view: host.view)

@@ -833,12 +833,6 @@ final class AfterwordStore: ObservableObject {
         // Automatic engine (CBT-86): the keyboard uses the best engine installed now, and the best
         // one for this iPhone downloads on Wi-Fi; an engine picked in Settings is kept as is.
         resolveAutomaticKeyboardEngine(bridge: bridge, coordinator: coordinator)
-        // Use in-keyboard capture when available and keep a fallback warm session for 15 minutes.
-        if preferences.captureMode != .automatic || preferences.warmDuration != .fifteenMinutes {
-            bridge.updatePreferences { $0.captureMode = .automatic; $0.warmDuration = .fifteenMinutes }
-            KeyboardBridgeSignal.preferences.post()
-            log.info("Keyboard capture set to Automatic, warm session kept 15 minutes")
-        }
         let wanted = preferences.automaticEngine
             ? KeyboardAutomaticEngine.target(nanoEligible: CohereNanoKeyboardPolicy.isEligible())
             : KeyboardAutomaticEngine.Choice(engine: preferences.warmEngine, parakeetVariant: preferences.parakeetVariant)
@@ -1761,7 +1755,7 @@ final class AfterwordStore: ObservableObject {
                 keyboardSetupRequested = true
             case .home:
                 break
-            case .startSession, .startRecording:
+            case .startRecording:
                 dictationSession?.handle(request)
             }
         } else {

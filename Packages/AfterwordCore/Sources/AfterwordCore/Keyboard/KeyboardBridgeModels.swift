@@ -13,44 +13,6 @@ public enum KeyboardDictationState: String, Codable, Sendable {
     case failed
 }
 
-/// How long the containing app keeps its microphone session warm for keyboard dictation.
-public enum WarmSessionDuration: String, Codable, CaseIterable, Sendable, Identifiable {
-    case off
-    case fiveMinutes
-    case fifteenMinutes
-    case oneHour
-
-    public var id: String { rawValue }
-
-    /// Nil for `off`: one dictation per app switch.
-    public var seconds: TimeInterval? {
-        switch self {
-        case .off: nil
-        case .fiveMinutes: 5 * 60
-        case .fifteenMinutes: 15 * 60
-        case .oneHour: 60 * 60
-        }
-    }
-
-    public var shortLabel: String {
-        switch self {
-        case .off: "Off"
-        case .fiveMinutes: "5m"
-        case .fifteenMinutes: "15m"
-        case .oneHour: "1h"
-        }
-    }
-
-    public var title: String {
-        switch self {
-        case .off: "Off (one dictation)"
-        case .fiveMinutes: "5 minutes"
-        case .fifteenMinutes: "15 minutes"
-        case .oneHour: "1 hour"
-        }
-    }
-}
-
 /// Which speech engine keyboard dictation transcribes with, in the keyboard itself or in the
 /// containing app's warm session. Parakeet uses `KeyboardPreferences.parakeetVariant`; Cohere
 /// Nano is one pinned model (`CohereNanoKeyboardPolicy`), offered on iPhones with 8 GB or more.
@@ -66,23 +28,6 @@ public enum WarmSessionEngine: String, Codable, CaseIterable, Sendable, Identifi
         case .appleSpeech: "Apple Speech"
         case .parakeet: "Parakeet"
         case .cohereNano: "Cohere Nano"
-        }
-    }
-}
-
-/// Where keyboard dictation records.
-public enum KeyboardCaptureMode: String, Codable, CaseIterable, Sendable, Identifiable {
-    /// In the keyboard itself on iOS 26+, falling back to the warm session when it can't.
-    case automatic
-    /// Always through the containing app's warm session.
-    case warmSessionOnly
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .automatic: "Automatic (In-Keyboard)"
-        case .warmSessionOnly: "Warm Session Only"
         }
     }
 }
@@ -124,22 +69,6 @@ public struct KeyboardCommand: Codable, Equatable, Sendable {
         self.blocksCleanup = blocksCleanup
     }
 
-    private enum CodingKeys: String, CodingKey {
-        case id, kind, jobID, style, sentAt, document, blocksCleanup
-    }
-
-    /// Tolerant: a command written before `blocksCleanup` existed reads as false.
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(String.self, forKey: .id)
-        kind = try container.decode(KeyboardCommandKind.self, forKey: .kind)
-        jobID = try container.decode(String.self, forKey: .jobID)
-        style = try container.decode(DictationStyle.self, forKey: .style)
-        sentAt = try container.decode(TimeInterval.self, forKey: .sentAt)
-        document = try container.decodeIfPresent(UUID.self, forKey: .document)
-        blocksCleanup = (try? container.decodeIfPresent(Bool.self, forKey: .blocksCleanup)) ?? false
-    }
-
     /// Commands older than this are ignored by the app (it was suspended when it was sent).
     public static let staleAfter: TimeInterval = 15
 
@@ -155,34 +84,28 @@ public struct KeyboardSnapshot: Codable, Equatable, Sendable {
     public var heartbeat: TimeInterval
     /// When the warm session closes by itself (0 when it isn't warm).
     public var expiresAt: TimeInterval
-    public var recordingStartedAt: TimeInterval?
     /// 0…1 input level while recording.
     public var audioLevel: Float
     public var jobID: String?
     public var message: String?
     public var messageAt: TimeInterval?
-    public var engine: WarmSessionEngine?
 
     public init(
         state: KeyboardDictationState,
         heartbeat: TimeInterval,
         expiresAt: TimeInterval,
-        recordingStartedAt: TimeInterval? = nil,
         audioLevel: Float = 0,
         jobID: String? = nil,
         message: String? = nil,
-        messageAt: TimeInterval? = nil,
-        engine: WarmSessionEngine? = nil
+        messageAt: TimeInterval? = nil
     ) {
         self.state = state
         self.heartbeat = heartbeat
         self.expiresAt = expiresAt
-        self.recordingStartedAt = recordingStartedAt
         self.audioLevel = audioLevel
         self.jobID = jobID
         self.message = message
         self.messageAt = messageAt
-        self.engine = engine
     }
 
     public static let offline = KeyboardSnapshot(state: .offline, heartbeat: 0, expiresAt: 0)
@@ -218,7 +141,6 @@ public struct KeyboardSnapshot: Codable, Equatable, Sendable {
         var copy = self
         if isOrphanedJob(at: now) {
             copy.state = .offline
-            copy.recordingStartedAt = nil
             copy.audioLevel = 0
         }
         if copy.hasStaleMessage(at: now) {
@@ -228,17 +150,6 @@ public struct KeyboardSnapshot: Codable, Equatable, Sendable {
         }
         return copy
     }
-
-    public func recordingElapsed(at now: TimeInterval = Date().timeIntervalSince1970) -> TimeInterval {
-        guard state == .recording, let recordingStartedAt else { return 0 }
-        return max(0, now - recordingStartedAt)
-    }
-}
-
-/// Where a finished dictation's text came from.
-public enum KeyboardResultSource: String, Codable, Sendable {
-    case inKeyboard
-    case warmSession
 }
 
 /// A finished dictation's text, written by the warm session for the keyboard to insert.
@@ -247,7 +158,6 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
     public let jobID: String
     public let text: String
     public let style: DictationStyle
-    public let source: KeyboardResultSource
     public let finishedAt: TimeInterval
     /// The field the dictation started in, when the keyboard named one. A keyboard inserts the
     /// result by itself only into that same field (`KeyboardDocument.isSameField`).
@@ -258,7 +168,6 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
         jobID: String,
         text: String,
         style: DictationStyle,
-        source: KeyboardResultSource,
         finishedAt: TimeInterval = Date().timeIntervalSince1970,
         document: UUID? = nil
     ) {
@@ -266,7 +175,6 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
         self.jobID = jobID
         self.text = text
         self.style = style
-        self.source = source
         self.finishedAt = finishedAt
         self.document = document
     }
@@ -346,19 +254,13 @@ public enum KeyboardDocument {
     }
 }
 
-/// The keyboard's private, single-use permission for one `afterword://keyboard/start` or
-/// `/record` link. The keyboard writes it to the App Group just before opening the link, and
-/// the app consumes it before it warms the session or opens the microphone, so no other app or
-/// web page can start Afterword recording by opening a link.
+/// The keyboard's private, single-use permission for one `afterword://keyboard/record` link. The
+/// keyboard writes it to the App Group just before opening the link, and the app consumes it
+/// before it opens the microphone, so no other app or web page can start Afterword recording by
+/// opening a link.
 public struct KeyboardHandoffIntent: Codable, Equatable, Sendable {
-    public enum Kind: String, Codable, Sendable {
-        case startSession
-        case startRecording
-    }
-
-    /// The link's `id` (start) or `job` (record): a fresh random UUID per handoff.
+    /// The link's `job`: a fresh random UUID per handoff.
     public let id: String
-    public let kind: Kind
     public let createdAt: TimeInterval
     /// The field the keyboard was in when it opened the link.
     public let document: UUID?
@@ -367,30 +269,14 @@ public struct KeyboardHandoffIntent: Codable, Equatable, Sendable {
 
     public init(
         id: String,
-        kind: Kind,
         createdAt: TimeInterval = Date().timeIntervalSince1970,
         document: UUID?,
         blocksCleanup: Bool = false
     ) {
         self.id = id
-        self.kind = kind
         self.createdAt = createdAt
         self.document = document
         self.blocksCleanup = blocksCleanup
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case id, kind, createdAt, document, blocksCleanup
-    }
-
-    /// Tolerant: an intent written before `blocksCleanup` existed reads as false.
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(String.self, forKey: .id)
-        kind = try container.decode(Kind.self, forKey: .kind)
-        createdAt = try container.decode(TimeInterval.self, forKey: .createdAt)
-        document = try container.decodeIfPresent(UUID.self, forKey: .document)
-        blocksCleanup = (try? container.decodeIfPresent(Bool.self, forKey: .blocksCleanup)) ?? false
     }
 
     /// A handoff older than this is refused (the app took too long to open, or it is a replay).
@@ -410,16 +296,11 @@ public struct KeyboardHandoffIntent: Codable, Equatable, Sendable {
         case futureDated
         /// The link carries no usable timestamp (missing, malformed, or not finite).
         case badTimestamp
-
-        public var isAccepted: Bool {
-            if case .accepted = self { return true }
-            return false
-        }
     }
 
-    /// The verdict for a link naming `id` and `kind` at `now`, before single-use is applied.
-    public func verify(id: String, kind: Kind, at now: TimeInterval) -> Verdict {
-        guard self.id == id, self.kind == kind, !id.isEmpty else { return .mismatched }
+    /// The verdict for a link naming `id` at `now`, before single-use is applied.
+    public func verify(id: String, at now: TimeInterval) -> Verdict {
+        guard self.id == id, !id.isEmpty else { return .mismatched }
         if createdAt - now > Self.maxFutureSkew { return .futureDated }
         if now - createdAt > Self.maxAge { return .expired }
         return .accepted(self)
@@ -430,8 +311,6 @@ public struct KeyboardHandoffIntent: Codable, Equatable, Sendable {
 /// Decoding is tolerant: a missing key keeps its default, so older files keep working.
 public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public var style: DictationStyle
-    public var captureMode: KeyboardCaptureMode
-    public var warmDuration: WarmSessionDuration
     public var warmEngine: WarmSessionEngine
     /// Automatic engine (CBT-86, on by default): the app sets `warmEngine` (and `parakeetVariant`)
     /// to the best engine installed for this iPhone (`KeyboardAutomaticEngine`) and downloads the
@@ -457,8 +336,6 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
 
     public init(
         style: DictationStyle = .clean,
-        captureMode: KeyboardCaptureMode = .automatic,
-        warmDuration: WarmSessionDuration = .fifteenMinutes,
         warmEngine: WarmSessionEngine = CohereNanoKeyboardPolicy.recommendedEngine(),
         automaticEngine: Bool = true,
         parakeetVariant: String = ParakeetModelCatalog.keyboardDefault,
@@ -473,8 +350,6 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         translation: KeyboardTranslationSettings = .default
     ) {
         self.style = style
-        self.captureMode = captureMode
-        self.warmDuration = warmDuration
         self.warmEngine = warmEngine
         self.automaticEngine = automaticEngine
         self.parakeetVariant = parakeetVariant
@@ -492,7 +367,7 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public static let `default` = KeyboardPreferences()
 
     private enum CodingKeys: String, CodingKey {
-        case style, captureMode, warmDuration, warmEngine, parakeetVariant, autocorrect, swipeTyping, haptics
+        case style, warmEngine, parakeetVariant, autocorrect, swipeTyping, haptics
         case autoCapitalization, formatting, vocabulary, hostCleanupTier, hostCloudModel, translation
         case automaticEngine
     }
@@ -504,8 +379,6 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
             (try? container.decodeIfPresent(T.self, forKey: key)) ?? fallback
         }
         style = value(.style, defaults.style)
-        captureMode = value(.captureMode, defaults.captureMode)
-        warmDuration = value(.warmDuration, defaults.warmDuration)
         warmEngine = value(.warmEngine, defaults.warmEngine)
         automaticEngine = value(.automaticEngine, defaults.automaticEngine)
         let variant = value(.parakeetVariant, defaults.parakeetVariant)
@@ -521,65 +394,6 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
         let rawCloudModel = (try? container.decodeIfPresent(String.self, forKey: .hostCloudModel)) ?? nil
         hostCloudModel = rawCloudModel.flatMap(DictationCloudModel.init(rawValue:)) ?? defaults.hostCloudModel
         translation = value(.translation, defaults.translation)
-    }
-}
-
-/// What Settings shows about the last keyboard dictation: which engine transcribed it, why it fell
-/// back (if it did), and how long Done took to reach the field. Privacy-safe by construction: it
-/// holds no transcript text, and its free-text fields are short labels capped at
-/// `maxLabelLength` characters on the way in and out.
-public struct KeyboardLastDictationStatus: Codable, Equatable, Sendable {
-    /// Longest `engineID`, `engineLabel`, or `fallbackReason` kept.
-    public static let maxLabelLength = 120
-
-    /// The transcript engine ID (`"apple-speech"`, `ParakeetModelCatalog.engineID`, ...).
-    public var engineID: String
-    /// Display name for the engine (`"Cohere Nano"`, `"Parakeet"`, `"Apple Speech"`).
-    public var engineLabel: String
-    /// Why the preferred engine wasn't used (`"model loading"`, `"memory budget"`), else nil.
-    public var fallbackReason: String?
-    /// Milliseconds from Done to the text reaching the field, when measured (never negative).
-    public var stopToFieldMs: Int?
-    /// Wall-clock time of the dictation.
-    public var at: TimeInterval
-
-    public init(
-        engineID: String,
-        engineLabel: String,
-        fallbackReason: String? = nil,
-        stopToFieldMs: Int? = nil,
-        at: TimeInterval = Date().timeIntervalSince1970
-    ) {
-        self.engineID = Self.label(engineID)
-        self.engineLabel = Self.label(engineLabel)
-        self.fallbackReason = fallbackReason.map(Self.label).flatMap { $0.isEmpty ? nil : $0 }
-        self.stopToFieldMs = stopToFieldMs.map { max(0, $0) }
-        self.at = at
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case engineID, engineLabel, fallbackReason, stopToFieldMs, at
-    }
-
-    /// Tolerant: a missing label falls back to the engine ID, mistyped optional fields are nil,
-    /// and every value is capped again, so a hand-edited file can't smuggle in long text.
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let engineID = try container.decode(String.self, forKey: .engineID)
-        let engineLabel = ((try? container.decodeIfPresent(String.self, forKey: .engineLabel)) ?? nil) ?? engineID
-        self.init(
-            engineID: engineID,
-            engineLabel: engineLabel,
-            fallbackReason: (try? container.decodeIfPresent(String.self, forKey: .fallbackReason)) ?? nil,
-            stopToFieldMs: (try? container.decodeIfPresent(Int.self, forKey: .stopToFieldMs)) ?? nil,
-            at: ((try? container.decodeIfPresent(TimeInterval.self, forKey: .at)) ?? nil) ?? 0
-        )
-    }
-
-    /// One line, trimmed, at most `maxLabelLength` characters.
-    private static func label(_ value: String) -> String {
-        let oneLine = value.split(whereSeparator: \.isNewline).joined(separator: " ")
-        return String(oneLine.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxLabelLength))
     }
 }
 
@@ -622,17 +436,15 @@ extension KeyboardPreferences {
 public enum KeyboardLaunchRequest: Equatable, Sendable {
     public static let scheme = "afterword"
     public static let host = "keyboard"
-    /// A recording handoff older than this warms the session instead of surprise-recording.
+    /// A recording handoff older than this is refused, never a surprise recording.
     public static let handoffWindow: TimeInterval = 10
 
     /// Opens the keyboard setup screen.
     case setup
     /// Opens Afterword's home screen.
     case home
-    /// Starts (warms) the session without recording. `handoffID` names the keyboard's pending
-    /// `KeyboardHandoffIntent`.
-    case startSession(handoffID: String?, requestedAt: TimeInterval?)
-    /// Starts the session and records job `jobID` right away (if fresh).
+    /// Starts the session and records job `jobID`, which the keyboard's pending
+    /// `KeyboardHandoffIntent` names.
     case startRecording(jobID: String, requestedAt: TimeInterval?, style: DictationStyle?)
 
     public init?(url: URL) {
@@ -642,53 +454,19 @@ public enum KeyboardLaunchRequest: Equatable, Sendable {
             guard let found = query.first(where: { $0.name == name })?.value, !found.isEmpty else { return nil }
             return found
         }
-        let requestedAt = value("ts").flatMap(TimeInterval.init)
         switch url.path {
         case "/setup":
             self = .setup
         case "/home", "", "/":
             self = .home
-        case "/start":
-            self = .startSession(handoffID: value("id"), requestedAt: requestedAt)
         case "/record":
             guard let jobID = value("job") else { return nil }
-            self = .startRecording(jobID: jobID, requestedAt: requestedAt, style: value("style").flatMap(DictationStyle.init(rawValue:)))
+            self = .startRecording(
+                jobID: jobID, requestedAt: value("ts").flatMap(TimeInterval.init), style: value("style").flatMap(DictationStyle.init(rawValue:))
+            )
         default:
             return nil
         }
-    }
-
-    /// Opens a page, starting no session.
-    public var opensPage: Bool {
-        switch self {
-        case .setup, .home: true
-        case .startSession, .startRecording: false
-        }
-    }
-
-    public var requestedAt: TimeInterval? {
-        switch self {
-        case .setup, .home: nil
-        case .startSession(_, let ts), .startRecording(_, let ts, _): ts
-        }
-    }
-
-    /// The id and kind of the `KeyboardHandoffIntent` this link needs, or nil for a link that
-    /// opens a page and never touches the microphone.
-    public var handoff: (id: String?, kind: KeyboardHandoffIntent.Kind)? {
-        switch self {
-        case .setup, .home: nil
-        case .startSession(let id, _): (id, .startSession)
-        case .startRecording(let jobID, _, _): (jobID, .startRecording)
-        }
-    }
-
-    /// Whether a handoff link can no longer be used (`KeyboardBridge.consumeHandoff` applies the
-    /// same rule): one with no usable timestamp always is; a page link never is.
-    public func isHandoffExpired(at now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
-        guard handoff != nil else { return false }
-        guard let requestedAt, requestedAt.isFinite else { return true }
-        return now - requestedAt > Self.handoffWindow
     }
 
     public var url: URL {
@@ -701,10 +479,6 @@ public enum KeyboardLaunchRequest: Equatable, Sendable {
             components.path = "/setup"
         case .home:
             components.path = "/home"
-        case .startSession(let handoffID, let requestedAt):
-            components.path = "/start"
-            if let handoffID { items.append(URLQueryItem(name: "id", value: handoffID)) }
-            if let requestedAt { items.append(URLQueryItem(name: "ts", value: String(format: "%.3f", requestedAt))) }
         case .startRecording(let jobID, let requestedAt, let style):
             components.path = "/record"
             items.append(URLQueryItem(name: "job", value: jobID))

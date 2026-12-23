@@ -169,12 +169,12 @@ enum KeyboardBench {
                 }
             } else if engine == KeyboardCohereNano.engineID {
                 switch await KeyboardCohereNano.shared.transcribe(url, audioSeconds: fixture.seconds) {
-                case .success(let transcript): raw = transcript.text
+                case .success(let text): raw = text
                 case .failure(let unavailable): throw BenchError.unavailable(unavailable.reason)
                 }
             } else {
                 switch await KeyboardParakeet.shared.transcribe(url, audioSeconds: fixture.seconds, variant: engine) {
-                case .success(let transcript): raw = transcript.text
+                case .success(let text): raw = text
                 case .failure(let unavailable): throw BenchError.unavailable(unavailable.reason)
                 }
             }

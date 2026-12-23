@@ -56,7 +56,6 @@
 		AF0000000000000000000215 /* PhoneDictationSessionService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000031 /* PhoneDictationSessionService.swift */; };
 		AF0000000000000000000216 /* iPhoneKeyboardSettingsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */; };
 		AF00000000000000000007B4 /* iPhoneTrainingCaptureView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007A3 /* iPhoneTrainingCaptureView.swift */; };
-		AF0000000000000000000E41 /* SharedSpeechCheck.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000E40 /* SharedSpeechCheck.swift */; };
 
 		/* Watch Sources */
 		AF0000000000000000000221 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
@@ -248,7 +247,6 @@
 		AF0000000000000000000031 /* PhoneDictationSessionService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PhoneDictationSessionService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "iPhoneKeyboardSettingsView.swift"; sourceTree = "<group>"; };
 		AF00000000000000000007A3 /* iPhoneTrainingCaptureView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "iPhoneTrainingCaptureView.swift"; sourceTree = "<group>"; };
-		AF0000000000000000000E40 /* SharedSpeechCheck.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SharedSpeechCheck.swift"; sourceTree = "<group>"; };
 
 		AF000000000000000000001A /* Signing.xcconfig */ = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Signing.xcconfig"; sourceTree = "<group>"; };
 		AF000000000000000000001B /* iPhone-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "iPhone-Info.plist"; sourceTree = "<group>"; };
@@ -434,7 +432,6 @@
 				AF0000000000000000000031 /* PhoneDictationSessionService.swift */,
 				AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */,
 				AF00000000000000000007A3 /* iPhoneTrainingCaptureView.swift */,
-				AF0000000000000000000E40 /* SharedSpeechCheck.swift */,
 				AF0000000000000000000C04 /* KeyboardBenchHost.swift */,
 				AF0000000000000000000D04 /* CohereNanoInstaller.swift */,
 			);
@@ -773,7 +770,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				AF00000000000000000007B4 /* iPhoneTrainingCaptureView.swift in Sources */,
-				AF0000000000000000000E41 /* SharedSpeechCheck.swift in Sources */,
 				AF00000000000000000007B2 /* TrainingCaptureLaunch.swift in Sources */,
 				AF0000000000000000000C15 /* SharedSpeechModels.swift in Sources */,
 				AF0000000000000000000C17 /* KeyboardBenchHost.swift in Sources */,

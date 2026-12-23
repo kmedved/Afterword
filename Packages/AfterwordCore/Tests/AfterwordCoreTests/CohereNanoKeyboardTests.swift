@@ -4,7 +4,7 @@ import Testing
 
 @Suite("Cohere Nano Keyboard Policy")
 struct CohereNanoKeyboardPolicyTests {
-    @Test("Only 8 GB iPhones run Cohere Nano in the keyboard and see it in Settings")
+    @Test("Only 8 GB iPhones run Cohere Nano in the keyboard")
     func hardwareGate() {
         let eightGB: UInt64 = 7_999_000_000
         let sixGB: UInt64 = 5_900_000_000
@@ -12,11 +12,6 @@ struct CohereNanoKeyboardPolicyTests {
         #expect(CohereNanoKeyboardPolicy.isEligible(physicalMemory: 7_000_000_000))
         #expect(!CohereNanoKeyboardPolicy.isEligible(physicalMemory: 6_999_999_999))
         #expect(!CohereNanoKeyboardPolicy.isEligible(physicalMemory: sixGB))
-
-        #expect(CohereNanoKeyboardPolicy.offeredEngines(physicalMemory: eightGB) == [.appleSpeech, .parakeet, .cohereNano])
-        #expect(CohereNanoKeyboardPolicy.offeredEngines(physicalMemory: sixGB, selected: .parakeet) == [.appleSpeech, .parakeet])
-        // A choice already made stays visible in the picker, so it can be changed.
-        #expect(CohereNanoKeyboardPolicy.offeredEngines(physicalMemory: sixGB, selected: .cohereNano) == [.appleSpeech, .parakeet, .cohereNano])
     }
 
     @Test("The keyboard takes one 35 s window; the app needs 1,000 MiB to load")
@@ -160,7 +155,7 @@ struct KeyboardCaptureAvailabilityTests {
         #expect(KeyboardWebCaptureCapability(hasGetUserMedia: false, hasAudioContext: false).isUnavailable)
         #expect(KeyboardWebCaptureCapability(hasGetUserMedia: false, hasAudioContext: true).isUnavailable)
         #expect(KeyboardWebCaptureCapability(hasGetUserMedia: true, hasAudioContext: false).isUnavailable)
-        #expect(!KeyboardWebCaptureCapability.available.isUnavailable)
+        #expect(!KeyboardWebCaptureCapability(hasGetUserMedia: true, hasAudioContext: true).isUnavailable)
     }
 
     @Test("The verdict is kept in the App Group for this iOS version only, and reports when it flips")
@@ -177,16 +172,14 @@ struct KeyboardCaptureAvailabilityTests {
         #expect(defaults.string(forKey: KeyboardCaptureAvailability.checkedOnKey) == KeyboardCaptureAvailability.osVersion)
         #expect(!store.record(lockdown), "the same verdict again changes nothing")
 
-        #expect(store.record(.available), "a page that finds the microphone again lifts it")
+        let available = KeyboardWebCaptureCapability(hasGetUserMedia: true, hasAudioContext: true)
+        #expect(store.record(available), "a page that finds the microphone again lifts it")
         #expect(!KeyboardCaptureAvailability(defaults: defaults).isUnavailable)
-        #expect(!store.record(.available))
+        #expect(!store.record(available))
 
         store.record(lockdown, osVersion: "25.0")
         #expect(!KeyboardCaptureAvailability(defaults: defaults).isUnavailable, "another iOS version's verdict is stale")
 
-        store.record(lockdown)
-        store.forget()
-        #expect(!KeyboardCaptureAvailability(defaults: defaults).isUnavailable)
         #expect(!KeyboardCaptureAvailability(defaults: nil).isUnavailable, "no App Group: never assume Lockdown Mode")
         #expect(!KeyboardCaptureAvailability(defaults: nil).record(lockdown))
     }

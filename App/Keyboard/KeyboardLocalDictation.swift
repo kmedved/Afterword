@@ -22,8 +22,7 @@ import os
 /// loading, and one no engine could transcribe (or that iOS ended the keyboard during) is
 /// transcribed by the next keyboard (`KeyboardPendingRecordingStore`). Its WAV goes only once its
 /// text is typed, or held and read back from the App Group.
-/// With Settings › Keyboard › Live preview on, Apple Speech (only when its model is already
-/// installed, and with room to spare) shows the words in the recording panel as they're said;
+/// Apple Speech (only when its model is already installed, and with room to spare) shows the words in the recording panel as they're said;
 /// the chosen engine still transcribes the whole recording on Done (`KeyboardLivePreview`).
 @MainActor
 final class KeyboardLocalDictation {
@@ -173,9 +172,6 @@ final class KeyboardLocalDictation {
         // Key haptics keep working while the microphone is open.
         try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(true)
     }
-
-    /// The WAV being written now, which a sweep must leave alone.
-    var activeFileURL: URL? { pcm?.url }
 
     /// The Simulator runs extensions without a jetsam limit and reports zero headroom; on a
     /// device zero means the limit is reached.
@@ -600,21 +596,19 @@ final class KeyboardLocalDictation {
 
     // MARK: - Live preview
 
-    /// A committed dictation: the live preview starts when it's on, Apple Speech's model is
-    /// already installed here, and memory allows (`KeyboardLivePreviewPolicy`); otherwise the
-    /// waveform alone, as always.
+    /// A committed dictation: the live preview starts when Apple Speech's model is already
+    /// installed here and memory allows (`KeyboardLivePreviewPolicy`); otherwise the waveform alone.
     private func startLivePreviewIfWanted() {
         livePreview.begin()
         livePreviewChunks = 0
-        guard #available(iOS 26.0, *), KeyboardLivePreviewSetting.isEnabled else {
-            livePreview.decided(.waveformOnly(reason: "off"))
+        guard #available(iOS 26.0, *) else {
+            livePreview.decided(.waveformOnly(reason: "needs iOS 26"))
             return
         }
         livePreviewCheck = Task { [weak self] in
             let installed = await KeyboardSpeechEngine.isInstalledNow()
             guard let self, !Task.isCancelled else { return }
             let decision = KeyboardLivePreviewPolicy.decide(
-                enabled: true,
                 appleSpeechInstalled: installed,
                 available: Self.memoryHeadroom,
                 allowZeroAsUnlimited: Self.allowsZeroHeadroom
@@ -1448,8 +1442,8 @@ final class KeyboardLocalDictation {
                 }
             }
             switch result {
-            case .success(let transcript):
-                return LocalRecognitionResult(text: transcript.text, engine: variant, fallback: nil, waited: waited)
+            case .success(let text):
+                return LocalRecognitionResult(text: text, engine: variant, fallback: nil, waited: waited)
             case .failure(let unavailable):
                 fallback = unavailable.reason
             }
@@ -1467,8 +1461,8 @@ final class KeyboardLocalDictation {
                 }
             }
             switch result {
-            case .success(let transcript):
-                return LocalRecognitionResult(text: transcript.text, engine: KeyboardCohereNano.engineID, fallback: nil, waited: waited)
+            case .success(let text):
+                return LocalRecognitionResult(text: text, engine: KeyboardCohereNano.engineID, fallback: nil, waited: waited)
             case .failure(let unavailable):
                 fallback = unavailable.reason
             }

@@ -156,10 +156,7 @@ struct iPhoneKeyboardSettingsView: View {
         .onAppear {
             model.reload()
             diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
-            if model.preferences.captureMode == .warmSessionOnly
-                || store.dictationSession?.isWarm == true {
-                showsAdvanced = true
-            }
+            if store.dictationSession?.isWarm == true { showsAdvanced = true }
         }
         .confirmationDialog("Delete Local Diagnostics?", isPresented: $confirmsPurgeDiagnostics, titleVisibility: .visible) {
             Button("Delete All Diagnostics", role: .destructive) {
@@ -197,7 +194,7 @@ struct iPhoneKeyboardSettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Keyboard Ready")
                                 .font(.body.weight(.medium))
-                            Text("\(model.preferences.captureMode.displayName) · \(model.preferences.warmEngine.displayName)")
+                            Text("Automatic (In-Keyboard) · \(model.preferences.warmEngine.displayName)")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -492,7 +489,7 @@ struct iPhoneKeyboardSettingsView: View {
                         .buttonStyle(.bordered)
                     } else {
                         Button("Start", systemImage: "mic.fill") {
-                            Task { await store.dictationSession?.startWarmSession(keepWarm: true) }
+                            Task { await store.dictationSession?.startWarmSession() }
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(store.dictationSession == nil || store.capture.isRecording)
@@ -505,9 +502,7 @@ struct iPhoneKeyboardSettingsView: View {
                 }
             } label: {
                 LabeledContent("Advanced & Warm Session") {
-                    Text(store.dictationSession?.isWarm == true
-                        ? "Warm"
-                        : model.preferences.captureMode == .automatic ? "Automatic" : "Warm Only")
+                    Text(store.dictationSession?.isWarm == true ? "Warm" : "Automatic")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -1002,8 +997,6 @@ private final class KeyboardSandboxModel: ObservableObject {
         dictation.isWarmAvailable = true
         dictation.style = KeyboardKitPreferences.current.style
         dictation.onDictateTap = { [weak self] in self?.startDictation() }
-        dictation.onLocalDictateTap = { [weak self] in self?.startDictation() }
-        dictation.onOpenAppToDictate = { [weak self] in self?.startDictation() }
         dictation.onStopTap = { [weak self] in self?.stopOrAbort() }
         dictation.onCancelTap = { [weak self] in
             self?.cancelDictation()
@@ -1042,10 +1035,8 @@ private final class KeyboardSandboxModel: ObservableObject {
             // Re-check before opening the microphone: releasing Dictate right after tap can clear
             // `jobID` before this Task begins executing.
             guard let self, !Task.isCancelled, self.jobID == job else { return }
-            let openedCold = !session.isWarm
-            let keepWarm = session.preferences.warmDuration.seconds != nil
-            if openedCold {
-                guard await session.startWarmSession(keepWarm: keepWarm, jobID: job) else {
+            if !session.isWarm {
+                guard await session.startWarmSession(jobID: job) else {
                     guard self.jobID == job else { return }
                     self.jobID = nil
                     self.startSent = false
@@ -1055,13 +1046,7 @@ private final class KeyboardSandboxModel: ObservableObject {
                     return
                 }
             }
-            guard !Task.isCancelled, self.jobID == job else {
-                // Released/cancelled while warming from cold with Keep Warm Off: release the mic.
-                if openedCold, session.preferences.warmDuration.seconds == nil {
-                    session.stopWarmSession(reason: "sandbox dictation aborted during startup")
-                }
-                return
-            }
+            guard !Task.isCancelled, self.jobID == job else { return }
             self.startSent = true
             self.startTask = nil
             bridge.send(.start, jobID: job, style: self.dictation.style, document: self.buffer.documentIdentifier)

@@ -25,7 +25,7 @@ struct DictationDeliveryTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let started = UUID()
         let elsewhere = UUID()
-        let result = KeyboardResult(jobID: "job-1", text: "Ship it today.", style: .clean, source: .warmSession, document: started)
+        let result = KeyboardResult(jobID: "job-1", text: "Ship it today.", style: .clean, document: started)
         bridge.publishResult(result)
 
         let buffer = KeyboardTextBuffer(text: "Done.")
@@ -56,15 +56,14 @@ struct DictationDeliveryTests {
             #expect(delivery.offer?.id == result.id)
         }
         #expect(inserted.isEmpty)
-        #expect(!bridge.isResultClaimed(result.id))
-        #expect(bridge.pendingResult() != nil)
+        #expect(bridge.pendingResult() == result)
 
         // Paste: in once, then gone everywhere.
         #expect(delivery.paste(bridge: bridge, insert: insert))
         #expect(inserted == ["Ship it today."])
         #expect(buffer.text == "Done. Ship it today.")
         #expect(delivery.offer == nil)
-        #expect(bridge.isResultClaimed(result.id))
+        #expect(bridge.pendingResult() == nil)
         #expect(!delivery.paste(bridge: bridge, insert: insert))
         delivery.poll(bridge: bridge, context: context, insert: insert)
         #expect(delivery.offer == nil)
@@ -80,7 +79,7 @@ struct DictationDeliveryTests {
         var inserted: [String] = []
         let insert: (String, DictationStyle?) -> Void = { text, _ in inserted.append(text) }
 
-        bridge.publishResult(KeyboardResult(jobID: "job-a", text: "Here.", style: .clean, source: .warmSession, document: field))
+        bridge.publishResult(KeyboardResult(jobID: "job-a", text: "Here.", style: .clean, document: field))
         let context = KeyboardDictationDelivery.Context(isShown: true, currentDocument: field, warmJobID: "job-a", warmJobDocument: field)
         #expect(delivery.poll(bridge: bridge, context: context, insert: insert).insertedIDs.count == 1)
         delivery.poll(bridge: bridge, context: context, insert: insert)
@@ -88,12 +87,12 @@ struct DictationDeliveryTests {
         #expect(delivery.offer == nil)
 
         delivery.cancel(jobID: "job-b")
-        let late = KeyboardResult(jobID: "job-b", text: "Never mind.", style: .clean, source: .warmSession, document: field)
+        let late = KeyboardResult(jobID: "job-b", text: "Never mind.", style: .clean, document: field)
         bridge.publishResult(late)
         delivery.poll(bridge: bridge, context: KeyboardDictationDelivery.Context(isShown: true, currentDocument: field), insert: insert)
         #expect(inserted == ["Here."])
         #expect(delivery.offer == nil)
-        #expect(bridge.isResultClaimed(late.id))
+        #expect(bridge.pendingResult() == nil)
     }
 
     @Test("Dismissing the offer drops it for good; a held dictation pastes once")
@@ -105,7 +104,7 @@ struct DictationDeliveryTests {
         let insert: (String, DictationStyle?) -> Void = { text, _ in inserted.append(text) }
         let context = KeyboardDictationDelivery.Context(isShown: true, currentDocument: UUID())
 
-        let result = KeyboardResult(jobID: "other", text: "From elsewhere.", style: .clean, source: .warmSession)
+        let result = KeyboardResult(jobID: "other", text: "From elsewhere.", style: .clean)
         bridge.publishResult(result)
         delivery.poll(bridge: bridge, context: context, insert: insert)
         #expect(delivery.offer?.held == false)
@@ -113,10 +112,10 @@ struct DictationDeliveryTests {
         #expect(delivery.offer == nil)
         delivery.poll(bridge: bridge, context: context, insert: insert)
         #expect(delivery.offer == nil)
-        #expect(bridge.isResultClaimed(result.id))
+        #expect(bridge.pendingResult() == nil)
 
         let held = KeyboardHeldDictation(text: "Held text.", document: UUID(), style: .clean)
-        bridge.setHeldDictation(held)
+        #expect(bridge.holdDictation(held))
         delivery.poll(bridge: bridge, context: context, insert: insert)
         delivery.poll(bridge: bridge, context: context, insert: insert)
         #expect(delivery.offer == KeyboardDictationDelivery.Offer(id: held.id, text: held.text, held: true, style: .clean))
@@ -431,7 +430,7 @@ struct PendingRecordingDurabilityTests {
 
         #expect(try await retryNext(bridge: bridge, audio: audio, text: nil) == (first.retried, .kept))
         #expect(try await retryNext(bridge: bridge, audio: audio, text: "Second.") == (second.retried, .held))
-        bridge.setHeldDictation(nil)
+        bridge.clearHeldDictation(id: try #require(bridge.heldDictation).id)
         // Not tried again by itself, which would soon use up its attempts and delete it.
         #expect(!KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio))
         #expect(FileManager.default.fileExists(atPath: firstWAV.path))
@@ -1138,19 +1137,10 @@ struct LastDictationTelemetryTests {
     }
 }
 
-// MARK: - Readiness and the speech model's queued load
+// MARK: - The speech model's queued load
 
-@Suite("Keyboard Dictation Readiness")
-struct KeyboardDictationReadinessTests {
-    @Test("A local engine makes the keyboard ready before Apple Speech's check; afterwards either suffices")
-    func readiness() {
-        #expect(KeyboardDictationReadiness.isReadyBeforeAppleSpeechCheck(localEngineCanTake: true))
-        #expect(!KeyboardDictationReadiness.isReadyBeforeAppleSpeechCheck(localEngineCanTake: false))
-        #expect(KeyboardDictationReadiness.isReady(appleSpeechInstalled: false, localEngineCanTake: true))
-        #expect(KeyboardDictationReadiness.isReady(appleSpeechInstalled: true, localEngineCanTake: false))
-        #expect(!KeyboardDictationReadiness.isReady(appleSpeechInstalled: false, localEngineCanTake: false))
-    }
-
+@Suite("Keyboard Speech Model Load")
+struct KeyboardSpeechModelLoadTests {
     @Test("A model queued behind the typing model's load reads as still loading, and a dictation may wait for it")
     func queuedReadsAsLoading() {
         #expect(KeyboardSpeechModelLoad.queued.unavailableReason == KeyboardSpeechModelLoad.stillLoading)
@@ -1170,16 +1160,15 @@ struct KeyboardDictationReadinessTests {
 @MainActor
 @Suite("Keyboard Live Preview")
 struct KeyboardLivePreviewTests {
-    @Test("Only with the setting on, Apple Speech already installed, and room to spare")
+    @Test("Only with Apple Speech already installed, and room to spare")
     func policy() {
         let mb = KeyboardLivePreviewPolicy.megabyte
-        #expect(KeyboardLivePreviewPolicy.decide(enabled: false, appleSpeechInstalled: true, available: 500 * mb) == .waveformOnly(reason: "off"))
-        #expect(KeyboardLivePreviewPolicy.decide(enabled: true, appleSpeechInstalled: false, available: 500 * mb)
+        #expect(KeyboardLivePreviewPolicy.decide(appleSpeechInstalled: false, available: 500 * mb)
             == .waveformOnly(reason: "apple speech not installed"))
-        #expect(KeyboardLivePreviewPolicy.decide(enabled: true, appleSpeechInstalled: true, available: 80 * mb) == .waveformOnly(reason: "short of memory"))
-        #expect(KeyboardLivePreviewPolicy.decide(enabled: true, appleSpeechInstalled: true, available: 0) == .waveformOnly(reason: "short of memory"))
-        #expect(KeyboardLivePreviewPolicy.decide(enabled: true, appleSpeechInstalled: true, available: 0, allowZeroAsUnlimited: true) == .preview)
-        #expect(KeyboardLivePreviewPolicy.decide(enabled: true, appleSpeechInstalled: true, available: 200 * mb) == .preview)
+        #expect(KeyboardLivePreviewPolicy.decide(appleSpeechInstalled: true, available: 80 * mb) == .waveformOnly(reason: "short of memory"))
+        #expect(KeyboardLivePreviewPolicy.decide(appleSpeechInstalled: true, available: 0) == .waveformOnly(reason: "short of memory"))
+        #expect(KeyboardLivePreviewPolicy.decide(appleSpeechInstalled: true, available: 0, allowZeroAsUnlimited: true) == .preview)
+        #expect(KeyboardLivePreviewPolicy.decide(appleSpeechInstalled: true, available: 200 * mb) == .preview)
         #expect(KeyboardLivePreviewPolicy.keepsRunning(available: 100 * mb))
         #expect(!KeyboardLivePreviewPolicy.keepsRunning(available: 40 * mb))
     }

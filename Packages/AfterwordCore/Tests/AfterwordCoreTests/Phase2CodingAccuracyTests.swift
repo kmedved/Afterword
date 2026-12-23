@@ -408,8 +408,6 @@ struct DictationSyncLedgerTests {
 
         var kb = KeyboardPreferences(
             style: .casual,
-            captureMode: .warmSessionOnly,
-            warmDuration: .oneHour,
             autocorrect: false,
             swipeTyping: false,
             vocabulary: DictationVocabulary(terms: ["OldTerm"])
@@ -420,8 +418,6 @@ struct DictationSyncLedgerTests {
         #expect(kb.vocabulary.replacements == [DictationReplacement(id: repID, from: "after word", to: "Afterword")])
         // Unrelated keyboard settings untouched!
         #expect(kb.style == .casual)
-        #expect(kb.captureMode == .warmSessionOnly)
-        #expect(kb.warmDuration == .oneHour)
         #expect(kb.autocorrect == false)
         #expect(kb.swipeTyping == false)
     }

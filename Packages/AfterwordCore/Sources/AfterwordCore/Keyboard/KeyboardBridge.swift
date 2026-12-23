@@ -21,12 +21,10 @@ public final class KeyboardBridge: @unchecked Sendable {
         case command = "command.json"
         case snapshot = "snapshot.json"
         case result = "result.json"
-        case consumedResult = "consumed-result.json"
         case heldDictation = "held-dictation.json"
         case pendingRecording = "pending-recording.json"
         case fullAccess = "full-access.json"
         case consumedHandoffs = "consumed-handoffs.json"
-        case lastDictation = "last-dictation.json"
     }
 
     /// One file per pending handoff (`<id>.json`), so claiming one never touches another.
@@ -83,10 +81,6 @@ public final class KeyboardBridge: @unchecked Sendable {
         read(.preferences) ?? .default
     }
 
-    public func setPreferences(_ preferences: KeyboardPreferences) {
-        write(preferences, to: .preferences)
-    }
-
     /// Reads, mutates, and writes the preferences under the in-process lock and the
     /// cross-process file lock, so a change made by the keyboard at the same moment as one
     /// made by the app is never lost.
@@ -118,8 +112,7 @@ public final class KeyboardBridge: @unchecked Sendable {
             kind: kind, jobID: jobID, style: style, sentAt: sentAt, document: document, blocksCleanup: blocksCleanup
         )
         withExclusiveAccess(onLockFailure: { () }) {
-            var queue = unlockedCommandQueue()
-            queue.append(command)
+            let queue: [KeyboardCommand] = (unlockedRead(.command) ?? []) + [command]
             unlockedWrite(Array(queue.suffix(Self.commandQueueLimit)), to: .command)
         }
         return command
@@ -127,9 +120,7 @@ public final class KeyboardBridge: @unchecked Sendable {
 
     /// The queued commands, oldest first.
     public func commandQueue() -> [KeyboardCommand] {
-        lock.lock()
-        defer { lock.unlock() }
-        return unlockedCommandQueue()
+        read(.command) ?? []
     }
 
     /// The commands after the one with id `cursor`, oldest first. With no cursor, or one no
@@ -142,13 +133,6 @@ public final class KeyboardBridge: @unchecked Sendable {
 
     public func latestCommand() -> KeyboardCommand? {
         commandQueue().last
-    }
-
-    /// Reads the queue, accepting the single-command file older builds wrote.
-    private func unlockedCommandQueue() -> [KeyboardCommand] {
-        if let queue: [KeyboardCommand] = unlockedRead(.command) { return queue }
-        if let single: KeyboardCommand = unlockedRead(.command) { return [single] }
-        return []
     }
 
     // MARK: Handoff (keyboard -> app, single use)
@@ -173,27 +157,16 @@ public final class KeyboardBridge: @unchecked Sendable {
         }
     }
 
-    /// The pending handoff with this id, if any.
-    public func pendingHandoff(id: String) -> KeyboardHandoffIntent? {
-        guard let target = handoffURL(for: id) else { return nil }
-        return withExclusiveAccess(onLockFailure: { nil }) {
-            guard let data = try? Data(contentsOf: target) else { return nil }
-            return try? decoder.decode(KeyboardHandoffIntent.self, from: data)
-        }
-    }
-
     /// Verifies a link against the keyboard's pending handoff with the same id and, when both
     /// hold, consumes it so it can never be used again. The link's own timestamp must be present
     /// and fresh (`KeyboardLaunchRequest.handoffWindow`, at most `maxFutureSkew` ahead), and the
-    /// intent must agree with it. Only that id's file is ever claimed, so a newer handoff written
-    /// at the same moment is never consumed or overwritten.
+    /// intent must agree with it; a link refused for either leaves the intent for the real one.
     public func consumeHandoff(
-        id: String?,
-        kind: KeyboardHandoffIntent.Kind,
+        id: String,
         requestedAt: TimeInterval?,
         at now: TimeInterval = Date().timeIntervalSince1970
     ) -> KeyboardHandoffIntent.Verdict {
-        guard let id, let target = handoffURL(for: id) else { return .missing }
+        guard let target = handoffURL(for: id) else { return .missing }
         guard let requestedAt, requestedAt.isFinite else { return .badTimestamp }
         if requestedAt - now > KeyboardHandoffIntent.maxFutureSkew { return .futureDated }
         if now - requestedAt > KeyboardLaunchRequest.handoffWindow { return .expired }
@@ -201,26 +174,13 @@ public final class KeyboardBridge: @unchecked Sendable {
             let consumed: [String] = unlockedRead(.consumedHandoffs) ?? []
             if consumed.contains(id) { return .replayed }
             guard let data = try? Data(contentsOf: target),
-                  let pending = try? decoder.decode(KeyboardHandoffIntent.self, from: data) else { return .missing }
-            guard pending.id == id, pending.kind == kind else { return .mismatched }
-            // Verify timestamp agreement and freshness BEFORE renaming/consuming the real intent,
-            // so a forged link with a disagreeing timestamp cannot destroy a valid handoff.
-            guard abs(pending.createdAt - requestedAt) <= KeyboardHandoffIntent.maxFutureSkew else { return .mismatched }
-            let previewVerdict = pending.verify(id: id, kind: kind, at: now)
-            guard case .accepted = previewVerdict else { return previewVerdict }
-
-            // Claim this id's file by renaming it away (atomic across processes).
-            let claimed = target.deletingLastPathComponent()
-                .appendingPathComponent("\(id).\(UUID().uuidString).claiming", isDirectory: false)
-            guard rename(target.path, claimed.path) == 0 else { return .replayed }
-            defer { try? FileManager.default.removeItem(at: claimed) }
-            guard let claimedData = try? Data(contentsOf: claimed),
-                  let intent = try? decoder.decode(KeyboardHandoffIntent.self, from: claimedData) else { return .missing }
+                  let intent = try? decoder.decode(KeyboardHandoffIntent.self, from: data) else { return .missing }
             guard abs(intent.createdAt - requestedAt) <= KeyboardHandoffIntent.maxFutureSkew else { return .mismatched }
-            let finalVerdict = intent.verify(id: id, kind: kind, at: now)
-            guard case .accepted = finalVerdict else { return finalVerdict }
-            unlockedWrite(Array((consumed + [intent.id]).suffix(Self.consumedHandoffLimit)), to: .consumedHandoffs, privateFile: true)
-            return finalVerdict
+            let verdict = intent.verify(id: id, at: now)
+            guard case .accepted = verdict else { return verdict }
+            guard (try? FileManager.default.removeItem(at: target)) != nil else { return .replayed }
+            unlockedWrite(Array((consumed + [id]).suffix(Self.consumedHandoffLimit)), to: .consumedHandoffs, privateFile: true)
+            return verdict
         }
     }
 
@@ -267,16 +227,13 @@ public final class KeyboardBridge: @unchecked Sendable {
         write(result, to: .result)
     }
 
-    public func latestResult() -> KeyboardResult? {
-        read(.result)
-    }
-
     /// The newest result no keyboard has claimed yet, if still offerable.
     public func pendingResult(at now: TimeInterval = Date().timeIntervalSince1970) -> KeyboardResult? {
         lock.lock()
         defer { lock.unlock() }
         guard let result: KeyboardResult = unlockedRead(.result), result.isOfferable(at: now) else { return nil }
-        return unlockedIsClaimed(result.id) ? nil : result
+        guard let claim = claimURL(for: result.id), !FileManager.default.fileExists(atPath: claim.path) else { return nil }
+        return result
     }
 
     /// Claims `resultID` for insertion. Exactly one caller wins, across processes: the claim is
@@ -297,21 +254,7 @@ public final class KeyboardBridge: @unchecked Sendable {
         let descriptor = open(claim.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard descriptor >= 0 else { return false }
         close(descriptor)
-        unlockedWrite(resultID, to: .consumedResult)
         return true
-    }
-
-    /// Whether some keyboard already claimed `resultID`.
-    public func isResultClaimed(_ resultID: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return unlockedIsClaimed(resultID)
-    }
-
-    private func unlockedIsClaimed(_ resultID: String) -> Bool {
-        if let claim = claimURL(for: resultID), FileManager.default.fileExists(atPath: claim.path) { return true }
-        let consumed: String? = unlockedRead(.consumedResult)
-        return consumed == resultID
     }
 
     /// The claim file for `resultID`, or nil for an id that isn't a plain token (never a path).
@@ -339,14 +282,6 @@ public final class KeyboardBridge: @unchecked Sendable {
 
     public var heldDictation: KeyboardHeldDictation? {
         read(.heldDictation)
-    }
-
-    public func setHeldDictation(_ held: KeyboardHeldDictation?) {
-        if let held {
-            write(held, to: .heldDictation)
-        } else {
-            remove(.heldDictation)
-        }
     }
 
     /// Holds `held` unless another dictation's text is still waiting there to be typed, pasted,
@@ -435,19 +370,6 @@ public final class KeyboardBridge: @unchecked Sendable {
         return []
     }
 
-    // MARK: Last dictation status (keyboard -> app diagnostics)
-
-    /// Records which engine the last keyboard dictation used, why it fell back (if it did), and
-    /// how long Done took to reach the field, for Settings diagnostics. Never transcript text.
-    public func recordLastDictationStatus(_ status: KeyboardLastDictationStatus) {
-        write(status, to: .lastDictation, privateFile: true)
-    }
-
-    /// The last keyboard dictation's engine and timing, if one was recorded.
-    public var lastDictationStatus: KeyboardLastDictationStatus? {
-        read(.lastDictation)
-    }
-
     // MARK: Full Access (keyboard -> app)
 
     public struct FullAccessReport: Codable, Equatable, Sendable {
@@ -505,12 +427,6 @@ public final class KeyboardBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         unlockedWrite(value, to: file, privateFile: privateFile)
-    }
-
-    private func remove(_ file: File) {
-        lock.lock()
-        defer { lock.unlock() }
-        try? FileManager.default.removeItem(at: url(for: file))
     }
 
     private func unlockedRead<T: Decodable>(_ file: File) -> T? {
@@ -621,12 +537,6 @@ enum SignalObserverRegistry {
         lock.lock()
         defer { lock.unlock() }
         handlers[token] = nil
-    }
-
-    static var count: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return handlers.count
     }
 }
 #endif

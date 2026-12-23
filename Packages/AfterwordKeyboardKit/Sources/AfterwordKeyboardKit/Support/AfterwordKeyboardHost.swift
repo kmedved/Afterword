@@ -227,11 +227,6 @@ public final class AfterwordKeyboardHost {
         keyboard.loadLexicon(lexicon)
     }
 
-    /// Supplies extracted lexicon entries (`userInput`, `documentText`) to autocorrect.
-    public func loadLexiconEntries(_ entries: [(userInput: String, documentText: String)]) {
-        keyboard.loadLexiconEntries(entries)
-    }
-
     // MARK: - Dictation
 
     /// The personal dictionary's terms, which a dictation going in mid-sentence never

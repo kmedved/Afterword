@@ -10,5 +10,4 @@ public enum KeyboardKitPalette {
             : UIColor(red: 0.03, green: 0.45, blue: 0.42, alpha: 1.0)
     }
     public static let recording = UIColor(red: 0.78, green: 0.14, blue: 0.20, alpha: 1.0)
-
 }

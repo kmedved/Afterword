@@ -61,8 +61,6 @@ public enum MicCalibration {
     public static func effective(_ preferences: KeyboardPreferences, session: MicCalibrationSession?) -> KeyboardPreferences {
         guard session != nil else { return preferences }
         var effective = preferences
-        // Rounds 1-2 test the keyboard's own capture, even where the everyday mode is Warm Session.
-        effective.captureMode = .automatic
         effective.hostCleanupTier = .rulesOnly
         return effective
     }
@@ -187,8 +185,6 @@ public struct MicCalibrationResult: Codable, Equatable, Sendable {
 public enum MicCalibrationMarks {
     static let shownKey = "calibration.keyboardShownAt"
     static let hiddenKey = "calibration.keyboardHiddenAt"
-    /// "Speak now"'s mark, from the build that waited for it.
-    static let retiredAudioKey = "calibration.audio"
 
     public static func keyboard(shown: Bool, defaults: UserDefaults? = KeyboardKitStorage.defaults) {
         defaults?.set(Date().timeIntervalSince1970, forKey: shown ? shownKey : hiddenKey)
@@ -202,7 +198,7 @@ public enum MicCalibrationMarks {
     }
 
     public static func clear(defaults: UserDefaults? = KeyboardKitStorage.defaults) {
-        for key in [retiredAudioKey, MicCalibrationResult.key] { defaults?.removeObject(forKey: key) }
+        defaults?.removeObject(forKey: MicCalibrationResult.key)
     }
 }
 
@@ -373,10 +369,6 @@ public enum MicCalibrationSoundProfile {
         do { try file.read(into: buffer, frameCount: AVAudioFrameCount(total)) } catch { return nil }
         guard let channel = buffer.floatChannelData?[0] else { return nil }
         return measure(samples: Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))), sampleRate: rate)
-    }
-
-    public static func lowBandDB(samples: [Float], sampleRate: Double) -> Double? {
-        measure(samples: samples, sampleRate: sampleRate)?.lowBandDB
     }
 
     public static func measure(samples: [Float], sampleRate: Double) -> Measurement? {

@@ -480,7 +480,7 @@ struct DictationOutcomeTrackerTests {
         #expect(reported()[1].trigger == "cleared")
     }
 
-    @Test("Another field's text is never read; an ambiguous field reports unknown; a skipped dictation reports nothing")
+    @Test("Another field's text is never read; an ambiguous field reports unknown")
     func otherFieldsAndUnknown() {
         let document = UUID()
         let (tracker, reported) = tracker()
@@ -488,9 +488,6 @@ struct DictationOutcomeTrackerTests {
         tracker.observe(before: "something else", after: "", selected: nil, document: UUID())
         tracker.observe(before: "Hi hello", after: "", selected: "hello", document: document)
         tracker.finish(trigger: "document")
-        tracker.track(id: "B", capturedAt: 990, inserted: "hello", before: "", after: "", document: document)
-        tracker.stopTracking(id: "B")
-        tracker.finish(trigger: "hide")
         #expect(reported().map(\.outcome) == [.unknown])
     }
 
