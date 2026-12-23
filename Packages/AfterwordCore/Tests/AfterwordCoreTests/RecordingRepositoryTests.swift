@@ -85,6 +85,14 @@ struct RecordingRepositoryTests {
         await #expect(throws: RecordingRepositoryError.recordingNotLive(id)) {
             try await repo.saveTranscript(appleTx)
         }
+        await #expect(throws: RecordingRepositoryError.recordingNotLive(id)) {
+            try await repo.saveManifestOnly(manifest)
+        }
+        await #expect(throws: RecordingRepositoryError.recordingNotLive(id)) {
+            try await repo.restoreRecording(id: id)
+        }
+        #expect(try await repo.mergeRemoteManifest(manifest).merged.isTombstoned)
+        #expect(try await repo.loadRecording(id: id)?.transcriptsByEngine.isEmpty == true)
     }
 
     @Test("Purge writes the tombstone before removing files, and a later purge sweeps a crash's leftovers")

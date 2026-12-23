@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Crash-safety check for Mac capture (AGENTS.md invariants 1 and 4), no physical devices needed.
+# Crash-safety check for Mac capture (AGENTS.md invariant 1), no physical devices needed.
 #
 # Usage: scripts/verify-mac-aac-crash.sh <Debug Afterword-Mac binary> [options]
 #
@@ -16,9 +16,9 @@ set -euo pipefail
 # 2. Sends SIGKILL mid-recording once audio is on disk.
 # 3. Verifies the killed file as launch recovery would (complete ADTS frames, AVAudioFile length,
 #    every frame decoded, AVURLAsset duration), and again with its last frame cut in half, as a
-#    kill during a write leaves it. Each verify also commits the file to a scratch repository and
-#    checks that soft delete -> tombstone fences off stale transcripts, late audio retries, stale
-#    manifests, and restore.
+#    kill during a write leaves it.
+#
+# Deleted recordings staying deleted (invariant 4) is covered by RecordingRepositoryTests.
 
 usage() { sed -n '4,13p' "$0" | sed 's/^# \{0,1\}//'; }
 
@@ -96,7 +96,6 @@ if [[ "$status" -ne 137 ]]; then
 fi
 echo "[OK] SIGKILL at ${elapsed_ms} ms; $(stat -f %z "$AAC") bytes on disk"
 
-VERIFY=(--verify-aac-crash)
 EXPECT=()
 [[ "$SOURCE" == tone ]] && EXPECT=(--aac-expect-signal)
 
@@ -104,7 +103,7 @@ run_verify() {
   local file="$1" min_ms="$2"
   echo "== Verifying $(basename "$file")"
   set +e
-  "$BINARY" "${COMMON[@]}" "${VERIFY[@]}" "$file" --aac-crash-phase verify --aac-min-duration-ms "$min_ms" \
+  "$BINARY" "${COMMON[@]}" --verify-aac-crash "$file" --aac-crash-phase verify --aac-min-duration-ms "$min_ms" \
     ${EXPECT[@]+"${EXPECT[@]}"} > "$WORK/verify.log" 2>&1
   local rc=$?
   set -e
@@ -124,4 +123,4 @@ CUT="$WORK/audio-cut-mid-frame.aac"
 head -c $((size - 40)) "$AAC" > "$CUT"
 run_verify "$CUT" $((KILL_AFTER_MS / 2))
 
-echo "PASS: crash-safe ADTS .aac capture survives SIGKILL and tombstones fence off resurrection"
+echo "PASS: crash-safe ADTS .aac capture survives SIGKILL"

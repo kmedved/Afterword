@@ -84,6 +84,7 @@
 		AF00000000000000000F0003 /* ModelFrontierViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000F0001 /* ModelFrontierViews.swift */; };
 		AF000000000000000000024D /* MacRootView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000011 /* MacRootView.swift */; };
 		AF000000000000000000024E /* MacMenuBarView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000012 /* MacMenuBarView.swift */; };
+		AF0000000000000000000F11 /* MacEngineVerifier.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000F10 /* MacEngineVerifier.swift */; };
 		AF0000000000000000000280 /* MacDictationController.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000040 /* MacDictationController.swift */; };
 		AF0000000000000000000281 /* MacDictationHUD.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000041 /* MacDictationHUD.swift */; };
 		AF0000000000000000000282 /* MacDictationSettingsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000042 /* MacDictationSettingsView.swift */; };
@@ -205,6 +206,7 @@
 		AF0000000000000000000011 /* MacRootView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacRootView.swift"; sourceTree = "<group>"; };
 		AF000000000000000000004B /* MacLiveRecordingTranscriber.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacLiveRecordingTranscriber.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000012 /* MacMenuBarView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacMenuBarView.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000F10 /* MacEngineVerifier.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacEngineVerifier.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000040 /* MacDictationController.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationController.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000041 /* MacDictationHUD.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationHUD.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000042 /* MacDictationSettingsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationSettingsView.swift"; sourceTree = "<group>"; };
@@ -399,6 +401,7 @@
 				AF0000000000000000000011 /* MacRootView.swift */,
 				AF000000000000000000004B /* MacLiveRecordingTranscriber.swift */,
 				AF0000000000000000000012 /* MacMenuBarView.swift */,
+				AF0000000000000000000F10 /* MacEngineVerifier.swift */,
 				AF0000000000000000000013 /* MacSettingsView.swift */,
 				AF000000000000000000080D /* Dictation */,
 			);
@@ -842,6 +845,7 @@
 				AF00000000000000000F0003 /* ModelFrontierViews.swift in Sources */,
 				AF000000000000000000024D /* MacRootView.swift in Sources */,
 				AF000000000000000000024E /* MacMenuBarView.swift in Sources */,
+				AF0000000000000000000F11 /* MacEngineVerifier.swift in Sources */,
 				AF000000000000000000024F /* MacSettingsView.swift in Sources */,
 				AF0000000000000000000280 /* MacDictationController.swift in Sources */,
 				AF0000000000000000000281 /* MacDictationHUD.swift in Sources */,
