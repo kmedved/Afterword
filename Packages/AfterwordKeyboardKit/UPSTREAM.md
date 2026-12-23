@@ -140,11 +140,12 @@ Keep these when merging Hex again (they are small edits inside upstream files):
 - **Emoji index off the main thread:** `EmojiLibrary.preload` as the keyboard appears; Hex loads it on
   the first word typed.
 - **Fields that lag, show a window or have a selection (Hex bugs, fixed here 2026-12-23):**
-  `HostShadowText.earlier` (a report more than one edit old), suffix comparisons in `isOwnEditEcho` and
-  `follows(_:token:in:)`, `deleteBackward`'s selection case, `currentToken` after a closing single
-  quote, `touchCancelled` on Shift, `isOrdinaryPhraseWord` (a dictionary phrase's ordinary words keep
-  their case), and `LearnedWordsStore.learn` merging the stored list. `TypingRegressionTests` types the
-  same script into a lagged, windowed and selecting field.
+  `HostShadowText.earlier` (a report more than one edit old), suffix comparisons in `isOwnEditEcho`,
+  `isReport(_:of:)` and `follows(_:token:in:)` (also in `RetroactiveWordRepair` and `+NeuralLM`),
+  `deleteBackward`'s selection case, `currentToken` after a closing single quote, `touchCancelled` on
+  Shift, `isOrdinaryPhraseWord` (a dictionary phrase's ordinary words keep their case), and
+  `LearnedWordsStore.learn` merging the stored list. `TypingRegressionTests` types the same script into a
+  lagged, windowed and selecting field.
 - **Dictate key back to full size:** `setRecording`'s non-travelling close resets its transform, for a
   dictation that ends while the keyboard has no window.
 - **Split Duo spacebar gap hit-frame & lift-time slide-to-space:** `KeyboardLayout+Split.swift`

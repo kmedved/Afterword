@@ -201,7 +201,7 @@ extension FullKeyboardEngine {
         let finished = request.finished
         guard let model = autocorrect.typingLM, autocorrect.typingLMReadsField,
               retroactiveRepair.selectionEpoch == finished.selectionEpoch,
-              typingContext == finished.before + request.word + request.ending else { return }
+              follows(finished, token: request.word + request.ending, in: typingContext ?? "") else { return }
         let left = String(finished.before.dropLast(finished.text.count + 1))
         let started = typingLog != nil ? DispatchTime.now().uptimeNanoseconds : 0
         model.scoreClause(
@@ -236,7 +236,7 @@ extension FullKeyboardEngine {
         let finished = request.finished
         let word = request.word, ending = request.ending
         let before = finished.before + word
-        guard autocorrect.typingLMReadsField, typingContext == before + ending,
+        guard autocorrect.typingLMReadsField, follows(finished, token: word + ending, in: typingContext ?? ""),
               !retroactiveRepair.isSuppressed(wrong: finished.text, right: replacement),
               let verified = canRewriteFinishedWord(finished, plainToken: word, ending: ending, before: before, committed: ending),
               let raw = target.documentContextBeforeInput else { return }

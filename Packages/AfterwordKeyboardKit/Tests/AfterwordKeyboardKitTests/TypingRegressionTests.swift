@@ -120,7 +120,7 @@ final class TypingRegressionTests: XCTestCase {
         private var history: [(at: TimeInterval, text: String)]
         let after: String
         let lag: TimeInterval
-        let window: Int
+        var window: Int
         var selected: String
         var now: TimeInterval = 100
         init(_ text: String = "", selected: String = "", after: String = "", lag: TimeInterval = 0, window: Int = .max) {
@@ -151,9 +151,10 @@ final class TypingRegressionTests: XCTestCase {
 
     /// Types `text` at the keys' centres, one every 0.12 s ("⌫" is delete), telling the engine whenever
     /// the field's report changes, as UIKit does.
-    private func type(_ text: String, host field: SlowField, vocabulary: [String] = []) throws -> String {
+    private func type(_ text: String, host field: SlowField, vocabulary: [String] = [], model: (any TypingLMScoring)? = nil) throws -> String {
         let corrector = AutocorrectEngine(learnedWords: LearnedWordsStore(defaults: nil))
         corrector.setVocabulary(vocabulary)
+        corrector.typingLM = model
         let keys = try TestEngine(field, corrector: corrector)
         keys.engine.clock = { field.now }
         for character in text {
@@ -169,6 +170,8 @@ final class TypingRegressionTests: XCTestCase {
         return field.text
     }
 
+    private let longDraft = String(repeating: "and then we went on ", count: 20)
+
     /// A field that reports two or three keys late gets the same text as one that reports at once.
     func testHostsThatLagGetTheSameCorrections() throws {
         let keys = "i saw teh fox and teh dog ran to teh barn "
@@ -176,6 +179,8 @@ final class TypingRegressionTests: XCTestCase {
         XCTAssertEqual(expected, "I saw the fox and the dog ran to the barn ")
         for lag in [0.1, 0.2, 0.3] {
             XCTAssertEqual(try type(keys, host: SlowField(lag: lag)), expected, "lag \(lag)")
+            let field = SlowField(longDraft, lag: lag, window: 300)
+            XCTAssertEqual(try type(keys, host: field).dropFirst(longDraft.count), expected[...], "lag \(lag), window 300")
         }
     }
 
@@ -187,6 +192,55 @@ final class TypingRegressionTests: XCTestCase {
             try type(long + "to a beau tiful place  ", host: SlowField(window: 40)),
             "A" + long.dropFirst() + "to a beautiful place. "
         )
+    }
+
+    /// Past the host's window the next word still fixes the one before it, with the keys' own reading or the typing
+    /// model's, and delete or the strip takes that back.
+    func testLongTextPastTheHostsWindowStillFixesTheWordBefore() throws {
+        for (keys, expected) in [
+            ("i went to there house ", "I went to their house "), ("i went to there house ⌫", "I went to there house "),
+            ("it was my moms birthday ", "it was my mom's birthday "), ("it was my moms birthday ⌫", "it was my moms birthday "),
+        ] {
+            let field = SlowField(longDraft, window: 300)
+            XCTAssertEqual(try type(keys, host: field, model: ApostropheLM()).dropFirst(longDraft.count), expected[...])
+        }
+        let field = SlowField(longDraft, window: 300)
+        let keys = try TestEngine(field)
+        for character in "i went to there house " {
+            try keys.tap(KeyKind(typing: character))
+            // Told twice, the window trimmed in between.
+            for window in [301, 300] {
+                field.window = window
+                keys.engine.textDidChange()
+            }
+        }
+        XCTAssertEqual(keys.engine.suggestions.first?.replacement, "there house")
+    }
+
+    /// A typing model that always finds the word with an apostrophe likelier.
+    private final class ApostropheLM: TypingLMScoring {
+        func prefetchBoundary(leftContext: String) {}
+        func snapshot(leftContext: String) -> TypingLMSnapshot? { nil }
+        func scoreClause(
+            left: String, candidates: [String], right: String,
+            completion: @escaping @MainActor @Sendable ([String: Double]?) -> Void
+        ) {
+            MainActor.assumeIsolated { completion(Dictionary(uniqueKeysWithValues: candidates.map { ($0, $0.contains("'") ? 0 : -20) })) }
+        }
+        func clearPrefetch() {}
+    }
+
+    /// The app taking away the front of the text (a name made a chip) is its own edit, though the end it leaves is what
+    /// the keys typed: the space left starts a sentence.
+    func testTextTheAppTakesAwayIsItsOwnEdit() throws {
+        let keys = try TestEngine()
+        try keys.type("hello ")
+        keys.engine.textDidChange()
+        keys.field.text = " "
+        keys.field.cursor = 1
+        keys.engine.textDidChange()
+        try keys.type("teh ")
+        XCTAssertEqual(keys.field.text, " The ")
     }
 
     func testDeletingASelectionKeepsTheTextBeforeIt() throws {

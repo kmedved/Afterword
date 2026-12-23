@@ -998,7 +998,7 @@ final class FullKeyboardEngine {
 
     /// Whether `token` ends `before` right after `finished`. A host that shows only the end of a
     /// long text may have dropped its front since, never part of the finished word.
-    private func follows(_ finished: FinishedWord, token: String, in before: String) -> Bool {
+    func follows(_ finished: FinishedWord, token: String, in before: String) -> Bool {
         let expected = finished.before + token
         return before == expected
             || before.count > finished.text.count + token.count && expected.hasSuffix(before)
