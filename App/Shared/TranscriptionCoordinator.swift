@@ -70,7 +70,6 @@ final class TranscriptionCoordinator: ObservableObject {
     @Published private(set) var parakeetDownloadError: String?
     #if os(macOS)
     @Published private(set) var installedCohereVariants: Set<String> = []
-    @Published private(set) var cohereInstalledBackends: [String: CohereRuntimeBackend] = [:]
     @Published private(set) var downloadingCohereVariant: String?
     @Published private(set) var cohereDownloadProgress: Double = 0
     @Published private(set) var cohereDownloadError: String?
@@ -453,7 +452,6 @@ final class TranscriptionCoordinator: ObservableObject {
         installedParakeetVariants = await parakeetStore.installedVariants()
         #if os(macOS)
         installedCohereVariants = await cohereStore.installedVariants()
-        cohereInstalledBackends = await cohereStore.installedBackends()
         #endif
         #if os(iOS)
         isCohereNanoInstalled = CohereNanoModelStore.isInstalled()
@@ -696,7 +694,7 @@ final class TranscriptionCoordinator: ObservableObject {
     /// Called before a Cohere model is removed, so Mac dictation releases its dedicated copy first.
     var willRemoveCohereModel: (@MainActor (String) async -> Bool)?
 
-    func downloadCohereModel(variant: String, forceMetal4: Bool = false) async {
+    func downloadCohereModel(variant: String) async {
         guard !isDownloadingAnyModel else { return }
         cohereDownloadError = nil
         downloadingCohereVariant = variant
@@ -707,14 +705,13 @@ final class TranscriptionCoordinator: ObservableObject {
             scheduleDrain()
         }
         do {
-            _ = try await cohereStore.downloadModel(variant: variant, forceMetal4: forceMetal4) { [weak self] fraction in
+            _ = try await cohereStore.downloadModel(variant: variant) { [weak self] fraction in
                 Task { @MainActor [weak self] in
                     guard let self, self.downloadingCohereVariant == variant else { return }
                     self.cohereDownloadProgress = fraction
                 }
             }
             installedCohereVariants = await cohereStore.installedVariants()
-            cohereInstalledBackends = await cohereStore.installedBackends()
         } catch {
             cohereDownloadError = "Download failed: \(error.localizedDescription)"
             log.error("Cohere model download failed for '\(variant)': \(error)")
@@ -730,7 +727,6 @@ final class TranscriptionCoordinator: ObservableObject {
         do {
             try await cohereStore.removeModel(variant: variant)
             installedCohereVariants = await cohereStore.installedVariants()
-            cohereInstalledBackends = await cohereStore.installedBackends()
         } catch {
             cohereDownloadError = "Could not remove model: \(error.localizedDescription)"
             log.error("Failed removing Cohere model '\(variant)': \(error)")
@@ -1345,7 +1341,6 @@ final class TranscriptionCoordinator: ObservableObject {
                     installedParakeetVariants = await parakeetStore.installedVariants()
                     #if os(macOS)
                     installedCohereVariants = await cohereStore.installedVariants()
-                    cohereInstalledBackends = await cohereStore.installedBackends()
                     #endif
                     await refreshEnhancementModelState()
                     clearDownloadErrorsForNewlyInstalledModels(since: modelsBefore)

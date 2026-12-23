@@ -63,7 +63,7 @@ public struct ASRModelRef: Hashable, Codable, Sendable, CustomStringConvertible 
         guard let variant else { return 0 }
         let label: String
         switch engine {
-        case CohereModelCatalog.engineID: label = CohereModelCatalog.preset(for: variant)?.metalApproximateSize ?? ""
+        case CohereModelCatalog.engineID: label = CohereModelCatalog.preset(for: variant)?.approximateSize ?? ""
         case ParakeetModelCatalog.engineID: label = ParakeetModelCatalog.preset(for: variant)?.approximateSize ?? ""
         case WhisperModelCatalog.engineID: label = WhisperModelCatalog.preset(for: variant)?.approximateSize ?? ""
         default: label = ""

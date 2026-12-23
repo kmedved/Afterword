@@ -1014,57 +1014,6 @@ public enum CohereMetalModelConverter {
         return CohereMetalIndex(format_version: index.format_version, config: index.config, tensors: tensors)
     }
 
-    // MARK: Staging folder names
-
-    /// `<prefix><folder>-p<pid>-<UUID>`: the staging name `CohereModelStore` sweeps once `pid` has exited.
-    public static func stagingName(
-        prefix: String = ".staging-",
-        folderName: String,
-        pid: Int32 = ProcessInfo.processInfo.processIdentifier,
-        uuid: UUID = UUID()
-    ) -> String {
-        "\(prefix)\(folderName)-p\(pid)-\(uuid.uuidString)"
-    }
-
-    /// The owning PID in a `stagingName(...)` folder name, or nil.
-    public static func owningPID(fromStagingName name: String) -> Int32? {
-        // UUID suffix is 36 chars (8-4-4-4-12), preceded by "-p<pid>-".
-        guard name.count > 40 else { return nil }
-        let beforeUUID = name.dropLast(37)
-        guard let marker = beforeUUID.range(of: "-p", options: .backwards) else { return nil }
-        let pidText = beforeUUID[marker.upperBound...]
-        guard !pidText.isEmpty, pidText.allSatisfy(\.isNumber), let pid = Int32(pidText), pid > 0 else {
-            return nil
-        }
-        return pid
-    }
-
-    /// Whether a hidden folder left in a models root is abandoned staging that may be deleted:
-    /// - `.staging-` / `.raw-` folders not in use by this process whose owning process has exited
-    ///   (or that are this process's own and no longer registered as active);
-    /// - `0a2d1c2`'s `.<folder>.q8upgrade-<UUID>` upgrade staging, which carries no PID, once untouched for an hour.
-    public static func isAbandonedStaging(
-        name: String,
-        modifiedAt: Date?,
-        now: Date = Date(),
-        selfPID: Int32 = ProcessInfo.processInfo.processIdentifier,
-        isActiveInThisProcess: Bool,
-        isProcessAlive: (Int32) -> Bool
-    ) -> Bool {
-        if name.hasPrefix(".staging-") || name.hasPrefix(".raw-") {
-            guard !isActiveInThisProcess else { return false }
-            if let owner = owningPID(fromStagingName: name), owner != selfPID, isProcessAlive(owner) {
-                return false
-            }
-            return true
-        }
-        if name.hasPrefix("."), name.contains(".q8upgrade-") {
-            guard let modifiedAt else { return false }
-            return now.timeIntervalSince(modifiedAt) > 3_600
-        }
-        return false
-    }
-
     /// Per-row symmetric INT8 quantization matching `cohere-metal` `export.py:quantize_i8` and
     /// `CohereMetalKernels.metal:gemm_q8`.
     public static func quantizeInt8PerRow(
@@ -1243,26 +1192,24 @@ public enum CohereMetalModelConverter {
     /// - Holds an exclusive `flock` on `upgradeLockURL(for:)` for the whole upgrade, so app stores, verifiers,
     ///   and other processes never upgrade the same folder at once.
     /// - A `0a2d1c2` folder only gets `index.json` re-keyed (atomic `rename`).
-    /// - An FP16 folder is quantized into `stagingDirectory` (default `.staging-<folder>-p<pid>-<UUID>` next to it,
-    ///   which `CohereModelStore` sweeps if this process dies), `fsync`ed, then swapped with the original by one
+    /// - An FP16 folder is quantized into a temporary folder on the same volume (`URL.replacementDirectory`, which
+    ///   macOS deletes if this process dies), `fsync`ed, then swapped with the original by one
     ///   `renamex_np(RENAME_SWAP)`. The swap fails rather than resurrect a folder deleted mid-upgrade, and the
     ///   upgrade aborts if `index.json` or `weights.bin` changed since it started. The old FP16 files are deleted
     ///   after the swap; a runner that already mapped them keeps reading them until it lets go.
     @discardableResult
     public static func upgradeInstalledDirectory(
         _ modelDirectory: URL,
-        stagingDirectory: URL? = nil,
         lockMode: UpgradeLockMode = .wait
     ) throws -> UpgradeOutcome {
-        try upgradeInstalledDirectory(modelDirectory, stagingDirectory: stagingDirectory, lockMode: lockMode, beforeSwap: nil)
+        try upgradeInstalledDirectory(modelDirectory, lockMode: lockMode, beforeSwap: { _ in })
     }
 
-    /// `beforeSwap` runs after staging is complete and before the source check + swap (tests only).
+    /// `beforeSwap` gets the staging folder once it is complete, before the source check + swap (tests only).
     static func upgradeInstalledDirectory(
         _ modelDirectory: URL,
-        stagingDirectory: URL?,
         lockMode: UpgradeLockMode,
-        beforeSwap: (() throws -> Void)?
+        beforeSwap: (URL) throws -> Void
     ) throws -> UpgradeOutcome {
         let fm = FileManager.default
         let lockFD = open(upgradeLockURL(for: modelDirectory).path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
@@ -1291,7 +1238,7 @@ public enum CohereMetalModelConverter {
             let tmpURL = modelDirectory.appendingPathComponent(".index.json.rekey-\(UUID().uuidString)")
             defer { try? fm.removeItem(at: tmpURL) }
             try writeSynced(encodeIndex(rekeyed), to: tmpURL)
-            try beforeSwap?()
+            try beforeSwap(modelDirectory)
             guard try SourceIdentity(modelDirectory) == sourceBefore else {
                 throw UpgradeError.sourceChanged("index.json or weights.bin was replaced")
             }
@@ -1307,9 +1254,7 @@ public enum CohereMetalModelConverter {
         guard mapped.count == sourceBefore.weightsSize else {
             throw UpgradeError.sourceChanged("weights.bin changed size while opening it")
         }
-        let stagingDir = stagingDirectory ?? modelDirectory.deletingLastPathComponent()
-            .appendingPathComponent(stagingName(folderName: modelDirectory.lastPathComponent), isDirectory: true)
-        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let stagingDir = try modelDirectory.replacementDirectory()
         // After a successful swap this path holds the old FP16 folder, so this also deletes it.
         defer { try? fm.removeItem(at: stagingDir) }
 
@@ -1411,24 +1356,17 @@ public enum CohereMetalModelConverter {
             throw UpgradeError.invalidModel("upgraded index failed validation: \(failure)")
         }
         try writeSynced(encodeIndex(newIndex), to: stagingDir.appendingPathComponent("index.json"))
-        var excluded = URLResourceValues()
-        excluded.isExcludedFromBackup = true
-        var mutableStaging = stagingDir
-        try? mutableStaging.setResourceValues(excluded)
+        stagingDir.excludeFromBackup()
 
-        try beforeSwap?()
+        try beforeSwap(stagingDir)
         guard try SourceIdentity(modelDirectory) == sourceBefore else {
             throw UpgradeError.sourceChanged("index.json or weights.bin was replaced")
         }
-        #if canImport(Darwin)
         guard renamex_np(stagingDir.path, modelDirectory.path, UInt32(RENAME_SWAP)) == 0 else {
             let code = errno
             if code == ENOENT { throw UpgradeError.sourceChanged("the model folder was removed") }
             throw UpgradeError.sourceChanged("swap failed: \(String(cString: strerror(code)))")
         }
-        #else
-        _ = try fm.replaceItemAt(modelDirectory, withItemAt: stagingDir, backupItemName: nil, options: [])
-        #endif
         return .quantized
     }
 

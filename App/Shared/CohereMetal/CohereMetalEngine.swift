@@ -302,7 +302,7 @@ private final class CohereMetalWeights {
 ///
 /// Not thread-safe by itself; exclusively owned and serialized inside `CohereModelStore`.
 @available(macOS 26.0, *)
-final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
+final class CohereMetalRunner: @unchecked Sendable {
     private static let maxClipSeconds = 35.0
     private static let maxRows = 8
 
@@ -348,8 +348,6 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         let pieces: [String]
         let special: [Int]
     }
-
-    let backend: CohereRuntimeBackend = .metal4
 
     private let gpu: CohereMetalGPU
     private let weights: CohereMetalWeights
@@ -521,7 +519,7 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         try warmPipelines()
     }
 
-    // MARK: - Public CohereWindowRunner API
+    // MARK: - Transcription
 
     /// Lightweight GPU clock wake (~0.3 ms, mel front-end only — does not stream encoder/decoder weights).
     func wakeGPUClocks() {
@@ -573,13 +571,13 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         includeTiming: Bool = true
     ) throws -> CohereWindowResult {
         guard !audio.isEmpty else {
-            return CohereWindowResult(text: "", words: [], windowSeconds: 0, capped: false)
+            return CohereWindowResult(text: "", words: [], capped: false)
         }
         let maxSamples = Int(Self.maxClipSeconds * 16_000)
         let clippedCount = min(audio.count, maxSamples)
         let T = clippedCount / cfg.mel.hop
         guard T >= 2 else {
-            return CohereWindowResult(text: "", words: [], windowSeconds: Double(clippedCount) / 16_000.0, capped: false)
+            return CohereWindowResult(text: "", words: [], capped: false)
         }
         let T1 = (T - 1) / 2 + 1
         let T2 = (T1 - 1) / 2 + 1
@@ -678,23 +676,14 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
             alignCB.waitUntilCompleted()
             if let err = alignCB.error { throw err }
 
-            let ctcPtr = timingBufs.ctcLogits.contents().assumingMemoryBound(to: Float.self)
-            let bndPtr = timingBufs.bndLogits.contents().assumingMemoryBound(to: Float.self)
-            words = CohereWordAligner.decodeWords(
-                decoderText: decodedText,
-                ctcPieceToID: ctcPieceToID,
-                ctcLogits: ctcPtr,
-                ctcRowStride: align.ctc_classes,
-                ctcColStride: 1,
-                ctcClasses: align.ctc_classes,
-                blankID: align.blank,
-                boundaryLogits: bndPtr,
-                boundaryRowStride: 2,
-                boundaryColStride: 1,
-                boundaryWindowFrames: align.boundary_window_frames,
-                boundaryMinDurationFrames: align.boundary_min_duration_frames,
-                validEnc: T3,
-                validMel: T,
+            words = CohereWordAligner.alignWords(
+                in: decodedText,
+                pieceToID: ctcPieceToID,
+                ctcLogits: timingBufs.ctcLogits.contents().assumingMemoryBound(to: Float.self),
+                boundaryLogits: timingBufs.bndLogits.contents().assumingMemoryBound(to: Float.self),
+                alignment: align,
+                encoderFrames: T3,
+                melFrames: T,
                 offsetMs: offsetMs
             )
         } else if !decodedText.isEmpty {
@@ -704,7 +693,6 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         return CohereWindowResult(
             text: decodedText,
             words: words,
-            windowSeconds: Double(clippedCount) / 16_000.0,
             capped: !sawEos
         )
     }

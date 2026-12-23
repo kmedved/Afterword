@@ -548,12 +548,8 @@ private enum MacEngineVerifier {
         switch engine {
         case .automatic: label = "automatic"
         case .parakeet: label = "parakeet \(parakeetVariant) [\(computeLabel)]"
-        case .cohere2B:
-            let backend = await transcriber.installedCohereBackends()[CohereModelCatalog.cohere2BID]?.displayName ?? "unknown"
-            label = "cohere-2.0 [\(backend)] (live)"
-        case .cohereNano:
-            let backend = await transcriber.installedCohereBackends()[CohereModelCatalog.cohereNanoID]?.displayName ?? "unknown"
-            label = "cohere-2.0-nano [\(backend)] (live)"
+        case .cohere2B: label = "cohere-2.0 [\(CohereModelCatalog.backendName)] (live)"
+        case .cohereNano: label = "cohere-2.0-nano [\(CohereModelCatalog.backendName)] (live)"
         case .appleSpeech: label = "apple-speech"
         }
 
@@ -1036,7 +1032,7 @@ private enum MacEngineVerifier {
                     quantizedUpgrade: args.contains("--quantize-cohere-metal") ? .synchronous : .off,
                     log: log
                 )
-                let backend = try await store.loadInstalledForDictation(variant: variant)
+                try await store.loadInstalledForDictation(variant: variant)
                 // Warm up once on real speech before timing clips. Silence would not warm anything: the silence
                 // gate (`CohereLoopGuard.isSilent`) returns before the model runs.
                 if let warmup = loadedClips.first?.samples {
@@ -1045,7 +1041,7 @@ private enum MacEngineVerifier {
                 parakeetStore = nil
                 cohereStore = store
                 variantLabel = variant
-                backendLabel = backend.displayName
+                backendLabel = CohereModelCatalog.backendName
             case .automatic, .appleSpeech:
                 continue
             }
@@ -1349,7 +1345,7 @@ private enum MacEngineVerifier {
                 throw VerificationError("--download-cohere-metal requires a single --cohere-variant.")
             }
             let d0 = ContinuousClock.now
-            let dest = try await store.downloadModel(variant: variant, forceMetal4: true) { fraction in
+            let dest = try await store.downloadModel(variant: variant) { fraction in
                 let pct = Int((fraction * 100).rounded())
                 if pct % 20 == 0 || pct == 100 {
                     print("[Download] Cohere '\(variant)' Metal 4: \(pct)%")
@@ -1388,21 +1384,9 @@ private enum MacEngineVerifier {
         }
 
         for variant in variants {
-            guard let backend = store.installedBackend(for: variant) else {
-                throw VerificationError("Cohere model '\(variant)' is not installed at \(store.metalModelDirectory(for: variant).path) or \(store.modelDirectory(for: variant).path)")
+            guard store.isInstalled(variant: variant) else {
+                throw VerificationError("Cohere model '\(variant)' is not installed at \(store.metalModelDirectory(for: variant).path)")
             }
-            let v0 = ContinuousClock.now
-            switch backend {
-            case .metal4:
-                let tensorCount = try store.verifyInstalledMetal(variant: variant)
-                let vMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - v0)
-                print("[OK] Cohere '\(variant)' Metal 4 verified (\(tensorCount) tensors in \(vMs) ms)")
-            case .coreML:
-                let verifiedCount = try store.verifyInstalledSHA256(variant: variant)
-                let vMs = MacDictationTranscriber.milliseconds(ContinuousClock.now - v0)
-                print("[OK] Cohere '\(variant)' Core ML SHA256SUMS verified (\(verifiedCount) files in \(vMs) ms)")
-            }
-
             let engine = CohereTranscriptionEngine(modelVariant: variant, modelStore: store)
             let t0 = ContinuousClock.now
             let transcript = try await engine.transcribe(
@@ -1415,17 +1399,13 @@ private enum MacEngineVerifier {
             guard !transcript.plainText.isEmpty else {
                 throw VerificationError("Cohere '\(variant)' produced an empty transcript.")
             }
-            let actualBackend = await store.batchRunnerBackend(for: variant) ?? backend
-            if actualBackend != backend {
-                print("[WARN] Cohere '\(variant)' expected [\(backend.displayName)] on disk but ran on [\(actualBackend.displayName)] (fallback)")
-            }
             let speakers = Set(transcript.segments.compactMap(\.speaker)).sorted()
             let rtf = prepared.manifest.durationMs > 0
                 ? Double(elapsedMs) / Double(prepared.manifest.durationMs)
                 : 0
             print(String(
                 format: "[OK] Cohere '%@' [%@]: %d segment(s), speakers=%@, %d ms (RTF %.3f / %.1fx RT)",
-                variant, actualBackend.displayName, transcript.segments.count, speakers.joined(separator: ","), elapsedMs, rtf, rtf > 0 ? 1.0 / rtf : 0
+                variant, CohereModelCatalog.backendName, transcript.segments.count, speakers.joined(separator: ","), elapsedMs, rtf, rtf > 0 ? 1.0 / rtf : 0
             ))
             print("    text: \(transcript.plainText.prefix(240))")
             fflush(nil)
@@ -2368,26 +2348,20 @@ extension MacEngineVerifier {
                     : args.contains("--cohere-background-upgrade") ? .background : .off,
                 log: log
             )
-            let backend: CohereRuntimeBackend
-            if benchPath == .recording {
+            guard store.isInstalled(variant: variant) else {
+                throw VerificationError("Cohere '\(variant)' is not installed.")
+            }
+            if benchPath != .recording {
                 // The library queue's batch runner loads on first use; the dictation runner stays unloaded.
-                guard let preferred = await store.preferredBackend(for: variant) else {
-                    throw VerificationError("Cohere '\(variant)' is not installed.")
-                }
-                backend = preferred
-            } else {
-                backend = try await store.loadInstalledForDictation(variant: variant)
+                try await store.loadInstalledForDictation(variant: variant)
             }
             meta["models_root"] = root.path
             let indexURL = store.metalModelDirectory(for: variant).appendingPathComponent("index.json")
             if let index = try? JSONDecoder().decode(CohereMetalIndex.self, from: Data(contentsOf: indexURL)) {
                 meta["metal_weight_layout"] = CohereMetalModelConverter.weightLayout(index).rawValue
             }
-            guard backend == .metal4 else {
-                throw VerificationError("Cohere '\(variant)' loaded on \(backend.displayName), not Metal 4.")
-            }
             meta["variant"] = variant
-            meta["backend"] = backend.displayName
+            meta["backend"] = CohereModelCatalog.backendName
             engine = .cohere(store, variant: variant)
         case "whisperkit":
             guard let folder = try argumentValue(for: "--whisperkit-model-folder", in: args) else {
@@ -2479,12 +2453,6 @@ extension MacEngineVerifier {
             meta["warmup_source"] = scratchDirectory == nil ? "first readable clip" : "synthetic"
             defer { try? FileManager.default.removeItem(at: warmURL) }
             _ = try await benchRecordingRow(id: "warmup", url: warmURL, pipeline: recordingPipeline, repeats: 1)
-            if case .cohere(let store, let variant) = engine {
-                let batchBackend = await store.batchRunnerBackend(for: variant)
-                guard batchBackend == .metal4 else {
-                    throw VerificationError("Cohere '\(variant)' batch runner is on \(batchBackend?.displayName ?? "nothing"), not Metal 4.")
-                }
-            }
         } else if let first = loaded.first(where: { !$0.samples.isEmpty }) {
             let warm = Array(first.samples.prefix(4 * 16_000))
             _ = try await benchTranscribe(engine, samples: warm, url: URL(fileURLWithPath: first.clip.wav))
@@ -2738,11 +2706,11 @@ extension MacEngineVerifier {
                 quantizedUpgrade: .off,
                 log: log
             )
-            let backend = store.installedBackend(for: variant)
+            let installed = store.isInstalled(variant: variant)
             out["variant"] = variant
-            out["installed"] = backend != nil
-            out["backend"] = backend?.displayName ?? NSNull()
-            out["model_dir"] = (backend == .coreML ? store.modelDirectory(for: variant) : store.metalModelDirectory(for: variant)).path
+            out["installed"] = installed
+            out["backend"] = installed ? CohereModelCatalog.backendName : NSNull()
+            out["model_dir"] = store.metalModelDirectory(for: variant).path
         case .parakeet:
             let variant = (engineArg == "parakeet" ? try argumentValue(for: "--parakeet-variant", in: args) : nil) ?? variant
             let root = modelsRoot.appendingPathComponent("Parakeet", isDirectory: true)

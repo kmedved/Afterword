@@ -474,9 +474,8 @@ public actor LiveTranscriptionSession {
 
 /// Pure model-selection decision for Mac live recording transcription.
 ///
-/// Picks an already-installed fast local engine without downloading mid-recording:
-/// Metal 4 `Cohere 2.0 (2B)` (`20.0 s` cap), `Cohere 2.0 Nano` (`15.0 s` cap), or Parakeet
-/// (`20.0 s` cap). Slow 8-bit Core ML 2B fallback is intentionally skipped for `0.3 s` live partials.
+/// Picks an already-installed local engine without downloading mid-recording: `Cohere 2.0 (2B)` (`20.0 s` cap),
+/// `Cohere 2.0 Nano` (`15.0 s` cap), or Parakeet (`20.0 s` cap).
 public enum MacLiveRecordingModel: Equatable, Sendable {
     case cohere2B
     case cohereNano
@@ -512,45 +511,25 @@ public enum MacLiveRecordingModel: Equatable, Sendable {
         }
     }
 
-    /// Selects the best already-installed fast local model for Mac live recording, or `nil` when
-    /// none is installed for the requested locale.
+    /// Selects the best already-installed local model for Mac live recording, or `nil` when none is installed for
+    /// the requested locale.
     public static func select(
         preferredEngineID: String,
         preferredCohereVariant: String = CohereModelCatalog.recommendedMacDefault,
         parakeetVariant: String,
         locale: Locale?,
-        cohereBackends: [String: CohereRuntimeBackend],
+        cohereInstalled: Set<String>,
         parakeetInstalled: Bool
     ) -> MacLiveRecordingModel? {
-        let cohereLocaleOK = CohereModelCatalog.supportsLocale(locale)
-        let canUseCohere2B = cohereLocaleOK && cohereBackends[CohereModelCatalog.cohere2BID] == .metal4
-        let canUseCohereNano = cohereLocaleOK && cohereBackends[CohereModelCatalog.cohereNanoID] != nil
-        let canUseParakeet = parakeetInstalled && ParakeetModelCatalog.supportsLocale(locale, for: parakeetVariant)
-
-        let preferredCohere: MacLiveRecordingModel? = {
-            if preferredCohereVariant == CohereModelCatalog.cohereNanoID {
-                if canUseCohereNano { return .cohereNano }
-                if canUseCohere2B { return .cohere2B }
-                return nil
-            } else {
-                if canUseCohere2B { return .cohere2B }
-                if canUseCohereNano { return .cohereNano }
-                return nil
-            }
-        }()
-
-        switch preferredEngineID {
-        case CohereModelCatalog.engineID:
-            if let preferredCohere { return preferredCohere }
-            if canUseParakeet { return .parakeet(variant: parakeetVariant) }
-            return nil
-        case ParakeetModelCatalog.engineID:
-            if canUseParakeet { return .parakeet(variant: parakeetVariant) }
-            return preferredCohere
-        default:
-            if let preferredCohere { return preferredCohere }
-            if canUseParakeet { return .parakeet(variant: parakeetVariant) }
-            return nil
-        }
+        let cohereModels: [MacLiveRecordingModel] = preferredCohereVariant == CohereModelCatalog.cohereNanoID
+            ? [.cohereNano, .cohere2B]
+            : [.cohere2B, .cohereNano]
+        let cohere = CohereModelCatalog.supportsLocale(locale)
+            ? cohereModels.first { cohereInstalled.contains($0.modelVariant) }
+            : nil
+        let parakeet = parakeetInstalled && ParakeetModelCatalog.supportsLocale(locale, for: parakeetVariant)
+            ? MacLiveRecordingModel.parakeet(variant: parakeetVariant)
+            : nil
+        return preferredEngineID == ParakeetModelCatalog.engineID ? parakeet ?? cohere : cohere ?? parakeet
     }
 }

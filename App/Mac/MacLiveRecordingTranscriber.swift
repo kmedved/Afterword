@@ -6,11 +6,9 @@ import os
 /// Opt-in live transcription while recording on Mac.
 ///
 /// Runs `LiveTranscriptionSession` in parallel with `AudioCaptureService`'s crash-safe ADTS `.aac`
-/// writer (never touching the archive). Supports Metal 4 `Cohere 2.0 (2B)` (`20.0 s` cap),
-/// `Cohere 2.0 Nano` (`15.0 s` cap keeping Core ML inside its fast 5 s / 15 s ANE shapes), and
-/// installed Parakeet ANE models (`20.0 s` cap), while skipping slow 8-bit Core ML 2B fallback for
-/// live `0.3 s` partials. If no fast local live model is installed on disk, stays idle with a
-/// non-blocking status notice and lets normal post-recording transcription run.
+/// writer (never touching the archive), on `Cohere 2.0 (2B)` (`20.0 s` cap), `Cohere 2.0 Nano` (`15.0 s` cap), or
+/// an installed Parakeet model (`20.0 s` cap). If none is installed on disk, stays idle with a non-blocking status
+/// notice and lets normal post-recording transcription run.
 @MainActor
 final class MacLiveRecordingTranscriber: ObservableObject {
     @Published private(set) var isActive = false
@@ -53,13 +51,7 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         cancel()
 
         // Pick an installed fast local model without downloading mid-recording.
-        var cohereBackends: [String: CohereRuntimeBackend] = [:]
-        if let twoBBackend = cohereStore.installedBackend(for: CohereModelCatalog.cohere2BID) {
-            cohereBackends[CohereModelCatalog.cohere2BID] = twoBBackend
-        }
-        if let nanoBackend = cohereStore.installedBackend(for: CohereModelCatalog.cohereNanoID) {
-            cohereBackends[CohereModelCatalog.cohereNanoID] = nanoBackend
-        }
+        let cohereInstalled = Set(CohereModelCatalog.presets.map(\.id).filter { cohereStore.isInstalled(variant: $0) })
         let parakeetInstalled = parakeetStore.isInstalledForDictation(variant: parakeetVariant)
 
         guard let selected = MacLiveRecordingModel.select(
@@ -67,14 +59,10 @@ final class MacLiveRecordingTranscriber: ObservableObject {
             preferredCohereVariant: cohereVariant,
             parakeetVariant: parakeetVariant,
             locale: locale,
-            cohereBackends: cohereBackends,
+            cohereInstalled: cohereInstalled,
             parakeetInstalled: parakeetInstalled
         ) else {
-            if cohereBackends[CohereModelCatalog.cohere2BID] == .coreML {
-                statusNote = "Live preview requires Cohere 2.0 (Metal 4), Cohere 2.0 Nano, or a Parakeet model in Settings → Transcription."
-            } else {
-                statusNote = "Download Cohere 2.0, Cohere 2.0 Nano, or a Parakeet model in Settings → Transcription for live preview."
-            }
+            statusNote = "Download Cohere 2.0, Cohere 2.0 Nano, or a Parakeet model in Settings → Transcription for live preview."
             return nil
         }
 
