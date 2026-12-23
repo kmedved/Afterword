@@ -498,6 +498,13 @@ final class FullKeyboardView: UIView {
         }
     }
 
+    /// The keys type into the field again, not the emoji search or the compose bar: a dictation is
+    /// about to go in.
+    func leaveKeyboardInput() {
+        if routedTarget.isSearching { closeEmojiPanel() }
+        endTranslationCompose()
+    }
+
     /// Afterword inserted a dictation between `before` and `after`; offer to take it back until the
     /// next edit, or until it can't be found from the cursor.
     func didInsertDictation(_ text: String, before: String = "", after: String = "") {
@@ -679,8 +686,8 @@ final class FullKeyboardView: UIView {
             lastStripEmoji = (stripEmojiKey, computed)
             suggestions = computed
         }
-        // "Translating…" and a translation's Undo take the strip from the words.
-        if translationStatus != nil || translationResult != nil { suggestions = [] }
+        // Why a dictation failed, "Translating…" and a translation's Undo take the strip from the words.
+        if status != nil || translationResult != nil { suggestions = [] }
         let fullAccessHint = showsFullAccessHint && !model.hasFullAccess
         let notice = dictationBlockNotice ?? allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? savedRecordingNotice ?? fallbackStripNotice ?? translationNotice
         stripView.update(

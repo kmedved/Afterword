@@ -260,6 +260,7 @@ public final class AfterwordKeyboardHost {
         }
         outcomeTracker.freeze()
         #endif
+        keyboard.leaveKeyboardInput()
         let before = keyboard.engine.target.documentContextBeforeInput ?? ""
         let after = keyboard.engine.target.documentContextAfterInput ?? ""
         let isWord: (String) -> Bool

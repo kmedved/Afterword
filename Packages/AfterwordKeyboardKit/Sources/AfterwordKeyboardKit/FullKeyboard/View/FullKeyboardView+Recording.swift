@@ -67,6 +67,8 @@ extension FullKeyboardView {
             }
             guard travels else {
                 endReveal(panel)
+                // The bar may have opened with the key tucked, and closes out of sight.
+                dictateKey.transform = .identity
                 fade(in: [stripView, dictateKey], out: [panel], duration: animated ? StripMotion.reducedFade : 0, after: finish)
                 return
             }

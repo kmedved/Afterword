@@ -138,6 +138,14 @@ final class EmojiRoutedTarget: KeyboardTextTarget {
         document.insertText(text)
     }
 
+    /// Types an emoji the search found where the keys typed before it.
+    func insertPastSearch(_ text: String) {
+        let search = query
+        query = nil
+        insertText(text)
+        query = search
+    }
+
     func deleteBackward() {
         if var current = query {
             if !current.isEmpty { current.removeLast() }

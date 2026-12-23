@@ -31,9 +31,8 @@ extension FullKeyboardView {
     }
 
     func openEmojiPanel() {
-        guard emojiPanel == nil, !showsRecording else { return }
-        endTranslationCompose()
-        guard let library = EmojiLibrary.bundled else { return }
+        guard emojiPanel == nil, !showsRecording, let library = EmojiLibrary.bundled else { return }
+        setTranslationComposeCovered(true)
         dismissStyleMenu()
         plane.cancelAllTouches()
         let panel = EmojiPanelView(library: library, usage: currentEmojiUsage)
@@ -73,6 +72,7 @@ extension FullKeyboardView {
             view.isHidden = false
             view.alpha = 1
         }
+        setTranslationComposeCovered(false)
         engine.textDidChange()
         refreshReturnKey()
         refreshStrip()
@@ -81,9 +81,9 @@ extension FullKeyboardView {
 
     func insertEmoji(_ text: String, entry: Int, source: String) {
         if routedTarget.isSearching {
-            // The keys type into the search; the emoji goes into the field.
-            routedTarget.document.insertText(text)
-            onTextEdit?()
+            // The keys type into the search; the emoji goes into the field, or the compose bar.
+            routedTarget.insertPastSearch(text)
+            if routedTarget.isComposing { refreshTranslationCompose() } else { onTextEdit?() }
         } else {
             engine.insertEmoji(text, source: "emoji_\(source)")
         }
@@ -211,11 +211,8 @@ extension FullKeyboardView {
         let before = engine.typingContext ?? routedTarget.document.documentContextBeforeInput
         guard let before, before.hasSuffix(" "), !before.hasSuffix("  ") else { return [] }
         guard let library = EmojiLibrary.bundled else { return [] }
-        let usage = currentEmojiUsage
         return EmojiSuggester.forFinishedWord(before, library: library).map { entry in
-            let item = library.entries[entry]
-            let tone = item.hasTones ? usage.tone(for: item.emoji) : 0
-            let emoji = tone > 0 ? item.tones[tone - 1] : item.emoji
+            let emoji = emojiText(entry, library: library, usage: currentEmojiUsage)
             return KeyboardSuggestion(displayText: emoji, replacement: emoji, kind: .emoji)
         }
     }
