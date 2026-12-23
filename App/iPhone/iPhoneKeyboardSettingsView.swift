@@ -638,7 +638,6 @@ struct iPhoneKeyboardSettingsView: View {
         Picker("Text Cleanup", selection: Binding(
             get: { model.preferences.hostCleanupTier },
             set: { choice in
-                PhoneDictationCleanup.tier = choice
                 model.update { $0.hostCleanupTier = choice }
                 if choice == .localTagger || choice == .automatic {
                     fastLocal.install()
