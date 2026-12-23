@@ -145,16 +145,9 @@ enum SpokenNumbers {
         case digit(Int), teen(Int), tens(Int), tensUnit(Int), hundred, big(Int)
     }
 
-    private static let digitWords: [String: Int] = [
-        "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
-    ]
-    private static let teenWords: [String: Int] = [
-        "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
-        "seventeen": 17, "eighteen": 18, "nineteen": 19,
-    ]
-    private static let tensWords: [String: Int] = [
-        "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
-    ]
+    private static let digitWords = EnglishNumbers.digits
+    private static let teenWords = EnglishNumbers.teens
+    private static let tensWords = EnglishNumbers.tens
     /// Scales that fit in `Int` on this platform: watchOS's `arm64_32` has a 32-bit `Int`, so
     /// "trillion" is left out there (AfterwordCore compiles for the Watch; it never dictates).
     private static let bigWords: [String: Int] = {
