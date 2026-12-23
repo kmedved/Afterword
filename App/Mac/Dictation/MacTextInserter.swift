@@ -870,8 +870,9 @@ private enum AXWorker {
         var before = session.string(element, forRange: beforeRange)
         var after = session.string(element, forRange: afterRange)
         let wantsSelected = readSelected && selection.length > 0
-        // Too long to rewrite: one character past the limit is enough for the pipeline to refuse it.
-        let limit = DictationPipeline.maxSelectionLength + 1
+        // Too long to rewrite: two units past the limit are enough for the pipeline to refuse it, even when the
+        // last is half an emoji and dropped.
+        let limit = DictationPipeline.maxSelectionLength + 2
         var selected: String? = !wantsSelected ? nil : selection.length < limit
             ? session.string(element, kAXSelectedTextAttribute)
             : session.string(element, forRange: CFRange(location: selection.location, length: limit))

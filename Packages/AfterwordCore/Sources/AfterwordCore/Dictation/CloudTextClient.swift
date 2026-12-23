@@ -6,7 +6,7 @@ public enum CloudTextError: Error, LocalizedError, Equatable, Sendable {
     case secureTarget
     case httpError(Int, String)
     case refused(String)
-    /// The reply hit its token limit, for a caller that can't use part of one.
+    /// The reply hit its token limit. Part of one is never used: it would drop the end of what was said or selected.
     case truncated(String)
     case unexpectedStopReason(String)
     case emptyOutput
@@ -68,18 +68,17 @@ public struct CloudTextClient: Sendable {
         try await reply(
             system: prompt.systemPrompt, user: prompt.userPrompt, model: config.model, apiKey: apiKey,
             maxTokens: max(1_024, min(2_048, prompt.userPrompt.count * 2)),
-            timeout: TimeInterval(config.effectiveTimeoutMs) / 1_000,
-            acceptsTruncated: true // `DictationCleanupGuard` still judges it
+            timeout: TimeInterval(config.effectiveTimeoutMs) / 1_000
         )
     }
 
-    /// Chinese is about a token a character. A cut-off translation never goes into the field.
+    /// Chinese is about a token a character.
     public func translate(
         prompt: TranslationPromptBuilder.Prompt, model: CloudTextModel, apiKey: String, timeoutSeconds: TimeInterval
     ) async throws -> String {
         try await reply(
             system: prompt.system, user: prompt.user, model: model, apiKey: apiKey,
-            maxTokens: max(1_024, min(4_096, prompt.user.count * 3)), timeout: timeoutSeconds, acceptsTruncated: false
+            maxTokens: max(1_024, min(4_096, prompt.user.count * 3)), timeout: timeoutSeconds
         )
     }
 
@@ -94,7 +93,7 @@ public struct CloudTextClient: Sendable {
 
     private func reply(
         system: String, user: String, model: CloudTextModel, apiKey: String,
-        maxTokens: Int, timeout: TimeInterval, acceptsTruncated: Bool
+        maxTokens: Int, timeout: TimeInterval
     ) async throws -> String {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw CloudTextError.missingAPIKey }
@@ -105,10 +104,7 @@ public struct CloudTextClient: Sendable {
             withJSONObject: Self.body(system: system, user: user, model: model, maxTokens: maxTokens), options: [.sortedKeys]
         )
         let (data, response) = try await loader(request)
-        return try Self.text(
-            in: data, status: (response as? HTTPURLResponse)?.statusCode ?? 200, from: model.provider,
-            acceptsTruncated: acceptsTruncated
-        )
+        return try Self.text(in: data, status: (response as? HTTPURLResponse)?.statusCode ?? 200, from: model.provider)
     }
 
     // MARK: The three APIs
@@ -159,9 +155,7 @@ public struct CloudTextClient: Sendable {
         }
     }
 
-    static func text(
-        in data: Data, status: Int, from provider: DictationCloudProvider, acceptsTruncated: Bool
-    ) throws -> String {
+    static func text(in data: Data, status: Int, from provider: DictationCloudProvider) throws -> String {
         guard (200...299).contains(status) else {
             let message = String(data: data, encoding: .utf8) ?? ""
             // Gemini answers a rejected key, and Anthropic an empty balance or a reached spend limit, with 400. Reported
@@ -197,7 +191,7 @@ public struct CloudTextClient: Sendable {
 
         switch stop {
         case "STOP", "end_turn", "completed": break
-        case "MAX_TOKENS", "max_tokens", "incomplete": if !acceptsTruncated { throw CloudTextError.truncated(stop) }
+        case "MAX_TOKENS", "max_tokens", "incomplete": throw CloudTextError.truncated(stop)
         case "refusal", "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII": throw CloudTextError.refused(stop)
         default: throw CloudTextError.unexpectedStopReason(stop)
         }

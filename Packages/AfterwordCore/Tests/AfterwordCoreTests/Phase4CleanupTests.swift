@@ -47,7 +47,7 @@ struct Phase4CleanupTests {
     }
 
     private func cleanupText(_ reply: String, status: Int = 200, from provider: DictationCloudProvider) throws -> String {
-        try CloudTextClient.text(in: Data(reply.utf8), status: status, from: provider, acceptsTruncated: true)
+        try CloudTextClient.text(in: Data(reply.utf8), status: status, from: provider)
     }
 
     @Test("Claude requests cache the prompt, fall back server-side and use each model's own thinking")
@@ -76,10 +76,12 @@ struct Phase4CleanupTests {
         #expect((sonnet["thinking"] as? [String: Any])?["type"] as? String == "between_tools")
     }
 
-    @Test("Claude's stop_reason is read before its text, and a refusal is never text")
+    @Test("Claude's stop_reason is read before its text, and a refusal or a cut-off reply is never text")
     func anthropicReplies() throws {
         #expect(try cleanupText(#"{"stop_reason":"end_turn","content":[{"type":"text","text":"Let's meet Wednesday at 3."}]}"#, from: .anthropic) == "Let's meet Wednesday at 3.")
-        #expect(try cleanupText(#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"Let's meet"}]}"#, from: .anthropic) == "Let's meet")
+        #expect(throws: CloudTextError.truncated("max_tokens")) {
+            try cleanupText(#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"Let's meet"}]}"#, from: .anthropic)
+        }
         #expect(throws: CloudTextError.refused("refusal")) {
             try cleanupText(#"{"stop_reason":"refusal","content":[{"type":"text","text":"I cannot assist with that."}]}"#, from: .anthropic)
         }
@@ -131,6 +133,30 @@ struct Phase4CleanupTests {
             cleanup: MockRewriteStage()
         )
         #expect(secureOut.insertionText != "SUPER-SECRET-PASSWORD")
+    }
+
+    @Test("A cloud reply cut off at its token limit never replaces a dictation or a selection")
+    func cutOffReplyFallsBack() async {
+        let words = (0..<60).map { "Point \($0) is about topic \($0)." }
+        let cutOff = #"{"stop_reason":"max_tokens","content":[{"type":"text","text":"\#(words.dropLast(10).joined(separator: " "))"}]}"#
+        var prefs = MacDictationPreferences()
+        prefs.editModeEnabled = true
+        let stage = CloudCleanupStage(
+            config: DictationCloudCleanupConfig(model: .opus55), extraDeniedBundleIDs: [], apiKeyProvider: { _ in "key" },
+            client: CloudTextClient { _ in (Data(cutOff.utf8), URLResponse()) }
+        )
+        for selected in [nil, "Keep all of this."] {
+            let out = await DictationPipeline.process(
+                .init(
+                    rawText: words.joined(separator: " "), appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil,
+                    selectedText: selected, preferences: prefs, applyCleanupGuards: true
+                ),
+                cleanup: stage, cleanupDeadline: .seconds(10)
+            )
+            #expect(out.cleanup == .failed)
+            #expect(out.cleanupReason == "truncated")
+            #expect(out.insertionText == (selected == nil ? out.formattedText : ""))
+        }
     }
 
     @Test("Cloud refusal or offline error cleanly falls back to on-device formatted text")
@@ -568,7 +594,7 @@ struct Phase4CleanupTests {
         #expect(throws: CloudTextError.refused("PROHIBITED_CONTENT")) {
             try cleanupText(#"{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}"#, from: .google)
         }
-        #expect(throws: CloudTextError.emptyOutput) { try cleanupText(#"{"candidates":[{"finishReason":"MAX_TOKENS","content":{}}]}"#, from: .google) }
+        #expect(throws: CloudTextError.truncated("MAX_TOKENS")) { try cleanupText(#"{"candidates":[{"finishReason":"MAX_TOKENS","content":{}}]}"#, from: .google) }
     }
 
     @Test("OpenAI requests ask it not to keep the text, and its refusals are never text")
