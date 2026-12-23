@@ -29,7 +29,7 @@ DEVICE="${1:-}"
 if [[ -z "${DEVICE}" ]]; then
     # Pick the first available connected iPhone from devicectl.
     DEVICE="$(xcrun devicectl list devices --columns Name Identifier State 2>/dev/null \
-        | awk '/iPhone/ && /available|connected/ {for (i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{4}-/) {print $i; exit}}')"
+        | awk '/iPhone/ && /available|connected/ && !/unavailable|disconnected/ {for (i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{4}-/) {print $i; exit}}')"
 fi
 
 if [[ -z "${DEVICE}" ]]; then
