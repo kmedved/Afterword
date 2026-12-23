@@ -688,7 +688,7 @@ final class AfterwordStore {
         let wantsCohere2B = noLocalASRInstalled
             && usesAutomaticEngine
             && !macModelAutoDownloads.contains(CohereModelCatalog.cohere2BID)
-            && Self.hasFreeDiskSpace(atLeastBytes: 10_000_000_000, at: rootURL)
+            && PinnedModelInstaller.freeBytes(at: rootURL) ?? 0 >= 10_000_000_000
         guard wantsTagger || wantsCohere2B else { return }
         guard await NetworkConditions.isUnmetered() else { return }
         if wantsTagger {
@@ -701,14 +701,6 @@ final class AfterwordStore {
             log.info("Downloading default Cohere 2.0 (2B) model for fresh Mac on an unmetered network")
             await coordinator.downloadCohereModel(variant: CohereModelCatalog.cohere2BID)
         }
-    }
-
-    private static func hasFreeDiskSpace(atLeastBytes minimum: Int64, at url: URL) -> Bool {
-        guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-              let available = values.volumeAvailableCapacityForImportantUsage else {
-            return false
-        }
-        return available >= minimum
     }
     #endif
 

@@ -256,7 +256,10 @@ public enum PinnedModelInstaller {
 
     /// Free space for important downloads on the volume holding `url`, nil if unknown.
     public static func freeBytes(at url: URL) -> Int64? {
-        (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
+        let volume = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        // Some volumes answer 0 for "important" downloads.
+        if let bytes = volume?.volumeAvailableCapacityForImportantUsage, bytes > 0 { return bytes }
+        return volume?.volumeAvailableCapacity.map(Int64.init)
     }
 
     private static func isDirectory(_ url: URL) -> Bool {

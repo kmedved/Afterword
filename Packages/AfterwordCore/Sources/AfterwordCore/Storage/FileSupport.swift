@@ -13,6 +13,15 @@ extension URL {
         excludeFromBackup()
     }
 
+    /// Deletes what is in this folder and was last changed before `cutoff`.
+    public func removeContents(changedBefore cutoff: Date) {
+        let fm = FileManager.default
+        for item in (try? fm.contentsOfDirectory(at: self, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
+            let changed = try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            if changed ?? .distantPast < cutoff { try? fm.removeItem(at: item) }
+        }
+    }
+
     public func excludeFromBackup() {
         var url = self
         var values = URLResourceValues()

@@ -32,6 +32,11 @@ public struct AudioCaptureConfiguration: Sendable, Equatable, Hashable {
         ]
     }
 
+    /// A new ADTS `.aac` at `url`, written as non-interleaved `Float`.
+    public func makeADTSFile(at url: URL) throws -> AVAudioFile {
+        try AVAudioFile(forWriting: url, settings: avAudioRecorderAACSettings(), commonFormat: .pcmFormatFloat32, interleaved: false)
+    }
+
     /// Fixed 16 kHz mono signed 16-bit PCM preset for the CAF fallback.
     public func avAudioRecorderConstantBitrateCAFSettings() -> [String: Any] {
         [

@@ -142,7 +142,7 @@ public final class KeyboardBridge: @unchecked Sendable {
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 // Those past every window, and abandoned claims, go.
-                Self.removeFiles(in: folder, before: now.addingTimeInterval(-(KeyboardHandoffIntent.maxAge + 2 * KeyboardHandoffIntent.maxFutureSkew)))
+                folder.removeContents(changedBefore: now.addingTimeInterval(-(KeyboardHandoffIntent.maxAge + 2 * KeyboardHandoffIntent.maxFutureSkew)))
                 try data.writePrivately(to: target)
                 return true
             } catch {
@@ -186,15 +186,6 @@ public final class KeyboardBridge: @unchecked Sendable {
             .appendingPathComponent("\(id).json", isDirectory: false)
     }
 
-    /// Deletes the files in `folder` last written before `cutoff`.
-    private static func removeFiles(in folder: URL, before cutoff: Date) {
-        let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles])
-        for file in files ?? [] {
-            let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-            if modified ?? .distantPast < cutoff { try? FileManager.default.removeItem(at: file) }
-        }
-    }
-
     static func isPlainToken(_ value: String) -> Bool {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
         return !value.isEmpty && value.count <= 128
@@ -233,7 +224,7 @@ public final class KeyboardBridge: @unchecked Sendable {
         let claims = claim.deletingLastPathComponent()
         guard (try? FileManager.default.createDirectory(at: claims, withIntermediateDirectories: true)) != nil else { return false }
         // Claims outlive their result's offer window by a minute.
-        Self.removeFiles(in: claims, before: Date().addingTimeInterval(-(KeyboardResult.offerWindow + 60)))
+        claims.removeContents(changedBefore: Date().addingTimeInterval(-(KeyboardResult.offerWindow + 60)))
         let descriptor = open(claim.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard descriptor >= 0 else { return false }
         close(descriptor)

@@ -467,12 +467,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
             throw CaptureServiceError.noAudioInputAvailable
         }
 
-        let file = try AVAudioFile(
-            forWriting: adtsURL,
-            settings: AudioCaptureConfiguration.voiceDefault.avAudioRecorderAACSettings(),
-            commonFormat: .pcmFormatFloat32,
-            interleaved: false
-        )
+        let file = try AudioCaptureConfiguration.voiceDefault.makeADTSFile(at: adtsURL)
         #if os(macOS)
         let observer = livePCMObserver
         #else

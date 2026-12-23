@@ -59,38 +59,26 @@ enum AudioImportService {
 
         do {
             let ext = sourceURL.pathExtension.lowercased()
-            let archiveFilename: String
-            let preparedURL: URL
-
-            if videoExtensions.contains(ext) {
-                archiveFilename = AudioCaptureConfiguration.adtsAACFilename
-                preparedURL = tempDir.appendingPathComponent(archiveFilename)
-                try await extractAudioTrackToADTS(sourceURL: sourceURL, destinationURL: preparedURL)
-            } else if AudioCaptureConfiguration.allowedExtensions.contains(ext) {
-                archiveFilename = "audio.\(ext)"
-                preparedURL = tempDir.appendingPathComponent(archiveFilename)
+            let isKeptAsIs = AudioCaptureConfiguration.allowedExtensions.contains(ext)
+            let archiveFilename = isKeptAsIs ? "audio.\(ext)" : AudioCaptureConfiguration.adtsAACFilename
+            let preparedURL = tempDir.appendingPathComponent(archiveFilename)
+            if isKeptAsIs {
                 try fm.copyItem(at: sourceURL, to: preparedURL)
-                // Kept as-is, so nothing has decoded it: a file cut short (an interrupted copy or download) can
-                // still report its full length.
+                // Nothing has decoded it: a file cut short (an interrupted copy or download) can still report its full
+                // length.
                 try verifyDecodesToEnd(preparedURL)
+            } else if videoExtensions.contains(ext) {
+                try await extractAudioTrackToADTS(sourceURL: sourceURL, destinationURL: preparedURL)
             } else {
                 // Convert WAV, MP3, AIFF, FLAC, etc. into standard 24 kHz / 48 kbps mono ADTS `.aac`.
-                archiveFilename = AudioCaptureConfiguration.adtsAACFilename
-                preparedURL = tempDir.appendingPathComponent(archiveFilename)
                 do {
                     try transcodeAudioFileToADTS(sourceURL: sourceURL, destinationURL: preparedURL)
-                } catch let error as ImportError {
-                    // Never fall back past an explicit audio integrity failure (a truncated PCM/WAV file).
-                    if case .truncatedAudio = error {
-                        throw error
-                    }
-                    try? fm.removeItem(at: preparedURL)
-                    try await extractAudioTrackToADTS(sourceURL: sourceURL, destinationURL: preparedURL)
-                } catch is CancellationError {
-                    throw CancellationError()
                 } catch {
-                    // Fall back to AVAssetReader when AVAudioFile cannot open the container directly
-                    // (e.g., video files with unknown extensions or exotic MP4/3GP voice memos).
+                    // Never fall back past an explicit audio integrity failure (a truncated PCM/WAV file).
+                    if case .truncatedAudio? = error as? ImportError { throw error }
+                    if error is CancellationError { throw error }
+                    // AVAssetReader opens containers AVAudioFile can't (e.g., video files with unknown extensions or
+                    // exotic MP4/3GP voice memos).
                     try? fm.removeItem(at: preparedURL)
                     try await extractAudioTrackToADTS(sourceURL: sourceURL, destinationURL: preparedURL)
                 }
@@ -133,7 +121,7 @@ enum AudioImportService {
                 origin: RecordingOrigin(
                     app: .file,
                     originalFilename: sourceURL.lastPathComponent,
-                    originalSHA256: AudioCaptureConfiguration.allowedExtensions.contains(ext) ? digest : nil,
+                    originalSHA256: isKeptAsIs ? digest : nil,
                     importedAt: Date(),
                     captureDevice: .unknown
                 ),
@@ -200,27 +188,18 @@ enum AudioImportService {
             throw ImportError.noAudioTrack
         }
 
-        var enabledCompatible: [AVAssetTrack] = []
+        var enabled: [AVAssetTrack] = []
         var compatible: [AVAssetTrack] = []
         var spatial: [AVAssetTrack] = []
         for track in tracks {
             if await isSpatialAudioTrack(track) {
                 spatial.append(track)
-                continue
-            }
-            compatible.append(track)
-            if (try? await track.load(.isEnabled)) == true {
-                enabledCompatible.append(track)
+            } else {
+                compatible.append(track)
+                if (try? await track.load(.isEnabled)) == true { enabled.append(track) }
             }
         }
-
-        var candidates: [[AVAssetTrack]] = []
-        if !enabledCompatible.isEmpty {
-            candidates.append(enabledCompatible)
-        }
-        for track in compatible + spatial where !candidates.contains([track]) {
-            candidates.append([track])
-        }
+        let candidates = (enabled.isEmpty ? [] : [enabled]) + (compatible + spatial).map { [$0] }.filter { $0 != enabled }
 
         var firstError: Error?
         for candidate in candidates {
@@ -229,13 +208,9 @@ enum AudioImportService {
             do {
                 try readAudioTracks(candidate, of: asset, toADTS: destinationURL)
                 return
-            } catch is CancellationError {
-                try? FileManager.default.removeItem(at: destinationURL)
-                throw CancellationError()
             } catch {
-                if firstError == nil {
-                    firstError = error
-                }
+                if error is CancellationError { throw error } // the whole temporary folder goes
+                firstError = firstError ?? error
             }
         }
         try? FileManager.default.removeItem(at: destinationURL)
@@ -258,111 +233,55 @@ enum AudioImportService {
             throw ImportError.unreadableAudio(error.localizedDescription)
         }
 
-        let targetSampleRate = AudioCaptureConfiguration.voiceDefault.sampleRateHz
         var monoLayout = AudioChannelLayout()
         monoLayout.mChannelLayoutTag = kAudioChannelLayoutTag_Mono
-        let monoLayoutData = withUnsafeBytes(of: &monoLayout) { Data($0) }
-        let pcmOutputSettings: [String: Any] = [
+        let mixOutput = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: targetSampleRate,
+            AVSampleRateKey: AudioCaptureConfiguration.voiceDefault.sampleRateHz,
             AVNumberOfChannelsKey: 1,
-            AVChannelLayoutKey: monoLayoutData,
+            AVChannelLayoutKey: withUnsafeBytes(of: &monoLayout) { Data($0) },
             AVLinearPCMBitDepthKey: 32,
             AVLinearPCMIsFloatKey: true,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: true,
-        ]
-        let mixOutput = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: pcmOutputSettings)
+        ])
         mixOutput.alwaysCopiesSampleData = false
         guard reader.canAdd(mixOutput) else {
             throw ImportError.unreadableAudio("Cannot decode audio track from video container.")
         }
         reader.add(mixOutput)
 
-        guard let pcmFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: targetSampleRate,
-            channels: 1,
-            interleaved: false
-        ) else {
-            throw ImportError.unreadableAudio("Could not allocate PCM format for video extraction.")
-        }
-
-        var outputFile: AVAudioFile? = try AVAudioFile(
-            forWriting: destinationURL,
-            settings: AudioCaptureConfiguration.voiceDefault.avAudioRecorderAACSettings(),
-            commonFormat: .pcmFormatFloat32,
-            interleaved: false
-        )
-
+        let outputFile = try AudioCaptureConfiguration.voiceDefault.makeADTSFile(at: destinationURL)
         guard reader.startReading() else {
-            outputFile = nil
             throw readerFailure(reader.error, fallback: "Could not start reading video audio.")
         }
+        defer { if reader.status == .reading { reader.cancelReading() } }
 
-        var totalFramesWritten: Int64 = 0
-        var reusableBuffer: AVAudioPCMBuffer?
-
+        var hasAudio = false
         while let sampleBuffer = mixOutput.copyNextSampleBuffer() {
-            if Task.isCancelled {
-                reader.cancelReading()
-                outputFile = nil
-                throw CancellationError()
-            }
+            try Task.checkCancellation()
             // Empty edits and gaps arrive as sample buffers without data; they carry no audio to copy.
-            guard CMSampleBufferDataIsReady(sampleBuffer), CMSampleBufferGetDataBuffer(sampleBuffer) != nil else {
-                continue
+            let frames = CMSampleBufferGetNumSamples(sampleBuffer)
+            guard CMSampleBufferDataIsReady(sampleBuffer), CMSampleBufferGetDataBuffer(sampleBuffer) != nil, frames > 0 else { continue }
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: outputFile.processingFormat, frameCapacity: AVAudioFrameCount(frames)) else {
+                throw ImportError.unreadableAudio("Could not allocate audio buffer for video extraction.")
             }
-            let numSamples = CMSampleBufferGetNumSamples(sampleBuffer)
-            guard numSamples > 0 else { continue }
-            let frameCount = AVAudioFrameCount(numSamples)
-
-            let buffer: AVAudioPCMBuffer
-            if let existing = reusableBuffer, existing.frameCapacity >= frameCount {
-                buffer = existing
-            } else {
-                guard let fresh = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: max(frameCount, 8_192)) else {
-                    reader.cancelReading()
-                    outputFile = nil
-                    throw ImportError.unreadableAudio("Could not allocate audio buffer for video extraction.")
-                }
-                reusableBuffer = fresh
-                buffer = fresh
-            }
-
-            buffer.frameLength = frameCount
-            let copyStatus = CMSampleBufferCopyPCMDataIntoAudioBufferList(
-                sampleBuffer,
-                at: 0,
-                frameCount: Int32(numSamples),
-                into: buffer.mutableAudioBufferList
-            )
-            guard copyStatus == noErr else {
-                reader.cancelReading()
-                outputFile = nil
-                throw ImportError.unreadableAudio("Audio sample copy failed with status \(copyStatus).")
-            }
-            try outputFile?.write(from: buffer)
-            totalFramesWritten += Int64(numSamples)
+            buffer.frameLength = buffer.frameCapacity
+            let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(sampleBuffer, at: 0, frameCount: Int32(frames), into: buffer.mutableAudioBufferList)
+            guard status == noErr else { throw ImportError.unreadableAudio("Audio sample copy failed with status \(status).") }
+            try outputFile.write(from: buffer)
+            hasAudio = true
         }
-
-        // Flush and close ADTS file handle before inspecting status or reading back.
-        outputFile = nil
+        // Everything is on disk before anyone reads it back.
+        outputFile.close()
 
         switch reader.status {
-        case .completed:
-            break
-        case .cancelled:
-            throw CancellationError()
-        case .failed:
-            throw readerFailure(reader.error, fallback: "Video audio extraction failed.")
-        default:
-            throw ImportError.unreadableAudio("Video audio extraction did not complete cleanly.")
+        case .completed: break
+        case .cancelled: throw CancellationError()
+        case .failed: throw readerFailure(reader.error, fallback: "Video audio extraction failed.")
+        default: throw ImportError.unreadableAudio("Video audio extraction did not complete cleanly.")
         }
-
-        guard totalFramesWritten > 0 else {
-            throw ImportError.emptyAudio
-        }
+        guard hasAudio else { throw ImportError.emptyAudio }
     }
 
     /// Interruptions (app backgrounded, media services reset) are transient and stay retryable, so they are
@@ -382,12 +301,7 @@ enum AudioImportService {
         let inputFormat = inputFile.processingFormat
         guard inputFile.length > 0 else { throw ImportError.emptyAudio }
 
-        let outputFile = try AVAudioFile(
-            forWriting: destinationURL,
-            settings: AudioCaptureConfiguration.voiceDefault.avAudioRecorderAACSettings(),
-            commonFormat: .pcmFormatFloat32,
-            interleaved: false
-        )
+        let outputFile = try AudioCaptureConfiguration.voiceDefault.makeADTSFile(at: destinationURL)
         let outputFormat = outputFile.processingFormat
         let isLinearPCM = inputFile.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatLinearPCM
 

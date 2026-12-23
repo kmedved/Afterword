@@ -466,8 +466,8 @@ public final class TrainingStore: @unchecked Sendable {
                 removeDerived(in: day) { !dictations.contains($0) }
             }
 
-            removeOld(in: root.appendingPathComponent(Self.warmFolderName, isDirectory: true), before: now.timeIntervalSince1970 - Self.warmKeepSeconds)
-            removeOld(in: root.appendingPathComponent(Self.uploadFolderName, isDirectory: true), before: now.timeIntervalSince1970 - Self.uploadKeepSeconds)
+            root.appendingPathComponent(Self.warmFolderName, isDirectory: true).removeContents(changedBefore: now.addingTimeInterval(-Self.warmKeepSeconds))
+            root.appendingPathComponent(Self.uploadFolderName, isDirectory: true).removeContents(changedBefore: now.addingTimeInterval(-Self.uploadKeepSeconds))
             if let storageCapBytes { enforceCap(storageCapBytes) }
             let tombstoneCutoff = now.timeIntervalSince1970 - Double(TrainingCapture.tombstoneRetentionDays) * 86_400
             let tombstonesURL = root.appendingPathComponent(Self.tombstonesFileName)
@@ -740,14 +740,6 @@ public final class TrainingStore: @unchecked Sendable {
     /// When a file last changed (`-infinity` when it isn't there).
     private func modified(_ url: URL) -> Double {
         ((try? fileManager.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? -.infinity
-    }
-
-    /// Deletes the files in `folder` last changed before `cutoff`.
-    private func removeOld(in folder: URL, before cutoff: Double) {
-        for name in (try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? [] {
-            let url = folder.appendingPathComponent(name)
-            if modified(url) < cutoff { try? fileManager.removeItem(at: url) }
-        }
     }
 
     private func audioFiles(in day: URL) -> [URL] {
