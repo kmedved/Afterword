@@ -31,6 +31,15 @@ class OptionTests(unittest.TestCase):
         self.assertEqual(run.default_bench_path(meeting, "latency"), "recording")
         self.assertEqual(run.default_bench_path(suite([row("a", "x")], kind="long-form"), "accuracy"), "recording")
 
+    def test_push_to_talk_timing_leaves_out_clips_it_cannot_use(self):
+        # scripts#2: the documented latency command kept 42 s and 82 s clips, so no gate could use its run.
+        s = suite([row("short", "x", dur=5.0), row("long", "y", dur=42.0)])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run.select(s, max_clip_s=ledger.PTT_MAX_CLIP_S), ["short"])
+        self.assertIn("leaving out 1 clips", out.getvalue())
+        self.assertEqual(run.select(s), ["short", "long"])
+        self.assertEqual(run.select(s, clip_ids=["long"], max_clip_s=30.0), ["long"], "asked for by id")
+
     def test_denoise_and_diarize_need_the_recording_path(self):
         # Fix 15: never record a stage as on when that path doesn't run it.
         run.check_options("recording", True, True, self.outside)

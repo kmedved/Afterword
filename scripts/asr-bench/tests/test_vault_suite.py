@@ -10,7 +10,7 @@ from unittest import mock
 
 import frontier
 import run
-import score
+
 from asrbench import scoring, textnorm
 from asrbench import vault as V
 from asrbench.suite import UNSURE_TOKEN, Suite
@@ -93,7 +93,7 @@ class PrivateScoringTests(unittest.TestCase):
         self.assertEqual(set(scores["groups"]), {"human-checked", "human-transcribed", "silver"})
         self.assertEqual(scores["groups"]["human-transcribed"]["keyboard-bench"]["overall"]["wer"], 50.0)
         self.assertEqual(scores["provenance_notes"], {"human-checked": "bias note", "human-transcribed": "audit note"})
-        text = score.report(scores)
+        text = scoring.report(scores)
         self.assertIn("[human-checked] NOTE: bias note", text)
         self.assertIn("[human-transcribed] NOTE: audit note", text)
 

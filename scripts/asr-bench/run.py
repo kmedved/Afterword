@@ -117,7 +117,8 @@ def stage_identity(described, stage, hasher):
     return dict(info, model_sha256=hasher.digest(info.get("model_dir")))
 
 
-def select(suite, limit_clusters=None, clip_ids=None):
+def select(suite, limit_clusters=None, clip_ids=None, max_clip_s=None):
+    """The clips to run. `max_clip_s` leaves out longer ones, unless they were asked for by id."""
     if clip_ids:
         missing = [c for c in clip_ids if c not in suite.by_id]
         if missing:
@@ -127,6 +128,11 @@ def select(suite, limit_clusters=None, clip_ids=None):
     if limit_clusters:
         keep = sorted({row["cluster_id"] for row in suite.rows})[:limit_clusters]
         ids = [row["id"] for row in suite.rows if row["cluster_id"] in keep]
+    if max_clip_s:
+        kept = [i for i in ids if suite.by_id[i]["dur_s"] <= max_clip_s]
+        if len(kept) < len(ids):
+            print(f"note: leaving out {len(ids) - len(kept)} clips over {max_clip_s:.0f} s, which push-to-talk timing can't use")
+        ids = kept
     return ids
 
 
@@ -173,28 +179,12 @@ def describe(args, engine, scratch, bench_path):
 
 
 def summarize(run, scores):
-    lines = [f"{run['canonical_engine']} [{run['bench_path']}] on {run['suite_id']} ({scores['clips_selected']} clips): "
-             f"run {run['run_id']}"]
-    notes = scores.get("provenance_notes") or {}
-    for provenance, group in scores["groups"].items():
-        parts = []
-        for norm, block in group.items():
-            o = block["overall"]
-            parts.append(f"{norm}: corpus WER {o['wer']}% (S {o['S']} D {o['D']} I {o['I']}), "
-                         f"mean per-cluster {o['mean_cluster_wer']}%")
-        lines.append(f"  [{provenance}] " + "; ".join(parts))
-        if provenance in notes:
-            lines.append(f"    NOTE: {notes[provenance]}")
-    if scores["failures"]:
-        lines.append(f"  failed clips ({len(scores['failures'])}, counted as all deletions): "
-                     + ", ".join(f["id"] for f in scores["failures"][:8]))
-    if scores.get("excluded"):
-        lines.append(f"  excluded: {len(scores['excluded']['ids'])} clips ({scores['excluded']['reason']})")
-    timing = scores.get("timing") or {}
-    if timing:
-        lines.append(f"  timing ({'valid' if run['timing_valid'] else 'NOT valid: ' + '; '.join(run['timing_problems'])}): "
-                     f"p50 {timing['p50_ms']} ms, p95 {timing['p95_ms']} ms, {timing['minutes_per_hour']} min/h")
-    return "\n".join(lines)
+    t = scores.get("timing") or {}
+    timing = t and (f"timing ({'valid' if run['timing_valid'] else 'NOT valid: ' + '; '.join(run['timing_problems'])}): "
+                    f"p50 {t['p50_ms']} ms, p95 {t['p95_ms']} ms, {t['minutes_per_hour']} min/h")
+    heading = (f"{run['canonical_engine']} [{run['bench_path']}] on {run['suite_id']} "
+               f"({scores['clips_selected']} clips): run {run['run_id']}")
+    return scoring.report(scores, heading, timing, details=False)
 
 
 def main():
@@ -221,9 +211,11 @@ def main():
 
     suite = resolve_suite(args.suite, verify_audio=True)
     args.ledger, vault = ledger_for(suite, args.ledger)
-    selection = select(suite, args.limit_clusters, args.clip_ids.split(",") if args.clip_ids else None)
-    selection_hash = selection_sha256(selection)
     bench_path = args.bench_path or default_bench_path(suite, args.mode)
+    ptt = args.mode == "latency" and bench_path == "dictation"
+    selection = select(suite, args.limit_clusters, args.clip_ids.split(",") if args.clip_ids else None,
+                       max_clip_s=ledger.PTT_MAX_CLIP_S if ptt else None)
+    selection_hash = selection_sha256(selection)
     check_options(bench_path, args.denoise, args.diarize, args.ledger)
     max_clip_s = max((suite.by_id[i]["dur_s"] for i in selection), default=0.0)
     normalizers = textnorm.load([n for n in args.normalizers.split(",") if n],
@@ -283,7 +275,7 @@ def run_engines(args, suite, vault, selection, selection_hash, bench_path, max_c
             cached = ledger.find_cached(args.ledger, key)
             if cached:
                 scores = json.loads((Path(cached["_dir"]) / "scores.json").read_text())
-                print(f"CACHED {engine}: run {cached['run_id']} ({cached['_dir']}, git {cached.get('git_sha', '?')[:10]})")
+                print(f"CACHED {engine}: run {cached['run_id']} ({cached['_dir']}, scripts at {ledger.scripts_commit(cached)[:10]})")
                 print(summarize(cached, scores))
                 continue
         pre = ledger.snapshot()

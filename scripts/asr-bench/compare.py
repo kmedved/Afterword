@@ -7,7 +7,7 @@
     python3 -I scripts/asr-bench/compare.py gate --incumbent ENGINE --challenger ENGINE --noisy SUITE[,SUITE]
         --clean SUITE --silence SUITE [--device MODEL]
 
-RUN is a run id, a run directory, or ENGINE@SUITE (that engine's latest accuracy run on the suite without LocalVQE;
+RUN is a run id, a run directory, or ENGINE@SUITE (that engine's latest finished accuracy run on the suite without LocalVQE;
 ENGINE+denoise@SUITE for with; ENGINE is the canonical name, e.g. cohere:cohere-2.0, or the --engine argument
 used). Runs must have scored the same clips of the same suite (suite, corpus and selection SHA-256), under both
 normalizers with identical versions. Each pair of engines is compared only on the clips both were eligible for
@@ -38,6 +38,13 @@ from asrbench.util import LEDGER  # noqa: E402
 METRIC_NAMES = {"cluster": "mean per-cluster WER", "corpus": "corpus WER"}
 
 
+def finished_accuracy_runs(runs, engine, suite):
+    """`engine`'s accuracy runs on `suite` whose app exited cleanly: a crashed one counts its missing clips as errors."""
+    return [r for r in runs if r["mode"] == "accuracy" and r.get("app_exit", 0) == 0
+            and engine in (r["canonical_engine"], r["engine_arg"])
+            and suite in (r["suite_id"], r["suite_id"].rsplit("-v", 1)[0])]
+
+
 def load_run(ledger_root, ref, runs=None):
     """A run by id, directory, or ENGINE@SUITE (that engine's latest accuracy run on the suite)."""
     runs = runs if runs is not None else ledger.list_runs(ledger_root)
@@ -45,8 +52,7 @@ def load_run(ledger_root, ref, runs=None):
         engine, suite = ref.split("@", 1)
         denoise = engine.endswith("+denoise")
         engine = engine[:-len("+denoise")] if denoise else engine
-        candidates = [r for r in runs if r["mode"] == "accuracy" and engine in (r["canonical_engine"], r["engine_arg"])
-                      and suite in (r["suite_id"], r["suite_id"].rsplit("-v", 1)[0]) and bool(r.get("denoise")) == denoise]
+        candidates = [r for r in finished_accuracy_runs(runs, engine, suite) if bool(r.get("denoise")) == denoise]
     elif Path(ref).is_dir():
         candidates = [dict(json.loads((Path(ref) / "run.json").read_text()), _dir=str(Path(ref)))]
     else:
@@ -236,8 +242,7 @@ def main(argv=None):
         gate(args, runs)
         return
     if args.denoise_pair:
-        pair = [r for r in runs if r["mode"] == "accuracy" and args.denoise_pair in (r["canonical_engine"], r["engine_arg"])
-                and args.suite in (r["suite_id"], r["suite_id"].rsplit("-v", 1)[0])]
+        pair = finished_accuracy_runs(runs, args.denoise_pair, args.suite)
         off = [r for r in pair if not r.get("denoise")]
         on = [r for r in pair if r.get("denoise") and off and r["selection_sha256"] == off[-1]["selection_sha256"]
               and r["bench_path"] == off[-1]["bench_path"] and bool(r.get("diarize")) == bool(off[-1].get("diarize"))]

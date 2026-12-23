@@ -13,7 +13,7 @@ GOOD_APP = {"thermal_pre": "nominal", "thermal_post": "nominal", "swift_optimiza
 
 def run_record(run_id="r1", created="2026-12-14T10:00:00Z", **extra):
     base = {"schema": ledger.SCHEMA, "run_id": run_id, "created": created, "mode": "accuracy", "accuracy_cache_key": "k",
-            "git_sha": "abc", "git_dirty": False, "app_binary_sha256": "f" * 64, "engine_id": "cohere", "variant": "cohere-2.0",
+            "scripts_git_sha": "abc", "scripts_git_dirty": False, "app_binary_sha256": "f" * 64, "engine_id": "cohere", "variant": "cohere-2.0",
             "backend": "metal4", "weights_sha256": "w" * 64, "bench_path": "auto", "device": {"model": "Mac17,7"},
             "suite_id": "s", "suite_sha256": "s" * 64, "normalizers": {"keyboard-bench": "kb/1"}}
     base.update(extra)
@@ -104,9 +104,14 @@ class LedgerTests(unittest.TestCase):
             runs = ledger.list_runs(tmp)
             self.assertEqual([r["run_id"] for r in runs], ["r1"])
             self.assertEqual(runs[0]["_dir"], str(folder))
-            for field in ("git_sha", "git_dirty", "app_binary_sha256", "engine_id", "variant", "backend", "weights_sha256",
-                          "bench_path", "device", "suite_id", "suite_sha256", "normalizers", "mode"):
+            for field in ("scripts_git_sha", "scripts_git_dirty", "app_binary_sha256", "engine_id", "variant", "backend",
+                          "weights_sha256", "bench_path", "device", "suite_id", "suite_sha256", "normalizers", "mode"):
                 self.assertIn(field, runs[0])
+
+    def test_the_scripts_commit_is_read_under_its_old_name_too(self):
+        self.assertEqual(set(ledger.git_state(".")), {"scripts_git_sha", "scripts_git_dirty"})
+        self.assertEqual(ledger.scripts_commit(run_record()), "abc")
+        self.assertEqual(ledger.scripts_commit({"git_sha": "old"}), "old")
 
     def test_interrupted_runs_are_ignored_and_cache_finds_latest(self):
         with tempfile.TemporaryDirectory() as tmp:

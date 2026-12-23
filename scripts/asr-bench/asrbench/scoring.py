@@ -23,7 +23,9 @@ Rules (docs/ASR_BENCH.md):
 """
 
 import json
+import os
 import subprocess
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from . import align
@@ -37,6 +39,8 @@ MODEL_FAMILY = {"whisperkit": "whisper", "cohere": "cohere", "parakeet": "parake
 DROPOUT_MIN_WORDS = 20
 NONSPEECH_MIN_GAP_S = 1.0
 NONSPEECH_TOLERANCE_S = 0.25
+# Total reference x hypothesis words from which alignment runs on every core: about a second of work on one.
+PARALLEL_ALIGNMENT = 2e7
 
 
 class ScoreError(ValueError):
@@ -60,6 +64,20 @@ def index_rows(rows, selection):
 def reference_words(words):
     """Reference words that count: every normalized word except unsure markers."""
     return sum(1 for word in words if word != UNSURE_TOKEN)
+
+
+def _align_pair(pair):
+    ref, hyp = pair
+    return align.align_wildcards(ref, hyp, UNSURE_TOKEN) if UNSURE_TOKEN in ref else align.align(ref, hyp)
+
+
+def align_all(pairs):
+    """Alignments of (reference words, hypothesis words) pairs, in order; several long recordings at once."""
+    if len(pairs) < 2 or sum(len(ref) * len(hyp) for ref, hyp in pairs) < PARALLEL_ALIGNMENT:
+        return [_align_pair(pair) for pair in pairs]
+    workers = min(len(pairs), os.cpu_count() or 1)
+    with ProcessPoolExecutor(workers) as pool:
+        return list(pool.map(_align_pair, pairs, chunksize=max(1, len(pairs) // (4 * workers))))
 
 
 def row_failure(row):
@@ -228,12 +246,11 @@ def score_run(suite, rows, normalizers, selection=None, engine_family=None, late
     for name, normalizer in normalizers.items():
         refs = dict(zip(selection, normalizer.normalize_many(ref_texts)))
         hyps = dict(zip(ok_ids, normalizer.normalize_many(hyp_texts)))
+        aligned = dict(zip(ok_ids, align_all([(refs[i], hyps[i]) for i in ok_ids])))
         for clip_id in selection:
-            ref = refs[clip_id]
-            words = reference_words(ref)
-            if clips[clip_id]["status"] == "ok":
-                result = (align.align_wildcards(ref, hyps[clip_id], UNSURE_TOKEN) if UNSURE_TOKEN in ref
-                          else align.align(ref, hyps[clip_id]))
+            words = reference_words(refs[clip_id])
+            result = aligned.get(clip_id)
+            if result is not None:
                 clips[clip_id]["counts"][name] = [words, result.substitutions, result.deletions, result.insertions]
                 if name == KEYBOARD:
                     primary_ops[clip_id] = result.ops
@@ -371,3 +388,45 @@ def _meeteval(suite, selection, clips, by_id, normalizer, runner):
         out["groups"][provenance] = result
         out.setdefault("meeteval", result.get("meeteval"))
     return out
+
+
+def report(scores, heading=None, timing=None, details=True):
+    """The scores as text. `details` adds the per-stratum tables and the non-WER checks."""
+    lines = [heading or f"{scores['suite_id']} ({scores['clips_selected']} clips, engine family {scores['engine_family']})"]
+    notes = scores.get("provenance_notes") or {}
+    for provenance, group in scores["groups"].items():
+        if provenance in notes:
+            lines.append(f"  [{provenance}] NOTE: {notes[provenance]}")
+        for norm, block in group.items():
+            o = block["overall"]
+            lines.append(f"  [{provenance}] {norm}: corpus WER {o['wer']}% (S {o['S']} D {o['D']} I {o['I']} / {o['ref_words']} words), "
+                         f"mean per-cluster WER {o['mean_cluster_wer']}% over {o['clusters']} clusters, {o['failed_clips']} failed"
+                         + (f", {o['clips_without_reference_words']} clips without reference words (see non-speech)"
+                            if o.get("clips_without_reference_words") else ""))
+            for stratum, s in block["strata"].items() if details else ():
+                lines.append(f"      {stratum}: WER {s['wer']}% ({s['clips']} clips, {s['failed_clips']} failed)")
+    shown = scores["failures"] if details else scores["failures"][:8]
+    lines += [f"  FAILED {failure['id']}: {failure['error'][:160]}" for failure in shown]
+    if len(shown) < len(scores["failures"]):
+        lines.append(f"  ... {len(scores['failures'])} clips failed in all, counted as all deletions")
+    if scores.get("excluded"):
+        lines.append(f"  EXCLUDED {len(scores['excluded']['ids'])} clips: {scores['excluded']['reason']}")
+    if timing:
+        lines.append(f"  {timing}")
+    if not details:
+        return "\n".join(lines)
+    nonspeech = scores.get("nonspeech") or {}
+    if nonspeech:
+        lines.append(f"  non-speech: {nonspeech['silence']['clips_with_text']}/{nonspeech['silence']['clips']} silence clips with text; "
+                     f"{nonspeech['inserted_words_per_minute']} inserted words/min")
+    for loop in scores.get("repetition_loops") or []:
+        lines.append(f"  LOOP {loop['id']}: {loop['loops'][0]}")
+    dropouts = scores.get("long_dropouts") or {}
+    if dropouts.get("clips"):
+        lines.append(f"  DROPOUTS: {dropouts['words']} words in runs >= {dropouts['min_words']} across {len(dropouts['clips'])} clips")
+    for provenance, group in ((scores.get("meeteval") or {}).get("groups") or {}).items():
+        totals = group.get("totals_pct") or {}
+        failed = f", {len(group['failed_sessions'])} failed meetings scored as empty" if group.get("failed_sessions") else ""
+        lines.append(f"  MeetEval [{provenance}]: cpWER {totals.get('cpwer')}%, tcpWER {totals.get('tcpwer')}%{failed}"
+                     if totals else f"  MeetEval [{provenance}]: {group.get('error', 'no result')[:200]}")
+    return "\n".join(lines)

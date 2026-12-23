@@ -22,42 +22,6 @@ from asrbench.util import read_jsonl  # noqa: E402
 from run import private_vault, resolve_suite  # noqa: E402
 
 
-def report(scores):
-    lines = [f"{scores['suite_id']} ({scores['clips_selected']} clips, engine family {scores['engine_family']})"]
-    notes = scores.get("provenance_notes") or {}
-    for provenance, group in scores["groups"].items():
-        if provenance in notes:
-            lines.append(f"[{provenance}] NOTE: {notes[provenance]}")
-        for norm, block in group.items():
-            o = block["overall"]
-            lines.append(f"[{provenance}] {norm}: corpus WER {o['wer']}% (S {o['S']} D {o['D']} I {o['I']} / {o['ref_words']} words), "
-                         f"mean per-cluster WER {o['mean_cluster_wer']}% over {o['clusters']} clusters, {o['failed_clips']} failed"
-                         + (f", {o['clips_without_reference_words']} clips without reference words (see non-speech)"
-                            if o.get("clips_without_reference_words") else ""))
-            for stratum, s in block["strata"].items():
-                lines.append(f"    {stratum}: WER {s['wer']}% ({s['clips']} clips, {s['failed_clips']} failed)")
-    for failure in scores["failures"]:
-        lines.append(f"FAILED {failure['id']}: {failure['error'][:160]}")
-    if scores.get("excluded"):
-        lines.append(f"EXCLUDED {len(scores['excluded']['ids'])} clips: {scores['excluded']['reason']}")
-    nonspeech = scores.get("nonspeech") or {}
-    if nonspeech:
-        lines.append(f"non-speech: {nonspeech['silence']['clips_with_text']}/{nonspeech['silence']['clips']} silence clips with text; "
-                     f"{nonspeech['inserted_words_per_minute']} inserted words/min")
-    for loop in scores.get("repetition_loops") or []:
-        lines.append(f"LOOP {loop['id']}: {loop['loops'][0]}")
-    dropouts = scores.get("long_dropouts") or {}
-    if dropouts.get("clips"):
-        lines.append(f"DROPOUTS: {dropouts['words']} words in runs >= {dropouts['min_words']} across {len(dropouts['clips'])} clips")
-    meeteval = scores.get("meeteval") or {}
-    for provenance, group in (meeteval.get("groups") or {}).items():
-        totals = group.get("totals_pct") or {}
-        failed = f", {len(group['failed_sessions'])} failed meetings scored as empty" if group.get("failed_sessions") else ""
-        lines.append(f"MeetEval [{provenance}]: cpWER {totals.get('cpwer')}%, tcpWER {totals.get('tcpwer')}%{failed}"
-                     if totals else f"MeetEval [{provenance}]: {group.get('error', 'no result')[:200]}")
-    return "\n".join(lines)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--suite")
@@ -94,7 +58,7 @@ def main():
     vault = private_vault(suite)
     normalizers = textnorm.load(names, cache_dir=vault.cache_dir / "norm-cache" if vault else None)
     scores = scoring.score_run(suite, rows, normalizers, selection, family, latency=latency, meeteval=not args.no_meeteval)
-    print(report(scores))
+    print(scoring.report(scores))
     if args.out:
         write_scores(args.out, scores, vault)
 
