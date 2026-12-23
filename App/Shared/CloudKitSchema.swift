@@ -244,7 +244,14 @@ enum CloudKitSchema {
         case .term(let term): record["term"] = term
         case .replacement(let from, let to): (record["from"], record["to"]) = (from, to)
         case .profile(let bundleID, let profile): (record["bundleID"], record["profileJSON"]) = (bundleID, encodeJSONField(profile))
-        case nil: for key in ["term", "from", "to", "profileJSON"] where record.allKeys().contains(key) { record[key] = nil }
+        case nil:
+            // Overwrite what the record said: the cached copy `existing` holds only system fields, so the server would
+            // keep the deleted entry's text otherwise.
+            switch kind.recordType {
+            case "DictationTerm": record["term"] = ""
+            case "DictationReplacement": (record["from"], record["to"]) = ("", "")
+            default: record["profileJSON"] = nil
+            }
         }
         record["modifiedAt"] = entry.modifiedAt
         record["deletedAt"] = entry.value == nil ? entry.modifiedAt : nil

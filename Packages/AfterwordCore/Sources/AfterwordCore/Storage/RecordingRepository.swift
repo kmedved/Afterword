@@ -75,8 +75,10 @@ public actor FileRecordingRepository {
     }
 
     public func listRecordings(includeTrashed: Bool = false, includeTombstones: Bool = false) throws -> [StoredRecording] {
-        let ids = ((try? FileManager.default.contentsOfDirectory(atPath: layout.recordingsDirectoryURL.path)) ?? [])
-            .compactMap(UUID.init(uuidString:))
+        let folder = layout.recordingsDirectoryURL.path
+        // No folder is an empty library. One that can't be read is an error, never an empty library.
+        guard FileManager.default.fileExists(atPath: folder) else { return [] }
+        let ids = try FileManager.default.contentsOfDirectory(atPath: folder).compactMap(UUID.init(uuidString:))
         let stale = ids.compactMap { id -> (UUID, FolderStamp)? in
             let stamp = FolderStamp(id, layout)
             return cache[id]?.stamp == stamp ? nil : (id, stamp)

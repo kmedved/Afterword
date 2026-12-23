@@ -312,11 +312,20 @@ struct RecordingRepositoryTests {
         #expect(Set(customRetention.map(\.id)) == [expired.id, atCutoff.id])
     }
 
+    @Test("A library folder that can't be read is an error, not an empty library")
+    func unreadableLibrary() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = FileRecordingRepository(rootURL: root)
+        #expect(try await repo.listRecordings().isEmpty)
+        // A file where the folder belongs can't be listed either.
+        try Data().write(to: repo.layout.recordingsDirectoryURL)
+        await #expect(throws: (any Error).self) { try await repo.listRecordings() }
+    }
+
     @Test("One holder at a time owns a library; a lock that can't be opened is not mistaken for another copy")
     func exclusiveFileLock() throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AfterwordLockTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let root = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
         let url = ExclusiveFileLock.libraryLockURL(libraryRoot: root)
 
