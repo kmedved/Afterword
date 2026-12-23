@@ -52,6 +52,12 @@ struct FullKeyboardPalette: Equatable {
     /// A held shift, delete, globe, emoji or return key: Apple's darker grey (197, 197, 201;
     /// 131 on dark keys).
     var functionHeldFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.44) : Self.rgb(0xC5C5C9) }
+    /// What turns `keyFill` into `keyHeldFill` or `functionHeldFill` laid over the key, its label
+    /// included (black labels stay black, white ones white).
+    var keyHeldTint: UIColor { isDark ? UIColor(white: 1, alpha: 0.16 / 0.84) : UIColor(white: 0, alpha: 33.0 / 255) }
+    var functionHeldTint: UIColor {
+        isDark ? UIColor(white: 1, alpha: 0.28 / 0.84) : UIColor(red: 0, green: 0, blue: 4.0 / 58, alpha: 58.0 / 255)
+    }
     /// A held space bar: only a shade darker (242, 242, 247; 56 on dark keys).
     var spaceHeldFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.1) : Self.rgb(0xF2F2F7) }
     /// Secondary fill for non-key chips and the recording panel's cancel pill.

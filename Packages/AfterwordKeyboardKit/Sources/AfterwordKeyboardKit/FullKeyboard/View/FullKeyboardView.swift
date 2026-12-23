@@ -554,7 +554,7 @@ final class FullKeyboardView: UIView {
 
         let content = CGRect(x: 0, y: lift, width: bounds.width, height: bounds.height - lift)
         plane.frame = content
-        callout.frame = content
+        callout.origin = content.origin
         accentCallout.frame = content
         stripView.frame = layout.stripFrame.offsetBy(dx: 0, dy: lift)
         // 中 (Settings › Keyboard › Translation) takes its room from the slot beside it.

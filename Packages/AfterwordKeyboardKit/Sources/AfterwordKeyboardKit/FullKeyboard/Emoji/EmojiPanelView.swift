@@ -276,7 +276,6 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         let band = UIEdgeInsets(top: barY - gridFrame.maxY, left: 0, bottom: max(0, bounds.height - barY - barKeyHeight), right: 0)
         lettersKey.hitOutsets = UIEdgeInsets(top: band.top, left: lettersKey.frame.minX, bottom: band.bottom, right: categoryBar.frame.minX - lettersKey.frame.maxX)
         deleteKey.hitOutsets = UIEdgeInsets(top: band.top, left: deleteKey.frame.minX - categoryBar.frame.maxX, bottom: band.bottom, right: bounds.width - deleteKey.frame.maxX)
-        callout.frame = bounds
         tonePicker.frame = bounds
         applyGridLayout(height: gridFrame.height)
     }

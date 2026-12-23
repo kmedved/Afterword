@@ -55,6 +55,11 @@ final class KeyboardKeyPlaneView: UIView {
     private var lastDrawnShift = ShiftStateMachine()
     private var lastDrawnPressed: Set<KeyKind> = []
     private var lastDrawnHideGlyphs = false
+    /// The space bar, and a tint over each held key: layers, so pressing a letter draws nothing.
+    /// UIKit redraws a whole view whatever rect is invalidated (iOS 27.2), and all 34 keys took
+    /// over half of a keystroke's main-thread time.
+    private let spaceBar = CALayer()
+    private var heldTints: [CALayer] = []
     /// Settings › Keyboard › Swipe typing, while it's on for the layout's language; its trail draws
     /// above the keys.
     var swipe: SwipeTyping? {
@@ -78,7 +83,61 @@ final class KeyboardKeyPlaneView: UIView {
         isMultipleTouchEnabled = true
         contentMode = .redraw
         isAccessibilityElement = false
+        spaceBar.cornerCurve = .continuous
+        layer.addSublayer(spaceBar)
     }
+
+    /// Whether a held key only darkens or lightens, which a tint over it does. Shift, delete and
+    /// return change their symbol or colour, and a number pad's delete has no keycap: those draw.
+    private func isTinted(_ kind: KeyKind) -> Bool {
+        guard !engine.layout.isNumberPad else { return false }
+        return switch kind {
+        case .character, .layerSwitch, .globe, .emoji, .space: true
+        case .shift, .delete, .returnKey, .dictate: false
+        }
+    }
+
+    /// Shows `pressed` on the space bar and over the other tinted keys, without drawing.
+    private func showHeld(_ pressed: Set<KeyKind>) {
+        let layout = engine.layout
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let space = layout.keys.filter { $0.kind == .space }
+        // The split keyboard has two space bars: the second is a tint-free copy of the first.
+        spaceBar.isHidden = space.isEmpty
+        spaceBar.sublayers?.forEach { $0.isHidden = space.count < 2 }
+        let fill = (pressed.contains(.space) && !hidesGlyphs ? palette.spaceHeldFill : palette.keyFill).cgColor
+        for (index, key) in space.enumerated() {
+            if index == 1, spaceBar.sublayers == nil {
+                let twin = CALayer()
+                twin.cornerCurve = .continuous
+                spaceBar.addSublayer(twin)
+            }
+            guard let bar = index == 0 ? spaceBar : spaceBar.sublayers?.first else { break }
+            let frame = pixelAligned(key.frame)
+            bar.frame = index == 0 ? frame : frame.offsetBy(dx: -spaceBar.frame.minX, dy: -spaceBar.frame.minY)
+            bar.cornerRadius = layout.metrics.cornerRadius
+            bar.backgroundColor = fill
+        }
+        let held = layout.keys.filter { $0.kind != .space && isTinted($0.kind) && pressed.contains($0.kind) }
+        for (index, key) in held.enumerated() {
+            if index == heldTints.count {
+                let tint = CALayer()
+                tint.cornerCurve = .continuous
+                layer.insertSublayer(tint, above: spaceBar)
+                heldTints.append(tint)
+            }
+            let isFunction = key.kind == .globe || key.kind == .emoji
+            heldTints[index].backgroundColor = (isFunction ? palette.functionHeldTint : palette.keyHeldTint).cgColor
+            heldTints[index].cornerRadius = layout.metrics.cornerRadius
+            heldTints[index].frame = pixelAligned(key.frame)
+        }
+        for (index, tint) in heldTints.enumerated() { tint.isHidden = index >= held.count }
+    }
+
+    /// Like Apple's spacebar trackpad, key glyphs hide while the cursor slides.
+    private var hidesGlyphs: Bool { engine.isTrackpadActive }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
@@ -102,7 +161,7 @@ final class KeyboardKeyPlaneView: UIView {
         pressed.formUnion(lingeringFunctionKinds)
         // Like Apple's spacebar trackpad, key glyphs fade out while sliding the cursor, and the
         // keycaps fade most of the way to blank (`trackpadKeycapAlpha`).
-        let hideGlyphs = engine.isTrackpadActive
+        let hideGlyphs = hidesGlyphs
         lastDrawnLayoutRevision = engine.layoutRevision
         lastDrawnLayer = layout.layer
         lastDrawnUppercase = engine.keycapsUppercase
@@ -111,6 +170,9 @@ final class KeyboardKeyPlaneView: UIView {
         lastDrawnHideGlyphs = hideGlyphs
         let glyphAlpha = currentGlyphAlpha()
         let keycapAlpha = 1 - (1 - Self.trackpadKeycapAlpha) * (1 - glyphAlpha)
+        spaceBar.opacity = Float(keycapAlpha)
+        showHeld(pressed)
+        pressed = pressed.filter { !isTinted($0) }
         let showGlyphs = { () -> Bool in
             context.setAlpha(glyphAlpha)
             return glyphAlpha > 0
@@ -130,7 +192,7 @@ final class KeyboardKeyPlaneView: UIView {
                 continue
             }
             switch key.kind {
-            case .dictate:
+            case .dictate, .space:
                 continue
             case .character:
                 // The pressed key stays in place, grey, under iOS 27's floating pop-up.
@@ -138,10 +200,6 @@ final class KeyboardKeyPlaneView: UIView {
                 context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
                 guard showGlyphs() else { continue }
                 drawCharacterLabel(key, in: labelFrame, isLandscape: isLandscape, labelScale: labelScale)
-            case .space:
-                // Apple's space bar unshades as it becomes the trackpad.
-                let fill = pressed.contains(.space) && !hideGlyphs ? palette.spaceHeldFill : palette.keyFill
-                context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
             case .returnKey:
                 let isPressed = pressed.contains(.returnKey) && returnIsEnabled
                 let isAction = returnStyle.isAction && !hideGlyphs
@@ -725,11 +783,11 @@ final class KeyboardKeyPlaneView: UIView {
         }
     }
 
-    /// Invalidates only the keys whose visual state changed when layout, layer, casing, shift
-    /// and trackpad state are unchanged, avoiding 35-key full-plane CoreGraphics redraws on taps.
+    /// Shows a press or release on its key alone (`showHeld`) while the layout, page, case, shift
+    /// and trackpad are unchanged; otherwise draws the keys again.
     func invalidateChanges() {
         let layout = engine.layout
-        let hideGlyphs = engine.isTrackpadActive
+        let hideGlyphs = hidesGlyphs
         guard lastDrawnLayoutRevision == engine.layoutRevision,
               lastDrawnLayer == layout.layer,
               lastDrawnUppercase == engine.keycapsUppercase,
@@ -742,11 +800,11 @@ final class KeyboardKeyPlaneView: UIView {
         var pressed = engine.pressedKinds
         if let lingeringKind { pressed.insert(lingeringKind) }
         pressed.formUnion(lingeringFunctionKinds)
-        let diff = pressed.symmetricDifference(lastDrawnPressed)
-        guard !diff.isEmpty else { return }
-        for key in layout.keys where diff.contains(key.kind) {
-            setNeedsDisplay(key.frame.insetBy(dx: -3, dy: -3))
-        }
+        let changed = pressed.symmetricDifference(lastDrawnPressed)
+        guard !changed.isEmpty else { return }
+        guard changed.allSatisfy(isTinted) else { return setNeedsDisplay() }
+        lastDrawnPressed = pressed
+        showHeld(pressed)
     }
 
     override func didMoveToWindow() {
@@ -921,6 +979,8 @@ final class KeyCalloutView: UIView {
     var palette = FullKeyboardPalette(isDark: false)
     private var balloon: KeyBalloon?
     private var label = ""
+    /// Where the balloon's coordinates start in the superview (the keys, below any lift).
+    var origin = CGPoint.zero { didSet { if origin != oldValue { place() } } }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -939,7 +999,21 @@ final class KeyCalloutView: UIView {
         self.balloon = balloon
         self.label = label
         labelStyle = style
+        isHidden = balloon == nil
+        guard balloon != nil else { return }
+        place()
         setNeedsDisplay()
+    }
+
+    /// The bubble's own room: the view is no larger, so its bitmap isn't the whole keyboard's.
+    /// Its size only grows, since resizing it lays out the whole keyboard.
+    private func place() {
+        guard let bubble = balloon?.bubble else { return }
+        let room: CGFloat = 14
+        let size = CGSize(width: max(bounds.width, ceil(bubble.width) + 2 * room + 1), height: max(bounds.height, KeyBalloon.bubbleHeight + 2 * room + 1))
+        if bounds.size != size { bounds.size = size }
+        let at = CGPoint(x: floor(origin.x + bubble.minX) - room, y: floor(origin.y + bubble.minY) - room)
+        center = CGPoint(x: at.x + size.width / 2, y: at.y + size.height / 2)
     }
 
     /// How long the pop-up stays after the finger lifts, as Apple's does.
@@ -965,6 +1039,7 @@ final class KeyCalloutView: UIView {
 
     override func draw(_ rect: CGRect) {
         guard let balloon, let context = UIGraphicsGetCurrentContext() else { return }
+        context.translateBy(x: origin.x - frame.minX, y: origin.y - frame.minY)
         let path = Self.path(for: balloon)
         context.saveGState()
         context.setShadow(offset: CGSize(width: 0, height: 1), blur: 6, color: palette.bubbleShadow.cgColor)
