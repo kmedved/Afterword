@@ -317,10 +317,13 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
         base = known
     }
 
-    /// Replaces `base` with the preferences a second copy of the app on this Mac launched with, when that copy
-    /// takes the ledger over from the one that kept it. Only what changed in the copy counts as local then: a
-    /// word deleted elsewhere while it ran is not added again. A word the ledger never saw stays out of the
-    /// base, so it is still uploaded.
+    /// Replaces `base` with the preferences a Mac launched with, before its first reconcile. Nothing edits a
+    /// Mac's dictionary while the app isn't running, but a second copy (a debug build shares the installed
+    /// app's preferences) can save the older one it had. So only what changed since launch counts as local,
+    /// and otherwise the ledger wins: a word deleted elsewhere is not added again. A word the ledger never
+    /// saw stays out of the base, so it is still uploaded.
+    ///
+    /// The iPhone uses `forgetMissingFromBase` instead: its keyboard adds words while the app isn't running.
     public mutating func rebase(onto vocabulary: DictationVocabulary, appProfiles localProfiles: DictationAppProfiles) {
         base = Base(
             terms: Self.termsByKey(vocabulary).filter { terms[$0.key] != nil },

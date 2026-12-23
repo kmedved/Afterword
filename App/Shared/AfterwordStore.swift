@@ -125,9 +125,9 @@ final class AfterwordStore: ObservableObject {
     private var trashPurgeTimer: Timer?
     /// Held from launch to exit by the one copy of Afterword that owns this library (`claimLibrary`).
     private var libraryLock: ExclusiveFileLock?
-    /// The dictionary and per-app profiles this copy launched with, when another copy owned the library: what
-    /// changed here meanwhile is measured against them once this copy syncs (`runDictationExchange`).
-    private var dictationBeforeOwning: (vocabulary: DictationVocabulary, appProfiles: DictationAppProfiles)?
+    /// The dictionary and per-app profiles this copy launched with, until its first exchange with the sync ledger
+    /// (at launch, or once it owns the library): what changed here since is measured against them.
+    private var dictationAtLaunch: (vocabulary: DictationVocabulary, appProfiles: DictationAppProfiles)?
     #endif
     /// False only on a Mac where another copy of Afterword has this library open. That copy runs launch recovery,
     /// the transcription queue and iCloud sync; this one shows the library and saves what it records and imports.
@@ -439,9 +439,7 @@ final class AfterwordStore: ObservableObject {
                 }
             }
             dictation = controller
-            if !ownsLibrary {
-                dictationBeforeOwning = (controller.preferences.vocabulary, controller.preferences.appProfiles)
-            }
+            dictationAtLaunch = (controller.preferences.vocabulary, controller.preferences.appProfiles)
             controller.start()
             if let coordinator = transcription {
                 // Settings' Remove unloads the model from dictation first; a download (or removal)
@@ -1090,9 +1088,9 @@ final class AfterwordStore: ObservableObject {
             vocabulary: dictation.preferences.vocabulary,
             appProfiles: dictation.preferences.appProfiles,
             atLaunch: atLaunch,
-            startedFrom: dictationBeforeOwning
+            startedFrom: dictationAtLaunch
         )
-        dictationBeforeOwning = nil
+        dictationAtLaunch = nil
         guard applyingLedger else { return hasLocalChanges }
         dictation.applySyncedLedger(ledger)
         ledger.matchBase(vocabulary: dictation.preferences.vocabulary, appProfiles: dictation.preferences.appProfiles)

@@ -482,6 +482,24 @@ struct DictationSyncLedgerTests {
         #expect(ledger.terms[key("SwiftUI")]?.isDeleted == true)
     }
 
+    @Test("A Mac launching with older saved preferences takes the ledger's words and undoes nothing")
+    func launchWithStalePreferences() {
+        let stale = DictationVocabulary(terms: ["Kubernetis", "darko"])
+        var ledger = DictationSyncLedger()
+        ledger.reconcileLocal(vocabulary: stale, now: t0)
+        // Deleted and respelled on another device, and shown here.
+        ledger.merge(remoteTerm: remote("Kubernetis", at: t0.addingTimeInterval(10), deleted: true))
+        ledger.merge(remoteTerm: remote("DARKO", at: t0.addingTimeInterval(10)))
+        ledger.matchBase(vocabulary: DictationVocabulary(terms: ["DARKO"]))
+
+        // A second copy then saved the dictionary it had started with over this one's.
+        var local = stale
+        ledger.rebase(onto: stale, appProfiles: DictationAppProfiles(overrides: [:]))
+        #expect(ledger.reconcileLocal(vocabulary: local, now: t0.addingTimeInterval(20)).isEmpty)
+        ledger.applyVocabulary(to: &local)
+        #expect(local.terms == ["DARKO"])
+    }
+
     @Test("A remote deletion waiting to be shown isn't undone; adding the word again after it brings it back")
     func remoteDeletionThenLocalReadd() {
         let key = SyncedDictationTerm.recordKey(for: "Kubernetes")
