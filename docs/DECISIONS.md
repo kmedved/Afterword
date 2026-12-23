@@ -533,7 +533,7 @@ The owner: "I need you to have a process for learning from the real clips … no
 
 Where an earlier section names another default, this one holds.
 
-- **Cleanup (DEC-77):** Automatic uses BYOK **Gemini 3.5 Flash-Lite** in chat, mail and notes apps once a Google key is saved: text only, without the text around the cursor. Without a working key it cleans up on-device. It scored 200 of 205 cleanup pairs and rewrote none of the 8 prose controls. Sections 11 and 13 kept Rules Only as the default.
+- **Cleanup (DEC-77):** Automatic uses BYOK **Gemini 3.5 Flash-Lite** in chat, mail and notes apps once a Google key is saved. It gets the dictation's text and up to 80 personal dictionary words, plus the active custom mode's instructions and, in Edit Mode, the selection; never audio, and the text around the cursor only when that is turned on. Without a working key it cleans up on-device. It scored 200 of 205 cleanup pairs and rewrote none of the 8 prose controls. Sections 11 and 13 kept Rules Only as the default.
 - **Microphone (DEC-70, DEC-82):** Mac push-to-talk uses the USB or built-in microphone even with a Bluetooth headset connected, so the headset never drops to its call profile. The iPhone keyboard uses the headset's microphone when one is connected.
 - **Hub race (DEC-83, personal builds):** the iPhone keyboard, and Macs without Cohere 2B, also send a dictation to the hub and use whichever answer comes first within a short deadline ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)). Never for secure fields or denied apps, and never when an engine was chosen by name.
 - **Restart after a crash (DEC-75):** a LaunchAgent supervisor reopens the Mac app unless it was quit normally (`LoginItemService`).
