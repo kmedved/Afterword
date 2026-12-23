@@ -43,6 +43,7 @@ public enum CloudTextError: Error, LocalizedError, Equatable, Sendable {
              URLError.internationalRoamingOff: return "offline"
         case URLError.timedOut: return "timeout"
         case let error as URLError: return "network_\(error.code.rawValue)"
+        case let why as AppleFoundationModels.Unavailable: return why.rawValue
         default: return "\((error as NSError).domain):\((error as NSError).code)"
         }
     }

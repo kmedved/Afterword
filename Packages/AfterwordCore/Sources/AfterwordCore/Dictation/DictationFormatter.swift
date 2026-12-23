@@ -118,20 +118,7 @@ public enum DictationFormatter {
             endsWithPeriod: options.endsWithPeriod,
             straightQuotes: options.codeSymbols
         )
-        let spelled = vocabulary.restoringTermSpellings(
-            in: styled,
-            preserveLowercase: options.preserveLowercaseTerms,
-            extraTerms: projectSymbols,
-            joinSpokenIdentifiers: options.codeSymbols,
-            isCommonWord: isCommonWord
-        )
-        return SoundAlikeSpelling.apply(
-            vocabulary.cleanedTerms + projectSymbols,
-            to: spelled,
-            language: options.language,
-            allowDistinctiveLowercaseTerms: options.preserveLowercaseTerms,
-            isCommonWord: isCommonWord
-        )
+        return vocabulary.restoringSpellings(in: styled, options: options, projectSymbols: projectSymbols, isCommonWord: isCommonWord)
     }
 
     /// Re-enforces deterministic style invariants after an LLM cleanup pass (outside Edit Mode and

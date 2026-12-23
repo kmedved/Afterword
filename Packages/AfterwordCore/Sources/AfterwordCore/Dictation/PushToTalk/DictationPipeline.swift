@@ -184,97 +184,6 @@ public struct DictationAppProfiles: Codable, Equatable, Sendable {
     }
 }
 
-/// What an optional cleanup stage (Foundation Models, MLX, opt-in cloud) sees.
-public struct DictationCleanupRequest: Sendable, Equatable {
-    public var text: String
-    public var style: DictationStyle
-    public var appBundleID: String?
-    public var vocabulary: DictationVocabulary
-    /// Non-empty when Select-to-Rewrite Edit Mode is active (never populated from secure fields).
-    public var selectedText: String?
-    public var textBefore: String?
-    public var textAfter: String?
-    public var customMode: DictationCustomMode?
-    public var isSecureTarget: Bool
-
-    public init(
-        text: String,
-        style: DictationStyle,
-        appBundleID: String?,
-        vocabulary: DictationVocabulary,
-        selectedText: String? = nil,
-        textBefore: String? = nil,
-        textAfter: String? = nil,
-        customMode: DictationCustomMode? = nil,
-        isSecureTarget: Bool = false
-    ) {
-        self.text = text
-        self.style = style
-        self.appBundleID = appBundleID
-        self.vocabulary = vocabulary
-        self.selectedText = selectedText
-        self.textBefore = textBefore
-        self.textAfter = textAfter
-        self.customMode = customMode
-        self.isSecureTarget = isSecureTarget
-    }
-}
-
-/// The async cleanup slot between the formatter and insertion. A no-op in v2.1.
-public protocol DictationCleanupStage: Sendable {
-    func cleanup(_ request: DictationCleanupRequest) async throws -> String
-}
-
-/// Keep the local attempt inside the same deadline and output guard as the cloud attempt.
-/// Refusals, field restrictions and cancellation must not start a second cleanup.
-public struct AutomaticCleanupStage: DictationCleanupStage {
-    private let cloud: any DictationCleanupStage
-    private let local: @Sendable () -> (any DictationCleanupStage)?
-
-    public init(cloud: any DictationCleanupStage, local: @escaping @Sendable () -> (any DictationCleanupStage)?) {
-        self.cloud = cloud
-        self.local = local
-    }
-
-    public func cleanup(_ request: DictationCleanupRequest) async throws -> String {
-        do {
-            return try await cloud.cleanup(request)
-        } catch {
-            guard !Task.isCancelled, Self.isUnavailable(error), let stage = local() else { throw error }
-            return try await stage.cleanup(request)
-        }
-    }
-
-    /// Whether the provider can't be used now: no key, a rejected key, no credit or quota left, an outage, or no
-    /// network. A malformed request (400) or a retired model (404) is a fault to fix, so it stays a failure.
-    public static func isUnavailable(_ error: any Error) -> Bool {
-        switch error as? CloudTextError {
-        case .missingAPIKey: return true
-        case .httpError(let status, _): return [401, 402, 403, 408, 429].contains(status) || (500...599).contains(status)
-        default: break
-        }
-        guard let urlError = error as? URLError else { return false }
-        switch urlError.code {
-        case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff,
-             .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .timedOut:
-            return true
-        default:
-            return false
-        }
-    }
-}
-
-/// How the cleanup slot went.
-public enum DictationCleanupOutcome: String, Codable, Equatable, Sendable {
-    /// No cleanup stage configured.
-    case skipped
-    case applied
-    /// It missed the deadline; the formatter's text was used.
-    case timedOut
-    /// It threw (offline, refusal, …); the formatter's text was used.
-    case failed
-}
-
 /// Raw transcript in, text to insert out, in a fixed stage order:
 /// raw → profile (per-app style + options) → `DictationFormatter.format` → cleanup slot
 /// (deadline, falls back to its input) → newline flattening (profile) →
@@ -389,12 +298,11 @@ public enum DictationPipeline {
         cleanup: (any DictationCleanupStage)? = nil,
         cleanupDeadline: Duration = .milliseconds(1_500)
     ) async -> Output {
-        let clock = ContinuousClock()
         let preferences = input.preferences
         let resolved = preferences.resolvedProfile(forBundleID: input.appBundleID)
         let style = resolved.style
 
-        let formatStart = clock.now
+        let formatStart = ContinuousClock.now
         let formatted = DictationFormatter.format(
             input.rawText,
             style: style,
@@ -403,13 +311,8 @@ public enum DictationPipeline {
             projectSymbols: input.projectSymbols,
             isCommonWord: input.isWord
         )
-        let formatMs = milliseconds(formatStart.duration(to: clock.now))
+        let formatMs = formatStart.duration(to: .now).milliseconds
 
-        var cleaned = formatted
-        var outcome = DictationCleanupOutcome.skipped
-        var failure: String?
-        var cleanupMs = 0
-        let activeCustomMode = preferences.activeCustomMode
         // Select-to-Rewrite needs the user's opt-in, a non-secure field, and a target that isn't a
         // terminal (`flattensNewlines`): highlighted scrollback must never become an LLM rewrite.
         let effectiveSelectedText: String? = {
@@ -418,22 +321,8 @@ public enum DictationPipeline {
                   !trimmed.isEmpty else { return nil }
             return trimmed
         }()
-        // Verbatim style must never be altered by an LLM cleanup stage (Select-to-Rewrite Edit Mode
-        // still runs when the user explicitly selected text to transform). Production callers also
-        // apply `DictationCleanupSkipPolicy` so trivial 1-2 word replies skip LLM latency cleanly.
-        let skippedByPolicy = input.applyCleanupGuards
-            && DictationCleanupSkipPolicy.shouldSkipLLM(
-                text: formatted,
-                style: style,
-                isSecure: input.isSecureTarget,
-                hasSelectionForEdit: effectiveSelectedText != nil
-            )
-        let shouldRunCleanup = !isBlank(formatted)
-            && !skippedByPolicy
-            && (effectiveSelectedText?.utf16.count ?? 0) <= maxSelectionLength
-            && (style != .verbatim || effectiveSelectedText != nil)
-        if let cleanup, shouldRunCleanup {
-            let request = DictationCleanupRequest(
+        let slot = DictationCleanup(
+            DictationCleanupRequest(
                 text: formatted,
                 style: style,
                 appBundleID: input.appBundleID,
@@ -441,56 +330,27 @@ public enum DictationPipeline {
                 selectedText: effectiveSelectedText,
                 textBefore: input.isSecureTarget ? nil : input.textBefore,
                 textAfter: input.isSecureTarget ? nil : input.textAfter,
-                customMode: activeCustomMode,
+                customMode: preferences.activeCustomMode,
                 isSecureTarget: input.isSecureTarget
-            )
-            let cleanupStart = clock.now
-            let race = await DictationCleanupDeadlineGate.race(deadline: cleanupDeadline) { try await cleanup.cleanup(request) }
-            cleanupMs = milliseconds(cleanupStart.duration(to: clock.now))
-            switch race {
-            case let .value(.success(text)):
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty {
-                    (outcome, failure) = (.failed, "empty")
-                } else if effectiveSelectedText == nil, style != .verbatim {
-                    let verdict = !input.applyCleanupGuards ? .ok : DictationCleanupGuard.accepts(
-                        original: formatted,
-                        candidate: trimmed,
-                        style: style,
-                        glossaryTerms: preferences.vocabulary.cleanedTerms,
-                        isCommonWord: input.isWord
-                    )
-                    if !verdict.accepted {
-                        (outcome, failure) = (.failed, verdict.reason)
-                    } else {
-                        // An LLM may re-case or "correct" dictionary words, or tack a final period
-                        // onto a `.casual` / `endsWithPeriod == false` utterance; restore both.
-                        let restored = restoringDictionarySpellings(in: trimmed, input: input, options: resolved.options)
-                        cleaned = DictationFormatter.enforcePostCleanupStyle(
-                            restored,
-                            original: formatted,
-                            style: style,
-                            options: resolved.options
-                        )
-                        outcome = .applied
-                    }
-                } else {
-                    cleaned = trimmed
-                    outcome = .applied
-                }
-            case let .value(.failure(error)):
-                (outcome, failure) = (.failed, CloudTextError.label(for: error))
-            case .deadline, .hidden:
-                outcome = Task.isCancelled ? .failed : .timedOut
-            }
+            ),
+            options: resolved.options,
+            projectSymbols: input.projectSymbols,
+            appliesGuards: input.applyCleanupGuards,
+            isCommonWord: input.isWord
+        )
+        var cleaned = slot.keepingText(.skipped, nil)
+        if let cleanup, (effectiveSelectedText?.utf16.count ?? 0) <= maxSelectionLength {
+            cleaned = await slot.run(cleanup, deadline: cleanupDeadline)
+            if cleaned.outcome != .failed { cleaned.reason = nil }
+            if cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }
         }
 
-        var text = resolved.flattensNewlines ? flatteningNewlines(cleaned) : cleaned
+        var text = resolved.flattensNewlines ? flatteningNewlines(cleaned.text) : cleaned.text
         while let last = text.last, last.isWhitespace || last.isNewline {
             text.removeLast()
         }
         let protectedTerms = preferences.vocabulary.cleanedTerms + input.projectSymbols
-        let selectionRewriteFailed = effectiveSelectedText != nil && outcome != .applied && !isBlank(formatted)
+        let selectionRewriteFailed = effectiveSelectedText != nil && cleaned.outcome != .applied && !isBlank(formatted)
         let insertion: String
         if text.isEmpty || selectionRewriteFailed {
             insertion = ""
@@ -513,38 +373,13 @@ public enum DictationPipeline {
         return Output(
             style: style,
             formattedText: formatted,
-            cleanedText: cleaned,
+            cleanedText: cleaned.text,
             insertionText: insertion,
-            cleanup: outcome,
-            cleanupReason: failure,
+            cleanup: cleaned.outcome,
+            cleanupReason: cleaned.reason,
             formatMs: formatMs,
-            cleanupMs: cleanupMs,
+            cleanupMs: cleaned.milliseconds,
             selectionRewriteFailed: selectionRewriteFailed
-        )
-    }
-
-    /// `text` with the personal dictionary's exact spellings, project symbols, and sound-alike
-    /// spellings restored, exactly as the formatter's last two stages apply them. Used on cleanup
-    /// output so Foundation Models / Claude can never silently undo a dictionary spelling.
-    static func restoringDictionarySpellings(
-        in text: String,
-        input: Input,
-        options: DictationFormatter.Options
-    ) -> String {
-        let vocabulary = input.preferences.vocabulary
-        let spelled = vocabulary.restoringTermSpellings(
-            in: text,
-            preserveLowercase: options.preserveLowercaseTerms,
-            extraTerms: input.projectSymbols,
-            joinSpokenIdentifiers: options.codeSymbols,
-            isCommonWord: input.isWord
-        )
-        return SoundAlikeSpelling.apply(
-            vocabulary.cleanedTerms + input.projectSymbols,
-            to: spelled,
-            language: options.language,
-            allowDistinctiveLowercaseTerms: options.preserveLowercaseTerms,
-            isCommonWord: input.isWord
         )
     }
 
@@ -580,11 +415,5 @@ public enum DictationPipeline {
 
     private static func isBlank(_ text: String) -> Bool {
         text.allSatisfy { $0.isWhitespace || $0.isNewline }
-    }
-
-    private static func milliseconds(_ duration: Duration) -> Int {
-        let components = duration.components
-        let ms = Double(components.seconds) * 1_000 + Double(components.attoseconds) / 1e15
-        return max(0, Int(ms.rounded()))
     }
 }
