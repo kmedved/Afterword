@@ -327,6 +327,16 @@ struct ImportReviewFixesTests {
         let speakers = try await ImportVerifier(plan: plan, repository: scenario.repository, ledger: scenario.ledger).verify()
         #expect(speakers.failures["transcriptSpeakersMismatch"] == 1)
 
+        // A name taken off in the app is no loss; a recording deleted for good, and a source never read, are said so.
+        try AfterwordJSONCoding.makeEncoder().encode(mw.renamingSpeaker("Speaker 1", to: nil)).write(to: layout.transcriptURL(for: id, engineKey: mw.engine))
+        let purged = try #require(P.action(plan, containing: "jpr:2025-03-11/10-00-00")?.recordingID)
+        _ = try await scenario.repository.purgeToTombstone(id: purged)
+        var partial = plan
+        partial.sourceProblems = ["Voice Memos: needs Full Disk Access"]
+        let later = try await ImportVerifier(plan: partial, repository: scenario.repository, ledger: scenario.ledger).verify()
+        #expect(later.passed && later.deletedSinceImport == 1 && later.recordings == 9, "\(later.failures)")
+        #expect(later.renderText().contains("Voice Memos: needs Full Disk Access (keep these sources)"))
+
         // Date evidence: a JPR folder time that no whole UTC offset explains is flagged.
         let start = Date(timeIntervalSince1970: 1_741_000_000)
         var odd = ImportCandidate(sourceApp: .justPressRecord, sourceID: "x", descriptor: ImportSourceDescriptor(kind: .justPressRecord, path: "/"),
