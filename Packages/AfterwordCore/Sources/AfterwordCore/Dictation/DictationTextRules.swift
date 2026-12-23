@@ -391,7 +391,7 @@ enum DictationTextRules {
         guard index > 0, chars[index] == "." else { return false }
         let last = chars[index - 1]
         let isInitial = last.isLetter && last != "I" && last != "i"
-            && (index == 1 || !(chars[index - 2].isLetter || chars[index - 2].isNumber))
+            && (index == 1 || chars[index - 2].isWhitespace || "([“\"‘'".contains(chars[index - 2]))
             && (last.isUppercase || chars[(index + 1)...].first { !$0.isWhitespace }?.isUppercase != true)
         return isInitial || isAbbreviation(word(in: chars, before: index))
     }
