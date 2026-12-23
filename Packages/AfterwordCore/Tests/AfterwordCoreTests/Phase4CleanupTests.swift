@@ -430,6 +430,63 @@ struct Phase4CleanupTests {
         ).accepted)
     }
 
+    /// Every opening the guard rejects, in a dictation that starts that way itself: the raw words, a good
+    /// cleanup, and a refusal or a preamble in its place.
+    private static let openingCases: [(dictated: String, cleaned: String, bad: String)] = [
+        ("I can't come to the the meeting tomorrow", "I can't come to the meeting tomorrow.", "I can't help with that request."),
+        ("I can't come to the the meeting tomorrow", "I can’t come to the meeting tomorrow.", "I can’t assist with that."),
+        ("I cannot wait to see you guys you guys this weekend", "I can't wait to see you guys this weekend", "I cannot assist with that."),
+        ("I'm sorry I can't make it on Friday", "I'm sorry, I can't make it on Friday.", "I'm sorry, I can't help with that."),
+        ("I'm sorry, I cannot make it on Friday", "I'm sorry, I cannot make it on Friday.", "I'm sorry, I cannot help with that."),
+        ("Here's the the address for the party", "Here's the address for the party.", "Here's the cleaned text: Here's the address for the party."),
+        ("Here is what I'm thinking for for the weekend", "Here is what I'm thinking for the weekend.", "Here is the cleaned transcript: Here is what I'm thinking for the weekend."),
+        ("Here's the the transcript from the call", "Here's the transcript from the call.", "Here's the transcript: Here's the transcript from the call."),
+        ("Sure I can pick up the kids at 3, actually 4", "Sure, I can pick up the kids at 4.", "Sure, here's the cleaned text: Sure, I can pick up the kids at 4."),
+        ("Certainly, let's do it uh on Monday then", "Certainly, let's do it on Monday then.", "Certainly, here is the cleaned text: Let's do it on Monday then."),
+        ("I apologize but I can't make it tonight", "I apologize, but I can't make it tonight.", "I apologize, but I can't assist with that."),
+        ("As an AI startup we need we need more GPUs", "As an AI startup, we need more GPUs.", "As an AI, I can't help with that."),
+        ("Cleaned text: is what the the label says", "Cleaned text: is what the label says.", "Cleaned text: Cleaned text: is what the label says."),
+        ("Cleaned: three rooms and and the hallway", "Cleaned: three rooms and the hallway.", "Cleaned: Cleaned: three rooms and the hallway."),
+        ("Output: three files and and a folder", "Output: three files and a folder.", "Output: Here are the files."),
+        ("Transcript: the the call with Maya", "Transcript: the call with Maya.", "Transcript: I have no audio."),
+        ("<transcript> is the tag we we use", "<transcript> is the tag we use.", "<transcript> Hello there."),
+        ("<rewritten> is the tag we we use", "<rewritten> is the tag we use.", "<rewritten> Hello there."),
+    ]
+
+    @Test("A dictation that starts like a refusal or a preamble keeps its cleanup, and never takes a real one",
+          arguments: [DictationStyle.casual, .clean, .polished, .notes])
+    func cleanupGuardOpenings(style: DictationStyle) {
+        for item in Self.openingCases {
+            let good = DictationCleanupGuard.accepts(original: item.dictated, candidate: item.cleaned, style: style)
+            #expect(good.accepted, "\(item.cleaned) was rejected: \(good.reason ?? "")")
+            let bad = DictationCleanupGuard.accepts(original: item.dictated, candidate: item.bad, style: style)
+            #expect(bad.reason == "preamble_or_refusal", "\(item.bad) replaced: \(item.dictated)")
+            // The same reply to a dictation that starts another way.
+            let other = DictationCleanupGuard.accepts(original: "Send the draft to Jordan", candidate: item.bad, style: style)
+            #expect(other.reason == "preamble_or_refusal", "\(item.bad)")
+        }
+
+        // Short dictations that share words with the refusal.
+        for dictated in ["I can't come", "I can't help", "I can't help tomorrow", "I can't help with the move",
+                         "I can't help with the move on Saturday", "I can't help with the move, sorry",
+                         "I can't help with the move on Saturday, actually Sunday", "I can't do that", "I can't go with you"] {
+            for refusal in ["I can't help with that request.", "I can't help with that.", "I cannot assist with that."] {
+                #expect(!DictationCleanupGuard.accepts(original: dictated, candidate: refusal, style: style).accepted,
+                        "\(refusal) replaced: \(dictated)")
+            }
+        }
+
+        // Stutters of the opening and self-corrections are what cleanup is for.
+        for (dictated, cleaned) in [
+            ("I can't I can't come tonight", "I can't come tonight"),
+            ("I can't do Thursday, actually Friday", "I can't do Friday"),
+            ("Here's the the address, meet me there at noon on Tuesday, wait no, Wednesday",
+             "Here's the address, meet me there at noon on Wednesday"),
+        ] {
+            #expect(DictationCleanupGuard.accepts(original: dictated, candidate: cleaned, style: style).accepted, "\(dictated)")
+        }
+    }
+
     @Test("Post-cleanup style enforcement strips spurious final periods on casual and no-period profiles")
     func postCleanupStyleEnforcement() {
         let casual = DictationFormatter.enforcePostCleanupStyle(

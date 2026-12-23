@@ -473,8 +473,12 @@ public enum DictationCleanupGuard {
         guard !trimmed.isEmpty else { return .reject("empty") }
         if isEditMode { return .ok }
 
-        let lower = trimmed.lowercased()
-        if trimmed.contains("```") || badPrefixes.contains(where: { lower.hasPrefix($0) }) {
+        let lower = trimmed.lowercased().replacingOccurrences(of: "’", with: "'")
+        if trimmed.contains("```") {
+            return .reject("preamble_or_refusal")
+        }
+        if let prefix = badPrefixes.first(where: { lower.hasPrefix($0) }),
+           !continuesDictation(after: prefix, original: original, candidate: trimmed) {
             return .reject("preamble_or_refusal")
         }
 
@@ -527,10 +531,7 @@ public enum DictationCleanupGuard {
             // Guard against clause dropping / accidental summarization on non-trivial utterances.
             let origContent = uniqueContentTokens(origWords)
             if origContent.count >= 6 {
-                let candExpanded = Set(candWords.flatMap { tok -> [String] in
-                    if let num = numberWords[tok] { return [tok, num] }
-                    return [tok]
-                })
+                let candExpanded = withDigits(candWords)
                 var kept = 0
                 var unmatchedOrig = Set<String>()
                 for word in origContent {
@@ -565,6 +566,51 @@ public enum DictationCleanupGuard {
         }
 
         return .ok
+    }
+
+    /// A dictation can itself start like a refusal or a preamble ("I can't make it tonight", "Here's the plan").
+    /// Its cleanup is kept when the dictation starts the same way and what follows is still what was said, so
+    /// neither "I can't help with that request." nor "Here's the cleaned text: …" goes in its place.
+    private static func continuesDictation(after prefix: String, original: String, candidate: String) -> Bool {
+        let opening = openingForm(prefix)
+        let dictated = openingForm(original)
+        let cleaned = openingForm(candidate)
+        guard dictated.hasPrefix(opening) else { return false }
+        // A preamble ("Here's the text: Here's the text I sent …") comes before the dictation's own opening.
+        guard cleaned.components(separatedBy: opening).count <= dictated.components(separatedBy: opening).count else { return false }
+        let openingWords = Set(normalizedTokens(opening))
+        func content(_ text: String) -> [String] {
+            uniqueContentTokens(normalizedTokens(text)).filter { !openingWords.contains($0) }
+        }
+        let said = String(dictated.dropFirst(opening.count))
+        let reply = String(cleaned.dropFirst(opening.count))
+        let saidContent = content(said)
+        let replyContent = content(reply)
+        if saidContent.isEmpty, replyContent.isEmpty { return true }
+
+        // The first word a preamble or a refusal adds is one the speaker never said.
+        let saidWords = withDigits(normalizedTokens(said))
+        guard let first = replyContent.first, tokenMatches(first, in: saidWords) else { return false }
+
+        let replyWords = withDigits(normalizedTokens(reply))
+        let kept = Double(saidContent.filter { tokenMatches($0, in: replyWords) }.count) / Double(max(1, saidContent.count))
+        let spoken = Double(replyContent.filter { tokenMatches($0, in: saidWords) }.count) / Double(replyContent.count)
+        // A self-correction drops what it replaces. A cue with nothing after it ("…, sorry") corrects nothing.
+        let hasSelfCorrection = correctionCues.contains { cue in
+            guard let found = said.range(of: cue, options: .backwards) else { return false }
+            return !content(String(said[found.upperBound...])).isEmpty
+        }
+        return hasSelfCorrection ? min(kept, spoken) > 0.5 : min(kept, spoken) >= 0.70
+    }
+
+    /// `text` for comparing openings: the same whether the model or the recognizer wrote a comma, a curly
+    /// apostrophe, "cannot" or "here is".
+    private static func openingForm(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: ",", with: "")
+            .replacingOccurrences(of: "cannot", with: "can't")
+            .replacingOccurrences(of: "here is", with: "here's")
     }
 
     /// Credits unmatched original content tokens only where the candidate replaced a misheard name with a
@@ -698,6 +744,11 @@ public enum DictationCleanupGuard {
             }
         }
         return result
+    }
+
+    /// `tokens` plus the digits of every spelled number, so "seven" matches "7".
+    private static func withDigits(_ tokens: [String]) -> Set<String> {
+        Set(tokens).union(tokens.compactMap { numberWords[$0] })
     }
 
     private static func tokenMatches(_ word: String, in candidateSet: Set<String>) -> Bool {
