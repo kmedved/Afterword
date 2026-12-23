@@ -228,8 +228,8 @@ cd Packages/AfterwordCore && swift test
 # Debug Mac build, then the latency bench (no mic, no insertion, nothing in the library)
 xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'platform=macOS,arch=arm64' CODE_SIGNING_ALLOWED=NO build
 say -v Samantha -o /tmp/dictation-8s.aiff "…" && afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/dictation-8s.aiff /tmp/dictation-8s.wav
-<Debug app>/Contents/MacOS/Afterword-Mac --seed-demo -ApplePersistenceIgnoreState YES --verify-dictation /tmp/dictation-8s.wav --runs 30
-# The same over 2, 8, 15 and 30 s in three voices, through the real capture path (gate G1)
+AFTERWORD_DICTATION_FIXTURE=/tmp/dictation-8s.wav <Debug app>/Contents/MacOS/Afterword-Mac --seed-demo -ApplePersistenceIgnoreState YES --verify-dictation /tmp/dictation-8s.wav --runs 30
+# The same over 2, 8, 15 and 30 s in three voices (gate G1)
 scripts/dictation-fixtures.sh && scripts/dictation-bench.sh <Debug app>/Contents/MacOS/Afterword-Mac 10 [--contend]
 
 # Phase 2 coding-accuracy gate (G2), Cohere on a suite with speakers (docs/ASR_BENCH.md), and Phase 4 cleanup
