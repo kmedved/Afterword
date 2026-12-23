@@ -208,6 +208,73 @@ struct AutomaticDictationTests {
         ]) == "Please set the total to 5 Please set the total to 6 instead.")
     }
 
+    /// Window joins measured on 30 s windows cut every 1.7 s through a two-minute script: a word cut by the
+    /// window edge was misheard on one side or both.
+    @Test("A phrase beside a misheard cut word is joined once", arguments: [
+        // Cohere 2.0 Nano
+        ("without reading the documentation. I would rather have fewer choice.",
+         "I would rather have fewer choices with better defaults",
+         "without reading the documentation. I would rather have fewer choices with better defaults"),
+        ("before you start rewriting half of the project. I also",
+         "Writing half of the project. I also want to compare",
+         "before you start rewriting half of the project. I also want to compare"),
+        ("new speech model with the previous one on noisy recording.",
+         "Model with the previous one on noisy recordings from the kitchen",
+         "new speech model with the previous one on noisy recordings from the kitchen"),
+        ("understand what the third option means without reading the document.",
+         "Adoption means without reading the documentation. I would rather",
+         "understand what the third option means without reading the documentation. I would rather"),
+        ("means without reading the documentation. I would rather have few.",
+         "Documentation. I would rather have fewer choices with better",
+         "means without reading the documentation. I would rather have fewer choices with better"),
+        ("their phone battery will be empty long before the trans.",
+         "Battery will be empty long before the transfer completes. After that,",
+         "their phone battery will be empty long before the transfer completes. After that,"),
+        ("completes. After that, write a short summary of the change.",
+         "That, write a short summary of the changes, including which tests",
+         "completes. After that, write a short summary of the changes, including which tests"),
+        ("write a short summary of the changes, including which test.",
+         "The changes, including which tests you ran, how long",
+         "write a short summary of the changes, including which tests you ran, how long"),
+        // Cohere 2.0 (2B), where it differs
+        ("before you start rewriting half of the project. I also.",
+         "Writing half of the project. I also want to compare",
+         "before you start rewriting half of the project. I also want to compare"),
+        ("understand what the third option means without reading the document.",
+         "Option means without reading the documentation. I would rather",
+         "understand what the third option means without reading the documentation. I would rather"),
+        ("needs my approval should reach me before Friday afternoon. Otherwise.",
+         "For Friday afternoon, otherwise, it will have to wait",
+         "needs my approval should reach me before Friday afternoon, otherwise, it will have to wait"),
+        // The right window can end with the shared phrase.
+        ("needs my approval should reach me before next Friday afternoon",
+         "For next Friday afternoon.",
+         "needs my approval should reach me before next Friday afternoon."),
+    ])
+    func clippedWordJoins(left: String, right: String, joined: String) {
+        #expect(WhisperUtteranceDecoder.stitchOverlappingChunks([left, right]) == joined)
+    }
+
+    @Test("Words said twice across a window join both stay", arguments: [
+        ("It was very", "very very good", "It was very very very good"),
+        ("No no", "no thanks", "No no no thanks"),
+        ("I know what I want.", "And what I want is a nap", "I know what I want. And what I want is a nap"),
+        ("Check the front door.", "Then check the back door", "Check the front door. Then check the back door"),
+        ("Please turn the light off", "Please turn the light on again", "Please turn the light off Please turn the light on again"),
+        ("Please set the total to 5", "Please set the total to 6", "Please set the total to 5 Please set the total to 6"),
+        ("We should call Maya", "We should call Max first", "We should call Maya We should call Max first"),
+        // Two shared words are too few to set a differing one aside.
+        ("Then we can", "We can't go", "Then we can We can't go"),
+        ("should reach me before Friday afternoon.", "For Friday afternoon.", "should reach me before Friday afternoon. For Friday afternoon."),
+        // This misheard cut isn't told apart from a repeated phrase, so nothing is dropped.
+        ("a weak signal could be waiting for hours, and therefore.",
+         "Signal could be waiting for hours, and their phone battery",
+         "a weak signal could be waiting for hours, and therefore. Signal could be waiting for hours, and their phone battery"),
+    ])
+    func repeatedWordsAcrossAJoin(left: String, right: String, joined: String) {
+        #expect(WhisperUtteranceDecoder.stitchOverlappingChunks([left, right]) == joined)
+    }
+
     @Test("Push-to-talk emits full windows before release and only new audio triggers a tail")
     func incrementalWindows() {
         for config in [WhisperUtteranceDecoder.Configuration.cohere, .parakeet] {

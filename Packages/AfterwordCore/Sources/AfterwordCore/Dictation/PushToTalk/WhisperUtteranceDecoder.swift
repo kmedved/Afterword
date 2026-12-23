@@ -136,6 +136,7 @@ public enum WhisperUtteranceDecoder {
     /// case-insensitively while preserving original casing/punctuation. Uses multi-word boundary
     /// matching (or a single non-trivial word >= 5 chars to avoid collapsing short repeated words
     /// like "go" across a pause) plus a CJK character-overlap fallback when chunks lack whitespace.
+    /// A word misheard at the cut is set aside when three or more words beside it match exactly.
     public static func stitchOverlappingChunks(_ chunks: [String], maxOverlapWords: Int = 12) -> String {
         let nonEmpty = chunks
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -193,9 +194,44 @@ public enum WhisperUtteranceDecoder {
                 joined = true
                 break
             }
-            if !joined { result += " " + next }
+            if joined { continue }
+            if let clipped = joinAcrossClippedWords(accWords, nextWords, maxWords: maxOverlapWords) {
+                result = clipped
+            } else {
+                result += " " + next
+            }
         }
         return result
+    }
+
+    /// The join when a word cut by a window edge was misheard, so the shared phrase doesn't reach that edge: the
+    /// left window's last word is only the start of what the right one heard there ("change" for "changes"), or the
+    /// right window's first word is only the end of what the left one heard ("For" for "before"). Both copies of the
+    /// phrase between them must agree on three words or more. Anything else is taken as said twice, and stays.
+    private static func joinAcrossClippedWords(_ left: [String], _ right: [String], maxWords: Int) -> String? {
+        for (cutLeft, cutRight) in [(1, 0), (0, 1), (1, 1)] {
+            let heard = Array(left.dropLast(cutLeft))
+            let next = Array(right.dropFirst(cutRight))
+            let overlap = matchingBoundaryWordCount(suffixOf: heard, prefixOf: next, maxWords: maxWords)
+            guard overlap >= 3 else { continue }
+            if cutLeft == 1 {
+                guard next.count > overlap else { continue }
+                let clipped = normalizedWord(left[left.count - 1])
+                let whole = normalizedWord(next[overlap])
+                guard !clipped.isEmpty, !whole.isEmpty, whole.hasPrefix(clipped) || clipped.hasPrefix(whole) else { continue }
+            }
+            if cutRight == 1 {
+                guard heard.count > overlap else { continue }
+                let clipped = normalizedWord(right[0])
+                let whole = normalizedWord(heard[heard.count - overlap - 1])
+                guard !clipped.isEmpty, !whole.isEmpty, whole.hasSuffix(clipped) || clipped.hasSuffix(whole)
+                    || (clipped.count >= 3 && whole.contains(clipped)) else { continue }
+            }
+            // The right window heard the phrase through to its end. Only its first word keeps the left copy, which
+            // isn't capitalized as the start of a window.
+            return (heard.dropLast(overlap - 1) + next.dropFirst(1)).joined(separator: " ")
+        }
+        return nil
     }
 
     private static func matchingBoundaryWordCount(
