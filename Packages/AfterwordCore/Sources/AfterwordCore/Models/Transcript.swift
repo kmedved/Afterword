@@ -420,7 +420,8 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
     /// The start of `plainText` on one line, at most `limit` characters, without joining the rest of it.
     public func excerpt(_ limit: Int) -> String {
         var out = ""
-        for segment in segments where out.count < limit {
+        for segment in segments {
+            if out.count >= limit { break }
             let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
             if !out.isEmpty { out += " " }
