@@ -730,7 +730,9 @@ private final class MacDictationMicrophone: @unchecked Sendable {
             && running != 0
     }
 
+    /// Only while stopped: the I/O thread uses the converter.
     func start() throws {
+        converter.reset()
         try Self.check(AudioOutputUnitStart(unit), "start the microphone")
     }
 
@@ -958,7 +960,12 @@ private struct StreamState {
                 deliver(preroll, to: sink, levels: &levels)
             }
         }
-        if muted { return (levels + [0], false) }
+        if muted {
+            levelCount += samples.count
+            guard levelCount >= MacDictationAudioCapture.levelWindowSamples else { return ([], false) }
+            (levelSumSquares, levelCount) = (0, 0)
+            return ([0], false)
+        }
         let chunk = Array(samples.prefix(max(0, Self.maxSamples - deliveredSamples)))
         if !chunk.isEmpty { deliver(chunk, to: sink, levels: &levels) }
         hitLimit = deliveredSamples >= Self.maxSamples
@@ -1019,6 +1026,9 @@ final class MacDictationStreamConverter: @unchecked Sendable {
         self.target = target
         ratio = target.sampleRate / max(1, source.sampleRate)
     }
+
+    /// Forgets the audio still in the resampler, before a stream that doesn't continue the last one.
+    func reset() { converter?.reset() }
 
     func convert(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         guard let converter else { return input }
