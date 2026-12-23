@@ -419,6 +419,12 @@ struct SharedSpeechIPCServerTests {
             try sendRaw(pcm)
         }
 
+        /// Starts a session and expects the server to accept it.
+        func begin(_ id: String) throws {
+            try sendJSON(["type": "begin", "id": id, "sampleRate": 16_000, "captureHistory": true])
+            #expect(try readJSONLine()?["type"] as? String == "begin_ok")
+        }
+
         func readJSONLine(timeoutMs: Int32 = 3_000) throws -> [String: Any]? {
             let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1_000.0)
             while true {
@@ -445,20 +451,56 @@ struct SharedSpeechIPCServerTests {
         }
     }
 
-    private func makeShortTempDir() throws -> URL {
+    private static func makeShortTempDir() throws -> URL {
         // Keep path well under macOS 104-byte sun_path limit.
         let dir = URL(fileURLWithPath: "/tmp/aw-ipc-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
 
-    private var allowedPeer: SharedSpeechPeerIdentity {
+    private static var allowedPeer: SharedSpeechPeerIdentity {
         SharedSpeechPeerIdentity(
             uid: geteuid(),
             pid: getpid(),
             signingIdentifier: "local.t3tabs.desktop",
             teamIdentifier: SharedSpeechIPCProtocol.defaultTeamIdentifier
         )
+    }
+
+    /// A running server on its own socket. `stop()` also deletes its folder.
+    private final class TestServer {
+        let socketURL: URL
+        private let root: URL
+        private let server: SharedSpeechIPCServer
+
+        init(
+            _ backend: MockBackend = MockBackend(),
+            maxSessionSamples: Int? = nil,
+            authorization: Result<SharedSpeechPeerIdentity, SharedSpeechPeerAuthError> = .success(allowedPeer),
+            subdirectory: (URL) -> URL = { $0 }
+        ) throws {
+            root = try makeShortTempDir()
+            socketURL = subdirectory(root).appendingPathComponent("engine.sock")
+            var configuration = SharedSpeechIPCServer.Configuration(socketURL: socketURL)
+            if let maxSessionSamples { configuration.maxSessionSamples = maxSessionSamples }
+            server = SharedSpeechIPCServer(
+                configuration: configuration, authorizer: StubAuthorizer(result: authorization), backend: backend
+            )
+            try server.start()
+        }
+
+        func stop() {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        /// A connected client that has said hello.
+        func client() throws -> TestUnixClient {
+            let client = try TestUnixClient(socketURL: socketURL)
+            try client.sendJSON(["type": "hello", "v": 1])
+            #expect(try client.readJSONLine()?["type"] as? String == "hello_ok")
+            return client
+        }
     }
 
     // MARK: - Tests
@@ -479,19 +521,22 @@ struct SharedSpeechIPCServerTests {
 
     @Test("Socket enforces 0700 dir, 0600 socket, refuses symlinks, and enforces single-owner lock")
     func socketSecurityAndSingleOwner() throws {
-        let root = try makeShortTempDir()
+        let root = try Self.makeShortTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
+        func server(at socketURL: URL) -> SharedSpeechIPCServer {
+            SharedSpeechIPCServer(
+                configuration: .init(socketURL: socketURL),
+                authorizer: StubAuthorizer(result: .success(Self.allowedPeer)),
+                backend: MockBackend()
+            )
+        }
 
         // 1. Symlink directory refused.
         let realTarget = root.appendingPathComponent("real", isDirectory: true)
         try FileManager.default.createDirectory(at: realTarget, withIntermediateDirectories: true)
         let symDir = root.appendingPathComponent("symdir", isDirectory: true)
         try FileManager.default.createSymbolicLink(at: symDir, withDestinationURL: realTarget)
-        let symServer = SharedSpeechIPCServer(
-            configuration: .init(socketURL: symDir.appendingPathComponent("engine.sock")),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: MockBackend()
-        )
+        let symServer = server(at: symDir.appendingPathComponent("engine.sock"))
         #expect(throws: SharedSpeechIPCServerError.unsafeDirectory(symDir.path)) {
             try symServer.start()
         }
@@ -501,11 +546,7 @@ struct SharedSpeechIPCServerTests {
         try FileManager.default.createDirectory(at: regularDir, withIntermediateDirectories: true)
         let bogusFile = regularDir.appendingPathComponent("engine.sock")
         try Data("not a socket".utf8).write(to: bogusFile)
-        let bogusServer = SharedSpeechIPCServer(
-            configuration: .init(socketURL: bogusFile),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: MockBackend()
-        )
+        let bogusServer = server(at: bogusFile)
         #expect(throws: SharedSpeechIPCServerError.unsafeExistingPath(bogusFile.path)) {
             try bogusServer.start()
         }
@@ -513,11 +554,7 @@ struct SharedSpeechIPCServerTests {
         // 3. Clean start creates 0700 dir and 0600 socket; second server gets alreadyOwnedByAnotherProcess.
         let liveDir = root.appendingPathComponent("live", isDirectory: true)
         let socketURL = liveDir.appendingPathComponent("engine.sock")
-        let server1 = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: MockBackend()
-        )
+        let server1 = server(at: socketURL)
         try server1.start()
         defer { server1.stop() }
 
@@ -529,11 +566,7 @@ struct SharedSpeechIPCServerTests {
         #expect((sockSt.st_mode & S_IFMT) == S_IFSOCK)
         #expect((sockSt.st_mode & 0o777) == 0o600)
 
-        let server2 = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: MockBackend()
-        )
+        let server2 = server(at: socketURL)
         #expect(throws: SharedSpeechIPCServerError.alreadyOwnedByAnotherProcess) {
             try server2.start()
         }
@@ -561,11 +594,7 @@ struct SharedSpeechIPCServerTests {
         Darwin.close(staleFD)
         #expect(FileManager.default.fileExists(atPath: socketURL.path))
 
-        let server3 = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: MockBackend()
-        )
+        let server3 = server(at: socketURL)
         try server3.start()
         defer { server3.stop() }
         let probe = try TestUnixClient(socketURL: socketURL)
@@ -575,19 +604,11 @@ struct SharedSpeechIPCServerTests {
 
     @Test("Unauthorized peer receives fatal unauthorized error and never touches backend")
     func unauthorizedPeerRejected() throws {
-        let root = try makeShortTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let socketURL = root.appendingPathComponent("engine.sock")
         let backend = MockBackend()
-        let server = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .failure(.bundleIdentifierNotAllowed("com.evil.app"))),
-            backend: backend
-        )
-        try server.start()
-        defer { server.stop() }
+        let host = try TestServer(backend, authorization: .failure(.bundleIdentifierNotAllowed("com.evil.app")))
+        defer { host.stop() }
 
-        let client = try TestUnixClient(socketURL: socketURL)
+        let client = try TestUnixClient(socketURL: host.socketURL)
         let msg = try client.readJSONLine()
         #expect(msg?["type"] as? String == "error")
         #expect(msg?["code"] as? String == "unauthorized")
@@ -597,19 +618,11 @@ struct SharedSpeechIPCServerTests {
 
     @Test("Full loopback E2E: hello, begin, binary audio, partial, finish, final applied & history")
     func fullLoopbackSessionE2E() async throws {
-        let root = try makeShortTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let socketURL = root.appendingPathComponent("engine.sock")
         let backend = MockBackend(cleanupOutcome: .applied)
-        let server = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: backend
-        )
-        try server.start()
-        defer { server.stop() }
+        let host = try TestServer(backend)
+        defer { host.stop() }
 
-        let client = try TestUnixClient(socketURL: socketURL)
+        let client = try TestUnixClient(socketURL: host.socketURL)
         try client.sendJSON(["type": "hello", "v": 1, "client": "t3-tabs"])
         let helloOK = try client.readJSONLine()
         #expect(helloOK?["type"] as? String == "hello_ok")
@@ -664,25 +677,17 @@ struct SharedSpeechIPCServerTests {
 
     @Test("Unsupported version and begin-before-hello return fatal protocol errors")
     func unsupportedVersionAndHandshakeEnforcement() throws {
-        let root = try makeShortTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let socketURL = root.appendingPathComponent("engine.sock")
-        let server = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: MockBackend()
-        )
-        try server.start()
-        defer { server.stop() }
+        let host = try TestServer()
+        defer { host.stop() }
 
-        let client1 = try TestUnixClient(socketURL: socketURL)
+        let client1 = try TestUnixClient(socketURL: host.socketURL)
         try client1.sendJSON(["type": "hello", "v": 2])
         let err1 = try client1.readJSONLine()
         #expect(err1?["type"] as? String == "error")
         #expect(err1?["code"] as? String == "unsupported_version")
         #expect(err1?["fatal"] as? Bool == true)
 
-        let client2 = try TestUnixClient(socketURL: socketURL)
+        let client2 = try TestUnixClient(socketURL: host.socketURL)
         try client2.sendJSON(["type": "begin", "id": "too-early"])
         let err2 = try client2.readJSONLine()
         #expect(err2?["type"] as? String == "error")
@@ -692,24 +697,13 @@ struct SharedSpeechIPCServerTests {
 
     @Test("Busy lock rejects IPC when hotkey or another IPC client holds the session")
     func busyConcurrencyLock() throws {
-        let root = try makeShortTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let socketURL = root.appendingPathComponent("engine.sock")
-        let lock = SharedSpeechSessionLock()
-        let backend = MockBackend(sessionLock: lock, partialText: nil)
-        let server = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: backend
-        )
-        try server.start()
-        defer { server.stop() }
+        let backend = MockBackend(partialText: nil)
+        let host = try TestServer(backend)
+        defer { host.stop() }
 
         // Hold lock as global hotkey.
-        let hotkeyToken = try #require(lock.acquireOrReplaceHotkey())
-        let clientA = try TestUnixClient(socketURL: socketURL)
-        try clientA.sendJSON(["type": "hello", "v": 1])
-        #expect(try clientA.readJSONLine()?["type"] as? String == "hello_ok")
+        let hotkeyToken = try #require(backend.sessionLock.acquireOrReplaceHotkey())
+        let clientA = try host.client()
 
         try clientA.sendJSON(["type": "begin", "id": "while-hotkey"])
         let busy1 = try clientA.readJSONLine()
@@ -718,73 +712,53 @@ struct SharedSpeechIPCServerTests {
         #expect(busy1?["fatal"] as? Bool == false)
 
         // Release hotkey -> clientA can begin cleanly on the same connection.
-        #expect(lock.release(hotkeyToken))
-        try clientA.sendJSON(["type": "begin", "id": "ipc-1"])
-        #expect(try clientA.readJSONLine()?["type"] as? String == "begin_ok")
+        #expect(backend.sessionLock.release(hotkeyToken))
+        try clientA.begin("ipc-1")
 
         // Second IPC client gets busy while clientA is active.
-        let clientB = try TestUnixClient(socketURL: socketURL)
-        try clientB.sendJSON(["type": "hello", "v": 1])
-        #expect(try clientB.readJSONLine()?["type"] as? String == "hello_ok")
+        let clientB = try host.client()
         try clientB.sendJSON(["type": "begin", "id": "ipc-2"])
         let busy2 = try clientB.readJSONLine()
         #expect(busy2?["type"] as? String == "error")
         #expect(busy2?["code"] as? String == "busy")
 
         // Hotkey also cannot preempt clientA.
-        #expect(lock.acquireOrReplaceHotkey() == nil)
+        #expect(backend.sessionLock.acquireOrReplaceHotkey() == nil)
     }
 
     @Test("Explicit cancel and socket EOF (mid-stream and mid-finish) release lock and write zero history")
     func cancelAndEOFZeroHistory() async throws {
-        let root = try makeShortTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let socketURL = root.appendingPathComponent("engine.sock")
-        let lock = SharedSpeechSessionLock()
         let (enteredStream, enteredContinuation) = AsyncStream<Void>.makeStream()
         let backend = MockBackend(
-            sessionLock: lock,
             finishStarted: { enteredContinuation.yield(()) },
             blockFinishUntilCancelled: true,
             partialText: nil
         )
-        let server = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: backend
-        )
-        try server.start()
-        defer { server.stop() }
+        let host = try TestServer(backend)
+        defer { host.stop() }
 
         // 1. Explicit cancel mid-stream.
-        let client1 = try TestUnixClient(socketURL: socketURL)
-        try client1.sendJSON(["type": "hello", "v": 1])
-        _ = try client1.readJSONLine()
-        try client1.sendJSON(["type": "begin", "id": "cancel-me", "captureHistory": true])
-        #expect(try client1.readJSONLine()?["type"] as? String == "begin_ok")
+        let client1 = try host.client()
+        try client1.begin("cancel-me")
         try client1.sendAudio(id: "cancel-me", samples: [0.1, 0.2, 0.3, 0.4])
         try client1.sendJSON(["type": "cancel", "id": "cancel-me"])
         let ack = try client1.readJSONLine()
         #expect(ack?["type"] as? String == "cancelled")
         #expect(ack?["id"] as? String == "cancel-me")
-        #expect(lock.currentOwner == nil)
+        #expect(backend.sessionLock.currentOwner == nil)
 
         // 2. Abrupt EOF mid-stream (before finish).
-        let client2 = try TestUnixClient(socketURL: socketURL)
-        try client2.sendJSON(["type": "hello", "v": 1])
-        _ = try client2.readJSONLine()
-        try client2.sendJSON(["type": "begin", "id": "eof-mid-stream", "captureHistory": true])
-        #expect(try client2.readJSONLine()?["type"] as? String == "begin_ok")
+        let client2 = try host.client()
+        try client2.begin("eof-mid-stream")
         try client2.sendAudio(id: "eof-mid-stream", samples: [0.1, 0.2, 0.3, 0.4])
         client2.close()
-        for _ in 0..<200 where lock.currentOwner != nil {
+        for _ in 0..<200 where backend.sessionLock.currentOwner != nil {
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(lock.currentOwner == nil)
+        #expect(backend.sessionLock.currentOwner == nil)
 
         // 3. Immediate follow-up begin on client1, then abrupt EOF deterministically while inside finish().
-        try client1.sendJSON(["type": "begin", "id": "eof-mid-finish", "captureHistory": true])
-        #expect(try client1.readJSONLine()?["type"] as? String == "begin_ok")
+        try client1.begin("eof-mid-finish")
         try client1.sendAudio(id: "eof-mid-finish", samples: [0.2, 0.3, 0.4, 0.5])
         try client1.sendJSON(["type": "finish", "id": "eof-mid-finish"])
 
@@ -792,11 +766,11 @@ struct SharedSpeechIPCServerTests {
         _ = await enteredIterator.next()
         client1.close()
 
-        for _ in 0..<200 where lock.currentOwner != nil || !backend.cancelledIDs.contains("eof-mid-finish") {
+        for _ in 0..<200 where backend.sessionLock.currentOwner != nil || !backend.cancelledIDs.contains("eof-mid-finish") {
             try await Task.sleep(for: .milliseconds(10))
         }
 
-        #expect(lock.currentOwner == nil)
+        #expect(backend.sessionLock.currentOwner == nil)
         #expect(backend.histories.isEmpty)
         #expect(backend.cancelledIDs.contains("cancel-me"))
         #expect(backend.cancelledIDs.contains("eof-mid-stream"))
@@ -805,52 +779,29 @@ struct SharedSpeechIPCServerTests {
 
     @Test("Audio limit exceeded aborts session with zero history")
     func limitExceededZeroHistory() async throws {
-        let root = try makeShortTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let socketURL = root.appendingPathComponent("engine.sock")
-        let lock = SharedSpeechSessionLock()
-        let backend = MockBackend(sessionLock: lock, partialText: nil)
-        let server = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL, maxSessionSamples: 8),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: backend
-        )
-        try server.start()
-        defer { server.stop() }
+        let backend = MockBackend(partialText: nil)
+        let host = try TestServer(backend, maxSessionSamples: 8)
+        defer { host.stop() }
 
-        let client = try TestUnixClient(socketURL: socketURL)
-        try client.sendJSON(["type": "hello", "v": 1])
-        _ = try client.readJSONLine()
-        try client.sendJSON(["type": "begin", "id": "too-long", "captureHistory": true])
-        #expect(try client.readJSONLine()?["type"] as? String == "begin_ok")
+        let client = try host.client()
+        try client.begin("too-long")
         try client.sendAudio(id: "too-long", samples: [Float](repeating: 0.1, count: 12))
         let err = try client.readJSONLine()
         #expect(err?["type"] as? String == "error")
         #expect(err?["code"] as? String == "limit_exceeded")
         #expect(err?["id"] as? String == "too-long")
-        #expect(lock.currentOwner == nil)
+        #expect(backend.sessionLock.currentOwner == nil)
         #expect(backend.histories.isEmpty)
         #expect(backend.cancelledIDs.contains("too-long"))
     }
 
     @Test("Rapid packed begin+cancel never leaks active session or lock")
     func rapidPackedBeginAndCancel() throws {
-        let root = try makeShortTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let socketURL = root.appendingPathComponent("engine.sock")
-        let lock = SharedSpeechSessionLock()
-        let backend = MockBackend(sessionLock: lock, partialText: nil)
-        let server = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: backend
-        )
-        try server.start()
-        defer { server.stop() }
+        let backend = MockBackend(partialText: nil)
+        let host = try TestServer(backend)
+        defer { host.stop() }
 
-        let client = try TestUnixClient(socketURL: socketURL)
-        try client.sendJSON(["type": "hello", "v": 1])
-        #expect(try client.readJSONLine()?["type"] as? String == "hello_ok")
+        let client = try host.client()
 
         // Send begin + cancel in a SINGLE write() call so readQueue parses both before the worker
         // consumes `begin`.
@@ -869,30 +820,21 @@ struct SharedSpeechIPCServerTests {
         let reply = try client.readJSONLine()
         #expect(reply?["type"] as? String == "cancelled")
         #expect(reply?["id"] as? String == "fast-cancel")
-        #expect(lock.currentOwner == nil)
+        #expect(backend.sessionLock.currentOwner == nil)
         #expect(backend.beginCount == 0)
 
         // Immediately begin another session (even reusing the same ID) — must NOT hit busy.
-        try client.sendJSON(["type": "begin", "id": "fast-cancel", "sampleRate": 16_000])
-        #expect(try client.readJSONLine()?["type"] as? String == "begin_ok")
+        try client.begin("fast-cancel")
         try client.sendJSON(["type": "cancel", "id": "fast-cancel"])
         #expect(try client.readJSONLine()?["type"] as? String == "cancelled")
-        #expect(lock.currentOwner == nil)
+        #expect(backend.sessionLock.currentOwner == nil)
         #expect(backend.histories.isEmpty)
     }
 
     @Test("Disconnected clients close server file descriptors without leaking")
     func disconnectedClientsDoNotLeakFDs() async throws {
-        let root = try makeShortTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let socketURL = root.appendingPathComponent("engine.sock")
-        let server = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: MockBackend(partialText: nil)
-        )
-        try server.start()
-        defer { server.stop() }
+        let host = try TestServer(MockBackend(partialText: nil))
+        defer { host.stop() }
 
         func openFDCount() -> Int {
             (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? 0
@@ -900,18 +842,14 @@ struct SharedSpeechIPCServerTests {
 
         // Warm up once so Dispatch queues / Swift concurrency pools settle.
         for _ in 0..<2 {
-            let warm = try TestUnixClient(socketURL: socketURL)
-            try warm.sendJSON(["type": "hello", "v": 1])
-            _ = try warm.readJSONLine()
+            let warm = try host.client()
             warm.close()
         }
         try await Task.sleep(for: .milliseconds(100))
         let baseline = openFDCount()
 
         for _ in 0..<30 {
-            let client = try TestUnixClient(socketURL: socketURL)
-            try client.sendJSON(["type": "hello", "v": 1])
-            #expect(try client.readJSONLine()?["type"] as? String == "hello_ok")
+            let client = try host.client()
             client.close()
         }
 
@@ -926,9 +864,6 @@ struct SharedSpeechIPCServerTests {
 
     @Test("Partials emitted concurrently after finish or cancel never reach the wire")
     func noPartialsAfterFinalOrCancel() async throws {
-        let root = try makeShortTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let socketURL = root.appendingPathComponent("engine.sock")
         let capturedPartial = Mutex<(@Sendable (String) -> Void)?>(nil)
         let backend = MockBackend(
             onEmitPartialClosure: { callback in
@@ -936,19 +871,11 @@ struct SharedSpeechIPCServerTests {
             },
             partialText: nil
         )
-        let server = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: backend
-        )
-        try server.start()
-        defer { server.stop() }
+        let host = try TestServer(backend)
+        defer { host.stop() }
 
-        let client = try TestUnixClient(socketURL: socketURL)
-        try client.sendJSON(["type": "hello", "v": 1])
-        _ = try client.readJSONLine()
-        try client.sendJSON(["type": "begin", "id": "p-1"])
-        #expect(try client.readJSONLine()?["type"] as? String == "begin_ok")
+        let client = try host.client()
+        try client.begin("p-1")
         try client.sendJSON(["type": "finish", "id": "p-1"])
         #expect(try client.readJSONLine()?["type"] as? String == "final")
 
@@ -971,30 +898,18 @@ struct SharedSpeechIPCServerTests {
 
     @Test("Oversized audio pipelined while begin is stalled stays bounded and returns limit_exceeded")
     func boundedAudioBufferingWhenStalled() async throws {
-        let root = try makeShortTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let socketURL = root.appendingPathComponent("engine.sock")
-        let lock = SharedSpeechSessionLock()
         let (releaseStream, releaseCont) = AsyncStream<Void>.makeStream()
         let backend = MockBackend(
-            sessionLock: lock,
             beginDelayGate: {
                 var it = releaseStream.makeAsyncIterator()
                 _ = await it.next()
             },
             partialText: nil
         )
-        let server = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL, maxSessionSamples: 16),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: backend
-        )
-        try server.start()
-        defer { server.stop() }
+        let host = try TestServer(backend, maxSessionSamples: 16)
+        defer { host.stop() }
 
-        let client = try TestUnixClient(socketURL: socketURL)
-        try client.sendJSON(["type": "hello", "v": 1])
-        _ = try client.readJSONLine()
+        let client = try host.client()
         try client.sendJSON(["type": "begin", "id": "bounded", "captureHistory": true])
 
         // Pipeline 8 chunks of 8 samples (64 total > max 16) while beginSession is blocked.
@@ -1011,43 +926,26 @@ struct SharedSpeechIPCServerTests {
         #expect(err?["id"] as? String == "bounded")
         #expect(backend.samples(for: "bounded").count <= 16)
         #expect(backend.histories.isEmpty)
-        #expect(lock.currentOwner == nil)
+        #expect(backend.sessionLock.currentOwner == nil)
     }
 
     @Test("Valid socket path near macOS 104-byte sun_path limit binds cleanly with short temp name")
     func nearLimitSocketPathStartsCleanly() throws {
-        let root = try makeShortTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-        // Pad directory so `<dir>/engine.sock` is 98 UTF-8 bytes (< 104, would fail with 21-byte temp name).
-        let baseLen = root.path.utf8.count + 1 + "engine.sock".utf8.count
-        let padLen = max(1, 98 - baseLen - 1)
-        let nestedDir = root.appendingPathComponent(String(repeating: "a", count: padLen), isDirectory: true)
-        let socketURL = nestedDir.appendingPathComponent("engine.sock")
-        #expect(socketURL.path.utf8.count == 98)
-
-        let server = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: MockBackend(partialText: nil)
-        )
-        try server.start()
-        defer { server.stop() }
-
-        let client = try TestUnixClient(socketURL: socketURL)
-        try client.sendJSON(["type": "hello", "v": 1])
-        #expect(try client.readJSONLine()?["type"] as? String == "hello_ok")
+        // Pad the directory so `<dir>/engine.sock` is 98 UTF-8 bytes (< 104, would fail with 21-byte temp name).
+        let host = try TestServer(MockBackend(partialText: nil)) { root in
+            let baseLen = root.path.utf8.count + 1 + "engine.sock".utf8.count
+            return root.appendingPathComponent(String(repeating: "a", count: max(1, 98 - baseLen - 1)), isDirectory: true)
+        }
+        defer { host.stop() }
+        #expect(host.socketURL.path.utf8.count == 98)
+        _ = try host.client()
     }
 
     @Test("Disconnect right before final write suppresses commitDeliveredResult (zero history)")
     func disconnectBeforeFinalWriteSkipsCommit() async throws {
-        let root = try makeShortTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let socketURL = root.appendingPathComponent("engine.sock")
-        let lock = SharedSpeechSessionLock()
         let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
         let (releaseStream, releaseCont) = AsyncStream<Void>.makeStream()
         let backend = MockBackend(
-            sessionLock: lock,
             finishStarted: { enteredCont.yield(()) },
             finishReleaseGate: {
                 var it = releaseStream.makeAsyncIterator()
@@ -1055,19 +953,11 @@ struct SharedSpeechIPCServerTests {
             },
             partialText: nil
         )
-        let server = SharedSpeechIPCServer(
-            configuration: .init(socketURL: socketURL),
-            authorizer: StubAuthorizer(result: .success(allowedPeer)),
-            backend: backend
-        )
-        try server.start()
-        defer { server.stop() }
+        let host = try TestServer(backend)
+        defer { host.stop() }
 
-        let client = try TestUnixClient(socketURL: socketURL)
-        try client.sendJSON(["type": "hello", "v": 1])
-        _ = try client.readJSONLine()
-        try client.sendJSON(["type": "begin", "id": "drop-before-final", "captureHistory": true])
-        #expect(try client.readJSONLine()?["type"] as? String == "begin_ok")
+        let client = try host.client()
+        try client.begin("drop-before-final")
         try client.sendAudio(id: "drop-before-final", samples: [0.1, 0.2, 0.3, 0.4])
         try client.sendJSON(["type": "finish", "id": "drop-before-final"])
 
@@ -1079,10 +969,10 @@ struct SharedSpeechIPCServerTests {
         try await Task.sleep(for: .milliseconds(50))
         releaseCont.yield(())
 
-        for _ in 0..<100 where lock.currentOwner != nil || !backend.cancelledIDs.contains("drop-before-final") {
+        for _ in 0..<100 where backend.sessionLock.currentOwner != nil || !backend.cancelledIDs.contains("drop-before-final") {
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(lock.currentOwner == nil)
+        #expect(backend.sessionLock.currentOwner == nil)
         #expect(backend.histories.isEmpty)
         #expect(backend.cancelledIDs.contains("drop-before-final"))
     }
