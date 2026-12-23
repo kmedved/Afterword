@@ -859,8 +859,8 @@ final class TranscriptionCoordinator: ObservableObject {
         #endif
     }
 
-    /// The model automatic work would use for `engineID` now; a hub upgrades transcripts from weaker models.
-    private func preferredModel(forEngineID engineID: String) -> String? {
+    /// The model `engineID` runs now (nil for Apple Speech); a hub upgrades transcripts from weaker models.
+    func preferredModel(forEngineID engineID: String) -> String? {
         switch engineID {
         case WhisperModelCatalog.engineID: return whisperVariantInUse
         case ParakeetModelCatalog.engineID: return parakeetVariantInUse
@@ -1004,7 +1004,8 @@ final class TranscriptionCoordinator: ObservableObject {
         denoiseOverride: Bool? = nil,
         diarizeOverride: Bool? = nil
     ) async {
-        await refreshEngines()
+        // Saved before anything waits on a model store (busy with a job, perhaps), so quitting can't lose the
+        // request. The queue looks the installed engines up again before it starts it.
         let key = TranscriptionJobKey(recordingId: recordingID, engineId: engineID)
         // Snapshot the enhancement choices now; a fresh request always replaces an earlier one's.
         manualOverrides[key] = ManualOverride(

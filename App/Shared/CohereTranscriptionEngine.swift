@@ -84,7 +84,7 @@ actor CohereModelStore: LocalModelStore {
         try? self.modelsRootURL.createBackupExcludedDirectory()
     }
 
-    static let catalog: any SpeechModelCatalog.Type = CohereModelCatalog.self
+    static var catalog: any SpeechModelCatalog.Type { CohereModelCatalog.self }
     static let supportsWordSpeakers = true
     static func engineName(for variant: String) -> String { "Cohere (\(CohereModelCatalog.shortName(for: variant)))" }
 

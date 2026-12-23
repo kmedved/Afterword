@@ -450,12 +450,7 @@ private struct MacTranscriptionSettings: View {
 
     /// The model new transcriptions use now (Automatic resolved against installed models).
     private var inUseRef: ASRModelRef {
-        switch store.resolvedDefaultEngineID {
-        case CohereModelCatalog.engineID: return .cohere(settings.effectiveCohereModelVariant)
-        case ParakeetModelCatalog.engineID: return .parakeet(settings.effectiveParakeetModelVariant)
-        case WhisperModelCatalog.engineID: return .whisper(settings.effectiveWhisperModelVariant)
-        default: return .appleSpeech
-        }
+        store.modelInUse(store.resolvedDefaultEngineID)
     }
 
     /// The model push-to-talk uses now, for the push-to-talk chart.

@@ -85,7 +85,7 @@ actor ParakeetModelStore: LocalModelStore {
         try? modelsRootURL.createBackupExcludedDirectory()
     }
 
-    static let catalog: any SpeechModelCatalog.Type = ParakeetModelCatalog.self
+    static var catalog: any SpeechModelCatalog.Type { ParakeetModelCatalog.self }
     static let supportsWordSpeakers = true
     static func engineName(for variant: String) -> String { "Parakeet (Built-in)" }
 

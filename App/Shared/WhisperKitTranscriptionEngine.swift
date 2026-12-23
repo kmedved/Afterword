@@ -26,7 +26,7 @@ actor WhisperKitModelStore: LocalModelStore {
         try? modelsRootURL.createBackupExcludedDirectory()
     }
 
-    static let catalog: any SpeechModelCatalog.Type = WhisperModelCatalog.self
+    static var catalog: any SpeechModelCatalog.Type { WhisperModelCatalog.self }
     static let supportsWordSpeakers = false
     static func engineName(for variant: String) -> String { "Whisper (Built-in)" }
 
