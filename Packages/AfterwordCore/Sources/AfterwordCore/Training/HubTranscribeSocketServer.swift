@@ -35,24 +35,6 @@ public final class HubTranscribeSocketServer: Sendable {
         var locale: String?
     }
 
-    private struct OKWire: Encodable {
-        let ok = true
-        let text: String
-        let engine: String
-        let asrMs: Int
-        let audioMs: Int
-    }
-
-    private struct WarmOKWire: Encodable {
-        let ok = true
-    }
-
-    private struct ErrorWire: Encodable {
-        let ok = false
-        let code: String
-        let error: String
-    }
-
     private let socketURL: URL
     private let onWarm: WarmHandler
     private let onTranscribe: TranscribeHandler
@@ -107,111 +89,69 @@ public final class HubTranscribeSocketServer: Sendable {
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
+        await Self.reply(answer(fd), to: fd)
+    }
+
+    /// Reads the one request on `fd` and carries it out.
+    private func answer(_ fd: Int32) async -> [String: Any] {
+        func failure(_ code: String, _ message: String) -> [String: Any] { ["ok": false, "code": code, "error": message] }
         var peerEUID: uid_t = 0
         var peerEGID: gid_t = 0
-        guard getpeereid(fd, &peerEUID, &peerEGID) == 0, peerEUID == geteuid() else {
-            Self.writeJSON(ErrorWire(code: "unauthorized", error: "peer UID mismatch"), to: fd)
-            return
-        }
+        guard getpeereid(fd, &peerEUID, &peerEGID) == 0, peerEUID == geteuid() else { return failure("unauthorized", "peer UID mismatch") }
 
-        guard let (headerData, leftover) = Self.readHeaderLine(from: fd, maxBytes: Self.maxHeaderBytes) else {
-            Self.writeJSON(ErrorWire(code: "invalid", error: "invalid request header"), to: fd)
-            return
+        // The header line, and whatever of the body came with it.
+        var received = Data(), chunk = [UInt8](repeating: 0, count: 65_536)
+        while received.firstIndex(of: 0x0A) == nil {
+            guard received.count <= Self.maxHeaderBytes, Self.read(from: fd, into: &received, by: &chunk) else {
+                return failure("invalid", "invalid request header")
+            }
         }
-        guard let header = try? JSONDecoder().decode(RequestHeader.self, from: headerData), header.v == 1 else {
-            Self.writeJSON(ErrorWire(code: "invalid", error: "unsupported request"), to: fd)
-            return
+        let newline = received.firstIndex(of: 0x0A)!
+        guard let header = try? JSONDecoder().decode(RequestHeader.self, from: received[..<newline]), header.v == 1 else {
+            return failure("invalid", "unsupported request")
         }
         if header.op == "warm" {
             await onWarm()
-            Self.writeJSON(WarmOKWire(), to: fd)
-            return
+            return ["ok": true]
         }
 
-        guard header.sampleRate == HubTranscriptionClient.sampleRate,
-              let byteCount = header.bytes,
-              byteCount > 0,
-              byteCount % 2 == 0,
-              byteCount <= Self.maxPCMBytes else {
-            Self.writeJSON(ErrorWire(code: "invalid", error: "invalid sampleRate or PCM length"), to: fd)
-            return
+        guard header.sampleRate == HubTranscriptionClient.sampleRate, let byteCount = header.bytes,
+              byteCount > 0, byteCount % 2 == 0, byteCount <= Self.maxPCMBytes else {
+            return failure("invalid", "invalid sampleRate or PCM length")
         }
-        guard let pcm = Self.readExact(byteCount, initial: leftover, from: fd) else {
-            Self.writeJSON(ErrorWire(code: "invalid", error: "truncated PCM body"), to: fd)
-            return
-        }
+        var pcm = Data(received[(newline + 1)...])
+        pcm.reserveCapacity(byteCount)
+        while pcm.count < byteCount, Self.read(from: fd, into: &pcm, by: &chunk) {}
+        guard pcm.count == byteCount else { return failure("invalid", "truncated PCM body") }
 
-        let samples = Self.decodeInt16LEToFloat(pcm)
-        let locale: Locale? = header.locale.flatMap { raw in
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : Locale(identifier: trimmed)
-        }
-        let response = await onTranscribe(samples, locale)
-        switch response {
+        let locale = header.locale?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch await onTranscribe(Self.decodeInt16LEToFloat(pcm), locale.isEmpty ? nil : Locale(identifier: locale)) {
         case .ok(let text, let engine, let asrMs, let audioMs):
-            Self.writeJSON(OKWire(text: text, engine: engine, asrMs: asrMs, audioMs: audioMs), to: fd)
+            return ["ok": true, "text": text, "engine": engine, "asrMs": asrMs, "audioMs": audioMs]
         case .error(let code, let message):
-            Self.writeJSON(ErrorWire(code: code, error: message), to: fd)
+            return failure(code, message)
         }
     }
 
-    private static func readHeaderLine(from fd: Int32, maxBytes: Int) -> (Data, Data)? {
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 4_096)
-        while buffer.count <= maxBytes {
-            if let newline = buffer.firstIndex(of: 0x0A) {
-                let header = Data(buffer[..<newline])
-                let rest = Data(buffer[buffer.index(after: newline)...])
-                return (header, rest)
-            }
-            let n = Darwin.read(fd, &chunk, chunk.count)
-            if n < 0 {
-                if errno == EINTR { continue }
-                return nil
-            }
-            if n == 0 { return nil }
-            buffer.append(contentsOf: chunk[..<n])
+    /// Appends what is waiting on `fd`, at most a `chunk` (it blocks for some, up to the socket's timeout). False at the
+    /// end or on an error.
+    private static func read(from fd: Int32, into data: inout Data, by chunk: inout [UInt8]) -> Bool {
+        while true {
+            let count = Darwin.read(fd, &chunk, chunk.count)
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else { return false }
+            data.append(contentsOf: chunk[..<count])
+            return true
         }
-        return nil
-    }
-
-    private static func readExact(_ count: Int, initial: Data, from fd: Int32) -> Data? {
-        if initial.count > count { return nil }
-        var data = Data()
-        data.reserveCapacity(count)
-        data.append(initial)
-        var chunk = [UInt8](repeating: 0, count: 65_536)
-        while data.count < count {
-            let want = min(chunk.count, count - data.count)
-            let n = Darwin.read(fd, &chunk, want)
-            if n < 0 {
-                if errno == EINTR { continue }
-                return nil
-            }
-            if n == 0 { return nil }
-            data.append(contentsOf: chunk[..<n])
-        }
-        return data
     }
 
     private static func decodeInt16LEToFloat(_ data: Data) -> [Float] {
-        let count = data.count / 2
-        var samples = [Float](repeating: 0, count: count)
-        data.withUnsafeBytes { raw in
-            let src = raw.bindMemory(to: Int16.self)
-            let scale: Float = 1.0 / 32768.0
-            for i in 0..<count {
-                samples[i] = Float(Int16(littleEndian: src[i])) * scale
-            }
-        }
-        return samples
+        data.withUnsafeBytes { raw in raw.bindMemory(to: Int16.self).map { Float(Int16(littleEndian: $0)) / 32_768 } }
     }
 
-    private static func writeJSON<T: Encodable>(_ value: T, to fd: Int32) {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard let line = try? encoder.encode(value) + [0x0A] else { return }
-        _ = PrivateUnixSocket.write(line, to: fd, timeoutMs: 5_000)
+    private static func reply(_ answer: [String: Any], to fd: Int32) {
+        guard let line = try? JSONSerialization.data(withJSONObject: answer, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
+        _ = PrivateUnixSocket.write(line + [0x0A], to: fd, timeoutMs: 5_000)
     }
 }
 #endif

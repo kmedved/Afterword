@@ -60,7 +60,7 @@ enum TrainingCaptureLaunch {
 /// keyboard says where the text went.
 @MainActor
 enum PhoneTrainingCapture {
-    static let store: TrainingStore? = KeyboardKitStorage.containerURL.map {
+    nonisolated static let store: TrainingStore? = KeyboardKitStorage.containerURL.map {
         TrainingStore(root: $0.appendingPathComponent(TrainingCaptureBuild.appGroupRelativePath, isDirectory: true))
     }
     private static let queue = DispatchQueue(label: "afterword.training.upload", qos: .utility)
@@ -111,9 +111,7 @@ enum PhoneTrainingCapture {
     /// now (`status.json`), then files T3 Tabs' waiting clips into the store (source `ios-t3`), so
     /// the upload that follows carries them. Runs on `queue`.
     nonisolated private static func importInbox(log: AppLog) {
-        guard let store = KeyboardKitStorage.containerURL.map({
-            TrainingStore(root: $0.appendingPathComponent(TrainingCaptureBuild.appGroupRelativePath, isDirectory: true))
-        }), let container = SharedSpeechModels.sharedSpeechContainer else { return }
+        guard let store, let container = SharedSpeechModels.sharedSpeechContainer else { return }
         let inbox = SharedSpeechTrainingInbox.directory(in: container)
         SharedSpeechTrainingInbox.publishStatus(of: store, to: inbox)
         let result = SharedSpeechTrainingInbox.importClips(from: inbox, into: store)

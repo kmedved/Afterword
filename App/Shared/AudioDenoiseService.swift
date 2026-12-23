@@ -60,11 +60,6 @@ enum DenoiseQuality: String, CaseIterable, Identifiable, Sendable {
 struct DenoiseResult: Sendable {
     let audioURL: URL
     let tempDirectoryURL: URL
-    let quality: DenoiseQuality
-    let durationSeconds: Double
-    let processingSeconds: Double
-    let inputRMSdB: Double
-    let outputRMSdB: Double
     let usedFallbackOriginalPCM: Bool
 }
 
@@ -134,16 +129,6 @@ actor AudioDenoiseService {
         for entry in entries where entry.lastPathComponent.hasPrefix(temporaryDirectoryPrefix) {
             try? fm.removeItem(at: entry)
         }
-    }
-
-    private static func availableTemporaryCapacity() -> Int64? {
-        let values = try? FileManager.default.temporaryDirectory.resourceValues(
-            forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
-        )
-        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
-            return important
-        }
-        return values?.volumeAvailableCapacity.map(Int64.init)
     }
 
     /// 85% neural denoiser + 15% phase-aligned original audio cuts noise power by ~16.5 dB while
@@ -270,7 +255,7 @@ actor AudioDenoiseService {
 
             // 16-bit mono 16 kHz WAV = 32 KB/s (budget 2× for optional peak-safe normalization pass).
             let estimatedOutputBytes = Int64(reader.duration * Self.targetSampleRate * 2) + 1_048_576
-            if let available = Self.availableTemporaryCapacity(), available < (estimatedOutputBytes * 2) + 50 * 1_048_576 {
+            if let available = PinnedModelInstaller.freeBytes(at: fm.temporaryDirectory), available < (estimatedOutputBytes * 2) + 50 * 1_048_576 {
                 throw DenoiseError.insufficientDiskSpace(neededBytes: estimatedOutputBytes * 2)
             }
 
@@ -333,21 +318,11 @@ actor AudioDenoiseService {
             // overload, or quiet distant speech the neural mask suppressed along with noise), preserve the
             // original audio. Applies down to quiet speech (~-50 dBFS), not just loud input.
             if inputRMS > 1e-4 && (wetRMS < 1e-6 || (inputRMS > 0.003 && wetRMS < inputRMS * 0.02)) {
-                let outputRMSdB = Self.rmsToDecibels(wetRMS)
-                log.warning("LocalVQE output fell below safety floor (in=\(String(format: "%.1f", inputRMSdB)) dBFS, wet=\(String(format: "%.1f", outputRMSdB)) dBFS); keeping original audio for transcription")
+                log.warning("LocalVQE output fell below safety floor (in=\(String(format: "%.1f", inputRMSdB)) dBFS, wet=\(String(format: "%.1f", Self.rmsToDecibels(wetRMS))) dBFS); keeping original audio for transcription")
                 try? fm.removeItem(at: outputURL)
                 // Transcribe the archived original directly (read-only); no extra full-size copy that could
                 // exhaust the temporary-space budget checked above. The caller only deletes `tempDir`.
-                return DenoiseResult(
-                    audioURL: sourceURL,
-                    tempDirectoryURL: tempDir,
-                    quality: quality,
-                    durationSeconds: durationSeconds,
-                    processingSeconds: Date().timeIntervalSince(startWall),
-                    inputRMSdB: inputRMSdB,
-                    outputRMSdB: outputRMSdB,
-                    usedFallbackOriginalPCM: true
-                )
+                return DenoiseResult(audioURL: sourceURL, tempDirectoryURL: tempDir, usedFallbackOriginalPCM: true)
             }
 
             let gain = levels.normalizingGain
@@ -367,16 +342,7 @@ actor AudioDenoiseService {
                 "Denoised \(String(format: "%.1f", durationSeconds))s audio with LocalVQE \(quality.rawValue) in \(String(format: "%.2f", elapsed))s (RTF \(String(format: "%.3f", rtf)), in=\(String(format: "%.1f", inputRMSdB)) dBFS → out=\(String(format: "%.1f", outputRMSdB)) dBFS\(gainNote), samples \(totalSamplesIn)→\(totalSamplesOut))"
             )
 
-            return DenoiseResult(
-                audioURL: outputURL,
-                tempDirectoryURL: tempDir,
-                quality: quality,
-                durationSeconds: durationSeconds,
-                processingSeconds: elapsed,
-                inputRMSdB: inputRMSdB,
-                outputRMSdB: outputRMSdB,
-                usedFallbackOriginalPCM: false
-            )
+            return DenoiseResult(audioURL: outputURL, tempDirectoryURL: tempDir, usedFallbackOriginalPCM: false)
         } catch {
             try? fm.removeItem(at: tempDir)
             throw error

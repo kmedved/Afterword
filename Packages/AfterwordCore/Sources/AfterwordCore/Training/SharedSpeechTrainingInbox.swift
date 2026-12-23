@@ -112,10 +112,8 @@ extension SharedSpeechTrainingInbox {
         let wav = inbox.appendingPathComponent(clip.audioFile)
         do {
             try writeWAV(samples, to: wav)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
             let temporary = inbox.appendingPathComponent(".\(clip.id).json.tmp")
-            try encoder.encode(clip).write(to: temporary, options: [.atomic])
+            try JSONEncoder(.sortedKeys).encode(clip).write(to: temporary, options: [.atomic])
             try fileManager.moveItem(at: temporary, to: inbox.appendingPathComponent("\(clip.id).json"))
         } catch {
             try? fileManager.removeItem(at: wav)
@@ -173,9 +171,7 @@ extension SharedSpeechTrainingInbox {
             return false
         }
         guard (try? fileManager.createDirectory(at: inbox, withIntermediateDirectories: true)) != nil else { return false }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(status) else { return false }
+        guard let data = try? JSONEncoder(.sortedKeys).encode(status) else { return false }
         return (try? data.write(to: inbox.appendingPathComponent(statusFileName), options: [.atomic])) != nil
     }
 

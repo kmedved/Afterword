@@ -7,11 +7,6 @@ import Security
 public struct SharedSpeechPeerIdentity: Equatable, Sendable {
     public var pid: pid_t
     public var signingIdentifier: String
-
-    public init(pid: pid_t, signingIdentifier: String) {
-        self.pid = pid
-        self.signingIdentifier = signingIdentifier
-    }
 }
 
 public enum SharedSpeechPeerAuthError: Error, Equatable, Sendable, LocalizedError {

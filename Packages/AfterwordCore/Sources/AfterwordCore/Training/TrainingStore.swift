@@ -192,12 +192,7 @@ public final class TrainingStore: @unchecked Sendable {
                   endpoint.deviceID == info.deviceID,
                   let data = try? Self.encoder.encode(endpoint) else { return false }
             let url = root.appendingPathComponent(Self.hubEndpointFileName)
-            let tmp = root.appendingPathComponent(".\(Self.hubEndpointFileName).tmp")
-            guard fileManager.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]),
-                  rename(tmp.path, url.path) == 0 else {
-                try? fileManager.removeItem(at: tmp)
-                return false
-            }
+            guard (try? data.writePrivately(to: url)) != nil else { return false }
             protect(url)
             return true
         }
@@ -471,8 +466,8 @@ public final class TrainingStore: @unchecked Sendable {
                 removeDerived(in: day) { !dictations.contains($0) }
             }
 
-            removeOld(in: root.appendingPathComponent(Self.warmFolderName, isDirectory: true), before: now.timeIntervalSince1970 - Self.warmKeepSeconds)
-            removeOld(in: root.appendingPathComponent(Self.uploadFolderName, isDirectory: true), before: now.timeIntervalSince1970 - Self.uploadKeepSeconds)
+            root.appendingPathComponent(Self.warmFolderName, isDirectory: true).removeContents(changedBefore: now.addingTimeInterval(-Self.warmKeepSeconds))
+            root.appendingPathComponent(Self.uploadFolderName, isDirectory: true).removeContents(changedBefore: now.addingTimeInterval(-Self.uploadKeepSeconds))
             if let storageCapBytes { enforceCap(storageCapBytes) }
             let tombstoneCutoff = now.timeIntervalSince1970 - Double(TrainingCapture.tombstoneRetentionDays) * 86_400
             let tombstonesURL = root.appendingPathComponent(Self.tombstonesFileName)
@@ -663,18 +658,13 @@ public final class TrainingStore: @unchecked Sendable {
         } else if !fileManager.fileExists(atPath: root.path) {
             return fallback
         }
-        excludeFromBackup(root)
+        root.excludeFromBackup()
         return Self.withFileLock(root.appendingPathComponent(Self.lockFileName), body)
     }
 
     /// Runs `body` holding an exclusive `flock` on `url` (unlocked if it can't be opened).
     static func withFileLock<T>(_ url: URL, _ body: () -> T) -> T {
-        let descriptor = open(url.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-        guard descriptor >= 0 else { return body() }
-        defer { close(descriptor) }
-        while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
-        defer { _ = flock(descriptor, LOCK_UN) }
-        return body()
+        withExtendedLifetime(ExclusiveFileLock.claim(url, waiting: true), body)
     }
 
     /// The retention window in days this store keeps captures for (the device's choice, capped by
@@ -750,14 +740,6 @@ public final class TrainingStore: @unchecked Sendable {
     /// When a file last changed (`-infinity` when it isn't there).
     private func modified(_ url: URL) -> Double {
         ((try? fileManager.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? -.infinity
-    }
-
-    /// Deletes the files in `folder` last changed before `cutoff`.
-    private func removeOld(in folder: URL, before cutoff: Double) {
-        for name in (try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? [] {
-            let url = folder.appendingPathComponent(name)
-            if modified(url) < cutoff { try? fileManager.removeItem(at: url) }
-        }
     }
 
     private func audioFiles(in day: URL) -> [URL] {
@@ -858,11 +840,7 @@ public final class TrainingStore: @unchecked Sendable {
 
     // MARK: File I/O
 
-    static let encoder: JSONEncoder = {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return encoder
-    }()
+    static let encoder = JSONEncoder([.sortedKeys, .withoutEscapingSlashes])
 
     private func readJSON<T: Decodable>(_ url: URL) -> T? {
         guard let data = try? Data(contentsOf: url) else { return nil }
@@ -966,13 +944,6 @@ public final class TrainingStore: @unchecked Sendable {
         #if os(iOS)
         try? fileManager.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
         #endif
-    }
-
-    private func excludeFromBackup(_ url: URL) {
-        var url = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? url.setResourceValues(values)
     }
 
     private func fileSize(_ url: URL) -> Int64 {

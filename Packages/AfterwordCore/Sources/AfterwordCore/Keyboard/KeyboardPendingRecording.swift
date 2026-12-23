@@ -69,10 +69,6 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
         self.reported = reported
     }
 
-    private enum CodingKeys: String, CodingKey {
-        case id, fileName, place, document, style, blocksCleanup, seconds, recordedAt, attempts, reported
-    }
-
     /// Tolerant: one saved before `place` existed is in the keyboard's folder, and one that
     /// doesn't say what its field allows is left as heard.
     public init(from decoder: Decoder) throws {

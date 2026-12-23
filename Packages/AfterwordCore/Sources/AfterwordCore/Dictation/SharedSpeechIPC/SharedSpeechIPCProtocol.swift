@@ -38,20 +38,9 @@ public struct SharedSpeechIPCDraftContext: Codable, Equatable, Sendable {
     public var textBefore: String?
     public var textAfter: String?
 
-    public init(textBefore: String? = nil, textAfter: String? = nil) {
-        self.textBefore = textBefore
-        self.textAfter = textAfter
-    }
-
     /// Bounded copy keeping the characters nearest the cursor (suffix of `textBefore`, prefix of `textAfter`).
     public func bounded(maxChars: Int = SharedSpeechIPCProtocol.maxDraftContextChars) -> SharedSpeechIPCDraftContext {
-        let boundedBefore = textBefore.map { value -> String in
-            value.count > maxChars ? String(value.suffix(maxChars)) : value
-        }
-        let boundedAfter = textAfter.map { value -> String in
-            value.count > maxChars ? String(value.prefix(maxChars)) : value
-        }
-        return SharedSpeechIPCDraftContext(textBefore: boundedBefore, textAfter: boundedAfter)
+        SharedSpeechIPCDraftContext(textBefore: textBefore.map { String($0.suffix(maxChars)) }, textAfter: textAfter.map { String($0.prefix(maxChars)) })
     }
 }
 
@@ -83,33 +72,13 @@ public enum SharedSpeechIPCAppliedStage: String, Codable, Equatable, Sendable {
 
 public struct SharedSpeechIPCBeginRequest: Equatable, Sendable {
     public var id: String
-    public var sampleRate: Int
+    public var sampleRate = SharedSpeechIPCProtocol.expectedSampleRate
     public var locale: String?
     public var appBundleId: String?
-    public var hints: [String]
+    public var hints: [String] = []
     public var draftContext: SharedSpeechIPCDraftContext?
-    public var runPipeline: Bool
-    public var captureHistory: Bool
-
-    public init(
-        id: String,
-        sampleRate: Int = SharedSpeechIPCProtocol.expectedSampleRate,
-        locale: String? = nil,
-        appBundleId: String? = nil,
-        hints: [String] = [],
-        draftContext: SharedSpeechIPCDraftContext? = nil,
-        runPipeline: Bool = true,
-        captureHistory: Bool = true
-    ) {
-        self.id = id
-        self.sampleRate = sampleRate
-        self.locale = locale
-        self.appBundleId = appBundleId
-        self.hints = hints
-        self.draftContext = draftContext
-        self.runPipeline = runPipeline
-        self.captureHistory = captureHistory
-    }
+    public var runPipeline = true
+    public var captureHistory = true
 }
 
 public enum SharedSpeechIPCClientMessage: Equatable, Sendable {
@@ -239,75 +208,45 @@ public struct SharedSpeechIPCStreamParser: Sendable {
     }
 
     public mutating func feed(_ data: Data) throws -> [SharedSpeechIPCStreamEvent] {
-        guard !data.isEmpty else { return [] }
         buffer.append(data)
         var events: [SharedSpeechIPCStreamEvent] = []
-
         while true {
             switch mode {
             case .readingLine:
-                if let newlineIndex = buffer.firstIndex(of: 0x0A) {
-                    let lineLength = buffer.distance(from: buffer.startIndex, to: newlineIndex)
-                    if lineLength > maxLineBytes {
-                        buffer.removeAll(keepingCapacity: false)
-                        throw SharedSpeechIPCParseError.lineTooLong
-                    }
-                    var lineData = Data(buffer[buffer.startIndex..<newlineIndex])
-                    buffer.removeSubrange(buffer.startIndex...newlineIndex)
-                    // Tolerate optional CRLF line endings cleanly.
-                    if lineData.last == 0x0D {
-                        lineData.removeLast()
-                    }
-                    if lineData.isEmpty {
-                        continue
-                    }
-                    let message = try Self.decodeClientMessage(lineData, maxAudioChunkBytes: maxAudioChunkBytes)
-                    switch message {
-                    case let .audioHeader(id, bytes):
-                        mode = .readingAudio(id: id, expectedBytes: bytes)
-                    default:
-                        events.append(.message(message))
-                    }
+                let newline = buffer.firstIndex(of: 0x0A)
+                guard buffer.distance(from: buffer.startIndex, to: newline ?? buffer.endIndex) <= maxLineBytes else {
+                    buffer.removeAll(keepingCapacity: false)
+                    throw SharedSpeechIPCParseError.lineTooLong
+                }
+                guard let newline else { return events }
+                var line = Data(buffer[..<newline])
+                buffer.removeSubrange(...newline)
+                if line.last == 0x0D { line.removeLast() } // CRLF
+                if line.isEmpty { continue }
+                let message = try Self.decodeClientMessage(line, maxAudioChunkBytes: maxAudioChunkBytes)
+                if case let .audioHeader(id, bytes) = message {
+                    mode = .readingAudio(id: id, expectedBytes: bytes)
                 } else {
-                    if buffer.count > maxLineBytes {
-                        buffer.removeAll(keepingCapacity: false)
-                        throw SharedSpeechIPCParseError.lineTooLong
-                    }
-                    return events
+                    events.append(.message(message))
                 }
 
             case let .readingAudio(id, expectedBytes):
-                guard buffer.count >= expectedBytes else {
-                    return events
-                }
-                let endIndex = buffer.index(buffer.startIndex, offsetBy: expectedBytes)
-                let pcmSlice = buffer[buffer.startIndex..<endIndex]
-                let samples = Self.decodeFloat32LE(pcmSlice)
-                buffer.removeSubrange(buffer.startIndex..<endIndex)
+                guard buffer.count >= expectedBytes else { return events }
+                events.append(.audioChunk(id: id, samples: Self.decodeFloat32LE(buffer.prefix(expectedBytes))))
+                buffer.removeFirst(expectedBytes)
                 mode = .readingLine
-                events.append(.audioChunk(id: id, samples: samples))
             }
         }
     }
 
     /// Decodes raw little-endian IEEE-754 Float32 bytes, sanitizing non-finite values to `0`.
     public static func decodeFloat32LE(_ data: Data) -> [Float] {
-        let sampleCount = data.count / 4
-        guard sampleCount > 0 else { return [] }
-        var samples = [Float](repeating: 0, count: sampleCount)
         data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            for i in 0..<sampleCount {
-                let offset = i * 4
-                let b0 = UInt32(base.load(fromByteOffset: offset, as: UInt8.self))
-                let b1 = UInt32(base.load(fromByteOffset: offset + 1, as: UInt8.self)) << 8
-                let b2 = UInt32(base.load(fromByteOffset: offset + 2, as: UInt8.self)) << 16
-                let b3 = UInt32(base.load(fromByteOffset: offset + 3, as: UInt8.self)) << 24
-                let value = Float(bitPattern: b0 | b1 | b2 | b3)
-                samples[i] = value.isFinite ? value : 0
+            (0..<raw.count / 4).map { index in
+                let value = Float(bitPattern: UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: index * 4, as: UInt32.self)))
+                return value.isFinite ? value : 0
             }
         }
-        return samples
     }
 
     private struct TypeEnvelope: Decodable {
@@ -341,18 +280,15 @@ public struct SharedSpeechIPCStreamParser: Sendable {
     }
 
     private static func validateSessionID(_ id: String) throws -> String {
-        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed == id, trimmed.count <= SharedSpeechIPCProtocol.maxSessionIDLength else {
+        guard !id.isEmpty, id == id.trimmingCharacters(in: .whitespacesAndNewlines), id.count <= SharedSpeechIPCProtocol.maxSessionIDLength else {
             throw SharedSpeechIPCParseError.invalidField("id")
         }
-        return trimmed
+        return id
     }
 
     private static func normalizedOptionalString(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return nil
-        }
-        return trimmed
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private static func decodeClientMessage(_ line: Data, maxAudioChunkBytes: Int) throws -> SharedSpeechIPCClientMessage {

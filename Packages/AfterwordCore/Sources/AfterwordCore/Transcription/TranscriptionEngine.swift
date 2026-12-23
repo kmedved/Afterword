@@ -4,12 +4,6 @@ public struct TranscriptionEngineDescriptor: Codable, Sendable, Equatable, Hasha
     public let id: String
     public let displayName: String
     public let supportsAutomaticLanguageDetection: Bool
-
-    public init(id: String, displayName: String, supportsAutomaticLanguageDetection: Bool) {
-        self.id = id
-        self.displayName = displayName
-        self.supportsAutomaticLanguageDetection = supportsAutomaticLanguageDetection
-    }
 }
 
 public enum TranscriptionError: Error, Sendable, Equatable {
@@ -144,8 +138,8 @@ public struct TranscriptionEngineRegistry: Sendable {
 public struct TimedTextPiece: Sendable, Equatable {
     public let startMs: Int
     public let endMs: Int
-    public let text: String
-    public let speaker: String?
+    public var text: String
+    public var speaker: String?
 
     public init(startMs: Int, endMs: Int, text: String, speaker: String? = nil) {
         self.startMs = max(0, startMs)
@@ -164,70 +158,33 @@ public enum TranscriptSegmentBuilder {
         maxSegmentDurationMs: Int = 20_000,
         maxSegmentCharacters: Int = 280
     ) -> [TranscriptSegment] {
-        let cleaned = pieces
-            .map { piece in
-                TimedTextPiece(
-                    startMs: piece.startMs,
-                    endMs: piece.endMs,
-                    text: piece.text.trimmingCharacters(in: .whitespacesAndNewlines),
-                    speaker: piece.speaker
-                )
-            }
-            .filter { !$0.text.isEmpty }
-
-        guard !cleaned.isEmpty else { return [] }
-
-        var result: [TranscriptSegment] = []
-        var currentStartMs = cleaned[0].startMs
-        var currentEndMs = cleaned[0].endMs
-        var currentSpeaker = cleaned[0].speaker
-        var currentParts: [String] = [cleaned[0].text]
-        var currentLength = cleaned[0].text.count
-
-        func flush() {
-            let text = joinParts(currentParts)
-            if !text.isEmpty {
-                result.append(
-                    TranscriptSegment(
-                        index: result.count,
-                        startMs: currentStartMs,
-                        endMs: currentEndMs,
-                        text: text,
-                        speaker: currentSpeaker
-                    )
-                )
-            }
+        struct Open {
+            var startMs: Int, endMs: Int, speaker: String?, parts: [String], length: Int
         }
-
-        for piece in cleaned.dropFirst() {
-            let pauseMs = piece.startMs - currentEndMs
-            let speakerChanged = piece.speaker != currentSpeaker
-            let durationAfter = piece.endMs - currentStartMs
-            let lengthAfter = currentLength + 1 + piece.text.count
-            let previousEndedSentence = currentParts.last.map(endsSentence) ?? false
-
-            let shouldSplit = speakerChanged
-                || pauseMs >= pauseThresholdMs
-                || (previousEndedSentence && (durationAfter > maxSegmentDurationMs / 2 || lengthAfter > maxSegmentCharacters / 2))
-                || durationAfter > maxSegmentDurationMs
-                || lengthAfter > maxSegmentCharacters
-
-            if shouldSplit {
-                flush()
-                currentStartMs = piece.startMs
-                currentEndMs = piece.endMs
-                currentSpeaker = piece.speaker
-                currentParts = [piece.text]
-                currentLength = piece.text.count
+        var open: [Open] = []
+        for piece in pieces {
+            let text = piece.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { continue }
+            /// Whether `text` belongs in `last`, whose sentence may be over once it is half full.
+            func continues(_ last: Open) -> Bool {
+                let share = endsSentence(last.parts.last!) ? 2 : 1
+                return piece.speaker == last.speaker && piece.startMs - last.endMs < pauseThresholdMs
+                    && piece.endMs - last.startMs <= maxSegmentDurationMs / share
+                    && last.length + 1 + text.count <= maxSegmentCharacters / share
+            }
+            if let last = open.last, continues(last) {
+                open[open.count - 1].endMs = max(last.endMs, piece.endMs)
+                open[open.count - 1].parts.append(text)
+                open[open.count - 1].length += 1 + text.count
             } else {
-                currentEndMs = max(currentEndMs, piece.endMs)
-                currentParts.append(piece.text)
-                currentLength = lengthAfter
+                open.append(Open(startMs: piece.startMs, endMs: piece.endMs, speaker: piece.speaker, parts: [text], length: text.count))
             }
         }
-
-        flush()
-        return result
+        return open.enumerated().map { index, segment in
+            TranscriptSegment(
+                index: index, startMs: segment.startMs, endMs: segment.endMs, text: joinParts(segment.parts), speaker: segment.speaker
+            )
+        }
     }
 
     private static func endsSentence(_ text: String) -> Bool {

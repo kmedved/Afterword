@@ -128,34 +128,18 @@ enum DemoSeedService {
     }
 
     private static func generatePlayableADTS(at url: URL, durationSeconds: Int, baseFrequency: Double) throws -> GeneratedAudio {
-        let sampleRate: Double = 24_000
-        let totalFrames = AVAudioFrameCount(durationSeconds * Int(sampleRate))
-        guard let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false) else {
-            throw NSError(domain: "DemoSeedService", code: 1)
+        let file = try AudioCaptureConfiguration.voiceDefault.makeADTSFile(at: url)
+        let sampleRate = file.processingFormat.sampleRate
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(durationSeconds * Int(sampleRate))),
+              let channel = buffer.floatChannelData?[0] else { throw CocoaError(.fileWriteUnknown) }
+        buffer.frameLength = buffer.frameCapacity
+        for i in 0..<Int(buffer.frameLength) {
+            let t = Double(i) / sampleRate
+            let envelope = 0.08 * (0.5 + 0.5 * sin(2 * .pi * 0.5 * t))
+            channel[i] = Float(envelope * sin(2 * .pi * baseFrequency * t))
         }
-
-        let settings = AudioCaptureConfiguration.voiceDefault.avAudioRecorderAACSettings()
-        do {
-            let file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-            let chunkSize: AVAudioFrameCount = 4_096
-            var remaining = totalFrames
-            var frameOffset: Double = 0
-            while remaining > 0 {
-                let count = min(chunkSize, remaining)
-                guard let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: count) else { break }
-                buffer.frameLength = count
-                if let channel = buffer.floatChannelData?[0] {
-                    for i in 0..<Int(count) {
-                        let t = (frameOffset + Double(i)) / sampleRate
-                        let envelope = 0.08 * (0.5 + 0.5 * sin(2 * .pi * 0.5 * t))
-                        channel[i] = Float(envelope * sin(2 * .pi * baseFrequency * t))
-                    }
-                }
-                try file.write(from: buffer)
-                frameOffset += Double(count)
-                remaining -= count
-            }
-        }
+        try file.write(from: buffer)
+        file.close()
 
         let readFile = try AVAudioFile(forReading: url)
         let durationMs = Int((Double(readFile.length) / readFile.processingFormat.sampleRate * 1_000.0).rounded())

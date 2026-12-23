@@ -1,8 +1,5 @@
 #if !AFTERWORD_DISTRIBUTION
 import Foundation
-#if os(iOS) || os(macOS)
-import AVFoundation
-#endif
 
 /// Why a remote hub Cohere 2B attempt did not produce the dictation's text.
 public enum HubTranscriptionMissReason: String, Codable, Equatable, Sendable {
@@ -128,7 +125,7 @@ public enum HubTranscriptionRacer {
 }
 
 private extension ContinuousClock.Instant {
-    var elapsedMilliseconds: Int { max(0, Int((duration(to: .now) / .milliseconds(1)).rounded())) }
+    var elapsedMilliseconds: Int { duration(to: .now).milliseconds }
 }
 
 /// Tailnet HTTPS client for live Cohere 2.0 (2B) dictation on the owner's M5 Hub.
@@ -268,8 +265,7 @@ public final class HubTranscriptionClient: @unchecked Sendable {
 
         var request = URLRequest(url: base.appendingPathComponent("v1").appendingPathComponent("transcribe"))
         request.httpMethod = "POST"
-        let timeoutSec = max(0.25, Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18)
-        request.timeoutInterval = timeoutSec
+        request.timeoutInterval = max(0.25, timeout.seconds)
         request.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(String(Self.sampleRate), forHTTPHeaderField: "X-Afterword-Sample-Rate")
@@ -334,30 +330,15 @@ public final class HubTranscriptionClient: @unchecked Sendable {
 
     /// Encodes 16 kHz mono Float32 samples into little-endian Int16 PCM bytes.
     public static func encodePCM16kInt16(fromFloatSamples samples: [Float]) -> Data {
-        guard !samples.isEmpty else { return Data() }
-        var data = Data()
-        data.reserveCapacity(samples.count * 2)
-        appendFloatChunk(samples, into: &data)
-        return data
+        var pcm = Data()
+        samples.withUnsafeBufferPointer { append($0, to: &pcm) }
+        return pcm
     }
 
-    private static func appendFloatChunk(_ samples: UnsafeBufferPointer<Float>, into data: inout Data) {
-        guard !samples.isEmpty else { return }
-        let start = data.count
-        data.count += samples.count * 2
-        data.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            let out = base.advanced(by: start).assumingMemoryBound(to: Int16.self)
-            for i in 0..<samples.count {
-                let clamped = max(-1.0, min(1.0, samples[i]))
-                let scaled = clamped < 0 ? clamped * 32768.0 : clamped * 32767.0
-                out[i] = Int16(max(-32768.0, min(32767.0, scaled.rounded()))).littleEndian
-            }
-        }
-    }
-
-    private static func appendFloatChunk(_ samples: [Float], into data: inout Data) {
-        samples.withUnsafeBufferPointer { appendFloatChunk($0, into: &data) }
+    /// Samples read from a 16-bit file come out as the numbers they were.
+    private static func append(_ samples: UnsafeBufferPointer<Float>, to pcm: inout Data) {
+        samples.map { Int16(max(-32_768, min(32_767, ($0 * 32_768).rounded()))).littleEndian }
+            .withUnsafeBytes { pcm.append(contentsOf: $0) }
     }
 
     #if os(iOS) || os(macOS)
@@ -369,46 +350,17 @@ public final class HubTranscriptionClient: @unchecked Sendable {
         maxBytes: Int = maxPCMBytes
     ) throws -> AudioEncodeResult {
         if Task.isCancelled { return .cancelled }
-        let file = try AVAudioFile(forReading: url)
-        let totalSourceFrames = file.length
-        guard totalSourceFrames > 0 else { return .empty }
-
-        let sourceFormat = file.processingFormat
-        let ratio = Double(sampleRate) / max(sourceFormat.sampleRate, 1)
-        let estimatedSamples = Int(ceil(Double(totalSourceFrames) * ratio))
-        guard estimatedSamples > 0 else { return .empty }
+        let reader = try Audio16kReader(url, chunkFrames: 8_192)
+        let estimatedBytes = Int((reader.duration * Double(sampleRate)).rounded(.up)) * 2
         let limit = min(maxBytes, maxPCMBytes)
-        // Reject oversized clips up front before allocating any conversion buffers.
-        if estimatedSamples * 2 > limit + 4_096 {
-            return .tooLong
-        }
-
-        guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(sampleRate), channels: 1, interleaved: true),
-              let converter = AVAudioConverter(from: sourceFormat, to: targetFormat),
-              let input = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: 8_192),
-              let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 8_192) else { return .empty }
+        // Refuse a clip that is too long before reading any of it.
+        if estimatedBytes > limit + 4_096 { return .tooLong }
         var pcm = Data()
-        pcm.reserveCapacity(min(limit, estimatedSamples * 2))
-        var readError: (any Error)?
-        while true {
+        pcm.reserveCapacity(min(limit, estimatedBytes))
+        while let samples = try reader.next() {
             if Task.isCancelled { return .cancelled }
-            var convertError: NSError?
-            let status = converter.convert(to: output, error: &convertError) { _, outStatus in
-                do {
-                    if file.framePosition < totalSourceFrames { try file.read(into: input) } else { input.frameLength = 0 }
-                } catch {
-                    readError = error
-                    input.frameLength = 0
-                }
-                outStatus.pointee = input.frameLength > 0 ? .haveData : .endOfStream
-                return input.frameLength > 0 ? input : nil
-            }
-            if let error = readError ?? convertError { throw error }
-            if output.frameLength > 0, let samples = output.int16ChannelData?[0] {
-                if pcm.count + Int(output.frameLength) * 2 > limit { return .tooLong }
-                pcm.append(UnsafeBufferPointer(start: samples, count: Int(output.frameLength)))
-            }
-            if status != .haveData { break }
+            if pcm.count + samples.count * 2 > limit { return .tooLong }
+            append(samples, to: &pcm)
         }
         return pcm.isEmpty ? .empty : .pcm(pcm)
     }

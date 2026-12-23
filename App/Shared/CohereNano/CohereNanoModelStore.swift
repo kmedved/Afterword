@@ -1,5 +1,6 @@
 #if os(iOS)
 import AfterwordCore
+import AfterwordKeyboardKit
 import Darwin
 import Foundation
 
@@ -37,9 +38,7 @@ enum CohereNanoModelStore {
     static var availableMemory: UInt64 { UInt64(max(0, os_proc_available_memory())) }
 
     /// The App Group's defaults, where the keyboard's load guard keeps its record.
-    static var sharedDefaults: UserDefaults? {
-        KeyboardBridge.appGroupIdentifier().flatMap { UserDefaults(suiteName: $0) }
-    }
+    static var sharedDefaults: UserDefaults? { KeyboardKitStorage.defaults }
 
     /// The keyboard's crash-loop guard for loading this model (`KeyboardCohereNano`).
     static func keyboardLoadGuard() -> KeyboardModelLoadGuard? { SharedSpeechModels.loadGuard("keyboardCohereNano") }

@@ -26,8 +26,6 @@ public struct ImportVerificationReport: Codable, Sendable, Equatable {
 
     public var passed: Bool { failures.isEmpty }
 
-    public init() {}
-
     public func renderText() -> String {
         var lines = [
             "Source items: \(sourceItems)",
@@ -71,12 +69,6 @@ public struct ImportVerifier {
     public let ledger: ImportLedger
     /// Re-hash audio files on disk (slow for long archives, but the real proof).
     public var hashAudio = true
-
-    public init(plan: ImportPlan, repository: FileRecordingRepository, ledger: ImportLedger) {
-        self.plan = plan
-        self.repository = repository
-        self.ledger = ledger
-    }
 
     public func verify() async throws -> ImportVerificationReport {
         var report = ImportVerificationReport()

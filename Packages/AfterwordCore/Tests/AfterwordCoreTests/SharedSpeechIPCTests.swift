@@ -1,4 +1,4 @@
-import AfterwordCore
+@testable import AfterwordCore
 import Foundation
 import Synchronization
 import Testing

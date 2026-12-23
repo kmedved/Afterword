@@ -7,11 +7,6 @@ public enum TranslationPromptBuilder {
     public struct Prompt: Sendable, Equatable {
         public let system: String
         public let user: String
-
-        public init(system: String, user: String) {
-            self.system = system
-            self.user = user
-        }
     }
 
     /// English → Mandarin for `text`, as `settings` ask (script, tone, glossary).

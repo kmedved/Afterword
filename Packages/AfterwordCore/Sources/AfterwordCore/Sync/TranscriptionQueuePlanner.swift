@@ -36,6 +36,11 @@ public struct TranscriptionJobKey: Codable, Sendable, Equatable, Hashable {
         self.recordingId = recordingId
         self.engineId = engineId
     }
+
+    /// The order the queue file lists jobs in.
+    fileprivate static func isListedBefore(_ a: TranscriptionJobKey, _ b: TranscriptionJobKey) -> Bool {
+        (a.recordingId.uuidString, a.engineId) < (b.recordingId.uuidString, b.engineId)
+    }
 }
 
 public struct TranscriptionAttempt: Codable, Sendable, Equatable, Hashable {
@@ -45,14 +50,12 @@ public struct TranscriptionAttempt: Codable, Sendable, Equatable, Hashable {
     public var localeIdentifier: String?
     public var startedAt = Date()
     public var isManualRetry = false
-
 }
 
 public struct PendingManualRetry: Codable, Sendable, Equatable, Hashable {
     public let key: TranscriptionJobKey
     public var localeIdentifier: String?
     public var requestedAt = Date()
-
 }
 
 public struct TranscriptionFailureRecord: Codable, Sendable, Equatable, Hashable {
@@ -73,7 +76,6 @@ public struct TranscriptionFailureRecord: Codable, Sendable, Equatable, Hashable
     public var localeIdentifier: String?
     /// The user asked for the failed attempt; automatic work never repeats those. Nil in files from older builds.
     public var wasManual: Bool?
-
 
     /// Waits before the second and third automatic attempt. After the third, only a manual retry runs it again.
     static let automaticRetryDelays: [TimeInterval] = [3_600, 6 * 3_600]
@@ -96,9 +98,7 @@ public struct TranscriptionQueueSnapshot: Codable, Sendable, Equatable {
     public struct CrashCountEntry: Codable, Sendable, Equatable {
         public let key: TranscriptionJobKey
         public let count: Int
-
     }
-
 }
 
 /// Persisted serial queue planner for Mac transcription.
@@ -153,12 +153,7 @@ public actor TranscriptionQueuePlanner {
     }
 
     public func allFailures() -> [TranscriptionFailureRecord] {
-        failuresByKey.values.sorted {
-            if $0.key.recordingId != $1.key.recordingId {
-                return $0.key.recordingId.uuidString < $1.key.recordingId.uuidString
-            }
-            return $0.key.engineId < $1.key.engineId
-        }
+        failuresByKey.values.sorted { TranscriptionJobKey.isListedBefore($0.key, $1.key) }
     }
 
     public func pendingManualRetries() -> [PendingManualRetry] {
@@ -169,14 +164,7 @@ public actor TranscriptionQueuePlanner {
         TranscriptionQueueSnapshot(
             inFlightAttempt: inFlightAttempt,
             failures: allFailures(),
-            crashCounts: crashCountsByKey.map {
-                TranscriptionQueueSnapshot.CrashCountEntry(key: $0.key, count: $0.value)
-            }.sorted {
-                if $0.key.recordingId != $1.key.recordingId {
-                    return $0.key.recordingId.uuidString < $1.key.recordingId.uuidString
-                }
-                return $0.key.engineId < $1.key.engineId
-            },
+            crashCounts: crashCountsByKey.sorted { TranscriptionJobKey.isListedBefore($0.key, $1.key) }.map { .init(key: $0.key, count: $0.value) },
             manualRetries: pendingManualRetries()
         )
     }
@@ -401,111 +389,45 @@ public actor TranscriptionQueuePlanner {
         guard inFlightAttempt == nil else {
             return nil
         }
-        return try transact {
-            planNextAttempt(
-                from: recordings,
-                defaultEngineID: defaultEngineID,
-                includeAutomatic: includeAutomatic,
-                preferredModel: preferredModel,
-                importBackfill: importBackfill,
-                now: now
-            )
-        }
-    }
-
-    private func planNextAttempt(
-        from recordings: [StoredRecording],
-        defaultEngineID: String,
-        includeAutomatic: Bool,
-        preferredModel: String?,
-        importBackfill: ImportBackfillPolicy,
-        now: Date
-    ) -> TranscriptionAttempt? {
-
         let byID = Dictionary(uniqueKeysWithValues: recordings.map { ($0.id, $0) })
-
-        // Prune manual retries only if the recording is explicitly trashed or tombstoned.
-        // Keep retries waiting if the recording simply hasn't finished downloading audio yet.
-        for index in manualRetryQueue.indices.reversed() {
-            let pending = manualRetryQueue[index]
-            if let rec = byID[pending.key.recordingId], !rec.manifest.isLive {
-                manualRetryQueue.remove(at: index)
-            }
-        }
-
-        if let readyIndex = manualRetryQueue.firstIndex(where: { pending in
-            guard let rec = byID[pending.key.recordingId],
-                  rec.manifest.isLive,
-                  rec.audioURL != nil else {
-                return false
-            }
-            return true
-        }) {
-            let pending = manualRetryQueue.remove(at: readyIndex)
-            let recording = byID[pending.key.recordingId]!
+        func start(_ key: TranscriptionJobKey, _ audioURL: URL, manual retry: PendingManualRetry?) -> TranscriptionAttempt {
+            // Automatic work carries no explicit language: the Default language setting (or engine auto-detection)
+            // decides, not whichever locale the recording device happened to use.
             let attempt = TranscriptionAttempt(
-                key: pending.key,
-                audioURL: recording.audioURL!,
-                localeIdentifier: pending.localeIdentifier,
-                startedAt: now,
-                isManualRetry: true
+                key: key, audioURL: audioURL, localeIdentifier: retry?.localeIdentifier, startedAt: now, isManualRetry: retry != nil
             )
             inFlightAttempt = attempt
             return attempt
         }
-
-        guard includeAutomatic else {
-            return nil
-        }
-
         func failure(_ recording: StoredRecording) -> TranscriptionFailureRecord? {
             failuresByKey[TranscriptionJobKey(recordingId: recording.id, engineId: defaultEngineID)]
         }
-        let eligible = recordings
-            .filter { recording in
-                guard recording.isReadyForTranscription(engineID: defaultEngineID, preferredModel: preferredModel) else {
-                    return false
-                }
-                guard let failure = failure(recording) else { return true }
-                return failure.nextAutomaticRetryAt.map { $0 <= now } ?? false
-            }
-        let (imports, native) = eligible.reduce(into: ([StoredRecording](), [StoredRecording]())) { acc, rec in
-            if rec.manifest.isBulkImport { acc.0.append(rec) } else { acc.1.append(rec) }
-        }
-        let nativeOldestFirst = native.sorted { lhs, rhs in
-            if lhs.manifest.createdAt != rhs.manifest.createdAt {
-                return lhs.manifest.createdAt < rhs.manifest.createdAt
-            }
-            return lhs.id.uuidString < rhs.id.uuidString
-        }
-        // New recordings always come first; imported history only fills idle time, newest first.
-        let backfillNewestFirst = importBackfill.isRunning
-            ? imports.sorted { lhs, rhs in
-                if lhs.manifest.createdAt != rhs.manifest.createdAt {
-                    return lhs.manifest.createdAt > rhs.manifest.createdAt
-                }
-                return lhs.id.uuidString < rhs.id.uuidString
-            }
-            : []
 
-        // In each lane, recordings that haven't failed come before retries that are due.
-        guard let chosen = nativeOldestFirst.first(where: { failure($0) == nil }) ?? nativeOldestFirst.first
-                ?? backfillNewestFirst.first(where: { failure($0) == nil }) ?? backfillNewestFirst.first,
-              let audioURL = chosen.audioURL else {
-            return nil
-        }
+        return try transact {
+            // Prune manual retries only if the recording is explicitly trashed or tombstoned.
+            // Keep retries waiting if the recording simply hasn't finished downloading audio yet.
+            manualRetryQueue.removeAll { byID[$0.key.recordingId]?.manifest.isLive == false }
+            for (index, retry) in manualRetryQueue.enumerated() {
+                guard let audioURL = byID[retry.key.recordingId]?.audioURL else { continue }
+                manualRetryQueue.remove(at: index)
+                return start(retry.key, audioURL, manual: retry)
+            }
+            guard includeAutomatic else { return nil }
 
-        // Automatic work carries no explicit language: the Default language setting (or engine auto-detection)
-        // decides, not whichever locale the recording device happened to use.
-        let attempt = TranscriptionAttempt(
-            key: TranscriptionJobKey(recordingId: chosen.id, engineId: defaultEngineID),
-            audioURL: audioURL,
-            localeIdentifier: nil,
-            startedAt: now,
-            isManualRetry: false
-        )
-        inFlightAttempt = attempt
-        return attempt
+            let eligible = recordings.filter { recording in
+                recording.isReadyForTranscription(engineID: defaultEngineID, preferredModel: preferredModel)
+                    && failure(recording).map { $0.nextAutomaticRetryAt.map { $0 <= now } ?? false } ?? true
+            }
+            let native = eligible.filter { !$0.manifest.isBulkImport }
+                .sorted { ($0.manifest.createdAt, $0.id.uuidString) < ($1.manifest.createdAt, $1.id.uuidString) }
+            // New recordings always come first; imported history only fills idle time, newest first.
+            let imports = !importBackfill.isRunning ? [] : eligible.filter(\.manifest.isBulkImport)
+                .sorted { ($1.manifest.createdAt, $0.id.uuidString) < ($0.manifest.createdAt, $1.id.uuidString) }
+            // In each lane, recordings that haven't failed come before retries that are due.
+            let chosen = native.first { failure($0) == nil } ?? native.first ?? imports.first { failure($0) == nil } ?? imports.first
+            guard let chosen, let audioURL = chosen.audioURL else { return nil }
+            return start(TranscriptionJobKey(recordingId: chosen.id, engineId: defaultEngineID), audioURL, manual: nil)
+        }
     }
 
     private func persistState() throws {

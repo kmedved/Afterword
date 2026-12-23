@@ -54,13 +54,6 @@ public struct FrontierPoint: Equatable, Sendable {
     public let speed: Double
     /// Breaks exact ties: download size or memory footprint in MB.
     public let tieBreakMB: Double
-
-    public init(ref: ASRModelRef, wer: Double, speed: Double, tieBreakMB: Double) {
-        self.ref = ref
-        self.wer = wer
-        self.speed = speed
-        self.tieBreakMB = tieBreakMB
-    }
 }
 
 /// Pure Pareto evaluation of speed vs errors, with tolerances so measurement noise and

@@ -259,7 +259,7 @@ final class AfterwordStore {
         // Multi-GB CoreML models are re-downloadable: keep the whole `Models/` tree out of iCloud/iTunes
         // device backups and Time Machine.
         let modelsRoot = rootURL.appendingPathComponent("Models", isDirectory: true)
-        Self.excludeFromBackup(modelsRoot)
+        try? modelsRoot.createBackupExcludedDirectory()
         let parakeetModelsRoot = Self.parakeetModelsRoot(appModelsRoot: modelsRoot, log: log)
         #if os(iOS)
         settings.pinCompactParakeetDefaultIfNeeded(
@@ -536,7 +536,7 @@ final class AfterwordStore {
         let appRoot = appModelsRoot.appendingPathComponent("Parakeet", isDirectory: true)
         #if os(iOS)
         guard !isDemoMode, let shared = SharedSpeechModels.parakeetRoot else { return appRoot }
-        excludeFromBackup(shared)
+        try? shared.createBackupExcludedDirectory()
         // Folders downloaded before the keyboard could load them get its completion marker, then
         // complete Parakeet bundles are mirrored to the narrow shared-speech App Group.
         let allowedFolders = ParakeetModelStore.knownFolderNames
@@ -556,14 +556,6 @@ final class AfterwordStore {
         #endif
     }
     #endif
-
-    private static func excludeFromBackup(_ url: URL) {
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var mutableURL = url
-        try? mutableURL.setResourceValues(values)
-    }
 
     func performLaunchRecovery() async {
         startServices()
@@ -691,7 +683,7 @@ final class AfterwordStore {
         let wantsCohere2B = noLocalASRInstalled
             && usesAutomaticEngine
             && !macModelAutoDownloads.contains(CohereModelCatalog.cohere2BID)
-            && Self.hasFreeDiskSpace(atLeastBytes: 10_000_000_000, at: rootURL)
+            && PinnedModelInstaller.freeBytes(at: rootURL) ?? 0 >= 10_000_000_000
         guard wantsTagger || wantsCohere2B else { return }
         guard await NetworkConditions.isUnmetered() else { return }
         if wantsTagger {
@@ -704,14 +696,6 @@ final class AfterwordStore {
             log.info("Downloading default Cohere 2.0 (2B) model for fresh Mac on an unmetered network")
             await coordinator.download(.speech(.cohere(CohereModelCatalog.cohere2BID)))
         }
-    }
-
-    private static func hasFreeDiskSpace(atLeastBytes minimum: Int64, at url: URL) -> Bool {
-        guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-              let available = values.volumeAvailableCapacityForImportantUsage else {
-            return false
-        }
-        return available >= minimum
     }
     #endif
 

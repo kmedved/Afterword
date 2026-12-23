@@ -275,22 +275,6 @@ final class WatchTransferService: NSObject, WCSessionDelegate {
         }
     }
 
-    /// Removes staging leftovers from a crash mid-publish (only once they're clearly abandoned).
-    private func sweepAbandonedIntakeStaging(olderThan age: TimeInterval = 60) {
-        let fm = FileManager.default
-        let entries = (try? fm.contentsOfDirectory(
-            at: intakeStagingDirectory,
-            includingPropertiesForKeys: [.contentModificationDateKey]
-        )) ?? []
-        let cutoff = Date().addingTimeInterval(-age)
-        for entry in entries {
-            let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            if modified < cutoff {
-                try? fm.removeItem(at: entry)
-            }
-        }
-    }
-
     func resume() async {
         guard session.activationState == .activated else { return }
         needsDrain = true
@@ -307,7 +291,8 @@ final class WatchTransferService: NSObject, WCSessionDelegate {
     private func drainIntake() async -> Bool {
         defer { draining = false }
         var storedAny = false
-        sweepAbandonedIntakeStaging()
+        // Staging leftovers from a crash mid-publish, once they're clearly abandoned.
+        intakeStagingDirectory.removeContents(changedBefore: Date(timeIntervalSinceNow: -60))
         while needsDrain {
             needsDrain = false
             let fm = FileManager.default

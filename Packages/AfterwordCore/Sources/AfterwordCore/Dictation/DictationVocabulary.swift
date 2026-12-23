@@ -38,32 +38,22 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
     /// Longest `from` phrase considered, in words.
     public static let maxReplacementWords = 8
 
-    public var terms: [String]
-    public var replacements: [DictationReplacement]
+    public var terms: [String] = []
+    public var replacements: [DictationReplacement] = []
 
     public init(terms: [String] = [], replacements: [DictationReplacement] = []) {
         self.terms = terms
         self.replacements = replacements
     }
 
-    private enum CodingKeys: String, CodingKey {
-        case terms
-        case replacements
-    }
-
     /// Tolerant: terms and replacements decode independently, and one unreadable replacement is
     /// dropped instead of losing the whole dictionary.
     public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        terms = ((try? container.decodeIfPresent([String].self, forKey: .terms)) ?? nil) ?? []
-        let lossy = ((try? container.decodeIfPresent([LossyReplacement].self, forKey: .replacements)) ?? nil) ?? []
-        replacements = lossy.compactMap(\.value)
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(terms, forKey: .terms)
-        try container.encode(replacements, forKey: .replacements)
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        saved.read(.terms, into: &terms)
+        var rules: [LossyReplacement] = []
+        saved.read(.replacements, into: &rules)
+        replacements = rules.compactMap(\.value)
     }
 
     private struct LossyReplacement: Decodable {

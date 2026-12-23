@@ -111,21 +111,18 @@ public final class TrainingVault: @unchecked Sendable {
     /// re-caps the test cases when the cap shrinks.
     @discardableResult
     public func updateSettings(now: Date = Date(), _ change: (inout TrainingVaultSettings) -> Void) -> TrainingVaultSettings {
-        withFixturesLock { updateSettingsLocked(now: now, change) }
-    }
-
-    private func updateSettingsLocked(now: Date, _ change: (inout TrainingVaultSettings) -> Void) -> TrainingVaultSettings {
-        var settings = settings()
-        change(&settings)
-        settings.retentionDays = TrainingCapture.clampedRetentionDays(settings.retentionDays)
-        settings.fixtureCap = TrainingCapture.clampedFixtureCap(settings.fixtureCap)
-        settings.updatedAt = now.timeIntervalSince1970
-        ensureRoot()
-        if let data = try? TrainingStore.encoder.encode(settings) {
-            try? data.write(to: root.appendingPathComponent(Self.settingsFileName), options: .atomic)
+        withFixturesLock {
+            var settings = settings()
+            change(&settings)
+            settings.retentionDays = TrainingCapture.clampedRetentionDays(settings.retentionDays)
+            settings.fixtureCap = TrainingCapture.clampedFixtureCap(settings.fixtureCap)
+            settings.updatedAt = now.timeIntervalSince1970
+            if let data = try? TrainingStore.encoder.encode(settings) {
+                try? data.write(to: root.appendingPathComponent(Self.settingsFileName), options: .atomic)
+            }
+            saveFixtures(Self.capped(loadFixtures(), cap: settings.fixtureCap))
+            return settings
         }
-        saveFixtures(Self.capped(loadFixtures(), cap: settings.fixtureCap))
-        return settings
     }
 
     /// This Mac's own push-to-talk store, creating its device id on first use.
@@ -309,14 +306,8 @@ public final class TrainingVault: @unchecked Sendable {
     /// `withVaultLock`, or nil without running `body` when another process (a pull) holds it.
     private func withVaultLockIfFree<T>(_ body: () -> T) -> T? {
         guard fileManager.fileExists(atPath: root.path) else { return body() }
-        let descriptor = open(root.appendingPathComponent(Self.lockFileName).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-        guard descriptor >= 0 else { return nil }
-        defer { close(descriptor) }
-        var locked: Int32
-        repeat { locked = flock(descriptor, LOCK_EX | LOCK_NB) } while locked != 0 && errno == EINTR
-        guard locked == 0 else { return nil }
-        defer { _ = flock(descriptor, LOCK_UN) }
-        return body()
+        guard case .held(let lock) = ExclusiveFileLock.claim(root.appendingPathComponent(Self.lockFileName)) else { return nil }
+        return withExtendedLifetime(lock, body)
     }
 
     /// Runs `body` holding the in-process lock and `.fixtures.lock` (the pull tool's `promote` and
@@ -324,7 +315,7 @@ public final class TrainingVault: @unchecked Sendable {
     private func withFixturesLock<T>(_ body: () -> T) -> T {
         lock.lock()
         defer { lock.unlock() }
-        ensureRoot()
+        try? root.createBackupExcludedDirectory()
         return TrainingStore.withFileLock(root.appendingPathComponent(Self.fixturesLockFileName), body)
     }
 
@@ -339,14 +330,6 @@ public final class TrainingVault: @unchecked Sendable {
         }
     }
 
-    private func ensureRoot() {
-        try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
-        var url = root
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? url.setResourceValues(values)
-    }
-
     private func loadFixtures() -> [TrainingFixture] {
         guard let data = try? Data(contentsOf: fixturesURL),
               let file = try? JSONDecoder().decode(FixtureFile.self, from: data) else { return [] }
@@ -358,7 +341,6 @@ public final class TrainingVault: @unchecked Sendable {
             if fileManager.fileExists(atPath: fixturesURL.path) { try? fileManager.removeItem(at: fixturesURL) }
             return
         }
-        ensureRoot()
         try? fileManager.createDirectory(at: fixturesURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? TrainingStore.encoder.encode(FixtureFile(fixtures: fixtures)) {
             try? data.write(to: fixturesURL, options: .atomic)

@@ -21,24 +21,14 @@ public enum SpeakerAlignment {
     public static func normalizeTurns(_ turns: [DiarizedTurn]) -> [DiarizedTurn] {
         let sorted = turns
             .filter { !$0.speakerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.endMs > $0.startMs }
-            .sorted {
-                if $0.startMs != $1.startMs { return $0.startMs < $1.startMs }
-                return $0.endMs < $1.endMs
-            }
+            .sorted { ($0.startMs, $0.endMs) < ($1.startMs, $1.endMs) }
 
-        var mapping: [String: String] = [:]
-        var nextNumber = 1
+        var numbers: [String: Int] = [:]
         return sorted.map { turn in
             let key = turn.speakerId.trimmingCharacters(in: .whitespacesAndNewlines)
-            let label: String
-            if let existing = mapping[key] {
-                label = existing
-            } else {
-                label = "Speaker \(nextNumber)"
-                mapping[key] = label
-                nextNumber += 1
-            }
-            return DiarizedTurn(speakerId: label, startMs: turn.startMs, endMs: turn.endMs)
+            let number = numbers[key] ?? numbers.count + 1
+            numbers[key] = number
+            return DiarizedTurn(speakerId: "Speaker \(number)", startMs: turn.startMs, endMs: turn.endMs)
         }
     }
 
@@ -51,18 +41,10 @@ public enum SpeakerAlignment {
         let normalized = normalizeTurns(turns)
         guard !normalized.isEmpty else { return pieces }
         return pieces.map { piece in
-            let speaker = bestSpeaker(
-                startMs: piece.startMs,
-                endMs: piece.endMs,
-                in: normalized,
-                nearestToleranceMs: nearestToleranceMs
-            ) ?? piece.speaker
-            return TimedTextPiece(
-                startMs: piece.startMs,
-                endMs: piece.endMs,
-                text: piece.text,
-                speaker: speaker
-            )
+            var piece = piece
+            piece.speaker = bestSpeaker(startMs: piece.startMs, endMs: piece.endMs, in: normalized, nearestToleranceMs: nearestToleranceMs)
+                ?? piece.speaker
+            return piece
         }
     }
 
@@ -78,30 +60,11 @@ public enum SpeakerAlignment {
         let normalized = normalizeTurns(turns)
         guard !normalized.isEmpty else { return segments }
         return segments.enumerated().map { offset, segment in
-            let speaker = bestSpeaker(
-                startMs: segment.startMs,
-                endMs: segment.endMs,
-                in: normalized,
-                nearestToleranceMs: nearestToleranceMs
-            )
-            return TranscriptSegment(
-                index: offset,
-                startMs: segment.startMs,
-                endMs: segment.endMs,
-                text: segment.text,
-                speaker: speaker
+            TranscriptSegment(
+                index: offset, startMs: segment.startMs, endMs: segment.endMs, text: segment.text,
+                speaker: bestSpeaker(startMs: segment.startMs, endMs: segment.endMs, in: normalized, nearestToleranceMs: nearestToleranceMs)
             )
         }
-    }
-
-    private static func speakerOrder(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        func number(_ label: String) -> Int? {
-            label.split(separator: " ").last.flatMap { Int($0) }
-        }
-        if let l = number(lhs), let r = number(rhs), l != r {
-            return l < r ? .orderedAscending : .orderedDescending
-        }
-        return lhs < rhs ? .orderedAscending : (lhs == rhs ? .orderedSame : .orderedDescending)
     }
 
     private static func bestSpeaker(
@@ -113,39 +76,20 @@ public enum SpeakerAlignment {
         let effectiveEnd = max(endMs, startMs + 1)
         var overlapBySpeaker: [String: Int] = [:]
         for turn in turns {
-            if turn.endMs <= startMs { continue }
             if turn.startMs >= effectiveEnd { break }
             let overlap = min(effectiveEnd, turn.endMs) - max(startMs, turn.startMs)
-            if overlap > 0 {
-                overlapBySpeaker[turn.speakerId, default: 0] += overlap
-            }
+            if overlap > 0 { overlapBySpeaker[turn.speakerId, default: 0] += overlap }
         }
         // Ties go to the lower speaker number, compared numerically ("Speaker 2" before "Speaker 10").
         if let best = overlapBySpeaker.max(by: {
-            if $0.value != $1.value { return $0.value < $1.value }
-            return speakerOrder($0.key, $1.key) == .orderedDescending
+            $0.value == $1.value ? $0.key.compare($1.key, options: .numeric) == .orderedDescending : $0.value < $1.value
         }) {
             return best.key
         }
 
-        // No direct overlap (e.g. tight boundary or short word): pick nearest turn within tolerance.
+        // No direct overlap (e.g. tight boundary or short word): the nearest turn within tolerance, the earlier of two.
         let midpoint = (startMs + effectiveEnd) / 2
-        var bestNearest: (speaker: String, distance: Int)?
-        for turn in turns {
-            let distance: Int
-            if midpoint < turn.startMs {
-                distance = turn.startMs - midpoint
-            } else if midpoint > turn.endMs {
-                distance = midpoint - turn.endMs
-            } else {
-                distance = 0
-            }
-            if distance <= nearestToleranceMs {
-                if bestNearest == nil || distance < bestNearest!.distance {
-                    bestNearest = (turn.speakerId, distance)
-                }
-            }
-        }
-        return bestNearest?.speaker
+        func distance(_ turn: DiarizedTurn) -> Int { max(turn.startMs - midpoint, midpoint - turn.endMs, 0) }
+        return turns.filter { distance($0) <= nearestToleranceMs }.min { distance($0) < distance($1) }?.speakerId
     }
 }
