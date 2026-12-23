@@ -11,18 +11,12 @@ On first use the bench installs the pinned model through `CleanupTaggerModel.ins
 `~/Library/Caches/afterword-hex-cleanup-tagger/root`. From `scripts/cleanup-bench`:
 
 ```bash
-swift run -c release AfterwordCleanupBench --tagger-smoke
 # The shipping stage (CleanupTaggerStage), 205 synthetic pairs:
-swift run -c release AfterwordCleanupBench --stage tagger-prod --concurrency 1
-# ... and 540 real phone transcripts per engine:
-swift run -c release AfterwordCleanupBench --stage tagger-prod --concurrency 1 \
-  --real-asr-dir <keyboard-bench run> --real-asr-engine all
+swift run -c release AfterwordCleanupBench --stage tagger-prod
 ```
 
-`--stage tagger` runs the tagger after Afterword's rules with a chosen ASR policy
-(`--tagger-asr qwen3|parakeet|apple|auto`); `--stage tagger-pre` runs it on the raw transcript
-first, in Hex's order. `--tagger-file <jsonl>` prints the tagger's output for `{"id","ref","text"}`
-lines.
+Running it on 540 real phone transcripts, before Afterword's rules, and with other ASR policies was tried in December:
+the results are in [DECISIONS.md](../../docs/DECISIONS.md) sections 11 and 13.
 
 The package's opt-in real-model test runs the whole install path from the release zip:
 

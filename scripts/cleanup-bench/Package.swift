@@ -5,7 +5,7 @@ import PackageDescription
 let package = Package(
     name: "AfterwordCleanupBench",
     platforms: [
-        .macOS(.v15)
+        .macOS("26.0")
     ],
     dependencies: [
         .package(path: "../../Packages/AfterwordCore")
