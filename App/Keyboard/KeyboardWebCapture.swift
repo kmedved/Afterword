@@ -131,7 +131,15 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         /// The page sent everything it held: its last chunk's number, how many it dropped over its
         /// cap (`KeyboardCaptureChunkQueue`), and the seconds an interruption turned to exact zeros
         /// or kept from arriving at all (`KeyboardCaptureLossMeter`).
-        case stopped(lastSequence: Int?, dropped: Int?, zeroSeconds: Double?, missingSeconds: Double?, interrupted: Bool, stalled: Bool)
+        case stopped(
+            lastSequence: Int?,
+            dropped: Int?,
+            zeroSeconds: Double?,
+            missingSeconds: Double?,
+            missingAtStopSeconds: Double?,
+            interrupted: Bool,
+            stalled: Bool
+        )
         /// What the page found WebKit able to do, as it loads (Hex #3765): Lockdown Mode leaves
         /// the keyboard with no microphone at all (`KeyboardCaptureAvailability`).
         case capability(KeyboardWebCaptureCapability)
@@ -255,6 +263,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
                 dropped: body["dropped"] as? Int,
                 zeroSeconds: body["zeroSeconds"] as? Double,
                 missingSeconds: body["missingSeconds"] as? Double,
+                missingAtStopSeconds: body["missingAtStopSeconds"] as? Double,
                 interrupted: body["interrupted"] as? Bool ?? false,
                 stalled: body["stalled"] as? Bool ?? false
             ))
@@ -572,7 +581,8 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         interrupted,
         stalled,
         zeroSeconds: loss ? loss.zeroSeconds : null,
-        missingSeconds: loss ? loss.missingSeconds : null
+        missingSeconds: loss ? loss.missingSeconds : null,
+        missingAtStopSeconds: loss ? loss.missingAtStopSeconds : null
       });
       if (wasRunning) stopping = null;
       done();

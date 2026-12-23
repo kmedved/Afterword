@@ -1416,16 +1416,21 @@ def local_time(ts, now):
 
 
 def lost_audio(vault, dev, o):
-    """(seconds of exact zeros inside the clip, seconds never recorded) when either is at least GAP_SECONDS, else
-    None. The zeros are the longer of the hub's own scan of the audio and what the capture measured (`zeroSeconds`);
-    the time never recorded only the capture can know (`missingSeconds`)."""
+    """(seconds of exact zeros inside the clip, seconds never recorded mid-clip, seconds never recorded at the end)
+    when any is at least GAP_SECONDS, else None. The zeros are the longer of the hub's own scan of the audio and what
+    the capture measured (`zeroSeconds`); the time never recorded only the capture can know (`missingSeconds`), and
+    `missingAtStopSeconds` says how much of it was still open at Stop (absent from older builds: then all of it reads
+    as mid-clip)."""
     path = audio_path(vault, dev, o)
     silent = max((internal_silence(path) if path else None) or 0.0,
                  o["zeroSeconds"] if is_num(o.get("zeroSeconds")) else 0.0)
-    missing = o["missingSeconds"] if is_num(o.get("missingSeconds")) else 0.0
+    missing = max(0.0, o["missingSeconds"]) if is_num(o.get("missingSeconds")) else 0.0
+    at_end = min(missing, max(0.0, o["missingAtStopSeconds"])) if is_num(o.get("missingAtStopSeconds")) else 0.0
+    mid = missing - at_end
     silent = silent if silent >= GAP_SECONDS else 0.0
-    missing = missing if missing >= GAP_SECONDS else 0.0
-    return (silent, missing) if silent or missing else None
+    mid = mid if mid >= GAP_SECONDS else 0.0
+    at_end = at_end if at_end >= GAP_SECONDS else 0.0
+    return (silent, mid, at_end) if silent or mid or at_end else None
 
 
 def count_by(values):
@@ -1485,10 +1490,14 @@ def find_alerts(vault, now, notified_up_to):
                 reasons = {}
                 silent = max(gaps[o["id"]][0] for o in covered)
                 missing = max(gaps[o["id"]][1] for o in covered)
+                at_end = max(gaps[o["id"]][2] for o in covered)
                 dropped = sum(1 for o in covered if is_int(o.get("droppedChunks")) and o["droppedChunks"] > 0)
                 lost = [f"up to {silent:.1f} s of digital silence inside"] if silent else []
                 lost += [f"up to {missing:.1f} s never recorded"] if missing else []
-                message = (f"{name}: {count} of {total} dictations since {since} lost audio mid-clip "
+                lost += [f"up to {at_end:.1f} s never recorded at the end, before Stop"] if at_end else []
+                # Audio that stopped coming only before Stop (often after the speaker had finished) isn't mid-clip.
+                where = "mid-clip" if silent or missing else "at the end"
+                message = (f"{name}: {count} of {total} dictations since {since} lost audio {where} "
                            f"({'; '.join(lost)}; {dropped} reported dropped chunks; {used}).")
             else:
                 reasons = {}

@@ -185,7 +185,11 @@ in, and the Studio drops every record from an older generation once it sees a ne
 capture lost to an interruption, such as another app taking the audio session: seconds of exact-zero
 samples written inside the clip (runs of 100 ms or more), and seconds of capture time that never
 reached the file (estimated from the clock against the audio written). Either one at 0.1 s or more
-makes `captureComplete` false.
+makes `captureComplete` false. `missingAtStopSeconds` (CBT-97; absent from older builds, when all of
+`missingSeconds` reads as mid-clip) is the part of `missingSeconds` still open at Stop: audio that
+stopped coming before the end, often after the speaker had finished. The keyboard's diagnostics line
+also logs it (`missingAtStopSec`) and the page's own `interrupted` flag (a track muted or ended, a
+context that stopped running, or a capture started over).
 `calibration` appears only on Mic Calibration dictations (Settings › Keyboard & Dictation › Mic
 Calibration, CBT-75) and is optional: records without it read as before, and readers that don't know
 it ignore it.
@@ -780,7 +784,9 @@ for it. The process below needs no labelling from him.
   - **gap**: a clip with 100 ms or more of exact-zero samples inside it (a live microphone never
     gives that: the mic was suspended upstream), whatever `droppedChunks` and `captureComplete` say,
     or one whose capture measured audio lost to an interruption (`zeroSeconds`, `missingSeconds`;
-    only the capture can know about time that never reached the file).
+    only the capture can know about time that never reached the file). Time still missing at Stop
+    (`missingAtStopSeconds`) is reported as lost "at the end", not "mid-clip"; the nightly report
+    counts such a clip as captured short.
 
   At most one alert per device and kind per 6 hours of captures; a phone catching up with
   several bursts at once gets one alert covering them all. Each goes to `alerts.jsonl` (counts,

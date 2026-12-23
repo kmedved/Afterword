@@ -109,10 +109,13 @@ public enum TrainingClipHealth {
         (record.captureComplete == false && measuredLoss(record) == nil) || (record.droppedChunks ?? 0) > 0
     }
 
-    /// The audio the capture itself measured as lost to an interruption (`zeroSeconds` +
-    /// `missingSeconds`), when at least `gapSeconds`; nil otherwise or when it didn't measure.
+    /// The audio the capture itself measured as lost mid-clip to an interruption (`zeroSeconds` +
+    /// `missingSeconds`, less `missingAtStopSeconds`: time still missing at Stop is the clip's end,
+    /// and counts as captured short), when at least `gapSeconds`; nil otherwise or when it didn't
+    /// measure.
     public static func measuredLoss(_ record: TrainingDictationRecord) -> Double? {
-        let lost = max(0, record.zeroSeconds ?? 0) + max(0, record.missingSeconds ?? 0)
+        let missing = max(0, (record.missingSeconds ?? 0) - max(0, record.missingAtStopSeconds ?? 0))
+        let lost = max(0, record.zeroSeconds ?? 0) + missing
         return lost >= gapSeconds ? lost : nil
     }
 

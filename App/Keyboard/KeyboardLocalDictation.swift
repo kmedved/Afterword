@@ -481,10 +481,16 @@ final class KeyboardLocalDictation {
             capturePeak = max(capturePeak, peak)
             onLoudness?(20 * log10(max(peak, 0.000_8)))
             feedLivePreview(data)
-        case .stopped(let lastSequence, let dropped, let zeroSeconds, let missingSeconds, let interrupted, let stalled):
+        case .stopped(let lastSequence, let dropped, let zeroSeconds, let missingSeconds, let missingAtStopSeconds, let interrupted, let stalled):
             linkStalled = linkStalled || stalled
             inputInterrupted = inputInterrupted || interrupted
-            chunks.stopped(lastSequence: lastSequence, dropped: dropped, zeroSeconds: zeroSeconds, missingSeconds: missingSeconds)
+            chunks.stopped(
+                lastSequence: lastSequence,
+                dropped: dropped,
+                zeroSeconds: zeroSeconds,
+                missingSeconds: missingSeconds,
+                missingAtStopSeconds: missingAtStopSeconds
+            )
             if phase == .transcribing { finishCapture(stop: "page") }
         case .failed(let message):
             Logger.keyboard.error("in-keyboard capture failed: \(message, privacy: .public)")
@@ -745,8 +751,10 @@ final class KeyboardLocalDictation {
             complete: ledger.isComplete && pcm.writeErrors == 0 && !linkStalled,
             zeroSeconds: ledger.zeroSeconds,
             missingSeconds: ledger.missingSeconds,
+            missingAtStopSeconds: ledger.missingAtStopSeconds,
             writeErrors: pcm.writeErrors,
-            interrupted: linkStalled || ledger.lostAudio || pcm.writeErrors > 0 || captureEndedEarly
+            interrupted: linkStalled || ledger.lostAudio || pcm.writeErrors > 0 || captureEndedEarly,
+            inputInterrupted: inputInterrupted
         )
         var context = KeyboardTranscriptionContext(
             peak: capturePeak,
@@ -1013,6 +1021,7 @@ final class KeyboardLocalDictation {
         kept.captureComplete = context.capture?.complete ?? ledger.isComplete
         kept.zeroSeconds = context.capture.map { KeyboardTranscriptionContext.Capture.rounded($0.zeroSeconds) }
         kept.missingSeconds = context.capture?.missingSeconds.map(KeyboardTranscriptionContext.Capture.rounded)
+        kept.missingAtStopSeconds = context.capture?.missingAtStopSeconds.map(KeyboardTranscriptionContext.Capture.rounded)
         kept.levels = finished.levels.map {
             TrainingAudioLevels(peakDBFS: $0.peakDBFS, rmsDBFS: $0.rmsDBFS, activeP90DBFS: $0.activeP90DBFS, noiseFloorDBFS: $0.noiseFloorDBFS)
         }
@@ -1317,6 +1326,8 @@ final class KeyboardLocalDictation {
                 ("capture", capture.complete ? "complete" : "incomplete"),
                 ("zeroSec", capture.zeroSeconds > 0 ? KeyboardDiagnosticsLine.seconds(capture.zeroSeconds) : nil),
                 ("missingSec", capture.missingSeconds.flatMap { $0 > 0 ? KeyboardDiagnosticsLine.seconds($0) : nil }),
+                ("missingAtStopSec", capture.missingAtStopSeconds.flatMap { $0 > 0 ? KeyboardDiagnosticsLine.seconds($0) : nil }),
+                ("interrupted", String(capture.inputInterrupted)),
                 ("writeErrors", capture.writeErrors > 0 ? String(capture.writeErrors) : nil),
             ]
         }
@@ -1547,11 +1558,16 @@ struct KeyboardTranscriptionContext: Sendable {
         /// in seconds (`KeyboardCaptureLossMeter`).
         var zeroSeconds: Double = 0
         var missingSeconds: Double?
+        /// The part of `missingSeconds` still open at Stop (nil: not measured).
+        var missingAtStopSeconds: Double?
         /// Chunks the WAV couldn't take.
         var writeErrors = 0
         /// Audio was lost (an interruption of 100 ms or more, a failed write, or a capture that
         /// ended the dictation itself): the strip says so, and Settings' Last dictation.
         var interrupted = false
+        /// The page saw the audio interrupted: a track muted or ended, a context that stopped
+        /// running, or a capture started over (diagnostics only).
+        var inputInterrupted = false
 
         /// Seconds to the millisecond, as the training record keeps them.
         static func rounded(_ seconds: Double) -> Double { (seconds * 1000).rounded() / 1000 }
