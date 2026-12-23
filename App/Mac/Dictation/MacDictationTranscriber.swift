@@ -5,6 +5,60 @@ import Foundation
 import os
 import Speech
 
+/// The speech model a dictation runs on, once Automatic is settled.
+enum MacDictationModel: Hashable, Sendable {
+    /// Both with their variant.
+    case cohere(String)
+    case parakeet(String)
+    case appleSpeech
+
+    init(_ engine: MacDictationEngineChoice, parakeetVariant: String) {
+        switch engine {
+        case .cohere2B: self = .cohere(CohereModelCatalog.cohere2BID)
+        case .cohereNano: self = .cohere(CohereModelCatalog.cohereNanoID)
+        case .parakeet: self = .parakeet(parakeetVariant)
+        case .appleSpeech, .automatic: self = .appleSpeech
+        }
+    }
+
+    /// The transcript engine ID.
+    var engineID: String {
+        switch self {
+        case .cohere: CohereModelCatalog.engineID
+        case .parakeet: ParakeetModelCatalog.engineID
+        case .appleSpeech: AppleSpeechTranscriptionEngine.engineID
+        }
+    }
+
+    /// nil for Apple Speech.
+    var variant: String? {
+        switch self {
+        case .cohere(let variant), .parakeet(let variant): variant
+        case .appleSpeech: nil
+        }
+    }
+
+    /// "Cohere 2.0 (2B)", "Cohere 2.0 Nano", "Fluid Speech Pro", "Apple Speech".
+    var name: String {
+        switch self {
+        case .cohere(CohereModelCatalog.cohere2BID): return "Cohere 2.0 (2B)"
+        case .cohere: return "Cohere 2.0 Nano"
+        case .parakeet(let variant):
+            // "Fluid Speech Pro (Multilingual)" → "Fluid Speech Pro"
+            return ParakeetModelCatalog.displayName(for: variant).prefix { $0 != "(" }.trimmingCharacters(in: .whitespaces)
+        case .appleSpeech: return "Apple Speech"
+        }
+    }
+
+    func supports(_ locale: Locale?) -> Bool {
+        switch self {
+        case .cohere: CohereModelCatalog.supportsLocale(locale)
+        case .parakeet(let variant): ParakeetModelCatalog.supportsLocale(locale, for: variant)
+        case .appleSpeech: true
+        }
+    }
+}
+
 /// What one recognition session is primed with. `contextualStrings` are the personal dictionary's
 /// terms (Apple Speech contextual strings); `boostingTerms` includes pinned project symbols
 /// under their own separate budget for FluidAudio CTC `VocabularyBoostingSession`.
@@ -18,7 +72,7 @@ struct MacDictationRecognitionContext: Sendable, Equatable {
 struct MacDictationTranscription: Sendable, Equatable {
     var rawText: String
     var engineID: String
-    /// Parakeet variant, or nil for Apple Speech.
+    /// The Cohere or Parakeet variant, or nil for Apple Speech.
     var model: String?
     /// Audio the engine received (excludes muted time).
     var audioDurationMs: Int
@@ -34,34 +88,28 @@ protocol MacDictationRecognitionSession: MacDictationSampleSink {
     func cancel()
 }
 
-/// Mac dictation's dedicated, permanently warm speech engine. It has its own Parakeet
-/// `ParakeetModelStore` (its own `AsrManager`), so dictation never waits behind the library's
-/// transcription queue. It never downloads models (Settings → Transcription does); a missing
-/// model is an error, never a silent switch to another engine.
+/// Mac dictation's dedicated, permanently warm speech engine. It has its own model stores, so
+/// dictation never waits behind the library's transcription queue. It never downloads models
+/// (Settings → Transcription does); a missing model is an error, never a silent switch to
+/// another engine.
 actor MacDictationTranscriber {
     enum TranscriberError: LocalizedError, Equatable {
-        case modelNotInstalled(String)
+        case modelNotInstalled(MacDictationModel)
         case appleSpeechUnavailable
         case appleSpeechModelInstalling(String)
         case unsupportedLocale(String)
-        /// Settings is removing this Parakeet variant's files.
-        case modelBeingRemoved(String)
+        /// Settings is removing this model's files.
+        case modelBeingRemoved(MacDictationModel)
         case failed(String)
 
         var errorDescription: String? {
             switch self {
-            case .modelNotInstalled(let variant):
+            case .modelNotInstalled(let model):
+                let variant = model.variant ?? ""
                 let name = ParakeetModelCatalog.preset(for: variant)?.displayName
-                    ?? CohereModelCatalog.preset(for: variant)?.displayName
-                    ?? variant
+                    ?? CohereModelCatalog.preset(for: variant)?.displayName ?? model.name
                 return "Download the \(name) model in Settings → Transcription"
-            case .modelBeingRemoved(let variant):
-                let engineChoice: MacDictationEngineChoice = switch variant {
-                case CohereModelCatalog.cohere2BID: .cohere2B
-                case CohereModelCatalog.cohereNanoID: .cohereNano
-                default: .parakeet
-                }
-                return "\(MacDictationTranscriber.displayName(engineChoice, variant)) is being removed in Settings → Transcription"
+            case .modelBeingRemoved(let model): return "\(model.name) is being removed in Settings → Transcription"
             case .appleSpeechUnavailable: return "Apple Speech isn't available on this Mac"
             case .appleSpeechModelInstalling(let locale): return "Apple Speech is still installing \(locale)"
             case .unsupportedLocale(let locale): return "\(locale) isn't supported by this engine"
@@ -70,12 +118,13 @@ actor MacDictationTranscriber {
         }
     }
 
-    private enum EngineState {
-        case notLoaded
-        case loading(String)
-        case ready(String)
-        case installing(String, String)
-        case failed(String, String)
+    /// What one engine's store holds. Tracked here (not asked of the store) so `beginSession` never
+    /// waits on a store that is busy loading a model.
+    private struct Slot {
+        var loaded: MacDictationModel?
+        var loading: (model: MacDictationModel, task: Task<Void, Error>)?
+
+        func holds(_ model: MacDictationModel) -> Bool { loaded == model || loading?.model == model }
     }
 
     private let log: AppLog
@@ -85,20 +134,18 @@ actor MacDictationTranscriber {
     /// Where the dedicated Parakeet model runs (see `ParakeetDictationCompute`).
     private let compute: ParakeetDictationCompute
     private let decodeGate = MacDictationDecodeGate()
-    /// Live sessions' holds on Parakeet/Cohere variants, and variants fenced off for removal.
+    /// Live sessions' holds on models, and models fenced off for removal.
     private let ledger = MacDictationModelLedger()
-    private var engineState: EngineState = .notLoaded
+    /// "Fluid Speech Pro · ready", for Settings and the HUD.
+    private var statusText = "Not loaded"
     /// Bumped by every warm-up/unload so a slow, superseded load can't overwrite newer state.
     private var stateGeneration = 0
     /// Apple Speech's resolved locale for the requested identifier ("" = system), once installed.
     private var appleSpeechReady: (requested: String, resolved: Locale)?
-    /// Tracked here (not asked of the store) so `beginSession` never waits on a store that is
-    /// busy loading CoreML models.
-    private var parakeetLoaded: String?
-    private var parakeetLoad: (variant: String, task: Task<Void, Error>)?
-    private var cohereLoaded: (variant: String, backend: CohereRuntimeBackend)?
-    private var cohereLoad: (variant: String, backend: CohereRuntimeBackend, task: Task<CohereRuntimeBackend, Error>)?
-    private var lastCohereWakeAt: ContinuousClock.Instant?
+    /// By engine ID (Cohere, Parakeet). Dictation keeps one of them warm; the hub can load Cohere
+    /// beside a Parakeet this Mac dictates with.
+    private var slots: [String: Slot] = [:]
+    private var lastGPUWakeAt: ContinuousClock.Instant?
 
     init(
         parakeetModelsRootURL: URL,
@@ -131,12 +178,8 @@ actor MacDictationTranscriber {
     /// every launch and change numerics.)
     static let defaultCompute: ParakeetDictationCompute = .cpuDecoder
 
-    func installedParakeetVariants() async -> Set<String> {
+    func installedParakeetVariants() -> Set<String> {
         parakeetStore.installedVariantsForDictation()
-    }
-
-    func installedCohereVariants() async -> Set<String> {
-        await cohereStore.installedVariants()
     }
 
     func installedCohereBackends() async -> [String: CohereRuntimeBackend] {
@@ -144,530 +187,156 @@ actor MacDictationTranscriber {
     }
 
     /// Resolves `.automatic` to the best locally installed engine on this Mac; explicit choices stay strict.
-    func resolveEngine(
-        _ engine: MacDictationEngineChoice,
-        parakeetVariant: String
-    ) async -> (engine: MacDictationEngineChoice, parakeetVariant: String) {
-        guard engine == .automatic else { return (engine, parakeetVariant) }
-        let installedCohere = await cohereStore.installedVariants()
-        let installedParakeet = await parakeetStore.installedVariants()
-        return engine.resolved(
-            installedCohereVariants: installedCohere,
-            installedParakeetVariants: installedParakeet,
+    func resolveModel(_ engine: MacDictationEngineChoice, parakeetVariant: String) async -> MacDictationModel {
+        guard engine == .automatic else { return MacDictationModel(engine, parakeetVariant: parakeetVariant) }
+        let resolved = engine.resolved(
+            installedCohereVariants: await cohereStore.installedVariants(),
+            installedParakeetVariants: await parakeetStore.installedVariants(),
             preferredParakeetVariant: parakeetVariant,
             supportsAppleSpeech: SpeechTranscriber.isAvailable,
             chip: MacChipClass.current
         )
+        return MacDictationModel(resolved.engine, parakeetVariant: resolved.parakeetVariant)
     }
+
+    /// Whether `model` can dictate on this Mac now.
+    func isReady(_ model: MacDictationModel) -> Bool {
+        model == .appleSpeech ? SpeechTranscriber.isAvailable : isInstalled(model)
+    }
+
+    private func isInstalled(_ model: MacDictationModel) -> Bool {
+        switch model {
+        case .cohere(let variant): cohereStore.isInstalled(variant: variant)
+        case .parakeet(let variant): parakeetStore.isInstalledForDictation(variant: variant)
+        case .appleSpeech: true
+        }
+    }
+
+    /// `model`'s name with what Cohere runs on: "Cohere 2.0 Nano (Metal 4 GPU)".
+    private func label(_ model: MacDictationModel) -> String {
+        guard case .cohere(let variant) = model, let backend = cohereStore.installedBackend(for: variant) else { return model.name }
+        return "\(model.name) (\(backend.displayName))"
+    }
+
+    // MARK: - Warm-up
 
     /// Loads the engine now so the first dictation is fast (Parakeet / Cohere: dedicated
     /// model store; Apple Speech: checks the locale model and starts its install if missing).
     func warmUp(engine: MacDictationEngineChoice, parakeetVariant: String, locale: Locale?) async throws {
         stateGeneration += 1
         let generation = stateGeneration
-        let resolved = await resolveEngine(engine, parakeetVariant: parakeetVariant)
-        switch resolved.engine {
-        case .automatic:
-            try await warmUpAppleSpeech(locale: locale, generation: generation)
-        case .parakeet:
-            try await warmUpParakeet(variant: resolved.parakeetVariant, locale: locale, generation: generation)
-        case .cohere2B:
-            try await warmUpCohere(choice: .cohere2B, variant: CohereModelCatalog.cohere2BID, locale: locale, generation: generation)
-        case .cohereNano:
-            try await warmUpCohere(choice: .cohereNano, variant: CohereModelCatalog.cohereNanoID, locale: locale, generation: generation)
-        case .appleSpeech:
-            try await warmUpAppleSpeech(locale: locale, generation: generation)
+        let model = await resolveModel(engine, parakeetVariant: parakeetVariant)
+        for other in [CohereModelCatalog.engineID, ParakeetModelCatalog.engineID] where other != model.engineID {
+            await unloadSlot(other)
+        }
+        guard model != .appleSpeech else { return try await warmUpAppleSpeech(locale: locale, generation: generation) }
+        appleSpeechReady = nil
+        let name = label(model)
+        do {
+            guard model.supports(locale) else { throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown") }
+            if slots[model.engineID]?.loaded != model {
+                guard !isFenced(model) else { throw TranscriberError.modelBeingRemoved(model) }
+                guard isInstalled(model) else { throw TranscriberError.modelNotInstalled(model) }
+                setStatus("\(name) · loading…", generation)
+                try await load(model)
+            }
+            setStatus("\(name) · ready", generation)
+        } catch {
+            let problem = switch error as? TranscriberError {
+            case .unsupportedLocale: "language not supported"
+            case .modelBeingRemoved: "being removed"
+            case .modelNotInstalled: "not downloaded"
+            default: "couldn't load"
+            }
+            setStatus("\(name) · \(problem)", generation)
+            throw error
         }
     }
 
     /// Display string for Settings/HUD, e.g. "Fluid Speech Pro · ready".
-    func status() -> String {
-        switch engineState {
-        case .notLoaded: "Not loaded"
-        case .loading(let name): "\(name) · loading…"
-        case .ready(let name): "\(name) · ready"
-        case .installing(let name, let locale): "\(name) · installing \(locale)"
-        case .failed(let name, let reason): "\(name) · \(reason)"
-        }
+    func status() -> String { statusText }
+
+    private func setStatus(_ text: String, _ generation: Int) {
+        guard generation == stateGeneration else { return }
+        statusText = text
     }
 
-    /// Starts a session for one dictation. Must return quickly (the user is already speaking;
-    /// audio that arrives before it returns is buffered by the controller's sink).
-    func beginSession(
-        engine: MacDictationEngineChoice,
-        parakeetVariant: String,
-        context: MacDictationRecognitionContext
-    ) async throws -> any MacDictationRecognitionSession {
-        let resolved = await resolveEngine(engine, parakeetVariant: parakeetVariant)
-        let activeEngine = resolved.engine
-        let activeParakeetVariant = resolved.parakeetVariant
-        switch activeEngine {
-        case .automatic:
-            throw TranscriberError.appleSpeechUnavailable
-        case .parakeet:
-            let variant = activeParakeetVariant
-            let locale = context.locale
-            guard ParakeetModelCatalog.supportsLocale(locale, for: variant) else {
-                throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
+    /// One shared load per model (warm-up and a first press await the same one).
+    private func loadTask(for model: MacDictationModel) -> Task<Void, Error> {
+        if let loading = slots[model.engineID]?.loading, loading.model == model { return loading.task }
+        let (cohereStore, parakeetStore, compute) = (cohereStore, parakeetStore, compute)
+        let task = Task {
+            switch model {
+            case .cohere(let variant): _ = try await cohereStore.loadInstalledForDictation(variant: variant)
+            case .parakeet(let variant): try await parakeetStore.loadInstalledForDictation(variant: variant, compute: compute)
+            case .appleSpeech: break
             }
-            // The session holds `variant` until it finishes or is cancelled, so Settings can't
-            // remove it between windows (no new hold while a removal is fenced).
-            ledger.liftFenceIfSettled(variant, isInstalled: { parakeetStore.isInstalledForDictation(variant: variant) })
-            guard ledger.hold(variant) else {
-                throw TranscriberError.modelBeingRemoved(variant)
-            }
-            let ledger = ledger
-            if parakeetLoaded != variant, parakeetLoad?.variant != variant {
-                guard parakeetStore.isInstalledForDictation(variant: variant) else {
-                    ledger.release(variant)
-                    engineState = .failed(Self.displayName(.parakeet, variant), "not downloaded")
-                    throw TranscriberError.modelNotInstalled(variant)
-                }
-                // Not loaded yet (first press, or after a switch): load in the background; the
-                // first window decode waits for it.
-                _ = parakeetLoadTask(for: variant)
-                Task { try? await self.warmUp(engine: .parakeet, parakeetVariant: variant, locale: locale) }
-            }
-            let store = parakeetStore
-            let gate = decodeGate
-            let compute = compute
-            let booster = context.vocabularyBoostingEnabled && !context.boostingTerms.isEmpty ? vocabularyBooster : nil
-            let boostingTerms = context.boostingTerms
-            let parakeetDecode: @Sendable ([Float]) async throws -> String = { samples in
-                do {
-                    return try await gate.run {
-                        if let booster, booster.isInstalled() {
-                            let decoded = try await store.transcribeDictationSamplesWithTimings(
-                                samples,
-                                locale: locale,
-                                variant: variant,
-                                compute: compute
-                            )
-                            return await booster.rescoreIfApplicable(
-                                text: decoded.text,
-                                tokenTimings: decoded.tokenTimings,
-                                audioSamples: samples,
-                                terms: boostingTerms
-                            )
-                        }
-                        return try await store.transcribeDictationSamples(samples, locale: locale, variant: variant, compute: compute)
-                    }
-                } catch {
-                    throw Self.mapError(error)
-                }
-            }
-            var configuration = WhisperUtteranceDecoder.Configuration.parakeet
-            configuration.minimumClipSamples = ParakeetModelStore.dictationMinimumSamples
-            return MacWindowDictationSession(
-                engineID: ParakeetModelCatalog.engineID,
-                variant: variant,
-                configuration: configuration,
-                cadence: 0.8,
-                onEnd: { ledger.release(variant) },
-                decode: parakeetDecode
-            )
-        case .cohere2B, .cohereNano:
-            let variant = activeEngine.cohereVariantID ?? CohereModelCatalog.cohereNanoID
-            let locale = context.locale
-            guard CohereModelCatalog.supportsLocale(locale) else {
-                throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
-            }
-            ledger.liftFenceIfSettled(variant, isInstalled: { cohereStore.isInstalled(variant: variant) })
-            guard ledger.hold(variant) else {
-                throw TranscriberError.modelBeingRemoved(variant)
-            }
-            let ledger = ledger
-            if cohereLoaded?.variant != variant, cohereLoad?.variant != variant {
-                guard let targetBackend = await cohereStore.preferredBackend(for: variant) else {
-                    ledger.release(variant)
-                    engineState = .failed(Self.displayName(activeEngine, variant), "not downloaded")
-                    throw TranscriberError.modelNotInstalled(variant)
-                }
-                _ = cohereLoadTask(for: variant, backend: targetBackend)
-                Task { try? await self.warmUp(engine: activeEngine, parakeetVariant: activeParakeetVariant, locale: locale) }
-            }
-            let store = cohereStore
-            let gate = decodeGate
-            // Lightweight coalesced GPU clock wake (~0.3 ms mel pass) when Metal 4 is loaded;
-            // skips if already woken within 1 s or if the decode gate is busy.
-            if cohereLoaded?.variant == variant, cohereLoaded?.backend == .metal4 {
-                let now = ContinuousClock.now
-                let shouldWake = lastCohereWakeAt.map { (now - $0) >= .seconds(1) } ?? true
-                if shouldWake {
-                    lastCohereWakeAt = now
-                    Task.detached(priority: .userInitiated) {
-                        await gate.tryRunIfIdle {
-                            await store.wakeDictationGPU(variant: variant)
-                        }
-                    }
-                }
-            }
-            return MacWindowDictationSession(
-                engineID: CohereModelCatalog.engineID,
-                variant: variant,
-                configuration: .cohere,
-                cadence: 0.3,
-                onEnd: { ledger.release(variant) }
-            ) { samples in
-                do {
-                    return try await gate.run {
-                        try await store.transcribeDictationWindow(
-                            samples: samples, locale: locale, variant: variant, includeTiming: false
-                        ).text
-                    }
-                } catch {
-                    throw Self.mapError(error)
-                }
-            }
-        case .appleSpeech:
-            let resolved: Locale
-            if let ready = appleSpeechReady, ready.requested == Self.localeKey(context.locale) {
-                resolved = ready.resolved
-            } else {
-                resolved = try await resolveAppleSpeechLocale(context.locale)
-            }
-            return MacAppleSpeechDictationSession(locale: resolved, contextualStrings: context.contextualStrings)
         }
+        slots[model.engineID] = Slot(loading: (model, task))
+        return task
     }
 
-    /// Settings wants to delete `variant`'s files. Returns false (refuse; nothing unloaded) while a
-    /// live dictation session holds the model (from `beginSession` until its `finish` returns or
-    /// `cancel` is called); otherwise fences the variant (no new session, warm-up, or load can
-    /// claim it until its files are gone, or for `MacDictationModelLedger.fenceLifetime` if the
-    /// removal never happens), unloads it, and returns true only once it is really released. An
-    /// unload that can't finish (an in-flight decode or load outlasting the timeout) returns false
-    /// and lifts the fence.
-    func releaseForRemoval(variant: String) async -> Bool {
-        guard ledger.fence(variant) else {
-            log.info("Dictation holds Parakeet '\(variant)' in a live session; not releasing it")
-            return false
+    private func load(_ model: MacDictationModel) async throws {
+        let start = ContinuousClock.now
+        let task = loadTask(for: model)
+        // Superseded meanwhile (unloaded, another model): the slot is no longer this load's.
+        func settle(_ slot: Slot?) -> Bool {
+            guard slots[model.engineID]?.loading?.task == task else { return false }
+            slots[model.engineID] = slot
+            return true
         }
-        let wasCurrent = parakeetLoaded == variant || parakeetLoad?.variant == variant
-        if parakeetLoad?.variant == variant {
-            // A cancelled load never installs its model (the store checks after loading).
-            parakeetLoad?.task.cancel()
-            parakeetLoad = nil
-        }
-        if parakeetLoaded == variant {
-            parakeetLoaded = nil
-        }
-        guard await parakeetStore.releaseDictationModel(variant: variant) else {
-            ledger.unfence(variant)
-            log.warning("Dictation could not release Parakeet '\(variant)' for removal")
-            return false
-        }
-        if wasCurrent {
-            stateGeneration += 1
-            engineState = .notLoaded
-        }
-        return true
-    }
-
-    #if AFTERWORD_OWNER_BUILD
-    /// Best-effort warm of Cohere 2.0 (2B) + Metal 4 GPU clocks when a remote phone/Air starts
-    /// dictating (`GET /v1/ping` → `hub-transcribe.sock`). Never evicts another warm variant and
-    /// skips immediately if `decodeGate` is busy.
-    func warmCohere2BForHub() async {
-        let variant = CohereModelCatalog.cohere2BID
-        ledger.liftFenceIfSettled(variant, isInstalled: { cohereStore.isInstalled(variant: variant) })
-        guard !ledger.isFenced(variant) else { return }
-        if let loaded = cohereLoaded, loaded.variant != variant { return }
-        let store = cohereStore
-        let gate = decodeGate
-        await gate.tryRunIfIdle(asWarm: true) { [weak self] in
-            guard let self else { return }
-            if await self.ensureCohere2BLoadedForHub() == nil {
-                await self.wakeCohere2BGPUIfNeeded(store: store, variant: variant)
-            }
-        }
-    }
-
-    private func wakeCohere2BGPUIfNeeded(store: CohereModelStore, variant: String) async {
-        guard cohereLoaded?.variant == variant, cohereLoaded?.backend == .metal4 else { return }
-        let now = ContinuousClock.now
-        let shouldWake = lastCohereWakeAt.map { (now - $0) >= .seconds(1) } ?? true
-        guard shouldWake else { return }
-        lastCohereWakeAt = now
-        await store.wakeDictationGPU(variant: variant)
-    }
-
-    /// Ensures Cohere 2.0 (2B) is loaded without replacing a different warm model (e.g. Nano on Air).
-    /// Returns an error message on failure, or nil when 2B is ready.
-    private func ensureCohere2BLoadedForHub() async -> String? {
-        let variant = CohereModelCatalog.cohere2BID
-        if cohereLoaded?.variant == variant { return nil }
-        if let loaded = cohereLoaded, loaded.variant != variant {
-            return "another dictation model is active"
-        }
-        if let inflight = cohereLoad, inflight.variant != variant {
-            return "another dictation model is loading"
-        }
-        guard let targetBackend = await cohereStore.preferredBackend(for: variant) else {
-            return "Cohere 2.0 (2B) not installed"
-        }
-        let task = cohereLoadTask(for: variant, backend: targetBackend)
         do {
-            let actualBackend = try await task.value
-            if cohereLoad?.task == task {
-                cohereLoad = nil
-                cohereLoaded = (variant, actualBackend)
-                log.info("Hub loaded Cohere '\(variant)' (\(actualBackend.displayName))")
+            try await task.value
+            if settle(Slot(loaded: model)) {
+                log.info("Dictation loaded \(label(model)) in \(Self.milliseconds(ContinuousClock.now - start)) ms")
             }
-            return nil
         } catch {
-            if cohereLoad?.task == task { cohereLoad = nil }
-            return Self.mapError(error).localizedDescription
+            _ = settle(nil)
+            let mapped = Self.mapError(error, model: model)
+            log.error("Dictation could not load \(label(model)): \(mapped.localizedDescription)")
+            throw mapped
         }
-    }
-
-    /// Stateless Cohere 2.0 (2B) decode for a paired iPhone or Mac over Tailscale (`POST /v1/transcribe`).
-    /// Acquires `decodeGate` non-blockingly BEFORE loading so a busy decode returns `busy` immediately
-    /// without stalling or replacing another warm model.
-    func transcribeForHub(samples: [Float], locale: Locale?) async -> HubTranscribeSocketServer.Response {
-        let variant = CohereModelCatalog.cohere2BID
-        guard CohereModelCatalog.supportsLocale(locale) else {
-            return .error(code: "invalid", message: "locale not supported")
-        }
-        ledger.liftFenceIfSettled(variant, isInstalled: { cohereStore.isInstalled(variant: variant) })
-        guard ledger.hold(variant) else {
-            return .error(code: "unavailable", message: "Cohere 2.0 (2B) is being removed")
-        }
-        defer { ledger.release(variant) }
-
-        let store = cohereStore
-        let gate = decodeGate
-        let audioMs = Int((Double(samples.count) / 16.0).rounded())
-        guard let response = await gate.tryRunDecodeWaitingOnlyOnWarm({ [weak self] () async -> HubTranscribeSocketServer.Response in
-            guard let self else {
-                return .error(code: "unavailable", message: "transcriber unavailable")
-            }
-            if let loadError = await self.ensureCohere2BLoadedForHub() {
-                return .error(code: "unavailable", message: loadError)
-            }
-            let started = ContinuousClock.now
-            do {
-                let text = try await WhisperUtteranceDecoder.decode(
-                    samples: samples,
-                    configuration: .cohere
-                ) { slice in
-                    try await store.transcribeDictationWindow(
-                        samples: slice,
-                        locale: locale,
-                        variant: variant,
-                        includeTiming: false
-                    ).text
-                }
-                let asrMs = Self.milliseconds(ContinuousClock.now - started)
-                return .ok(
-                    text: text.trimmingCharacters(in: .whitespacesAndNewlines),
-                    engine: variant,
-                    asrMs: asrMs,
-                    audioMs: audioMs
-                )
-            } catch {
-                return .error(code: "failed", message: Self.mapError(error).localizedDescription)
-            }
-        }) else {
-            return .error(code: "busy", message: "hub engine busy")
-        }
-        return response
-    }
-    #endif
-
-    func releaseCohereForRemoval(variant: String) async -> Bool {
-        guard ledger.fence(variant) else {
-            log.info("Dictation holds Cohere '\(variant)' in a live session; not releasing it")
-            return false
-        }
-        let wasCurrent = cohereLoaded?.variant == variant || cohereLoad?.variant == variant
-        if cohereLoad?.variant == variant {
-            cohereLoad?.task.cancel()
-            cohereLoad = nil
-        }
-        if cohereLoaded?.variant == variant {
-            cohereLoaded = nil
-        }
-        guard await cohereStore.releaseDictationModel(variant: variant) else {
-            ledger.unfence(variant)
-            log.warning("Dictation could not release Cohere '\(variant)' for removal")
-            return false
-        }
-        if wasCurrent {
-            stateGeneration += 1
-            engineState = .notLoaded
-        }
-        return true
     }
 
     /// Frees the model (dictation turned off, or the engine is reloading).
     func unload() async {
         stateGeneration += 1
         appleSpeechReady = nil
-        engineState = .notLoaded
-        await unloadParakeet()
-        await unloadCohere()
+        statusText = "Not loaded"
+        await unloadSlot(ParakeetModelCatalog.engineID)
+        await unloadSlot(CohereModelCatalog.engineID)
         await vocabularyBooster?.unload()
     }
 
-    // MARK: - Warm-up
-
-    private func warmUpParakeet(variant: String, locale: Locale?, generation: Int) async throws {
-        appleSpeechReady = nil
-        await unloadCohere()
-        let name = Self.displayName(.parakeet, variant)
-        guard ParakeetModelCatalog.supportsLocale(locale, for: variant) else {
-            setState(.failed(name, "language not supported"), generation)
-            throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
-        }
-        if parakeetLoaded == variant {
-            setState(.ready(name), generation)
-            return
-        }
-        ledger.liftFenceIfSettled(variant, isInstalled: { parakeetStore.isInstalledForDictation(variant: variant) })
-        guard !ledger.isFenced(variant) else {
-            setState(.failed(name, "being removed"), generation)
-            throw TranscriberError.modelBeingRemoved(variant)
-        }
-        guard parakeetStore.isInstalledForDictation(variant: variant) else {
-            setState(.failed(name, "not downloaded"), generation)
-            throw TranscriberError.modelNotInstalled(variant)
-        }
-        setState(.loading(name), generation)
-        let start = ContinuousClock.now
-        let task = parakeetLoadTask(for: variant)
-        do {
-            try await task.value
-        } catch {
-            if parakeetLoad?.task == task { parakeetLoad = nil }
-            let mapped = Self.mapError(error)
-            setState(.failed(name, "couldn't load"), generation)
-            log.error("Dictation could not load Parakeet '\(variant)': \(mapped.localizedDescription)")
-            throw mapped
-        }
-        if parakeetLoad?.task == task {
-            parakeetLoad = nil
-            parakeetLoaded = variant
-            log.info("Dictation loaded Parakeet '\(variant)' in \(Self.milliseconds(ContinuousClock.now - start)) ms")
-        }
-        setState(.ready(name), generation)
-    }
-
-    /// One shared load per variant (warm-up and a first press await the same one).
-    private func parakeetLoadTask(for variant: String) -> Task<Void, Error> {
-        if let load = parakeetLoad, load.variant == variant { return load.task }
-        let store = parakeetStore
-        let compute = compute
-        let task = Task { try await store.loadInstalledForDictation(variant: variant, compute: compute) }
-        parakeetLoad = (variant, task)
-        parakeetLoaded = nil
-        return task
-    }
-
-    private func unloadParakeet() async {
-        parakeetLoad?.task.cancel()
-        parakeetLoad = nil
-        parakeetLoaded = nil
-        if !(await parakeetStore.unloadDictationModel()) {
+    private func unloadSlot(_ engineID: String) async {
+        slots.removeValue(forKey: engineID)?.loading?.task.cancel()
+        if engineID == CohereModelCatalog.engineID {
+            lastGPUWakeAt = nil
+            await cohereStore.unloadDictationModel()
+        } else if !(await parakeetStore.unloadDictationModel()) {
             log.warning("Dictation could not free its Parakeet model yet (in-flight work outlasted the timeout)")
         }
     }
 
-    private func warmUpCohere(
-        choice: MacDictationEngineChoice,
-        variant: String,
-        locale: Locale?,
-        generation: Int
-    ) async throws {
-        appleSpeechReady = nil
-        await unloadParakeet()
-        let baseName = Self.displayName(choice, variant)
-        let desiredBackend = await cohereStore.preferredBackend(for: variant)
-        let pendingName = baseName + (desiredBackend.map { " (\($0.displayName))" } ?? "")
-        guard CohereModelCatalog.supportsLocale(locale) else {
-            setState(.failed(pendingName, "language not supported"), generation)
-            throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown")
-        }
-        if let loaded = cohereLoaded, loaded.variant == variant, loaded.backend == desiredBackend {
-            setState(.ready("\(baseName) (\(loaded.backend.displayName))"), generation)
-            return
-        }
-        ledger.liftFenceIfSettled(variant, isInstalled: { cohereStore.isInstalled(variant: variant) })
-        guard !ledger.isFenced(variant) else {
-            setState(.failed(pendingName, "being removed"), generation)
-            throw TranscriberError.modelBeingRemoved(variant)
-        }
-        guard let targetBackend = desiredBackend else {
-            setState(.failed(baseName, "not downloaded"), generation)
-            throw TranscriberError.modelNotInstalled(variant)
-        }
-        // If upgrading/switching backend for an already-loaded variant (e.g. Core ML → Metal 4),
-        // release the stale runner in the dictation store first so the new backend actually loads.
-        if let loaded = cohereLoaded, loaded.variant == variant, loaded.backend != targetBackend {
-            await unloadCohere()
-        } else if let inflight = cohereLoad, inflight.variant == variant, inflight.backend != targetBackend {
-            inflight.task.cancel()
-            cohereLoad = nil
-            await cohereStore.unloadDictationModel()
-        }
-        setState(.loading(pendingName), generation)
-        let start = ContinuousClock.now
-        let task = cohereLoadTask(for: variant, backend: targetBackend)
-        let actualBackend: CohereRuntimeBackend
-        do {
-            actualBackend = try await task.value
-        } catch {
-            if cohereLoad?.task == task { cohereLoad = nil }
-            let mapped = Self.mapError(error)
-            setState(.failed(pendingName, "couldn't load"), generation)
-            log.error("Dictation could not load Cohere '\(variant)': \(mapped.localizedDescription)")
-            throw mapped
-        }
-        if cohereLoad?.task == task {
-            cohereLoad = nil
-            cohereLoaded = (variant, actualBackend)
-            log.info("Dictation loaded Cohere '\(variant)' (\(actualBackend.displayName)) in \(Self.milliseconds(ContinuousClock.now - start)) ms")
-        }
-        setState(.ready("\(baseName) (\(actualBackend.displayName))"), generation)
-    }
-
-    private func cohereLoadTask(for variant: String, backend: CohereRuntimeBackend) -> Task<CohereRuntimeBackend, Error> {
-        if let load = cohereLoad, load.variant == variant, load.backend == backend { return load.task }
-        let store = cohereStore
-        let task = Task { try await store.loadInstalledForDictation(variant: variant) }
-        cohereLoad = (variant, backend, task)
-        cohereLoaded = nil
-        return task
-    }
-
-    private func unloadCohere() async {
-        cohereLoad?.task.cancel()
-        cohereLoad = nil
-        cohereLoaded = nil
-        lastCohereWakeAt = nil
-        await cohereStore.unloadDictationModel()
-    }
-
     private func warmUpAppleSpeech(locale: Locale?, generation: Int) async throws {
-        let name = Self.displayName(.appleSpeech, nil)
-        // Switching engines frees the Parakeet and Cohere models.
-        await unloadParakeet()
-        await unloadCohere()
+        let name = MacDictationModel.appleSpeech.name
         let resolved: Locale
         do {
             resolved = try await resolveAppleSpeechLocale(locale)
         } catch let error as TranscriberError {
-            switch error {
-            case .appleSpeechModelInstalling(let id): setState(.installing(name, id), generation)
-            case .unsupportedLocale: setState(.failed(name, "language not supported"), generation)
-            default: setState(.failed(name, "unavailable"), generation)
+            let problem = switch error {
+            case .appleSpeechModelInstalling(let id): "installing \(id)"
+            case .unsupportedLocale: "language not supported"
+            default: "unavailable"
             }
+            setStatus("\(name) · \(problem)", generation)
             throw error
         }
-        setState(.loading(name), generation)
+        setStatus("\(name) · loading…", generation)
         let start = ContinuousClock.now
         await MacAppleSpeechDictationSession.prewarm(locale: resolved)
         log.info("Dictation prepared Apple Speech (\(resolved.identifier)) in \(Self.milliseconds(ContinuousClock.now - start)) ms")
-        setState(.ready(name), generation)
+        setStatus("\(name) · ready", generation)
     }
 
     /// Checks Apple's model for `locale` (starting its install if missing) and resolves it.
@@ -686,47 +355,224 @@ actor MacDictationTranscriber {
         guard let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: requested) else {
             throw TranscriberError.unsupportedLocale(requested.identifier)
         }
-        appleSpeechReady = (Self.localeKey(locale), resolved)
+        appleSpeechReady = (locale?.identifier ?? "", resolved)
         return resolved
     }
 
-    private func setState(_ state: EngineState, _ generation: Int) {
-        guard generation == stateGeneration else { return }
-        engineState = state
+    // MARK: - Sessions
+
+    /// Starts a session for one dictation. Must return quickly (the user is already speaking;
+    /// audio that arrives before it returns is buffered by the controller's sink).
+    func beginSession(
+        engine: MacDictationEngineChoice,
+        parakeetVariant: String,
+        context: MacDictationRecognitionContext
+    ) async throws -> any MacDictationRecognitionSession {
+        let model = await resolveModel(engine, parakeetVariant: parakeetVariant)
+        let locale = context.locale
+        if model == .appleSpeech {
+            let resolved = if let ready = appleSpeechReady, ready.requested == locale?.identifier ?? "" {
+                ready.resolved
+            } else {
+                try await resolveAppleSpeechLocale(locale)
+            }
+            return MacAppleSpeechDictationSession(locale: resolved, contextualStrings: context.contextualStrings)
+        }
+        guard model.supports(locale) else { throw TranscriberError.unsupportedLocale(locale?.identifier ?? "unknown") }
+        // The session holds the model until it finishes or is cancelled, so Settings can't remove it
+        // between windows (no new hold while a removal is fenced).
+        liftFenceIfSettled(model)
+        guard ledger.hold(model) else { throw TranscriberError.modelBeingRemoved(model) }
+        if slots[model.engineID]?.holds(model) != true {
+            guard isInstalled(model) else {
+                ledger.release(model)
+                statusText = "\(model.name) · not downloaded"
+                throw TranscriberError.modelNotInstalled(model)
+            }
+            // Not loaded yet (first press, or after a switch): load in the background; the first
+            // window decode waits for it.
+            _ = loadTask(for: model)
+            Task { try? await self.warmUp(engine: engine, parakeetVariant: parakeetVariant, locale: locale) }
+        }
+        if claimGPUWake(model) {
+            // Skipped when the decode gate is busy: the GPU is awake then.
+            let (gate, store, variant) = (decodeGate, cohereStore, model.variant ?? "")
+            Task.detached(priority: .userInitiated) {
+                await gate.tryRunIfIdle { await store.wakeDictationGPU(variant: variant) }
+            }
+        }
+        let (ledger, gate, decode) = (ledger, decodeGate, windowDecoder(for: model, context: context))
+        var configuration = WhisperUtteranceDecoder.Configuration.cohere
+        if case .parakeet = model {
+            configuration = .parakeet
+            configuration.minimumClipSamples = ParakeetModelStore.dictationMinimumSamples
+        }
+        return MacWindowDictationSession(
+            model: model,
+            configuration: configuration,
+            cadence: configuration == .cohere ? 0.3 : 0.8,
+            onEnd: { ledger.release(model) },
+            decode: { samples in
+                do {
+                    return try await gate.run { try await decode(samples) }
+                } catch {
+                    throw Self.mapError(error, model: model)
+                }
+            }
+        )
     }
 
-    // MARK: - Helpers
-
-    private static func localeKey(_ locale: Locale?) -> String {
-        locale?.identifier ?? ""
-    }
-
-    /// "Fluid Speech Pro", "Parakeet TDT v3", "Cohere 2.0 (2B)", "Cohere 2.0 Nano", "Apple Speech".
-    static func displayName(_ engine: MacDictationEngineChoice, _ variant: String?) -> String {
-        switch engine {
-        case .automatic:
-            return "Automatic"
-        case .appleSpeech:
-            return "Apple Speech"
-        case .cohere2B:
-            return "Cohere 2.0 (2B)"
-        case .cohereNano:
-            return "Cohere 2.0 Nano"
-        case .parakeet:
-            let full = ParakeetModelCatalog.displayName(for: variant ?? "")
-            if let paren = full.range(of: " (") { return String(full[..<paren.lowerBound]) }
-            return full
+    private func windowDecoder(
+        for model: MacDictationModel, context: MacDictationRecognitionContext
+    ) -> WhisperUtteranceDecoder.WindowDecoder {
+        let locale = context.locale
+        guard case .parakeet(let variant) = model else {
+            let (store, variant) = (cohereStore, model.variant ?? "")
+            return { try await store.transcribeDictationWindow(samples: $0, locale: locale, variant: variant, includeTiming: false).text }
+        }
+        let (store, compute) = (parakeetStore, compute)
+        guard context.vocabularyBoostingEnabled, !context.boostingTerms.isEmpty,
+              let booster = vocabularyBooster, booster.isInstalled() else {
+            return { try await store.transcribeDictationSamples($0, locale: locale, variant: variant, compute: compute) }
+        }
+        return { samples in
+            let decoded = try await store.transcribeDictationSamplesWithTimings(samples, locale: locale, variant: variant, compute: compute)
+            return await booster.rescoreIfApplicable(
+                text: decoded.text, tokenTimings: decoded.tokenTimings, audioSamples: samples, terms: context.boostingTerms
+            )
         }
     }
 
-    static func mapError(_ error: Error) -> Error {
+    /// Whether to wake the GPU's clocks now (a ~0.3 ms mel pass): Cohere is loaded, and nothing woke
+    /// it in the last second.
+    private func claimGPUWake(_ model: MacDictationModel) -> Bool {
+        let now = ContinuousClock.now
+        guard case .cohere = model, slots[model.engineID]?.loaded == model,
+              lastGPUWakeAt.map({ now - $0 >= .seconds(1) }) ?? true else { return false }
+        lastGPUWakeAt = now
+        return true
+    }
+
+    // MARK: - Removal
+
+    /// Settings wants to delete `model`'s files. Returns false (refuse; nothing unloaded) while a
+    /// live dictation session holds the model (from `beginSession` until its `finish` returns or
+    /// `cancel` is called); otherwise fences the model (no new session, warm-up, or load can
+    /// claim it until its files are gone, or for `MacDictationModelLedger.fenceLifetime` if the
+    /// removal never happens), unloads it, and returns true only once it is really released. An
+    /// unload that can't finish (an in-flight decode or load outlasting the timeout) returns false
+    /// and lifts the fence.
+    func releaseForRemoval(_ model: MacDictationModel) async -> Bool {
+        guard ledger.fence(model) else {
+            log.info("Dictation holds \(model.name) in a live session; not releasing it")
+            return false
+        }
+        let wasCurrent = slots[model.engineID]?.holds(model) == true
+        if wasCurrent {
+            // A cancelled load never installs its model (the store checks after loading).
+            slots.removeValue(forKey: model.engineID)?.loading?.task.cancel()
+        }
+        let released = switch model {
+        case .cohere(let variant): await cohereStore.releaseDictationModel(variant: variant)
+        case .parakeet(let variant): await parakeetStore.releaseDictationModel(variant: variant)
+        case .appleSpeech: true
+        }
+        guard released else {
+            ledger.unfence(model)
+            log.warning("Dictation could not release \(model.name) for removal")
+            return false
+        }
+        if wasCurrent {
+            stateGeneration += 1
+            statusText = "Not loaded"
+        }
+        return true
+    }
+
+    private func isFenced(_ model: MacDictationModel) -> Bool {
+        liftFenceIfSettled(model)
+        return ledger.isFenced(model)
+    }
+
+    private func liftFenceIfSettled(_ model: MacDictationModel) {
+        ledger.liftFenceIfSettled(model) { isInstalled(model) }
+    }
+
+    // MARK: - Hub (a paired iPhone's or Mac's dictations, decoded here)
+
+    #if AFTERWORD_OWNER_BUILD
+    private static let hubModel = MacDictationModel.cohere(CohereModelCatalog.cohere2BID)
+
+    /// Best-effort warm of Cohere 2.0 (2B) + Metal 4 GPU clocks when a remote phone/Air starts
+    /// dictating (`GET /v1/ping` → `hub-transcribe.sock`). Never evicts another warm variant and
+    /// skips immediately if `decodeGate` is busy.
+    func warmCohere2BForHub() async {
+        let model = Self.hubModel
+        guard !isFenced(model), slots[model.engineID]?.loaded ?? model == model else { return }
+        let store = cohereStore
+        await decodeGate.tryRunIfIdle(asWarm: true) { [weak self] in
+            guard let self, await self.loadHubModel() == nil, await self.claimGPUWake(model) else { return }
+            await store.wakeDictationGPU(variant: model.variant ?? "")
+        }
+    }
+
+    /// Ensures Cohere 2.0 (2B) is loaded without replacing a different warm model (e.g. Nano on Air).
+    /// Returns an error message on failure, or nil when 2B is ready.
+    private func loadHubModel() async -> String? {
+        let model = Self.hubModel
+        if let slot = slots[model.engineID] {
+            if slot.loaded == model { return nil }
+            guard slot.holds(model) else { return "another dictation model is \(slot.loaded == nil ? "loading" : "active")" }
+        }
+        guard isInstalled(model) else { return "Cohere 2.0 (2B) not installed" }
+        do {
+            try await load(model)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// Stateless Cohere 2.0 (2B) decode for a paired iPhone or Mac over Tailscale (`POST /v1/transcribe`).
+    /// Acquires `decodeGate` non-blockingly BEFORE loading so a busy decode returns `busy` immediately
+    /// without stalling or replacing another warm model.
+    func transcribeForHub(samples: [Float], locale: Locale?) async -> HubTranscribeSocketServer.Response {
+        let model = Self.hubModel
+        guard model.supports(locale) else { return .error(code: "invalid", message: "locale not supported") }
+        liftFenceIfSettled(model)
+        guard ledger.hold(model) else {
+            return .error(code: "unavailable", message: "Cohere 2.0 (2B) is being removed")
+        }
+        defer { ledger.release(model) }
+        let decode = windowDecoder(for: model, context: MacDictationRecognitionContext(locale: locale, contextualStrings: []))
+        let response = await decodeGate.tryRunDecodeWaitingOnlyOnWarm { [weak self] () async -> HubTranscribeSocketServer.Response in
+            guard let self else { return .error(code: "unavailable", message: "transcriber unavailable") }
+            if let problem = await self.loadHubModel() { return .error(code: "unavailable", message: problem) }
+            let started = ContinuousClock.now
+            do {
+                let text = try await WhisperUtteranceDecoder.decode(samples: samples, configuration: .cohere, decode: decode)
+                return .ok(
+                    text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                    engine: model.variant ?? "",
+                    asrMs: Self.milliseconds(ContinuousClock.now - started),
+                    audioMs: samples.count / 16
+                )
+            } catch {
+                return .error(code: "failed", message: Self.mapError(error, model: model).localizedDescription)
+            }
+        }
+        return response ?? .error(code: "busy", message: "hub engine busy")
+    }
+    #endif
+
+    // MARK: - Helpers
+
+    private static func mapError(_ error: Error, model: MacDictationModel) -> Error {
         switch error {
-        case is CancellationError:
+        case is CancellationError, is TranscriberError:
             return error
-        case let error as TranscriberError:
-            return error
-        case ParakeetDictationModelError.notInstalled(let variant):
-            return TranscriberError.modelNotInstalled(variant)
+        case ParakeetDictationModelError.notInstalled:
+            return TranscriberError.modelNotInstalled(model)
         case let error as TranscriptionError:
             switch error {
             case .unsupportedLocale(let locale): return TranscriberError.unsupportedLocale(locale)
@@ -740,10 +586,7 @@ actor MacDictationTranscriber {
         }
     }
 
-    static func milliseconds(_ duration: Duration) -> Int {
-        let (seconds, attoseconds) = duration.components
-        return Int(seconds) * 1_000 + Int(attoseconds / 1_000_000_000_000_000)
-    }
+    static func milliseconds(_ duration: Duration) -> Int { Int(duration / .milliseconds(1)) }
 }
 
 // MARK: - Decode serialization
@@ -813,7 +656,7 @@ private actor MacDictationDecodeGate {
 
 // MARK: - Model holds
 
-/// Which Parakeet variants live dictation sessions hold, and which Settings has fenced off for
+/// Which models live dictation sessions hold, and which Settings has fenced off for
 /// removal. Synchronous (a lock, not an actor hop) so a session's hold ends the instant it
 /// finishes or is cancelled, and holding and fencing exclude each other atomically.
 final class MacDictationModelLedger: Sendable {
@@ -821,53 +664,53 @@ final class MacDictationModelLedger: Sendable {
     static let fenceLifetime: Duration = .seconds(30)
 
     private struct State {
-        var holds: [String: Int] = [:]
-        var fences: [String: ContinuousClock.Instant] = [:]
+        var holds: [MacDictationModel: Int] = [:]
+        var fences: [MacDictationModel: ContinuousClock.Instant] = [:]
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
-    /// Holds `variant` for one session; false while it is fenced for removal.
-    func hold(_ variant: String) -> Bool {
+    /// Holds `model` for one session; false while it is fenced for removal.
+    func hold(_ model: MacDictationModel) -> Bool {
         lock.withLock { state in
-            guard state.fences[variant] == nil else { return false }
-            state.holds[variant, default: 0] += 1
+            guard state.fences[model] == nil else { return false }
+            state.holds[model, default: 0] += 1
             return true
         }
     }
 
-    func release(_ variant: String) {
+    func release(_ model: MacDictationModel) {
         lock.withLock { state in
-            let remaining = (state.holds[variant] ?? 0) - 1
-            state.holds[variant] = remaining > 0 ? remaining : nil
+            let remaining = (state.holds[model] ?? 0) - 1
+            state.holds[model] = remaining > 0 ? remaining : nil
         }
     }
 
-    /// Fences `variant` for removal; false (nothing fenced) while a session holds it.
-    func fence(_ variant: String) -> Bool {
+    /// Fences `model` for removal; false (nothing fenced) while a session holds it.
+    func fence(_ model: MacDictationModel) -> Bool {
         lock.withLock { state in
-            guard (state.holds[variant] ?? 0) == 0 else { return false }
-            state.fences[variant] = .now
+            guard (state.holds[model] ?? 0) == 0 else { return false }
+            state.fences[model] = .now
             return true
         }
     }
 
-    func unfence(_ variant: String) {
-        lock.withLock { _ = $0.fences.removeValue(forKey: variant) }
+    func unfence(_ model: MacDictationModel) {
+        lock.withLock { _ = $0.fences.removeValue(forKey: model) }
     }
 
-    func isFenced(_ variant: String) -> Bool {
-        lock.withLock { $0.fences[variant] != nil }
+    func isFenced(_ model: MacDictationModel) -> Bool {
+        lock.withLock { $0.fences[model] != nil }
     }
 
-    /// Lifts `variant`'s fence once its files are gone (a later download is then usable) or the
+    /// Lifts `model`'s fence once its files are gone (a later download is then usable) or the
     /// fence has outlived `fenceLifetime` (the removal failed or never ran).
-    func liftFenceIfSettled(_ variant: String, isInstalled: () -> Bool) {
-        guard let fencedAt = lock.withLock({ $0.fences[variant] }) else { return }
+    func liftFenceIfSettled(_ model: MacDictationModel, isInstalled: () -> Bool) {
+        guard let fencedAt = lock.withLock({ $0.fences[model] }) else { return }
         let expired = ContinuousClock.now - fencedAt >= Self.fenceLifetime
         guard expired || !isInstalled() else { return }
         lock.withLock { state in
-            if state.fences[variant] == fencedAt { state.fences[variant] = nil }
+            if state.fences[model] == fencedAt { state.fences[model] = nil }
         }
     }
 }
@@ -934,14 +777,14 @@ final class MacAppleSpeechDictationSession: MacDictationRecognitionSession, @unc
             text = try await pipeline.value
         } catch {
             partialsContinuation.finish()
-            throw MacDictationTranscriber.mapError(error)
+            throw error
         }
         partialsContinuation.finish()
         return MacDictationTranscription(
             rawText: text.trimmingCharacters(in: .whitespacesAndNewlines),
             engineID: AppleSpeechTranscriptionEngine.engineID,
             model: nil,
-            audioDurationMs: Int((Double(samples) / 16.0).rounded()),
+            audioDurationMs: samples / 16,
             finishMs: MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
         )
     }
@@ -1032,20 +875,17 @@ private extension AVAudioPCMBuffer {
 
 /// `DictationWindowSession` as a Mac dictation: names the model, and lets go of it when the session ends.
 private final class MacWindowDictationSession: MacDictationRecognitionSession {
-    private let engineID: String
-    private let variant: String
+    private let model: MacDictationModel
     private let windows: DictationWindowSession
 
     init(
-        engineID: String,
-        variant: String,
+        model: MacDictationModel,
         configuration: WhisperUtteranceDecoder.Configuration,
         cadence: Double,
         onEnd: @escaping @Sendable () -> Void,
         decode: @escaping WhisperUtteranceDecoder.WindowDecoder
     ) {
-        self.engineID = engineID
-        self.variant = variant
+        self.model = model
         windows = DictationWindowSession(configuration: configuration, cadence: cadence, onEnd: onEnd, decode: decode)
     }
 
@@ -1058,8 +898,8 @@ private final class MacWindowDictationSession: MacDictationRecognitionSession {
         let (text, samples) = try await windows.finish()
         return MacDictationTranscription(
             rawText: text,
-            engineID: engineID,
-            model: variant,
+            engineID: model.engineID,
+            model: model.variant,
             audioDurationMs: samples / 16,
             finishMs: MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
         )

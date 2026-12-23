@@ -316,8 +316,11 @@ final class MacDictationController: ObservableObject {
         return "No \(provider.displayName) key saved. Dictation uses Rules Only until you save a key."
     }
 
-    /// The CTC booster only helps Parakeet: with Cohere or Apple Speech it isn't loaded at all.
-    private var boosterServesEngine: Bool { resolvedEngineChoice.engine == .parakeet }
+    /// The model a dictation started now would use.
+    private var dictationModel: MacDictationModel {
+        let resolved = resolvedEngineChoice
+        return MacDictationModel(resolved.engine, parakeetVariant: resolved.parakeetVariant)
+    }
 
     /// Effective engine and Parakeet variant after resolving `.automatic` against installed models.
     var resolvedEngineChoice: (engine: MacDictationEngineChoice, parakeetVariant: String) {
@@ -331,24 +334,7 @@ final class MacDictationController: ObservableObject {
     }
 
     /// Short engine name for the HUD ("Cohere 2.0 (2B)", "Fluid Speech Pro", "Apple Speech").
-    var engineDisplayName: String {
-        let resolved = resolvedEngineChoice
-        switch resolved.engine {
-        case .automatic, .appleSpeech:
-            return "Apple Speech"
-        case .cohere2B:
-            return "Cohere 2.0 (2B)"
-        case .cohereNano:
-            return "Cohere 2.0 Nano"
-        case .parakeet:
-            let name = ParakeetModelCatalog.preset(for: resolved.parakeetVariant)?.displayName ?? resolved.parakeetVariant
-            // "Fluid Speech Pro (Multilingual)" → "Fluid Speech Pro"
-            if let paren = name.firstIndex(of: "(") {
-                return name[..<paren].trimmingCharacters(in: .whitespaces)
-            }
-            return name
-        }
-    }
+    var engineDisplayName: String { dictationModel.name }
 
     var pasteLastShortcutDisplay: String { MacGlobalShortcut.Shortcut.pasteLastDictation.displayString }
 
@@ -948,35 +934,73 @@ final class MacDictationController: ObservableObject {
         }
     }
 
-    /// Warms the dictation engine for incoming shared-speech IPC clients, even when the global
-    /// push-to-talk hotkey is turned off on this Mac.
-    func warmEngineForIPC() {
-        if warmTask != nil { return }
-        let transcriber = transcriber
-        let engine = preferences.engine
-        let variant = preferences.parakeetVariant
-        let locale = preferences.locale
+    /// Loads the dictation engine, unless a load is already running (`force` starts over). A
+    /// shared-speech client needs it even when push-to-talk is off on this Mac.
+    func warmEngine(force: Bool = false, forIPC: Bool = false) {
+        guard preferences.isEnabled || forIPC, force || warmTask == nil else { return }
+        let (transcriber, preferences) = (transcriber, preferences)
+        if !forIPC { engineStatus = "Loading…" }
         warmTask = Task { @MainActor [weak self] in
-            let installed = await transcriber.installedParakeetVariants()
-            let installedCohere = await transcriber.installedCohereVariants()
-            let cohereBackends = await transcriber.installedCohereBackends()
+            var problem: Error?
             do {
-                try await transcriber.warmUp(engine: engine, parakeetVariant: variant, locale: locale)
+                try await transcriber.warmUp(
+                    engine: preferences.engine, parakeetVariant: preferences.parakeetVariant, locale: preferences.locale
+                )
             } catch {
-                guard let self, !Task.isCancelled else { return }
-                self.installedParakeetVariants = installed
-                self.installedCohereVariants = installedCohere
-                self.installedCohereBackends = cohereBackends
-                self.warmTask = nil
-                return
+                problem = error
             }
+            let status = await transcriber.status()
+            await self?.readInstalledModels()
             guard let self, !Task.isCancelled else { return }
-            self.installedParakeetVariants = installed
-            self.installedCohereVariants = installedCohere
-            self.installedCohereBackends = cohereBackends
-            self.engineStatus = await transcriber.status()
-            self.warmTask = nil
+            if problem == nil {
+                engineStatus = status
+            } else if let problem, !forIPC {
+                engineStatus = problem.localizedDescription
+                log.warning("Dictation engine warm-up failed: \(problem.localizedDescription)")
+            }
+            warmTask = nil
         }
+    }
+
+    private func readInstalledModels() async {
+        let parakeet = await transcriber.installedParakeetVariants()
+        let cohere = await transcriber.installedCohereBackends()
+        guard !Task.isCancelled else { return }
+        installedParakeetVariants = parakeet
+        installedCohereVariants = Set(cohere.keys)
+        installedCohereBackends = cohere
+    }
+
+    /// The library's model list changed (download or removal): refresh, and load the engine again
+    /// if the model it should use changed or just arrived.
+    func refreshInstalledModels() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            @MainActor func chosen() -> (model: MacDictationModel, isInstalled: Bool) {
+                let model = dictationModel
+                return (model, installedCohereVariants.union(installedParakeetVariants).contains(model.variant ?? ""))
+            }
+            let before = chosen()
+            await readInstalledModels()
+            let now = chosen()
+            if now.model != before.model || (now.isInstalled && !before.isInstalled) { warmEngine(force: true) }
+        }
+    }
+
+    /// Settings wants to delete a model: release it from dictation first. False (removal refused)
+    /// while a dictation session is using it.
+    func modelWillBeRemoved(variant: String) async -> Bool { await release(.parakeet(variant)) }
+    func cohereModelWillBeRemoved(variant: String) async -> Bool { await release(.cohere(variant)) }
+
+    private func release(_ model: MacDictationModel) async -> Bool {
+        let affected = dictationModel == model
+        if affected {
+            warmTask?.cancel()
+            warmTask = nil
+        }
+        let released = await transcriber.releaseForRemoval(model)
+        if released, affected { engineStatus = "Not loaded" }
+        return released
     }
 
     func ipcSessionSnapshot() -> MacSharedSpeechIPCBridge.SessionSnapshot {
@@ -989,183 +1013,8 @@ final class MacDictationController: ObservableObject {
             preferences: preferences,
             projectSymbols: projectSymbols,
             hasSelectedCloudAPIKey: hasSelectedCloudAPIKey,
-            transcriber: transcriber,
             isTrainingCapturing: trainingCapturing
         )
-    }
-
-    func recordIPCDictation(
-        text: String,
-        rawText: String,
-        formattedText: String,
-        cleanedText: String,
-        engineID: String,
-        model: String?,
-        selectedEngine: String,
-        style: DictationStyle,
-        cleanupOutcome: DictationCleanupOutcome,
-        cleanupMs: Int,
-        appBundleID: String?,
-        appName: String?,
-        audioDurationMs: Int,
-        timings: DictationStageTimings,
-        samples: [Float],
-        historyAllowedAtStart: Bool,
-        trainingAllowedAtStart: Bool
-    ) {
-        let entry = DictationHistoryEntry(
-            createdAt: Date(),
-            text: text,
-            rawText: rawText,
-            engineID: engineID,
-            model: model,
-            style: style,
-            appBundleID: appBundleID,
-            appName: appName,
-            audioDurationMs: audioDurationMs,
-            insertion: .accessibility,
-            timings: timings
-        )
-        let transcription = MacDictationTranscription(
-            rawText: rawText,
-            engineID: engineID,
-            model: model,
-            audioDurationMs: audioDurationMs,
-            finishMs: timings.asrMs ?? 0
-        )
-        record(entry, transcription: transcription, historyAllowed: historyAllowedAtStart)
-
-        #if AFTERWORD_OWNER_BUILD
-        let isPrivacyBlocked = DictationPrivacyDenyList.isDenied(
-            bundleID: appBundleID,
-            extraDenied: preferences.deniedCloudBundleIDs
-        )
-        if trainingAllowedAtStart, MacTrainingCapture.shared.isCapturing, !isPrivacyBlocked {
-            var kept = TrainingDictationRecord(
-                capturedAt: entry.createdAt.timeIntervalSince1970,
-                source: .macPushToTalk,
-                rawText: rawText
-            )
-            kept.selectedEngine = selectedEngine
-            kept.actualEngine = TrainingDictationRecord.macActualEngine(engineID: engineID, model: model)
-            kept.style = style.rawValue
-            kept.audioSeconds = Double(audioDurationMs) / 1_000
-            kept.sampleRate = 16_000
-            kept.formattedText = formattedText
-            kept.cleanedText = cleanedText
-            kept.insertedText = text
-            kept.cleanupStatus = cleanupOutcome.rawValue
-            kept.cleanupMs = cleanupMs
-            kept.delivery = "ipc"
-            kept.appBundleID = appBundleID
-            kept.totalMs = timings.releaseToInsertMs
-            kept.levels = MacDictationDiagnosticCapture.trainingLevels(samples)
-            MacTrainingCapture.shared.keep(kept, samples: samples)
-        }
-        #endif
-    }
-
-    private func warmEngine(force: Bool = false) {
-        guard preferences.isEnabled else { return }
-        if !force, warmTask != nil { return }
-        let transcriber = transcriber
-        let engine = preferences.engine
-        let variant = preferences.parakeetVariant
-        let locale = preferences.locale
-        engineStatus = "Loading…"
-        warmTask = Task { @MainActor [weak self] in
-            let installed = await transcriber.installedParakeetVariants()
-            let installedCohere = await transcriber.installedCohereVariants()
-            let cohereBackends = await transcriber.installedCohereBackends()
-            do {
-                try await transcriber.warmUp(engine: engine, parakeetVariant: variant, locale: locale)
-            } catch {
-                guard let self, !Task.isCancelled else { return }
-                self.installedParakeetVariants = installed
-                self.installedCohereVariants = installedCohere
-                self.installedCohereBackends = cohereBackends
-                self.engineStatus = error.localizedDescription
-                self.log.warning("Dictation engine warm-up failed: \(error.localizedDescription)")
-                self.warmTask = nil
-                return
-            }
-            guard let self, !Task.isCancelled else { return }
-            self.installedParakeetVariants = installed
-            self.installedCohereVariants = installedCohere
-            self.installedCohereBackends = cohereBackends
-            self.engineStatus = await transcriber.status()
-            self.warmTask = nil
-        }
-    }
-
-    /// The library's model list changed (download or removal): refresh, and load the selected
-    /// model if it just arrived.
-    func refreshInstalledModels() {
-        let transcriber = transcriber
-        Task { @MainActor [weak self] in
-            let installed = await transcriber.installedParakeetVariants()
-            let installedCohere = await transcriber.installedCohereVariants()
-            let cohereBackends = await transcriber.installedCohereBackends()
-            guard let self else { return }
-            let previousResolved = self.resolvedEngineChoice
-            let previouslyParakeet = self.installedParakeetVariants
-            let previouslyCohere = self.installedCohereVariants
-            let previousBackends = self.installedCohereBackends
-            self.installedParakeetVariants = installed
-            self.installedCohereVariants = installedCohere
-            self.installedCohereBackends = cohereBackends
-            let nextResolved = self.resolvedEngineChoice
-            let selected = nextResolved.parakeetVariant
-            if self.preferences.isEnabled, self.preferences.engine == .automatic,
-               (previousResolved.engine != nextResolved.engine
-                || previousResolved.parakeetVariant != nextResolved.parakeetVariant
-                || (nextResolved.engine.cohereVariantID.map { previousBackends[$0] != cohereBackends[$0] } ?? false)) {
-                self.warmEngine(force: true)
-            } else if self.preferences.isEnabled, self.preferences.engine == .parakeet,
-               installed.contains(selected), !previouslyParakeet.contains(selected) {
-                self.warmEngine(force: true)
-            } else if self.preferences.isEnabled,
-                      let cohereVariant = self.preferences.engine.cohereVariantID,
-                      installedCohere.contains(cohereVariant),
-                      (!previouslyCohere.contains(cohereVariant) || previousBackends[cohereVariant] != cohereBackends[cohereVariant]) {
-                self.warmEngine(force: true)
-            }
-        }
-    }
-
-    /// Settings wants to delete a Cohere model: release it from dictation first.
-    func cohereModelWillBeRemoved(variant: String) async -> Bool {
-        let affected = resolvedEngineChoice.engine.cohereVariantID == variant
-        if affected {
-            warmTask?.cancel()
-            warmTask = nil
-        }
-        let released = await transcriber.releaseCohereForRemoval(variant: variant)
-        if released, affected {
-            engineStatus = "Not loaded"
-        }
-        if !released {
-            log.info("Dictation is using Cohere '\(variant)'; removal refused for now")
-        }
-        return released
-    }
-
-    /// Settings wants to delete a Parakeet model: release it from dictation first. Returns false
-    /// (removal refused) while a dictation session is using it.
-    func modelWillBeRemoved(variant: String) async -> Bool {
-        let affected = resolvedEngineChoice.engine == .parakeet && resolvedEngineChoice.parakeetVariant == variant
-        if affected {
-            warmTask?.cancel()
-            warmTask = nil
-        }
-        let released = await transcriber.releaseForRemoval(variant: variant)
-        if released, affected {
-            engineStatus = "Not loaded"
-        }
-        if !released {
-            log.info("Dictation is using Parakeet '\(variant)'; removal refused for now")
-        }
-        return released
     }
 
     // MARK: - Key events (called synchronously inside the event tap; keep it quick)
@@ -1299,7 +1148,7 @@ final class MacDictationController: ObservableObject {
         #if AFTERWORD_OWNER_BUILD
         // Training Capture keeps the samples too (its privacy checks run at the end), and the hub
         // race sends them.
-        let mayRaceHub = preferences.engine == .automatic && resolvedEngineChoice.engine != .cohere2B
+        let mayRaceHub = preferences.engine == .automatic && dictationModel != .cohere(CohereModelCatalog.cohere2BID)
         keepsSamples = keepsSamples || mayRaceHub || MacTrainingCapture.shared.isCapturing
         #endif
         let sink = DictationForwardingSink(keepsSamples: keepsSamples)
@@ -1548,7 +1397,7 @@ final class MacDictationController: ObservableObject {
         let sessionResult = await dictation.session?.value
         let summary = await captureDone.value
         dictation.sink.close()
-        let diagSamples = dictation.sink.takeSamples()
+        let samples = dictation.sink.takeSamples()
         guard !dictation.isDiscarded else { return }
         guard case .success(let session) = sessionResult else {
             // `abort` already reported the engine error.
@@ -1560,76 +1409,15 @@ final class MacDictationController: ObservableObject {
         let keyDownTarget = await dictation.keyDownTarget?.value ?? .unknown
         dictation.timings.asrStart = ProcessInfo.processInfo.systemUptime
         let transcription: MacDictationTranscription
-        #if AFTERWORD_OWNER_BUILD
-        var hubSummary: String?
-        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let hubEndpoint = await dictation.hubEndpoint?.value
-        let allowHubRace = !diagSamples.isEmpty
-            && !keyDownTarget.isSecure
-            && !MacDictationPermissions.isSecureInputActive
-            && !DictationPrivacyDenyList.isDenied(bundleID: keyDownTarget.appBundleID, extraDenied: prefs.deniedCloudBundleIDs)
-            && !DictationPrivacyDenyList.isDenied(bundleID: frontBundle, extraDenied: prefs.deniedCloudBundleIDs)
-        if allowHubRace, let endpoint = hubEndpoint {
-            let pcm = HubTranscriptionClient.encodePCM16kInt16(fromFloatSamples: diagSamples)
-            let localeID = prefs.locale?.identifier
-            let audioMs = Int((Double(diagSamples.count) / 16.0).rounded())
-            do {
-                let raced = try await HubTranscriptionRacer.race(
-                    // A hub that didn't answer the press's ping isn't waited for.
-                    hubDeadline: HubTranscriptionClient.isAnswering(endpoint) ? HubTranscriptionClient.defaultMacDeadline : .zero,
-                    hub: {
-                        await HubTranscriptionClient.shared.transcribe(
-                            pcm16kInt16: pcm,
-                            locale: localeID,
-                            endpoint: endpoint
-                        )
-                    },
-                    local: {
-                        try await session.finish()
-                    }
-                )
-                switch raced {
-                case .hub(let text, let engine, let asrMs, let totalMs):
-                    session.cancel()
-                    transcription = MacDictationTranscription(
-                        rawText: text,
-                        engineID: HubTranscriptionClient.hubCohere2BEngineID,
-                        model: engine,
-                        audioDurationMs: audioMs,
-                        finishMs: totalMs
-                    )
-                    hubSummary = "hub=hit asr=\(asrMs)ms total=\(totalMs)ms"
-                case .local(let localTranscription, let hubAttempt):
-                    transcription = localTranscription
-                    let reason = hubAttempt.missReason?.rawValue ?? "miss"
-                    hubSummary = "hub=miss(\(reason)) \(hubAttempt.totalMs)ms"
-                    if hubAttempt.missReason == .unauthorized {
-                        _ = MacTrainingCapture.shared.vault.localStore().removeHubEndpoint()
-                    }
-                }
-            } catch {
-                log.warning("Dictation transcription failed: \(error.localizedDescription)")
-                showResult(.failed(error.localizedDescription), for: dictation)
-                return
-            }
-        } else {
-            do {
-                transcription = try await session.finish()
-            } catch {
-                log.warning("Dictation transcription failed: \(error.localizedDescription)")
-                showResult(.failed(error.localizedDescription), for: dictation)
-                return
-            }
-        }
-        #else
+        /// Which way the hub race went, for the log.
+        let raceNote: String
         do {
-            transcription = try await session.finish()
+            (transcription, raceNote) = try await transcribe(dictation, session: session, samples: samples, target: keyDownTarget)
         } catch {
             log.warning("Dictation transcription failed: \(error.localizedDescription)")
             showResult(.failed(error.localizedDescription), for: dictation)
             return
         }
-        #endif
         dictation.timings.asrEnd = ProcessInfo.processInfo.systemUptime
 
         let raw = transcription.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1760,20 +1548,25 @@ final class MacDictationController: ObservableObject {
         }
 
         let timings = dictation.timings
-        let entry = DictationHistoryEntry(
-            createdAt: Date(),
-            text: text.trimmingCharacters(in: .whitespacesAndNewlines),
-            rawText: raw,
-            engineID: transcription.engineID,
-            model: transcription.model,
-            style: output.style,
-            appBundleID: releaseTarget.appBundleID,
-            appName: releaseTarget.appName,
-            audioDurationMs: transcription.audioDurationMs,
-            insertion: insertion,
-            timings: timings
+        let finished = MacFinishedDictation(
+            entry: DictationHistoryEntry(
+                createdAt: Date(),
+                text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                rawText: raw,
+                engineID: transcription.engineID,
+                model: transcription.model,
+                style: output.style,
+                appBundleID: releaseTarget.appBundleID,
+                appName: releaseTarget.appName,
+                audioDurationMs: transcription.audioDurationMs,
+                insertion: insertion,
+                timings: timings
+            ),
+            output: output,
+            selectedEngine: prefs.engine,
+            samples: samples
         )
-        record(entry, transcription: transcription, historyAllowed: dictation.preferences.historyEnabled)
+        record(finished.entry, historyAllowed: prefs.historyEnabled)
         let isPrivacyBlocked = releaseTarget.isSecure
             || (keyDownTarget.isSecure && sameTarget)
             || DictationPrivacyDenyList.isDenied(bundleID: targetBundleID, extraDenied: prefs.deniedCloudBundleIDs)
@@ -1782,76 +1575,77 @@ final class MacDictationController: ObservableObject {
         // started in, outside the privacy deny list.
         if MacTrainingCapture.shared.isCapturing, !isPrivacyBlocked, sameTarget, !keyDownTarget.isSecure,
            insertion != .notInserted {
-            var kept = TrainingDictationRecord(capturedAt: entry.createdAt.timeIntervalSince1970, source: .macPushToTalk, rawText: raw)
-            kept.selectedEngine = prefs.engine.rawValue
-            kept.actualEngine = TrainingDictationRecord.macActualEngine(engineID: transcription.engineID, model: transcription.model)
-            kept.style = output.style.rawValue
-            kept.audioSeconds = Double(transcription.audioDurationMs) / 1_000
-            kept.sampleRate = 16_000
-            kept.formattedText = output.formattedText
-            kept.cleanedText = output.cleanedText
-            kept.insertedText = output.insertionText
-            kept.cleanupStatus = output.cleanup.rawValue
-            kept.cleanupMs = output.cleanupMs
-            kept.delivery = insertion.rawValue
-            kept.appBundleID = releaseTarget.appBundleID
-            kept.totalMs = timings.releaseToInsertMs
-            kept.levels = MacDictationDiagnosticCapture.trainingLevels(diagSamples)
-            MacTrainingCapture.shared.keep(kept, samples: diagSamples)
+            MacTrainingCapture.shared.keep(finished.trainingRecord(delivery: insertion.rawValue), samples: samples)
         }
         #endif
         if diagnostics.isActive, !isPrivacyBlocked {
-            let diagnosticsStore = diagnostics
-            let recordID = UUID().uuidString
-            let selectedChoice = prefs.engine.rawValue
-            let actualEngine = transcription.engineID
-            let modelName = transcription.model
-            let styleName = output.style.rawValue
-            let bundleID = releaseTarget.appBundleID
-            let audioMs = transcription.audioDurationMs
-            let formattedText = output.formattedText
-            let finalText = entry.text
-            let cleanupStatus = output.cleanup.rawValue
-            let insertionName = insertion.rawValue
-            let timingText = timings.summary
+            let diagnostics = diagnostics
             Task.detached(priority: .utility) { [weak self] in
-                diagnosticsStore.recordDictation(
-                    id: recordID,
-                    selectedEngine: selectedChoice,
-                    actualEngine: actualEngine,
-                    model: modelName,
-                    style: styleName,
-                    appBundleID: bundleID,
-                    audioDurationMs: audioMs,
-                    samples: diagSamples,
-                    rawText: raw,
-                    formattedText: formattedText,
-                    cleanedText: finalText,
-                    cleanupStatus: cleanupStatus,
-                    insertion: insertionName,
-                    timingSummary: timingText
-                )
-                await MainActor.run { self?.refreshDiagnosticsSummary() }
+                diagnostics.record(finished)
+                await self?.refreshDiagnosticsSummary()
             }
         }
-        #if AFTERWORD_OWNER_BUILD
-        let hubSuffix = hubSummary.map { ", \($0)" } ?? ""
-        #else
-        let hubSuffix = ""
-        #endif
-        log.info("Dictation \(insertion.rawValue) into \(releaseTarget.appBundleID ?? "unknown app"): \(text.count) chars, audio \(transcription.audioDurationMs) ms, \(timings.summary), cleanup \(output.cleanup.rawValue)\(hubSuffix)")
+        let cleanup = output.cleanup.rawValue + (output.cleanupReason.map { " (\($0))" } ?? "")
+        log.info("Dictation \(insertion.rawValue) into \(releaseTarget.appBundleID ?? "unknown app"): \(text.count) chars, audio \(transcription.audioDurationMs) ms, \(timings.summary), cleanup \(cleanup)\(raceNote)")
         signposter.emitEvent("Dictation done", "\(timings.summary, privacy: .public)")
         lastTimingSummary = timings.summary
         showResult(resultPhase, for: dictation)
     }
 
-    private func record(_ entry: DictationHistoryEntry, transcription: MacDictationTranscription, historyAllowed: Bool) {
+    /// The dictation's text from this Mac's model, raced by the hub's better one where the hub is
+    /// paired and what is being dictated into allows it.
+    private func transcribe(
+        _ dictation: Dictation, session: any MacDictationRecognitionSession, samples: [Float], target: MacDictationTarget
+    ) async throws -> (MacDictationTranscription, raceNote: String) {
+        #if AFTERWORD_OWNER_BUILD
+        let denied = dictation.preferences.deniedCloudBundleIDs
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if let endpoint = await dictation.hubEndpoint?.value, !samples.isEmpty,
+           !target.isSecure, !MacDictationPermissions.isSecureInputActive,
+           !DictationPrivacyDenyList.isDenied(bundleID: target.appBundleID, extraDenied: denied),
+           !DictationPrivacyDenyList.isDenied(bundleID: frontBundle, extraDenied: denied) {
+            let localeID = dictation.preferences.locale?.identifier
+            let raced = try await HubTranscriptionRacer.race(
+                // A hub that didn't answer the press's ping isn't waited for.
+                hubDeadline: HubTranscriptionClient.isAnswering(endpoint) ? HubTranscriptionClient.defaultMacDeadline : .zero,
+                hub: {
+                    await HubTranscriptionClient.shared.transcribe(
+                        pcm16kInt16: HubTranscriptionClient.encodePCM16kInt16(fromFloatSamples: samples),
+                        locale: localeID,
+                        endpoint: endpoint
+                    )
+                },
+                local: { try await session.finish() }
+            )
+            switch raced {
+            case .hub(let text, let engine, let asrMs, let totalMs):
+                session.cancel()
+                let transcription = MacDictationTranscription(
+                    rawText: text,
+                    engineID: HubTranscriptionClient.hubCohere2BEngineID,
+                    model: engine,
+                    audioDurationMs: samples.count / 16,
+                    finishMs: totalMs
+                )
+                return (transcription, ", hub=hit asr=\(asrMs)ms total=\(totalMs)ms")
+            case .local(let transcription, let hub):
+                if hub.missReason == .unauthorized {
+                    _ = MacTrainingCapture.shared.vault.localStore().removeHubEndpoint()
+                }
+                return (transcription, ", hub=miss(\(hub.missReason?.rawValue ?? "miss")) \(hub.totalMs)ms")
+            }
+        }
+        #endif
+        return (try await session.finish(), "")
+    }
+
+    private func record(_ entry: DictationHistoryEntry, historyAllowed: Bool) {
         lastDictation = entry
         if let releaseToInsert = entry.timings.releaseToInsertMs {
             latency.record(DictationLatencySample(
                 date: entry.createdAt,
                 releaseToInsertMs: releaseToInsert,
-                asrMs: entry.timings.asrMs ?? transcription.finishMs,
+                asrMs: entry.timings.asrMs ?? 0,
                 audioDurationMs: entry.audioDurationMs,
                 engineID: entry.engineID
             ))
@@ -1861,6 +1655,18 @@ final class MacDictationController: ObservableObject {
         guard historyAllowed, preferences.historyEnabled else { return }
         history.add(entry, now: Date(), retention: preferences.historyRetention)
         saveHistory()
+    }
+
+    /// A shared-speech client has its text: remember it like this Mac's own dictations.
+    func recordIPCDictation(_ finished: MacFinishedDictation, historyAllowed: Bool, trainingAllowed: Bool) {
+        record(finished.entry, historyAllowed: historyAllowed)
+        #if AFTERWORD_OWNER_BUILD
+        if trainingAllowed, MacTrainingCapture.shared.isCapturing, !DictationPrivacyDenyList.isDenied(
+            bundleID: finished.entry.appBundleID, extraDenied: preferences.deniedCloudBundleIDs
+        ) {
+            MacTrainingCapture.shared.keep(finished.trainingRecord(delivery: "ipc"), samples: finished.samples)
+        }
+        #endif
     }
 
     /// Shows a dictation's result, unless a newer dictation is already on screen.
@@ -2110,12 +1916,14 @@ final class MacDictationController: ObservableObject {
         let combined = Self.combinedProjectSymbols(local: localProjectSymbols, synced: syncedProjectSymbols)
         let changed = combined != projectSymbols
         if changed { projectSymbols = combined }
-        guard changed || warmBoosterIfUnchanged else { return }
-        if preferences.isEnabled, preferences.vocabularyBoostingEnabled, boosterServesEngine {
-            let terms = preferences.vocabulary.boostingTerms(projectSymbols: combined)
-            let booster = vocabularyBooster
-            Task.detached(priority: .utility) { await booster.warmUp(terms: terms) }
-        }
+        if changed || warmBoosterIfUnchanged, preferences.isEnabled { warmVocabularyBooster() }
+    }
+
+    /// The CTC booster only helps Parakeet: with Cohere or Apple Speech it isn't loaded at all.
+    private func warmVocabularyBooster() {
+        guard preferences.vocabularyBoostingEnabled, case .parakeet = dictationModel else { return }
+        let (booster, terms) = (vocabularyBooster, preferences.vocabulary.boostingTerms(projectSymbols: projectSymbols))
+        Task.detached(priority: .utility) { await booster.warmUp(terms: terms) }
     }
 
     /// Local symbols first, then each other Mac's (newest list first), de-duplicated
@@ -2189,7 +1997,6 @@ final class MacDictationController: ObservableObject {
         defer {
             isDownloadingVocabularyBoost = false
             vocabularyBoostDownloadProgress = 0
-            isVocabularyBoostInstalled = vocabularyBooster.isInstalled()
         }
         do {
             try await vocabularyBooster.downloadModel { [weak self] fraction in
@@ -2197,18 +2004,18 @@ final class MacDictationController: ObservableObject {
                     self?.vocabularyBoostDownloadProgress = fraction
                 }
             }
-            isVocabularyBoostInstalled = vocabularyBooster.isInstalled()
-            // Automatic (CBT-86): an installed booster is on.
-            if preferences.vocabularyBoostingEnabled != isVocabularyBoostInstalled {
-                preferences.vocabularyBoostingEnabled = isVocabularyBoostInstalled
-            }
-            if preferences.vocabularyBoostingEnabled, boosterServesEngine {
-                let terms = preferences.vocabulary.boostingTerms(projectSymbols: projectSymbols)
-                await vocabularyBooster.warmUp(terms: terms)
-            }
+            followInstalledBooster()
         } catch {
             vocabularyBoostError = "Download failed: \(error.localizedDescription)"
             log.error("Vocabulary boosting CTC model download failed: \(error)")
+        }
+    }
+
+    /// Automatic (CBT-86): an installed booster is on (`preferencesDidChange` then warms it).
+    private func followInstalledBooster() {
+        isVocabularyBoostInstalled = vocabularyBooster.isInstalled()
+        if preferences.vocabularyBoostingEnabled != isVocabularyBoostInstalled {
+            preferences.vocabularyBoostingEnabled = isVocabularyBoostInstalled
         }
     }
 
@@ -2216,10 +2023,7 @@ final class MacDictationController: ObservableObject {
         vocabularyBoostError = nil
         do {
             try await vocabularyBooster.removeModel()
-            isVocabularyBoostInstalled = vocabularyBooster.isInstalled()
-            if preferences.vocabularyBoostingEnabled != isVocabularyBoostInstalled {
-                preferences.vocabularyBoostingEnabled = isVocabularyBoostInstalled
-            }
+            followInstalledBooster()
         } catch {
             vocabularyBoostError = "Could not remove model: \(error.localizedDescription)"
             log.error("Vocabulary boosting CTC model removal failed: \(error)")
@@ -2264,11 +2068,7 @@ final class MacDictationController: ObservableObject {
         if preferences.vocabularyBoostingEnabled != oldValue.vocabularyBoostingEnabled
             || preferences.vocabulary != oldValue.vocabulary {
             isVocabularyBoostInstalled = vocabularyBooster.isInstalled()
-            if preferences.vocabularyBoostingEnabled && isVocabularyBoostInstalled && boosterServesEngine {
-                let terms = preferences.vocabulary.boostingTerms(projectSymbols: projectSymbols)
-                let booster = vocabularyBooster
-                Task.detached(priority: .utility) { await booster.warmUp(terms: terms) }
-            }
+            warmVocabularyBooster()
         }
         if preferences.mayUseLocalTagger != oldValue.mayUseLocalTagger || preferences.isEnabled != oldValue.isEnabled {
             MacCleanupTaggerService.shared.sync(with: preferences)
@@ -2572,6 +2372,39 @@ final class MacDictationController: ObservableObject {
 
 // MARK: - One dictation
 
+/// What history, Training Capture and Local Diagnostics keep of a finished dictation.
+struct MacFinishedDictation: Sendable {
+    var entry: DictationHistoryEntry
+    var output: DictationPipeline.Output
+    var selectedEngine: MacDictationEngineChoice
+    /// The whole 16 kHz audio, when any of them may keep it.
+    var samples: [Float]
+
+    #if AFTERWORD_OWNER_BUILD
+    func trainingRecord(delivery: String) -> TrainingDictationRecord {
+        var kept = TrainingDictationRecord(
+            capturedAt: entry.createdAt.timeIntervalSince1970, source: .macPushToTalk, rawText: entry.rawText
+        )
+        kept.selectedEngine = selectedEngine.rawValue
+        kept.actualEngine = TrainingDictationRecord.macActualEngine(engineID: entry.engineID, model: entry.model)
+        kept.style = output.style.rawValue
+        kept.audioSeconds = Double(entry.audioDurationMs) / 1_000
+        kept.sampleRate = 16_000
+        kept.formattedText = output.formattedText
+        kept.cleanedText = output.cleanedText
+        kept.insertedText = output.insertionText
+        kept.cleanupStatus = output.cleanup.rawValue
+        kept.cleanupReason = output.cleanupReason
+        kept.cleanupMs = output.cleanupMs
+        kept.delivery = delivery
+        kept.appBundleID = entry.appBundleID
+        kept.totalMs = entry.timings.releaseToInsertMs
+        kept.levels = MacDictationDiagnosticCapture.trainingLevels(samples)
+        return kept
+    }
+    #endif
+}
+
 @MainActor
 private final class Dictation {
     enum SessionFailure: Error {
@@ -2799,60 +2632,43 @@ final class MacDictationDiagnosticCapture: @unchecked Sendable {
         }
     }
 
-    func recordDictation(
-        id: String,
-        selectedEngine: String,
-        actualEngine: String,
-        model: String?,
-        style: String,
-        appBundleID: String?,
-        audioDurationMs: Int,
-        samples: [Float],
-        rawText: String,
-        formattedText: String,
-        cleanedText: String,
-        cleanupStatus: String,
-        insertion: String,
-        timingSummary: String
-    ) {
+    func record(_ dictation: MacFinishedDictation) {
         guard isActive else { return }
-        let levels = Self.measureLevels(samples)
+        let (entry, output, samples) = (dictation.entry, dictation.output, dictation.samples)
+        var record = Record(
+            id: UUID().uuidString,
+            timestamp: Date().timeIntervalSince1970,
+            selectedEngine: dictation.selectedEngine.rawValue,
+            actualEngine: entry.engineID,
+            model: entry.model,
+            style: output.style.rawValue,
+            appBundleID: entry.appBundleID,
+            audioDurationMs: entry.audioDurationMs,
+            levels: Self.measureLevels(samples),
+            rawText: entry.rawText,
+            formattedText: output.formattedText,
+            cleanedText: entry.text,
+            cleanupStatus: output.cleanup.rawValue,
+            insertion: entry.insertion.rawValue,
+            timingSummary: entry.timings.summary
+        )
         let shouldSaveWAV = savesAudio && !samples.isEmpty
         queue.sync {
             let fm = FileManager.default
             try? fm.createDirectory(at: self.rootDirectory, withIntermediateDirectories: true)
             Self.excludeFromBackup(self.rootDirectory)
-            var wavName: String?
             if shouldSaveWAV {
                 let audioDir = self.rootDirectory.appendingPathComponent("audio", isDirectory: true)
                 try? fm.createDirectory(at: audioDir, withIntermediateDirectories: true)
                 Self.excludeFromBackup(audioDir)
-                let fileName = "\(id).wav"
+                let fileName = "\(record.id).wav"
                 let wavURL = audioDir.appendingPathComponent(fileName)
                 if Self.writeInt16WAV(samples: samples, sampleRate: 16_000, to: wavURL) {
                     Self.excludeFromBackup(wavURL)
-                    wavName = fileName
+                    record.wavFile = fileName
                     Self.pruneAudioRing(in: audioDir)
                 }
             }
-            let record = Record(
-                id: id,
-                timestamp: Date().timeIntervalSince1970,
-                selectedEngine: selectedEngine,
-                actualEngine: actualEngine,
-                model: model,
-                style: style,
-                appBundleID: appBundleID,
-                audioDurationMs: audioDurationMs,
-                levels: levels,
-                rawText: rawText,
-                formattedText: formattedText,
-                cleanedText: cleanedText,
-                cleanupStatus: cleanupStatus,
-                insertion: insertion,
-                timingSummary: timingSummary,
-                wavFile: wavName
-            )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             guard var data = try? encoder.encode(record) else { return }
