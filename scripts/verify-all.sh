@@ -9,14 +9,13 @@ set -euo pipefail
 #   hygiene       release-preflight.sh (privacy manifest, plists, entitlements, CloudKit schema); personal builds
 #                 compile Training Capture and Distribution.xcconfig compiles it out; training-pull.py's self-test;
 #                 the ASR bench's unit tests.
-#   distribution  AfterwordCore built for distribution holds no Training Capture code; `afterword mcp` passes its
-#                 stdio end-to-end check.
+#   distribution  AfterwordCore built for distribution holds no Training Capture code.
 #   keyboard      AfterwordKeyboardKit tests on an iOS Simulator (iPhone 17, or any available iPhone).
 #   mac           Unsigned Mac build; the app carries its privacy manifest and notices.
 #   iphone        Unsigned iPhone + embedded Watch, Share, and Keyboard build for the iOS Simulator; every bundle
 #                 carries its privacy manifest.
 #   bench         Afterword-iPhone with AFTERWORD_BENCH (scripts/keyboard-bench), unless --skip-bench.
-#   core          Builds AfterwordCore and its tests; makes the distribution lane's checks on a personal build.
+#   core          Builds AfterwordCore and its tests; makes the distribution lane's check on a personal build.
 # Then the AfterwordCore tests run on their own: several have deadlines a Mac busy with builds can miss.
 #
 # A compiler warning in our own Swift code fails the lane that built it.
@@ -162,10 +161,6 @@ check_core() {
     fail "AfterwordCore built with AFTERWORD_DISTRIBUTION still contains Training Capture code ($found markers)"
   fi
   echo "[OK] AfterwordCore ($mode build): $found Training Capture markers"
-  # `afterword mcp` (docs/MCP.md) must work the same in both builds: real stdio pipes, synthetic library.
-  /usr/bin/python3 -I "$REPO_ROOT/scripts/mcp-stdio-check.py" "$cli" > "$LOGS/mcp-stdio-$mode.log" 2>&1 \
-    || { cat "$LOGS/mcp-stdio-$mode.log" >&2; fail "afterword mcp stdio check ($mode build)"; }
-  echo "[OK] afterword mcp ($mode build): stdio end-to-end check passes"
 }
 
 check_keyboard() {

@@ -12,7 +12,7 @@ which it sends to a Codex audio model ([TRAINING_CAPTURE.md](docs/TRAINING_CAPTU
 
 | Path | What |
 | --- | --- |
-| `Packages/AfterwordCore` | Everything without UI: models, local store, queue, formatting, dictionary, cleanup, Training Capture, importer, the `afterword` CLI and MCP server |
+| `Packages/AfterwordCore` | Everything without UI: models, local store, queue, formatting, dictionary, cleanup, Training Capture, importer, the `afterword` CLI |
 | `Packages/AfterwordKeyboardKit` | The iPhone keyboard, adapted from Hex. Read `UPSTREAM.md` before touching `FullKeyboard/` |
 | `App/Shared` | Capture, playback, CloudKit sync, engines, `AfterwordStore` |
 | `App/Mac`, `App/Mac/Dictation` | Mac app and push-to-talk |
@@ -64,5 +64,5 @@ xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'plat
 ## More
 
 [Mac dictation](docs/MAC_DICTATION.md) · [Training Capture and the hub](docs/TRAINING_CAPTURE.md) ·
-[Speech bench](docs/ASR_BENCH.md) · [Importer](docs/IMPORT.md) · [MCP server](docs/MCP.md) ·
+[Speech bench](docs/ASR_BENCH.md) · [Importer](docs/IMPORT.md) ·
 [Personal and release builds](docs/RELEASE_PIPELINE.md) · [Architecture and hardware checks still open](SPEC.md)

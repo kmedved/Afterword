@@ -123,6 +123,24 @@ struct AfterwordCLITests {
         #expect(json.stdout.contains("\"Alex\""))
     }
 
+    @Test("CLI show never swaps in another engine (Invariant 5) or opens the Trash; --since takes the CLI's own timestamps")
+    func cliExactMatches() async throws {
+        let now = Date(timeIntervalSince1970: 1_796_220_000)
+        let fixture = try await makeFixtureLibrary(now: now)
+        for engine in ["parakeet", "made-up-engine"] {
+            let missing = await AfterwordCLI.run(arguments: ["show", "latest", "--engine", engine, "--root", fixture.root.path], now: now)
+            #expect(missing.exitCode == 1 && missing.stdout.isEmpty)
+            #expect(missing.stderr.contains("has no '\(engine)' transcript (available: apple-speech)"))
+        }
+        let trashed = await AfterwordCLI.run(arguments: ["show", fixture.trashedID.uuidString, "--root", fixture.root.path], now: now)
+        #expect(trashed.exitCode == 1 && trashed.stdout.isEmpty)
+
+        for (since, listed) in [("2026-11-22T14:00:00.000Z", true), ("2026-11-22T14:00:00.001Z", false)] {
+            let output = await AfterwordCLI.run(arguments: ["list", "--since", since, "--root", fixture.root.path], now: now)
+            #expect(output.stdout.contains("Morning Walk") == listed, "\(since)")
+        }
+    }
+
     @Test("CLI search matches transcript text and renamed speakers, and status never creates missing directories")
     func cliSearchAndReadOnlyStatus() async throws {
         let now = Date(timeIntervalSince1970: 1_796_220_000)

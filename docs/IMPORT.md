@@ -140,10 +140,6 @@ Recordings marked **Use for testing** feed the hub-only private gold set: `scrip
 `private-gold-v1`; unmarking, deleting, or leaving a recording in Trash 30 days deletes everything derived from it
 ([ASR_BENCH.md, Private gold set](ASR_BENCH.md#private-gold-set-p4)).
 
-MCP (`afterword mcp`): `list_recordings` and `search` take the same `source` / `tag` / `testing` filters through the
-shared `LibrarySearch`, and report `origin` (imported recordings only, without filenames or IDs), `tags` and
-`testing` ([docs/MCP.md](MCP.md)).
-
 ## Privacy
 
 Logs, summaries and reports contain counts, durations, sizes, months, truncated hashes and booleans only — never

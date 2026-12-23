@@ -48,7 +48,6 @@ public enum AfterwordCLI {
       afterword show <id-or-prefix|latest> [--engine parakeet|cohere|whisperkit|apple-speech] [--format markdown|text|timestamped|srt|vtt|json] [--include-trash] [--root PATH]
       afterword search <query> [--since 7d|24h|30m|YYYY-MM-DD] [--device watch|iphone|mac] [--source SOURCE] [--tag TAG] [--testing] [--limit N] [--include-trash] [--root PATH] [--json]
       afterword dictation last [--limit N] [--root PATH] [--json]
-      afterword mcp [--root PATH]
 
     OPTIONS:
       --root PATH        Override Afterword data directory (default: ~/Library/Application Support/Afterword or $AFTERWORD_DATA_DIR)
@@ -63,10 +62,6 @@ public enum AfterwordCLI {
       --include-trash    Include recordings currently in Trash
       --json             Emit structured JSON output
       -h, --help         Show this help message
-
-    `afterword mcp` serves the same library read-only to MCP clients (Claude Code, Codex, Claude Desktop,
-    T3 Code) over stdio: tools list_recordings, search, and get_transcript. Trash, deleted recordings,
-    dictation history, and audio are never served. See docs/MCP.md.
     """
 
     public static func run(
@@ -112,8 +107,6 @@ public enum AfterwordCLI {
                 return Output(exitCode: 2, stderr: "error: `show` requires a recording ID, prefix, or `latest`.\n")
             }
             return runShow(target: target, recordings: allRecordings, flags: parsed)
-        case "mcp":
-            return Output(exitCode: 2, stderr: "error: `afterword mcp` is a stdio server; run it from the `afterword` executable.\n")
         case "search":
             let query = parsed.positionals.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty else {
@@ -293,8 +286,7 @@ public enum AfterwordCLI {
         }
     }
 
-    /// The exact text `afterword show` prints for `format` (shared with the MCP `get_transcript` tool).
-    static func renderTranscript(_ transcript: Transcript, of recording: StoredRecording, format: ShowFormat) throws -> String {
+    private static func renderTranscript(_ transcript: Transcript, of recording: StoredRecording, format: ShowFormat) throws -> String {
         let title = displayTitle(for: recording)
         let deviceName = deviceName(of: recording)
         let engineLabel = engineDisplayName(engine: transcript.engine, model: transcript.model)
@@ -412,12 +404,12 @@ public enum AfterwordCLI {
         return Output(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
     }
 
-    // MARK: - Shared search (CLI `search` and the MCP `search` tool)
+    // MARK: - Search
 
-    struct SearchHit: Sendable {
+    private struct SearchHit: Sendable {
         struct Match: Encodable {
             let matchedTitle: Bool
-            var snippets: [Snippet]
+            let snippets: [Snippet]
         }
 
         struct Snippet: Encodable {
@@ -425,7 +417,7 @@ public enum AfterwordCLI {
             let startMs: Int
             let timestamp: String
             let speaker: String?
-            var text: String
+            let text: String
         }
 
         let recording: StoredRecording
@@ -435,7 +427,7 @@ public enum AfterwordCLI {
     /// Case-insensitive phrase match over each recording's title and device name, then its transcripts'
     /// segment text and speaker names (raw and renamed). Snippets come from the first transcript that
     /// matches, the preferred one first. Keeps the input order; the caller filters which recordings to search.
-    static func searchHits(query: String, in recordings: [StoredRecording], maxSnippetsPerRecording: Int = 3) -> [SearchHit] {
+    private static func searchHits(query: String, in recordings: [StoredRecording]) -> [SearchHit] {
         recordings.concurrentMap { rec -> SearchHit? in
             let matchedTitle = displayTitle(for: rec).localizedCaseInsensitiveContains(query)
                 || deviceName(of: rec).localizedCaseInsensitiveContains(query)
@@ -463,7 +455,7 @@ public enum AfterwordCLI {
                             speaker: displaySpeaker,
                             text: segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
                         ))
-                        if snippets.count >= maxSnippetsPerRecording { break }
+                        if snippets.count >= 3 { break }
                     }
                 }
                 if !snippets.isEmpty { break }
@@ -570,7 +562,7 @@ public enum AfterwordCLI {
     }
 
     /// `watch`, `iphone`, or `mac` (and spellings like `apple-watch`, `phone`, `macos`), case-insensitive.
-    static func captureDevice(forAlias raw: String) -> CaptureDevice? {
+    private static func captureDevice(forAlias raw: String) -> CaptureDevice? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "watch", "applewatch", "apple-watch", "apple watch": return .appleWatch
         case "iphone", "phone": return .iPhone
@@ -581,7 +573,7 @@ public enum AfterwordCLI {
 
     /// Maps friendly engine names to stored engine IDs; anything else passes through lowercased, so an
     /// unknown engine is looked up as-is and reported missing (never swapped for another engine).
-    static func engineID(forAlias raw: String) -> String {
+    private static func engineID(forAlias raw: String) -> String {
         let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lowered {
         case "parakeet", "fluid": return ParakeetModelCatalog.engineID
@@ -592,7 +584,7 @@ public enum AfterwordCLI {
         }
     }
 
-    static func parseSince(_ raw: String, now: Date) -> Date? {
+    private static func parseSince(_ raw: String, now: Date) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return nil }
 
@@ -623,7 +615,7 @@ public enum AfterwordCLI {
         if let date = iso8601.date(from: timestamp) {
             return date
         }
-        // Afterword's own JSON timestamps carry milliseconds (`createdAt` from `list --json` and the MCP tools).
+        // Afterword's own JSON timestamps carry milliseconds (`createdAt` from `list --json`).
         iso8601.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return iso8601.date(from: timestamp)
     }
@@ -646,7 +638,7 @@ public enum AfterwordCLI {
         }
     }
 
-    static func displayTitle(for recording: StoredRecording) -> String {
+    private static func displayTitle(for recording: StoredRecording) -> String {
         if let title = recording.manifest.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             return title
         }
@@ -656,13 +648,13 @@ public enum AfterwordCLI {
 
     /// What it was recorded on. Not `sourceDevice`: that says Mac for an import whose device isn't known, for older
     /// builds.
-    static func deviceName(of recording: StoredRecording) -> String {
+    private static func deviceName(of recording: StoredRecording) -> String {
         let device = recording.manifest.captureDevice
         return device == .unknown ? "Unknown" : device.displayName
     }
 
     /// The transcript's beginning on one line: all of it, or more than `limit` characters.
-    static func opening(of transcript: Transcript, upTo limit: Int) -> String {
+    private static func opening(of transcript: Transcript, upTo limit: Int) -> String {
         var text = ""
         for segment in transcript.segments {
             let words = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -672,7 +664,7 @@ public enum AfterwordCLI {
         return text.replacingOccurrences(of: "\n", with: " ")
     }
 
-    static func engineDisplayName(engine: String, model: String?) -> String {
+    private static func engineDisplayName(engine: String, model: String?) -> String {
         switch engine {
         case ParakeetModelCatalog.engineID:
             if let model, let preset = ParakeetModelCatalog.preset(for: model) {
@@ -696,11 +688,11 @@ public enum AfterwordCLI {
         }
     }
 
-    static func shortID(_ id: UUID) -> String {
+    private static func shortID(_ id: UUID) -> String {
         String(id.uuidString.prefix(8)).lowercased()
     }
 
-    static func formatDuration(milliseconds: Int) -> String {
+    private static func formatDuration(milliseconds: Int) -> String {
         let totalSeconds = max(0, Int((Double(milliseconds) / 1_000.0).rounded()))
         let hours = totalSeconds / 3_600
         let minutes = (totalSeconds % 3_600) / 60
@@ -711,10 +703,10 @@ public enum AfterwordCLI {
         return String(format: "%02d:%02d", minutes, seconds)
     }
 
-    static func formatDate(_ date: Date, timeZone: TimeZone = .current) -> String {
+    private static func formatDate(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = timeZone
+        formatter.timeZone = .current
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         return formatter.string(from: date)
     }
@@ -735,7 +727,7 @@ public enum AfterwordCLI {
 }
 
 /// Two values' fields in one JSON object.
-struct JSONFields<A: Encodable, B: Encodable>: Encodable {
+private struct JSONFields<A: Encodable, B: Encodable>: Encodable {
     let a: A, b: B
 
     init(_ a: A, _ b: B) { (self.a, self.b) = (a, b) }
