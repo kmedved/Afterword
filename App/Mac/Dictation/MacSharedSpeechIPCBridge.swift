@@ -107,11 +107,13 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         guard let lockToken = sessionLock.tryAcquire(.ipc(sessionID: request.id)) else {
             throw SharedSpeechIPCBackendError.busy("Afterword dictation is busy")
         }
+        // The handle lets go of the lock once there is one.
+        var hasBegun = false
+        defer { if !hasBegun { sessionLock.release(lockToken) } }
 
         guard let snapshot = await MainActor.run(body: { [weak controller] in
             controller?.ipcSessionSnapshot()
         }) else {
-            sessionLock.release(lockToken)
             throw SharedSpeechIPCBackendError.engineUnavailable("Afterword dictation controller unavailable")
         }
 
@@ -153,18 +155,11 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
                 parakeetVariant: sessionPrefs.parakeetVariant,
                 context: context
             )
-        } catch let error as MacDictationTranscriber.TranscriberError {
-            sessionLock.release(lockToken)
-            switch error {
-            case .modelNotInstalled, .modelBeingRemoved, .appleSpeechUnavailable,
-                 .appleSpeechModelInstalling, .unsupportedLocale:
-                throw SharedSpeechIPCBackendError.engineUnavailable(error.localizedDescription)
-            case .failed:
-                throw SharedSpeechIPCBackendError.transcriptionFailed(error.localizedDescription)
-            }
         } catch {
-            sessionLock.release(lockToken)
-            throw SharedSpeechIPCBackendError.transcriptionFailed(error.localizedDescription)
+            switch error as? MacDictationTranscriber.TranscriberError {
+            case nil, .failed: throw SharedSpeechIPCBackendError.transcriptionFailed(error.localizedDescription)
+            default: throw SharedSpeechIPCBackendError.engineUnavailable(error.localizedDescription)
+            }
         }
 
         #if AFTERWORD_OWNER_BUILD
@@ -198,6 +193,7 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
             controller: controller,
             log: log
         )
+        hasBegun = true
         handle.startPartials(onPartial: onPartial)
         return handle
     }
