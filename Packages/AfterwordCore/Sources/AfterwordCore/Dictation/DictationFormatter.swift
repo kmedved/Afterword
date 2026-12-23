@@ -121,7 +121,8 @@ public enum DictationFormatter {
             in: styled,
             preserveLowercase: options.preserveLowercaseTerms,
             extraTerms: projectSymbols,
-            joinSpokenIdentifiers: options.codeSymbols
+            joinSpokenIdentifiers: options.codeSymbols,
+            isCommonWord: isCommonWord
         )
         return SoundAlikeSpelling.apply(
             vocabulary.cleanedTerms + projectSymbols,

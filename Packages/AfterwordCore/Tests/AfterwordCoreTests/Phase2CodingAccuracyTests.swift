@@ -140,6 +140,25 @@ struct Phase2CodeFormattingTests {
         }
     }
 
+    @Test("Method and all-capitals project names never take over the English that spells them")
+    func projectSymbolsKeepProse() {
+        let symbols = ["isAvailable", "roundTrip", "readBack", "deleteEverything", "displayName", "setUp", "RESULT_REVIEW", "CloudSyncEngine"]
+        func format(_ raw: String, terms: [String] = []) -> String {
+            DictationFormatter.format(
+                raw, style: .clean, vocabulary: DictationVocabulary(terms: terms), options: codeOptions,
+                projectSymbols: symbols, isCommonWord: { $0 == "setup" }
+            )
+        }
+        for text in ["The model is available on the phone", "Do a round trip test", "Can you read back the last message",
+                     "Please delete everything in the scratch folder", "What is the display name of the user",
+                     "Send me the result review", "The setup is done"] {
+            #expect(format(text) == text)
+        }
+        // Exact names, type names, and the user's own terms still apply.
+        #expect(format("the displayname and result_review in cloud sync engine") == "The displayName and RESULT_REVIEW in CloudSyncEngine")
+        #expect(format("check is available and the setup", terms: ["isAvailable", "setUp"]) == "Check isAvailable and the setUp")
+    }
+
     @Test("Mid-sentence insertionText protects dictionary terms, code paths, flags, snake_case, and camelCase")
     func insertionProtection() {
         let alwaysWord: (String) -> Bool = { _ in true }

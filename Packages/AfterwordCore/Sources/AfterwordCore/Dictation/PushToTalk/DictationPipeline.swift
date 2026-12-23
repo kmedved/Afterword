@@ -516,7 +516,8 @@ public enum DictationPipeline {
             in: text,
             preserveLowercase: options.preserveLowercaseTerms,
             extraTerms: input.projectSymbols,
-            joinSpokenIdentifiers: options.codeSymbols
+            joinSpokenIdentifiers: options.codeSymbols,
+            isCommonWord: input.isWord
         )
         return SoundAlikeSpelling.apply(
             vocabulary.cleanedTerms + input.projectSymbols,
