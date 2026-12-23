@@ -283,7 +283,8 @@ enum CloudKitSchema {
     /// Reads what `gzip` writes, here and in older builds: a plain 10-byte header, raw deflate, an 8-byte trailer.
     static func gunzip(_ data: Data) throws -> Data {
         guard data.count > 18, data.starts(with: [0x1f, 0x8b, 8, 0]) else { throw SchemaError.gzipFailure }
-        return try (data.dropFirst(10).dropLast(8) as NSData).decompressed(using: .zlib) as Data
+        // A damaged file must read as malformed (dropped), not as a passing disk error (retried forever).
+        do { return try (data.dropFirst(10).dropLast(8) as NSData).decompressed(using: .zlib) as Data } catch { throw SchemaError.gzipFailure }
     }
 }
 #endif

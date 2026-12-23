@@ -4,6 +4,8 @@
 <dict>
 	<key>AfterwordCloudKitContainer</key>
 	<string>$(AFTERWORD_CLOUDKIT_CONTAINER)</string>
+	<key>AfterwordCloudKitEnvironment</key>
+	<string>$(AFTERWORD_CLOUDKIT_ENVIRONMENT)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSSpeechRecognitionUsageDescription</key>

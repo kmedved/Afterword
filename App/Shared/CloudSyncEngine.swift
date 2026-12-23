@@ -148,6 +148,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     }
 
     private struct DurableSyncState: Codable {
+        /// The CloudKit database everything below is about. Nil in a file from an older build, which used Development.
+        var environment: String?
         var accountRecordName: String?
         var engineState: CKSyncEngine.State.Serialization?
         @OrEmpty var createdZones: Set<String>
@@ -194,7 +196,6 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         /// This Mac's pinned-project symbols as last published, and whether CloudKit still needs them.
         var localProjectSymbols: DictationProjectSymbols?
         @OrEmpty var dirtyProjectSymbols: Bool
-
     }
 
     /// The three sets older builds kept instead of `dirtyDictation` (remove with `LedgerBeforeEntries`).
@@ -239,6 +240,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private var activeSyncTask: Task<Bool, Never>?
     private var needsAnotherSyncPass = false
     private var hasReconciledLocalData = false
+    /// Records this launch already gave another try after an earlier one gave up on them.
+    private var hasRetriedQuarantined = false
     /// False when the engine was started offline without checking the signed-in Apple Account.
     private var isAccountVerified = false
     /// Set by a `quotaExceeded` save failure during the current pass so it isn't masked as "synced".
@@ -247,9 +250,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private var quotaBlockedUntil: Date?
     /// Spreads approved bulk-import audio uploads out (in memory; a relaunch at most allows one more early upload).
     private var importUploadPacer = ImportUploadPacer()
-    /// Wakes a send pass when the pacer next allows a held import upload: CloudKit asks for batches only when
-    /// something triggers sync, so without it paced uploads stop after the first file (CBT-39).
-    private var importResumeTimer: ImportUploadResumeTimer?
+    /// Wakes a send pass when the pacer next allows a held import upload, or when the full-storage backoff ends:
+    /// CloudKit asks for batches only when something triggers sync, so without it paced uploads stop after the
+    /// first file (CBT-39).
+    private var uploadResumeTimer: ImportUploadResumeTimer?
 
     /// Local edit generations: an acknowledgment only clears a dirty flag when no newer local edit was made
     /// after the acknowledged batch was built (otherwise the newer edit would never be uploaded).
@@ -321,6 +325,19 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         } else {
             self.state = DurableSyncState()
         }
+        let environment = Bundle.main.object(forInfoDictionaryKey: "AfterwordCloudKitEnvironment") as? String ?? "Development"
+        if fm.fileExists(atPath: stateURL.path), environment != (state.environment ?? "Development") {
+            // The first Production build over a daily one, or back. The other database's records, account ID and
+            // confirmations say nothing about this one, so the launch reconciliation queues the whole library.
+            log.warning("CloudKit environment is now \(environment); starting sync afresh")
+            let old = state
+            state = DurableSyncState()
+            state.pendingPurges = old.pendingPurges
+            state.localProjectSymbols = old.localProjectSymbols
+            try fm.removeItem(at: serverRecordsDir)
+            try fm.createDirectory(at: serverRecordsDir, withIntermediateDirectories: true)
+        }
+        state.environment = environment
         let loadedState = self.state
         self.paused = loadedState.isPausedForUserPurge || loadedState.isPausedForAccountMismatch
     }
@@ -328,34 +345,27 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private func recomputePaused() {
         let wasPaused = paused
         paused = state.isPausedForUserPurge || state.isPausedForAccountMismatch || isSignedOut
-        if paused, let timer = importResumeTimer {
+        if paused, let timer = uploadResumeTimer {
             Task.detached { await timer.cancel() }
-        } else if wasPaused, !paused, importResumeTimer != nil {
-            // Signed back in / resumed: a wake-up cancelled by the pause would otherwise leave paced import
-            // uploads waiting for an unrelated trigger. The next batch re-holds and reschedules as needed.
-            scheduleImportUploadResume(at: Date())
+        } else if wasPaused, !paused, uploadResumeTimer != nil {
+            // Signed back in / resumed: a wake-up cancelled by the pause would otherwise leave held uploads
+            // waiting for an unrelated trigger. The next batch re-holds and reschedules as needed.
+            scheduleUploadResume(at: Date())
         }
     }
 
-    /// Schedules (or keeps an earlier) wake-up for the moment a paced import upload may go.
-    private func scheduleImportUploadResume(at date: Date) {
-        let timer: ImportUploadResumeTimer
-        if let existing = importResumeTimer {
-            timer = existing
-        } else {
-            timer = ImportUploadResumeTimer { [weak self] in
-                await self?.resumePacedImportUploads()
-            }
-            importResumeTimer = timer
-        }
+    /// Schedules (or keeps an earlier) wake-up for the moment a held upload may go.
+    private func scheduleUploadResume(at date: Date) {
+        let timer = uploadResumeTimer ?? ImportUploadResumeTimer { [weak self] in await self?.resumeHeldUploads() }
+        uploadResumeTimer = timer
         // Detached so CKSyncEngineDelegate's private `@TaskLocal` re-entrancy marker never leaks
         // from `nextRecordZoneChangeBatch` / `handleEvent` into the timer or its wake-up pass (CBT-50).
         Task.detached { await timer.schedule(at: date) }
     }
 
-    private func resumePacedImportUploads() async {
+    private func resumeHeldUploads() async {
         guard !paused else { return }
-        log.info("Import upload pacer window open; resuming paced uploads")
+        log.info("Resuming held uploads")
         // A full pass, not send-only: overlapping requests coalesce into the running loop, so a send-only wake-up
         // must never absorb a user's Sync Now (or trash expiry) that needs a fresh fetch.
         _ = await syncNow()
@@ -484,7 +494,6 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         persistState()
     }
 
-    /// Call when this device originates or Watch-ingests a new recording.
     /// `afterword-import` added recordings or approved a batch outside the app: rescan the library (as at launch) and
     /// send whatever the upload gate now allows.
     func reconcileAfterExternalImportChange() async {
@@ -492,29 +501,30 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         await sendPending()
     }
 
+    /// Call when this device originates or Watch-ingests a new recording.
     func markLocalRecordingCreated(id: UUID) async {
-        markRecordingDirty(id)
-        state.pendingAudioUploads.insert(id)
+        recordLocalUploadIntent(id: id)
+        await sendPending()
+    }
+
+    /// Call once with every recording the user just renamed, tagged, trashed, or restored.
+    func markManifestsUpdated(ids: [UUID]) async {
+        guard !ids.isEmpty else { return }
+        ids.forEach(markRecordingDirty)
         persistState()
         await sendPending()
     }
 
-    /// Call when the user renames, trashes, or restores a recording.
-    func markManifestUpdated(id: UUID) async {
-        markRecordingDirty(id)
-        persistState()
-        await sendPending()
-    }
-
-    /// Call on Mac when a new local transcript is produced for `(recordingID, engineID)`.
-    func markTranscriptCreated(recordingID: UUID, engineID: String) async {
+    /// Call when this device made or changed the transcript for `(recordingID, engineID)`. Only records that it
+    /// has to be uploaded; the next `syncNow` does it, so no caller waits for iCloud.
+    func recordTranscriptCreated(recordingID: UUID, engineID: String) {
         let safeEngine = RecordingStoreLayout.sanitizeEngineKey(engineID)
         let key = "\(recordingID.uuidString.lowercased())|\(safeEngine)"
         markTranscriptDirty(key)
         let recordName = CloudKitSchema.RecordKind.transcript(recordingID: recordingID, engineKey: safeEngine).recordID.recordName
         state.knownTranscriptNames[recordingID, default: []].insert(recordName)
         persistState()
-        await sendPending()
+        if let engine { enqueuePendingChanges(on: engine) }
     }
 
     /// Reconciles local personal dictionary & optional per-app profile overrides into the `Library`-zone
@@ -653,9 +663,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     }
 
     /// Awaits an in-progress sync (so background leases don't return prematurely!) or starts a new one.
-    /// Returns `true` if a live sync pass completed against CloudKit.
+    /// Returns `true` if a live sync pass completed against CloudKit. `userInitiated`: a Sync Now button, which also
+    /// ends the wait after a full iCloud storage, as the user may just have made room.
     @discardableResult
-    func syncNow() async -> Bool {
+    func syncNow(userInitiated: Bool = false) async -> Bool {
+        if userInitiated { quotaBlockedUntil = nil }
         if let active = activeSyncTask {
             needsAnotherSyncPass = true
             let result = await active.value
@@ -743,6 +755,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             // Report the outcome of the latest pass, not an earlier one.
             didCompleteLivePass = false
             quotaExceededDuringPass = false
+            // Lifts the pause when the library's own Apple Account is signed in again.
+            if state.isPausedForAccountMismatch { try? await verifyAccount() }
             guard !paused else {
                 onStatusChanged(pausedStatus())
                 return false
@@ -792,6 +806,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
                 if !paused {
                     try await engine.fetchChanges(.init(scope: .zoneIDs(fetchZones)))
+                    requeueQuarantinedOnce()
                     await retryPendingRefetches(on: engine)
                     await drainIncomingStaging()
                     await verifyPendingAudioConfirmations()
@@ -801,6 +816,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     didCompleteLivePass = true
                     if quotaExceededDuringPass || isQuotaBlocked {
                         onStatusChanged(.quotaExceeded)
+                        if let quotaBlockedUntil { scheduleUploadResume(at: quotaBlockedUntil) }
                         log.info("CloudKit sync pass finished with uploads held back (iCloud storage full)")
                     } else {
                         onStatusChanged(.synced(Date()))
@@ -834,6 +850,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         if let symbols = state.localProjectSymbols, !state.dirtyProjectSymbols, !hasCachedServerRecord(symbols.recordID) {
             // Never acknowledged by this server (zone reset, purge resume, crash before caching).
             state.dirtyProjectSymbols = true
+            persistState()
+        }
+        let unsentDictation = dictationLedger.entries.keys.filter {
+            !state.dirtyDictation.contains($0) && !hasCachedServerRecord(CloudKitSchema.RecordKind.dictation($0).recordID)
+        }
+        if !unsentDictation.isEmpty {
+            state.dirtyDictation.formUnion(unsentDictation)
             persistState()
         }
         guard let recordings = try? await repository.listRecordings(includeTrashed: true, includeTombstones: includeTombstones) else {
@@ -928,8 +951,18 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             pauseForOtherAccount()
             throw SyncEngineError.accountChanged
         }
+        acceptAccount(userID)
+    }
+
+    /// This library's Apple Account is signed in (again). Only an account mismatch is lifted here: a user-initiated
+    /// iCloud purge stays paused until `resumeAfterUserPurge()`.
+    private func acceptAccount(_ userID: String) {
         state.accountRecordName = userID
         isAccountVerified = true
+        state.isPausedForAccountMismatch = false
+        recomputePaused()
+        // Re-derive what the server holds for this account before relying on it again.
+        hasReconciledLocalData = false
         persistState()
     }
 
@@ -1150,11 +1183,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         var pacedResume = ImportPacedResume()
         defer {
             if let date = pacedResume.earliest {
-                scheduleImportUploadResume(at: date)
+                scheduleUploadResume(at: date)
             }
         }
 
         for change in ordered {
+            // CloudKit refuses the whole of a batch that is too large. Few records share one with an audio file,
+            // so they aren't held up by its upload.
+            guard recordsToSave.count + recordIDsToDelete.count < (isAudioChange(change) ? 25 : 100) else { break }
             switch change {
             case .deleteRecord(let recordID):
                 if let kind = CloudKitSchema.RecordKind(recordID: recordID) {
@@ -1329,10 +1365,6 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             @unknown default:
                 break
             }
-
-            if recordsToSave.count + recordIDsToDelete.count >= 25 {
-                break
-            }
         }
 
         if recordsToSave.isEmpty && recordIDsToDelete.isEmpty {
@@ -1487,22 +1519,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         case .signIn(let user):
             isSignedOut = false
             if state.accountRecordName == nil || state.accountRecordName == user.recordName {
-                state.accountRecordName = user.recordName
-                isAccountVerified = true
-                // Back on this library's account: only an account mismatch is lifted here. A user-initiated
-                // iCloud purge stays paused until `resumeAfterUserPurge()`.
-                state.isPausedForAccountMismatch = false
-                recomputePaused()
-                // Re-derive what the server holds for this account before relying on it again.
-                hasReconciledLocalData = false
-                persistState()
-                if paused {
-                    onStatusChanged(pausedStatus())
-                    log.info("CloudKit signed in with matching account; still paused after iCloud data purge")
-                } else {
-                    onStatusChanged(.idle)
-                    log.info("CloudKit signed in with matching account; sync active")
-                }
+                resumeAccount(user.recordName)
             } else {
                 pauseForOtherAccount()
                 log.warning("CloudKit signed into a different Apple Account; sync paused and local data preserved")
@@ -1516,6 +1533,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             persistState()
             onStatusChanged(pausedStatus())
             log.info("CloudKit signed out; sync paused and local data preserved")
+        case .switchAccounts(_, let user) where user.recordName == state.accountRecordName:
+            resumeAccount(user.recordName)
         case .switchAccounts:
             pauseForOtherAccount()
             syncEngine.state.remove(pendingRecordZoneChanges: syncEngine.state.pendingRecordZoneChanges)
@@ -1523,6 +1542,17 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             log.warning("CloudKit account switched; sync paused and local data preserved")
         @unknown default:
             break
+        }
+    }
+
+    private func resumeAccount(_ userID: String) {
+        acceptAccount(userID)
+        if paused {
+            onStatusChanged(pausedStatus())
+            log.info("CloudKit signed in with matching account; still paused after iCloud data purge")
+        } else {
+            onStatusChanged(.idle)
+            log.info("CloudKit signed in with matching account; sync active")
         }
     }
 
@@ -1594,7 +1624,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 log.info("CloudKit saved Transcript \(id) (\(engineKey))")
 
             case .dictation(let name):
-                state.dirtyDictation.remove(name)
+                // Edited again while this save was on its way: the newer version still has to go.
+                let savedAt = (saved["modifiedAt"] as? Date).map(AfterwordJSONCoding.millisecondRounded)
+                if dictationLedger.entries[name]?.modifiedAt == savedAt { state.dirtyDictation.remove(name) }
             }
         }
 
@@ -2067,7 +2099,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     private func beginQuotaBackoff() {
         quotaExceededDuringPass = true
-        quotaBlockedUntil = Date().addingTimeInterval(Self.quotaBackoffInterval)
+        let until = Date().addingTimeInterval(Self.quotaBackoffInterval)
+        quotaBlockedUntil = until
+        scheduleUploadResume(at: until)
     }
 
     /// Retries staged incoming audio/transcripts whose apply failed transiently or that arrived before their
@@ -2129,7 +2163,6 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             engine: RecordingStoreLayout.sanitizeEngineKey(engine)
         )
     }
-
 
     // MARK: - Server Record System-Fields Cache & Staging Helpers
 
@@ -2238,6 +2271,17 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             state.pendingRefetches[token] = attempts
             log.warning("Transient failure applying CloudKit record \(recordID.recordName) (attempt \(attempts)); will re-fetch: \(error)")
         }
+    }
+
+    /// Gives every record this device gave up on (written by a newer build, a full disk) one more try per launch.
+    private func requeueQuarantinedOnce() {
+        guard !hasRetriedQuarantined else { return }
+        hasRetriedQuarantined = true
+        for name in state.quarantinedRecords {
+            let zoneID = name.hasPrefix("audio-") ? CloudKitSchema.audioZoneID : CloudKitSchema.libraryZoneID
+            state.pendingRefetches[Self.refetchToken(CKRecord.ID(recordName: name, zoneID: zoneID))] = 0
+        }
+        state.quarantinedRecords.removeAll()
     }
 
     private func retryPendingRefetches(on engine: CKSyncEngine) async {
