@@ -233,7 +233,8 @@ public struct SharedSpeechIPCStreamParser: Sendable {
             case let .readingAudio(id, expectedBytes):
                 guard buffer.count >= expectedBytes else { return events }
                 events.append(.audioChunk(id: id, samples: Self.decodeFloat32LE(buffer.prefix(expectedBytes))))
-                buffer.removeFirst(expectedBytes)
+                // Not `removeFirst`, which keeps the audio already read in memory until the connection closes.
+                buffer.removeSubrange(..<(buffer.startIndex + expectedBytes))
                 mode = .readingLine
             }
         }
