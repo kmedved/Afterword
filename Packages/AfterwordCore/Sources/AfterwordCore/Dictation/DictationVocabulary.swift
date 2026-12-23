@@ -205,7 +205,7 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
         func length(_ words: [String]) -> Int { words.reduce(words.count - 1) { $0 + $1.count } }
         return spoken.sorted { ($0.words.count, length($0.words)) > ($1.words.count, length($1.words)) }
             .map { .init(phrase: $0.words.joined(separator: " "), replacement: $0.term) }
-            + exact.sorted { (Self.wordCount($0.phrase), $0.phrase.count) < (Self.wordCount($1.phrase), $1.phrase.count) }
+            + exact.sorted { $0.phrase.utf8.count < $1.phrase.utf8.count }
     }
 
     // MARK: Matching
