@@ -52,23 +52,6 @@ struct MacDictationPreferencesTests {
             == MacDictationPreferences())
     }
 
-    @Test("Encoding writes every stored property")
-    func encodesEveryKey() throws {
-        let data = try JSONEncoder().encode(MacDictationPreferences())
-        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-        let expected: Set<String> = [
-            "isEnabled", "hotkey", "activation", "holdSpaceToMute", "engine", "parakeetVariant",
-            "localeIdentifier", "style", "perAppProfiles", "appProfiles", "insertion", "restoreClipboard",
-            "keepMicrophoneWarm", "tailPaddingMs", "historyEnabled",
-            "historyRetentionDays", "pasteLastShortcutEnabled", "showsHUD", "vocabulary",
-            "pinnedProjectPaths", "vocabularyBoostingEnabled",
-            "cleanupTier", "cloudCleanup", "customModes", "activeCustomModeID",
-            "deniedCloudBundleIDs", "editModeEnabled",
-        ]
-        #expect(Set(object.keys) == expected)
-        #expect(object["hotkey"] as? String == "rightOption")
-    }
-
     @Test("Missing keys keep their defaults")
     func missingKeys() throws {
         #expect(try decode("{}") == MacDictationPreferences())
@@ -803,99 +786,6 @@ struct DictationHistoryTests {
 }
 
 // MARK: - Sample Buffer
-
-@Suite("Dictation Sample Buffer")
-struct DictationSampleBufferTests {
-    @Test("Appends up to the limit, then drops the rest and flags it")
-    func limit() {
-        var buffer = DictationSampleBuffer(maxDuration: 0.001)  // 16 samples
-        #expect(buffer.maxSamples == 16)
-        buffer.append(contentsOf: [Float](repeating: 0.5, count: 10))
-        #expect(buffer.samples.count == 10)
-        #expect(!buffer.didHitLimit)
-        buffer.append(contentsOf: [Float](repeating: 0.25, count: 10))
-        #expect(buffer.samples.count == 16)
-        #expect(buffer.didHitLimit)
-        #expect(buffer.samples[9] == 0.5 && buffer.samples[10] == 0.25)
-        buffer.append(contentsOf: [1, 1, 1])
-        #expect(buffer.samples.count == 16)
-        #expect(buffer.samples.last == 0.25)
-
-        buffer.reset()
-        #expect(buffer.samples.isEmpty)
-        #expect(!buffer.didHitLimit)
-        buffer.append(contentsOf: [Float](repeating: 0.1, count: 16))
-        #expect(buffer.samples.count == 16)
-        #expect(buffer.didHitLimit)  // reaching the limit exactly sets it
-    }
-
-    @Test("Empty appends and a zero-length buffer")
-    func edgeCases() {
-        var buffer = DictationSampleBuffer()
-        buffer.append(contentsOf: [])
-        #expect(buffer.samples.isEmpty && !buffer.didHitLimit)
-
-        var none = DictationSampleBuffer(maxDuration: 0)
-        #expect(none.maxSamples == 0)
-        none.append(contentsOf: [0.1, 0.2])
-        #expect(none.samples.isEmpty && none.didHitLimit)
-
-        #expect(DictationSampleBuffer(maxDuration: -5).maxSamples == 0)
-        #expect(DictationSampleBuffer(maxDuration: .infinity).maxSamples == 0)
-    }
-
-    @Test("Default limit is the maximum utterance; ~30 s is reserved up front")
-    func capacity() {
-        let buffer = DictationSampleBuffer()
-        #expect(buffer.maxSamples == Int(MacDictationPreferences.maxUtteranceSeconds * 16_000))
-        #expect(buffer.samples.capacity >= 30 * 16_000)
-        #expect(buffer.samples.capacity < buffer.maxSamples)
-    }
-
-    @Test("Duration in milliseconds")
-    func duration() {
-        var buffer = DictationSampleBuffer()
-        #expect(buffer.durationMs == 0)
-        buffer.append(contentsOf: [Float](repeating: 0, count: 16_000))
-        #expect(buffer.durationMs == 1_000)
-        buffer.append(contentsOf: [Float](repeating: 0, count: 8))
-        #expect(buffer.durationMs == 1_001)
-    }
-
-    @Test("Padding adds trailing silence up to the minimum duration")
-    func padding() {
-        var buffer = DictationSampleBuffer()
-        #expect(buffer.padded(toMinimumDuration: 0.5) == [Float](repeating: 0, count: 8_000))
-        buffer.append(contentsOf: [Float](repeating: 0.3, count: 4_000))
-        let padded = buffer.padded(toMinimumDuration: 1.0)
-        #expect(padded.count == 16_000)
-        #expect(padded.prefix(4_000).allSatisfy { $0 == 0.3 })
-        #expect(padded.suffix(12_000).allSatisfy { $0 == 0 })
-        #expect(buffer.samples.count == 4_000)  // the buffer itself is unchanged
-        #expect(buffer.padded(toMinimumDuration: 0.1) == buffer.samples)
-        #expect(buffer.padded(toMinimumDuration: 0) == buffer.samples)
-        #expect(buffer.padded(toMinimumDuration: -1) == buffer.samples)
-        #expect(buffer.padded(toMinimumDuration: .nan) == buffer.samples)
-    }
-
-    private func level(_ samples: [Float]) -> Float {
-        samples.withUnsafeBufferPointer { DictationSampleBuffer.level(of: $0) }
-    }
-
-    @Test("Level maps RMS dBFS from -60…0 to 0…1")
-    func levels() {
-        #expect(level([]) == 0)
-        #expect(level([0, 0, 0]) == 0)
-        #expect(level([1, -1, 1, -1]) == 1)
-        #expect(level([4, -4]) == 1)
-        #expect(abs(level([Float](repeating: 0.1, count: 64)) - 2.0 / 3.0) < 0.0001)  // -20 dB
-        #expect(abs(level([Float](repeating: 0.001, count: 64))) < 0.0001)  // -60 dB
-        #expect(level([Float](repeating: 0.0001, count: 64)) == 0)  // below the floor
-        let sine = (0..<1_600).map { Float(sin(Double($0) * 2 * .pi / 16)) }
-        #expect(abs(level(sine) - Float((60 - 3.0103) / 60)) < 0.001)  // -3 dB
-        #expect(level([.nan, 0.5]) == 0)
-    }
-}
 
 // MARK: - Audit regressions
 

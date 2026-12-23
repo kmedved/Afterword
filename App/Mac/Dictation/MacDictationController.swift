@@ -2705,7 +2705,7 @@ final class DictationForwardingSink: MacDictationSampleSink, @unchecked Sendable
     private var isClosed = false
     /// The pre-attach buffer holds up to a whole dictation (the session normally attaches within
     /// milliseconds, but a cold model load must not silently drop audio).
-    private let maxPendingSamples = Int(DictationSampleBuffer.sampleRate * MacDictationPreferences.maxUtteranceSeconds)
+    private let maxPendingSamples = Int(16_000 * MacDictationPreferences.maxUtteranceSeconds)
 
     init(captureDiagnosticSamples: Bool = false) {
         self.captureDiagnosticSamples = captureDiagnosticSamples

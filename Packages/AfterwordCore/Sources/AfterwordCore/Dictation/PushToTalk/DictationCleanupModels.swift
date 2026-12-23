@@ -901,20 +901,12 @@ public enum AnthropicCleanupError: Error, LocalizedError, Equatable, Sendable {
 /// Lightweight native HTTPS client for `https://api.anthropic.com/v1/messages` using prompt caching,
 /// `fallbacks: "default"`, `output_config.effort = "low"` for `claude-opus-5-5`, and strict
 /// `stop_reason` validation before accepting text.
-public struct AnthropicCleanupClient: Sendable {
+public enum AnthropicCleanupClient {
     public static let endpointURL = URL(string: "https://api.anthropic.com/v1/messages")!
     public static let apiVersion = "2023-06-01"
     public static let fallbackBetaHeader = "server-side-fallback-2026-07-01"
 
     public typealias DataLoader = @Sendable (URLRequest) async throws -> (Data, URLResponse)
-
-    private let loader: DataLoader
-
-    public init(loader: @escaping DataLoader = { request in
-        try await URLSession.shared.data(for: request)
-    }) {
-        self.loader = loader
-    }
 
     public static func buildRequestBody(
         prompt: DictationCleanupPromptBuilder.BuiltPrompt,
@@ -1002,24 +994,6 @@ public struct AnthropicCleanupClient: Sendable {
         }
         return text
     }
-
-    public func cleanup(
-        prompt: DictationCleanupPromptBuilder.BuiltPrompt,
-        apiKey: String,
-        config: DictationCloudCleanupConfig
-    ) async throws -> String {
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else { throw AnthropicCleanupError.missingAPIKey }
-        let body = try Self.buildRequestBody(prompt: prompt, model: config.model)
-        let req = Self.buildURLRequest(
-            apiKey: trimmedKey,
-            body: body,
-            timeoutSeconds: TimeInterval(config.effectiveTimeoutMs) / 1_000.0
-        )
-        let (data, response) = try await loader(req)
-        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
-        return try Self.parseResponse(data: data, statusCode: statusCode)
-    }
 }
 
 // MARK: - Native Google Gemini API Client (Text-Only Opt-In)
@@ -1028,17 +1002,7 @@ public struct AnthropicCleanupClient: Sendable {
 /// sending the API key strictly in the `x-goog-api-key` header (never in URL query parameters),
 /// using `thinkingLevel` (`MINIMAL` for `gemini-3.5-flash-lite`, `LOW` for `gemini-4-hydrogen`),
 /// filtering thought parts, and rejecting blocked/safety finish reasons.
-public struct GeminiCleanupClient: Sendable {
-    public typealias DataLoader = AnthropicCleanupClient.DataLoader
-
-    private let loader: DataLoader
-
-    public init(loader: @escaping DataLoader = { request in
-        try await URLSession.shared.data(for: request)
-    }) {
-        self.loader = loader
-    }
-
+public enum GeminiCleanupClient {
     public static func endpointURL(for model: DictationCloudModel) -> URL {
         URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model.rawValue):generateContent")!
     }
@@ -1123,25 +1087,6 @@ public struct GeminiCleanupClient: Sendable {
         }
         return text
     }
-
-    public func cleanup(
-        prompt: DictationCleanupPromptBuilder.BuiltPrompt,
-        apiKey: String,
-        config: DictationCloudCleanupConfig
-    ) async throws -> String {
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else { throw AnthropicCleanupError.missingAPIKey }
-        let body = try Self.buildRequestBody(prompt: prompt, model: config.model)
-        let req = Self.buildURLRequest(
-            model: config.model,
-            apiKey: trimmedKey,
-            body: body,
-            timeoutSeconds: TimeInterval(config.effectiveTimeoutMs) / 1_000.0
-        )
-        let (data, response) = try await loader(req)
-        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
-        return try Self.parseResponse(data: data, statusCode: statusCode)
-    }
 }
 
 // MARK: - Native OpenAI Responses API Client (Text-Only Opt-In)
@@ -1149,18 +1094,8 @@ public struct GeminiCleanupClient: Sendable {
 /// Lightweight native HTTPS client for `https://api.openai.com/v1/responses` using
 /// `reasoning.effort = "none"` for fast dictation models (`gpt-6.1-terra`) and rejecting
 /// refusal blocks before accepting output text.
-public struct OpenAICleanupClient: Sendable {
+public enum OpenAICleanupClient {
     public static let endpointURL = URL(string: "https://api.openai.com/v1/responses")!
-
-    public typealias DataLoader = AnthropicCleanupClient.DataLoader
-
-    private let loader: DataLoader
-
-    public init(loader: @escaping DataLoader = { request in
-        try await URLSession.shared.data(for: request)
-    }) {
-        self.loader = loader
-    }
 
     public static func buildRequestBody(
         prompt: DictationCleanupPromptBuilder.BuiltPrompt,
@@ -1227,43 +1162,19 @@ public struct OpenAICleanupClient: Sendable {
         }
         return joined
     }
-
-    public func cleanup(
-        prompt: DictationCleanupPromptBuilder.BuiltPrompt,
-        apiKey: String,
-        config: DictationCloudCleanupConfig
-    ) async throws -> String {
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else { throw AnthropicCleanupError.missingAPIKey }
-        let body = try Self.buildRequestBody(prompt: prompt, model: config.model)
-        let req = Self.buildURLRequest(
-            apiKey: trimmedKey,
-            body: body,
-            timeoutSeconds: TimeInterval(config.effectiveTimeoutMs) / 1_000.0
-        )
-        let (data, response) = try await loader(req)
-        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
-        return try Self.parseResponse(data: data, statusCode: statusCode)
-    }
 }
 
 // MARK: - Unified Multi-Provider BYOK Cloud Cleanup Facade
 
-/// Dispatches text-only cleanup to Google Gemini, Anthropic Claude, or OpenAI Responses
-/// based on `config.model.provider`.
+/// Sends text-only cleanup to Google Gemini, Anthropic Claude, or OpenAI Responses, by
+/// `config.model.provider`.
 public struct CloudCleanupClient: Sendable {
     public typealias DataLoader = AnthropicCleanupClient.DataLoader
 
-    private let gemini: GeminiCleanupClient
-    private let anthropic: AnthropicCleanupClient
-    private let openai: OpenAICleanupClient
+    private let loader: DataLoader
 
-    public init(loader: @escaping DataLoader = { request in
-        try await URLSession.shared.data(for: request)
-    }) {
-        self.gemini = GeminiCleanupClient(loader: loader)
-        self.anthropic = AnthropicCleanupClient(loader: loader)
-        self.openai = OpenAICleanupClient(loader: loader)
+    public init(loader: @escaping DataLoader = { try await URLSession.shared.data(for: $0) }) {
+        self.loader = loader
     }
 
     public func cleanup(
@@ -1271,13 +1182,24 @@ public struct CloudCleanupClient: Sendable {
         apiKey: String,
         config: DictationCloudCleanupConfig
     ) async throws -> String {
-        switch config.model.provider {
-        case .google:
-            return try await gemini.cleanup(prompt: prompt, apiKey: apiKey, config: config)
-        case .anthropic:
-            return try await anthropic.cleanup(prompt: prompt, apiKey: apiKey, config: config)
-        case .openai:
-            return try await openai.cleanup(prompt: prompt, apiKey: apiKey, config: config)
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw AnthropicCleanupError.missingAPIKey }
+        let model = config.model
+        let timeout = TimeInterval(config.effectiveTimeoutMs) / 1_000
+        let request = switch model.provider {
+        case .google: GeminiCleanupClient.buildURLRequest(
+            model: model, apiKey: key, body: try GeminiCleanupClient.buildRequestBody(prompt: prompt, model: model), timeoutSeconds: timeout)
+        case .anthropic: AnthropicCleanupClient.buildURLRequest(
+            apiKey: key, body: try AnthropicCleanupClient.buildRequestBody(prompt: prompt, model: model), timeoutSeconds: timeout)
+        case .openai: OpenAICleanupClient.buildURLRequest(
+            apiKey: key, body: try OpenAICleanupClient.buildRequestBody(prompt: prompt, model: model), timeoutSeconds: timeout)
+        }
+        let (data, response) = try await loader(request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 200
+        return switch model.provider {
+        case .google: try GeminiCleanupClient.parseResponse(data: data, statusCode: status)
+        case .anthropic: try AnthropicCleanupClient.parseResponse(data: data, statusCode: status)
+        case .openai: try OpenAICleanupClient.parseResponse(data: data, statusCode: status)
         }
     }
 }

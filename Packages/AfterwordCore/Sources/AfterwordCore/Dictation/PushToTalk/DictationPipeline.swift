@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 
 // CONTRACT (v2.1 Mac push-to-talk). Owner: Core agent. Public API is frozen; bodies are stubs to implement.
 
@@ -437,10 +436,10 @@ public enum DictationPipeline {
                 isSecureTarget: input.isSecureTarget
             )
             let cleanupStart = clock.now
-            let race = await runCleanup(cleanup, request: request, deadline: cleanupDeadline)
+            let race = await DictationCleanupDeadlineGate.race(deadline: cleanupDeadline) { try await cleanup.cleanup(request) }
             cleanupMs = milliseconds(cleanupStart.duration(to: clock.now))
             switch race {
-            case let .finished(.success(text)):
+            case let .value(.success(text)):
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     outcome = .failed
@@ -470,10 +469,10 @@ public enum DictationPipeline {
                     cleaned = trimmed
                     outcome = .applied
                 }
-            case .finished(.failure), .cancelled:
+            case .value(.failure):
                 outcome = .failed
-            case .timedOut:
-                outcome = .timedOut
+            case .deadline, .hidden:
+                outcome = Task.isCancelled ? .failed : .timedOut
             }
         }
 
@@ -572,99 +571,5 @@ public enum DictationPipeline {
         let components = duration.components
         let ms = Double(components.seconds) * 1_000 + Double(components.attoseconds) / 1e15
         return max(0, Int(ms.rounded()))
-    }
-
-    // MARK: Cleanup race
-
-    enum CleanupRace: Sendable {
-        case finished(Result<String, any Error>)
-        case timedOut
-        case cancelled
-    }
-
-    /// Runs `stage` against `deadline` without ever waiting on a stage that overruns it.
-    static func runCleanup(
-        _ stage: any DictationCleanupStage,
-        request: DictationCleanupRequest,
-        deadline: Duration
-    ) async -> CleanupRace {
-        if Task.isCancelled { return .cancelled }
-        let race = CleanupRaceBox()
-        let result = await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<CleanupRace, Never>) in
-                guard race.install(continuation) else { return }
-                let work = Task {
-                    let result: Result<String, any Error>
-                    do {
-                        result = .success(try await stage.cleanup(request))
-                    } catch {
-                        result = .failure(error)
-                    }
-                    race.deliver(.finished(result))
-                }
-                let timer = Task {
-                    try? await Task.sleep(for: deadline)
-                    race.deliver(.timedOut)
-                }
-                race.track([work, timer])
-            }
-        } onCancel: {
-            race.deliver(.cancelled)
-        }
-        race.cancelTasks()
-        return result
-    }
-}
-
-/// The first of the cleanup, the deadline, or cancellation wins; the rest are ignored.
-private final class CleanupRaceBox: Sendable {
-    private struct State {
-        var continuation: CheckedContinuation<DictationPipeline.CleanupRace, Never>?
-        var result: DictationPipeline.CleanupRace?
-        var tasks: [Task<Void, Never>] = []
-        var tasksCancelled = false
-    }
-
-    private let state = Mutex(State())
-
-    /// Stores the continuation, or resumes it at once if the race is already decided (returns false).
-    func install(_ continuation: CheckedContinuation<DictationPipeline.CleanupRace, Never>) -> Bool {
-        let decided: DictationPipeline.CleanupRace? = state.withLock { state in
-            if let result = state.result { return result }
-            state.continuation = continuation
-            return nil
-        }
-        if let decided {
-            continuation.resume(returning: decided)
-            return false
-        }
-        return true
-    }
-
-    func deliver(_ outcome: DictationPipeline.CleanupRace) {
-        let continuation: CheckedContinuation<DictationPipeline.CleanupRace, Never>? = state.withLock { state in
-            guard state.result == nil else { return nil }
-            state.result = outcome
-            defer { state.continuation = nil }
-            return state.continuation
-        }
-        continuation?.resume(returning: outcome)
-    }
-
-    func track(_ tasks: [Task<Void, Never>]) {
-        let cancelNow = state.withLock { state in
-            state.tasks += tasks
-            return state.tasksCancelled
-        }
-        if cancelNow { tasks.forEach { $0.cancel() } }
-    }
-
-    func cancelTasks() {
-        let tasks = state.withLock { state in
-            state.tasksCancelled = true
-            defer { state.tasks = [] }
-            return state.tasks
-        }
-        tasks.forEach { $0.cancel() }
     }
 }

@@ -277,37 +277,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         if let v: Bool = value(.editModeEnabled) { editModeEnabled = v }
     }
 
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(isEnabled, forKey: .isEnabled)
-        try container.encode(hotkey, forKey: .hotkey)
-        try container.encode(activation, forKey: .activation)
-        try container.encode(holdSpaceToMute, forKey: .holdSpaceToMute)
-        try container.encode(engine, forKey: .engine)
-        try container.encode(parakeetVariant, forKey: .parakeetVariant)
-        try container.encode(localeIdentifier, forKey: .localeIdentifier)
-        try container.encode(style, forKey: .style)
-        try container.encode(perAppProfiles, forKey: .perAppProfiles)
-        try container.encode(appProfiles, forKey: .appProfiles)
-        try container.encode(insertion, forKey: .insertion)
-        try container.encode(restoreClipboard, forKey: .restoreClipboard)
-        try container.encode(keepMicrophoneWarm, forKey: .keepMicrophoneWarm)
-        try container.encode(tailPaddingMs, forKey: .tailPaddingMs)
-        try container.encode(historyEnabled, forKey: .historyEnabled)
-        try container.encode(historyRetentionDays, forKey: .historyRetentionDays)
-        try container.encode(pasteLastShortcutEnabled, forKey: .pasteLastShortcutEnabled)
-        try container.encode(showsHUD, forKey: .showsHUD)
-        try container.encode(vocabulary, forKey: .vocabulary)
-        try container.encode(pinnedProjectPaths, forKey: .pinnedProjectPaths)
-        try container.encode(vocabularyBoostingEnabled, forKey: .vocabularyBoostingEnabled)
-        try container.encode(cleanupTier, forKey: .cleanupTier)
-        try container.encode(cloudCleanup, forKey: .cloudCleanup)
-        try container.encode(customModes, forKey: .customModes)
-        try container.encode(activeCustomModeID, forKey: .activeCustomModeID)
-        try container.encode(deniedCloudBundleIDs, forKey: .deniedCloudBundleIDs)
-        try container.encode(editModeEnabled, forKey: .editModeEnabled)
-    }
-
     public var activeCustomMode: DictationCustomMode? {
         guard let activeCustomModeID else { return nil }
         return customModes.first { $0.id == activeCustomModeID }

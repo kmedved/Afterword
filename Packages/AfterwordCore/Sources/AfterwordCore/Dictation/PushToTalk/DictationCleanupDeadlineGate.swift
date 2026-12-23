@@ -48,14 +48,6 @@ public final class DictationCleanupDeadlineGate: Sendable {
 
     public init() {}
 
-    public static func registerActive(_ gate: DictationCleanupDeadlineGate) -> UUID {
-        Registry.shared.register(gate)
-    }
-
-    public static func unregisterActive(_ id: UUID) {
-        Registry.shared.unregister(id)
-    }
-
     public static func abortActiveForHide() {
         Registry.shared.abortActiveForHide()
     }

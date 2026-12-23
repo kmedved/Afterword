@@ -1,6 +1,7 @@
 #if os(macOS) && !AFTERWORD_DISTRIBUTION
 import Darwin
 import Foundation
+import Synchronization
 
 /// Local same-UID Unix-domain socket (`~/Library/Application Support/Afterword/shared-speech/hub-transcribe.sock`)
 /// bridging `scripts/training-pull.py serve-http` (`POST /v1/transcribe`) to Afterword-Mac's warm
@@ -13,7 +14,7 @@ import Foundation
 ///     little-endian `Int16` mono 16 kHz PCM → calls `onTranscribe(samples, locale)` and replies
 ///     with one JSON line (`{"ok":true,"text":...,"engine":...,"asrMs":...,"audioMs":...}\n` or
 ///     `{"ok":false,"code":...,"error":...}\n`).
-public final class HubTranscribeSocketServer: @unchecked Sendable {
+public final class HubTranscribeSocketServer: Sendable {
     public enum Response: Sendable, Equatable {
         case ok(text: String, engine: String, asrMs: Int, audioMs: Int)
         case error(code: String, message: String)
@@ -56,11 +57,7 @@ public final class HubTranscribeSocketServer: @unchecked Sendable {
     private let onWarm: WarmHandler
     private let onTranscribe: TranscribeHandler
     private let log: @Sendable (String) -> Void
-    private let acceptQueue = DispatchQueue(label: "com.kmedved.afterword.hub-transcribe.accept", qos: .userInitiated)
-    private let lock = NSLock()
-    private var lockFD: Int32 = -1
-    private var listenFD: Int32 = -1
-    private var running = false
+    private let socket = Mutex<PrivateUnixSocket?>(nil)
 
     public init(
         socketURL: URL,
@@ -78,136 +75,34 @@ public final class HubTranscribeSocketServer: @unchecked Sendable {
         stop()
     }
 
-    public var isRunning: Bool {
-        lock.withLock { running }
-    }
+    public var isRunning: Bool { socket.withLock { $0 != nil } }
 
+    /// Throws `POSIXError(.EADDRINUSE)` while another copy holds the socket.
     public func start() throws {
-        try lock.withLock {
-            guard !running else { return }
-            let dir = socketURL.deletingLastPathComponent()
-            try FileManager.default.createDirectory(
-                at: dir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-
-            // Hold an exclusive non-blocking flock before unlinking so a second instance can never
-            // steal or delete the running owner's socket.
-            let lockPath = socketURL.path + ".lock"
-            let lfd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-            guard lfd >= 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            guard flock(lfd, LOCK_EX | LOCK_NB) == 0 else {
-                let err = errno
-                Darwin.close(lfd)
-                throw POSIXError(err == EWOULDBLOCK ? .EADDRINUSE : (POSIXErrorCode(rawValue: err) ?? .EADDRINUSE))
-            }
-
-            unlink(socketURL.path)
-
-            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-            guard fd >= 0 else {
-                let err = errno
-                Darwin.close(lfd)
-                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
-            }
-            var nosigpipe: Int32 = 1
-            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
-
-            var addr = sockaddr_un()
-            addr.sun_family = sa_family_t(AF_UNIX)
-            let pathBytes = Array(socketURL.path.utf8)
-            let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-            guard pathBytes.count < maxLen else {
-                Darwin.close(fd)
-                Darwin.close(lfd)
-                throw POSIXError(.ENAMETOOLONG)
-            }
-            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-                ptr.withMemoryRebound(to: UInt8.self, capacity: maxLen) { dest in
-                    for (i, byte) in pathBytes.enumerated() {
-                        dest[i] = byte
-                    }
-                    dest[pathBytes.count] = 0
+        guard !isRunning else { return }
+        do {
+            let opened = try PrivateUnixSocket(socketURL: socketURL, lockURL: URL(fileURLWithPath: socketURL.path + ".lock")) { [weak self] fd in
+                Task.detached(priority: .userInitiated) {
+                    if let self { await self.handleClient(fd: fd) } else { Darwin.close(fd) }
                 }
             }
-
-            let bindResult = withUnsafePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
-                }
-            }
-            guard bindResult == 0 else {
-                let err = errno
-                Darwin.close(fd)
-                Darwin.close(lfd)
-                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EADDRINUSE)
-            }
-            chmod(socketURL.path, 0o600)
-            guard Darwin.listen(fd, 8) == 0 else {
-                let err = errno
-                Darwin.close(fd)
-                unlink(socketURL.path)
-                Darwin.close(lfd)
-                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
-            }
-
-            lockFD = lfd
-            listenFD = fd
-            running = true
-            acceptQueue.async { [weak self] in
-                self?.acceptLoop(listenFD: fd)
-            }
-            log("Hub transcribe socket listening on \(socketURL.path)")
+            socket.withLock { $0 = opened }
+        } catch PrivateUnixSocket.Failure.alreadyOwned {
+            throw POSIXError(.EADDRINUSE)
         }
+        log("Hub transcribe socket listening on \(socketURL.path)")
     }
 
     public func stop() {
-        let fds: (Int32, Int32) = lock.withLock {
-            guard running else { return (-1, -1) }
-            running = false
-            let sfd = listenFD
-            let lfd = lockFD
-            listenFD = -1
-            lockFD = -1
-            return (sfd, lfd)
-        }
-        if fds.0 >= 0 {
-            Darwin.shutdown(fds.0, SHUT_RDWR)
-            Darwin.close(fds.0)
-            unlink(socketURL.path)
-        }
-        if fds.1 >= 0 {
-            Darwin.close(fds.1)
-        }
-    }
-
-    private func acceptLoop(listenFD: Int32) {
-        while isRunning {
-            let clientFD = Darwin.accept(listenFD, nil, nil)
-            if clientFD < 0 {
-                if errno == EINTR { continue }
-                if !isRunning { break }
-                usleep(20_000)
-                continue
-            }
-            Task.detached(priority: .userInitiated) { [weak self] in
-                guard let self else {
-                    Darwin.close(clientFD)
-                    return
-                }
-                await self.handleClient(fd: clientFD)
-            }
+        socket.withLock { socket in
+            socket?.stop()
+            socket = nil
         }
     }
 
     private func handleClient(fd: Int32) async {
         defer { Darwin.close(fd) }
-        var nosigpipe: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(fd, F_SETFL, 0) // one blocking request per connection, with timeouts
         var timeout = timeval(tv_sec: 5, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -315,21 +210,8 @@ public final class HubTranscribeSocketServer: @unchecked Sendable {
     private static func writeJSON<T: Encodable>(_ value: T, to fd: Int32) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard var data = try? encoder.encode(value) else { return }
-        data.append(0x0A)
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var offset = 0
-            while offset < data.count {
-                let n = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return
-                }
-                if n == 0 { return }
-                offset += n
-            }
-        }
+        guard let line = try? encoder.encode(value) + [0x0A] else { return }
+        _ = PrivateUnixSocket.write(line, to: fd, timeoutMs: 5_000)
     }
 }
 #endif

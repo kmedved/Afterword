@@ -142,8 +142,7 @@ public struct SharedSpeechIPCEngineInfo: Equatable, Sendable {
     }
 }
 
-public struct SharedSpeechIPCFinalResponse: Equatable, Sendable {
-    public var id: String
+public struct SharedSpeechIPCFinalPayload: Equatable, Sendable {
     public var text: String
     public var rawText: String
     public var engine: String
@@ -154,7 +153,6 @@ public struct SharedSpeechIPCFinalResponse: Equatable, Sendable {
     public var pipelineMs: Int
 
     public init(
-        id: String,
         text: String,
         rawText: String,
         engine: String,
@@ -164,7 +162,6 @@ public struct SharedSpeechIPCFinalResponse: Equatable, Sendable {
         asrMs: Int,
         pipelineMs: Int
     ) {
-        self.id = id
         self.text = text
         self.rawText = rawText
         self.engine = engine
@@ -180,111 +177,29 @@ public enum SharedSpeechIPCServerMessage: Equatable, Sendable {
     case helloOK(v: Int, info: SharedSpeechIPCEngineInfo)
     case beginOK(id: String, engine: String, engineID: String)
     case partial(id: String, text: String)
-    case final(SharedSpeechIPCFinalResponse)
+    case final(id: String, SharedSpeechIPCFinalPayload)
     case cancelled(id: String)
     case error(id: String?, code: SharedSpeechIPCErrorCode, message: String, fatal: Bool)
 
     /// Encodes as a single compact UTF-8 JSON line terminated with `\n`.
     public func encodeLine() throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let payload: Data
-        switch self {
+        let fields: [String: Any?] = switch self {
         case let .helloOK(v, info):
-            payload = try encoder.encode(HelloOKWire(
-                type: "hello_ok",
-                v: v,
-                engine: info.engine,
-                engineID: info.engineID,
-                engineDisplayName: info.engineDisplayName,
-                ready: info.ready,
-                capabilities: info.capabilities
-            ))
+            ["type": "hello_ok", "v": v, "engine": info.engine, "engineID": info.engineID, "engineDisplayName": info.engineDisplayName,
+             "ready": info.ready, "capabilities": info.capabilities]
         case let .beginOK(id, engine, engineID):
-            payload = try encoder.encode(BeginOKWire(
-                type: "begin_ok",
-                id: id,
-                engine: engine,
-                engineID: engineID
-            ))
+            ["type": "begin_ok", "id": id, "engine": engine, "engineID": engineID]
         case let .partial(id, text):
-            payload = try encoder.encode(PartialWire(type: "partial", id: id, text: text))
-        case let .final(response):
-            payload = try encoder.encode(FinalWire(
-                type: "final",
-                id: response.id,
-                text: response.text,
-                rawText: response.rawText,
-                engine: response.engine,
-                engineID: response.engineID,
-                applied: response.applied,
-                audioDurationMs: response.audioDurationMs,
-                asrMs: response.asrMs,
-                pipelineMs: response.pipelineMs
-            ))
+            ["type": "partial", "id": id, "text": text]
+        case let .final(id, result):
+            ["type": "final", "id": id, "text": result.text, "rawText": result.rawText, "engine": result.engine, "engineID": result.engineID,
+             "applied": result.applied, "audioDurationMs": result.audioDurationMs, "asrMs": result.asrMs, "pipelineMs": result.pipelineMs]
         case let .cancelled(id):
-            payload = try encoder.encode(CancelledWire(type: "cancelled", id: id))
+            ["type": "cancelled", "id": id]
         case let .error(id, code, message, fatal):
-            payload = try encoder.encode(ErrorWire(
-                type: "error",
-                id: id,
-                code: code.rawValue,
-                message: message,
-                fatal: fatal
-            ))
+            ["type": "error", "id": id, "code": code.rawValue, "message": message, "fatal": fatal]
         }
-        var line = payload
-        line.append(0x0A)
-        return line
-    }
-
-    private struct HelloOKWire: Encodable {
-        let type: String
-        let v: Int
-        let engine: String
-        let engineID: String
-        let engineDisplayName: String
-        let ready: Bool
-        let capabilities: [String]
-    }
-
-    private struct BeginOKWire: Encodable {
-        let type: String
-        let id: String
-        let engine: String
-        let engineID: String
-    }
-
-    private struct PartialWire: Encodable {
-        let type: String
-        let id: String
-        let text: String
-    }
-
-    private struct FinalWire: Encodable {
-        let type: String
-        let id: String
-        let text: String
-        let rawText: String
-        let engine: String
-        let engineID: String
-        let applied: [String]
-        let audioDurationMs: Int
-        let asrMs: Int
-        let pipelineMs: Int
-    }
-
-    private struct CancelledWire: Encodable {
-        let type: String
-        let id: String
-    }
-
-    private struct ErrorWire: Encodable {
-        let type: String
-        let id: String?
-        let code: String
-        let message: String
-        let fatal: Bool
+        return try JSONSerialization.data(withJSONObject: fields.compactMapValues { $0 }, options: [.sortedKeys, .withoutEscapingSlashes]) + [0x0A]
     }
 }
 
@@ -460,91 +375,39 @@ public struct SharedSpeechIPCStreamParser: Sendable {
         return trimmed
     }
 
-    private static func decodeClientMessage(
-        _ lineData: Data,
-        maxAudioChunkBytes: Int
-    ) throws -> SharedSpeechIPCClientMessage {
-        let decoder = JSONDecoder()
-        let envelope: TypeEnvelope
-        do {
-            envelope = try decoder.decode(TypeEnvelope.self, from: lineData)
-        } catch {
-            throw SharedSpeechIPCParseError.malformedJSON(error.localizedDescription)
+    private static func decodeClientMessage(_ line: Data, maxAudioChunkBytes: Int) throws -> SharedSpeechIPCClientMessage {
+        func decode<T: Decodable>(_: T.Type) throws -> T {
+            do { return try JSONDecoder().decode(T.self, from: line) } catch {
+                throw SharedSpeechIPCParseError.malformedJSON(error.localizedDescription)
+            }
         }
-
-        switch envelope.type {
+        let type = try decode(TypeEnvelope.self).type
+        switch type {
         case "hello":
-            let msg: HelloWire
-            do {
-                msg = try decoder.decode(HelloWire.self, from: lineData)
-            } catch {
-                throw SharedSpeechIPCParseError.malformedJSON(error.localizedDescription)
-            }
-            return .hello(
-                v: msg.v,
-                client: normalizedOptionalString(msg.client),
-                clientVersion: normalizedOptionalString(msg.clientVersion)
-            )
-
+            let message = try decode(HelloWire.self)
+            return .hello(v: message.v, client: normalizedOptionalString(message.client), clientVersion: normalizedOptionalString(message.clientVersion))
         case "begin":
-            let msg: BeginWire
-            do {
-                msg = try decoder.decode(BeginWire.self, from: lineData)
-            } catch {
-                throw SharedSpeechIPCParseError.malformedJSON(error.localizedDescription)
-            }
-            let id = try validateSessionID(msg.id)
-            let sampleRate = msg.sampleRate ?? SharedSpeechIPCProtocol.expectedSampleRate
-            let cleanedHints = Array(
-                (msg.hints ?? [])
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                    .prefix(SharedSpeechIPCProtocol.maxHintsCount)
-            )
+            let message = try decode(BeginWire.self)
             return .begin(SharedSpeechIPCBeginRequest(
-                id: id,
-                sampleRate: sampleRate,
-                locale: normalizedOptionalString(msg.locale),
-                appBundleId: normalizedOptionalString(msg.appBundleId),
-                hints: cleanedHints,
-                draftContext: msg.draftContext?.bounded(),
-                runPipeline: msg.runPipeline ?? true,
-                captureHistory: msg.captureHistory ?? true
+                id: try validateSessionID(message.id),
+                sampleRate: message.sampleRate ?? SharedSpeechIPCProtocol.expectedSampleRate,
+                locale: normalizedOptionalString(message.locale),
+                appBundleId: normalizedOptionalString(message.appBundleId),
+                hints: Array((message.hints ?? []).compactMap(normalizedOptionalString).prefix(SharedSpeechIPCProtocol.maxHintsCount)),
+                draftContext: message.draftContext?.bounded(),
+                runPipeline: message.runPipeline ?? true,
+                captureHistory: message.captureHistory ?? true
             ))
-
         case "audio":
-            let msg: AudioWire
-            do {
-                msg = try decoder.decode(AudioWire.self, from: lineData)
-            } catch {
-                throw SharedSpeechIPCParseError.malformedJSON(error.localizedDescription)
+            let message = try decode(AudioWire.self)
+            let id = try validateSessionID(message.id)
+            guard message.bytes > 0, message.bytes % 4 == 0, message.bytes <= maxAudioChunkBytes else {
+                throw SharedSpeechIPCParseError.invalidAudioByteCount(message.bytes)
             }
-            let id = try validateSessionID(msg.id)
-            guard msg.bytes > 0, msg.bytes % 4 == 0, msg.bytes <= maxAudioChunkBytes else {
-                throw SharedSpeechIPCParseError.invalidAudioByteCount(msg.bytes)
-            }
-            return .audioHeader(id: id, bytes: msg.bytes)
-
-        case "finish":
-            let msg: SessionIDWire
-            do {
-                msg = try decoder.decode(SessionIDWire.self, from: lineData)
-            } catch {
-                throw SharedSpeechIPCParseError.malformedJSON(error.localizedDescription)
-            }
-            return .finish(id: try validateSessionID(msg.id))
-
-        case "cancel":
-            let msg: SessionIDWire
-            do {
-                msg = try decoder.decode(SessionIDWire.self, from: lineData)
-            } catch {
-                throw SharedSpeechIPCParseError.malformedJSON(error.localizedDescription)
-            }
-            return .cancel(id: try validateSessionID(msg.id))
-
-        default:
-            throw SharedSpeechIPCParseError.unknownMessageType(envelope.type)
+            return .audioHeader(id: id, bytes: message.bytes)
+        case "finish": return .finish(id: try validateSessionID(try decode(SessionIDWire.self).id))
+        case "cancel": return .cancel(id: try validateSessionID(try decode(SessionIDWire.self).id))
+        default: throw SharedSpeechIPCParseError.unknownMessageType(type)
         }
     }
 }
