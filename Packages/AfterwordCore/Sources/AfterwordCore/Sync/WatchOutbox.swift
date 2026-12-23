@@ -20,7 +20,6 @@ public struct WatchOutboxItem: Codable, Sendable, Equatable, Identifiable {
 
     public var id: UUID { manifest.id }
 
-
     public var isConfirmed: Bool {
         deliveryState == .confirmedByPhone || deliveryState == .reclaimed
     }
@@ -115,12 +114,7 @@ public actor WatchOutbox {
     }
 
     public func allItems() -> [WatchOutboxItem] {
-        itemsByID.values.sorted { lhs, rhs in
-            if lhs.manifest.createdAt != rhs.manifest.createdAt {
-                return lhs.manifest.createdAt > rhs.manifest.createdAt
-            }
-            return lhs.id.uuidString < rhs.id.uuidString
-        }
+        itemsByID.values.sorted { ($1.manifest.createdAt, $0.id.uuidString) < ($0.manifest.createdAt, $1.id.uuidString) }
     }
 
     public func item(for id: UUID) -> WatchOutboxItem? {
@@ -251,38 +245,24 @@ public actor WatchOutbox {
     ) throws -> [WatchOutboxItem] {
         var didMutate = false
 
-        for (id, var item) in itemsByID {
+        for item in itemsByID.values {
+            var updated = item
+            let isOutstanding = outstandingTransferRecordingIDs.contains(item.id)
             switch item.deliveryState {
             case .confirmedByPhone:
-                try removeAudioDirectoryIfPresent(for: id)
-                item.deliveryState = .reclaimed
-                item.reclaimedAt = now
-                itemsByID[id] = item
-                didMutate = true
-
-            case .reclaimed:
-                continue
-
-            case .savedOnWatch:
-                if outstandingTransferRecordingIDs.contains(id) {
-                    item.deliveryState = .transferQueued
-                    itemsByID[id] = item
-                    didMutate = true
-                }
-
+                try removeAudioDirectoryIfPresent(for: item.id)
+                updated.deliveryState = .reclaimed
+                updated.reclaimedAt = now
+            case .savedOnWatch, .delivered:
+                if isOutstanding { updated.deliveryState = .transferQueued }
             case .transferQueued:
-                if !outstandingTransferRecordingIDs.contains(id) {
-                    item.deliveryState = .savedOnWatch
-                    itemsByID[id] = item
-                    didMutate = true
-                }
-
-            case .delivered:
-                if outstandingTransferRecordingIDs.contains(id) {
-                    item.deliveryState = .transferQueued
-                    itemsByID[id] = item
-                    didMutate = true
-                }
+                if !isOutstanding { updated.deliveryState = .savedOnWatch }
+            case .reclaimed:
+                break
+            }
+            if updated != item {
+                itemsByID[item.id] = updated
+                didMutate = true
             }
         }
 
