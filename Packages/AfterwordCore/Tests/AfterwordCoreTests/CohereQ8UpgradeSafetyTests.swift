@@ -285,11 +285,9 @@ struct CohereQ8UpgradeSafetyTests {
 
     @Test("vImage and scalar FP16 → FP32 agree on all 65,536 bit patterns")
     func vImageMatchesScalarFP16Conversion() {
-        let bits = (0...UInt16.max).map { $0.littleEndian }
-        let (fast, scalar) = bits.withUnsafeBytes { raw in
-            (Converter.float16ToFloat32(raw.baseAddress!, count: bits.count),
-             Converter.float16ToFloat32Scalar(raw.baseAddress!, count: bits.count))
-        }
+        let bits = Array(0...UInt16.max)
+        let fast = bits.withUnsafeBytes { Converter.float16ToFloat32($0.baseAddress!, count: bits.count) }
+        let scalar = bits.map(Converter.float16BitsToFloat)
         #expect(fast.count == 65_536 && scalar.count == 65_536)
         var mismatches = 0
         for i in 0..<bits.count {
