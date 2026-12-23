@@ -315,12 +315,12 @@ public enum DictationPipeline {
 
         // Select-to-Rewrite needs the user's opt-in, a non-secure field, and a target that isn't a
         // terminal (`flattensNewlines`): highlighted scrollback must never become an LLM rewrite.
-        let effectiveSelectedText: String? = {
-            guard preferences.editModeApplies(forBundleID: input.appBundleID, isSecureTarget: input.isSecureTarget),
-                  let trimmed = input.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !trimmed.isEmpty else { return nil }
-            return trimmed
-        }()
+        let selection = preferences.editModeApplies(forBundleID: input.appBundleID, isSecureTarget: input.isSecureTarget)
+            ? input.selectedText ?? "" : ""
+        // Measured as selected, not trimmed: of a longer selection the caller may have read only the beginning.
+        let isTooLong = selection.utf16.count > maxSelectionLength
+        let trimmedSelection = selection.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSelectedText = trimmedSelection.isEmpty && !isTooLong ? nil : trimmedSelection
         let slot = DictationCleanup(
             DictationCleanupRequest(
                 text: formatted,
@@ -339,7 +339,7 @@ public enum DictationPipeline {
             isCommonWord: input.isWord
         )
         var cleaned = slot.keepingText(.skipped, nil)
-        if let cleanup, (effectiveSelectedText?.utf16.count ?? 0) <= maxSelectionLength {
+        if let cleanup, !isTooLong {
             cleaned = await slot.run(cleanup, deadline: cleanupDeadline)
             if cleaned.outcome != .failed { cleaned.reason = nil }
             if cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }

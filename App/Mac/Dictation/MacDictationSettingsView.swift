@@ -660,11 +660,10 @@ struct MacDictationSettingsView: View {
                     "Send surrounding text around cursor",
                     isOn: $controller.preferences.cloudCleanup.sendSurroundingContext
                 )
-                Text(
-                    preferences.cleanupTier == .anthropicCloud
-                        ? "Cloud cleanup uses your selected provider in eligible apps. Choose Automatic to keep coding apps and remote viewers on Rules Only."
-                        : "Only text goes to the cleanup provider: the dictation, the words in your personal dictionary and, when that is on, the text around the cursor. Keys stay in Keychain. Password managers, secure fields and terminals are blocked."
-                ).caption()
+                if preferences.cleanupTier == .anthropicCloud {
+                    Text("Cloud cleanup uses your selected provider in eligible apps. Choose Automatic to keep coding apps and remote viewers on Rules Only.").caption()
+                }
+                Text("The provider gets the dictation's text and up to 80 words from your personal dictionary, plus the active custom mode's instructions, the text around the cursor when that is on, and the selected text in Edit Mode. Never audio. Keys stay in Keychain. Password managers, secure fields and terminals are blocked.").caption()
             }
 
             Toggle("Select-to-Rewrite Edit Mode", isOn: $controller.preferences.editModeEnabled)
@@ -733,7 +732,7 @@ struct MacDictationSettingsView: View {
         } header: {
             Text("Cleanup & Rewrite")
         } footer: {
-            Text("Rules Only is fastest (<10 ms). Apple Intelligence runs on-device; Cloud AI is strictly opt-in text-only.").caption()
+            Text("Rules Only is fastest (<10 ms). Apple Intelligence runs on-device; Cloud AI is opt-in and never gets audio.").caption()
         }
     }
 

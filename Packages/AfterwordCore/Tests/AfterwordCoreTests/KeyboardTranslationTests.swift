@@ -209,13 +209,13 @@ struct CloudTranslationTests {
         let gemini = Self.json(["candidates": [["finishReason": "MAX_TOKENS", "content": ["parts": [["text": "我晚到"]]]]]])
         let openai = Self.json(["status": "incomplete", "output": [["type": "message", "content": [["type": "output_text", "text": "我晚"]]]]])
         #expect(throws: CloudTextError.truncated("max_tokens")) {
-            try CloudTextClient.text(in: anthropic, status: 200, from: .anthropic, acceptsTruncated: false)
+            try CloudTextClient.text(in: anthropic, status: 200, from: .anthropic)
         }
         #expect(throws: CloudTextError.truncated("MAX_TOKENS")) {
-            try CloudTextClient.text(in: gemini, status: 200, from: .google, acceptsTruncated: false)
+            try CloudTextClient.text(in: gemini, status: 200, from: .google)
         }
         #expect(throws: CloudTextError.truncated("incomplete")) {
-            try CloudTextClient.text(in: openai, status: 200, from: .openai, acceptsTruncated: false)
+            try CloudTextClient.text(in: openai, status: 200, from: .openai)
         }
     }
 
@@ -224,9 +224,9 @@ struct CloudTranslationTests {
         let anthropic = Self.json(["stop_reason": "end_turn", "content": [["type": "text", "text": "在路上了"]]])
         let gemini = Self.json(["candidates": [["finishReason": "STOP", "content": ["parts": [["text": "在路上了"]]]]]])
         let openai = Self.json(["status": "completed", "output": [["type": "message", "content": [["type": "output_text", "text": "在路上了"]]]]])
-        #expect(try CloudTextClient.text(in: anthropic, status: 200, from: .anthropic, acceptsTruncated: false) == "在路上了")
-        #expect(try CloudTextClient.text(in: gemini, status: 200, from: .google, acceptsTruncated: false) == "在路上了")
-        #expect(try CloudTextClient.text(in: openai, status: 200, from: .openai, acceptsTruncated: false) == "在路上了")
+        #expect(try CloudTextClient.text(in: anthropic, status: 200, from: .anthropic) == "在路上了")
+        #expect(try CloudTextClient.text(in: gemini, status: 200, from: .google) == "在路上了")
+        #expect(try CloudTextClient.text(in: openai, status: 200, from: .openai) == "在路上了")
     }
 
     @Test("Requests carry the translation prompt and each model's settings, with the key in a header")

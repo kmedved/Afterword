@@ -137,7 +137,8 @@ struct SharedSpeechIPCProtocolTests {
 }
 
 #if os(macOS)
-@Suite("Shared-Speech IPC Loopback Server E2E")
+/// One at a time: a client that waits for its reply holds one of the few threads every test's tasks share.
+@Suite("Shared-Speech IPC Loopback Server E2E", .serialized)
 struct SharedSpeechIPCServerTests {
     // MARK: - Test Doubles
 
@@ -160,6 +161,7 @@ struct SharedSpeechIPCServerTests {
             var cancelledIDs: [String] = []
             var beginCount = 0
             var receivedSamples: [String: [Float]] = [:]
+            var liveHandles = 0
         }
 
         let sessionLock: SharedSpeechSessionLock
@@ -170,6 +172,8 @@ struct SharedSpeechIPCServerTests {
         let beginDelayGate: (@Sendable () async -> Void)?
         let finishReleaseGate: (@Sendable () async -> Void)?
         let onEmitPartialClosure: (@Sendable (@escaping @Sendable (String) -> Void) -> Void)?
+        let engineInfoGate: (@Sendable () async -> Void)?
+        let finishError: SharedSpeechIPCBackendError?
         private let state = Mutex(State())
 
         init(
@@ -180,7 +184,9 @@ struct SharedSpeechIPCServerTests {
             finishReleaseGate: (@Sendable () async -> Void)? = nil,
             onEmitPartialClosure: (@Sendable (@escaping @Sendable (String) -> Void) -> Void)? = nil,
             partialText: String? = "hello wor",
-            cleanupOutcome: DictationCleanupOutcome = .skipped
+            cleanupOutcome: DictationCleanupOutcome = .skipped,
+            engineInfoGate: (@Sendable () async -> Void)? = nil,
+            finishError: SharedSpeechIPCBackendError? = nil
         ) {
             self.sessionLock = sessionLock
             self.finishStarted = finishStarted
@@ -190,15 +196,19 @@ struct SharedSpeechIPCServerTests {
             self.onEmitPartialClosure = onEmitPartialClosure
             self.partialText = partialText
             self.cleanupOutcome = cleanupOutcome
+            self.engineInfoGate = engineInfoGate
+            self.finishError = finishError
         }
 
         var histories: [RecordedHistory] { state.withLock { $0.histories } }
         var cancelledIDs: [String] { state.withLock { $0.cancelledIDs } }
         var beginCount: Int { state.withLock { $0.beginCount } }
+        var liveHandles: Int { state.withLock { $0.liveHandles } }
         func samples(for id: String) -> [Float] { state.withLock { $0.receivedSamples[id] ?? [] } }
 
         func engineInfo() async -> SharedSpeechIPCEngineInfo {
-            SharedSpeechIPCEngineInfo(
+            await engineInfoGate?()
+            return SharedSpeechIPCEngineInfo(
                 engine: "cohere-2.0",
                 engineID: "cohere",
                 engineDisplayName: "Cohere 2.0 (2B)",
@@ -266,7 +276,10 @@ struct SharedSpeechIPCServerTests {
                 self.backend = backend
                 self.onPartial = onPartial
                 self.state = Mutex(HandleState(token: token))
+                backend.state.withLock { $0.liveHandles += 1 }
             }
+
+            deinit { backend.state.withLock { $0.liveHandles -= 1 } }
 
             func appendAudio(_ samples: [Float]) {
                 let emit: Bool = state.withLock { s in
@@ -285,6 +298,7 @@ struct SharedSpeechIPCServerTests {
             func finish() async throws -> SharedSpeechIPCFinalPayload {
                 defer { releaseLock() }
                 backend.finishStarted?()
+                if let finishError = backend.finishError { throw finishError }
                 if backend.blockFinishUntilCancelled {
                     // Suspend deterministically until cancelled (bounded safety timeout).
                     try await Task.sleep(for: .seconds(10))
@@ -402,6 +416,13 @@ struct SharedSpeechIPCServerTests {
             }
         }
 
+        /// Whether the server has closed the connection (or does within 2 s).
+        var isClosedByServer: Bool {
+            var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            var byte: UInt8 = 0
+            return Darwin.poll(&poller, 1, 2_000) > 0 && Darwin.recv(fd, &byte, 1, MSG_PEEK) <= 0
+        }
+
         func sendRaw(_ data: Data) throws {
             try data.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
@@ -482,6 +503,7 @@ struct SharedSpeechIPCServerTests {
         init(
             _ backend: MockBackend = MockBackend(),
             maxSessionSamples: Int? = nil,
+            maxConnections: Int = 16,
             authorization: Result<SharedSpeechPeerIdentity, SharedSpeechPeerAuthError> = .success(allowedPeer),
             subdirectory: (URL) -> URL = { $0 }
         ) throws {
@@ -489,6 +511,7 @@ struct SharedSpeechIPCServerTests {
             socketURL = subdirectory(root).appendingPathComponent("engine.sock")
             var configuration = SharedSpeechIPCServer.Configuration(socketURL: socketURL)
             if let maxSessionSamples { configuration.maxSessionSamples = maxSessionSamples }
+            configuration.maxConcurrentConnections = maxConnections
             server = SharedSpeechIPCServer(
                 configuration: configuration, authorizer: StubAuthorizer(result: authorization), backend: backend
             )
@@ -866,6 +889,102 @@ struct SharedSpeechIPCServerTests {
             after = openFDCount()
         }
         #expect(after <= baseline + 4, "Expected no FD leak across 30 disconnects (baseline=\(baseline), after=\(after))")
+    }
+
+    @Test("A session's handle and audio are let go however it ends", arguments: ["finish", "cancel", "failure", "disconnect"])
+    func endedSessionIsReleased(ending: String) async throws {
+        let backend = MockBackend(finishError: ending == "failure" ? .transcriptionFailed("no") : nil)
+        let host = try TestServer(backend)
+        defer { host.stop() }
+
+        let client = try host.client()
+        try client.begin("s-1")
+        try client.sendAudio(id: "s-1", samples: [0.1, 0.2])
+        #expect(try client.readJSONLine()?["type"] as? String == "partial")
+        #expect(backend.liveHandles == 1)
+        if ending == "disconnect" {
+            client.close()
+        } else {
+            try client.sendJSON(["type": ending == "cancel" ? "cancel" : "finish", "id": "s-1"])
+            #expect(try client.readJSONLine()?["type"] as? String == ["finish": "final", "cancel": "cancelled", "failure": "error"][ending])
+        }
+        for _ in 0..<300 where backend.liveHandles > 0 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(backend.liveHandles == 0)
+    }
+
+    /// Holds every peer check until `release` is signalled.
+    private struct GatedAuthorizer: SharedSpeechPeerAuthorizer {
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        func authorize(fileDescriptor: Int32) -> Result<SharedSpeechPeerIdentity, SharedSpeechPeerAuthError> {
+            entered.signal()
+            release.wait()
+            return .success(allowedPeer)
+        }
+    }
+
+    @Test("Clients let in while the server stops are closed, also when it starts again", arguments: [false, true])
+    func stopDuringPeerCheck(restarts: Bool) throws {
+        let root = try Self.makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socketURL = root.appendingPathComponent("engine.sock")
+        let gate = GatedAuthorizer()
+        let server = SharedSpeechIPCServer(configuration: .init(socketURL: socketURL), authorizer: gate, backend: MockBackend())
+        try server.start()
+        defer { server.stop() }
+
+        // One client is being checked and one is waiting its turn when the server stops.
+        let early = try [TestUnixClient(socketURL: socketURL), TestUnixClient(socketURL: socketURL)]
+        #expect(gate.entered.wait(timeout: .now() + 3) == .success)
+        server.stop()
+        if restarts { try server.start() }
+        for _ in 0..<3 { gate.release.signal() }
+
+        for client in early {
+            try? client.sendJSON(["type": "hello", "v": 1])
+            #expect(try client.readJSONLine(timeoutMs: 2_000) == nil)
+            #expect(client.isClosedByServer)
+        }
+        #expect(server.isRunning == restarts)
+        if restarts {
+            let client = try TestUnixClient(socketURL: socketURL)
+            try client.sendJSON(["type": "hello", "v": 1])
+            #expect(try client.readJSONLine()?["type"] as? String == "hello_ok")
+        }
+    }
+
+    @Test("A client that hangs up or sends nonsense is dropped at once, also while its hello waits", arguments: [false, true])
+    func earlyHangUp(sendsNonsense: Bool) async throws {
+        let (helloWaits, helloStarted) = AsyncStream<Void>.makeStream()
+        let (release, releaseHello) = AsyncStream<Void>.makeStream()
+        let isFirst = Mutex(true)
+        let backend = MockBackend(engineInfoGate: {
+            guard isFirst.withLock({ defer { $0 = false }; return $0 }) else { return }
+            helloStarted.yield(())
+            for await _ in release {}
+        })
+        let host = try TestServer(backend, maxConnections: 1)
+        defer { host.stop() }
+        defer { releaseHello.finish() }
+
+        let gone = try TestUnixClient(socketURL: host.socketURL)
+        try gone.sendJSON(["type": "hello", "v": 1])
+        for await _ in helloWaits { break }
+        if sendsNonsense {
+            try gone.sendRaw(Data("nonsense\n".utf8))
+            #expect(try gone.readJSONLine()?["code"] as? String == "protocol_error")
+        } else {
+            gone.close()
+        }
+
+        // The only place is free again before that hello was answered.
+        var reply: String?
+        for _ in 0..<200 where reply != "hello_ok" {
+            let next = try TestUnixClient(socketURL: host.socketURL)
+            try? next.sendJSON(["type": "hello", "v": 1])
+            reply = try next.readJSONLine()?["type"] as? String
+            if reply != "hello_ok" { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        #expect(reply == "hello_ok")
     }
 
     @Test("Partials emitted concurrently after finish or cancel never reach the wire")

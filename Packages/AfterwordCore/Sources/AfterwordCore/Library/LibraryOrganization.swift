@@ -169,8 +169,10 @@ public struct SearchText: Sendable, Equatable {
         }.joined(separator: "\n"))
     }
 
+    /// An empty `needle` is in nothing, as with `localizedCaseInsensitiveContains`.
     public func contains(_ needle: SearchText) -> Bool {
-        bytes.withUnsafeBytes { text in
+        guard !bytes.isEmpty, !needle.bytes.isEmpty else { return false }
+        return bytes.withUnsafeBytes { text in
             needle.bytes.withUnsafeBytes { memmem(text.baseAddress, text.count, $0.baseAddress, $0.count) != nil }
         }
     }

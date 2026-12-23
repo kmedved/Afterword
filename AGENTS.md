@@ -3,9 +3,10 @@
 Afterword records and transcribes audio on the owner's Apple Watch, iPhone and Macs, and types what they
 dictate: Mac push-to-talk (hold Right Option) and an iPhone keyboard. Swift 6, one owner, personal builds.
 Speech is transcribed on the owner's own devices. What leaves them: the text of a dictation, for cleanup and
-translation through the owner's API keys (a saved Google key turns on Gemini cleanup in chat, mail and notes apps);
-and, in personal builds only, clips the hub flags as damaged, which it sends to a Codex audio model
-([TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md)).
+translation through the owner's API keys (a saved Google key turns on Gemini cleanup in chat, mail and notes apps),
+with up to 80 personal dictionary words, a custom mode's instructions, the text around the cursor if that is turned
+on and, in Edit Mode, the selection, never the audio; and, in personal builds only, clips the hub flags as damaged,
+which it sends to a Codex audio model ([TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md)).
 
 ## Where things are
 

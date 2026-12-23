@@ -188,10 +188,11 @@ opt-in, blocked for secure fields and deny-listed apps.
 ### Phase 4 — cleanup and Edit Mode
 
 New profiles use Automatic. In chat, mail and notes apps, a saved Google key enables
-Gemini 3.5 Flash-Lite with minimal thinking. Only the dictation text goes to cleanup by
-default. Surrounding text stays off. Offline, without a working key, or when the provider is
-out of quota or down, Automatic uses Apple Foundation Models when available and otherwise
-keeps the local formatter's text. Coding
+Gemini 3.5 Flash-Lite with minimal thinking. A cloud provider gets the dictation's text and up to
+80 personal dictionary words, plus the active custom mode's instructions and, in Edit Mode, the
+selection; never audio, and the text around the cursor only when that is turned on. Offline,
+without a working key, or when the provider is out of quota or down, Automatic uses Apple
+Foundation Models when available and otherwise keeps the local formatter's text. Coding
 tools, terminals, browsers and remote viewers use local rules. Saved choices take precedence.
 
 Select-to-Rewrite Edit Mode is **off by default** (`editModeEnabled = false`, opt-in in

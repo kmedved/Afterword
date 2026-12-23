@@ -189,7 +189,8 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
 
     private static let spellings = LastBuilt<SpellingKey, PhraseReplacer>()
 
-    /// Spoken forms of multi-part identifiers, longest first, then each term's own spelling.
+    /// Spoken forms of multi-part identifiers, longest first, then each term's own spelling, longest last: where
+    /// two overlap ("T3", "T3 Code") the later one decides.
     private func spellingRules(_ key: SpellingKey) -> [PhraseReplacer.Rule] {
         var seen = Set<String>()
         var spoken: [(words: [String], term: String)] = []
@@ -203,7 +204,8 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
         }
         func length(_ words: [String]) -> Int { words.reduce(words.count - 1) { $0 + $1.count } }
         return spoken.sorted { ($0.words.count, length($0.words)) > ($1.words.count, length($1.words)) }
-            .map { .init(phrase: $0.words.joined(separator: " "), replacement: $0.term) } + exact
+            .map { .init(phrase: $0.words.joined(separator: " "), replacement: $0.term) }
+            + exact.sorted { (Self.wordCount($0.phrase), $0.phrase.count) < (Self.wordCount($1.phrase), $1.phrase.count) }
     }
 
     // MARK: Matching

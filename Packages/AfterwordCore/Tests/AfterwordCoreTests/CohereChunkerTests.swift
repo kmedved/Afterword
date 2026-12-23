@@ -59,4 +59,54 @@ struct CohereChunkerTests {
         #expect(TranscriptSegmentBuilder.buildSegments(from: pieces).map(\.text) == ["今天，我们用iPhone拍照。"])
         #expect(LiveTranscriptionSession.joinSegments(pieces.map(\.text)) == "今天，我们用iPhone拍照。")
     }
+
+    @Test("ASCII punctuation between Chinese or Japanese characters gets no space, and keeps it everywhere else", arguments: [
+        "今天天气很好,我们去公园.好吗?好", "そうですね,行きましょう", "OK, 我们走", "Well, then, right?",
+    ])
+    func asciiPunctuationBetweenCharacters(text: String) {
+        let units = CohereWordAligner.timedUnits(of: text)
+        let pieces = units.enumerated().map { TimedTextPiece(startMs: $0 * 100, endMs: $0 * 100 + 90, text: $1) }
+        #expect(TranscriptSegmentBuilder.buildSegments(from: pieces, maxSegmentDurationMs: 60_000).map(\.text) == [text])
+        #expect(LiveTranscriptionSession.joinSegments(units) == text)
+    }
+
+    /// The word times for `text` when the CTC head says each of its `tokens` in turn, evenly over a 20 s window
+    /// (250 frames of 80 ms), with a vocabulary built like Cohere's: the word mark alone is the blank, the bytes
+    /// have pieces, and few characters have a piece with the mark.
+    private static func align(_ text: String, saying tokens: [String]) -> [TimedTextPiece] {
+        var pieces = (0..<256).map { String(format: "<0x%02X>", $0) } + ["\u{2581}我", "\u{2581}今", "\u{2581}so"]
+        pieces += Set(tokens).subtracting(pieces).sorted() + ["\u{2581}"]
+        let ids = Dictionary(uniqueKeysWithValues: zip(pieces, 0...))
+        let frames = 250, blank = pieces.count - 1
+        var logits = [Float](repeating: -20, count: frames * pieces.count)
+        for frame in 0..<frames { logits[frame * pieces.count + blank] = 0 }
+        for (index, token) in tokens.enumerated() {
+            logits[(index * frames / tokens.count) * pieces.count + ids[token]!] = 10
+        }
+        return CohereWordAligner.alignWords(
+            in: text, pieceToID: ids, ctcLogits: logits, boundaryLogits: [Float](repeating: 0, count: frames * 8 * 2),
+            alignment: .init(
+                timestamp_layer: 0, boundary_layer: 0, ctc_classes: pieces.count, blank: blank, hidden_size: 0, kernel_size: 0,
+                dilations: [], boundary_window_frames: 8, boundary_min_duration_frames: 1
+            ),
+            encoderFrames: frames, melFrames: frames * 8, offsetMs: 0
+        )
+    }
+
+    @Test("Every character of unspaced Chinese gets its own time, across the whole window")
+    func unspacedChineseTimes() {
+        // 80 characters: a word mark for each (3 bytes and the character) would be 320 tokens for 250 frames.
+        let text = String(repeating: "我们今天在公园里走了很久", count: 7).prefix(80)
+        // Only the first character follows a word break, so only it is said as the piece with the mark.
+        let words = Self.align(String(text), saying: ["\u{2581}我"] + text.dropFirst().map(String.init))
+        #expect(words.map(\.text) == text.map(String.init))
+        for (index, word) in words.enumerated() { #expect(abs(word.startMs - index * 250) <= 120, "\(index): \(word)") }
+    }
+
+    @Test("Words after a space keep their piece with the mark; a word without one is its bare pieces")
+    func wordMarks() {
+        let words = Self.align("so 我 갔", saying: ["\u{2581}so", "\u{2581}我", "갔"])
+        #expect(words.map(\.text) == ["so", "我", "갔"])
+        for (word, startMs) in zip(words, [0, 6_640, 13_280]) { #expect(abs(word.startMs - startMs) <= 120, "\(word)") }
+    }
 }

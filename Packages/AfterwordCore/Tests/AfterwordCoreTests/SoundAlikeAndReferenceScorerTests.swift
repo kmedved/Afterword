@@ -503,6 +503,17 @@ struct DictationPipelineSpellingGuardTests {
             #expect(failed.insertionText.isEmpty)
         }
         #expect(long.requests.isEmpty)
+
+        // Only the beginning of a longer selection is read, so spaces at its ends don't make it fit.
+        let text = String(repeating: "a", count: 3_990)
+        for selected in ["\n    " + text + "bcdefgh", text + "bcdefghijk\n\n", String(repeating: " ", count: 4_002)] {
+            let stage = RecordingStage()
+            let out = await rewrite(selected, stage)
+            #expect(out.selectionRewriteFailed)
+            #expect(out.insertionText.isEmpty)
+            #expect(stage.requests.isEmpty)
+        }
+        #expect(await rewrite(text + "\n", RecordingStage()).insertionText == text.uppercased() + "\n")
     }
 
     @Test("Cleanup output gets the personal dictionary's spellings back")
