@@ -221,6 +221,8 @@ struct AppNotice: Identifiable {
     var title: String?
     var message: String?
     var action: (label: String, run: () -> Void)?
+    /// A Discard button beside `action`, on iPhone.
+    var discard: (() -> Void)?
     /// nil for what stays true until it is acted on.
     var dismiss: (() -> Void)?
 }
