@@ -25,8 +25,15 @@ final class AfterwordStore: ObservableObject {
 
     // MARK: - Published State
 
-    @Published private(set) var liveRecordings: [StoredRecording] = []
-    @Published private(set) var trashedRecordings: [StoredRecording] = []
+    @Published private(set) var liveRecordings: [StoredRecording] = [] {
+        didSet { liveSearchResult.invalidate() }
+    }
+    @Published private(set) var trashedRecordings: [StoredRecording] = [] {
+        didSet { trashedSearchResult.invalidate() }
+    }
+    /// What the current search matched in each list, so a redraw doesn't scan every transcript again.
+    private var liveSearchResult = LibrarySearchResult<StoredRecording>()
+    private var trashedSearchResult = LibrarySearchResult<StoredRecording>()
     @Published var searchQuery: String = ""
     @Published private(set) var downloadingAudioIDs: Set<UUID> = []
     @Published private(set) var bannerMessage: String?
@@ -969,11 +976,11 @@ final class AfterwordStore: ObservableObject {
 
     #if !os(watchOS)
     var filteredLiveRecordings: [StoredRecording] {
-        filter(liveRecordings, query: searchQuery)
+        liveSearchResult.items(for: searchQuery) { filter(liveRecordings, query: searchQuery) }
     }
 
     var filteredTrashedRecordings: [StoredRecording] {
-        filter(trashedRecordings, query: searchQuery)
+        trashedSearchResult.items(for: searchQuery) { filter(trashedRecordings, query: searchQuery) }
     }
 
     /// Structured search (`source:jpr tag:meetings is:testing`, see `LibrarySearch`) plus free text over titles,

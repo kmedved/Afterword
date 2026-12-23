@@ -164,6 +164,26 @@ public struct LibrarySearch: Sendable, Equatable {
     }
 }
 
+/// The last search over one library list, kept until the query changes or `invalidate()` says the list did. Matching
+/// free text reads every transcript, and the library redraws many times a second while audio plays or records.
+public struct LibrarySearchResult<Item> {
+    private var last: (query: String, items: [Item])?
+
+    public init() {}
+
+    public mutating func items(for query: String, search: () -> [Item]) -> [Item] {
+        if let last, last.query == query { return last.items }
+        let items = search()
+        last = (query, items)
+        return items
+    }
+
+    /// Call whenever the searched list changes.
+    public mutating func invalidate() {
+        last = nil
+    }
+}
+
 /// A sidebar slice of the library.
 public enum LibraryScope: Sendable, Hashable {
     case all

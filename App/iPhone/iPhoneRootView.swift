@@ -82,6 +82,7 @@ struct iPhoneRootView: View {
     }
 
     var body: some View {
+        let sections = self.sections
         NavigationStack {
             List {
                 Section {
@@ -117,7 +118,7 @@ struct iPhoneRootView: View {
                     }
                 }
 
-                if recordings.isEmpty {
+                if sections.isEmpty {
                     Section {
                         emptyState
                             .listRowBackground(Color.clear)
