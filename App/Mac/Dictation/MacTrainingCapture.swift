@@ -114,15 +114,18 @@ final class MacTrainingCapture: ObservableObject {
     /// On by default in personal builds, for a Mac that has never had it set; never over the
     /// owner's off or pause (`docs/DECISIONS.md` §18).
     private func enrollByDefault() {
-        let vault = vault
         let store = vault.localStore()
-        store.enrollByDefault(TrainingDeviceInfo(
+        store.enrollByDefault(initialDevice(of: store))
+        refresh()
+    }
+
+    private func initialDevice(of store: TrainingStore) -> TrainingDeviceInfo {
+        TrainingDeviceInfo(
             deviceID: store.root.lastPathComponent,
             platform: "macos",
             name: Host.current().localizedName ?? "Mac",
             retentionDays: vault.settings().retentionDays
-        ))
-        refresh()
+        )
     }
 
     func setPaused(_ paused: Bool) {
@@ -213,13 +216,7 @@ final class MacTrainingCapture: ObservableObject {
 
     private func updateLocalDevice(_ change: (inout TrainingDeviceInfo) -> Void) {
         let store = vault.localStore()
-        let initial = TrainingDeviceInfo(
-            deviceID: store.root.lastPathComponent,
-            platform: "macos",
-            name: Host.current().localizedName ?? "Mac",
-            retentionDays: vault.settings().retentionDays
-        )
-        store.updateDevice(creating: initial, change)
+        store.updateDevice(creating: initialDevice(of: store), change)
         refresh()
     }
 
