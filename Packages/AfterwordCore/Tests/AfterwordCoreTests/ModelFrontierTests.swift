@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
@@ -229,28 +230,21 @@ struct CompactParakeetDefaultTests {
 
 @Suite("Live session last batch")
 struct LiveSessionLastBatchTests {
-    final class Counter: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value = 0
-        func bump() { lock.lock(); value += 1; lock.unlock() }
-        var count: Int { lock.lock(); defer { lock.unlock() }; return value }
-    }
-
     /// 2 s of loud audio: one batch emits one rolling partial; the key-up batch emits none, and
     /// `finish()` then decodes once.
     @Test func keyUpBatchSkipsThePartialDecode() async throws {
         var generator = SystemRandomNumberGenerator()
         let speech = (0..<32_000).map { _ in Float.random(in: -0.2...0.2, using: &generator) }
         for emitPartial in [true, false] {
-            let calls = Counter()
+            let calls = Mutex(0)
             let session = LiveTranscriptionSession(configuration: .general, decoder: { _, _ in
-                calls.bump()
+                calls.withLock { $0 += 1 }
                 return LiveTranscriptionDecodeResult(text: "hello", words: [])
             }, onEvent: { _ in })
             try await session.append(samples: speech, emitPartial: emitPartial)
-            #expect(calls.count == (emitPartial ? 1 : 0))
+            #expect(calls.withLock { $0 } == (emitPartial ? 1 : 0))
             _ = try await session.finish()
-            #expect(calls.count == (emitPartial ? 2 : 1))
+            #expect(calls.withLock { $0 } == (emitPartial ? 2 : 1))
         }
     }
 }

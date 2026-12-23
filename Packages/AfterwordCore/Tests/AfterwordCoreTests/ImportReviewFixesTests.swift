@@ -1,12 +1,16 @@
 #if os(macOS)
 import AVFoundation
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
 /// Regression tests for the CBT-30 review findings (one per finding; synthetic data only).
 @Suite("Import review fixes", .serialized)
 struct ImportReviewFixesTests {
+    private let folder = TemporaryFolder()
+    private var dir: URL { folder.url }
+
     typealias P = ImportPipelineTests
 
     static func rekeyed(_ c: ImportCandidate, key: String) -> ImportCandidate {
@@ -95,8 +99,6 @@ struct ImportReviewFixesTests {
     // 4
     @Test("#4 Same mdat but a different playable duration (edit list) is never auto-merged")
     func samePayloadDifferentDuration() throws {
-        let dir = ImportFixtures.tempDirectory("EditList")
-        defer { try? FileManager.default.removeItem(at: dir) }
         let folder = dir.appendingPathComponent("export", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let raw = try ImportFixtures.writeM4A(ImportFixtures.speechLike(seconds: 40, seed: 31), to: dir.appendingPathComponent("raw.m4a"))
@@ -175,8 +177,6 @@ struct ImportReviewFixesTests {
     // 7
     @Test("#7 Voice Memo exports with the same file name are separate items, keyed by content, never by name")
     func exportNameCollisions() throws {
-        let dir = ImportFixtures.tempDirectory("Exports")
-        defer { try? FileManager.default.removeItem(at: dir) }
         var readers: [any ImportSourceReader] = []
         for (n, seed) in [(1, UInt64(41)), (2, UInt64(42))] {
             let folder = dir.appendingPathComponent("export\(n)", isDirectory: true)
@@ -194,8 +194,6 @@ struct ImportReviewFixesTests {
     // 8
     @Test("#8 A MacWhisper Voice Memo is a duplicate only of a live session holding identical bytes")
     func macWhisperMemoDuplicates() throws {
-        let dir = ImportFixtures.tempDirectory("MWMemos")
-        defer { try? FileManager.default.removeItem(at: dir) }
         let snapshot = try ImportSourceFixtures.MacWhisperSnapshot(directory: dir.appendingPathComponent("snap"))
         let t = Date(timeIntervalSince1970: 1_770_000_000)
         func audio(_ seed: UInt64) throws -> URL {
@@ -240,27 +238,18 @@ struct ImportReviewFixesTests {
     // 10
     @Test("#10 commit and approve-upload signal a running app, which reconciles without a relaunch")
     func changeSignal() async throws {
-        let root = ImportFixtures.tempDirectory("Signal")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let fired = SignalCounter()
-        let watcher = ImportLibraryChangeWatcher(libraryRoot: root) { fired.increment() }
+        let fired = Mutex(0)
+        let watcher = ImportLibraryChangeWatcher(libraryRoot: dir) { fired.withLock { $0 += 1 } }
         watcher.start()
         defer { watcher.stop() }
-        let before = ImportLibraryChangeSignal.token(libraryRoot: root)
-        let output = await AfterwordImportCLI.run(arguments: ["approve-upload", "--library-root", root.path, "batch-x"],
-                                                  environment: ["AFTERWORD_DATA_DIR": root.path])
+        let before = ImportLibraryChangeSignal.token(libraryRoot: dir)
+        let output = await AfterwordImportCLI.run(arguments: ["approve-upload", "--library-root", dir.path, "batch-x"],
+                                                  environment: ["AFTERWORD_DATA_DIR": dir.path])
         #expect(output.exitCode == 0)
-        #expect(ImportLibraryChangeSignal.token(libraryRoot: root) != before)
+        #expect(ImportLibraryChangeSignal.token(libraryRoot: dir) != before)
         let deadline = Date().addingTimeInterval(5)
-        while fired.value == 0 && Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
-        #expect(fired.value == 1)
-    }
-
-    final class SignalCounter: @unchecked Sendable {
-        private let lock = NSLock()
-        private var count = 0
-        func increment() { lock.lock(); count += 1; lock.unlock() }
-        var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+        while fired.withLock({ $0 }) == 0 && Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(fired.withLock { $0 } == 1)
     }
 
     // 11

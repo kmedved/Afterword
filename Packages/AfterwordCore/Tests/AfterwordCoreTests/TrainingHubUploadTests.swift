@@ -3,16 +3,16 @@ import Compression
 import Darwin
 #endif
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
 private let now = Date(timeIntervalSince1970: 1_765_560_000) // 2025-12-12T17:20:00Z
 
-private func phoneStore() -> (TrainingStore, URL) {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("TrainingHubUpload-\(UUID().uuidString)", isDirectory: true)
+private func phoneStore(at root: URL) -> TrainingStore {
     let store = TrainingStore(root: root)
     store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.enrolled = true }, now: now)
-    return (store, root)
+    return store
 }
 
 private func wav(in root: URL) throws -> URL {
@@ -33,10 +33,12 @@ private func files(in folder: URL) -> [String] {
 
 @Suite("Training Capture: sending to the hub over the tailnet (DEC-44)")
 struct TrainingHubUploadTests {
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url.appendingPathComponent("Training", isDirectory: true) }
+
     @Test("An upload sends only days changed since the last accepted snapshot, and every day still holding audio")
     func incrementalSnapshot() throws {
-        let (store, root) = phoneStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = phoneStore(at: root)
         let old = now.timeIntervalSince1970 - 3 * 86_400
         let recent = now.timeIntervalSince1970 - 60
         let oldRecord = try #require(store.appendDictation(record(at: old), audio: nil))
@@ -48,22 +50,19 @@ struct TrainingHubUploadTests {
                                               ofItemAtPath: root.appendingPathComponent("\(oldDay)/dictations.jsonl").path)
 
         let incremental = root.deletingLastPathComponent().appendingPathComponent("snap-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: incremental) }
         #expect(store.exportSnapshot(to: incremental, changedSince: cutoff.timeIntervalSince1970))
         #expect(files(in: incremental).contains("\(recentDay)/audio"))
         #expect(!files(in: incremental).contains(oldDay))
         #expect(files(in: incremental).contains(TrainingStore.deviceFileName))
 
         let full = root.deletingLastPathComponent().appendingPathComponent("snap-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: full) }
         #expect(store.exportSnapshot(to: full))
         #expect(files(in: full).contains("\(oldDay)/dictations.jsonl"))
     }
 
     @Test("A Warm Session clip waits staged, then is kept with what the keyboard knows, or dropped")
     func warmStaging() throws {
-        let (store, root) = phoneStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = phoneStore(at: root)
         let job = UUID().uuidString
         let clip = try wav(in: root)
         #expect(store.stageWarmDictation(record(at: now.timeIntervalSince1970, source: .iosWarmSession), audio: clip, jobID: job))
@@ -96,8 +95,7 @@ struct TrainingHubUploadTests {
 
     @Test("The hub's endpoint is used only when it names this very device, over HTTPS")
     func endpointBinding() throws {
-        let (store, root) = phoneStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = phoneStore(at: root)
         let device = try #require(store.device())
         func write(_ endpoint: TrainingHubEndpoint) throws {
             try JSONEncoder().encode(endpoint).write(to: root.appendingPathComponent(TrainingStore.hubEndpointFileName))
@@ -112,15 +110,12 @@ struct TrainingHubUploadTests {
 
     @Test("The archive is a raw-deflated ustar: names, sizes, checksums and the end marker")
     func archive() throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("TrainingArchive-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let audio = folder.appendingPathComponent("2025-12-12/audio", isDirectory: true)
+        let audio = root.appendingPathComponent("2025-12-12/audio", isDirectory: true)
         try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
-        try Data("{}\n".utf8).write(to: folder.appendingPathComponent("device.json"))
+        try Data("{}\n".utf8).write(to: root.appendingPathComponent("device.json"))
         try Data(repeating: 1, count: 1_000).write(to: audio.appendingPathComponent("\(UUID().uuidString).wav"))
-        let out = folder.deletingLastPathComponent().appendingPathComponent("\(UUID().uuidString).deflate")
-        defer { try? FileManager.default.removeItem(at: out) }
-        try TrainingArchive.write(TrainingArchive.entries(in: folder), to: out)
+        let out = folder.url.appendingPathComponent("archive.deflate")
+        try TrainingArchive.write(TrainingArchive.entries(in: root), to: out)
 
         var tar = Data()
         var input = try Data(contentsOf: out)
@@ -153,8 +148,7 @@ struct TrainingHubUploadTests {
 
     @Test("The hub's receipt is kept and reclaims the clips it lists; a refusal only records why")
     func receiptAnswer() throws {
-        let (store, root) = phoneStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = phoneStore(at: root)
         let kept = try #require(store.appendDictation(record(at: Date().timeIntervalSince1970 - 60), audio: try wav(in: root)))
         let device = try #require(store.device())
         let uploader = TrainingHubUploader(store: store, configuration: .ephemeral)
@@ -175,8 +169,7 @@ struct TrainingHubUploadTests {
 
     @Test("While the hub doesn't answer, one handoff and one diagnostics archive wait, however old")
     func waitsWhileTheHubIsAway() throws {
-        let (store, root) = phoneStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = phoneStore(at: root)
         // A hub that takes connections and never answers.
         let listener = socket(AF_INET, SOCK_STREAM, 0)
         defer { close(listener) }
@@ -207,8 +200,7 @@ struct TrainingHubUploadTests {
 
     @Test("saveHubEndpoint writes 0600 hub.json and removeHubEndpoint deletes it")
     func saveAndRemoveHubEndpoint() throws {
-        let (store, root) = phoneStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = phoneStore(at: root)
         let device = try #require(store.device())
         let endpoint = TrainingHubEndpoint(url: "https://hub.tail.ts.net:10000", token: "secret-token", deviceID: device.deviceID)
         #expect(store.saveHubEndpoint(endpoint))
@@ -320,10 +312,10 @@ struct TrainingHubUploadTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("afterword-hubsock-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let sockURL = dir.appendingPathComponent("hub.sock")
-        let warmed = LockedFlag()
+        let warmed = Mutex(false)
         let server = HubTranscribeSocketServer(
             socketURL: sockURL,
-            onWarm: { warmed.set() },
+            onWarm: { warmed.withLock { $0 = true } },
             onTranscribe: { samples, locale in
                 #expect(samples.count == 1600)
                 #expect(locale?.identifier == "en_US" || locale?.identifier == "en-US")
@@ -336,7 +328,7 @@ struct TrainingHubUploadTests {
         let pcm = HubTranscriptionClient.encodePCM16kInt16(fromFloatSamples: [Float](repeating: 0.25, count: 1600))
         let warmReply = try sendUnixRequest(to: sockURL, header: #"{"v":1,"op":"warm"}"#, payload: Data())
         #expect(warmReply.contains(#""ok":true"#))
-        #expect(warmed.value)
+        #expect(warmed.withLock { $0 })
 
         let trReply = try sendUnixRequest(
             to: sockURL,
@@ -386,11 +378,4 @@ struct TrainingHubUploadTests {
         return String(decoding: out, as: UTF8.self)
     }
     #endif
-}
-
-private final class LockedFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var flag = false
-    func set() { lock.withLock { flag = true } }
-    var value: Bool { lock.withLock { flag } }
 }

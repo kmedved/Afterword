@@ -6,12 +6,9 @@ import JavaScriptCore
 import Testing
 import UIKit
 
-/// A bridge in its own temporary folder, removed when the test ends.
-private func makeBridge() throws -> (bridge: KeyboardBridge, directory: URL) {
-    let directory = FileManager.default.temporaryDirectory
-        .appendingPathComponent("reliability-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    return (KeyboardBridge(directory: directory.appendingPathComponent("KeyboardBridge", isDirectory: true)), directory)
+/// A bridge in its own temporary folder.
+private func makeBridge(in folder: TemporaryFolder) -> KeyboardBridge {
+    KeyboardBridge(directory: folder.url.appendingPathComponent("KeyboardBridge", isDirectory: true))
 }
 
 // MARK: - P1: warm-session Paste offer
@@ -19,10 +16,13 @@ private func makeBridge() throws -> (bridge: KeyboardBridge, directory: URL) {
 @MainActor
 @Suite("Dictation Delivery")
 struct DictationDeliveryTests {
+    private let folder = TemporaryFolder()
+    private let bridge: KeyboardBridge
+
+    init() { bridge = makeBridge(in: folder) }
+
     @Test("A result offered after a field switch stays offered across polls, then pastes exactly once and clears")
     func offerSurvivesPolls() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let started = UUID()
         let elsewhere = UUID()
         let result = KeyboardResult(jobID: "job-1", text: "Ship it today.", style: .clean, document: started)
@@ -72,8 +72,6 @@ struct DictationDeliveryTests {
 
     @Test("A result for the field the keyboard is in types itself in once; a cancelled job's is consumed unseen")
     func autoInsertAndCancel() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let field = UUID()
         let delivery = KeyboardDictationDelivery()
         var inserted: [String] = []
@@ -97,8 +95,6 @@ struct DictationDeliveryTests {
 
     @Test("Dismissing the offer drops it for good; a held dictation pastes once")
     func dismissAndHeld() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let delivery = KeyboardDictationDelivery()
         var inserted: [String] = []
         let insert: (String, DictationStyle?) -> Void = { text, _ in inserted.append(text) }
@@ -209,6 +205,12 @@ private final class FakeController {
 @MainActor
 @Suite("Pending Recording Durability", .serialized)
 struct PendingRecordingDurabilityTests {
+    private let folder = TemporaryFolder()
+    private let bridge: KeyboardBridge
+    private var directory: URL { folder.url }
+
+    init() { bridge = makeBridge(in: folder) }
+
     private func makeRecording(
         in directory: URL,
         bridge: KeyboardBridge,
@@ -240,8 +242,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("A controller released before recognition finishes: the text is held on disk before the WAV goes")
     func controllerReleasedMidRetry() async throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let (record, wav) = try makeRecording(in: directory, bridge: bridge)
         let audio = wav.deletingLastPathComponent()
 
@@ -284,8 +284,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("A hold that can't be confirmed on disk keeps the WAV and its record")
     func holdFailureKeepsAudio() async throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let (record, wav) = try makeRecording(in: directory, bridge: bridge)
         let audio = wav.deletingLastPathComponent()
         var discarded: [URL] = []
@@ -318,9 +316,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("A dictation settles by its text: typed or held reclaim the WAV, none keeps it for a retry")
     func settleDeliveries() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
-
         let (typedRecord, typedWAV) = try makeRecording(in: directory, bridge: bridge)
         let audio = typedWAV.deletingLastPathComponent()
         KeyboardPendingRecordingStore.begin(typedRecord, bridge: bridge, directory: audio)
@@ -343,8 +338,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("A new dictation is saved beside an earlier one still waiting, and its end leaves that one alone")
     func beginKeepsEarlier() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let (older, olderWAV) = try makeRecording(in: directory, bridge: bridge)
         let audio = olderWAV.deletingLastPathComponent()
         let newerWAV = KeyboardCaptureFiles.makeURL(in: audio)
@@ -374,8 +367,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("Saved recordings are transcribed oldest first; the next waits until the held text is taken, so none is lost")
     func retriesInOrder() async throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let now = Date().timeIntervalSince1970
         let (second, secondWAV) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 60)
         let (first, _) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 120)
@@ -404,8 +395,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("A recording iOS ended the keyboard during is as long as its WAV, not as its record said when it began")
     func retryReadsTheLength() async throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let (saved, wav) = try makeRecording(in: directory, bridge: bridge)
         let format = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true))
         let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 40_000))
@@ -421,8 +410,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("A recording this keyboard couldn't transcribe waits for Retry or the next keyboard; the others go on")
     func failedRetryIsSetAside() async throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let now = Date().timeIntervalSince1970
         let (first, firstWAV) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 120)
         let (second, _) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 60)
@@ -444,8 +431,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("A dictation finished while another's text waits to be pasted keeps its audio instead of replacing that text")
     func holdKeepsWaitingText() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let waiting = KeyboardHeldDictation(text: "Still waiting.", document: nil, style: .clean)
         #expect(KeyboardPendingRecordingStore.persistHeld(waiting, bridge: bridge))
         // Even on its last attempt: its words were heard, so it isn't deleted for its attempts.
@@ -466,8 +451,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("A keyboard's sweep keeps every saved recording and drops only expired, over-tried or missing ones")
     func sweepKeepsEverySaved() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let now = Date().timeIntervalSince1970
         let (_, expiredWAV) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - KeyboardPendingRecording.keptFor - 60)
         let (_, overTriedWAV) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 300, attempts: KeyboardPendingRecording.maxAttempts)
@@ -512,8 +495,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("A dictation the warm session couldn't transcribe is the keyboard's to retry, whole and with its field's rules")
     func warmHandOver() async throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let (record, warmWAV) = try makeWarmRecording(in: directory.appendingPathComponent("app-tmp", isDirectory: true))
         let keyboardTemporary = directory.appendingPathComponent("audio", isDirectory: true)
         try FileManager.default.createDirectory(at: keyboardTemporary, withIntermediateDirectories: true)
@@ -547,8 +528,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("A handed-over recording goes with the strip's ✕, or once it's expired")
     func warmHandOverIsReclaimed() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let temporary = directory.appendingPathComponent("app-tmp", isDirectory: true)
         let expired = Date().timeIntervalSince1970 - KeyboardPendingRecording.keptFor - 60
         let sweeps: [(String, TimeInterval, () -> Void)] = [
@@ -569,8 +548,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("Afterword ended before its WAV moved: the record waits, and the next launch finishes the hand-over")
     func interruptedHandOver() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let temporary = directory.appendingPathComponent("app-tmp", isDirectory: true)
         let (record, wav) = try makeWarmRecording(in: temporary)
         bridge.savePendingRecording(record)
@@ -589,8 +566,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("A hand-over that can't be saved says so, and leaves the audio and no record")
     func failedHandOver() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let (record, wav) = try makeWarmRecording(in: directory.appendingPathComponent("app-tmp", isDirectory: true))
         // The App Group refuses the audio (a file sits in the folder's place).
         try FileManager.default.createDirectory(at: bridge.directory, withIntermediateDirectories: true)
@@ -603,8 +578,6 @@ struct PendingRecordingDurabilityTests {
 
     @Test("A recording checkpointed as the keyboard hid survives the next keyboard's sweep")
     func checkpointSurvivesSweep() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let audio = directory.appendingPathComponent("audio", isDirectory: true)
         try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
         let wav = KeyboardCaptureFiles.makeURL(in: audio)
@@ -626,6 +599,9 @@ struct PendingRecordingDurabilityTests {
 
 @Suite("Keyboard WAV Repair")
 struct KeyboardWAVRepairTests {
+    private let folder = TemporaryFolder()
+    private var directory: URL { folder.url }
+
     private func writeWAV(to url: URL, frames: Int, close: Bool) throws -> AVAudioFile? {
         let format = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true))
         let file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true)
@@ -646,9 +622,6 @@ struct KeyboardWAVRepairTests {
 
     @Test("A header with no sizes is mended to every sample on disk; a finished WAV is left alone")
     func mendsZeroedHeader() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("wav-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("finished.wav")
         _ = try writeWAV(to: url, frames: 16_000, close: true)
         #expect(try AVAudioFile(forReading: url).length == 16_000)
@@ -670,9 +643,6 @@ struct KeyboardWAVRepairTests {
 
     @Test("A WAV still being written (as a killed keyboard leaves it) reads back after repair")
     func readsUnclosedSnapshot() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("wav-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("live.wav")
         var open = try writeWAV(to: url, frames: 32_000, close: false)
         #expect(open != nil)
@@ -1087,10 +1057,13 @@ struct AutomaticMicrophoneTests {
 
 @Suite("Last Dictation Telemetry")
 struct LastDictationTelemetryTests {
+    private let folder = TemporaryFolder()
+    private let bridge: KeyboardBridge
+
+    init() { bridge = makeBridge(in: folder) }
+
     @Test("Records engine, fallback and latency beside the bridge, owner-only, never text")
     func roundTrip() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let entry = KeyboardLastDictation(
             engineID: "cohere-nano", engineLabel: "Cohere Nano", stopToFieldMs: 280, audioSeconds: 4.2, result: .typed, droppedChunks: 0
         )

@@ -5,6 +5,9 @@ import Testing
 /// Regression tests for bugs found in the December 2026 top-to-bottom audit.
 @Suite("Audit Regressions: Dates, Merges, Watch Intake, Queue, and Exports")
 struct RegressionAuditTests {
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url }
+
     private struct DateBox: Codable, Equatable {
         let date: Date
     }
@@ -116,8 +119,6 @@ struct RegressionAuditTests {
 
     @Test("mergeRemoteManifest keeps a newer local rename and reports a live recording leaving the library")
     func mergeRemoteManifestIsAtomic() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root)
         let id = UUID()
         let base = manifest(id: id)
@@ -139,18 +140,12 @@ struct RegressionAuditTests {
         let bytes = Data("watch-audio".utf8)
         let source = root.appendingPathComponent("incoming.aac")
         try bytes.write(to: source)
-        let manifest = RecordingManifest(
-            id: UUID(), createdAt: Date(timeIntervalSince1970: 1_796_060_000), sourceDevice: .appleWatch,
-            audioFilename: "audio.aac", durationMs: 1_000, audioByteCount: Int64(bytes.count),
-            audioSHA256: AudioDigest.sha256Hex(data: bytes)
-        )
+        let manifest = RecordingManifest.sample(of: bytes, from: .appleWatch)
         return (manifest, source)
     }
 
     @Test("Watch audio for a recording already in Trash is stored (still trashed), not acknowledged and dropped")
     func watchAudioForTrashedRecordingIsKept() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("Store"))
         let inbox = try WatchInboxHandler(repository: repo, ledgerFileURL: root.appendingPathComponent("ledger.json"))
         let (manifest, source) = try makeWatchFixture(root: root)
@@ -172,8 +167,6 @@ struct RegressionAuditTests {
 
     @Test("Watch audio for a permanently deleted recording is acknowledged without being stored")
     func watchAudioForTombstoneIsAcknowledgedOnly() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("Store"))
         let inbox = try WatchInboxHandler(repository: repo, ledgerFileURL: root.appendingPathComponent("ledger.json"))
         let (manifest, source) = try makeWatchFixture(root: root)
@@ -189,8 +182,6 @@ struct RegressionAuditTests {
 
     @Test("A corrupt Watch ingest ledger or outbox index is backed up instead of failing initialization")
     func corruptWatchStateIsBackedUp() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let ledger = root.appendingPathComponent("ledger.json")
         try Data("{not json".utf8).write(to: ledger)
         let inbox = try WatchInboxHandler(repository: FileRecordingRepository(rootURL: root), ledgerFileURL: ledger)
@@ -211,11 +202,7 @@ struct RegressionAuditTests {
 
     private func recording(id: UUID = UUID(), offset: TimeInterval, transcripts: [Transcript] = []) -> StoredRecording {
         StoredRecording(
-            manifest: RecordingManifest(
-                id: id, createdAt: Date(timeIntervalSince1970: 1_796_060_000 + offset), sourceDevice: .iPhone,
-                audioFilename: "audio.aac", durationMs: 1_000, audioByteCount: 3,
-                audioSHA256: AudioDigest.sha256Hex(data: Data([1, 2, 3])), localeIdentifier: "de_DE"
-            ),
+            manifest: .sample(of: Data([1, 2, 3]), id: id, at: Date(timeIntervalSince1970: 1_796_060_000 + offset), locale: "de_DE"),
             audioURL: URL(fileURLWithPath: "/tmp/\(id.uuidString)/audio.aac"),
             transcriptsByEngine: Dictionary(uniqueKeysWithValues: transcripts.map { ($0.engine, $0) })
         )
@@ -223,8 +210,6 @@ struct RegressionAuditTests {
 
     @Test("A failed queue write leaves no phantom in-flight attempt and keeps the manual retry queued")
     func failedWriteRollsBack() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("Queue", isDirectory: true)
         let stateURL = stateDir.appendingPathComponent("queue.json")
         let planner = try TranscriptionQueuePlanner(stateFileURL: stateURL)
@@ -249,8 +234,6 @@ struct RegressionAuditTests {
 
     @Test("A corrupt queue file is backed up and the planner starts empty")
     func corruptQueueFileRecovers() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let stateURL = root.appendingPathComponent("queue.json")
         try Data("garbage".utf8).write(to: stateURL)
         let planner = try TranscriptionQueuePlanner(stateFileURL: stateURL)
@@ -429,8 +412,6 @@ struct RegressionAuditTests {
 
     @Test("A corrupt same-size copy on the iPhone is repaired from the Watch delivery before any receipt")
     func watchIntakeRepairsCorruptDestination() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("Store"))
         let inbox = try WatchInboxHandler(repository: repo, ledgerFileURL: root.appendingPathComponent("ledger.json"))
         let (manifest, source) = try makeWatchFixture(root: root)
@@ -495,8 +476,6 @@ struct RegressionAuditTests {
 
     @Test("A failed queue write leaves the in-memory queue exactly as persisted")
     func queueMutationsRollBack() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("Queue", isDirectory: true)
         let planner = try TranscriptionQueuePlanner(stateFileURL: stateDir.appendingPathComponent("queue.json"))
         let rec = recording(offset: 0)
@@ -552,8 +531,6 @@ struct RegressionAuditTests {
 
     @Test("A recording in Trash that is permanently deleted remotely counts as removed")
     func trashedToTombstoneIsRemoval() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root)
         let stamp = Date(timeIntervalSince1970: 1_796_060_500)
         let trashed = manifest().withTrashedAt(stamp, modifiedAt: stamp)
@@ -567,8 +544,6 @@ struct RegressionAuditTests {
 
     @Test("A ledger entry without any library recording re-commits the delivery instead of acknowledging a deletion")
     func ledgerWithoutRecordingRecommits() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let ledgerURL = root.appendingPathComponent("ledger.json")
         let (manifest, source) = try makeWatchFixture(root: root)
 
@@ -589,8 +564,6 @@ struct RegressionAuditTests {
 
     @Test("A missing outbox index is rebuilt from item manifests, and legacy items get one backfilled")
     func outboxRebuildsMissingIndexAndBackfills() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let outboxDir = root.appendingPathComponent("Outbox", isDirectory: true)
         let (manifest, source) = try makeWatchFixture(root: root)
         do {
@@ -629,8 +602,6 @@ struct RegressionAuditTests {
 
     @Test("Merging a fetched transcript keeps a stronger local model and a local speaker reset")
     func mergeRemoteTranscriptIsQualityAndResetAware() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root)
         let base = manifest()
         try await repo.saveManifestOnly(base)

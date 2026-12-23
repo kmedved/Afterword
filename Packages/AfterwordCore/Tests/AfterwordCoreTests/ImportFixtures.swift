@@ -166,12 +166,5 @@ enum ImportFixtures {
         }
         try data.write(to: destination)
     }
-
-    static func tempDirectory(_ name: String = "AfterwordImportTests") -> URL {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(name)-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
-    }
 }
 #endif

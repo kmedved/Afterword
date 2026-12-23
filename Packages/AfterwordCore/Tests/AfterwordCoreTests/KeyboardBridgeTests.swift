@@ -3,14 +3,23 @@ import Synchronization
 import Testing
 @testable import AfterwordCore
 
-private func makeBridge() throws -> (KeyboardBridge, URL) {
-    let directory = FileManager.default.temporaryDirectory
-        .appendingPathComponent("KeyboardBridgeTests-\(UUID().uuidString)", isDirectory: true)
-    return (KeyboardBridge(directory: directory), directory)
+/// A bridge in a folder of its own (made by its first write), deleted with this object. A suite keeps it in a property: each
+/// test runs in a suite of its own.
+private final class TemporaryBridge: Sendable {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("KeyboardBridgeTests-\(UUID().uuidString)", isDirectory: true)
+    let bridge: KeyboardBridge
+
+    init() { bridge = KeyboardBridge(directory: directory) }
+
+    deinit { try? FileManager.default.removeItem(at: directory) }
 }
 
 @Suite("Keyboard Bridge App Group Persistence")
 struct KeyboardBridgeTests {
+    private let temporary = TemporaryBridge()
+    private var bridge: KeyboardBridge { temporary.bridge }
+    private var directory: URL { temporary.directory }
+
     @Test("A field that blocks cleanup is carried to the app's warm session")
     func blocksCleanupTravelsWithTheJob() throws {
         let command = KeyboardCommand(kind: .start, jobID: "J", style: .clean, sentAt: 1, document: nil, blocksCleanup: true)
@@ -25,8 +34,6 @@ struct KeyboardBridgeTests {
 
     @Test("An empty bridge reads defaults: offline snapshot, default preferences, nothing pending")
     func defaults() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         #expect(bridge.snapshot() == .offline)
         #expect(bridge.preferences == .default)
         #expect(bridge.latestCommand() == nil)
@@ -37,8 +44,7 @@ struct KeyboardBridgeTests {
 
     @Test("Preferences, commands, snapshots, and held dictations round-trip between two bridge instances")
     func roundTrip() throws {
-        let (writer, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = bridge
         let reader = KeyboardBridge(directory: directory)
 
         var preferences = KeyboardPreferences.default
@@ -69,8 +75,6 @@ struct KeyboardBridgeTests {
 
     @Test("A held dictation is cleared by its id only: a newer one written since stays")
     func heldClearByID() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let read = KeyboardHeldDictation(text: "Read before.", document: nil, finishedAt: 0, style: .clean)
         let newer = KeyboardHeldDictation(text: "Written since.", document: nil, style: .clean)
         #expect(bridge.holdDictation(read, at: 0) && bridge.holdDictation(newer))
@@ -83,8 +87,6 @@ struct KeyboardBridgeTests {
 
     @Test("Holding a dictation never replaces another's text still waiting to be pasted, only an expired one")
     func holdNeverReplaces() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let waiting = KeyboardHeldDictation(text: "Still waiting.", document: nil, finishedAt: 1_000, style: .clean)
         let next = KeyboardHeldDictation(text: "Next.", document: nil, finishedAt: 1_100, style: .clean)
         #expect(bridge.holdDictation(waiting, at: 1_000))
@@ -96,8 +98,6 @@ struct KeyboardBridgeTests {
 
     @Test("A result is pending until one keyboard claims it, and is never claimed twice")
     func resultClaim() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let now = Date().timeIntervalSince1970
         let result = KeyboardResult(jobID: "job", text: "Hi there.", style: .polished, finishedAt: now)
         bridge.publishResult(result)
@@ -112,8 +112,6 @@ struct KeyboardBridgeTests {
 
     @Test("Writes are atomic: concurrent writers never leave a torn or undecodable file")
     func concurrentAtomicWrites() async throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let other = KeyboardBridge(directory: directory)
         await withTaskGroup(of: Void.self) { group in
             for index in 0..<200 {
@@ -137,8 +135,6 @@ struct KeyboardBridgeTests {
 
     @Test("A corrupt file reads as the default instead of crashing")
     func corruptFile() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try Data("{not json".utf8).write(to: bridge.url(for: .preferences))
         try Data("garbage".utf8).write(to: bridge.url(for: .snapshot))
@@ -320,6 +316,9 @@ struct KeyboardDictationPolicyTests {
 
 @Suite("Keyboard Field Matching and Handoff Authentication")
 struct KeyboardHandoffTests {
+    private let temporary = TemporaryBridge()
+    private var bridge: KeyboardBridge { temporary.bridge }
+
     @Test("Only two known, equal fields match; nil never matches nil")
     func fieldMatching() {
         let field = UUID()
@@ -338,8 +337,6 @@ struct KeyboardHandoffTests {
 
     @Test("A registered handoff is accepted once; replays, mismatches, and missing intents are refused")
     func singleUse() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let field = UUID()
         #expect(bridge.consumeHandoff(id: "job-1", requestedAt: 1_000, at: 1_000) == .missing)
         #expect(bridge.consumeHandoff(id: "../x", requestedAt: 1_000, at: 1_000) == .missing)
@@ -358,8 +355,6 @@ struct KeyboardHandoffTests {
 
     @Test("Consuming one handoff never touches another registered at the same time")
     func perIDHandoffs() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let now = Date().timeIntervalSince1970
         let first = KeyboardHandoffIntent(id: "A", createdAt: now, document: nil)
         let second = KeyboardHandoffIntent(id: "B", createdAt: now, document: nil)
@@ -370,8 +365,6 @@ struct KeyboardHandoffTests {
 
     @Test("The link's timestamp is always checked: missing, malformed, stale, and future-dated links are refused")
     func linkTimestamps() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let intent = KeyboardHandoffIntent(id: "T", createdAt: 1_000, document: nil)
         bridge.registerHandoff(intent, at: Date(timeIntervalSince1970: 1_000))
         #expect(bridge.consumeHandoff(id: "T", requestedAt: nil, at: 1_001) == .badTimestamp)
@@ -398,8 +391,6 @@ struct KeyboardHandoffTests {
 
     @Test("Handoff files are owner-only and old ones are pruned")
     func privateFile() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         bridge.registerHandoff(KeyboardHandoffIntent(id: "p", createdAt: 1, document: nil))
         let path = try #require(bridge.handoffURL(for: "p")).path
         let attributes = try FileManager.default.attributesOfItem(atPath: path)
@@ -412,10 +403,12 @@ struct KeyboardHandoffTests {
 
 @Suite("Keyboard Bridge IPC Queue, Claims, and Observers")
 struct KeyboardBridgeIPCTests {
+    private let temporary = TemporaryBridge()
+    private var bridge: KeyboardBridge { temporary.bridge }
+    private var directory: URL { temporary.directory }
+
     @Test("Commands queue up (newest eight kept) and are read after a cursor")
     func commandQueue() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let start = bridge.send(.start, jobID: "A", sentAt: 1)
         let stop = bridge.send(.stop, jobID: "A", sentAt: 2)
         #expect(bridge.commands(after: nil) == [start, stop])
@@ -431,8 +424,7 @@ struct KeyboardBridgeIPCTests {
 
     @Test("Result claims are exclusive across bridge instances (separate processes) and refuse path ids")
     func exclusiveClaims() throws {
-        let (first, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = bridge
         let second = KeyboardBridge(directory: directory)
         let result = KeyboardResult(jobID: "j", text: "Hello.", style: .polished, finishedAt: Date().timeIntervalSince1970)
         first.publishResult(result)
@@ -446,8 +438,6 @@ struct KeyboardBridgeIPCTests {
 
     @Test("Concurrent claimers of one result produce exactly one winner")
     func concurrentClaims() async throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let bridges = (0..<8).map { _ in KeyboardBridge(directory: directory) }
         let id = UUID().uuidString
         let wins = await withTaskGroup(of: Bool.self) { group in
@@ -462,8 +452,6 @@ struct KeyboardBridgeIPCTests {
 
     @Test("Old claims are pruned when a new one is made")
     func pruning() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         #expect(bridge.claimResult("old"))
         let old = try #require(bridge.claimURL(for: "old"))
         let stale = Date().addingTimeInterval(-(KeyboardResult.offerWindow + 120))
@@ -490,6 +478,9 @@ struct KeyboardBridgeIPCTests {
 
 @Suite("Warm Dictation Session Policy")
 struct WarmDictationPolicyTests {
+    private let temporary = TemporaryBridge()
+    private var bridge: KeyboardBridge { temporary.bridge }
+
     @Test("Recordings stop at the 600 s cap: transcribed when speech was heard, discarded when silent")
     func recordingCap() {
         #expect(WarmDictationPolicy.maxRecordingDuration == 600)
@@ -581,8 +572,6 @@ struct WarmDictationPolicyTests {
 
     @Test("Commands and results carry the originating field; older files without it still decode")
     func documentFields() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let field = UUID()
         let command = bridge.send(.start, jobID: "A", sentAt: 1, document: field)
         #expect(bridge.latestCommand()?.document == field && command.document == field)
@@ -597,10 +586,13 @@ struct WarmDictationPolicyTests {
 
 @Suite("Keyboard Preferences Edits and Replacement Limits")
 struct KeyboardPreferencesEditTests {
+    private let temporary = TemporaryBridge()
+    private var bridge: KeyboardBridge { temporary.bridge }
+    private var directory: URL { temporary.directory }
+
     @Test("Targeted edits through the bridge never resurrect a word another side deleted")
     func targetedEdits() throws {
-        let (app, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let app = bridge
         let keyboard = KeyboardBridge(directory: directory)
         app.updatePreferences { $0.vocabulary.terms = ["Afterword", "kubectl"] }
         // Settings deletes a word while the keyboard adds one: both land.
@@ -624,8 +616,7 @@ struct KeyboardPreferencesEditTests {
 
     @Test("Concurrent read-modify-writes from two processes' bridges lose nothing (file lock)")
     func crossProcessLock() async throws {
-        let (app, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let app = bridge
         let keyboard = KeyboardBridge(directory: directory)
         await withTaskGroup(of: Void.self) { group in
             for index in 0..<40 {
@@ -651,8 +642,6 @@ struct KeyboardPreferencesEditTests {
 
     @Test("When the cross-process lock file cannot be opened, exclusive bridge operations fail closed without unlocked writes")
     func lockFailureFailsClosed() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         bridge.updatePreferences { $0.vocabulary.terms = ["KeepMe"] }
 
         // Replace `.bridge.lock` with a directory so `open(..., O_RDWR)` fails with EISDIR.
@@ -675,10 +664,13 @@ struct KeyboardPreferencesEditTests {
 
 @Suite("Keyboard Pending Recording and Diagnostics Lines")
 struct KeyboardPendingRecordingTests {
+    private let temporary = TemporaryBridge()
+    private var bridge: KeyboardBridge { temporary.bridge }
+    private var directory: URL { temporary.directory }
+
     @Test("Pending recordings are kept beside each other, oldest first, and only its own id clears one")
     func bridgeRoundTrip() throws {
-        let (writer, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = bridge
         let reader = KeyboardBridge(directory: directory)
         #expect(reader.pendingRecordings.isEmpty)
 
@@ -707,8 +699,6 @@ struct KeyboardPendingRecordingTests {
 
     @Test("The single record an older build wrote still loads, in the keyboard's folder, and stays beside a new one")
     func olderSingleRecordLoads() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let field = UUID()
         let written = """
@@ -767,6 +757,10 @@ struct KeyboardPendingRecordingTests {
 
 @Suite("Keyboard Bridge Pending-Recording Lock, Last Dictation Status, and Host Cleanup Tier")
 struct KeyboardBridgeHardeningTests {
+    private let temporary = TemporaryBridge()
+    private var bridge: KeyboardBridge { temporary.bridge }
+    private var directory: URL { temporary.directory }
+
     /// A flag and counters shared by the two "processes" below.
     private final class RaceLog: Sendable {
         let state = Mutex((writerDone: false, lost: [String](), cleared: 0))
@@ -774,8 +768,7 @@ struct KeyboardBridgeHardeningTests {
 
     @Test("Saving and clearing pending recordings at the same moment never lose one across processes (file lock)")
     func pendingRecordingCrossProcessLock() throws {
-        let (writer, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = bridge
         // Two bridges on one folder, each with its own in-process lock: only `flock` serializes them.
         let clearer = KeyboardBridge(directory: directory)
         let log = RaceLog()
@@ -812,8 +805,6 @@ struct KeyboardBridgeHardeningTests {
 
     @Test("When the lock file cannot be opened, pending-recording writes and clears fail closed")
     func pendingRecordingLockFailure() throws {
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         let kept = KeyboardPendingRecording(id: "kept", fileName: "k.wav", document: nil, style: .clean, seconds: 1, recordedAt: 100)
         bridge.savePendingRecording(kept)
         let lockURL = directory.appendingPathComponent(KeyboardBridge.lockFileName)
@@ -851,8 +842,6 @@ struct KeyboardBridgeHardeningTests {
         #expect(object["style"] as? String == "clean")
 
         // Bridge updates keep it.
-        let (bridge, directory) = try makeBridge()
-        defer { try? FileManager.default.removeItem(at: directory) }
         bridge.updatePreferences { $0.hostCleanupTier = .localLLM }
         bridge.updatePreferences { $0.addTerm("Afterword") }
         #expect(bridge.preferences.hostCleanupTier == .localLLM)

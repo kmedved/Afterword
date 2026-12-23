@@ -6,46 +6,55 @@ import Testing
 
 @Suite("Import: media inspection and acoustic fingerprints")
 struct ImportFingerprintTests {
+    private let folder = TemporaryFolder()
+    private var dir: URL { folder.url }
+
     @Test("Fingerprints: re-encodes and trims match, a second microphone is the same event, unrelated audio and silence never match")
-    func acousticClasses() throws {
-        let dir = ImportFixtures.tempDirectory()
-        defer { try? FileManager.default.removeItem(at: dir) }
+    func acousticClasses() async throws {
         let speech = ImportFixtures.speechLike(seconds: 90, seed: 7)
-        let a = try AudioAnalyzer.analyze(try ImportFixtures.writeM4A(speech, to: dir.appendingPathComponent("a.m4a")))
-        func analyze(_ samples: [Float], _ name: String, bitRate: Int = 32_000) throws -> AudioAnalysis {
+        let dir = dir
+        @Sendable func analyze(_ samples: [Float], _ name: String, bitRate: Int = 32_000) throws -> AudioAnalysis {
             try AudioAnalyzer.analyze(try ImportFixtures.writeM4A(samples, to: dir.appendingPathComponent(name), bitRate: bitRate))
         }
-        let reencoded = try #require(AcousticMatcher.compare(a.features, try analyze(speech, "b.m4a", bitRate: 24_000).features))
+        // Side by side: one after another these take longer than the rest of the core tests together.
+        async let original = analyze(speech, "a.m4a")
+        async let reencodedCopy = analyze(speech, "b.m4a", bitRate: 24_000)
+        async let trimmedCopy = analyze(Array(speech[(16_000 * 30)...]), "c.m4a")
+        async let otherSpeech = analyze(ImportFixtures.speechLike(seconds: 90, seed: 99), "d.m4a")
+        async let secondMicrophone = analyze(ImportFixtures.otherMicrophone(speech, delaySamples: 3_700, seed: 5), "e.m4a")
+        async let silentFile = analyze([Float](repeating: 0, count: 16_000 * 60), "s.m4a")
+        async let roomToneFile = analyze(ImportFixtures.noise(seconds: 60, seed: 3, level: 0.0015), "r.m4a")
+        // A quiet but real recording (speech around -50 dBFS over a -70 dBFS floor) is not silence.
+        async let quietSpeech = analyze(speech.map { $0 * 0.01 }, "q.m4a")
+
+        let a = try await original.features
+        let reencoded = try #require(AcousticMatcher.compare(a, try await reencodedCopy.features))
         #expect(reencoded.isSameAudio)
         #expect(abs(reencoded.offsetSeconds) < 0.1 && reencoded.coverageA > 0.98 && reencoded.coverageB > 0.98)
 
-        let trimmed = try #require(AcousticMatcher.compare(a.features, try analyze(Array(speech[(16_000 * 30)...]), "c.m4a").features))
+        let trimmed = try #require(AcousticMatcher.compare(a, try await trimmedCopy.features))
         #expect(trimmed.isSameAudio)
         #expect(abs(trimmed.offsetSeconds - 30) < 0.2)
         #expect(trimmed.coverageA < 0.7 && trimmed.coverageB > 0.98)
 
-        let other = AcousticMatcher.compare(a.features, try analyze(ImportFixtures.speechLike(seconds: 90, seed: 99), "d.m4a").features)
+        let other = AcousticMatcher.compare(a, try await otherSpeech.features)
         #expect(other.map { !$0.isSameAudio && !$0.isSameEvent } ?? true)
 
-        let mic = try #require(AcousticMatcher.compare(a.features, try analyze(ImportFixtures.otherMicrophone(speech, delaySamples: 3_700, seed: 5), "e.m4a").features))
+        let mic = try #require(AcousticMatcher.compare(a, try await secondMicrophone.features))
         #expect(!mic.isSameAudio)
         #expect(mic.isSameEvent)
 
-        let silence = try analyze([Float](repeating: 0, count: 16_000 * 60), "s.m4a")
+        let silence = try await silentFile
         #expect(silence.isNearSilent)
-        #expect(AcousticMatcher.compare(a.features, silence.features) == nil)
-        let roomTone = try analyze(ImportFixtures.noise(seconds: 60, seed: 3, level: 0.0015), "r.m4a")
-        #expect(roomTone.isNearSilent)
-        // A quiet but real recording (speech around -50 dBFS over a -70 dBFS floor) is not silence.
-        let quiet = try analyze(speech.map { $0 * 0.01 }, "q.m4a")
+        #expect(AcousticMatcher.compare(a, silence.features) == nil)
+        #expect(try await roomToneFile.isNearSilent)
+        let quiet = try await quietSpeech
         #expect(!quiet.isNearSilent)
-        #expect(AcousticMatcher.compare(a.features, quiet.features)?.isSameAudio == true)
+        #expect(AcousticMatcher.compare(a, quiet.features)?.isSameAudio == true)
     }
 
     @Test("Decoded-PCM hash is stable for the same coded audio and the analysis caches by SHA-256")
     func pcmHashAndCache() throws {
-        let dir = ImportFixtures.tempDirectory()
-        defer { try? FileManager.default.removeItem(at: dir) }
         let original = try ImportFixtures.writeM4A(ImportFixtures.speechLike(seconds: 20, seed: 21), to: dir.appendingPathComponent("a.m4a"))
         let rewrapped = dir.appendingPathComponent("b.m4a")
         try ImportFixtures.rewrap(original, to: rewrapped, creationTime: Date(timeIntervalSince1970: 1_700_000_000), jprJSON: ["_root": ["srcwatch": true]])
@@ -82,8 +91,6 @@ struct ImportFingerprintTests {
 
     @Test("A damaged file fails analysis instead of importing a truncated prefix")
     func damagedFileFails() throws {
-        let dir = ImportFixtures.tempDirectory()
-        defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent("junk.m4a")
         try Data(repeating: 0x42, count: 10_000).write(to: url)
         #expect(throws: AudioAnalyzerError.self) { _ = try AudioAnalyzer.analyze(url) }
@@ -91,8 +98,6 @@ struct ImportFingerprintTests {
 
     @Test("MP4 inspection: boxes, mvhd, JPR2 user data, and trailing JSON")
     func mp4Inspection() throws {
-        let dir = ImportFixtures.tempDirectory()
-        defer { try? FileManager.default.removeItem(at: dir) }
         let raw = try ImportFixtures.writeM4A(ImportFixtures.speechLike(seconds: 5, seed: 2), to: dir.appendingPathComponent("raw.m4a"))
         let jpr = dir.appendingPathComponent("jpr.m4a")
         let when = Date(timeIntervalSince1970: 1_760_000_000)
@@ -117,8 +122,6 @@ struct ImportFingerprintTests {
 
     @Test("ID3: podcast episodes are recognized; a bare MP3 is not")
     func id3() throws {
-        let dir = ImportFixtures.tempDirectory()
-        defer { try? FileManager.default.removeItem(at: dir) }
         func tag(_ frames: [(String, String)]) throws -> MediaInspector.ID3Summary? {
             var body = Data()
             for (id, text) in frames {

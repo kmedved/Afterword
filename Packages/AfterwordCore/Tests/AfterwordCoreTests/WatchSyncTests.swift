@@ -4,6 +4,9 @@ import Testing
 
 @Suite("Watch Outbox and iPhone Intake Ledger")
 struct WatchSyncTests {
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url }
+
     @Test("Versioned JSON WatchTransferMetadata and digest-bound WatchTransferAck round-trip")
     func transferMetadataAndAckRoundTrip() throws {
         let id = UUID()
@@ -33,9 +36,6 @@ struct WatchSyncTests {
 
     @Test("WatchOutbox delivered state prevents re-send storms and persists confirmation before audio reclaim")
     func watchOutboxDeliveredAndConfirmBeforeReclaim() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-
         let outboxDir = root.appendingPathComponent("outbox", isDirectory: true)
         let stagedAudio = root.appendingPathComponent("staged.aac")
         let audioData = Data(repeating: 0x33, count: 1_500)
@@ -44,15 +44,7 @@ struct WatchSyncTests {
 
         let id = UUID()
         let t0 = Date(timeIntervalSince1970: 1_796_061_000)
-        let manifest = RecordingManifest(
-            id: id,
-            createdAt: t0,
-            sourceDevice: .appleWatch,
-            audioFilename: "audio.aac",
-            durationMs: 25_000,
-            audioByteCount: Int64(audioData.count),
-            audioSHA256: digest
-        )
+        let manifest = RecordingManifest.sample(of: audioData, id: id, at: t0, from: .appleWatch, durationMs: 25_000)
 
         let outbox1 = try WatchOutbox(directoryURL: outboxDir, unconfirmedResendInterval: 3_600)
         let item = try await outbox1.enqueue(manifest: manifest, stagedAudioURL: stagedAudio, now: t0)
@@ -112,18 +104,13 @@ struct WatchSyncTests {
 
     @Test("A metadata-only Watch recording receives a receipt only after audio and ledger writes")
     func watchInboxCompletesMetadataOnlyRecording() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("library"))
         let ledger = root.appendingPathComponent("ledger.json")
         let inbox = try WatchInboxHandler(repository: repo, ledgerFileURL: ledger)
         let audio = Data(repeating: 0x2A, count: 128)
         let source = root.appendingPathComponent("taken.aac")
         try audio.write(to: source)
-        let manifest = RecordingManifest(
-            id: UUID(), createdAt: Date(), sourceDevice: .appleWatch, audioFilename: "audio.aac",
-            durationMs: 1_000, audioByteCount: Int64(audio.count), audioSHA256: AudioDigest.sha256Hex(data: audio)
-        )
+        let manifest = RecordingManifest.sample(of: audio, at: Date(), from: .appleWatch)
         try await repo.saveManifestOnly(manifest)
         let metadata = WatchTransferMetadata(manifest: manifest)
 
@@ -145,18 +132,13 @@ struct WatchSyncTests {
 
     @Test("A retry after a new Watch recording was saved but its ledger write failed reports it as new")
     func watchInboxRetryAfterLedgerFailureReportsNew() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("library"))
         let ledger = root.appendingPathComponent("ledger.json")
         let inbox = try WatchInboxHandler(repository: repo, ledgerFileURL: ledger)
         let audio = Data(repeating: 0x3B, count: 128)
         let source = root.appendingPathComponent("taken.aac")
         try audio.write(to: source)
-        let manifest = RecordingManifest(
-            id: UUID(), createdAt: Date(), sourceDevice: .appleWatch, audioFilename: "audio.aac",
-            durationMs: 1_000, audioByteCount: Int64(audio.count), audioSHA256: AudioDigest.sha256Hex(data: audio)
-        )
+        let manifest = RecordingManifest.sample(of: audio, at: Date(), from: .appleWatch)
         let metadata = WatchTransferMetadata(manifest: manifest)
 
         try FileManager.default.createDirectory(at: ledger, withIntermediateDirectories: false)
@@ -177,9 +159,6 @@ struct WatchSyncTests {
 
     @Test("WatchInboxHandler refuses corrupt audio, deduplicates matching retries, and blocks resurrection after purge")
     func watchInboxIntegrityAndLedger() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-
         let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("library", isDirectory: true))
         let inbox = try WatchInboxHandler(
             repository: repo,
@@ -192,15 +171,7 @@ struct WatchSyncTests {
         try audioBytes.write(to: durableFile)
 
         let id = UUID()
-        let manifest = RecordingManifest(
-            id: id,
-            createdAt: Date(),
-            sourceDevice: .appleWatch,
-            audioFilename: "audio.aac",
-            durationMs: 30_000,
-            audioByteCount: Int64(audioBytes.count),
-            audioSHA256: digest
-        )
+        let manifest = RecordingManifest.sample(of: audioBytes, id: id, at: Date(), from: .appleWatch, durationMs: 30_000)
         let metadata = WatchTransferMetadata(manifest: manifest)
 
         // Corrupt received bytes MUST throw and emit NO receipt

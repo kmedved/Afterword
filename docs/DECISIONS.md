@@ -90,7 +90,7 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 - **Soft delete (`trashedAt`, 30-day undo window + "Delete Now") → permanent stripped tombstone (`deletedAt`)** with create-only/conditional CloudKit saves (`.ifServerRecordUnchanged`) and self-cleaning of stray `audio-`/`tx-` records.
 - **Persisted serial Mac queue** keyed by `(recordingId, engineId)` with a per-attempt `attemptId` (fencing stale completions) and a **2-crash loop guard** (two interrupted launches on the same job mark it `.crashedRepeatedly` until manual retry).
 - **Strict engine registry:** Requesting an unavailable explicit engine ID throws `.engineUnavailable` rather than silently substituting another engine.
-- **Multi-Mac rule:** Only one designated Mac (e.g., Mac Studio) enables **Auto-transcribe on this Mac**; laptops keep it off and act as library/capture clients.
+- **Multi-Mac rule:** Only one designated Mac (the hub, today M5 Hub) enables **Auto-transcribe on this Mac**; laptops keep it off and act as library/capture clients.
 
 ---
 
@@ -126,7 +126,7 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 
 ## 8. Candidate Engine: Cohere Transcribe 2 and 2.0 Nano (Evaluated 2026-12-07, Recommended via Direct 8-Bit Core ML)
 
-**Status:** Recommended as a fourth in-process Mac engine (`cohere`) backed by **`FluidVoice-Labs`'s Apache 2.0 8-bit Core ML exports** (precomputed `CohereCrossKV` + native 10 ms `CohereTimingHeads`, zero FluidAudio dependency bump); not wired in yet (sequence after Mac dictation v2.1 Gate G1 and Phase 2 coding accuracy). Parakeet / Fluid Speech Pro stays the Mac Studio dictation default.
+**Status:** Superseded. Section 9's Metal 4 engine shipped instead, and the Core ML runner was removed on 2026-12-23 (section 28). What the evaluation said on 2026-12-07: recommended as a fourth in-process Mac engine (`cohere`) backed by **`FluidVoice-Labs`'s Apache 2.0 8-bit Core ML exports** (precomputed `CohereCrossKV` + native 10 ms `CohereTimingHeads`, zero FluidAudio dependency bump); not wired in yet (sequence after Mac dictation v2.1 Gate G1 and Phase 2 coding accuracy). Parakeet / Fluid Speech Pro stays the Mac Studio dictation default.
 
 **What it is:** Cohere Transcribe 2 (2B) and 2.0 Nano (450M), Apache 2.0, released 2026-12-07. FastConformer encoder + GQA autoregressive decoder, 35 s window, 14 languages (en fr de it es pt el nl pl zh ja ko vi ar), automatic language detection, `verbatim` / `clean` transcript modes, native 10 ms alignment heads, no prompting or custom vocabulary, no diarization. Two Core ML distributions were evaluated head-to-head on M5 Max alongside `Fluid Speech Pro`, `Parakeet TDT v3`, and `Whisper Large v3 Turbo`:
 - **FluidAudio (`main`, PR #1234, unreleased — Afterword pins `0.18.5`):** `FluidInference/cohere-transcribe-2.0-nano-coreml` (`q8/`, ~530 MB) and `FluidInference/cohere-transcribe-2.0-coreml` (`f16/` only, ~4.3 GB). Fixed 35 s window, 256-slot KV cache, recomputes cross-K/V every decode step, **no alignment heads / no timestamps**, no `Task.checkCancellation()` inside `CoherePipeline`.
@@ -164,7 +164,7 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 
 ## 9. Native Metal 4 GPU Backend for Cohere Transcribe 2 (2B) & 2.0 Nano (Evaluated & Shipped 2026-12-08)
 
-**Status:** Shipped on macOS 26+ Apple Silicon (`App/Shared/CohereMetal/CohereMetalKernels.metal` + `CohereMetalEngine.swift` + pure-Swift `CohereMetalModelConverter` in `AfterwordCore`), with automatic fallback to `CohereCoreMLRunner` (FluidVoice-Labs 8-bit Core ML) on older macOS or existing Core ML installs.
+**Status:** Shipped on macOS 26+ Apple Silicon (`App/Shared/CohereMetal/CohereMetalKernels.metal` + `CohereMetalEngine.swift` + pure-Swift `CohereMetalModelConverter` in `AfterwordCore`). The Core ML fallback it shipped with is gone since 2026-12-23 (section 28).
 
 **Why:** Adapting Bradley Farquharson's MIT-licensed `cohere-metal` Metal 4 (`mpp::tensor_ops`) Nano kernels for **both Nano (`D=768, HD=96`) and 2B (`D=1280, HD=160`, identical 1024-wide decoder)**, adding dynamic 14-language prompts, pure-Swift `model.safetensors` → `weights.bin` conversion (zero Python), and GPU CTC + 10 ms dilated-conv alignment heads eliminates Core ML overhead and ANE contention completely:
 
@@ -403,7 +403,7 @@ The owner asked to keep their own keyboard dictations and typing for a couple of
 
 ## 17. Training Capture, Phase 2: Nightly Analysis and Refinement Loop (2026-12-12)
 
-The owner asked to pull training data daily and use it ("This is high value to improve for me"). Phase 2 runs on the Mac Studio every night after the pull; the workflow is in [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md#nightly-analysis-phase-2).
+The owner asked to pull training data daily and use it ("This is high value to improve for me"). Phase 2 runs on the hub every night after the pull; the workflow is in [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md#nightly-analysis-phase-2).
 
 - **`devicectl` stays Plan A**; the CloudKit `TrainingSpool` is still not built. A second LaunchAgent (`training-pull.py install-agent --nightly-at 03:30`) pulls, then analyses.
 - **Engines run in the app, headless:** `Afterword-Mac --training-nightly` (personal builds only) exits from `AfterwordApp.init` before any scene, service, hotkey or sync starts, and reuses the app's own loaders: Cohere 2.0 (2B) on Metal 4 and the installed Parakeet, from installed models only (`quantizedUpgrade: .off`, never a download). The analysis itself is pure `AfterwordCore` (unit-tested with a fake transcriber). A separate command-line tool was rejected: it would duplicate the Metal and FluidAudio engine plumbing in a new target.
@@ -537,6 +537,13 @@ Where an earlier section names another default, this one holds.
 - **Microphone (DEC-70, DEC-82):** Mac push-to-talk uses the USB or built-in microphone even with a Bluetooth headset connected, so the headset never drops to its call profile. The iPhone keyboard uses the headset's microphone when one is connected.
 - **Hub race (DEC-83, personal builds):** the iPhone keyboard, and Macs without Cohere 2B, also send a dictation to the hub and use whichever answer comes first within a short deadline ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)). Never for secure fields or denied apps, and never when an engine was chosen by name.
 - **Restart after a crash (DEC-75):** a LaunchAgent supervisor reopens the Mac app unless it was quit normally (`LoginItemService`).
+
+## 28. Cohere on Metal Only, and Text Ready at Release (2026-12-23)
+
+- **Cohere's Core ML backend is removed.** The Mac app needs macOS 26 on Apple silicon, and every such Mac runs the Metal 4 engine, so the 8-bit Core ML runner, its downloads and the choice between the two could no longer be reached. An FP16 install is still upgraded to Q8/Q4 in place. The iPhone keyboard's Nano is another conversion (section 10) and stays on Core ML.
+- **The preview's decode is the text.** Push-to-talk decoded the open window three times a second for the preview, threw that away at release and decoded it again. The newest decode is now used when nothing but the room followed it; otherwise the window is decoded in full, as before ([MAC_DICTATION.md](MAC_DICTATION.md), "Text ready at release").
+- **Measured on the hub, Cohere 2B, old and new builds taking turns, 48 runs each:** key release to paste p50 87.5 → 43.5 ms. When the speech had ended before release: 47 → 18.5 ms on 2 s clips and 59 → 17 ms on 8 s clips. The 40-prompt G2 set is identical, at 5.07% word errors and 39 of 58 exact tokens.
+- **Not measured:** the same on the Mac Studio, and the paste into a real app after it.
 
 ---
 

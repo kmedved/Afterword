@@ -46,7 +46,7 @@ let package = Package(
         .testTarget(
             name: "AfterwordKeyboardKitTests",
             dependencies: ["AfterwordKeyboardKit"],
-            // Hex's CC0 typing-policy suites, read in place by `SmartAutocorrectTests`.
+            // Hex's CC0 typing-policy suites, read in place by `TypingPolicyItem`.
             exclude: ["TypingPolicySuites"]
         )
     ]
