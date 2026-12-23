@@ -101,8 +101,8 @@ logged as a one-line summary (never the text).
   speech (0.8 s on Parakeet), for the HUD. At release the newest decode is the text if it covers
   everything up to 60 ms past the last sound 4 dB above the room; otherwise the whole open window
   is decoded. 4 dB, not the tail's 8, so a soft last word is never left out (CBT-87). With a
-  stand-in 45 ms model over 72 real-time dictations, release → text fell from 59 to 15 ms (p50) and
-  209 to 170 ms (p95) for the same number of decodes.
+  stand-in 45 ms model over 72 real-time dictations, release → text fell from 60 to 14 ms (p50) and
+  208 to 169 ms (p95) for the same number of decodes.
 - **Adaptive tail.** The release threshold tracks the recording's noise floor plus 8 dB, capped
   at −30 dBFS. Stop if the last 100 ms are already quiet. Otherwise wait for about 120 ms of
   quiet, with a default cap of 250 ms and time to drain the last microphone buffer.

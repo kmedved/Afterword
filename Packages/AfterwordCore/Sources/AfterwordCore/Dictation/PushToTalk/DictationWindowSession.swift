@@ -4,9 +4,9 @@ import os
 /// Push-to-talk recognition on a model that decodes whole windows (Cohere, Parakeet).
 ///
 /// Complete windows are decoded once each, in order, as they fill. The window still being spoken is decoded again
-/// and again: 60 ms into every pause, and every `cadence` of new sound. Each result goes to the HUD, and the newest
-/// one becomes the dictation's text when nothing but the room followed it, so the text is usually ready by the time
-/// the release tail ends.
+/// and again: 60 ms into every pause, and every `cadence` of new sound (less often on a model that needs more than a
+/// third of that time). Each result goes to the HUD, and the newest one becomes the dictation's text when nothing
+/// but the room followed it, so the text is usually ready by the time the release tail ends.
 ///
 /// A soft last word must never be left out (CBT-87). `finish()` therefore takes that result only if it covers
 /// everything up to 60 ms past the last sound 4 dB above the room (the release tail's own rule is 8 dB); otherwise
@@ -27,7 +27,8 @@ public final class DictationWindowSession: Sendable {
         static let pause = 960
 
         var windows: WhisperUtteranceDecoder.WindowBuffer
-        let cadence: Int
+        /// How much new sound is worth another decode while it goes on.
+        var spacing: Int
         var room = DictationRoomLevel()
         /// Complete windows waiting for their decode, and the text of the decoded ones.
         var complete: [[Float]] = []
@@ -44,7 +45,7 @@ public final class DictationWindowSession: Sendable {
             let total = windows.totalSamples, sound = room.soundUpTo
             guard open?.upTo ?? 0 < min(total, sound + Self.pause) else { return nil }
             let hasPaused = total >= sound + Self.pause && asked < sound + Self.pause
-            guard isClosed || (sound > 0 && (hasPaused || total - asked >= cadence)),
+            guard isClosed || (sound > 0 && (hasPaused || total - asked >= spacing)),
                   let samples = windows.openWindow else { return nil }
             asked = total
             return Job(samples: samples, upTo: total, isNeeded: isClosed)
@@ -67,7 +68,7 @@ public final class DictationWindowSession: Sendable {
         decode: @escaping WhisperUtteranceDecoder.WindowDecoder
     ) {
         let state = OSAllocatedUnfairLock(initialState: State(
-            windows: .init(configuration: configuration), cadence: Int(cadence * 16_000)
+            windows: .init(configuration: configuration), spacing: Int(cadence * 16_000)
         ))
         self.state = state
         self.onEnd = onEnd
@@ -84,10 +85,13 @@ public final class DictationWindowSession: Sendable {
                 while let job = state.withLock({ $0.next() }) {
                     do {
                         try Task.checkCancellation()
+                        let start = ContinuousClock.now
                         let text = try await WhisperUtteranceDecoder.decode(
                             samples: job.samples, configuration: configuration, decode: decode
                         )
+                        let seconds = (ContinuousClock.now - start) / .seconds(1)
                         state.withLock { state in
+                            state.spacing = Int(max(cadence, 3 * seconds) * 16_000)
                             if let upTo = job.upTo {
                                 state.open = (upTo, text)
                             } else {
