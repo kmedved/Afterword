@@ -38,7 +38,8 @@ struct MacDictationCaptureSummary: Sendable, Equatable {
 ///   cancel or finish, a route change, `setKeepWarm`) opens or starts the microphone.
 /// - Which microphone: see `microphones()`. It is chosen again, once per burst, when the default
 ///   input or the device list changes (CBT-88). One that is unplugged mid-dictation is reported
-///   through `onInterruption`; one that changes its sample rate is reopened and recording goes on.
+///   through `onInterruption`; one that changes its sample rate is reopened and recording goes on
+///   (up to `maxRateReopens` times).
 /// - DEBUG only: with `AFTERWORD_DICTATION_FIXTURE=/path/to/audio` set, `start` streams that file
 ///   (16 kHz mono, real-time paced, then silence) instead of the microphone, for automated tests,
 ///   and the microphone hardware is never opened or started (not even with Keep Warm).
@@ -110,6 +111,9 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     /// the last one (CBT-88).
     private static let routeChangeSettle: DispatchTimeInterval = .milliseconds(500)
     private var routeChangeGeneration = 0
+    /// Rate changes this dictation has reopened its microphone for.
+    private var rateReopens = 0
+    private static let maxRateReopens = 3
     #if DEBUG
     /// `AFTERWORD_DICTATION_FIXTURE`, read once: when set, the microphone is never touched.
     private let fixtureURL = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_FIXTURE"]
@@ -354,6 +358,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
         guard stream.withLockUnchecked({
             $0.startStream(token, deviceName: microphone.name, withPreroll: wasRunning)
         }) else { return stopMicrophoneIfIdle() }
+        rateReopens = 0
         guard !wasRunning else { return }
         let start = ContinuousClock.now
         do {
@@ -465,13 +470,20 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                 closeMicrophone()
                 interrupt("The microphone was disconnected")
                 needsReopen = true
-            } else if (try? device.nominalSampleRate) != microphone.deviceRate {
-                // A headset switching profiles. The unit records at the rate it was opened with, so
-                // open it again; a dictation under way carries on after the gap.
-                let wasRunning = microphone.isRunning
+            } else if let rate = try? device.nominalSampleRate, rate > 0, rate != microphone.deviceRate {
+                // A headset switching profiles. The unit records at the rate it was opened with, so it
+                // must be opened again. Opening it can change the rate once more (CBT-74), so only a
+                // dictation under way does that here, a few times; otherwise the next press does.
+                rateReopens += 1
+                guard isCapturing, rateReopens <= Self.maxRateReopens else {
+                    closeMicrophone()
+                    interrupt("The microphone kept changing while dictating")
+                    needsReopen = true
+                    return publishMicrophone()
+                }
                 do {
                     try openMicrophone()
-                    if wasRunning { try self.microphone?.start() }
+                    try self.microphone?.start()
                 } catch {
                     interrupt("The microphone changed while dictating")
                     needsReopen = true
