@@ -327,10 +327,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         if fm.fileExists(atPath: stateURL.path), environment != (state.environment ?? "Development") {
             // The first Production build over a daily one, or back. The other database's records, account ID and
             // confirmations say nothing about this one, so the launch reconciliation queues the whole library.
+            // An account-mismatch pause goes too: only the library's own account lifts it, and its ID may differ here.
             log.warning("CloudKit environment is now \(environment); starting sync afresh")
             let old = state
             state = DurableSyncState()
-            state.pendingPurges = old.pendingPurges
+            // Without its mark a Trash expiry would pass for a Delete Now; the hub asks for it again.
+            state.pendingPurges = old.pendingPurges.subtracting(old.autoExpiryPurges)
+            state.isPausedForUserPurge = old.isPausedForUserPurge
             state.localProjectSymbols = old.localProjectSymbols
             try fm.removeItem(at: serverRecordsDir)
             try fm.createDirectory(at: serverRecordsDir, withIntermediateDirectories: true)
