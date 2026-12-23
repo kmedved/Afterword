@@ -4,13 +4,6 @@ import Testing
 
 @Suite("Watch Outbox and iPhone Intake Ledger")
 struct WatchSyncTests {
-    private func makeTempDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AfterwordWatchTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
     @Test("Versioned JSON WatchTransferMetadata and digest-bound WatchTransferAck round-trip")
     func transferMetadataAndAckRoundTrip() throws {
         let id = UUID()

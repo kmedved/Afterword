@@ -4,13 +4,6 @@ import Testing
 
 @Suite("Local Recording Repository and Deletion Invariants")
 struct RecordingRepositoryTests {
-    private func makeTempDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AfterwordRepoTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
     @Test("Save verifies SHA-256, supports multi-engine transcripts, and enforces trash/purge tombstones")
     func saveMultiEngineAndPurge() async throws {
         let root = try makeTempDir()
