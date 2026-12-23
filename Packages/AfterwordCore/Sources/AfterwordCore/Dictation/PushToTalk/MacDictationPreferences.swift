@@ -1,7 +1,5 @@
 import Foundation
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: Core agent. Public API is frozen; bodies are stubs to implement.
-
 /// The speech engine Mac dictation uses. Explicit choices never silently fall back;
 /// `.automatic` deterministically picks the best local model already installed on this Mac
 /// (Cohere 2.0 2B → Cohere 2.0 Nano → Parakeet → Apple Speech).

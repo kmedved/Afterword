@@ -5,8 +5,6 @@ import CoreAudio
 import Foundation
 import os
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: Audio agent. API is frozen.
-
 /// Receives one dictation's audio as it is captured: 16 kHz mono Float32, already muted-gated.
 /// Called on the audio thread; implementations must not block.
 protocol MacDictationSampleSink: AnyObject, Sendable {
@@ -18,13 +16,11 @@ struct MacDictationCaptureSummary: Sendable, Equatable {
     /// Audio delivered to the sink (excludes muted time).
     var durationMs: Int
     var peakLevel: Float
-    /// Capture stopped at `MacDictationPreferences.maxUtteranceSeconds`.
-    var hitLimit: Bool
     /// The input device used ("MacBook Pro Microphone").
     var deviceName: String?
 
     /// A finish whose begin never started a stream.
-    static let none = MacDictationCaptureSummary(durationMs: 0, peakLevel: 0, hitLimit: false, deviceName: nil)
+    static let none = MacDictationCaptureSummary(durationMs: 0, peakLevel: 0, deviceName: nil)
 }
 
 /// The push-to-talk microphone: an `AVAudioEngine` whose input tap converts to 16 kHz mono and
@@ -223,15 +219,10 @@ final class MacDictationAudioCapture: @unchecked Sendable {
     // MARK: - Capture
 
     /// Starts streaming to `sink`. Fast when prepared; never blocks the main thread on CoreAudio.
-    func begin(sink: any MacDictationSampleSink) async throws {
-        try await begin(sink: sink, muted: false)
-    }
-
-    /// `begin(sink:)` with the stream's initial mute state set atomically with its start (a Space
-    /// held before the stream existed must not be lost). A `setMuted` while this begin is still
-    /// queued changes that initial state. Throws `CaptureError.dictationOff` after `shutdown()`
-    /// until the next `prepare()`.
-    func begin(sink: any MacDictationSampleSink, muted: Bool) async throws {
+    /// `muted` is set atomically with the stream's start (a Space held before the stream existed
+    /// must not be lost), and a `setMuted` while this begin is still queued changes it. Throws
+    /// `CaptureError.dictationOff` after `shutdown()` until the next `prepare()`.
+    func begin(sink: any MacDictationSampleSink, muted: Bool = false) async throws {
         let token = stream.withLockUnchecked { state -> Int in
             state.beginToken += 1
             state.queuedBegins.append(QueuedBegin(token: state.beginToken, sink: sink, muted: muted))
@@ -370,20 +361,6 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             logTapBufferOnce()
         }
         return summary
-    }
-
-    /// Stops streaming immediately and discards (every stream and queued begin so far).
-    func cancel() {
-        stream.withLockUnchecked { state in
-            state.stoppedToken = state.beginToken
-            state.queuedBegins.removeAll()
-            state.beginExpectedUntil = nil
-            state.endStream()
-        }
-        engineQueue.async { [self] in
-            stopFixtureIfIdle()
-            stopEngineIfIdle()
-        }
     }
 
     /// Tears the engine down (dictation disabled, app quitting) and clears Keep Warm. Until
@@ -1444,7 +1421,6 @@ private struct StreamState {
         MacDictationCaptureSummary(
             durationMs: Int((Double(deliveredSamples) / MacDictationAudioCapture.sampleRate * 1_000).rounded()),
             peakLevel: peakLevel,
-            hitLimit: hitLimit,
             deviceName: deviceName
         )
     }

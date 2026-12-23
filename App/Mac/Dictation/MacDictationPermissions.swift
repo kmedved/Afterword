@@ -5,8 +5,6 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: System agent. API is frozen.
-
 /// Permission checks and System Settings deep links for push-to-talk. macOS ties Accessibility to
 /// the app's code signature, so a stable signing identity keeps the grant across rebuilds.
 ///

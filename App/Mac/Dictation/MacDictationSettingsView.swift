@@ -1252,7 +1252,7 @@ struct MacDictationSettingsView: View {
                         }
                     }
                 }
-                if let summary = controller.lastResult?.timingSummary, !summary.isEmpty {
+                if case let summary = controller.lastTimingSummary, !summary.isEmpty {
                     LabeledContent("Last Dictation") {
                         Text(summary)
                             .font(.caption.monospaced())

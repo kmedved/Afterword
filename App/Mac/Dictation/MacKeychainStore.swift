@@ -201,19 +201,6 @@ enum MacKeychainStore {
         }
     }
 
-    static func loadAPIKey(for provider: DictationCloudProvider) -> String? {
-        if case .found(let key) = readAPIKey(for: provider) { return key }
-        return nil
-    }
-
-    static func hasAPIKey(for provider: DictationCloudProvider) -> Bool {
-        loadAPIKey(for: provider) != nil
-    }
-
-    static func configuredProviders() -> Set<DictationCloudProvider> {
-        Set(DictationCloudProvider.allCases.filter { hasAPIKey(for: $0) })
-    }
-
     @discardableResult
     static func saveAPIKey(_ rawKey: String, for provider: DictationCloudProvider, synchronizable: Bool) -> Bool {
         let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -240,14 +227,5 @@ enum MacKeychainStore {
         ]
         SecItemDelete(query as CFDictionary)
     }
-
-    // Compatibility shims for existing Anthropic callers.
-    static func loadAnthropicAPIKey() -> String? { loadAPIKey(for: .anthropic) }
-    static func hasAnthropicAPIKey() -> Bool { hasAPIKey(for: .anthropic) }
-    @discardableResult
-    static func saveAnthropicAPIKey(_ rawKey: String, synchronizable: Bool) -> Bool {
-        saveAPIKey(rawKey, for: .anthropic, synchronizable: synchronizable)
-    }
-    static func deleteAnthropicAPIKey() { deleteAPIKey(for: .anthropic) }
 }
 #endif

@@ -4,8 +4,6 @@ import AppKit
 import Combine
 import SwiftUI
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: UI agent. API is frozen.
-
 /// The floating push-to-talk pill: a non-activating, click-through panel near the bottom of the
 /// active screen, shown while listening/transcribing and briefly after a result. It observes
 /// `MacDictationController` itself; the controller only creates it.

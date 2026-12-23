@@ -1,7 +1,5 @@
 import Foundation
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: Core agent. Public API is frozen; bodies are stubs to implement.
-
 /// Per-app dictation behavior. Code- and prompt-aware behavior lives here as options, never as
 /// new `DictationStyle` cases (the iPhone keyboard persists and cycles those).
 public struct DictationAppProfile: Codable, Equatable, Sendable {
@@ -224,8 +222,6 @@ public struct DictationCleanupRequest: Sendable, Equatable {
 
 /// The async cleanup slot between the formatter and insertion. A no-op in v2.1.
 public protocol DictationCleanupStage: Sendable {
-    /// Short display name for the HUD ("On-device", "Claude").
-    var displayName: String { get }
     func cleanup(_ request: DictationCleanupRequest) async throws -> String
 }
 
@@ -239,8 +235,6 @@ public struct AutomaticCleanupStage: DictationCleanupStage {
         self.cloud = cloud
         self.local = local
     }
-
-    public var displayName: String { cloud.displayName }
 
     public func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         do {

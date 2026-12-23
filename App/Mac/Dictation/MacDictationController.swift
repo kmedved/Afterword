@@ -53,13 +53,6 @@ final class MacDictationController: ObservableObject {
         var needsInputMonitoring = false
     }
 
-    struct LastResult: Equatable {
-        var text: String
-        var appName: String?
-        var outcome: DictationHistoryEntry.Insertion
-        var timingSummary: String
-    }
-
     @Published private(set) var phase: Phase = .off
     @Published private(set) var isMuted = false
     /// A tap latched dictation on (toggle); release no longer stops it.
@@ -82,7 +75,8 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var installedParakeetVariants: Set<String> = []
     @Published private(set) var installedCohereVariants: Set<String> = []
     @Published private(set) var installedCohereBackends: [String: CohereRuntimeBackend] = [:]
-    @Published private(set) var lastResult: LastResult?
+    /// The last dictation's stage timings, for Settings → Performance.
+    @Published private(set) var lastTimingSummary = ""
     /// The newest dictation (saved or not): what Paste Last pastes. Kept even with history off.
     @Published private(set) var lastDictation: DictationHistoryEntry?
     /// Whether the event tap is live.
@@ -123,10 +117,6 @@ final class MacDictationController: ObservableObject {
 
     var hasSelectedCloudAPIKey: Bool {
         configuredCloudProviders.contains(preferences.cloudCleanup.model.provider)
-    }
-
-    var hasAnthropicAPIKey: Bool {
-        configuredCloudProviders.contains(.anthropic)
     }
 
     /// Fired when the user modifies `vocabulary` or `appProfiles` locally so CloudKit syncs them.
@@ -348,19 +338,14 @@ final class MacDictationController: ObservableObject {
 
     /// Effective engine and Parakeet variant after resolving `.automatic` against installed models.
     var resolvedEngineChoice: (engine: MacDictationEngineChoice, parakeetVariant: String) {
-        let appleSupported: Bool = {
-            if #available(macOS 26.0, *) { return true }
-            return false
-        }()
-        return preferences.engine.resolved(
+        preferences.engine.resolved(
             installedCohereVariants: installedCohereVariants,
             installedParakeetVariants: installedParakeetVariants,
             preferredParakeetVariant: preferences.parakeetVariant,
-            supportsAppleSpeech: appleSupported,
+            supportsAppleSpeech: true,
             chip: .current
         )
     }
-
 
     /// Short engine name for the HUD ("Cohere 2.0 (2B)", "Fluid Speech Pro", "Apple Speech").
     var engineDisplayName: String {
@@ -454,18 +439,6 @@ final class MacDictationController: ObservableObject {
         #if DEBUG
         installDebugTriggerIfRequested()
         #endif
-    }
-
-    /// Tears everything down (app quitting).
-    func shutdown() {
-        stopSharedSpeechIPC()
-        disable()
-        for observer in observers {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
-            NotificationCenter.default.removeObserver(observer)
-            DistributedNotificationCenter.default().removeObserver(observer)
-        }
-        observers.removeAll()
     }
 
     /// Starts the private shared-speech Unix-domain socket (`engine.sock`) unconditionally on launch
@@ -789,10 +762,6 @@ final class MacDictationController: ObservableObject {
         preferences.cloudCleanup.syncKeyInICloudKeychain = synchronizable
         MacKeychainKeyCache.shared.updateSynchronizable(synchronizable)
     }
-
-    func saveAnthropicAPIKey(_ key: String) { saveCloudAPIKey(key, for: .anthropic) }
-    func clearAnthropicAPIKey() { clearCloudAPIKey(for: .anthropic) }
-    func updateAnthropicKeychainSync(_ synchronizable: Bool) { updateCloudKeychainSync(synchronizable) }
 
     func addStarterCustomModes() {
         var existingIDs = Set(preferences.customModes.map(\.id))
@@ -1915,12 +1884,7 @@ final class MacDictationController: ObservableObject {
         #endif
         log.info("Dictation \(insertion.rawValue) into \(releaseTarget.appBundleID ?? "unknown app"): \(text.count) chars, audio \(transcription.audioDurationMs) ms, \(timings.summary), cleanup \(output.cleanup.rawValue)\(hubSuffix)")
         signposter.emitEvent("Dictation done", "\(timings.summary, privacy: .public)")
-        lastResult = LastResult(
-            text: entry.text,
-            appName: releaseTarget.appName,
-            outcome: insertion,
-            timingSummary: timings.summary
-        )
+        lastTimingSummary = timings.summary
         showResult(resultPhase, for: dictation)
     }
 
@@ -2770,7 +2734,6 @@ final class MacDictationDiagnosticCapture: @unchecked Sendable {
     struct Summary: Equatable, Sendable {
         var isEnabled: Bool
         var saveAudio: Bool
-        var expiresAt: Date?
         var logBytes: Int64
         var audioFileCount: Int
         var audioBytes: Int64
@@ -2778,8 +2741,7 @@ final class MacDictationDiagnosticCapture: @unchecked Sendable {
         var totalBytes: Int64 { logBytes + audioBytes }
 
         static let empty = Summary(
-            isEnabled: false, saveAudio: true, expiresAt: nil,
-            logBytes: 0, audioFileCount: 0, audioBytes: 0
+            isEnabled: false, saveAudio: true, logBytes: 0, audioFileCount: 0, audioBytes: 0
         )
     }
 
@@ -2854,12 +2816,6 @@ final class MacDictationDiagnosticCapture: @unchecked Sendable {
         guard isActive else { return false }
         if defaults.object(forKey: Key.saveAudio) == nil { return true }
         return defaults.bool(forKey: Key.saveAudio)
-    }
-
-    var expiresAt: Date? {
-        guard isActive else { return nil }
-        let raw = defaults.double(forKey: Key.expiresAt)
-        return raw > 0 ? Date(timeIntervalSince1970: raw) : nil
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -2980,7 +2936,6 @@ final class MacDictationDiagnosticCapture: @unchecked Sendable {
         return Summary(
             isEnabled: isActive,
             saveAudio: savesAudio,
-            expiresAt: expiresAt,
             logBytes: logBytes,
             audioFileCount: audioCount,
             audioBytes: audioBytes

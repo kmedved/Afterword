@@ -5,8 +5,6 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: System agent. API is frozen.
-
 /// Global push-to-talk key monitor: a session-level `CGEventTap` (active, so it can swallow Space
 /// and Escape while dictating) on the main run loop.
 ///

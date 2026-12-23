@@ -1,7 +1,5 @@
 import Foundation
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: Core agent. Public API is frozen; bodies are stubs to implement.
-
 /// One dictation in the local, text-only history (never audio, never synced).
 public struct DictationHistoryEntry: Codable, Equatable, Identifiable, Sendable {
     public enum Insertion: String, Codable, Sendable {

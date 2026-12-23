@@ -238,16 +238,6 @@ public struct SharedSpeechIPCStreamParser: Sendable {
         self.maxAudioChunkBytes = max(4, maxAudioChunkBytes)
     }
 
-    /// True if partial framing bytes remain buffered when the peer reaches EOF.
-    public var hasIncompleteFrame: Bool {
-        switch mode {
-        case .readingLine:
-            return !buffer.isEmpty
-        case .readingAudio:
-            return true
-        }
-    }
-
     public mutating func feed(_ data: Data) throws -> [SharedSpeechIPCStreamEvent] {
         guard !data.isEmpty else { return [] }
         buffer.append(data)
@@ -318,16 +308,6 @@ public struct SharedSpeechIPCStreamParser: Sendable {
             }
         }
         return samples
-    }
-
-    /// Encodes `[Float]` into little-endian IEEE-754 Float32 bytes (helper for clients and tests).
-    public static func encodeFloat32LE(_ samples: [Float]) -> Data {
-        var data = Data(capacity: samples.count * 4)
-        for sample in samples {
-            var le = sample.bitPattern.littleEndian
-            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-        }
-        return data
     }
 
     private struct TypeEnvelope: Decodable {

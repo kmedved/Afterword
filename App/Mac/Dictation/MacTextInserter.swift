@@ -6,8 +6,6 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: System agent. API is frozen.
-
 /// Where a dictation is going: taken at key-down (profile, context), again at release (the
 /// insertion target), and re-checked just before inserting. `AXUIElement` is an immutable CF
 /// reference, so the snapshot crosses threads.
@@ -259,7 +257,7 @@ final class MacTextInserter {
             }
         }
 
-        let isRemoteViewer = Self.isRemoteViewerTarget(
+        let isRemoteViewer = DictationAppProfiles.isRemoteViewer(
             bundleID: app?.bundleIdentifier,
             windowTitle: expectedTarget?.windowTitle ?? focus.windowTitle
         )
@@ -274,11 +272,6 @@ final class MacTextInserter {
                 + "in \(Self.milliseconds(since: started)) ms (restore: \(restoreClipboard))"
         )
         return .paste
-    }
-
-    /// Paste Last semantics: `insert(_:method:restoreClipboard:expectedTarget:)` with no target.
-    func insert(_ text: String, method: MacInsertionMethod, restoreClipboard: Bool) async throws -> MacInsertionOutcome {
-        try await insert(text, method: method, restoreClipboard: restoreClipboard, expectedTarget: nil)
     }
 
     /// Restores a clipboard snapshot still waiting for its delay now (app quitting). If the last
@@ -566,12 +559,6 @@ final class MacTextInserter {
     static let accessibilityDeniedBundlePrefixes = [
         "com.google.Chrome.", "com.todesktop.", "com.jetbrains.", "dev.warp.", "org.mozilla.", "com.electron.",
     ]
-
-    static let remoteViewerBundleIDs: Set<String> = DictationAppProfiles.remoteViewerBundleIDs
-
-    static func isRemoteViewerTarget(bundleID: String?, windowTitle: String?) -> Bool {
-        DictationAppProfiles.isRemoteViewer(bundleID: bundleID, windowTitle: windowTitle)
-    }
 
     /// Why AX insertion is skipped for `app`, or nil to try it (with verification).
     private static func accessibilityDenyReason(for app: NSRunningApplication?) -> String? {

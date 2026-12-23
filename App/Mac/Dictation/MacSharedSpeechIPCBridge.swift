@@ -248,8 +248,7 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         case .parakeet:
             return installedParakeet.contains(resolved.parakeetVariant)
         case .appleSpeech, .automatic:
-            if #available(macOS 26.0, *) { return SpeechTranscriber.isAvailable }
-            return false
+            return SpeechTranscriber.isAvailable
         }
     }
 }

@@ -38,10 +38,6 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         self.log = log
     }
 
-    var combinedPreviewText: String {
-        LiveTranscriptionSession.joinSegments(committedSegments + (partialText.isEmpty ? [] : [partialText]))
-    }
-
     /// Starts a live transcription session and returns a non-blocking 16 kHz PCM sink for
     /// `AudioCaptureService.livePCMObserver`, or `nil` if no fast local live model is installed.
     func startIfAvailable(

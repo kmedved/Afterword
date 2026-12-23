@@ -5,8 +5,6 @@ import Foundation
 import os
 import Speech
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: Audio agent. API is frozen.
-
 /// What one recognition session is primed with. `contextualStrings` are the personal dictionary's
 /// terms (Apple Speech contextual strings); `boostingTerms` includes pinned project symbols
 /// under their own separate budget for FluidAudio CTC `VocabularyBoostingSession`.
@@ -154,15 +152,11 @@ actor MacDictationTranscriber {
         guard engine == .automatic else { return (engine, parakeetVariant) }
         let installedCohere = await cohereStore.installedVariants()
         let installedParakeet = await parakeetStore.installedVariants()
-        let appleSupported: Bool = {
-            if #available(macOS 26.0, *) { return SpeechTranscriber.isAvailable }
-            return false
-        }()
         return engine.resolved(
             installedCohereVariants: installedCohere,
             installedParakeetVariants: installedParakeet,
             preferredParakeetVariant: parakeetVariant,
-            supportsAppleSpeech: appleSupported,
+            supportsAppleSpeech: SpeechTranscriber.isAvailable,
             chip: MacChipClass.current
         )
     }

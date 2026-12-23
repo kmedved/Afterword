@@ -1,7 +1,5 @@
 import Foundation
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: Core agent. Public API is frozen; bodies are stubs to implement.
-
 /// The modifier key that drives push-to-talk on the Mac. `Fn`/Globe is deliberately absent:
 /// macOS claims it for its own dictation and the emoji picker.
 public enum PushToTalkHotkey: String, Codable, CaseIterable, Sendable, Identifiable {
