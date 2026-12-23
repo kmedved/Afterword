@@ -31,6 +31,9 @@ public final class Audio16kReader {
         self.output = output
     }
 
+    /// The file's length in seconds.
+    public var duration: Double { Double(file.length) / file.processingFormat.sampleRate }
+
     /// How much of the file has been read, 0 to 1.
     public var progress: Double {
         file.length > 0 ? min(1, Double(file.framePosition) / Double(file.length)) : 1
@@ -66,7 +69,7 @@ public final class Audio16kReader {
     public static func load(_ url: URL) throws -> [Float] {
         let reader = try Audio16kReader(url)
         var samples: [Float] = []
-        samples.reserveCapacity(Int(Double(reader.file.length) * 16_000 / max(1, reader.file.processingFormat.sampleRate)) + 4_096)
+        samples.reserveCapacity(Int(reader.duration * Double(sampleRate)) + 4_096)
         while let chunk = try reader.next() { samples.append(contentsOf: chunk) }
         return samples
     }

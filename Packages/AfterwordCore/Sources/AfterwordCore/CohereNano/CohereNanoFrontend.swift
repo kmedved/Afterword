@@ -1,6 +1,5 @@
 #if os(iOS)
 import Accelerate
-import AVFoundation
 import Foundation
 
 /// Cohere Nano's audio side (adapted from anomalyco/hex's `CohereNanoFrontend`, MIT): reads a
@@ -37,95 +36,6 @@ enum CohereNanoFrontend {
         }
         return win
     }()
-
-    /// Reads any recording `AVAudioFile` can open as 16 kHz mono `Float` samples.
-    static func loadAudio16kMono(from url: URL) throws -> [Float] {
-        let file = try AVAudioFile(forReading: url)
-        let totalSourceFrames = file.length
-        guard totalSourceFrames > 0 else { return [] }
-
-        let sourceFormat = file.processingFormat
-        if sourceFormat.sampleRate == sampleRate,
-           sourceFormat.channelCount == 1,
-           sourceFormat.commonFormat == .pcmFormatFloat32,
-           !sourceFormat.isInterleaved {
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(totalSourceFrames)) else {
-                throw CohereNanoRunnerError.invalidAudio
-            }
-            try file.read(into: buffer)
-            let readCount = Int(buffer.frameLength)
-            guard readCount > 0, let channel = buffer.floatChannelData?[0] else { return [] }
-            return Array(UnsafeBufferPointer(start: channel, count: readCount))
-        }
-
-        guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
-            throw CohereNanoRunnerError.invalidAudio
-        }
-
-        let inputChunkFrames: AVAudioFrameCount = 16_384
-        let ratio = sampleRate / max(sourceFormat.sampleRate, 1)
-        let outputChunkFrames = max(AVAudioFrameCount(4096), AVAudioFrameCount(ceil(Double(inputChunkFrames) * ratio)) + 64)
-        guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: inputChunkFrames),
-              let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputChunkFrames) else {
-            throw CohereNanoRunnerError.invalidAudio
-        }
-
-        var samples: [Float] = []
-        let estimated = Int(ceil(Double(totalSourceFrames) * ratio))
-        if estimated > 0, estimated < 32_000_000 {
-            samples.reserveCapacity(estimated)
-        }
-
-        var reachedEOF = false
-        var readError: Error?
-        while true {
-            outputBuffer.frameLength = 0
-            var convertError: NSError?
-            let status = converter.convert(to: outputBuffer, error: &convertError) { _, outStatus in
-                if reachedEOF {
-                    outStatus.pointee = .endOfStream
-                    return nil
-                }
-                let remaining = totalSourceFrames - file.framePosition
-                if remaining <= 0 {
-                    reachedEOF = true
-                    outStatus.pointee = .endOfStream
-                    return nil
-                }
-                do {
-                    inputBuffer.frameLength = 0
-                    try file.read(into: inputBuffer, frameCount: AVAudioFrameCount(min(Int64(inputChunkFrames), remaining)))
-                    if inputBuffer.frameLength == 0 {
-                        reachedEOF = true
-                        outStatus.pointee = .endOfStream
-                        return nil
-                    }
-                    outStatus.pointee = .haveData
-                    return inputBuffer
-                } catch {
-                    readError = error
-                    reachedEOF = true
-                    outStatus.pointee = .endOfStream
-                    return nil
-                }
-            }
-            if let readError { throw readError }
-            if let convertError { throw convertError }
-
-            let produced = Int(outputBuffer.frameLength)
-            if produced > 0, let channel = outputBuffer.floatChannelData?[0] {
-                samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: produced))
-            }
-            if status == .endOfStream || (status == .inputRanDry && reachedEOF) {
-                break
-            }
-            if status == .error {
-                throw CohereNanoRunnerError.invalidAudio
-            }
-        }
-        return samples
-    }
 
     static func isSilent(_ samples: ArraySlice<Float>, rmsThreshold: Float = silenceRMSThreshold) -> Bool {
         guard samples.count >= hopLength else { return true }

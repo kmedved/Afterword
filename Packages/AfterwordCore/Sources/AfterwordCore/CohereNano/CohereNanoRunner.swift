@@ -98,7 +98,7 @@ public final class CohereNanoRunner: @unchecked Sendable {
 
     /// Transcribes any recording `AVAudioFile` reads, split at quiet points into 35 s windows.
     public func transcribe(audioURL: URL, languageTokenID: Int32 = englishTokenID, verbatim: Bool = false) throws -> String {
-        let samples = try CohereNanoFrontend.loadAudio16kMono(from: audioURL)
+        let samples = try Audio16kReader.load(audioURL)
         return try transcribe(samples: samples, languageTokenID: languageTokenID, verbatim: verbatim)
     }
 
