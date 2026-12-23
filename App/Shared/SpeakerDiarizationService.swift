@@ -4,29 +4,14 @@ import AfterwordCore
 import FluidAudio
 import Foundation
 
-/// Aggregates FluidAudio's multi-bundle offline diarizer download callbacks into a smooth monotonic fraction.
-private final class DiarizerProgressAggregator: @unchecked Sendable {
-    private let lock = NSLock()
-    private let totalComponents: Double
-    private var completedComponents = 0
-    private var lastComponentFraction = 0.0
-    private var highestOverall = 0.0
-
-    init(totalComponents: Int = 4) {
-        self.totalComponents = Double(max(1, totalComponents))
-    }
-
-    func update(componentFraction raw: Double) -> Double {
-        let clamped = min(max(raw.isFinite ? raw : 0, 0), 1)
-        lock.lock()
-        defer { lock.unlock() }
-        if clamped + 0.05 < lastComponentFraction && lastComponentFraction >= 0.85 {
-            completedComponents = min(Int(totalComponents) - 1, completedComponents + 1)
-        }
-        lastComponentFraction = clamped
-        let overall = (Double(completedComponents) + clamped) / totalComponents
-        highestOverall = max(highestOverall, min(overall, 0.99))
-        return highestOverall
+extension URL {
+    /// Whether FluidAudio's downloader left an unfinished file in this folder.
+    var containsPartialDownload: Bool {
+        let files = FileManager.default.enumerator(at: self, includingPropertiesForKeys: nil)
+        return files?.contains { file in
+            guard let name = (file as? URL)?.lastPathComponent else { return false }
+            return name.hasSuffix(".partial") || name.hasSuffix(".partial.etag")
+        } ?? false
     }
 }
 
@@ -52,7 +37,7 @@ actor SpeakerDiarizationService {
 
     static let approximateModelSizeLabel = "~60 MB"
 
-    let modelsRootURL: URL
+    private let modelsRootURL: URL
     private let log: AppLog
     private var loadedModels: OfflineDiarizerModels?
     private var isUpdatingModels = false
@@ -63,20 +48,10 @@ actor SpeakerDiarizationService {
     private var gateHeld = false
     private var gateWaiters: [CheckedContinuation<Void, Never>] = []
 
-    var isBusy: Bool { gateHeld || isUpdatingModels || activeDiarizeCount > 0 }
-
     init(modelsRootURL: URL, log: AppLog) {
         self.modelsRootURL = modelsRootURL
         self.log = log
-        Self.ensureBackupExcludedDirectory(modelsRootURL)
-    }
-
-    private static func ensureBackupExcludedDirectory(_ url: URL) {
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var mutableURL = url
-        try? mutableURL.setResourceValues(values)
+        try? modelsRootURL.createBackupExcludedDirectory()
     }
 
     private func repoDirectory() -> URL {
@@ -84,35 +59,15 @@ actor SpeakerDiarizationService {
     }
 
     func isModelInstalled() -> Bool {
-        let fm = FileManager.default
-        let repoDir = repoDirectory()
-        let requiredBundles = [
+        let required = [
             ModelNames.OfflineDiarizer.segmentationFile,
             ModelNames.OfflineDiarizer.fbankFile,
             ModelNames.OfflineDiarizer.embeddingFile,
             ModelNames.OfflineDiarizer.pldaRhoFile,
-        ]
-        for bundle in requiredBundles {
-            let coremlData = repoDir
-                .appendingPathComponent(bundle, isDirectory: true)
-                .appendingPathComponent("coremldata.bin")
-            guard fm.fileExists(atPath: coremlData.path) else {
-                return false
-            }
-        }
-        let pldaParams = repoDir.appendingPathComponent(ModelNames.OfflineDiarizer.pldaParameters)
-        guard fm.fileExists(atPath: pldaParams.path) else {
-            return false
-        }
-        // Reject partial downloads still containing `.partial` staging files.
-        if let enumerator = fm.enumerator(at: repoDir, includingPropertiesForKeys: nil) {
-            for case let fileURL as URL in enumerator {
-                if fileURL.pathExtension == "partial" || fileURL.lastPathComponent.hasSuffix(".partial.etag") {
-                    return false
-                }
-            }
-        }
-        return true
+        ].map { "\($0)/coremldata.bin" } + [ModelNames.OfflineDiarizer.pldaParameters]
+        let folder = repoDirectory()
+        return required.allSatisfy { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
+            && !folder.containsPartialDownload
     }
 
     private func acquireGate() async {
@@ -142,18 +97,8 @@ actor SpeakerDiarizationService {
         defer { releaseGate() }
         try Task.checkCancellation()
 
-        Self.ensureBackupExcludedDirectory(modelsRootURL)
-        let aggregator = DiarizerProgressAggregator(totalComponents: 4)
         log.info("Downloading offline speaker diarizer CoreML models into \(modelsRootURL.lastPathComponent)")
-        let models = try await OfflineDiarizerModels.load(
-            from: modelsRootURL,
-            configuration: Self.preferredModelConfiguration(),
-            progressHandler: { progress in
-                let overall = aggregator.update(componentFraction: progress.fractionCompleted)
-                progressHandler(overall)
-            }
-        )
-        loadedModels = models
+        let models = try await loadModels(progressHandler: progressHandler)
         progressHandler(1.0)
         log.info("Offline speaker diarizer models ready (compile \(String(format: "%.2f", models.compilationDuration))s)")
     }
@@ -198,15 +143,11 @@ actor SpeakerDiarizationService {
                 progressHandler: processingProgressHandler
             )
             rawSegments = result.segments
-        } catch is CancellationError {
-            throw CancellationError()
         } catch OfflineDiarizationError.noSpeechDetected {
             log.info("Speaker diarization detected no speech segments in \(audioURL.lastPathComponent)")
             return []
         } catch {
-            if Task.isCancelled {
-                throw CancellationError()
-            }
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
             throw DiarizerError.unavailable(error.localizedDescription)
         }
 
@@ -229,31 +170,26 @@ actor SpeakerDiarizationService {
     private func ensureLoadedModels(
         downloadProgressHandler: (@Sendable (Double) -> Void)?
     ) async throws -> OfflineDiarizerModels {
-        if let loadedModels {
-            return loadedModels
-        }
-        let alreadyInstalled = isModelInstalled()
-        if !alreadyInstalled {
-            Self.ensureBackupExcludedDirectory(modelsRootURL)
-        }
-        let loadProgressHandler: ProgressHandler?
-        if alreadyInstalled {
-            loadProgressHandler = nil
-        } else {
-            let aggregator = DiarizerProgressAggregator(totalComponents: 4)
-            loadProgressHandler = { progress in
-                let overall = aggregator.update(componentFraction: progress.fractionCompleted)
-                downloadProgressHandler?(overall)
-            }
+        if let loadedModels { return loadedModels }
+        guard !isModelInstalled() else { return try await loadModels(progressHandler: nil) }
+        let models = try await loadModels(progressHandler: downloadProgressHandler ?? { _ in })
+        downloadProgressHandler?(1.0)
+        return models
+    }
+
+    /// Loads the models, downloading what isn't on disk.
+    private func loadModels(progressHandler: (@Sendable (Double) -> Void)?) async throws -> OfflineDiarizerModels {
+        try? modelsRootURL.createBackupExcludedDirectory()
+        var reportProgress: ProgressHandler?
+        if let progressHandler {
+            let overall = ModelDownloadProgress(componentCount: 4)
+            reportProgress = { progressHandler(overall.update(componentFraction: $0.fractionCompleted)) }
         }
         let models = try await OfflineDiarizerModels.load(
             from: modelsRootURL,
             configuration: Self.preferredModelConfiguration(),
-            progressHandler: loadProgressHandler
+            progressHandler: reportProgress
         )
-        if !alreadyInstalled {
-            downloadProgressHandler?(1.0)
-        }
         loadedModels = models
         return models
     }

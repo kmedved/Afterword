@@ -160,8 +160,7 @@ enum MacEngineVerifier {
         print("[Dictation] Installed Parakeet models: \(installed.sorted().joined(separator: ", "))")
         let label: String
         if let variant = engine.cohereVariantID {
-            let backend = await transcriber.installedCohereBackends()[variant]?.displayName ?? "unknown"
-            label = "\(variant) [\(backend)] (live)"
+            label = "\(variant) [\(CohereModelCatalog.backendName)] (live)"
         } else if engine == .parakeet {
             let compute = ProcessInfo.processInfo.environment["AFTERWORD_DICTATION_COMPUTE"] ?? MacDictationTranscriber.defaultCompute.rawValue
             label = "parakeet \(parakeetVariant) [\(compute)]"
@@ -450,7 +449,7 @@ enum MacEngineVerifier {
             }, unload: { await store.unloadDictationModel() })
         }
         let store = try cohereStore()
-        let backend = try await store.loadInstalledForDictation(variant: variant)
+        try await store.loadInstalledForDictation(variant: variant)
         func window(_ samples: [Float]) async throws -> String {
             try await store.transcribeDictationWindow(samples: samples, locale: nil, variant: variant, includeTiming: false)
                 .text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -458,7 +457,7 @@ enum MacEngineVerifier {
         // Warm up once on real speech before timing clips. Silence would not warm anything: the silence
         // gate (`CohereLoopGuard.isSilent`) returns before the model runs.
         if let warmUp { _ = try? await window(warmUp) }
-        return G2Decoder(variant: variant, backend: backend.displayName, decode: { samples in
+        return G2Decoder(variant: variant, backend: CohereModelCatalog.backendName, decode: { samples in
             await store.wakeDictationGPU(variant: variant)
             let start = ContinuousClock.now
             var parts: [String] = []
@@ -807,8 +806,8 @@ extension MacEngineVerifier {
     private enum BenchEngine {
         /// 16 kHz samples in memory (`auto` and `dictation`), with the file for engines that only read files.
         case samples(([Float], URL) async throws -> (text: String, path: String, words: [TimedTextPiece]?))
-        /// The whole file (`recording`). `confirm` runs after the warm-up, once the engine has loaded.
-        case file(any TranscriptionEngine, confirm: () async throws -> Void = {})
+        /// The whole file (`recording`).
+        case file(any TranscriptionEngine)
     }
 
     private struct BenchTarget {
@@ -873,7 +872,6 @@ extension MacEngineVerifier {
         let loadStart = ContinuousClock.now
         let engine = try await target.load(&meta)
         let transcribe: (BenchClip, [Float]) async throws -> BenchOutput
-        let confirmLoaded: () async throws -> Void
         switch engine {
         case .samples(let run):
             transcribe = { clip, samples in
@@ -884,11 +882,9 @@ extension MacEngineVerifier {
                 fields["words"] = out.words?.map { ["w": $0.text, "s": $0.startMs, "e": $0.endMs] as [String: Any] }
                 return BenchOutput(text: out.text, path: out.path, seconds: elapsed, fields: fields)
             }
-            confirmLoaded = {}
-        case .file(let recognizer, let confirm):
+        case .file(let recognizer):
             let pipeline = try await benchPipeline(recognizer, scratch: scratch)
             transcribe = { clip, _ in try await pipeline(clip.url) }
-            confirmLoaded = confirm
         }
         let loadSeconds = seconds(since: loadStart)
         meta["load_s"] = loadSeconds
@@ -911,7 +907,6 @@ extension MacEngineVerifier {
             defer { try? FileManager.default.removeItem(at: warmURL) }
             meta["warmup_source"] = scratch == nil ? "first readable clip" : "synthetic"
             _ = try await transcribe(BenchClip(id: "warmup", wav: warmURL.path, out: nil), [])
-            try await confirmLoaded()
         } else if let first = samples.firstIndex(where: { (try? $0.get())?.isEmpty == false }) {
             _ = try await transcribe(clips[first], Array(samples[first].get().prefix(4 * 16_000)))
         }
@@ -1065,25 +1060,19 @@ extension MacEngineVerifier {
     ) throws -> BenchTarget {
         let store = try cohereStore()
         let root = try cohereModelsRoot()
-        let installed = store.installedBackend(for: variant)
-        let directory = installed == .coreML ? store.modelDirectory(for: variant) : store.metalModelDirectory(for: variant)
-        return BenchTarget(description: describe(installed != nil, installed?.displayName, directory)) { meta in
-            func requireMetal(_ backend: CohereRuntimeBackend?) throws {
-                guard backend == .metal4 else {
-                    throw VerificationError("Cohere '\(variant)' runs on \(backend?.displayName ?? "nothing"), not Metal 4.")
-                }
-            }
+        let installed = store.isInstalled(variant: variant)
+        return BenchTarget(description: describe(
+            installed, installed ? CohereModelCatalog.backendName : nil, store.metalModelDirectory(for: variant)
+        )) { meta in
             // On the recording path the library queue's batch runner loads on first use.
-            try requireMetal(path == .recording ? installed : await store.loadInstalledForDictation(variant: variant))
+            if path != .recording { try await store.loadInstalledForDictation(variant: variant) }
             meta["models_root"] = root.path
             let indexURL = store.metalModelDirectory(for: variant).appendingPathComponent("index.json")
             if let index = try? JSONDecoder().decode(CohereMetalIndex.self, from: Data(contentsOf: indexURL)) {
                 meta["metal_weight_layout"] = CohereMetalModelConverter.weightLayout(index).rawValue
             }
             guard path != .recording else {
-                return .file(CohereTranscriptionEngine(modelVariant: variant, modelStore: store)) {
-                    try requireMetal(await store.batchRunnerBackend(for: variant))
-                }
+                return .file(CohereTranscriptionEngine(modelVariant: variant, modelStore: store))
             }
             let timing = has("--bench-timing")
             return .samples { samples, url in

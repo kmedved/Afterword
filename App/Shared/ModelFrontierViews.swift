@@ -246,6 +246,19 @@ func modelFrontierBadge(_ choice: ModelChoice) -> String? {
 }
 
 extension AfterwordStore {
+    /// The model `engineID` runs now: the one picked in Settings or, on Automatic, the installed one standing in for it.
+    func modelInUse(_ engineID: String) -> ASRModelRef {
+        if let variant = transcription?.preferredModel(forEngineID: engineID) {
+            return ASRModelRef(engine: engineID, variant: variant)
+        }
+        switch engineID {
+        case CohereModelCatalog.engineID: return .cohere(settings.effectiveCohereModelVariant)
+        case ParakeetModelCatalog.engineID: return .parakeet(settings.effectiveParakeetModelVariant)
+        case WhisperModelCatalog.engineID: return .whisper(settings.effectiveWhisperModelVariant)
+        default: return .appleSpeech
+        }
+    }
+
     /// `(engine, model)` pairs that produced a transcript in this library, so their models stay listed.
     var modelsUsedByTranscripts: Set<ASRModelRef> {
         var refs = Set<ASRModelRef>()

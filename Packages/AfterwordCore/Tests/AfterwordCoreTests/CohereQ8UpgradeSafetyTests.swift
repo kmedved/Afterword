@@ -234,7 +234,7 @@ struct CohereQ8UpgradeSafetyTests {
         let dir = tmp.appendingPathComponent("model")
         try CohereMiniSnapshot.convert(into: dir, scratch: tmp, quantization: .fp16)
         #expect(throws: Converter.UpgradeError.self) {
-            try Converter.upgradeInstalledDirectory(dir, stagingDirectory: nil, lockMode: .wait) {
+            try Converter.upgradeInstalledDirectory(dir, lockMode: .wait) { _ in
                 try FileManager.default.removeItem(at: dir)
             }
         }
@@ -252,7 +252,7 @@ struct CohereQ8UpgradeSafetyTests {
         try CohereMiniSnapshot.convert(into: replacement, scratch: tmp, quantization: .fp16)
         let replacementFiles = try Self.snapshot(replacement)
         #expect(throws: Converter.UpgradeError.self) {
-            try Converter.upgradeInstalledDirectory(dir, stagingDirectory: nil, lockMode: .wait) {
+            try Converter.upgradeInstalledDirectory(dir, lockMode: .wait) { _ in
                 _ = try FileManager.default.replaceItemAt(dir, withItemAt: replacement)
             }
         }
@@ -261,7 +261,7 @@ struct CohereQ8UpgradeSafetyTests {
         #expect(try Self.leftoverStaging(in: tmp).isEmpty)
     }
 
-    @Test("An interrupted upgrade leaves the FP16 folder byte-identical; crash leftovers are sweepable")
+    @Test("An interrupted upgrade leaves the FP16 folder byte-identical and cleans up")
     func interruptedUpgradeLeavesOriginal() throws {
         struct Interrupted: Error {}
         let tmp = try Self.scratch("interrupted")
@@ -269,39 +269,25 @@ struct CohereQ8UpgradeSafetyTests {
         let dir = tmp.appendingPathComponent("model")
         try CohereMiniSnapshot.convert(into: dir, scratch: tmp, quantization: .fp16)
         let before = try Self.snapshot(dir)
-        let staging = tmp.appendingPathComponent(Converter.stagingName(folderName: "model"), isDirectory: true)
+        var stagingDir: URL?
         #expect(throws: Interrupted.self) {
-            try Converter.upgradeInstalledDirectory(dir, stagingDirectory: staging, lockMode: .wait) {
+            try Converter.upgradeInstalledDirectory(dir, lockMode: .wait) { staging in
+                stagingDir = staging
                 #expect(FileManager.default.fileExists(atPath: staging.appendingPathComponent("weights.bin").path))
                 throw Interrupted()
             }
         }
         #expect(try Self.snapshot(dir) == before)
+        let staging = try #require(stagingDir)
+        #expect(!FileManager.default.fileExists(atPath: staging.path))
         #expect(try Self.leftoverStaging(in: tmp).isEmpty)
-
-        // If the process dies instead, its `.staging-<folder>-p<pid>-<UUID>` is swept once that PID is gone.
-        let name = Converter.stagingName(folderName: "cohere-2.0", pid: 4_242)
-        #expect(Converter.owningPID(fromStagingName: name) == 4_242)
-        let now = Date()
-        #expect(Converter.isAbandonedStaging(name: name, modifiedAt: now, now: now, selfPID: 1, isActiveInThisProcess: false) { _ in false })
-        #expect(!Converter.isAbandonedStaging(name: name, modifiedAt: now, now: now, selfPID: 1, isActiveInThisProcess: false) { _ in true })
-        #expect(!Converter.isAbandonedStaging(name: name, modifiedAt: now, now: now, selfPID: 4_242, isActiveInThisProcess: true) { _ in true })
-        // 0a2d1c2's PID-less `.<folder>.q8upgrade-<UUID>` leftovers go once untouched for an hour.
-        let legacy = ".cohere-2.0.q8upgrade-\(UUID().uuidString)"
-        #expect(Converter.isAbandonedStaging(name: legacy, modifiedAt: now.addingTimeInterval(-3_700), now: now, isActiveInThisProcess: false) { _ in true })
-        #expect(!Converter.isAbandonedStaging(name: legacy, modifiedAt: now.addingTimeInterval(-60), now: now, isActiveInThisProcess: false) { _ in true })
-        // The upgrade lock file and model folders are never swept.
-        #expect(!Converter.isAbandonedStaging(name: ".cohere-2.0.q8q4.lock", modifiedAt: .distantPast, now: now, isActiveInThisProcess: false) { _ in false })
-        #expect(!Converter.isAbandonedStaging(name: "cohere-2.0", modifiedAt: .distantPast, now: now, isActiveInThisProcess: false) { _ in false })
     }
 
     @Test("vImage and scalar FP16 → FP32 agree on all 65,536 bit patterns")
     func vImageMatchesScalarFP16Conversion() {
-        let bits = (0...UInt16.max).map { $0.littleEndian }
-        let (fast, scalar) = bits.withUnsafeBytes { raw in
-            (Converter.float16ToFloat32(raw.baseAddress!, count: bits.count),
-             Converter.float16ToFloat32Scalar(raw.baseAddress!, count: bits.count))
-        }
+        let bits = Array(0...UInt16.max)
+        let fast = bits.withUnsafeBytes { Converter.float16ToFloat32($0.baseAddress!, count: bits.count) }
+        let scalar = bits.map(Converter.float16BitsToFloat)
         #expect(fast.count == 65_536 && scalar.count == 65_536)
         var mismatches = 0
         for i in 0..<bits.count {

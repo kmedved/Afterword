@@ -326,7 +326,7 @@ public actor LiveTranscriptionSession {
         let keptWords = decoded.words.filter { $0.endMs <= cutoffMs }
 
         if let lastKept = keptWords.last {
-            let rawKeptText = Self.joinPieces(keptWords.map(\.text))
+            let rawKeptText = Self.joinSegments(keptWords.map(\.text))
             let stitched = Self.applyContinuation(text: rawKeptText, words: keptWords, continuing: continuing)
             let cutSample = max(config.frameSize, min(pcm.count, (lastKept.endMs * config.sampleRate) / 1_000))
             let absoluteWords = Self.offsetWords(
@@ -455,48 +455,27 @@ public actor LiveTranscriptionSession {
         return result
     }
 
-    /// Joins committed segments cleanly, omitting spaces between adjacent CJK characters.
+    /// Joins committed segments or words with spaces, except where Chinese, Japanese or Korean needs none.
     public static func joinSegments(_ segments: [String]) -> String {
-        joinPieces(segments)
-    }
-
-    public static func joinPieces(_ pieces: [String]) -> String {
-        var result = ""
-        for raw in pieces {
+        segments.reduce(into: "") { result, raw in
             let piece = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !piece.isEmpty else { continue }
-            if result.isEmpty {
-                result = piece
-            } else if let prev = result.last, let next = piece.first,
-                      isCJK(prev) && isCJK(next) {
-                result += piece
-            } else {
-                result += " " + piece
+            guard let next = piece.first else { return }
+            if let last = result.last, !TranscriptSegmentBuilder.joinsWithoutSpace(last, next), !(isCJK(last) && isCJK(next)) {
+                result += " "
             }
+            result += piece
         }
-        return result
     }
 
     private static func isCJK(_ character: Character) -> Bool {
-        guard let scalar = character.unicodeScalars.first else { return false }
-        switch scalar.value {
-        case 0x3040...0x30FF, // Hiragana & Katakana
-             0x3400...0x4DBF, // CJK Ext A
-             0x4E00...0x9FFF, // CJK Unified Ideographs
-             0xF900...0xFAFF, // CJK Compatibility Ideographs
-             0xAC00...0xD7AF: // Hangul Syllables
-            return true
-        default:
-            return false
-        }
+        character.isHanOrKana || (0xAC00...0xD7AF).contains(character.unicodeScalars.first!.value) // Hangul
     }
 }
 
 /// Pure model-selection decision for Mac live recording transcription.
 ///
-/// Picks an already-installed fast local engine without downloading mid-recording:
-/// Metal 4 `Cohere 2.0 (2B)` (`20.0 s` cap), `Cohere 2.0 Nano` (`15.0 s` cap), or Parakeet
-/// (`20.0 s` cap). Slow 8-bit Core ML 2B fallback is intentionally skipped for `0.3 s` live partials.
+/// Picks an already-installed local engine without downloading mid-recording: `Cohere 2.0 (2B)` (`20.0 s` cap),
+/// `Cohere 2.0 Nano` (`15.0 s` cap), or Parakeet (`20.0 s` cap).
 public enum MacLiveRecordingModel: Equatable, Sendable {
     case cohere2B
     case cohereNano
@@ -532,45 +511,25 @@ public enum MacLiveRecordingModel: Equatable, Sendable {
         }
     }
 
-    /// Selects the best already-installed fast local model for Mac live recording, or `nil` when
-    /// none is installed for the requested locale.
+    /// Selects the best already-installed local model for Mac live recording, or `nil` when none is installed for
+    /// the requested locale.
     public static func select(
         preferredEngineID: String,
         preferredCohereVariant: String = CohereModelCatalog.recommendedMacDefault,
         parakeetVariant: String,
         locale: Locale?,
-        cohereBackends: [String: CohereRuntimeBackend],
+        cohereInstalled: Set<String>,
         parakeetInstalled: Bool
     ) -> MacLiveRecordingModel? {
-        let cohereLocaleOK = CohereModelCatalog.supportsLocale(locale)
-        let canUseCohere2B = cohereLocaleOK && cohereBackends[CohereModelCatalog.cohere2BID] == .metal4
-        let canUseCohereNano = cohereLocaleOK && cohereBackends[CohereModelCatalog.cohereNanoID] != nil
-        let canUseParakeet = parakeetInstalled && ParakeetModelCatalog.supportsLocale(locale, for: parakeetVariant)
-
-        let preferredCohere: MacLiveRecordingModel? = {
-            if preferredCohereVariant == CohereModelCatalog.cohereNanoID {
-                if canUseCohereNano { return .cohereNano }
-                if canUseCohere2B { return .cohere2B }
-                return nil
-            } else {
-                if canUseCohere2B { return .cohere2B }
-                if canUseCohereNano { return .cohereNano }
-                return nil
-            }
-        }()
-
-        switch preferredEngineID {
-        case CohereModelCatalog.engineID:
-            if let preferredCohere { return preferredCohere }
-            if canUseParakeet { return .parakeet(variant: parakeetVariant) }
-            return nil
-        case ParakeetModelCatalog.engineID:
-            if canUseParakeet { return .parakeet(variant: parakeetVariant) }
-            return preferredCohere
-        default:
-            if let preferredCohere { return preferredCohere }
-            if canUseParakeet { return .parakeet(variant: parakeetVariant) }
-            return nil
-        }
+        let cohereModels: [MacLiveRecordingModel] = preferredCohereVariant == CohereModelCatalog.cohereNanoID
+            ? [.cohereNano, .cohere2B]
+            : [.cohere2B, .cohereNano]
+        let cohere = CohereModelCatalog.supportsLocale(locale)
+            ? cohereModels.first { cohereInstalled.contains($0.modelVariant) }
+            : nil
+        let parakeet = parakeetInstalled && ParakeetModelCatalog.supportsLocale(locale, for: parakeetVariant)
+            ? MacLiveRecordingModel.parakeet(variant: parakeetVariant)
+            : nil
+        return preferredEngineID == ParakeetModelCatalog.engineID ? parakeet ?? cohere : cohere ?? parakeet
     }
 }

@@ -7,7 +7,7 @@ struct ModelBenchmarkTableTests {
     let table = ModelBenchmarks.bundled
 
     @Test func everyShippedModelHasAccuracyAndCopy() {
-        #expect(table.schema == ModelBenchmarks.currentSchema)
+        #expect(table.schema == 1)
         for ref in ASRModelRef.allShipped {
             #expect(table.accuracy.wer[ref.key] != nil, "no accuracy for \(ref)")
             #expect(!ModelGuide.useWhen(ref).isEmpty, "no Use when copy for \(ref)")
@@ -44,10 +44,8 @@ struct ModelBenchmarkTableTests {
         #expect(decoded == table)
     }
 
-    @Test func refKeysRoundTrip() {
-        for ref in ASRModelRef.allShipped {
-            #expect(ASRModelRef(key: ref.key) == ref)
-        }
+    @Test func downloadSizesParse() {
+        #expect(ASRModelRef.allShipped.allSatisfy { $0 == .appleSpeech || $0.downloadMB > 0 })
         #expect(ASRModelRef.megabytes(fromSizeLabel: "~2.1 GB") == 2.1 * 1024)
         #expect(ASRModelRef.megabytes(fromSizeLabel: "~460 MB") == 460)
     }
@@ -76,7 +74,7 @@ struct ParetoEvaluatorTests {
     }
 
     @Test func strictRecordingsFrontierOnTheAirIncludesParakeetV2() {
-        let verdicts = ParetoEvaluator.evaluate(points(.recordings, mac, ASRModelRef.allShipped), policy: .strict)
+        let verdicts = ParetoEvaluator.evaluate(points(.recordings, mac, ASRModelRef.allShipped), policy: .init(instantThreshold: 0, speedTolerance: 0, werTolerance: 0))
         let frontier = Set(verdicts.filter { $0.value.isFrontier }.keys)
         #expect(frontier == [.cohere(CohereModelCatalog.cohere2BID), .cohere(CohereModelCatalog.cohereNanoID), .parakeet("parakeet-tdt-v2")])
     }
@@ -150,7 +148,7 @@ struct ParetoEvaluatorTests {
 
         let all = list(.recordings, mac, showAll: true)
         #expect(all.visible.count == ASRModelRef.allShipped.count)
-        #expect(hidden.hiddenCount == ASRModelRef.allShipped.count - hidden.visible.count)
+        #expect(hidden.all.count == all.visible.count)
         // Recommended rows come first, then Apple Speech.
         #expect(hidden.visible.first?.verdict.isFrontier == true)
     }

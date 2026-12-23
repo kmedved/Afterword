@@ -1,30 +1,15 @@
 #if !os(watchOS)
 import AfterwordCore
 import Foundation
+import os
 @preconcurrency import WhisperKit
 
-/// Thread-safe cancellation flag shared across detached WhisperKit decoding callbacks.
-private final class CancellationFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cancelled = false
-
-    func cancel() {
-        lock.lock()
-        cancelled = true
-        lock.unlock()
-    }
-
-    var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return cancelled
-    }
-}
+typealias WhisperKitTranscriptionEngine = LocalModelEngine<WhisperKitModelStore>
 
 /// Manages locally stored CoreML WhisperKit models and caches the loaded `WhisperKit` pipeline
 /// across macOS and iOS so transcription runs completely in-process with zero external app dependencies.
-actor WhisperKitModelStore {
-    let modelsRootURL: URL
+actor WhisperKitModelStore: LocalModelStore {
+    private let modelsRootURL: URL
     private let log: AppLog
     private var loadedVariant: String?
     private var loadedPipeline: WhisperKit?
@@ -33,91 +18,48 @@ actor WhisperKitModelStore {
     private var loadingVariant: String?
     /// Number of in-flight `transcribe` calls. Guards `removeModel`/`unloadCachedPipeline` against actor
     /// reentrancy releasing or deleting the pipeline while a suspended transcription still uses it.
-    private var activeTranscriptionCount: Int = 0
-
-    var isTranscribing: Bool { activeTranscriptionCount > 0 }
+    private var activeTranscriptionCount = 0
 
     init(modelsRootURL: URL, log: AppLog) {
         self.modelsRootURL = modelsRootURL
         self.log = log
-        try? FileManager.default.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var excludedURL = modelsRootURL
-        try? excludedURL.setResourceValues(values)
+        try? modelsRootURL.createBackupExcludedDirectory()
     }
 
-    /// iPhone decodes VAD chunks serially so only one decoder KV cache is resident at a time
-    /// (bounds peak memory under jetsam limits); Mac keeps WhisperKit's default parallelism.
-    private static var concurrentWorkerCount: Int? {
-        #if os(iOS)
-        return 1
-        #else
-        return nil
-        #endif
-    }
+    static var catalog: any SpeechModelCatalog.Type { WhisperModelCatalog.self }
+    static let supportsWordSpeakers = false
+    static func engineName(for variant: String) -> String { "Whisper (Built-in)" }
 
-    /// Maps an Afterword preset variant ID to WhisperKit's `ModelVariant` for tokenizer resolution.
-    static func whisperModelVariant(for variant: String) -> ModelVariant {
-        let lower = variant.lowercased()
-        if lower.contains("large-v3") { return .largev3 }
-        if lower.contains("large-v2") { return .largev2 }
-        if lower.contains("large") { return .large }
-        if lower.contains("medium.en") { return .mediumEn }
-        if lower.contains("medium") { return .medium }
-        if lower.contains("small.en") { return .smallEn }
-        if lower.contains("small") { return .small }
-        if lower.contains("base.en") { return .baseEn }
-        if lower.contains("base") { return .base }
-        if lower.contains("tiny.en") { return .tinyEn }
-        if lower.contains("tiny") { return .tiny }
-        return .largev3
-    }
+    // MARK: Installed models
 
-    private static func tokenizerRepoRelativePath(for variant: String) -> String {
-        switch whisperModelVariant(for: variant) {
-        case .tiny: return "models/openai/whisper-tiny"
-        case .tinyEn: return "models/openai/whisper-tiny.en"
-        case .base: return "models/openai/whisper-base"
-        case .baseEn: return "models/openai/whisper-base.en"
-        case .small: return "models/openai/whisper-small"
-        case .smallEn: return "models/openai/whisper-small.en"
-        case .medium: return "models/openai/whisper-medium"
-        case .mediumEn: return "models/openai/whisper-medium.en"
-        case .large: return "models/openai/whisper-large"
-        case .largev2: return "models/openai/whisper-large-v2"
-        case .largev3: return "models/openai/whisper-large-v3"
-        }
+    /// WhisperKit's name for an Afterword variant, which picks its tokenizer: the longest one it contains
+    /// ("base.en" before "base").
+    private static func whisperModelVariant(for variant: String) -> ModelVariant {
+        ModelVariant.allCases
+            .sorted { $0.description.count > $1.description.count }
+            .first { variant.lowercased().contains($0.description) } ?? .largev3
     }
 
     private func hasLocalTokenizer(for variant: String, modelFolder: URL) -> Bool {
-        let fm = FileManager.default
-        let inModelFolder = modelFolder.appendingPathComponent("tokenizer.json")
-        if fm.fileExists(atPath: inModelFolder.path) { return true }
-        let inHubCache = modelsRootURL
-            .appendingPathComponent(Self.tokenizerRepoRelativePath(for: variant), isDirectory: true)
-            .appendingPathComponent("tokenizer.json")
-        if fm.fileExists(atPath: inHubCache.path) { return true }
-        let atRoot = modelsRootURL.appendingPathComponent("tokenizer.json")
-        return fm.fileExists(atPath: atRoot.path)
+        let hubCache = modelsRootURL.appendingPathComponent(
+            "models/openai/whisper-\(Self.whisperModelVariant(for: variant))", isDirectory: true
+        )
+        return [modelFolder, hubCache, modelsRootURL].contains {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("tokenizer.json").path)
+        }
     }
 
     /// Scans `modelsRootURL` for fully installed (CoreML weights + local tokenizer) WhisperKit models.
     func installedVariants() -> Set<String> {
-        var found: Set<String> = []
-        for preset in WhisperModelCatalog.presets {
-            if let folder = modelFolderURL(for: preset.id),
-               hasLocalTokenizer(for: preset.id, modelFolder: folder) {
-                found.insert(preset.id)
-            }
-        }
-        return found
+        Set(WhisperModelCatalog.presets.map(\.id).filter { variant in
+            modelFolderURL(for: variant).map { hasLocalTokenizer(for: variant, modelFolder: $0) } ?? false
+        })
     }
 
     /// Files a single-model ("root layout") Core ML Whisper repo needs: the three compiled models, config and
     /// tokenizer JSON, BPE merges, and the license. Anything else a revision carries is not downloaded.
     /// (`fnmatch` without `FNM_PATHNAME`, so `*` also matches inside the `.mlmodelc` folders.)
-    static let rootLayoutDownloadGlobs = [
+    private static let rootLayoutDownloadGlobs = [
         "AudioEncoder.mlmodelc/*", "MelSpectrogram.mlmodelc/*", "TextDecoder.mlmodelc/*",
         "*.json", "merges.txt", "LICENSE*",
     ]
@@ -131,66 +73,40 @@ actor WhisperKitModelStore {
     ]
 
     private static func installedRevision(of folder: URL, variant: String) -> String? {
-        if let data = try? Data(contentsOf: folder.appendingPathComponent(revisionMarkerName)),
-           let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !text.isEmpty {
-            return text
-        }
-        return revisionsBeforeMarker[variant]
+        let marker = try? String(contentsOf: folder.appendingPathComponent(revisionMarkerName), encoding: .utf8)
+        let revision = marker?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return revision.isEmpty ? revisionsBeforeMarker[variant] : revision
     }
 
-    private func isCompleteModelFolder(_ url: URL) -> Bool {
-        let fm = FileManager.default
-        let contents = Set((try? fm.contentsOfDirectory(atPath: url.path)) ?? [])
-        let requiredArtifacts = ["AudioEncoder.mlmodelc", "MelSpectrogram.mlmodelc", "TextDecoder.mlmodelc", "config.json"]
-        // An interrupted download can leave an `.mlmodelc` folder without its compiled weights.
-        return requiredArtifacts.allSatisfy { artifact in
-            guard contents.contains(artifact) else { return false }
-            guard artifact.hasSuffix(".mlmodelc") else { return true }
-            return fm.fileExists(atPath: url.appendingPathComponent(artifact).appendingPathComponent("coremldata.bin").path)
-        }
+    /// An interrupted download can leave an `.mlmodelc` folder without its compiled model or its weights.
+    private static func isComplete(_ folder: URL) -> Bool {
+        [
+            "config.json", "MelSpectrogram.mlmodelc/coremldata.bin",
+            "AudioEncoder.mlmodelc/coremldata.bin", "AudioEncoder.mlmodelc/weights/weight.bin",
+            "TextDecoder.mlmodelc/coremldata.bin", "TextDecoder.mlmodelc/weights/weight.bin",
+        ].allSatisfy { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
     }
 
     /// The complete local folder for `variant`. With `requireCurrentRevision` (the default), a pinned preset's
-    /// folder counts only if it was downloaded at the current pin; `removeModel` passes `false` so an outdated
-    /// download can still be deleted.
+    /// folder counts only if it was downloaded at the current pin (the next download then fetches the new revision
+    /// over it); `removeModel` passes `false` so an outdated download can still be deleted.
     func modelFolderURL(for variant: String, requireCurrentRevision: Bool = true) -> URL? {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: modelsRootURL.path) else { return nil }
-
-        if let preset = WhisperModelCatalog.preset(for: variant), preset.isRootLayout {
-            let hubRepo = HubApiWrapper(downloadBase: modelsRootURL)
-                .localRepoLocation(HubApiWrapper.Repo(id: preset.repository, type: .models))
-            let directVariant = modelsRootURL.appendingPathComponent(variant, isDirectory: true)
-            for candidate in [hubRepo, directVariant] where isCompleteModelFolder(candidate) {
-                // A pinned preset whose pin moved since this folder was downloaded counts as not installed, so
-                // the next download fetches the new revision's files over it.
-                if requireCurrentRevision, let pinned = preset.revision,
-                   Self.installedRevision(of: candidate, variant: variant) != pinned {
-                    continue
-                }
-                return candidate
-            }
-            return nil
+        let preset = WhisperModelCatalog.preset(for: variant)
+        let repo = HubApiWrapper(downloadBase: modelsRootURL).localRepoLocation(
+            HubApiWrapper.Repo(id: preset?.repository ?? WhisperModelCatalog.modelRepository, type: .models)
+        )
+        let downloaded = preset?.isRootLayout == true
+            ? repo
+            : repo.appendingPathComponent("openai_whisper-\(variant)", isDirectory: true)
+        // A folder someone put there by hand works too.
+        return [downloaded, modelsRootURL.appendingPathComponent(variant, isDirectory: true)].first { folder in
+            guard Self.isComplete(folder) else { return false }
+            guard requireCurrentRevision, let pinned = preset?.revision else { return true }
+            return Self.installedRevision(of: folder, variant: variant) == pinned
         }
-
-        guard let enumerator = fm.enumerator(
-            at: modelsRootURL,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return nil
-        }
-
-        let targetSuffix = "openai_whisper-\(variant)"
-        while let url = enumerator.nextObject() as? URL {
-            let name = url.lastPathComponent
-            if (name == targetSuffix || name == variant), isCompleteModelFolder(url) {
-                return url
-            }
-        }
-        return nil
     }
+
+    // MARK: Download & remove
 
     /// Downloads a WhisperKit CoreML model AND warms its Hugging Face tokenizer locally into `modelsRootURL`
     /// so the model is guaranteed 100% offline-ready before being reported as installed.
@@ -205,49 +121,36 @@ actor WhisperKitModelStore {
         }
         busyVariants.insert(variant)
         defer { busyVariants.remove(variant) }
-
-        try FileManager.default.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var excludedURL = modelsRootURL
-        try? excludedURL.setResourceValues(values)
+        try modelsRootURL.createBackupExcludedDirectory()
 
         log.info("Downloading WhisperKit model '\(variant)' into \(modelsRootURL.lastPathComponent)")
+        // Reserve 95%-100% for the tokenizer so UI never shows 100% prematurely.
+        let modelProgress: @Sendable (Progress) -> Void = { progressHandler(min(max($0.fractionCompleted, 0), 1) * 0.95) }
         let folder: URL
         if let existing = modelFolderURL(for: variant) {
             folder = existing
             progressHandler(0.95)
         } else if let preset = WhisperModelCatalog.preset(for: variant), preset.isRootLayout {
-            let hubApi = HubApiWrapper(downloadBase: modelsRootURL, useBackgroundSession: false)
-            let repo = HubApiWrapper.Repo(id: preset.repository, type: .models)
-            let downloaded = try await hubApi.snapshot(
-                from: repo,
+            folder = try await HubApiWrapper(downloadBase: modelsRootURL, useBackgroundSession: false).snapshot(
+                from: HubApiWrapper.Repo(id: preset.repository, type: .models),
                 revision: preset.revision ?? "main",
-                matching: Self.rootLayoutDownloadGlobs
-            ) { progress in
-                let scaled = min(max(progress.fractionCompleted, 0), 1) * 0.95
-                progressHandler(scaled)
+                matching: Self.rootLayoutDownloadGlobs,
+                progressHandler: modelProgress
+            )
+            if let pinned = preset.revision, Self.isComplete(folder) {
+                try Data(pinned.utf8).write(to: folder.appendingPathComponent(Self.revisionMarkerName), options: .atomic)
             }
-            guard isCompleteModelFolder(downloaded) else {
-                throw TranscriptionError.failed(reason: "Downloaded Whisper model '\(variant)' is missing required CoreML artifacts.")
-            }
-            if let pinned = preset.revision {
-                try Data(pinned.utf8).write(to: downloaded.appendingPathComponent(Self.revisionMarkerName), options: .atomic)
-            }
-            folder = downloaded
         } else {
-            let repo = WhisperModelCatalog.preset(for: variant)?.repository ?? WhisperModelCatalog.modelRepository
             folder = try await WhisperKit.download(
                 variant: variant,
                 downloadBase: modelsRootURL,
                 useBackgroundSession: false,
-                from: repo,
-                progressCallback: { progress in
-                    // Reserve 95%-100% for local tokenizer warm-download so UI never shows 100% prematurely.
-                    let scaled = min(max(progress.fractionCompleted, 0), 1) * 0.95
-                    progressHandler(scaled)
-                }
+                from: WhisperModelCatalog.preset(for: variant)?.repository ?? WhisperModelCatalog.modelRepository,
+                progressCallback: modelProgress
             )
+        }
+        guard Self.isComplete(folder) else {
+            throw TranscriptionError.failed(reason: "Downloaded Whisper model '\(variant)' is missing required CoreML artifacts.")
         }
 
         // Warm & validate the tokenizer locally so first offline transcription never needs network access.
@@ -275,10 +178,7 @@ actor WhisperKitModelStore {
               !(activeTranscriptionCount > 0 && loadedVariant == variant) else {
             throw TranscriptionError.failed(reason: "Whisper model '\(variant)' is currently in use.")
         }
-        if loadedVariant == variant {
-            loadedPipeline = nil
-            loadedVariant = nil
-        }
+        if loadedVariant == variant { unloadPipeline() }
         guard let folder = modelFolderURL(for: variant, requireCurrentRevision: false) else { return }
         try FileManager.default.removeItem(at: folder)
         log.info("Removed downloaded WhisperKit model '\(variant)'")
@@ -286,41 +186,38 @@ actor WhisperKitModelStore {
 
     func unloadCachedPipeline() {
         guard activeTranscriptionCount == 0 else { return }
+        unloadPipeline()
+    }
+
+    private func unloadPipeline() {
         loadedPipeline = nil
         loadedVariant = nil
     }
 
+    // MARK: Transcription
+
     /// Loads (and caches) a `WhisperKit` pipeline for `variant`, downloading it first if not yet on disk,
     /// and runs transcription strictly inside the actor so the non-`Sendable` pipeline never crosses isolation boundaries.
+    /// `diarizedTurns` is unused: Whisper's times are per phrase, so speakers go on the finished segments.
     func transcribe(
         recordingId: UUID,
         audioURL: URL,
         locale: Locale?,
         variant: String,
-        progressHandler: (@Sendable (Double) -> Void)? = nil
+        diarizedTurns: [DiarizedTurn]?,
+        downloadProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> Transcript {
         guard WhisperModelCatalog.supportsLocale(locale, for: variant) else {
             throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
         }
         activeTranscriptionCount += 1
-        defer { activeTranscriptionCount = max(0, activeTranscriptionCount - 1) }
+        defer { activeTranscriptionCount -= 1 }
 
         let pipe: WhisperKit
         do {
-            pipe = try await loadPipeline(for: variant, progressHandler: progressHandler)
-        } catch is CancellationError {
-            throw TranscriptionError.cancelled
-        } catch let txError as TranscriptionError {
-            throw txError
+            pipe = try await loadPipeline(for: variant, downloadProgress: downloadProgress)
         } catch {
-            if Task.isCancelled {
-                throw TranscriptionError.cancelled
-            }
-            throw TranscriptionError.failed(reason: "Could not load Whisper model '\(variant)': \(error.localizedDescription)")
-        }
-
-        if Task.isCancelled {
-            throw TranscriptionError.cancelled
+            throw TranscriptionError.wrapping(error, "Could not load Whisper model '\(variant)'")
         }
 
         let languageCode = WhisperModelCatalog.whisperLanguageCode(for: locale)
@@ -337,168 +234,92 @@ actor WhisperKitModelStore {
             chunkingStrategy: .vad
         )
 
-        // Stream audio in bounded-memory chunks so multi-hour recordings work smoothly on both Mac and iPhone.
-        let audioOptions = AudioInputOptions(audioLoadingMode: .incremental)
-
         // WhisperKit invokes its decoding callback inside a detached task, so bridge Swift Task cancellation
-        // explicitly through a shared thread-safe flag.
-        let cancelFlag = CancellationFlag()
+        // explicitly through a shared flag.
+        let isCancelled = OSAllocatedUnfairLock(initialState: false)
         let results: [TranscriptionResult]
         do {
             results = try await withTaskCancellationHandler {
                 try await pipe.transcribe(
                     audioPath: audioURL.path,
-                    audioInputOptions: audioOptions,
+                    // Bounded-memory chunks, so multi-hour recordings work on both Mac and iPhone. Each is one
+                    // model window, and one that fails throws (`.fullFile` would leave it out of the results).
+                    audioInputOptions: AudioInputOptions(audioLoadingMode: .incremental),
                     decodeOptions: decodeOptions,
-                    callback: { _ in
-                        return !cancelFlag.isCancelled
-                    }
+                    callback: { _ in !isCancelled.withLock { $0 } }
                 )
             } onCancel: {
-                cancelFlag.cancel()
+                isCancelled.withLock { $0 = true }
             }
-        } catch is CancellationError {
-            throw TranscriptionError.cancelled
+            try Task.checkCancellation()
         } catch {
-            if cancelFlag.isCancelled || Task.isCancelled {
-                throw TranscriptionError.cancelled
-            }
-            throw TranscriptionError.failed(reason: error.localizedDescription)
+            throw TranscriptionError.wrapping(error)
         }
 
-        if cancelFlag.isCancelled || Task.isCancelled {
-            throw TranscriptionError.cancelled
+        let pieces = results.flatMap(\.segments).compactMap { segment -> TimedTextPiece? in
+            func ms(_ seconds: Float) -> Int { seconds.isFinite ? Int((Double(seconds) * 1_000).rounded()) : 0 }
+            let text = WhisperModelCatalog.cleanSegmentText(segment.text)
+            return text.isEmpty ? nil : TimedTextPiece(startMs: ms(segment.start), endMs: ms(segment.end), text: text)
         }
-
-        var pieces: [TimedTextPiece] = []
-        for result in results {
-            for segment in result.segments {
-                let cleaned = WhisperModelCatalog.cleanSegmentText(segment.text)
-                guard !cleaned.isEmpty else { continue }
-                let rawStart = Double(segment.start)
-                let rawEnd = Double(segment.end)
-                let startMs = rawStart.isFinite ? max(0, Int((rawStart * 1_000.0).rounded())) : 0
-                let endMs = rawEnd.isFinite ? max(startMs, Int((rawEnd * 1_000.0).rounded())) : startMs
-                pieces.append(TimedTextPiece(startMs: startMs, endMs: endMs, text: cleaned))
-            }
-        }
-
-        let segments = TranscriptSegmentBuilder.buildSegments(from: pieces)
-        let requestedLocaleID = locale?.identifier.isEmpty == false ? locale?.identifier : nil
-        let detectedLanguage = results.first?.language.isEmpty == false ? results.first?.language : nil
-        let detectedLocale = requestedLocaleID
-            ?? detectedLanguage
-            ?? (WhisperModelCatalog.preset(for: variant)?.isMultilingual == false ? "en_US" : "auto")
-
+        let isEnglishOnly = WhisperModelCatalog.preset(for: variant)?.isMultilingual == false
         return Transcript(
             recordingId: recordingId,
             engine: WhisperModelCatalog.engineID,
             model: variant,
-            localeIdentifier: detectedLocale,
+            localeIdentifier: [locale?.identifier, results.first?.language].compactMap { $0 }.first { !$0.isEmpty }
+                ?? (isEnglishOnly ? "en_US" : "auto"),
             completedAt: Date(),
-            segments: segments
+            segments: TranscriptSegmentBuilder.buildSegments(from: pieces)
         )
+    }
+
+    /// iPhone decodes VAD chunks serially so only one decoder KV cache is resident at a time
+    /// (bounds peak memory under jetsam limits); Mac keeps WhisperKit's default parallelism.
+    private static var concurrentWorkerCount: Int? {
+        #if os(iOS)
+        return 1
+        #else
+        return nil
+        #endif
     }
 
     private func loadPipeline(
         for variant: String,
-        progressHandler: (@Sendable (Double) -> Void)? = nil
+        downloadProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> WhisperKit {
         if let loadedPipeline, loadedVariant == variant {
             return loadedPipeline
         }
-
-        let folderURL: URL
-        if let existing = modelFolderURL(for: variant),
-           hasLocalTokenizer(for: variant, modelFolder: existing) {
-            folderURL = existing
+        let folder: URL
+        if let existing = modelFolderURL(for: variant), hasLocalTokenizer(for: variant, modelFolder: existing) {
+            folder = existing
         } else {
-            folderURL = try await downloadModel(variant: variant) { fraction in
-                progressHandler?(fraction)
-            }
+            folder = try await downloadModel(variant: variant, progressHandler: downloadProgress)
         }
-
         try Task.checkCancellation()
 
         // Release previous variant before loading a new one to keep peak memory bounded on iPhone & Mac.
-        loadedPipeline = nil
-        loadedVariant = nil
+        unloadPipeline()
         loadingVariant = variant
         defer { loadingVariant = nil }
 
         log.info("Loading WhisperKit CoreML model '\(variant)'")
-        let tokenizerFolderURL: URL = FileManager.default.fileExists(
-            atPath: folderURL.appendingPathComponent("tokenizer.json").path
-        ) ? folderURL : modelsRootURL
-        let config = WhisperKitConfig(
+        let hasOwnTokenizer = FileManager.default.fileExists(atPath: folder.appendingPathComponent("tokenizer.json").path)
+        let pipe = try await WhisperKit(WhisperKitConfig(
             downloadBase: modelsRootURL,
-            modelFolder: folderURL.path,
-            tokenizerFolder: tokenizerFolderURL,
+            modelFolder: folder.path,
+            tokenizerFolder: hasOwnTokenizer ? folder : modelsRootURL,
             verbose: false,
             logLevel: .error,
             prewarm: true,
             load: true,
             download: false
-        )
-        let pipe = try await WhisperKit(config)
+        ))
         try Task.checkCancellation()
 
         loadedPipeline = pipe
         loadedVariant = variant
         return pipe
-    }
-}
-
-/// Built-in on-device Whisper engine backed by Apple Silicon CoreML (`WhisperKit`).
-/// Runs completely in-process on both macOS and iOS — zero external app dependency.
-struct WhisperKitTranscriptionEngine: TranscriptionEngine, Sendable {
-    let modelVariant: String
-    private let modelStore: WhisperKitModelStore
-    private let downloadProgressHandler: (@Sendable (String, Double) -> Void)?
-
-    init(
-        modelVariant: String,
-        modelStore: WhisperKitModelStore,
-        downloadProgressHandler: (@Sendable (String, Double) -> Void)? = nil
-    ) {
-        self.modelVariant = modelVariant
-        self.modelStore = modelStore
-        self.downloadProgressHandler = downloadProgressHandler
-    }
-
-    var descriptor: TranscriptionEngineDescriptor {
-        TranscriptionEngineDescriptor(
-            id: WhisperModelCatalog.engineID,
-            displayName: "Whisper (Built-in)",
-            kind: .inProcessModel,
-            supportsOffline: true,
-            supportsAutomaticLanguageDetection: true
-        )
-    }
-
-    func isAvailable() async -> Bool {
-        true
-    }
-
-    func transcribe(
-        recordingId: UUID,
-        audioURL: URL,
-        locale: Locale?
-    ) async throws -> Transcript {
-        guard FileManager.default.fileExists(atPath: audioURL.path) else {
-            throw TranscriptionError.unreadableAudio(reason: "Audio file does not exist at \(audioURL.path).")
-        }
-
-        let variant = modelVariant
-        let progressCallback = downloadProgressHandler
-        return try await modelStore.transcribe(
-            recordingId: recordingId,
-            audioURL: audioURL,
-            locale: locale,
-            variant: variant
-        ) { fraction in
-            progressCallback?(variant, fraction)
-        }
     }
 }
 #endif

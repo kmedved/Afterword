@@ -8,8 +8,6 @@ struct CohereAndCLITests {
     func catalogPresetsAndLanguages() {
         #expect(CohereModelCatalog.engineID == "cohere")
         #expect(CohereModelCatalog.presets.count == 2)
-        #expect(CohereModelCatalog.preset(for: CohereModelCatalog.cohere2BID)?.isNano == false)
-        #expect(CohereModelCatalog.preset(for: CohereModelCatalog.cohereNanoID)?.isNano == true)
         #expect(CohereModelCatalog.supportedLanguageCodes.count == 14)
 
         #expect(CohereModelCatalog.supportsLocale(nil))
@@ -21,34 +19,6 @@ struct CohereAndCLITests {
         #expect(CohereModelCatalog.languageKey(for: nil) == "auto")
         #expect(CohereModelCatalog.languageKey(for: Locale(identifier: "fr_CA")) == "fr")
         #expect(CohereModelCatalog.languageKey(for: Locale(identifier: "sv_SE")) == "auto")
-    }
-
-    @Test("SHA256SUMS parser validates digests and rejects path traversal")
-    func sha256SumsParser() throws {
-        let validDigestA = String(repeating: "a", count: 64)
-        let validDigestB = String(repeating: "0123456789abcdef", count: 4)
-        let manifest = """
-        # comment line
-        \(validDigestA)  cohere_v2.json
-        \(validDigestB)  CohereEncoder1.mlmodelc/weights/weight.bin
-        """
-        let entries = try CohereModelCatalog.parseSHA256Sums(manifest)
-        #expect(entries.count == 2)
-        #expect(entries[0] == .init(sha256: validDigestA, relativePath: "cohere_v2.json"))
-        #expect(entries[1] == .init(sha256: validDigestB, relativePath: "CohereEncoder1.mlmodelc/weights/weight.bin"))
-
-        #expect(throws: CohereModelCatalog.ChecksumManifestError.self) {
-            _ = try CohereModelCatalog.parseSHA256Sums("\(validDigestA)  ../escape.bin")
-        }
-        #expect(throws: CohereModelCatalog.ChecksumManifestError.self) {
-            _ = try CohereModelCatalog.parseSHA256Sums("\(validDigestA)  /etc/passwd")
-        }
-        #expect(throws: CohereModelCatalog.ChecksumManifestError.self) {
-            _ = try CohereModelCatalog.parseSHA256Sums("not-a-sha256  cohere_v2.json")
-        }
-        #expect(throws: CohereModelCatalog.ChecksumManifestError.self) {
-            _ = try CohereModelCatalog.parseSHA256Sums("   \n# only comment\n")
-        }
     }
 
     @Test("TranscriptModelQuality ranks Cohere 2B above Cohere 2.0 Nano")
@@ -159,10 +129,8 @@ struct CohereAndCLITests {
     func metalCatalogAndDictationChoice() throws {
         let twoB = try #require(CohereModelCatalog.preset(for: CohereModelCatalog.cohere2BID))
         let nano = try #require(CohereModelCatalog.preset(for: CohereModelCatalog.cohereNanoID))
-        #expect(twoB.hfRepoID == "CohereLabs/cohere-transcribe-2.0")
-        #expect(nano.hfRepoID == "CohereLabs/cohere-transcribe-2.0-nano")
-        #expect(CohereRuntimeBackend.metal4.displayName == "Metal 4 GPU")
-        #expect(CohereRuntimeBackend.coreML.displayName == "Core ML")
+        #expect(twoB.repository == "CohereLabs/cohere-transcribe-2.0")
+        #expect(nano.repository == "CohereLabs/cohere-transcribe-2.0-nano")
 
         #expect(MacDictationEngineChoice.cohere2B.engineID == CohereModelCatalog.engineID)
         #expect(MacDictationEngineChoice.cohere2B.cohereVariantID == CohereModelCatalog.cohere2BID)
@@ -425,7 +393,7 @@ struct CohereAndCLITests {
             modelID: "CohereLabs/cohere-transcribe-test",
             quantization: .fp16
         )
-        #expect(!CohereMetalModelConverter.isQuantizedQ8Q4(fp16Index))
+        #expect(CohereMetalModelConverter.weightLayout(fp16Index) == .fp16)
         #expect(fp16Index.tensors["enc.0.ff1.gu.w"]?.dtype == "f16")
         #expect(fp16Index.tensors["dec.head.w"] == nil)
 
@@ -438,7 +406,7 @@ struct CohereAndCLITests {
             CohereMetalIndex.self,
             from: Data(contentsOf: fp16Dir.appendingPathComponent("index.json"))
         )
-        #expect(CohereMetalModelConverter.isQuantizedQ8Q4(upgraded))
+        #expect(CohereMetalModelConverter.weightLayout(upgraded) == .q8q4)
         #expect(upgraded.tensors["enc.0.ff1.gu.w.i8"]?.dtype == "i8")
         #expect(upgraded.tensors["enc.0.ff1.gu.w.i8.s"]?.dtype == "f32")
         #expect(upgraded.tensors["dec.0.self.qkv.w.q4"]?.dtype == "q4")

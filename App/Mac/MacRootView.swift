@@ -1643,13 +1643,13 @@ private struct MacTranscriptionBar: View {
     private var cohereID: String { CohereModelCatalog.engineID }
     private var whisperID: String { WhisperModelCatalog.engineID }
     private var selectedParakeetModelName: String {
-        ParakeetModelCatalog.shortName(for: store.settings.effectiveParakeetModelVariant)
+        ParakeetModelCatalog.shortName(for: store.modelInUse(parakeetID).variant ?? "")
     }
     private var selectedCohereModelName: String {
-        CohereModelCatalog.shortName(for: store.settings.effectiveCohereModelVariant)
+        CohereModelCatalog.shortName(for: store.modelInUse(cohereID).variant ?? "")
     }
     private var selectedWhisperModelName: String {
-        WhisperModelCatalog.shortName(for: store.settings.effectiveWhisperModelVariant)
+        WhisperModelCatalog.shortName(for: store.modelInUse(whisperID).variant ?? "")
     }
 
     private var activeAttempt: TranscriptionAttempt? {
@@ -1913,17 +1913,7 @@ private struct MacTranscriptionBar: View {
                 // Apple Speech can't detect the language itself.
                 return engineID != appleSpeechID
             }
-            let locale = option.identifier.map(Locale.init(identifier:))
-            switch engineID {
-            case ParakeetModelCatalog.engineID:
-                return ParakeetModelCatalog.supportsLocale(locale, for: store.settings.effectiveParakeetModelVariant)
-            case CohereModelCatalog.engineID:
-                return CohereModelCatalog.supportsLocale(locale)
-            case WhisperModelCatalog.engineID:
-                return WhisperModelCatalog.supportsLocale(locale, for: store.settings.effectiveWhisperModelVariant)
-            default:
-                return true
-            }
+            return store.modelInUse(engineID).supportsLocale(option.identifier.map(Locale.init(identifier:)))
         }
         ForEach(options) { option in
             Button(option.label) {

@@ -296,8 +296,7 @@ struct MacDictationSettingsView: View {
                         detail: "Required to use this engine offline on this Mac."
                     )
                 } else {
-                    let backendLabel = controller.installedCohereBackends[cohereVariant]?.displayName ?? "Core ML"
-                    caption("Running on \(backendLabel), 14 languages.")
+                    caption("Running on \(CohereModelCatalog.backendName), 14 languages.")
                 }
                 engineGuide(.cohere(cohereVariant))
             }
@@ -394,11 +393,9 @@ struct MacDictationSettingsView: View {
     private func activeModelSummary(_ resolved: (engine: MacDictationEngineChoice, parakeetVariant: String)) -> String {
         switch resolved.engine {
         case .cohere2B:
-            let backend = controller.installedCohereBackends[CohereModelCatalog.cohere2BID]?.displayName
-            return backend.map { "Cohere 2.0 (2B · \($0))" } ?? "Cohere 2.0 (2B)"
+            return "Cohere 2.0 (2B · \(CohereModelCatalog.backendName))"
         case .cohereNano:
-            let backend = controller.installedCohereBackends[CohereModelCatalog.cohereNanoID]?.displayName
-            return backend.map { "Cohere 2.0 Nano (\($0))" } ?? "Cohere 2.0 Nano"
+            return "Cohere 2.0 Nano (\(CohereModelCatalog.backendName))"
         case .parakeet:
             return ParakeetModelCatalog.shortName(for: resolved.parakeetVariant)
         case .appleSpeech, .automatic:
@@ -410,10 +407,7 @@ struct MacDictationSettingsView: View {
     private func inlineCohereDownloadRow(variant: String, title: String, detail: String) -> some View {
         let isDownloading = transcription?.downloadingCohereVariant == variant
         let progress = transcription?.cohereDownloadProgress ?? 0
-        let preset = CohereModelCatalog.preset(for: variant)
-        let sizeText = CohereMetalAvailability.isSupported
-            ? (preset?.metalApproximateSize ?? "")
-            : (preset?.approximateSize ?? "")
+        let sizeText = CohereModelCatalog.preset(for: variant)?.approximateSize ?? ""
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {

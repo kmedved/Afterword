@@ -1117,8 +1117,8 @@ private struct PhoneRecordingDetail: View {
         compact: Bool,
         selectedTranscript: Transcript? = nil
     ) -> some View {
-        let parakeetVariant = store.settings.effectiveParakeetModelVariant
-        let whisperVariant = store.settings.effectiveWhisperModelVariant
+        let parakeetVariant = store.modelInUse(ParakeetModelCatalog.engineID).variant ?? ""
+        let whisperVariant = store.modelInUse(WhisperModelCatalog.engineID).variant ?? ""
         let parakeetName = ParakeetModelCatalog.shortName(for: parakeetVariant)
         let whisperName = WhisperModelCatalog.shortName(for: whisperVariant)
         let parakeetLocales = Self.localeOptions.filter {
@@ -2160,11 +2160,7 @@ private struct PhoneEnhancementModelRow: View {
 /// The model new recordings use on this iPhone (Automatic resolved against installed models).
 @MainActor
 private func phoneInUseModel(_ store: AfterwordStore) -> ASRModelRef {
-    switch store.resolvedDefaultEngineID {
-    case ParakeetModelCatalog.engineID: return .parakeet(store.settings.effectiveParakeetModelVariant)
-    case WhisperModelCatalog.engineID: return .whisper(store.settings.effectiveWhisperModelVariant)
-    default: return .appleSpeech
-    }
+    store.modelInUse(store.resolvedDefaultEngineID)
 }
 
 /// One list of every recording model on this iPhone (Parakeet, Whisper, Apple Speech) with the

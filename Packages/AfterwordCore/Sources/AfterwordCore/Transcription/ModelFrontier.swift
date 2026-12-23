@@ -83,9 +83,6 @@ public enum ParetoEvaluator {
         public init(job: ASRJob) {
             self.init(instantThreshold: job.instantThreshold)
         }
-
-        /// No tolerances at all: the textbook frontier (used to report what the tolerant rule changed).
-        public static let strict = Policy(instantThreshold: 0, speedTolerance: 0, werTolerance: 0)
     }
 
     private enum Order { case better, same, worse }
@@ -174,7 +171,6 @@ public struct ModelChoiceList: Equatable, Sendable {
     public let accuracyIsEnglishOnly: Bool
     /// Models in `all` with no measurement for this job on `device`.
     public var notMeasured: [ModelChoice] { all.filter { $0.verdict == .notMeasured } }
-    public var hiddenCount: Int { all.count - all.filter(\.isVisibleByDefault).count }
     public var recommended: [ModelChoice] { all.filter { $0.verdict.isFrontier } }
 }
 

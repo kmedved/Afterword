@@ -50,7 +50,7 @@ final class AfterwordSettings: ObservableObject {
         didSet { defaults.set(parakeetModelVariant, forKey: Keys.parakeetModelVariant) }
     }
 
-    /// Selected built-in Cohere Transcribe 2 / 2.0 Nano 8-bit Core ML model variant (Mac).
+    /// Selected built-in Cohere Transcribe 2 / 2.0 Nano model variant (Mac).
     @Published var cohereModelVariant: String {
         didSet { defaults.set(cohereModelVariant, forKey: Keys.cohereModelVariant) }
     }
