@@ -101,7 +101,10 @@ logged as a one-line summary (never the text).
   speech (0.8 s on Parakeet), for the HUD. At release the newest decode is the text if it covers
   everything up to 60 ms past the last sound 4 dB above the room, or 2.5 dB above it in the high
   frequencies of a final "s" or "t"; otherwise the whole open window is decoded. The tail's own rule
-  is 8 dB, too coarse for a soft last word (CBT-87). RESULTS
+  is 8 dB, too coarse for a soft last word (CBT-87). Over 180 simulated releases of `say` clips each,
+  the real models made 14 (Nano) and 1 (2B) word errors in 3,195 words, against 19 and 2 for a full
+  decode of the same audio. In a real-time simulation with a stand-in 45 ms model, release → text
+  fell from 122 to 15 ms (p50) and 225 to 170 ms (p95), microphone buffers included.
 - **Adaptive tail.** The release threshold tracks the recording's noise floor plus 8 dB, capped
   at −30 dBFS. Stop if the last 100 ms are already quiet. Otherwise wait for about 120 ms of
   quiet, with a default cap of 250 ms and time to drain the last microphone buffer.
