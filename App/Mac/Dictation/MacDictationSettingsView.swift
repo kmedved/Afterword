@@ -693,13 +693,7 @@ struct MacDictationSettingsView: View {
             ).caption()
 
             DisclosureGroup(isExpanded: $showsCustomModes) {
-                Picker(
-                    "Active Mode",
-                    selection: Binding(
-                        get: { preferences.activeCustomModeID },
-                        set: { controller.preferences.activeCustomModeID = $0 }
-                    )
-                ) {
+                Picker("Active Mode", selection: $controller.preferences.activeCustomModeID) {
                     Text("None (Use Per-App Style)").tag(Optional<UUID>.none)
                     ForEach(preferences.customModes) { mode in
                         Text(mode.name).tag(Optional(mode.id))

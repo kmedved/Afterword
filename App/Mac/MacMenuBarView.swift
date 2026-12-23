@@ -105,19 +105,8 @@ struct MacMenuBarView: View {
             )
             .transition(.opacity)
         } else {
-            Button {
-                Task { await store.startRecording() }
-            } label: {
-                Label("Record", systemImage: "record.circle")
-                    .font(.body.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .controlSize(.large)
-            .disabled(store.capture.isTransitioning)
-            .help("Start recording on this Mac")
-            .transition(.opacity)
+            MacRecordButton(store: store)
+                .help("Start recording on this Mac")
         }
     }
 

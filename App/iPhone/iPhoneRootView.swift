@@ -181,24 +181,7 @@ struct iPhoneRootView: View {
                     Button("Settings", systemImage: "gearshape") { showsSettings = true }
                 }
             }
-            .fileImporter(
-                isPresented: $showsAudioImporter,
-                allowedContentTypes: [.audio, .movie, .audiovisualContent],
-                allowsMultipleSelection: true
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    Task {
-                        var imported: UUID?
-                        for url in urls {
-                            imported = await store.importAudioFile(from: url) ?? imported
-                        }
-                        if let imported { showInLibrary(imported) }
-                    }
-                case .failure(let error):
-                    store.log.error("iPhone media file importer failed: \(error)")
-                }
-            }
+            .mediaImporter(isPresented: $showsAudioImporter, store: store, show: showInLibrary)
             .photosPicker(isPresented: $showingPhotosPicker, selection: $selectedPhotoItem, matching: .videos)
             .onChange(of: selectedPhotoItem) { _, item in
                 guard let item, !isImportingMedia else { return }

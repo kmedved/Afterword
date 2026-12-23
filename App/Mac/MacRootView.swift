@@ -6,62 +6,36 @@ import UniformTypeIdentifiers
 
 // MARK: - Root
 
-/// Which slice of the library the sidebar is showing: LIBRARY (All Recordings, Use for testing), SOURCES (automatic,
-/// from each recording's origin), TAGS, and Trash.
-enum MacLibraryScope: Hashable, Identifiable {
-    case all
-    case testing
-    case source(LibrarySource)
-    case tag(String)
-    case recentlyDeleted
-
-    var id: String {
-        switch self {
-        case .all: return "all"
-        case .testing: return "testing"
-        case .source(let source): return "source.\(source.rawValue)"
-        case .tag(let tag): return "tag.\(tag)"
-        case .recentlyDeleted: return "trash"
-        }
-    }
-
+/// The slice of the library the sidebar shows: LIBRARY (All Recordings, Use for testing), SOURCES (automatic, from each
+/// recording's origin), TAGS, and Trash.
+private extension LibraryScope {
     var title: String {
         switch self {
-        case .all: return "All Recordings"
-        case .testing: return "Use for Testing"
-        case .source(let source): return source.displayName
-        case .tag(let tag): return "#\(tag)"
-        case .recentlyDeleted: return "Trash"
+        case .all: "All Recordings"
+        case .testing: "Use for Testing"
+        case .source(let source): source.displayName
+        case .tag(let tag): "#\(tag)"
+        case .trash: "Trash"
         }
     }
 
     var symbol: String {
         switch self {
-        case .all: return "waveform"
-        case .testing: return "flask"
-        case .source(let source): return source.symbol
-        case .tag: return "number"
-        case .recentlyDeleted: return "trash"
+        case .all: "waveform"
+        case .testing: "flask"
+        case .source(let source): source.symbol
+        case .tag: "number"
+        case .trash: "trash"
         }
     }
 
-    var isTrash: Bool { self == .recentlyDeleted }
-
-    var libraryScope: LibraryScope {
-        switch self {
-        case .all: return .all
-        case .testing: return .testing
-        case .source(let source): return .source(source)
-        case .tag(let tag): return .tag(tag)
-        case .recentlyDeleted: return .trash
-        }
-    }
+    var isTrash: Bool { self == .trash }
 }
 
 struct MacRootView: View {
     @Bindable var store: AfterwordStore
 
-    @State private var scope: MacLibraryScope = .all
+    @State private var scope: LibraryScope = .all
     @State private var selection: Set<UUID> = []
     @State private var renameTarget: StoredRecording?
     @State private var pendingPermanentDelete: [StoredRecording] = []
@@ -73,12 +47,12 @@ struct MacRootView: View {
     /// Everything in the current scope (before search), including captures folded under a paired row.
     private var scopeRecordings: [StoredRecording] {
         let base = scope.isTrash ? store.trashedRecordings : store.liveRecordings
-        return base.filter { scope.libraryScope.includes($0.manifest) }
+        return base.filter { scope.includes($0.manifest) }
     }
 
     private var visibleRecordings: [StoredRecording] {
         let base = scope.isTrash ? store.filteredTrashedRecordings : store.filteredLiveRecordings
-        return base.filter { scope.libraryScope.includes($0.manifest) }
+        return base.filter { scope.includes($0.manifest) }
     }
 
     /// The part of the selection the current scope, filter, and search show. Every action (Trash, Tag, Use for
@@ -89,7 +63,7 @@ struct MacRootView: View {
 
     /// What the list shows: a change to it moves the selection along (`followSelection`).
     private struct Listing: Equatable {
-        let scope: MacLibraryScope
+        let scope: LibraryScope
         let query: String
         let recordings: [UUID]
         /// In the order on screen, paired captures folded under their row.
@@ -168,36 +142,18 @@ struct MacRootView: View {
                 .help("Import Audio or Video… (⌘I)")
             }
         }
-        .fileImporter(
-            isPresented: $showsAudioImporter,
-            allowedContentTypes: [.audio, .movie, .audiovisualContent],
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls):
-                Task {
-                    var lastImportedID: UUID?
-                    for url in urls {
-                        if let importedID = await store.importAudioFile(from: url) {
-                            lastImportedID = importedID
-                        }
-                    }
-                    if let lastImportedID {
-                        showInLibrary(lastImportedID)
-                    }
-                }
-            case .failure(let error):
-                store.log.error("Media file importer failed: \(error)")
-            }
-        }
+        .mediaImporter(isPresented: $showsAudioImporter, store: store, show: showInLibrary)
         .onAppear(perform: ensureValidSelection)
         .onChange(of: selection) { _, new in
             if new.count == 1 { lastSelected = new.first }
         }
         .onChange(of: listing, followSelection)
         .sheet(item: $renameTarget) { recording in
-            MacRenameSheet(recording: recording) { newTitle in
-                Task { await store.renameRecording(id: recording.id, title: newTitle) }
+            MacRenameSheet(
+                heading: "Rename Recording", field: "Title", prompt: AfterwordFormatters.defaultTitle(for: recording.manifest),
+                note: "Leave empty to use the default title.", confirm: "Rename", name: recording.manifest.title ?? ""
+            ) { title in
+                Task { await store.renameRecording(id: recording.id, title: title ?? "") }
             }
         }
         .sheet(item: $tagTarget) { target in
@@ -285,7 +241,7 @@ struct MacRootView: View {
                             .disabled(store.isImportingAudio)
                         }
                     }
-                case .recentlyDeleted:
+                case .trash:
                     ContentUnavailableView(
                         "Recently Deleted is Empty",
                         systemImage: "trash",
@@ -381,13 +337,13 @@ struct MacTagTarget: Identifiable {
 
 private struct MacLibrarySidebar: View {
     let store: AfterwordStore
-    @Binding var scope: MacLibraryScope
+    @Binding var scope: LibraryScope
     let canTag: Bool
     let onAddTag: () -> Void
 
     var body: some View {
         let counts = store.libraryCounts
-        List(selection: Binding<MacLibraryScope?>(get: { scope }, set: { if let value = $0 { scope = value } })) {
+        List(selection: Binding<LibraryScope?>(get: { scope }, set: { if let value = $0 { scope = value } })) {
             Section("Library") {
                 row(.all, count: counts.all)
                 row(.testing, count: counts.testing)
@@ -415,13 +371,13 @@ private struct MacLibrarySidebar: View {
                 }
             }
             Section {
-                row(.recentlyDeleted, count: store.trashedRecordings.count)
+                row(.trash, count: store.trashedRecordings.count)
             }
         }
         .listStyle(.sidebar)
     }
 
-    private func row(_ value: MacLibraryScope, count: Int) -> some View {
+    private func row(_ value: LibraryScope, count: Int) -> some View {
         Label(value.title, systemImage: value.symbol)
             .badge(count)
             .tag(value)
@@ -433,7 +389,7 @@ private struct MacLibrarySidebar: View {
 
 private struct MacRecordingList: View {
     let store: AfterwordStore
-    let scope: MacLibraryScope
+    let scope: LibraryScope
     @Binding var selection: Set<UUID>
     let recordings: [StoredRecording]
     let sections: [LibraryMonthSection<StoredRecording>]
@@ -844,20 +800,9 @@ private struct MacSidebarFooter: View {
                 }
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else {
-                Button {
-                    Task { await store.startRecording() }
-                } label: {
-                    Label("Record", systemImage: "record.circle")
-                        .font(.body.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .controlSize(.large)
-                .disabled(store.capture.isTransitioning)
-                .keyboardShortcut("r", modifiers: [.command, .shift])
-                .help("Start recording on this Mac (⇧⌘R)")
-                .transition(.opacity)
+                MacRecordButton(store: store)
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .help("Start recording on this Mac (⇧⌘R)")
             }
 
             HStack(spacing: 6) {
@@ -1718,7 +1663,9 @@ private struct MacTranscriptReader: View {
                 }
             }
             .sheet(item: $speakerToRename) { target in
-                MacSpeakerRenameSheet(name: target.displayName) { newName in
+                MacRenameSheet(
+                    heading: "Rename Speaker", field: "Speaker Name", confirm: "Save", canReset: true, name: target.displayName
+                ) { newName in
                     Task {
                         await store.renameSpeaker(
                             recordingID: recording.id,
@@ -1878,34 +1825,41 @@ private struct MacSpeakerRenameTarget: Identifiable {
     var id: String { rawSpeaker }
 }
 
-private struct MacSpeakerRenameSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var isFocused: Bool
-    @State private var name: String
+// MARK: - Rename sheet
+
+private struct MacRenameSheet: View {
+    let heading: String
+    let field: String
+    var prompt: String?
+    var note: String?
+    let confirm: String
+    /// Offers the default name, instead of leaving the field empty for it.
+    var canReset = false
+    @State var name: String
+    /// nil for the default name.
     let onRename: (String?) -> Void
 
-    init(name: String, onRename: @escaping (String?) -> Void) {
-        _name = State(initialValue: name)
-        self.onRename = onRename
-    }
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var isFocused: Bool
+
+    private var isIncomplete: Bool { canReset && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Rename Speaker").font(.headline)
-            TextField("Speaker Name", text: $name)
+            Text(heading).font(.headline)
+            TextField(field, text: $name, prompt: prompt.map { Text($0) })
                 .textFieldStyle(.roundedBorder)
                 .focused($isFocused)
-                .onSubmit {
-                    if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { finish(name) }
-                }
+                .onSubmit { if !isIncomplete { finish(name) } }
+            if let note { Text(note).caption() }
             HStack {
-                Button("Reset to Default") { finish(nil) }
+                if canReset { Button("Reset to Default") { finish(nil) } }
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Save") { finish(name) }
+                Button(confirm) { finish(name) }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isIncomplete)
             }
         }
         .padding(20)
@@ -1919,54 +1873,26 @@ private struct MacSpeakerRenameSheet: View {
     }
 }
 
-// MARK: - Rename sheet
+// MARK: - Shared components (also used by the menu bar & settings)
 
-private struct MacRenameSheet: View {
-    let recording: StoredRecording
-    let onRename: (String) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var title: String = ""
-    @FocusState private var isFocused: Bool
+struct MacRecordButton: View {
+    let store: AfterwordStore
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Rename Recording")
-                .font(.headline)
-            TextField(
-                "Title",
-                text: $title,
-                prompt: Text(AfterwordFormatters.defaultTitle(for: recording.manifest))
-            )
-            .textFieldStyle(.roundedBorder)
-            .focused($isFocused)
-            .onSubmit(commit)
-            Text("Leave empty to use the default title.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Rename", action: commit)
-                    .keyboardShortcut(.defaultAction)
-            }
+        Button {
+            Task { await store.startRecording() }
+        } label: {
+            Label("Record", systemImage: "record.circle")
+                .font(.body.weight(.semibold))
+                .frame(maxWidth: .infinity)
         }
-        .padding(20)
-        .frame(width: 380)
-        .onAppear {
-            title = recording.manifest.title ?? ""
-            isFocused = true
-        }
-    }
-
-    private func commit() {
-        onRename(title)
-        dismiss()
+        .buttonStyle(.borderedProminent)
+        .tint(.red)
+        .controlSize(.large)
+        .disabled(store.capture.isTransitioning)
+        .transition(.opacity)
     }
 }
-
-// MARK: - Shared components (also used by the menu bar & settings)
 
 struct MacRecordingDot: View {
     var body: some View {
@@ -2222,25 +2148,12 @@ private struct MacTranscriptDiffView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Picker("Base", selection: $baseEngineID) {
-                    ForEach(transcripts, id: \.engine) { tx in
-                        Text(label(for: tx)).tag(tx.engine)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
-
+                enginePicker("Base", selection: $baseEngineID)
                 Image(systemName: "arrow.right")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Picker("Compare", selection: $compareEngineID) {
-                    ForEach(transcripts, id: \.engine) { tx in
-                        Text(label(for: tx)).tag(tx.engine)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
+                enginePicker("Compare", selection: $compareEngineID)
 
                 Spacer(minLength: 8)
 
@@ -2311,6 +2224,14 @@ private struct MacTranscriptDiffView: View {
             }.value
             if !Task.isCancelled { comparison = result }
         }
+    }
+
+    private func enginePicker(_ title: String, selection: Binding<String>) -> some View {
+        Picker(title, selection: selection) {
+            ForEach(transcripts, id: \.engine) { Text(label(for: $0)).tag($0.engine) }
+        }
+        .labelsHidden()
+        .fixedSize()
     }
 
     private func label(for transcript: Transcript) -> String {

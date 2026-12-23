@@ -106,7 +106,27 @@ struct TranscriptionLanguage: Identifiable {
     ]
 }
 
-// MARK: - Export
+// MARK: - Import & export
+
+extension View {
+    /// Imports the audio and video files picked, then shows the last one.
+    func mediaImporter(isPresented: Binding<Bool>, store: AfterwordStore, show: @escaping (UUID) -> Void) -> some View {
+        fileImporter(
+            isPresented: isPresented, allowedContentTypes: [.audio, .movie, .audiovisualContent], allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                Task {
+                    var last: UUID?
+                    for url in urls { last = await store.importAudioFile(from: url) ?? last }
+                    if let last { show(last) }
+                }
+            case .failure(let error):
+                store.log.error("Media file importer failed: \(error)")
+            }
+        }
+    }
+}
 
 /// The formats a transcript is copied, shared and exported in.
 enum TranscriptExportFormat: CaseIterable {
