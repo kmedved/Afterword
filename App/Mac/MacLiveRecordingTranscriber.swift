@@ -151,9 +151,9 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         let log = self.log
         let feeder = LiveTranscriptionFeeder(
             priority: .utility,
-            onError: .continue({ error in
+            onError: { error in
                 log.warning("Live recording transcription chunk failed: \(error.localizedDescription)")
-            })
+            }
         ) { samples, emitPartial in
             try await liveSession.append(samples: samples, emitPartial: emitPartial)
         }

@@ -2,8 +2,7 @@ import Foundation
 import Testing
 @testable import AfterwordCore
 
-/// `LiveTranscriptionFeeder`: Mac push-to-talk and live text while recording both feed the live
-/// session through it (docs/DECISIONS.md §22).
+/// `LiveTranscriptionFeeder`: live text while recording feeds the live session through it (docs/DECISIONS.md §22).
 @Suite("Live transcription feeder")
 struct LiveTranscriptionFeederTests {
     /// What the consumer saw, and a gate that holds the first append open until the test releases it.
@@ -67,7 +66,7 @@ struct LiveTranscriptionFeederTests {
             expected += samples
             #expect(feeder.push(samples))
         }
-        #expect(await feeder.close() == nil)
+        await feeder.close()
         #expect(recorder.allSamples == expected)
         #expect(feeder.totalSamples == expected.count)
         // 100 pushes while the consumer is busy collapse into a handful of batches, not 100 appends.
@@ -87,37 +86,23 @@ struct LiveTranscriptionFeederTests {
         let closing = Task { await feeder.close() }
         await Self.waitUntil { feeder.isClosed }
         recorder.open()
-        #expect(await closing.value == nil)
+        await closing.value
         let calls = recorder.calls
         #expect(calls.map(\.samples) == [[1, 1], [2, 2]])
         #expect(calls.map(\.emitPartial) == [true, false])
     }
 
-    @Test func stopPolicyStopsAppendingAfterAFailure() async {
-        let recorder = Recorder()
-        let feeder = LiveTranscriptionFeeder(onError: .stop) { samples, emitPartial in
-            recorder.record(samples, emitPartial)
-            throw Boom()
-        }
-        feeder.push([1])
-        await Self.waitUntil { recorder.enteredCount == 1 }
-        feeder.push([2])
-        let error = await feeder.close()
-        #expect(error is Boom)
-        #expect(recorder.calls.count == 1)
-    }
-
-    @Test func continuePolicyReportsAndKeepsAppending() async {
+    @Test func aFailedAppendIsReportedAndLaterAudioStillAppended() async {
         let recorder = Recorder()
         let reported = Recorder()
-        let feeder = LiveTranscriptionFeeder(onError: .continue({ _ in reported.record([], false) })) { samples, emitPartial in
+        let feeder = LiveTranscriptionFeeder(onError: { _ in reported.record([], false) }) { samples, emitPartial in
             recorder.record(samples, emitPartial)
             if recorder.enteredCount == 1 { throw Boom() }
         }
         feeder.push([1])
         await Self.waitUntil { recorder.enteredCount == 1 }
         feeder.push([2])
-        _ = await feeder.close()
+        await feeder.close()
         #expect(recorder.allSamples == [1, 2])
         #expect(reported.calls.count == 1)
     }
@@ -134,7 +119,7 @@ struct LiveTranscriptionFeederTests {
         feeder.cancel()
         #expect(!feeder.push([3]))
         recorder.open()
-        #expect(await feeder.close() == nil)
+        await feeder.close()
         #expect(recorder.allSamples == [1])
     }
 
@@ -151,7 +136,7 @@ struct LiveTranscriptionFeederTests {
     /// decodes exactly once.
     @Test func aSlowDecoderNoLongerRunsOnePartialPerCadence() async throws {
         let decodes = Counter()
-        let session = LiveTranscriptionSession(configuration: .cohere2BDictation, decoder: { _, _ in
+        let session = LiveTranscriptionSession(configuration: .general, decoder: { _, _ in
             decodes.bump()
             try await Task.sleep(for: .milliseconds(100))
             return LiveTranscriptionDecodeResult(text: "words")
@@ -165,7 +150,7 @@ struct LiveTranscriptionFeederTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         let atClose = decodes.count
-        #expect(await feeder.close() == nil)
+        await feeder.close()
         // At most the batch already taken before close still decodes a partial.
         let afterClose = decodes.count
         #expect(afterClose <= atClose + 1)
@@ -193,7 +178,7 @@ struct LiveSessionFailedCommitTests {
         let speech = (0..<14_400).map { _ in Float.random(in: -0.2...0.2, using: &generator) }  // 0.9 s
         let silence = [Float](repeating: 0, count: 17_280)  // 1.08 s, past the 1.0 s pause
         let decodes = Decodes()
-        let session = LiveTranscriptionSession(configuration: .cohere2BDictation, decoder: { samples, _ in
+        let session = LiveTranscriptionSession(configuration: .general, decoder: { samples, _ in
             if decodes.record(samples.count) == 1 { throw CancellationError() }
             return LiveTranscriptionDecodeResult(text: "hello")
         }, onEvent: { _ in })

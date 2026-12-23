@@ -308,8 +308,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             }
             state.muted = muted
             // Quiet tracking restarts after a mute so the tail never judges muted time.
-            state.samplesSinceSpeech = 0
-            state.frameCarryCount = 0
+            state.room.restart()
         }
     }
 
@@ -439,7 +438,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                 guard state.streaming, state.streamToken == token, !state.muted, !state.hitLimit,
                       state.tailCutToken < token else { return false }
                 guard state.capturedThroughHostTime >= releaseHostTime else { return nil }
-                return state.samplesSinceSpeech < Self.quietToStopNowSamples
+                return state.room.samplesSinceSpeech < Self.quietToStopNowSamples
             }
             if let verdict {
                 keepRecording = verdict
@@ -450,7 +449,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
                 keepRecording = stream.withLockUnchecked { state in
                     guard state.streaming, state.streamToken == token, !state.muted, !state.hitLimit,
                           state.tailCutToken < token else { return false }
-                    return state.samplesSinceSpeech < Self.quietToStopNowSamples
+                    return state.room.samplesSinceSpeech < Self.quietToStopNowSamples
                 }
                 break
             }
@@ -463,7 +462,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
             let done = stream.withLockUnchecked { state in
                 let stopped = !state.streaming || state.streamToken != token || state.muted || state.hitLimit
                     || state.tailCutToken >= token
-                return stopped || state.samplesSinceSpeech >= Self.quietToEndTailSamples
+                return stopped || state.room.samplesSinceSpeech >= Self.quietToEndTailSamples
             }
             if done { return }
         }
@@ -1400,11 +1399,8 @@ private struct StreamState {
     var hitLimit = false
     var deviceName: String?
 
-    // Tail tracking.
-    var detector = MacDictationSpeechDetector()
-    var frameCarry = [Float](repeating: 0, count: MacDictationSpeechDetector.frameSamples)
-    var frameCarryCount = 0
-    var samplesSinceSpeech = 0
+    /// The room's noise floor and how long it has been quiet, for the release tail.
+    var room = DictationRoomLevel()
 
     // Level metering.
     var levelSumSquares: Float = 0
@@ -1462,8 +1458,7 @@ private struct StreamState {
         deliveredSamples = 0
         peakLevel = 0
         hitLimit = false
-        samplesSinceSpeech = 0
-        frameCarryCount = 0
+        room.restart()
         levelSumSquares = 0
         levelCount = 0
     }
@@ -1521,26 +1516,20 @@ private struct StreamState {
 
     private mutating func deliver(_ chunk: [Float], to sink: any MacDictationSampleSink, levels: inout [Float]) {
         sink.append(chunk)
+        room.append(chunk)
         deliveredSamples += chunk.count
         chunk.withUnsafeBufferPointer { buffer in
             for sample in buffer {
                 levelSumSquares += sample * sample
                 levelCount += 1
                 if levelCount >= MacDictationAudioCapture.levelWindowSamples {
-                    let level = MacDictationSpeechDetector.level(
-                        dB: MacDictationSpeechDetector.decibels(meanSquare: levelSumSquares / Float(levelCount))
-                    )
+                    // -60 dBFS → 0, 0 dBFS → 1.
+                    let dB = DictationRoomLevel.decibels(meanSquare: levelSumSquares / Float(levelCount))
+                    let level = min(max((dB + 60) / 60, 0), 1)
                     levels.append(level)
                     peakLevel = max(peakLevel, level)
                     levelSumSquares = 0
                     levelCount = 0
-                }
-                frameCarry[frameCarryCount] = sample
-                frameCarryCount += 1
-                if frameCarryCount == MacDictationSpeechDetector.frameSamples {
-                    let isSpeech = frameCarry.withUnsafeBufferPointer { detector.isSpeech($0) }
-                    samplesSinceSpeech = isSpeech ? 0 : samplesSinceSpeech + frameCarryCount
-                    frameCarryCount = 0
                 }
             }
         }
@@ -1554,12 +1543,7 @@ private struct StreamState {
         }
         prerollFilled = min(capacity, prerollFilled + samples.count)
         // Keep the noise floor calibrated while warm.
-        var index = samples.startIndex
-        let frame = MacDictationSpeechDetector.frameSamples
-        while index + frame <= samples.endIndex {
-            _ = detector.isSpeech(UnsafeBufferPointer(rebasing: samples[index..<(index + frame)]))
-            index += frame
-        }
+        room.append(samples)
     }
 
     private func readPreroll() -> [Float] {
@@ -1620,48 +1604,6 @@ private final class MacDictationTapConverter: @unchecked Sendable {
                 return
             }
         }
-    }
-}
-
-// MARK: - Release tail
-
-/// A 20 ms frame above the local floor keeps the release tail open. A fixed lower bound
-/// here would cut off soft endings on quiet mics. This never filters the captured PCM.
-struct MacDictationSpeechDetector: Sendable {
-    static let frameSamples = 320
-    private(set) var noiseFloorDB: Float = -60
-
-    var thresholdDB: Float { min(noiseFloorDB + 8, -30) }
-
-    static func decibels(meanSquare: Float) -> Float {
-        guard meanSquare > 1e-12 else { return -120 }
-        return 10 * log10(meanSquare)
-    }
-
-    static func decibels(of frame: UnsafeBufferPointer<Float>) -> Float {
-        guard !frame.isEmpty else { return -120 }
-        var sum: Float = 0
-        for sample in frame { sum += sample * sample }
-        return decibels(meanSquare: sum / Float(frame.count))
-    }
-
-    /// Perceptual 0...1: -60 dBFS → 0, 0 dBFS → 1.
-    static func level(dB: Float) -> Float {
-        min(max((dB + 60) / 60, 0), 1)
-    }
-
-    mutating func isSpeech(_ frame: UnsafeBufferPointer<Float>) -> Bool {
-        isSpeech(dB: Self.decibels(of: frame))
-    }
-
-    mutating func isSpeech(dB: Float) -> Bool {
-        let db = max(dB, -90)
-        if db < noiseFloorDB {
-            noiseFloorDB = db
-        } else {
-            noiseFloorDB = min(noiseFloorDB + 0.03, -30)
-        }
-        return db > thresholdDB
     }
 }
 

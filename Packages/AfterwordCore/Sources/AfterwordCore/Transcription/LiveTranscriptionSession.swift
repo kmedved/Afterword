@@ -58,10 +58,6 @@ public actor LiveTranscriptionSession {
         public var initialNoiseFloorCap: Float
         /// Number of frames covered by the cold-start noise floor guard (~1.5 s at 30 ms/frame).
         public var coldStartGuardFrames: Int
-        /// Whether pause / `finish()` commits request word timestamps (`true` for library live
-        /// recording segments; `false` for push-to-talk dictation where timestamps are only needed
-        /// on forced holdback splits).
-        public var emitTimingsOnFinalCommit: Bool
 
         public init(
             sampleRate: Int = 16_000,
@@ -75,8 +71,7 @@ public actor LiveTranscriptionSession {
             speechFloorRMS: Float = 0.006,
             noiseMultiplier: Float = 3.0,
             initialNoiseFloorCap: Float = 0.008,
-            coldStartGuardFrames: Int = 50,
-            emitTimingsOnFinalCommit: Bool = true
+            coldStartGuardFrames: Int = 50
         ) {
             self.sampleRate = max(8_000, sampleRate)
             self.frameSize = max(160, frameSize)
@@ -90,17 +85,12 @@ public actor LiveTranscriptionSession {
             self.noiseMultiplier = max(1.5, noiseMultiplier)
             self.initialNoiseFloorCap = max(0.001, initialNoiseFloorCap)
             self.coldStartGuardFrames = max(0, coldStartGuardFrames)
-            self.emitTimingsOnFinalCommit = emitTimingsOnFinalCommit
         }
 
         /// Tuned for Cohere Transcribe 2.0 Nano live library recording (`5 s / 15 s` ANE shapes + word timings).
-        public static let cohereNano = Configuration(maxSegmentSeconds: 15.0, emitTimingsOnFinalCommit: true)
-        /// Tuned for Cohere Transcribe 2.0 Nano push-to-talk dictation (skips timing heads except on 15 s holdback splits).
-        public static let cohereNanoDictation = Configuration(maxSegmentSeconds: 15.0, emitTimingsOnFinalCommit: false)
-        /// Tuned for Cohere Transcribe 2 (2B) push-to-talk dictation on Metal 4 GPU.
-        public static let cohere2BDictation = Configuration(maxSegmentSeconds: 20.0, emitTimingsOnFinalCommit: false)
+        public static let cohereNano = Configuration(maxSegmentSeconds: 15.0)
         /// Tuned for Fluid Speech Pro / Parakeet, Metal 4 Cohere Transcribe 2 (2B), and general engines.
-        public static let general = Configuration(maxSegmentSeconds: 20.0, emitTimingsOnFinalCommit: true)
+        public static let general = Configuration(maxSegmentSeconds: 20.0)
     }
 
     public typealias Decoder = @Sendable (_ samples: [Float], _ includeTiming: Bool) async throws -> LiveTranscriptionDecodeResult
@@ -297,7 +287,7 @@ public actor LiveTranscriptionSession {
         let pcm = openPCM
         let startMs = samplesToMs(segmentStartSample)
         let endMs = startMs + samplesToMs(pcm.count)
-        let decoded = try await decoder(pcm, config.emitTimingsOnFinalCommit)
+        let decoded = try await decoder(pcm, true)
         let stitched = Self.applyContinuation(text: decoded.text, words: decoded.words, continuing: continuing)
         if !stitched.text.isEmpty {
             let absoluteWords = Self.offsetWords(
