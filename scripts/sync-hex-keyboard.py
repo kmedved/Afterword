@@ -36,7 +36,7 @@ SKIP = {
     "View/FullKeyboardView+Selection.swift",
 }
 # Afterword's own short versions. Hex's changes are printed, so a new switch or English table is noticed.
-OWN = {"FullKeyboardSettings.swift", "KeyboardLanguage.swift"}
+OWN = {"BundledWordList.swift", "HexWordList.swift", "FullKeyboardSettings.swift", "KeyboardLanguage.swift"}
 
 RULES = [
     (r"^(\s*)nonisolated (struct|enum|extension|final class|class|protocol|init|actor)\b", r"\1\2", re.M),

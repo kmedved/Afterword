@@ -71,6 +71,8 @@ as "still dropped". Read those for English or iPhone changes, and leave the rest
   joined unfolded Duo, the Dictate key on the left, key colours, quick accents, emoji shortcodes and
   favourites, hidden suggestions, swear words, haptic strength. `FullKeyboardSettings.swift` is
   Afterword's own short file: the script prints Hex's changes to it, so a new switch is noticed.
+- **Word list search:** `BundledWordList` is Core's `SortedWordList` (`CommonEnglishWords.swift`), which searches the
+  same files for the formatter. The script prints Hex's changes to its own copy.
 - **Typing logs:** Hex's research recording. `TypingLogStub.swift` keeps the call sites compiling and
   feeds Afterword's own capture.
 - **Live translation** (Afterword has its own 中 key), **in-keyboard Parakeet's model notice**, and

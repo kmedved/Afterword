@@ -70,14 +70,17 @@ public final class CommonEnglishWords: @unchecked Sendable {
     }
 }
 
-/// A sorted word list (`BundledWordList` in the keyboard package): one lowercase NFC spelling per
-/// line, alone or followed by a tab and a number, sorted by UTF-8 bytes, newline-terminated.
-/// Memory-mapped read-only and searched in place by bisection.
-final class SortedWordList: @unchecked Sendable {
-    let byteCount: Int
+/// A sorted word list: one lowercase NFC spelling per line, alone or followed by a tab and a number
+/// (a cost, a percent) or a spelling, sorted by its UTF-8 bytes, newline-terminated. The file is
+/// memory-mapped read-only and searched in place by bisection: no copy and no set, so a 5 MB list
+/// costs only the clean pages its lookups touch, which iOS can drop under pressure.
+/// The keyboard's lists are its `BundledWordList`s. Adapted from MIT-licensed anomalyco/hex
+/// `HexWordList` (see THIRD_PARTY_NOTICES.md).
+public final class SortedWordList: @unchecked Sendable {
+    private let byteCount: Int
     private let base: UnsafePointer<UInt8>
 
-    init?(url: URL) {
+    public init?(url: URL) {
         let fd = open(url.path, O_RDONLY)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -95,12 +98,14 @@ final class SortedWordList: @unchecked Sendable {
         munmap(UnsafeMutableRawPointer(mutating: base), byteCount)
     }
 
-    func contains(_ word: String) -> Bool {
+    /// Whether the list has `word` (lowercase NFC): one bisection over the mapped bytes, nothing
+    /// allocated for a native string.
+    public func contains(_ word: String) -> Bool {
         line(of: word) != nil
     }
 
     /// The number after `word`'s tab, or nil when the list lacks the word or its line has none.
-    func value(of word: String) -> Int? {
+    public func value(of word: String) -> Int? {
         guard let (end, next) = line(of: word), end < next else { return nil }
         var value = 0
         for i in (end + 1)..<next {
@@ -111,6 +116,12 @@ final class SortedWordList: @unchecked Sendable {
         return value
     }
 
+    /// The text after `word`'s tab, or nil when the list lacks the word or its line has none.
+    public func text(of word: String) -> String? {
+        guard let (end, next) = line(of: word), end < next else { return nil }
+        return String(decoding: UnsafeBufferPointer(start: base + end + 1, count: next - end - 1), as: UTF8.self)
+    }
+
     /// Where `word`'s line ends (its tab or newline) and where its newline is.
     private func line(of word: String) -> (end: Int, next: Int)? {
         var word = word
@@ -118,6 +129,7 @@ final class SortedWordList: @unchecked Sendable {
             guard !key.isEmpty else { return nil }
             var lo = 0, hi = byteCount
             while lo < hi {
+                // The line holding the middle byte: back to its start, on to its tab or newline.
                 var start = (lo + hi) / 2
                 while start > lo, base[start - 1] != 10 { start -= 1 }
                 var end = start
