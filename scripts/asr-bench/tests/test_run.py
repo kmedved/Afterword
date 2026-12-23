@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import run
-from asrbench import drafting, ledger
+from asrbench import ledger
 from asrbench.util import read_jsonl
 from corpora import common
 from tests.helpers import normalizers, row, suite
@@ -112,7 +112,7 @@ class ScoringFailureTests(unittest.TestCase):
             printed = io.StringIO()
             with (mock.patch.object(norms["keyboard-bench"], "normalize_many", failing),
                   mock.patch.object(ledger, "snapshot", return_value=None), contextlib.redirect_stdout(printed)):
-                status = run.run_engines(args, s, None, ["a", "b"], "sel", "auto", 5.0, norms, scratch)
+                status = run.run_engines(args, s, ["a", "b"], "sel", "auto", 5.0, norms, scratch)
             self.assertEqual(status, 1)
             self.assertEqual([r["engine_arg"] for r in ledger.list_runs(target)], ["good"], "an unscored run is never a run")
             (unscored,) = (p.parent for p in (target / "runs").glob("*/unscored.json"))
@@ -129,7 +129,6 @@ class AppCommandTests(unittest.TestCase):
         # Without --seed-demo the app opens the owner's real library.
         args = argparse.Namespace(app="app", cohere_models_root=None, denoise=False, diarize=False, repeats=1)
         self.assertIn("--seed-demo", run.app_command(args, "parakeet", "m", "o", "auto"))
-        self.assertIn("--seed-demo", drafting._base("app", "parakeet", "m", "o", None, "/scratch"))
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(common, "WORK", Path(tmp)), \
                 mock.patch.object(common, "sha256_file", return_value="0" * 64), \
                 mock.patch.object(common.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="")) as launched:

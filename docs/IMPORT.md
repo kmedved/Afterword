@@ -135,11 +135,6 @@ MacWhisper"). Multi-select → **Tag…** (⇧⌘T) and **Use for testing**. Sea
 headers and one filter sheet (Source and Tag chips, Use for testing). CLI: `afterword list|search --source X --tag Y
 --testing`; JSON includes `origin`, `tags`, `testing`.
 
-Recordings marked **Use for testing** feed the hub-only private gold set: `scripts/asr-bench/vault.py` samples
-3-minute excerpts into `BenchVault/`, drafts and blind-labels them, and builds the private bench suite
-`private-gold-v1`; unmarking, deleting, or leaving a recording in Trash 30 days deletes everything derived from it
-([ASR_BENCH.md, Private gold set](ASR_BENCH.md#private-gold-set-p4)).
-
 ## Privacy
 
 Logs, summaries and reports contain counts, durations, sizes, months, truncated hashes and booleans only — never
