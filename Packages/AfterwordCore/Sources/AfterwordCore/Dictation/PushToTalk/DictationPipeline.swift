@@ -340,6 +340,9 @@ public enum DictationPipeline {
         public var cleanup: DictationCleanupOutcome
         public var formatMs: Int
         public var cleanupMs: Int
+        /// A Select-to-Rewrite that gave no text: nothing goes in, so the spoken instruction never
+        /// overwrites the selection.
+        public var selectionRewriteFailed: Bool
 
         public init(
             style: DictationStyle,
@@ -348,7 +351,8 @@ public enum DictationPipeline {
             insertionText: String,
             cleanup: DictationCleanupOutcome,
             formatMs: Int,
-            cleanupMs: Int
+            cleanupMs: Int,
+            selectionRewriteFailed: Bool = false
         ) {
             self.style = style
             self.formattedText = formattedText
@@ -357,8 +361,12 @@ public enum DictationPipeline {
             self.cleanup = cleanup
             self.formatMs = formatMs
             self.cleanupMs = cleanupMs
+            self.selectionRewriteFailed = selectionRewriteFailed
         }
     }
+
+    /// The longest selection Select-to-Rewrite takes, in UTF-16 units.
+    public static let maxSelectionLength = 4_000
 
     /// Runs every stage. `cleanup` nil skips the slot. A cleanup stage that throws or misses
     /// `cleanupDeadline` falls back to the formatter's text; nothing is ever lost or blocked.
@@ -370,7 +378,8 @@ public enum DictationPipeline {
     ///   block insertion. Cancelling the caller's task counts as `failed`. Verbatim style skips
     ///   cleanup completely unless Select-to-Rewrite Edit Mode is active on selected text.
     /// - Select-to-Rewrite Edit Mode runs only when `editModeEnabled`, the target isn't secure, and
-    ///   the target's profile doesn't flatten newlines (never in a terminal).
+    ///   the target's profile doesn't flatten newlines (never in a terminal). One that can't run,
+    ///   fails or is too long (`maxSelectionLength`) inserts nothing (`selectionRewriteFailed`).
     /// - Applied cleanup output (outside Edit Mode) gets the personal dictionary's spellings and
     ///   sound-alike spellings restored again, so an LLM can't undo them.
     /// - Flattening turns every whitespace run that holds a line break into one space and
@@ -422,6 +431,7 @@ public enum DictationPipeline {
             )
         let shouldRunCleanup = !isBlank(formatted)
             && !skippedByPolicy
+            && (effectiveSelectedText?.utf16.count ?? 0) <= maxSelectionLength
             && (style != .verbatim || effectiveSelectedText != nil)
         if let cleanup, shouldRunCleanup {
             let request = DictationCleanupRequest(
@@ -481,12 +491,16 @@ public enum DictationPipeline {
             text.removeLast()
         }
         let protectedTerms = preferences.vocabulary.cleanedTerms + input.projectSymbols
+        let selectionRewriteFailed = effectiveSelectedText != nil && outcome != .applied && !isBlank(formatted)
         let insertion: String
-        if text.isEmpty {
+        if text.isEmpty || selectionRewriteFailed {
             insertion = ""
-        } else if effectiveSelectedText != nil && outcome == .applied {
-            // Select-to-Rewrite replaces the exact selected range directly without extra join spaces.
-            insertion = text
+        } else if effectiveSelectedText != nil, let selected = input.selectedText {
+            // Select-to-Rewrite replaces the exact selected range directly without extra join spaces, and keeps
+            // the spaces and line breaks at its ends (a triple-click selects the paragraph's own).
+            let before = selected.prefix { $0.isWhitespace }
+            let after = String(selected.reversed().prefix { $0.isWhitespace }.reversed())
+            insertion = before + text + after
         } else {
             insertion = DictationFormatter.insertionText(
                 for: text,
@@ -504,7 +518,8 @@ public enum DictationPipeline {
             insertionText: insertion,
             cleanup: outcome,
             formatMs: formatMs,
-            cleanupMs: cleanupMs
+            cleanupMs: cleanupMs,
+            selectionRewriteFailed: selectionRewriteFailed
         )
     }
 

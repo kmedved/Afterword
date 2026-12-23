@@ -486,6 +486,25 @@ struct DictationPipelineSpellingGuardTests {
         #expect(edited.insertionText == "KEEP ME")
     }
 
+    @Test("A rewrite keeps the selection's outer line breaks, and one that fails or can't run leaves it alone")
+    func rewriteKeepsSelection() async {
+        var preferences = MacDictationPreferences()
+        preferences.editModeEnabled = true
+        func rewrite(_ selected: String, _ stage: RecordingStage) async -> DictationPipeline.Output {
+            await run("uppercase it", app: "com.apple.TextEdit", selectedText: selected, preferences: preferences, stage: stage)
+        }
+        let paragraph = await rewrite(" one line\n", RecordingStage())
+        #expect(paragraph.insertionText == " ONE LINE\n")
+        #expect(!paragraph.selectionRewriteFailed)
+
+        let long = RecordingStage()
+        for failed in [await rewrite("keep me", RecordingStage(reply: " ")), await rewrite(String(repeating: "a", count: 4_001), long)] {
+            #expect(failed.selectionRewriteFailed)
+            #expect(failed.insertionText.isEmpty)
+        }
+        #expect(long.requests.isEmpty)
+    }
+
     @Test("Cleanup output gets the personal dictionary's spellings back")
     func cleanupRestoresDictionarySpellings() async {
         var preferences = MacDictationPreferences()

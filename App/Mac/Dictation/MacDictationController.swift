@@ -1731,9 +1731,9 @@ final class MacDictationController: ObservableObject {
             isSecure: blocksCleanup
         )
         let selectedForEdit: String? = (sameTarget && editModeAllowed)
-            ? keyDownTarget.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ? keyDownTarget.selectedText
             : nil
-        let hasSelection = (selectedForEdit?.isEmpty == false)
+        let hasSelection = selectedForEdit?.contains { !$0.isWhitespace } == true
         let cleanupResolution = MacDictationCleanupFactory.resolve(
             preferences: prefs,
             targetBundleID: targetBundleID,
@@ -1772,6 +1772,10 @@ final class MacDictationController: ObservableObject {
         dictation.timings.formatEnd = ProcessInfo.processInfo.systemUptime
         activeStyle = output.style
 
+        if output.selectionRewriteFailed {
+            showResult(.failed("Rewrite failed, selection unchanged"), for: dictation)
+            return
+        }
         let text = output.insertionText
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showResult(.failed("No speech detected"), for: dictation)
