@@ -204,8 +204,13 @@ public final class KeyboardBridge: @unchecked Sendable {
 
     // MARK: Results (app -> keyboard)
 
-    public func publishResult(_ result: KeyboardResult) {
-        write(result, to: .result)
+    /// Returns whether the result reads back, so a keyboard finds it.
+    @discardableResult
+    public func publishResult(_ result: KeyboardResult) -> Bool {
+        lock.withLock {
+            unlockedWrite(result, to: .result)
+            return unlockedRead(.result) == result
+        }
     }
 
     /// The newest result no keyboard has claimed yet, if still offerable.
@@ -273,8 +278,14 @@ public final class KeyboardBridge: @unchecked Sendable {
     // MARK: Pending recordings (keyboard or warm session -> keyboard)
 
     /// The recordings being transcribed or not transcribed yet (`KeyboardPendingRecording`),
-    /// oldest first: their records only.
+    /// oldest first: their records only. None while their list can't be read.
     public var pendingRecordings: [KeyboardPendingRecording] {
+        readPendingRecordings() ?? []
+    }
+
+    /// `pendingRecordings`, or nil while there's a list that can't be read (say, before the iPhone
+    /// is first unlocked): no WAV may be taken for one it doesn't name until it can.
+    public func readPendingRecordings() -> [KeyboardPendingRecording]? {
         lock.withLock { unlockedPendingRecordings() }
     }
 
@@ -287,16 +298,17 @@ public final class KeyboardBridge: @unchecked Sendable {
 
     /// Saves `recording` beside the others, in place of its own earlier record. Runs under the
     /// cross-process file lock, like `clearPendingRecording(id:)`, so keyboards and the app
-    /// changing the list at the same moment never lose one another's. Returns whether the list on
-    /// disk names it.
+    /// changing the list at the same moment never lose one another's. A list that can't be read is
+    /// left alone. Returns whether `recording` is on disk as given.
     @discardableResult
     public func savePendingRecording(_ recording: KeyboardPendingRecording) -> Bool {
         withExclusiveAccess(onLockFailure: { false }) {
-            var recordings = unlockedPendingRecordings().filter { $0.id != recording.id }
+            guard var recordings = unlockedPendingRecordings() else { return false }
+            recordings.removeAll { $0.id == recording.id }
             let index = recordings.firstIndex { $0.recordedAt > recording.recordedAt } ?? recordings.endIndex
             recordings.insert(recording, at: index)
             unlockedWrite(recordings, to: .pendingRecording, privateFile: true)
-            return unlockedPendingRecordings().contains { $0.id == recording.id }
+            return unlockedPendingRecordings()?.contains(recording) == true
         }
     }
 
@@ -305,7 +317,7 @@ public final class KeyboardBridge: @unchecked Sendable {
     @discardableResult
     public func clearPendingRecording(id: String) -> Bool {
         withExclusiveAccess(onLockFailure: { false }) {
-            let recordings = unlockedPendingRecordings()
+            guard let recordings = unlockedPendingRecordings() else { return false }
             let others = recordings.filter { $0.id != id }
             guard others.count < recordings.count else { return false }
             if others.isEmpty {
@@ -317,11 +329,28 @@ public final class KeyboardBridge: @unchecked Sendable {
         }
     }
 
-    /// Reads the list, accepting the single record older builds wrote.
-    private func unlockedPendingRecordings() -> [KeyboardPendingRecording] {
-        if let recordings: [KeyboardPendingRecording] = unlockedRead(.pendingRecording) { return recordings }
-        if let single: KeyboardPendingRecording = unlockedRead(.pendingRecording) { return [single] }
-        return []
+    /// Reads the list, accepting the single record older builds wrote; nil when it's there but
+    /// can't be read. A record that reads but doesn't decode (damaged, or a newer build's) never
+    /// will: it counts as gone, and the next save drops it, so it can't hold up the others.
+    private func unlockedPendingRecordings() -> [KeyboardPendingRecording]? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url(for: .pendingRecording))
+        } catch CocoaError.fileReadNoSuchFile {
+            return []
+        } catch {
+            return nil
+        }
+        if let recordings = try? decoder.decode([LossyRecording].self, from: data) { return recordings.compactMap(\.value) }
+        return (try? decoder.decode(KeyboardPendingRecording.self, from: data)).map { [$0] } ?? []
+    }
+
+    private struct LossyRecording: Decodable {
+        let value: KeyboardPendingRecording?
+
+        init(from decoder: Decoder) throws {
+            value = try? KeyboardPendingRecording(from: decoder)
+        }
     }
 
     // MARK: Full Access (keyboard -> app)

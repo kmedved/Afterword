@@ -30,7 +30,7 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
     public let blocksCleanup: Bool
     /// How long it is: 0 until the keyboard hides or it's transcribed, so a retry reads the WAV's.
     public var seconds: TimeInterval
-    public let recordedAt: TimeInterval
+    public var recordedAt: TimeInterval
     /// Transcriptions keyboards began for it. Each is counted as it starts, so one that ended the
     /// keyboard counts too.
     public var attempts: Int
