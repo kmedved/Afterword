@@ -44,15 +44,7 @@ struct WatchSyncTests {
 
         let id = UUID()
         let t0 = Date(timeIntervalSince1970: 1_796_061_000)
-        let manifest = RecordingManifest(
-            id: id,
-            createdAt: t0,
-            sourceDevice: .appleWatch,
-            audioFilename: "audio.aac",
-            durationMs: 25_000,
-            audioByteCount: Int64(audioData.count),
-            audioSHA256: digest
-        )
+        let manifest = RecordingManifest.sample(of: audioData, id: id, at: t0, from: .appleWatch, durationMs: 25_000)
 
         let outbox1 = try WatchOutbox(directoryURL: outboxDir, unconfirmedResendInterval: 3_600)
         let item = try await outbox1.enqueue(manifest: manifest, stagedAudioURL: stagedAudio, now: t0)
@@ -118,10 +110,7 @@ struct WatchSyncTests {
         let audio = Data(repeating: 0x2A, count: 128)
         let source = root.appendingPathComponent("taken.aac")
         try audio.write(to: source)
-        let manifest = RecordingManifest(
-            id: UUID(), createdAt: Date(), sourceDevice: .appleWatch, audioFilename: "audio.aac",
-            durationMs: 1_000, audioByteCount: Int64(audio.count), audioSHA256: AudioDigest.sha256Hex(data: audio)
-        )
+        let manifest = RecordingManifest.sample(of: audio, at: Date(), from: .appleWatch)
         try await repo.saveManifestOnly(manifest)
         let metadata = WatchTransferMetadata(manifest: manifest)
 
@@ -149,10 +138,7 @@ struct WatchSyncTests {
         let audio = Data(repeating: 0x3B, count: 128)
         let source = root.appendingPathComponent("taken.aac")
         try audio.write(to: source)
-        let manifest = RecordingManifest(
-            id: UUID(), createdAt: Date(), sourceDevice: .appleWatch, audioFilename: "audio.aac",
-            durationMs: 1_000, audioByteCount: Int64(audio.count), audioSHA256: AudioDigest.sha256Hex(data: audio)
-        )
+        let manifest = RecordingManifest.sample(of: audio, at: Date(), from: .appleWatch)
         let metadata = WatchTransferMetadata(manifest: manifest)
 
         try FileManager.default.createDirectory(at: ledger, withIntermediateDirectories: false)
@@ -185,15 +171,7 @@ struct WatchSyncTests {
         try audioBytes.write(to: durableFile)
 
         let id = UUID()
-        let manifest = RecordingManifest(
-            id: id,
-            createdAt: Date(),
-            sourceDevice: .appleWatch,
-            audioFilename: "audio.aac",
-            durationMs: 30_000,
-            audioByteCount: Int64(audioBytes.count),
-            audioSHA256: digest
-        )
+        let manifest = RecordingManifest.sample(of: audioBytes, id: id, at: Date(), from: .appleWatch, durationMs: 30_000)
         let metadata = WatchTransferMetadata(manifest: manifest)
 
         // Corrupt received bytes MUST throw and emit NO receipt

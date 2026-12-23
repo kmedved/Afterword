@@ -41,25 +41,11 @@ struct CohereAndCLITests {
         let audioTmp = root.appendingPathComponent("clip.aac")
         let sampleBytes = Data([0xFF, 0xF1, 0x50, 0x80])
         try sampleBytes.write(to: audioTmp)
-        let digest = AudioDigest.sha256Hex(data: sampleBytes)
-        let manifest = RecordingManifest(
-            id: id,
-            createdAt: created,
-            sourceDevice: .mac,
-            audioFilename: "audio.aac",
-            durationMs: 4_000,
-            audioByteCount: 4,
-            audioSHA256: digest,
-            title: "Architecture Chat"
-        )
+        let manifest = RecordingManifest.sample(of: sampleBytes, id: id, at: created, from: .mac, durationMs: 4_000, title: "Architecture Chat")
         _ = try await repo.saveRecording(manifest: manifest, audioSourceURL: audioTmp)
-        let transcript = Transcript(
-            recordingId: id,
-            engine: CohereModelCatalog.engineID,
-            model: CohereModelCatalog.cohere2BID,
-            localeIdentifier: "en_US",
-            completedAt: created.addingTimeInterval(5),
-            segments: [TranscriptSegment(startMs: 0, endMs: 4_000, text: "Cohere Transcribe two works offline.")]
+        let transcript = Transcript.sample(
+            "Cohere Transcribe two works offline.", of: id, engine: CohereModelCatalog.engineID,
+            model: CohereModelCatalog.cohere2BID, at: created.addingTimeInterval(5), endMs: 4_000
         )
         try await repo.saveTranscript(transcript)
 

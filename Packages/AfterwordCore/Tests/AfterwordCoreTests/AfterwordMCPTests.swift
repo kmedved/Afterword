@@ -75,36 +75,18 @@ struct AfterwordMCPTests {
         ))
 
         _ = try await repo.saveRecording(manifest: manifest(syncID, ageSeconds: 3_600, device: .iPhone, title: "Architecture Sync"), audioSourceURL: audio)
-        try await repo.saveTranscript(Transcript(
-            recordingId: syncID,
-            engine: "apple-speech",
-            localeIdentifier: "en_US",
-            completedAt: now.addingTimeInterval(-1_800),
-            segments: [TranscriptSegment(startMs: 0, endMs: 3_000, text: "Ship Fluid Speech Pro next.")]
-        ))
+        try await repo.saveTranscript(.sample("Ship Fluid Speech Pro next.", of: syncID, at: now.addingTimeInterval(-1_800), endMs: 3_000))
 
         _ = try await repo.saveRecording(manifest: manifest(pendingID, ageSeconds: 7_200, device: .mac, title: nil), audioSourceURL: audio)
 
         // In Trash, with a transcript.
         _ = try await repo.saveRecording(manifest: manifest(trashedID, ageSeconds: 600, device: .mac, title: "Secret Trash Plan"), audioSourceURL: audio)
-        try await repo.saveTranscript(Transcript(
-            recordingId: trashedID,
-            engine: "apple-speech",
-            localeIdentifier: "en_US",
-            completedAt: now.addingTimeInterval(-500),
-            segments: [TranscriptSegment(startMs: 0, endMs: 2_000, text: "TRASHMARKER the launch codes")]
-        ))
+        try await repo.saveTranscript(.sample("TRASHMARKER the launch codes", of: trashedID, at: now.addingTimeInterval(-500), endMs: 2_000))
         try await repo.trashRecording(id: trashedID, at: now.addingTimeInterval(-60))
 
         // Tombstoned by a synced manifest, with its transcript file still on disk.
         _ = try await repo.saveRecording(manifest: manifest(tombstoneID, ageSeconds: 300, device: .iPhone, title: "Deleted Diary"), audioSourceURL: audio)
-        try await repo.saveTranscript(Transcript(
-            recordingId: tombstoneID,
-            engine: "apple-speech",
-            localeIdentifier: "en_US",
-            completedAt: now.addingTimeInterval(-200),
-            segments: [TranscriptSegment(startMs: 0, endMs: 2_000, text: "TOMBMARKER private words")]
-        ))
+        try await repo.saveTranscript(.sample("TOMBMARKER private words", of: tombstoneID, at: now.addingTimeInterval(-200), endMs: 2_000))
         let live = manifest(tombstoneID, ageSeconds: 300, device: .iPhone, title: "Deleted Diary")
         let tombstone = RecordingManifest(
             id: live.id, createdAt: live.createdAt, sourceDevice: live.sourceDevice, audioFilename: live.audioFilename,

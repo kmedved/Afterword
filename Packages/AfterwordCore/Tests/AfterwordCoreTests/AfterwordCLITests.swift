@@ -17,18 +17,10 @@ struct AfterwordCLITests {
         let dummyAudio = root.appendingPathComponent("dummy.aac")
         let audioBytes = Data(repeating: 0xAA, count: 64)
         try audioBytes.write(to: dummyAudio)
-        let sha = AudioDigest.sha256Hex(data: audioBytes)
 
-        let older = RecordingManifest(
-            id: olderID,
-            createdAt: now.addingTimeInterval(-10 * 86_400),
-            sourceDevice: .appleWatch,
-            audioFilename: "audio.aac",
-            durationMs: 45_000,
-            audioByteCount: 64,
-            audioSHA256: sha,
-            localeIdentifier: "en_US",
-            title: "Morning Walk"
+        let older = RecordingManifest.sample(
+            of: audioBytes, id: olderID, at: now.addingTimeInterval(-10 * 86_400), from: .appleWatch,
+            durationMs: 45_000, locale: "en_US", title: "Morning Walk"
         )
         _ = try await repo.saveRecording(manifest: older, audioSourceURL: dummyAudio)
         try await repo.saveTranscript(Transcript(
@@ -43,39 +35,16 @@ struct AfterwordCLITests {
             speakerNames: ["Speaker 1": "Alex"]
         ))
 
-        let newer = RecordingManifest(
-            id: newerID,
-            createdAt: now.addingTimeInterval(-3_600),
-            sourceDevice: .iPhone,
-            audioFilename: "audio.aac",
-            durationMs: 12_000,
-            audioByteCount: 64,
-            audioSHA256: sha,
-            localeIdentifier: "en_US",
+        let newer = RecordingManifest.sample(
+            of: audioBytes, id: newerID, at: now.addingTimeInterval(-3_600), durationMs: 12_000, locale: "en_US",
             title: "Architecture Sync"
         )
         _ = try await repo.saveRecording(manifest: newer, audioSourceURL: dummyAudio)
-        try await repo.saveTranscript(Transcript(
-            recordingId: newerID,
-            engine: "apple-speech",
-            localeIdentifier: "en_US",
-            completedAt: now.addingTimeInterval(-1_800),
-            segments: [
-                TranscriptSegment(index: 0, startMs: 0, endMs: 3_000, text: "Ship Fluid Speech Pro next.")
-            ]
-        ))
+        try await repo.saveTranscript(.sample("Ship Fluid Speech Pro next.", of: newerID, at: now.addingTimeInterval(-1_800), endMs: 3_000))
 
-        let trashed = RecordingManifest(
-            id: trashedID,
-            createdAt: now.addingTimeInterval(-600),
-            sourceDevice: .mac,
-            audioFilename: "audio.aac",
-            durationMs: 5_000,
-            audioByteCount: 64,
-            audioSHA256: sha,
-            localeIdentifier: "en_US",
-            title: "Scratch Test",
-            trashedAt: now.addingTimeInterval(-300)
+        let trashed = RecordingManifest.sample(
+            of: audioBytes, id: trashedID, at: now.addingTimeInterval(-600), from: .mac, durationMs: 5_000,
+            locale: "en_US", title: "Scratch Test", trashedAt: now.addingTimeInterval(-300)
         )
         _ = try await repo.saveRecording(manifest: trashed, audioSourceURL: dummyAudio)
         try? FileManager.default.removeItem(at: dummyAudio)

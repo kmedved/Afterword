@@ -140,11 +140,7 @@ struct RegressionAuditTests {
         let bytes = Data("watch-audio".utf8)
         let source = root.appendingPathComponent("incoming.aac")
         try bytes.write(to: source)
-        let manifest = RecordingManifest(
-            id: UUID(), createdAt: Date(timeIntervalSince1970: 1_796_060_000), sourceDevice: .appleWatch,
-            audioFilename: "audio.aac", durationMs: 1_000, audioByteCount: Int64(bytes.count),
-            audioSHA256: AudioDigest.sha256Hex(data: bytes)
-        )
+        let manifest = RecordingManifest.sample(of: bytes, from: .appleWatch)
         return (manifest, source)
     }
 
@@ -206,11 +202,7 @@ struct RegressionAuditTests {
 
     private func recording(id: UUID = UUID(), offset: TimeInterval, transcripts: [Transcript] = []) -> StoredRecording {
         StoredRecording(
-            manifest: RecordingManifest(
-                id: id, createdAt: Date(timeIntervalSince1970: 1_796_060_000 + offset), sourceDevice: .iPhone,
-                audioFilename: "audio.aac", durationMs: 1_000, audioByteCount: 3,
-                audioSHA256: AudioDigest.sha256Hex(data: Data([1, 2, 3])), localeIdentifier: "de_DE"
-            ),
+            manifest: .sample(of: Data([1, 2, 3]), id: id, at: Date(timeIntervalSince1970: 1_796_060_000 + offset), locale: "de_DE"),
             audioURL: URL(fileURLWithPath: "/tmp/\(id.uuidString)/audio.aac"),
             transcriptsByEngine: Dictionary(uniqueKeysWithValues: transcripts.map { ($0.engine, $0) })
         )
