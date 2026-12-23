@@ -234,11 +234,17 @@ public final class TrainingStore: @unchecked Sendable {
     /// Holds a finished Warm Session clip (moved, never copied) and its record until the keyboard
     /// says whether the text went into a field capture allows. Only while capturing; otherwise,
     /// or on any failure, `audio` stays the caller's. Returns whether it was staged.
+    ///
+    /// `published` gives the keyboard the text and says whether it could; it runs only when the clip
+    /// can be staged, and nothing is unless it worked. The keyboard asks for the clip as soon as it
+    /// has the text, so both happen under the store's lock, which makes it wait for the clip.
     @discardableResult
-    public func stageWarmDictation(_ record: TrainingDictationRecord, audio: URL, jobID: String) -> Bool {
+    public func stageWarmDictation(
+        _ record: TrainingDictationRecord, audio: URL, jobID: String, once published: () -> Bool = { true }
+    ) -> Bool {
         guard TrainingCapture.isValidID(jobID), let data = try? Self.encoder.encode(record) else { return false }
         return withLock(orElse: false) {
-            guard readDevice()?.isCapturing == true, TrainingCapture.isValidID(record.id) else { return false }
+            guard readDevice()?.isCapturing == true, TrainingCapture.isValidID(record.id), published() else { return false }
             let folder = root.appendingPathComponent(Self.warmFolderName, isDirectory: true)
             let wav = folder.appendingPathComponent("\(jobID).wav")
             guard ensureDirectory(folder), (try? fileManager.moveItem(at: audio, to: wav)) != nil else { return false }

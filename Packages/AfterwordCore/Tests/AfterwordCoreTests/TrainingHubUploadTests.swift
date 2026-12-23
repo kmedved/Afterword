@@ -78,6 +78,12 @@ struct TrainingHubUploadTests {
         store.discardStagedWarm(jobID: dropped)
         #expect(files(in: root.appendingPathComponent(".warm")).isEmpty)
 
+        // The text couldn't be given to the keyboard: nothing is staged and the clip stays the caller's.
+        let refused = try wav(in: root)
+        #expect(!store.stageWarmDictation(record(at: now.timeIntervalSince1970, source: .iosWarmSession), audio: refused, jobID: job, once: { false }))
+        #expect(FileManager.default.fileExists(atPath: refused.path))
+        #expect(files(in: root.appendingPathComponent(".warm")).isEmpty)
+
         // Paused: nothing is staged and the clip stays the caller's.
         store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.paused = true }, now: now)
         let paused = try wav(in: root)
@@ -91,6 +97,24 @@ struct TrainingHubUploadTests {
         #expect(store.deleteEverything(now: now))
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".warm").path))
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".upload").path))
+    }
+
+    @Test("A keyboard that has the text before its clip is staged waits for the clip")
+    func warmStagingRace() async throws {
+        let store = phoneStore(at: root)
+        let job = UUID().uuidString
+        let clip = try wav(in: root)
+        let (texts, published) = AsyncStream.makeStream(of: Void.self)
+        let keyboard = Task.detached { [root] in
+            for await _ in texts { break }
+            return TrainingStore(root: root).keepStagedWarm(jobID: job) { $0.insertedText = "Sent." }
+        }
+        #expect(store.stageWarmDictation(record(at: now.timeIntervalSince1970, source: .iosWarmSession), audio: clip, jobID: job, once: {
+            published.yield()
+            Thread.sleep(forTimeInterval: 0.3)
+            return true
+        }))
+        #expect(await keyboard.value?.insertedText == "Sent.")
     }
 
     @Test("The hub's endpoint is used only when it names this very device, over HTTPS")
