@@ -17,7 +17,10 @@ public enum CohereWordAligner {
         melFrames: Int,
         offsetMs: Int
     ) -> [TimedTextPiece] {
-        let words = timedUnits(of: text)
+        // Only what follows whitespace carries the word mark, as in the text the model learned.
+        let words = text.split(whereSeparator: \.isWhitespace).flatMap { word in
+            timedUnits(of: String(word)).enumerated().map { (text: $1, startsWord: $0 == 0) }
+        }
         guard !words.isEmpty, encoderFrames > 0, melFrames > 0 else { return [] }
 
         let blank = alignment.blank
@@ -25,7 +28,7 @@ public enum CohereWordAligner {
         var tokens: [Int] = []
         let tokenRanges = words.map { word -> Range<Int> in
             let start = tokens.count
-            tokens += ctcTokens(for: word, pieceToID: pieceToID, blank: blank)
+            tokens += ctcTokens(for: word.text, startsWord: word.startsWord, pieceToID: pieceToID, blank: blank)
             return start..<tokens.count
         }
         guard !tokens.isEmpty else {
@@ -71,7 +74,7 @@ public enum CohereWordAligner {
             var end = endLow <= endHigh ? peak(1, in: endLow...endHigh) : max(start + minDuration, span.end)
             end = min(melFrames, max(start + 1, end))
             previousEnd = end
-            return TimedTextPiece(startMs: offsetMs + start * 10, endMs: offsetMs + end * 10, text: word)
+            return TimedTextPiece(startMs: offsetMs + start * 10, endMs: offsetMs + end * 10, text: word.text)
         }
     }
 
@@ -94,11 +97,13 @@ public enum CohereWordAligner {
         }
     }
 
-    /// Greedy longest-match CTC pieces for one word, falling back to its UTF-8 bytes.
-    private static func ctcTokens(for word: String, pieceToID: [String: Int], blank: Int) -> [Int] {
+    /// Greedy longest-match CTC pieces for one unit; a character without a piece is its UTF-8 bytes. The word mark
+    /// never is: alone it is the CTC blank, and three more tokens a character are more than the frames can hold.
+    private static func ctcTokens(for word: String, startsWord: Bool, pieceToID: [String: Int], blank: Int) -> [Int] {
         let cleaned = word.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "'" }
         guard !cleaned.isEmpty else { return [] }
-        let characters = Array("\u{2581}" + cleaned)
+        let mark: Character = "\u{2581}"
+        let characters = (startsWord ? [mark] : []) + Array(cleaned)
         var tokens: [Int] = []
         var position = 0
         while position < characters.count {
@@ -111,8 +116,10 @@ public enum CohereWordAligner {
                 tokens.append(match.id)
                 position += match.length
             } else {
-                for byte in String(characters[position]).utf8 {
-                    if let id = pieceToID[String(format: "<0x%02X>", byte)], id != blank { tokens.append(id) }
+                if characters[position] != mark {
+                    for byte in String(characters[position]).utf8 {
+                        if let id = pieceToID[String(format: "<0x%02X>", byte)], id != blank { tokens.append(id) }
+                    }
                 }
                 position += 1
             }

@@ -193,18 +193,18 @@ public enum TranscriptSegmentBuilder {
 
     private static func joinParts(_ parts: [String]) -> String {
         parts.reduce(into: "") { combined, part in
-            if let last = combined.last, let first = part.first,
-               !",.;:!?)]}".contains(first), !joinsWithoutSpace(last, first) {
+            if let first = part.first, !combined.isEmpty, !",.;:!?)]}".contains(first), !joinsWithoutSpace(combined, first) {
                 combined += " "
             }
             combined += part
         }
     }
 
-    /// Chinese and Japanese are written without spaces: none between two Han or Kana characters, or beside
-    /// full-width punctuation.
-    static func joinsWithoutSpace(_ last: Character, _ first: Character) -> Bool {
-        (last.isHanOrKana && first.isHanOrKana) || last.isFullWidthPunctuation || first.isFullWidthPunctuation
+    /// Chinese and Japanese are written without spaces: none between two Han or Kana characters, also with ASCII
+    /// punctuation between them ("很好,我们"), or beside full-width punctuation.
+    static func joinsWithoutSpace(_ text: String, _ next: Character) -> Bool {
+        text.last?.isFullWidthPunctuation == true || next.isFullWidthPunctuation
+            || (next.isHanOrKana && text.last { $0.isHanOrKana || $0.isLetter || $0.isNumber }?.isHanOrKana == true)
     }
 }
 

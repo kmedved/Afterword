@@ -329,7 +329,7 @@ public actor LiveTranscriptionSession {
         segments.reduce(into: "") { result, raw in
             let piece = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let next = piece.first else { return }
-            if let last = result.last, !TranscriptSegmentBuilder.joinsWithoutSpace(last, next), !(isCJK(last) && isCJK(next)) {
+            if let last = result.last, !TranscriptSegmentBuilder.joinsWithoutSpace(result, next), !(isCJK(last) && isCJK(next)) {
                 result += " "
             }
             result += piece
