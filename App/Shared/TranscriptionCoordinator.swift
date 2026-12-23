@@ -850,11 +850,8 @@ final class TranscriptionCoordinator {
         activeAttempt = nil
     }
 
-    func failure(for recordingID: UUID, engineID: String? = nil) -> TranscriptionFailureRecord? {
-        if let engineID {
-            return failures.first { $0.key.recordingId == recordingID && $0.key.engineId == engineID }
-        }
-        return failures.first { $0.key.recordingId == recordingID }
+    func failure(for recordingID: UUID) -> TranscriptionFailureRecord? {
+        failures.first { $0.key.recordingId == recordingID }
     }
 
     // MARK: - Standalone speaker identification
