@@ -5,13 +5,6 @@ import Testing
 /// Regression tests for bugs found in the December 2026 top-to-bottom audit.
 @Suite("Audit Regressions: Dates, Merges, Watch Intake, Queue, and Exports")
 struct RegressionAuditTests {
-    private func makeTempDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AfterwordAuditTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
     private struct DateBox: Codable, Equatable {
         let date: Date
     }

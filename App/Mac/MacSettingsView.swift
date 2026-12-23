@@ -23,12 +23,7 @@ final class MacSettingsNavigation: ObservableObject {
 
 struct MacSettingsView: View {
     @ObservedObject var store: AfterwordStore
-    @State private var selectedTab: MacSettingsTab
-
-    init(store: AfterwordStore, initialTab: MacSettingsTab = .general) {
-        self.store = store
-        _selectedTab = State(initialValue: initialTab)
-    }
+    @State private var selectedTab = MacSettingsTab.general
 
     var body: some View {
         TabView(selection: $selectedTab) {

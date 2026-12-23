@@ -7,21 +7,23 @@ set -euo pipefail
 #
 #   --out-dir DIR     Keep the synthesized fixtures, manifest, and JSON report in DIR
 #                     (default: a temporary directory deleted on exit).
-#   --json-out PATH   Write the verifier's JSON report to PATH as well.
+#   --json-out PATH   Write the JSON report to PATH as well.
+#   --no-gate-fail    Report a failed gate without exiting 1 (always so with --dictation-engine all).
+#   --quiet           Print only the category and summary lines.
 #   --list            Print the corpus and exit (no binary needed).
-#   Anything else (for example --dictation-engine all, --download-ctc, --no-gate-fail, --quiet,
-#   --parakeet-variant ID) is passed to the verifier.
+#   Anything else (for example --dictation-engine all, --download-ctc, --parakeet-variant ID) is passed to
+#   the verifier.
 #
 # The corpus (scripts/dictation-g2-corpus.tsv) is 40 synthetic prompts (no private data): 8 each of names, code symbols,
 # CLI flags, amounts, and prose controls, spoken by four stock macOS voices. CLI prompts go to the
 # Terminal profile and the rest to T3 Code's prompt profile, as they would be dictated. Each prompt is
 # rendered with `say` and converted to 16 kHz mono WAV, so the same macOS version produces the
-# same audio on any Mac. The verifier (Afterword-Mac --verify-dictation-g2) reports overall WER
-# against each reference, the exact dictionary/code-token hit rate (baseline vs. dictionary,
-# project symbols, and coding profile), the prose false-rewrite rate, and a per-category
-# breakdown, and fails the gate on any prose regression.
+# same audio on any Mac. The app (Afterword-Mac --verify-dictation-g2) writes each clip's text and timings;
+# scripts/dictation-g2-score.py reports overall WER against each reference, the exact dictionary/code-token hit
+# rate (baseline vs. dictionary, project symbols, and coding profile), the prose false-rewrite rate, and a
+# per-category breakdown, and fails the gate on any prose regression.
 
-usage() { sed -n '4,15p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '4,16p' "$0" | sed 's/^# \{0,1\}//'; }
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BINARY=""
@@ -29,10 +31,12 @@ OUT_DIR=""
 JSON_OUT=""
 LIST_ONLY=0
 PASSTHROUGH=()
+SCORE_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out-dir) OUT_DIR="${2:?--out-dir needs a directory}"; shift 2 ;;
     --json-out) JSON_OUT="${2:?--json-out needs a path}"; shift 2 ;;
+    --no-gate-fail|--quiet) SCORE_ARGS+=("$1"); shift ;;
     --list) LIST_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; PASSTHROUGH+=("$@"); break ;;
@@ -126,19 +130,20 @@ manifest = {
 json.dump(manifest, open(out_dir + "/manifest.json", "w"), indent=2)
 ' "$REPO_ROOT" "$OUT_DIR" "$VOICE_MAP"
 
+ROWS="$OUT_DIR/g2-rows.json"
 REPORT="$OUT_DIR/g2-report.json"
+rm -f "$ROWS" "$REPORT"
 VERIFIER_ARGS=(--seed-demo -ApplePersistenceIgnoreState YES
-  --verify-dictation-g2 "$OUT_DIR/manifest.json" --json-out "$REPORT")
+  --verify-dictation-g2 "$OUT_DIR/manifest.json" --json-out "$ROWS")
 # Default Parakeet variant unless the caller picked one.
 if [[ " ${PASSTHROUGH[*]-} " != *" --parakeet-variant "* ]]; then
   VERIFIER_ARGS+=(--parakeet-variant fluid-speech-pro)
 fi
-
-set +e
 "$BINARY" "${VERIFIER_ARGS[@]}" ${PASSTHROUGH[@]+"${PASSTHROUGH[@]}"}
-STATUS=$?
-set -e
 
+STATUS=0
+/usr/bin/python3 -I "$REPO_ROOT/scripts/dictation-g2-score.py" "$OUT_DIR/manifest.json" "$ROWS" "$REPORT" \
+  ${SCORE_ARGS[@]+"${SCORE_ARGS[@]}"} || STATUS=$?
 if [[ -n "$JSON_OUT" && -f "$REPORT" ]]; then
   cp "$REPORT" "$JSON_OUT"
   echo "[G2] Copied JSON report to $JSON_OUT"

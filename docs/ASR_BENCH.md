@@ -14,8 +14,8 @@ in `~/Library/Caches/afterword-bench/`; runs live in `~/Library/Application Supp
 | `scripts/asr-bench/score.py` | Scores a rows file (or re-scores a ledger run) under the bench's rules. |
 | `scripts/asr-bench/compare.py` | Paired cluster-bootstrap comparisons, LocalVQE on/off pairs, and the adoption gate. |
 | `scripts/asr-bench/frontier.py` | Accuracy-vs-speed Pareto frontiers per Mac model, written to `frontier.json`. |
-| `scripts/asr-bench/rescore_legacy.py` | Re-scores old shootout rows (the 545-clip keyboard fixtures) old way vs new way. |
 | `scripts/asr-bench/corpora/prep.py` | Downloads and prepares the public meeting and far-field suites. |
+| `scripts/asr-bench/corpora/keyboard_fixtures.py` | Makes `keyboard-fixtures-v1` from the keyboard bench's clips. |
 | `scripts/asr-bench/vault.py` | The hub-only private gold set: sample, draft, label, audit, build the private suite ([below](#private-gold-set-p4)). |
 | `scripts/asr-bench/asrbench/` | The library: suites, ledger, scoring, alignment, statistics, normalizers. |
 | `scripts/asr-bench/tests/` | Standard-library unit tests (run by `scripts/verify-all.sh`). |
@@ -59,6 +59,9 @@ python3 -I scripts/asr-bench/run.py --app $APP --suite notsofar1-eval-sc \
 # Latency: repeats each clip (default 11, the first is dropped as warm-up); refuse to start unless idle
 python3 -I scripts/asr-bench/run.py --app $APP --suite keyboard-fixtures --engine cohere-2b --mode latency --require-idle
 ```
+
+A push-to-talk latency run leaves out clips over 30 s and says how many (`keyboard-fixtures` has two), because the
+gate and the frontier accept no run with longer ones. `--clip-ids` runs exactly the clips it names.
 
 `--ledger` defaults to `~/Library/Application Support/Afterword/Bench/`; a ledger inside a git checkout is refused.
 Before every run the suite's audio is checked against its SHA-256s (a size and modification-time cache keeps that
@@ -107,7 +110,8 @@ Each run is a new directory `Bench/runs/<UTC>_<run_id>/` holding `rows.jsonl` (t
 `run.json` is written last, by rename, so a directory without it was interrupted and is ignored (an unreadable
 `run.json` is skipped with a warning). If scoring a run fails, its directory keeps the rows, `app.log` and
 `unscored.json` (what ran and the error) but no `run.json`; `run.py` goes on with the next engine and exits non-zero.
-`run.json` records the git commit and whether the tree was dirty, the bench scripts' SHA-256, the build
+`run.json` records the bench scripts' git commit and whether their tree was dirty (`scripts_git_sha`,
+`scripts_git_dirty`; the app may come from another commit), the bench scripts' SHA-256, the build
 configuration and optimization, the app binary's SHA-256, the engine, variant, backend, model folder and its
 SHA-256, the bench path, LocalVQE and diarization, the Mac's model, chip, RAM and macOS build, power source, `pmset`
 thermal state, GPU busy and load average before and after, the app's thermal state before and after, the suite ID,
@@ -340,13 +344,6 @@ hourly (`--dry-run` prints the plist, `--uninstall` removes it); install it from
 **Privacy.** Every command prints counts, salted ids and engine names only; never a title, transcript, speaker name,
 recording ID or library path (tests grep all CLI output and every vault file for them). The labeling page shows
 private text only on the owner's own screen. Tests use generated audio only (tones, noise, `say`).
-
-## Old shootout rows
-
-`rescore_legacy.py LABEL=rows.jsonl ...` builds `keyboard-fixtures-v1` from the fixtures' `index.json` and prints,
-per rows file, the old scorer's blended WER next to the new per-provenance numbers under both normalizers, then
-paired verdicts against the first file. Under the new rules the dictation sentences (script references) and the
-recorded speech (human-checked) are reported apart.
 
 ## Invariants
 

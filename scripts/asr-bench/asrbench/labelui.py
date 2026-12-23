@@ -366,7 +366,9 @@ async function open(id){
       const typeBtn = document.createElement("button"); typeBtn.type = "button"; typeBtn.className = "typeit";
       typeBtn.innerHTML = "<kbd>T</kbd>type"; typeBtn.addEventListener("click", () => { focusSpan(spanEls.indexOf(s)); startTyping(s); });
       const input = document.createElement("input"); input.hidden = true; input.placeholder = "what was said";
-      input.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); choose(s, {choice: "typed", typed: input.value}); input.blur(); move(1); } });
+      const type = () => choose(s, {choice: "typed", typed: input.value});
+      input.addEventListener("input", type);  // typing over a picked option replaces it, saved with or without Enter
+      input.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); type(); input.blur(); move(1); } });
       const unsure = document.createElement("button"); unsure.type = "button"; unsure.className = "unsure";
       unsure.innerHTML = "<kbd>?</kbd>can't tell"; unsure.addEventListener("click", () => { focusSpan(spanEls.indexOf(s)); choose(s, {choice: "unsure"}); });
       s.append(typeBtn, input, unsure); s.addEventListener("click", e => { if (e.target === s || e.target === num) { focusSpan(spanEls.indexOf(s)); replaySpan(); } });
@@ -410,7 +412,6 @@ async function save(){
     body.items = current.items.map((item, i) => {
       if (item.type === "text") return {text: document.querySelector('.agree[data-i="' + i + '"]').textContent};
       const s = document.querySelector('.span[data-i="' + i + '"]');
-      if (s.answer && s.answer.choice === "typed") s.answer.typed = s.querySelector("input").value;
       return s.answer || {};
     });
   } else body.text = $("text").value;

@@ -36,7 +36,7 @@ TEAM_ID="${DEVELOPMENT_TEAM:-$(read_xcconfig DEVELOPMENT_TEAM "$SIGNING_LOCAL" |
 [[ -n "$TEAM_ID" ]] || { echo "Missing DEVELOPMENT_TEAM (set env var or App/Config/Signing.local.xcconfig)." >&2; exit 2; }
 [[ -f "$SCHEMA" ]] || { echo "Missing schema file: $SCHEMA" >&2; exit 2; }
 
-TOKEN_ARGS=()
+TOKEN_ARGS=() # expanded as ${A[@]+"${A[@]}"}: macOS's own bash calls an empty array unbound
 if [[ -n "${CLOUDKIT_MANAGEMENT_TOKEN:-}" ]]; then
   TOKEN_ARGS=(--token "$CLOUDKIT_MANAGEMENT_TOKEN")
 fi
@@ -47,7 +47,7 @@ shift || true
 case "$CMD" in
   validate)
     echo "[CloudKit] Validating $SCHEMA against $CONTAINER_ID (development, team $TEAM_ID)..."
-    xcrun cktool validate-schema "${TOKEN_ARGS[@]}" \
+    xcrun cktool validate-schema ${TOKEN_ARGS[@]+"${TOKEN_ARGS[@]}"} \
       --team-id "$TEAM_ID" \
       --container-id "$CONTAINER_ID" \
       --environment development \
@@ -56,7 +56,7 @@ case "$CMD" in
     ;;
   import)
     echo "[CloudKit] Validating & importing $SCHEMA into $CONTAINER_ID (development, team $TEAM_ID)..."
-    xcrun cktool import-schema "${TOKEN_ARGS[@]}" \
+    xcrun cktool import-schema ${TOKEN_ARGS[@]+"${TOKEN_ARGS[@]}"} \
       --team-id "$TEAM_ID" \
       --container-id "$CONTAINER_ID" \
       --environment development \
@@ -72,14 +72,14 @@ case "$CMD" in
     ENV_NAME="${1:-development}"
     OUT_FILE="${2:-}"
     if [[ -n "$OUT_FILE" ]]; then
-      xcrun cktool export-schema "${TOKEN_ARGS[@]}" \
+      xcrun cktool export-schema ${TOKEN_ARGS[@]+"${TOKEN_ARGS[@]}"} \
         --team-id "$TEAM_ID" \
         --container-id "$CONTAINER_ID" \
         --environment "$ENV_NAME" \
         --output-file "$OUT_FILE"
       echo "[OK] Exported $ENV_NAME schema to $OUT_FILE"
     else
-      xcrun cktool export-schema "${TOKEN_ARGS[@]}" \
+      xcrun cktool export-schema ${TOKEN_ARGS[@]+"${TOKEN_ARGS[@]}"} \
         --team-id "$TEAM_ID" \
         --container-id "$CONTAINER_ID" \
         --environment "$ENV_NAME"

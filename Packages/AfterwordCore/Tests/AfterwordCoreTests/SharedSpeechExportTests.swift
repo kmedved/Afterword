@@ -4,13 +4,6 @@ import Testing
 
 @Suite("SharedSpeechExport (Narrow Shared-Speech Contract)")
 struct SharedSpeechExportTests {
-    private func makeTempDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("afterword-shared-speech-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
     @Test("Contract paths and DictationVocabulary JSON round-trip match Option A byte-for-byte")
     func vocabularyMirrorRoundTripAndIdempotence() throws {
         let root = try makeTempDir()

@@ -81,7 +81,7 @@ class PrivateScoresTests(AudioFixtures, unittest.TestCase):
         loop = private["repetition_loops"][0]["loops"][0]
         self.assertEqual(loop, {"ngram_words": 1, "repeats": 8, "start_word": 0})
         self.assertNotIn("secretword", json.dumps(private))
-        self.assertNotIn("secretword", score.report(private))
+        self.assertNotIn("secretword", scoring.report(private))
 
     def test_private_out_only_inside_the_vault(self):
         v = V.Vault(self.tmp / "vault", self.library, salt=SALT, exclude=False)

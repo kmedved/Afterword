@@ -4,19 +4,24 @@
 
 System-wide push-to-talk on the Mac: hold **Right Option** (default) in any text field, speak,
 release, and the text is inserted where the cursor is. It is the Mac half of replacing Aqua Voice,
-Hex, and Superwhisper ([V2_DICTATION_ROADMAP.md](V2_DICTATION_ROADMAP.md)).
+Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
+([UPSTREAM.md](../Packages/AfterwordKeyboardKit/UPSTREAM.md), [DECISIONS.md](DECISIONS.md) sections 10 to 15).
 
 ## Invariants (dictation-specific, on top of the five in AGENTS.md)
 
 - **Dictation audio is ephemeral.** It lives in memory only: never written to disk, never in the
   recordings library, never in CloudKit. The history is local, text-only, and pruned.
-  *Personal-build exception:* with Settings › Dictation › Training turned on (owner builds only,
-  compiled out of every distributed build), push-to-talk dictations are kept in the local
-  `TrainingVault` for the chosen window (default 21 days) and then deleted
-  ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)).
+  *Personal-build exceptions* (compiled out of every distributed build,
+  [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)): with Settings › Dictation › Training on, as it is by
+  default, push-to-talk dictations are kept in the local `TrainingVault` for the chosen window
+  (default 21 days) and then deleted; and a Mac without Cohere 2B also sends each dictation to the
+  owner's hub, which transcribes it in memory.
 - **No silent engine fallback.** An explicitly chosen engine whose model isn't installed is an
   error in the HUD, never a different engine. The dictation model store never downloads and never
   deletes; Settings → Transcription manages models, and Remove unloads dictation's copy first.
+  Cleanup is different by design: if its engine fails or is late, the formatter's text goes in.
+- **CloudKit gets small records only:** the dictionary, replacements, app profiles and project
+  symbols, in the `Library` zone. Nothing that makes an iPhone download audio.
 - **Never into a secure field.** Text bound for a password field is not inserted and not recorded.
 - **Never into the wrong place.** If focus changes between release and insertion, the text is kept
   for **Paste Last** (⌃⌥⌘V) instead of being typed elsewhere.
@@ -213,14 +218,16 @@ cd Packages/AfterwordCore && swift test
 # Debug Mac build, then the latency bench (no mic, no insertion, nothing in the library)
 xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'platform=macOS,arch=arm64' CODE_SIGNING_ALLOWED=NO build
 say -v Samantha -o /tmp/dictation-8s.aiff "…" && afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/dictation-8s.aiff /tmp/dictation-8s.wav
-<Debug app>/Contents/MacOS/Afterword --verify-dictation /tmp/dictation-8s.wav --runs 30
+<Debug app>/Contents/MacOS/Afterword-Mac --seed-demo -ApplePersistenceIgnoreState YES --verify-dictation /tmp/dictation-8s.wav --runs 30
+# The same over 2, 8, 15 and 30 s in three voices, through the real capture path (gate G1)
+scripts/dictation-fixtures.sh && scripts/dictation-bench.sh <Debug app>/Contents/MacOS/Afterword-Mac 10 [--contend]
 
-# Phase 2 coding-accuracy gate (G2), Cohere 2 / Nano, and Phase 4 cleanup verifiers
+# Phase 2 coding-accuracy gate (G2), Cohere on a suite with speakers (docs/ASR_BENCH.md), and Phase 4 cleanup
 scripts/dictation-g2-bench.sh <Debug app>/Contents/MacOS/Afterword-Mac
-<Debug app>/Contents/MacOS/Afterword-Mac --seed-demo -ApplePersistenceIgnoreState YES --verify-cohere <audio> --cohere-variant both --with-diarize
+python3 -I scripts/asr-bench/run.py --app <Debug -O app>/Contents/MacOS/Afterword-Mac --suite notsofar1-eval-sc --engine cohere-2b --diarize
 <Debug app>/Contents/MacOS/Afterword-Mac --seed-demo -ApplePersistenceIgnoreState YES --verify-cleanup
 
-# Cross-app matrix (signed Debug build with Accessibility): the microphone reads a fixture, and
+# Insertion into another app (signed Debug build with Accessibility): the microphone reads a fixture, and
 # the helper makes Afterword press its own hotkey (real HID events through the event tap)
 open -n --env AFTERWORD_DICTATION_FIXTURE=/tmp/afterword-dictation-fixtures/dictation-02s-samantha.wav <signed Debug>/Afterword-Mac.app
 swift scripts/dictation-matrix.swift clipboard-set
@@ -259,7 +266,10 @@ Corpus: 48 technical/coding/DARKO/Afterword clips + 80 sanitized real user promp
 - `30s` (`n=9`): key-up→paste **p50 100 ms, p95 110 ms** (max 110 ms) — **PASS**
 - Empty runs: `0/36`.
 
-### M3 — Automated Cross-App Insertion Matrix (`scripts/dictation-matrix-run.py`, signed `Afterword.app`)
+### M3 — Automated Cross-App Insertion Matrix (signed `Afterword.app`)
+
+Run by `scripts/dictation-matrix-run.py`, last in the repository at `e34bfcc`. By hand, use
+`scripts/dictation-matrix.swift` as above.
 
 | Target App | Method | Release → Insert | Exact 1× | Clipboard Restored | Notes |
 | --- | --- | --- | --- | --- | --- |

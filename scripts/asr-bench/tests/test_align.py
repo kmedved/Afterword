@@ -1,10 +1,19 @@
 import random
 import unittest
+from unittest import mock
 
-from asrbench import align
+from asrbench import align, scoring
 
 
 class AlignTests(unittest.TestCase):
+    def test_long_recordings_align_the_same_on_every_core(self):
+        rng = random.Random(3)
+        texts = [[f"w{rng.randint(0, 400)}" for _ in range(300)] for _ in range(6)]
+        pairs = [(ref, [w for w in ref if rng.random() > 0.1]) for ref in texts]
+        alone = scoring.align_all(pairs)
+        with mock.patch.object(scoring, "PARALLEL_ALIGNMENT", 0):
+            self.assertEqual(scoring.align_all(pairs), alone)
+
     def test_matches_naive_dynamic_programming(self):
         rng = random.Random(11)
         vocab = [f"w{i}" for i in range(12)]

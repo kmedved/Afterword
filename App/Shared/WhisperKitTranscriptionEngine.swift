@@ -504,15 +504,13 @@ struct WhisperKitTranscriptionEngine: TranscriptionEngine, Sendable {
 #endif
 
 #if os(macOS) && DEBUG
-/// Debug-only harness for `--verify-asr-bench`: one WhisperKit model folder (for example a
-/// whisperkittools conversion of a fine-tuned Whisper) over in-memory 16 kHz samples, English,
-/// greedy, no timestamps, optionally primed with a dictionary prompt.
+/// Debug-only harness for `--verify-asr-bench`: one WhisperKit model over in-memory 16 kHz samples,
+/// English, greedy, no timestamps.
 final class WhisperKitBenchRunner: @unchecked Sendable {
     private let pipe: WhisperKit
     private let options: DecodingOptions
-    let promptTokenCount: Int
 
-    init(modelFolder: URL, prompt: String?) async throws {
+    init(modelFolder: URL) async throws {
         let config = WhisperKitConfig(
             modelFolder: modelFolder.path,
             tokenizerFolder: modelFolder,
@@ -522,15 +520,7 @@ final class WhisperKitBenchRunner: @unchecked Sendable {
             load: true,
             download: false
         )
-        let pipe = try await WhisperKit(config)
-        var promptTokens: [Int]?
-        if let prompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty,
-           let tokenizer = pipe.tokenizer {
-            promptTokens = tokenizer.encode(text: " " + prompt)
-                .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
-        }
-        self.pipe = pipe
-        self.promptTokenCount = promptTokens?.count ?? 0
+        self.pipe = try await WhisperKit(config)
         self.options = DecodingOptions(
             verbose: false,
             task: .transcribe,
@@ -541,7 +531,6 @@ final class WhisperKitBenchRunner: @unchecked Sendable {
             skipSpecialTokens: true,
             withoutTimestamps: true,
             wordTimestamps: false,
-            promptTokens: promptTokens,
             chunkingStrategy: .vad
         )
     }

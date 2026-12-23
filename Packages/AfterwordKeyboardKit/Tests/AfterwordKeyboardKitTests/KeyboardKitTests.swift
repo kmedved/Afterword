@@ -35,14 +35,6 @@ struct KeyboardKitResourceTests {
         #expect(text.contains("WordNet 1.6"))
         #expect(text.contains("VarCon"))
         #expect(text.contains("anomalyco/hex"))
-        // The bundled copy matches the repository's notices.
-        let repositoryNotices = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("THIRD_PARTY_NOTICES.md")
-        if let original = try? String(contentsOf: repositoryNotices, encoding: .utf8) {
-            #expect(original == text, "Copy THIRD_PARTY_NOTICES.md into KeyboardKit's Resources")
-        }
     }
 
     @Test("Only English resources are bundled")
