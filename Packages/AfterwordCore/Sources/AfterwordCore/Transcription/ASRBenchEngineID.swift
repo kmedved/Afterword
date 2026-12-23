@@ -47,7 +47,7 @@ public struct ASRBenchEngineID: Sendable, Equatable, Hashable {
     }
 
     /// The engine `raw` names, or nil when it names none (an unknown preset, or a preset under the
-    /// wrong family). Bare `whisperkit` is not a preset: the bench takes it with an explicit model folder.
+    /// wrong family). Bare `whisperkit` is not a preset.
     public static func resolve(_ raw: String) -> ASRBenchEngineID? {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         switch name {

@@ -1142,55 +1142,6 @@ actor CohereModelStore {
         }
     }
 
-    /// Verifies every file listed in `<modelDir>/SHA256SUMS` using streaming SHA-256 (Core ML installs).
-    nonisolated func verifyInstalledSHA256(variant: String) throws -> Int {
-        let dir = modelDirectory(for: variant)
-        let sumsURL = dir.appendingPathComponent("SHA256SUMS")
-        guard FileManager.default.fileExists(atPath: sumsURL.path) else {
-            throw TranscriptionError.failed(reason: "Cohere SHA256SUMS manifest is missing for '\(variant)'.")
-        }
-        let manifestText = try String(contentsOf: sumsURL, encoding: .utf8)
-        let entries = try CohereModelCatalog.parseSHA256Sums(manifestText)
-        for entry in entries {
-            let fileURL = dir.appendingPathComponent(entry.relativePath)
-            guard FileManager.default.fileExists(atPath: fileURL.path) else {
-                throw TranscriptionError.failed(reason: "Missing Cohere model file: \(entry.relativePath)")
-            }
-            let actual = try Self.streamingSHA256Hex(fileURL: fileURL)
-            guard actual == entry.sha256 else {
-                throw TranscriptionError.failed(reason: "SHA-256 mismatch for Cohere file '\(entry.relativePath)'.")
-            }
-        }
-        return entries.count
-    }
-
-    /// Verifies a Metal 4 model directory (`index.json` schema, page-aligned `weights.bin`, and vocab files).
-    nonisolated func verifyInstalledMetal(variant: String) throws -> Int {
-        let dir = metalModelDirectory(for: variant)
-        let indexURL = dir.appendingPathComponent("index.json")
-        let weightsURL = dir.appendingPathComponent("weights.bin")
-        guard FileManager.default.fileExists(atPath: indexURL.path),
-              FileManager.default.fileExists(atPath: weightsURL.path) else {
-            throw TranscriptionError.failed(reason: "Cohere Metal 4 files missing for '\(variant)'.")
-        }
-        let index = try JSONDecoder().decode(CohereMetalIndex.self, from: Data(contentsOf: indexURL))
-        guard index.format_version >= CohereMetalModelConverter.currentFormatVersion else {
-            throw TranscriptionError.failed(reason: "Outdated Cohere Metal 4 format v\(index.format_version).")
-        }
-        let attrs = try FileManager.default.attributesOfItem(atPath: weightsURL.path)
-        let fileSize = (attrs[.size] as? Int) ?? 0
-        guard fileSize > 0, fileSize % CohereMetalModelConverter.pageAlignment == 0 else {
-            throw TranscriptionError.failed(reason: "Cohere Metal 4 weights.bin is not page-aligned (\(fileSize) bytes).")
-        }
-        if let failure = CohereMetalModelConverter.validationFailure(index, weightsByteCount: fileSize) {
-            throw TranscriptionError.failed(reason: "Cohere Metal 4 model for '\(variant)' is damaged: \(failure).")
-        }
-        if CohereMetalModelConverter.containsQuantizedTensors(index), !CohereMetalAvailability.supportsQuantizedWeights {
-            throw TranscriptionError.failed(reason: "Cohere Metal 4 model for '\(variant)' holds INT8/4-bit weights, which need an M3 or newer GPU.")
-        }
-        return index.tensors.count
-    }
-
     /// Converts a local HuggingFace snapshot directory (`model.safetensors`, `config.json`, etc.)
     /// directly into the Metal 4 store in pure Swift (zero Python).
     func installMetalModel(

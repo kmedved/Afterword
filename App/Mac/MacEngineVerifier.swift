@@ -1046,7 +1046,7 @@ extension MacEngineVerifier {
                 guard path != .recording, let folder else {
                     return .file(WhisperKitTranscriptionEngine(modelVariant: variant, modelStore: store))
                 }
-                let runner = try await WhisperKitBenchRunner(modelFolder: folder, prompt: nil)
+                let runner = try await WhisperKitBenchRunner(modelFolder: folder)
                 return .samples { samples, _ in (try await runner.transcribe(samples), "whisperkit", nil) }
             }
         case .appleSpeech:
