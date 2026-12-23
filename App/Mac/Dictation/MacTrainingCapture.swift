@@ -2,6 +2,7 @@
 import AfterwordCore
 import AppKit
 import Network
+import os
 import SwiftUI
 
 /// Personal builds only (`docs/TRAINING_CAPTURE.md`): the Mac's Training Capture vault
@@ -485,7 +486,7 @@ final class MacTrainingHub: ObservableObject {
     private var pending: DispatchWorkItem?
     private var pendingAt: Date?
     private var again = false
-    /// When the last handoff the hub filed began (nil: send every day).
+    /// When the last handoff began (nil: send every day, as after one the hub didn't file).
     private var filedThrough: Date?
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
@@ -548,14 +549,15 @@ final class MacTrainingHub: ObservableObject {
             return
         }
         isHandingOff = true
-        let vault = vault, since = filedThrough, started = Date()
+        let vault = vault, since = filedThrough
+        filedThrough = Date()  // stays nil if a full handoff is asked for while this one runs
         Task.detached(priority: .utility) {
             let error = MacTrainingHubClient.handOff(vault: vault, host: host, changedSince: since)
             await MainActor.run {
                 let hub = MacTrainingHub.shared
                 hub.isHandingOff = false
                 hub.lastError = error
-                hub.filedThrough = error == nil ? started : nil
+                if error != nil { hub.filedThrough = nil }
                 MacTrainingCapture.shared.refresh()
                 if hub.again {
                     hub.again = false
@@ -680,7 +682,7 @@ enum MacTrainingHubClient {
         let snapshot = work.appendingPathComponent("Training", isDirectory: true)
         let archive = work.appendingPathComponent("handoff.tar")
         guard (try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) != nil,
-              store.exportSnapshot(to: snapshot, changedSince: changedSince?.timeIntervalSince1970) else {
+              store.exportSnapshot(to: snapshot, changedSince: changedSince.map { $0.timeIntervalSince1970 - TrainingHubUploader.snapshotSlack }) else {
             return "Couldn't copy this Mac's dictations for the hub."
         }
         let tarred = MacProcess.run(tar, ["-c", "-f", archive.path, "--no-mac-metadata", "-C", snapshot.path, "."],
@@ -1060,7 +1062,6 @@ enum MacProcess {
         process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
         process.standardOutput = out.pipe
         process.standardError = err.pipe
-        let started = Date()
         do {
             switch input {
             case .none:
@@ -1085,13 +1086,17 @@ enum MacProcess {
         }
         out.start(in: group)
         err.start(in: group)
-        let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        let timedOut = OSAllocatedUnfairLock(initialState: false)
+        let watchdog = DispatchWorkItem {
+            guard process.isRunning else { return }
+            timedOut.withLock { $0 = true }
+            process.terminate()
+        }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
         process.waitUntilExit()
-        let timedOut = Date().timeIntervalSince(started) >= timeout
         watchdog.cancel()
         group.wait()
-        return Output(status: process.terminationStatus, stdout: out.data, stderr: err.data, timedOut: timedOut)
+        return Output(status: process.terminationStatus, stdout: out.data, stderr: err.data, timedOut: timedOut.withLock { $0 })
     }
 }
 #endif

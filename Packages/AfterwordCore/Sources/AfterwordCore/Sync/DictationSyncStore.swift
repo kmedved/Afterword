@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// What one synced dictionary record holds.
-public enum DictationValue: Codable, Equatable, Sendable {
+public enum DictationValue: Equatable, Sendable {
     case term(String)
     case replacement(from: String, to: String)
     case profile(bundleID: String, DictationAppProfile)
@@ -10,18 +10,21 @@ public enum DictationValue: Codable, Equatable, Sendable {
 
 /// One personal-dictionary word, word replacement or per-app profile, synced as its own record in the CloudKit
 /// `Library` zone (never triggering audio downloads — Invariant #3).
-public struct SyncedDictationEntry: Codable, Equatable, Sendable, Identifiable {
+public struct SyncedDictationEntry: Equatable, Sendable, Identifiable {
     /// The record name. Words (`dterm-<hash>`) and app profiles (`dprof-<hash>`) get theirs from what they say, so
     /// the same word added on two devices is one record; replacements have a UUID (`drep-<uuid>`).
     public let id: String
     /// Nil once deleted.
     public var value: DictationValue?
     public var modifiedAt: Date
+    /// A profile's app, kept once the profile is deleted: older builds refuse a deletion that doesn't name it.
+    public let bundleID: String?
 
-    public init(id: String, value: DictationValue?, modifiedAt: Date) {
+    public init(id: String, value: DictationValue?, modifiedAt: Date, bundleID: String? = nil) {
         self.id = id
         self.value = value
         self.modifiedAt = AfterwordJSONCoding.millisecondRounded(modifiedAt)
+        if case .profile(let app, _) = value { self.bundleID = app } else { self.bundleID = bundleID }
     }
 
     /// Deletes win ties, so a stale copy never brings back a removed word; adding it again later does.
@@ -35,6 +38,10 @@ public struct SyncedDictationEntry: Codable, Equatable, Sendable, Identifiable {
     public static func termID(_ term: String) -> String { "dterm-" + hash(term) }
     public static func profileID(_ bundleID: String) -> String { "dprof-" + hash(bundleID) }
     public static func replacementID(_ id: UUID) -> String { "drep-" + id.uuidString.lowercased() }
+    /// `replacementID` undone; nil for a word or profile.
+    public static func replacementUUID(_ id: String) -> UUID? {
+        id.hasPrefix("drep-") ? UUID(uuidString: String(id.dropFirst(5))) : nil
+    }
 
     private static func hash(_ text: String) -> String {
         SHA256.hash(data: Data(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().utf8))
@@ -47,7 +54,7 @@ public struct SyncedDictationEntry: Codable, Equatable, Sendable, Identifiable {
 /// Local changes are found with a three-way merge: the preferences against the ledger, with `base`
 /// as their last common version. So a synced word the preferences don't show yet is never taken for
 /// a deletion, and a word the ledger hasn't seen yet is never removed from the preferences.
-public struct DictationSyncLedger: Codable, Equatable, Sendable {
+public struct DictationSyncLedger: Equatable, Sendable {
     typealias Values = [String: DictationValue]
 
     public var entries: [String: SyncedDictationEntry] = [:]
@@ -77,9 +84,7 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
         }
         for (bundleID, profile) in (profiles?.overrides ?? [:]).sorted(by: { $0.key > $1.key }) {
             let id = SyncedDictationEntry.profileID(bundleID)
-            var known = bundleID
-            if case .profile(let spelling, _)? = entries[id]?.value { known = spelling }
-            out[id] = .profile(bundleID: known, profile)
+            out[id] = .profile(bundleID: entries[id]?.bundleID ?? bundleID, profile)
         }
         return out
     }
@@ -100,7 +105,7 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
         for id in Set(entries.keys).union(local.keys) where Self.isTracked(id, appProfiles) {
             guard Self.isLocalChange(local[id], base: base?[id], ledger: entries[id]?.value) else { continue }
             let after = entries[id].map { $0.modifiedAt.addingTimeInterval(0.001) } ?? now
-            entries[id] = SyncedDictationEntry(id: id, value: local[id], modifiedAt: max(now, after))
+            entries[id] = SyncedDictationEntry(id: id, value: local[id], modifiedAt: max(now, after), bundleID: entries[id]?.bundleID)
             dirty.insert(id)
         }
         matchBase(vocabulary: vocabulary, appProfiles: appProfiles)
@@ -172,7 +177,7 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
             case .term(let term):
                 if let termIndex { vocabulary.terms[termIndex] = term } else { added.terms.append(term) }
             case .replacement(let from, let to):
-                guard let id = UUID(uuidString: String(change.id.dropFirst(5))) else { continue }
+                guard let id = SyncedDictationEntry.replacementUUID(change.id) else { continue }
                 let rule = DictationReplacement(id: id, from: from, to: to)
                 if let ruleIndex { vocabulary.replacements[ruleIndex] = rule } else if includingReplacement(rule) { added.replacements.append(rule) }
             case .profile:
@@ -209,36 +214,66 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
     // MARK: - Persistence
 
     public static func load(from url: URL) -> DictationSyncLedger {
-        guard let data = try? Data(contentsOf: url) else { return DictationSyncLedger() }
-        let decoder = AfterwordJSONCoding.makeDecoder()
-        return (try? decoder.decode(DictationSyncLedger.self, from: data))
-            ?? (try? decoder.decode(LedgerBeforeEntries.self, from: data))?.upgraded
-            ?? DictationSyncLedger()
+        guard let data = try? Data(contentsOf: url),
+              let file = try? AfterwordJSONCoding.makeDecoder().decode(LedgerFile.self, from: data) else { return DictationSyncLedger() }
+        return file.ledger
     }
 
     public func save(to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try AfterwordJSONCoding.makeEncoder().encode(self).writePrivately(to: url)
+        try AfterwordJSONCoding.makeEncoder().encode(LedgerFile(self)).writePrivately(to: url)
     }
 }
 
-/// The file builds before December 2026's cleanup wrote: words, replacements and profiles in tables of their own.
-/// Read once on each device, then rewritten. Remove when every device has launched a newer build.
-private struct LedgerBeforeEntries: Decodable {
-    struct Term: Decodable { let id: String, term: String, modifiedAt: Date, deletedAt: Date? }
-    struct Rule: Decodable { let id: UUID, from: String, to: String, modifiedAt: Date, deletedAt: Date? }
-    struct Profile: Decodable { let id: String, bundleID: String, profile: DictationAppProfile?, modifiedAt: Date, deletedAt: Date? }
-    struct Base: Decodable { let terms: [String: String], replacements: [UUID: DictationReplacement], appProfiles: [String: DictationAppProfile] }
-    let terms: [String: Term], replacements: [UUID: Rule], appProfiles: [String: Profile], base: Base?
+/// `DictationSyncLedger.json`: words, replacements and profiles in tables of their own, as every released build writes
+/// it, so a device put back on an older one uploads nothing and brings no deleted word back.
+private struct LedgerFile: Codable {
+    struct Term: Codable { let id: String, term: String, modifiedAt: Date, deletedAt: Date? }
+    struct Rule: Codable { let id: UUID, from: String, to: String, modifiedAt: Date, deletedAt: Date? }
+    struct Profile: Codable { let id: String, bundleID: String, profile: DictationAppProfile?, modifiedAt: Date, deletedAt: Date? }
+    struct Base: Codable { var terms: [String: String] = [:], replacements: [UUID: DictationReplacement] = [:], appProfiles: [String: DictationAppProfile] = [:] }
+    var terms: [String: Term] = [:], replacements: [UUID: Rule] = [:], appProfiles: [String: Profile] = [:], base: Base?
 
-    var upgraded: DictationSyncLedger {
+    init(_ ledger: DictationSyncLedger) {
+        for (id, entry) in ledger.entries {
+            var term = "", from = "", to = "", profile: DictationAppProfile?
+            switch entry.value {
+            case .term(let live): term = live
+            case .replacement(let old, let new): (from, to) = (old, new)
+            case .profile(_, let live): profile = live
+            case nil: break
+            }
+            let modifiedAt = entry.modifiedAt, deletedAt = entry.value == nil ? modifiedAt : nil
+            if id.hasPrefix("dterm-") {
+                terms[id] = Term(id: id, term: term, modifiedAt: modifiedAt, deletedAt: deletedAt)
+            } else if id.hasPrefix("dprof-") {
+                appProfiles[id] = Profile(id: id, bundleID: entry.bundleID ?? "", profile: profile, modifiedAt: modifiedAt, deletedAt: deletedAt)
+            } else if let rule = SyncedDictationEntry.replacementUUID(id) {
+                replacements[rule] = Rule(id: rule, from: from, to: to, modifiedAt: modifiedAt, deletedAt: deletedAt)
+            }
+        }
+        guard let values = ledger.base else { return }
+        var base = Base()
+        for (id, value) in values {
+            switch value {
+            case .term(let term): base.terms[id] = term
+            case .replacement(let from, let to):
+                if let rule = SyncedDictationEntry.replacementUUID(id) { base.replacements[rule] = DictationReplacement(id: rule, from: from, to: to) }
+            case .profile(_, let profile): base.appProfiles[id] = profile
+            }
+        }
+        self.base = base
+    }
+
+    var ledger: DictationSyncLedger {
         var ledger = DictationSyncLedger()
         for t in terms.values { ledger.merge(.init(id: t.id, value: t.deletedAt == nil ? .term(t.term) : nil, modifiedAt: t.modifiedAt)) }
         for r in replacements.values {
             ledger.merge(.init(id: SyncedDictationEntry.replacementID(r.id), value: r.deletedAt == nil ? .replacement(from: r.from, to: r.to) : nil, modifiedAt: r.modifiedAt))
         }
         for p in appProfiles.values {
-            ledger.merge(.init(id: p.id, value: p.deletedAt == nil ? p.profile.map { .profile(bundleID: p.bundleID, $0) } : nil, modifiedAt: p.modifiedAt))
+            let value = p.deletedAt == nil ? p.profile.map { DictationValue.profile(bundleID: p.bundleID, $0) } : nil
+            ledger.merge(.init(id: p.id, value: value, modifiedAt: p.modifiedAt, bundleID: p.bundleID.isEmpty ? nil : p.bundleID))
         }
         guard let base else { return ledger }
         var values = base.terms.mapValues { DictationValue.term($0) }

@@ -626,12 +626,21 @@ extension TrainingVault {
 
     /// The newest report that may still be read.
     public func latestReport(now: Date = Date()) -> TrainingReport? {
-        readableReports(now: now).first { _ in true }
+        var latest: TrainingReport?
+        // Newest day first, so this stops after that day's daily and weekly reports.
+        for report in readableReports(now: now) {
+            guard let known = latest else { latest = report; continue }
+            guard report.fileStem.suffix(10) == known.fileStem.suffix(10) else { break }
+            if report.generatedAt > known.generatedAt { latest = report }
+        }
+        return latest
     }
 
     /// Reports that may still be read, newest first: not expired, inside the window, and quoting
     /// only what is still kept (whether or not a sweep has run since).
-    public func reports(now: Date = Date()) -> [TrainingReport] { Array(readableReports(now: now)) }
+    public func reports(now: Date = Date()) -> [TrainingReport] {
+        readableReports(now: now).sorted { $0.generatedAt > $1.generatedAt }
+    }
 
     private func readableReports(now: Date) -> some Sequence<TrainingReport> {
         let folder = root.appendingPathComponent(Self.reportsFolderName, isDirectory: true)

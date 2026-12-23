@@ -250,7 +250,9 @@ enum CloudKitSchema {
             switch kind.recordType {
             case "DictationTerm": record["term"] = ""
             case "DictationReplacement": (record["from"], record["to"]) = ("", "")
-            default: record["profileJSON"] = nil
+            default:
+                if let bundleID = entry.bundleID { record["bundleID"] = bundleID }
+                record["profileJSON"] = nil
             }
         }
         record["modifiedAt"] = entry.modifiedAt
@@ -274,7 +276,7 @@ enum CloudKitSchema {
                 value = .profile(bundleID: bundleID, profile)
             }
         }
-        return SyncedDictationEntry(id: name, value: value, modifiedAt: modifiedAt)
+        return SyncedDictationEntry(id: name, value: value, modifiedAt: modifiedAt, bundleID: record["bundleID"] as? String)
     }
 
     // MARK: - Gzip

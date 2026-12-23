@@ -191,16 +191,22 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         /// Trash revision of the `rec-` record whose system fields are cached (`.distantPast` = not trashed), so
         /// an auto-expiry tombstone is only written on top of the same Trash state it was requested for.
         @OrEmpty var serverTrashRevisions: [UUID: Date]
-        /// Dirty per-entry dictation dictionary / profile records in the `Library` zone.
-        @OrEmpty var dirtyDictation: Set<String>
+        /// Dirty per-entry dictation dictionary / profile records in the `Library` zone, on disk as older builds keep
+        /// them so a device put back on one still uploads them.
+        @OrEmpty private var dirtyDictationTerms: Set<String>
+        @OrEmpty private var dirtyDictationReplacements: Set<UUID>
+        @OrEmpty private var dirtyDictationProfiles: Set<String>
+        var dirtyDictation: Set<String> {
+            get { dirtyDictationTerms.union(dirtyDictationReplacements.map(SyncedDictationEntry.replacementID)).union(dirtyDictationProfiles) }
+            set {
+                dirtyDictationTerms = newValue.filter { $0.hasPrefix("dterm-") }
+                dirtyDictationReplacements = Set(newValue.compactMap(SyncedDictationEntry.replacementUUID))
+                dirtyDictationProfiles = newValue.filter { $0.hasPrefix("dprof-") }
+            }
+        }
         /// This Mac's pinned-project symbols as last published, and whether CloudKit still needs them.
         var localProjectSymbols: DictationProjectSymbols?
         @OrEmpty var dirtyProjectSymbols: Bool
-    }
-
-    /// The three sets older builds kept instead of `dirtyDictation` (remove with `LedgerBeforeEntries`).
-    private struct DictationDirtyBefore: Decodable {
-        let dirtyDictationTerms: Set<String>, dirtyDictationReplacements: Set<UUID>, dirtyDictationProfiles: Set<String>
     }
 
     private let role: Role
@@ -307,10 +313,6 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             do {
                 let data = try Data(contentsOf: stateURL)
                 self.state = try JSONDecoder().decode(DurableSyncState.self, from: data)
-                if let old = try? JSONDecoder().decode(DictationDirtyBefore.self, from: data) {
-                    let rules = old.dirtyDictationReplacements.map(SyncedDictationEntry.replacementID)
-                    state.dirtyDictation.formUnion(old.dirtyDictationTerms.union(rules).union(old.dirtyDictationProfiles))
-                }
             } catch {
                 // Back up corrupt state instead of silently losing evidence; launch reconciliation will re-queue unsynced items.
                 let backup = rootURL.appendingPathComponent("SyncState.corrupt.\(Int(Date().timeIntervalSince1970)).json")
@@ -325,10 +327,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         if fm.fileExists(atPath: stateURL.path), environment != (state.environment ?? "Development") {
             // The first Production build over a daily one, or back. The other database's records, account ID and
             // confirmations say nothing about this one, so the launch reconciliation queues the whole library.
+            // An account-mismatch pause goes too: only the library's own account lifts it, and its ID may differ here.
             log.warning("CloudKit environment is now \(environment); starting sync afresh")
             let old = state
             state = DurableSyncState()
-            state.pendingPurges = old.pendingPurges
+            // Without its mark a Trash expiry would pass for a Delete Now; the hub asks for it again.
+            state.pendingPurges = old.pendingPurges.subtracting(old.autoExpiryPurges)
+            state.isPausedForUserPurge = old.isPausedForUserPurge
             state.localProjectSymbols = old.localProjectSymbols
             try fm.removeItem(at: serverRecordsDir)
             try fm.createDirectory(at: serverRecordsDir, withIntermediateDirectories: true)

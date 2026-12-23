@@ -148,7 +148,7 @@ public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unche
     /// Diagnostics go at most this often unless forced.
     static let diagnosticsInterval: Double = 15 * 60
     /// Days changed within this much before the last accepted snapshot go again.
-    static let snapshotSlack: Double = 120
+    public static let snapshotSlack: Double = 120
 
     public enum Outcome: Equatable, Sendable {
         case started
