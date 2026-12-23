@@ -23,8 +23,9 @@ struct PhraseReplacer: Sendable {
 
     private let crossesLines: Bool
 
-    /// `rules`, most important first: where two overlap, the earlier one wins. `crossesLines` lets a line break
-    /// stand between a phrase's words.
+    /// `rules`, most important first: where two overlap, the earlier one wins. Rules that write their own phrase
+    /// only change its case, so those all apply ("Mac Studio" and "Studio Display") and the later one has the
+    /// last word. `crossesLines` lets a line break stand between a phrase's words.
     init(_ rules: [Rule], crossesLines: Bool) {
         self.crossesLines = crossesLines
         self.rules = rules.compactMap { rule in
@@ -36,7 +37,7 @@ struct PhraseReplacer: Sendable {
 
     func replacing(in text: String, isCommonWord: ((String) -> Bool)? = nil) -> String {
         guard !rules.isEmpty else { return text }
-        let scalars = Array(text.unicodeScalars)
+        var scalars = Array(text.unicodeScalars)
         let folded = scalars.map(Self.folded)
         var found: [(rule: Int, range: Range<Int>)] = []
         for start in folded.indices where start == 0 || !Self.blocksStart(scalars[start - 1]) {
@@ -51,7 +52,13 @@ struct PhraseReplacer: Sendable {
         where !taken.contains(where: { $0.range.overlaps(match.range) }) {
             let rule = rules[match.rule].rule
             if rule.unlessCommonWord, isCommonWord?(rule.phrase.lowercased()) == true { continue }
-            taken.append(match)
+            guard rule.phrase == rule.replacement else { taken.append(match); continue }
+            var at = match.range.lowerBound
+            for scalar in rule.phrase.unicodeScalars where !scalar.properties.isWhitespace {
+                while scalars[at].properties.isWhitespace { at += 1 }
+                scalars[at] = scalar
+                at += 1
+            }
         }
 
         var output = String.UnicodeScalarView()

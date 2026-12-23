@@ -257,6 +257,18 @@ struct DictationVocabularyTests {
         #expect(DictationFormatter.format("Kubectl apply", style: .polished, vocabulary: vocabulary) == "Kubectl apply.")
     }
 
+    @Test("A term inside or across another one never blocks it, in either list order", arguments: [
+        (["T3", "T3 Code"], "open t3 code, then T3", "open T3 Code, then T3"),
+        (["New York", "New York City"], "from new york city to new york", "from New York City to New York"),
+        (["Mac Studio", "Studio Display"], "the mac studio display and a mac studio", "the Mac Studio Display and a Mac Studio"),
+        (["IOS", "iOS Simulator"], "ios on the ios simulator", "IOS on the iOS Simulator"), // the longer spelling decides
+    ])
+    func overlappingTerms(terms: [String], text: String, expected: String) {
+        for terms in [terms, terms.reversed()] {
+            #expect(DictationVocabulary(terms: terms).restoringTermSpellings(in: text) == expected)
+        }
+    }
+
     @Test("Replacements apply even in Verbatim")
     func verbatimReplacements() {
         #expect(DictationFormatter.format("ask the ai", style: .verbatim, vocabulary: vocabulary) == "ask the AI")
