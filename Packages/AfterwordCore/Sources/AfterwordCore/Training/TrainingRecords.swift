@@ -198,6 +198,12 @@ public struct TrainingDictationRecord: Codable, Equatable, Sendable {
         self.source = source
         self.rawText = rawText
     }
+
+    /// The `actualEngine` of a Mac dictation. Cohere 2.0 (2B) and Nano run under one engine ID, so
+    /// for them it is the model: the nightly has to know 2B's own text from Nano's.
+    public static func macActualEngine(engineID: String, model: String?) -> String {
+        engineID == CohereModelCatalog.engineID ? model ?? engineID : engineID
+    }
 }
 
 /// A Mic Calibration dictation's place in its run (`TrainingDictationRecord.calibration`).

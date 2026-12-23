@@ -157,7 +157,8 @@ T3_FILE, T3_SCHEMA = "t3.json", "afterword.training.hub-t3"
 T3_RESEND = DAY
 T3_TIMEOUT = 60
 ENGINE_NAMES = {"apple-speech": "Apple Speech", "cohere-nano": "Cohere Nano", "cohere2B": "Cohere 2.0 (2B)",
-                "cohere-2b": "Cohere 2.0 (2B)", "parakeet": "Parakeet", "none": "no engine"}
+                "cohere-2b": "Cohere 2.0 (2B)", "cohere-2.0": "Cohere 2.0 (2B)", "cohere-2.0-nano": "Cohere 2.0 Nano",
+                "hub-cohere-2.0": "Cohere 2.0 (2B) on the hub", "parakeet": "Parakeet", "none": "no engine"}
 
 
 class PullError(Exception):

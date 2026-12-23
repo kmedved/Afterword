@@ -1083,7 +1083,7 @@ final class MacDictationController: ObservableObject {
                 rawText: rawText
             )
             kept.selectedEngine = selectedEngine
-            kept.actualEngine = engineID
+            kept.actualEngine = TrainingDictationRecord.macActualEngine(engineID: engineID, model: model)
             kept.style = style.rawValue
             kept.audioSeconds = Double(audioDurationMs) / 1_000
             kept.sampleRate = 16_000
@@ -1857,7 +1857,7 @@ final class MacDictationController: ObservableObject {
            insertion != .notInserted {
             var kept = TrainingDictationRecord(capturedAt: entry.createdAt.timeIntervalSince1970, source: .macPushToTalk, rawText: raw)
             kept.selectedEngine = prefs.engine.rawValue
-            kept.actualEngine = transcription.engineID
+            kept.actualEngine = TrainingDictationRecord.macActualEngine(engineID: transcription.engineID, model: transcription.model)
             kept.style = output.style.rawValue
             kept.audioSeconds = Double(transcription.audioDurationMs) / 1_000
             kept.sampleRate = 16_000
