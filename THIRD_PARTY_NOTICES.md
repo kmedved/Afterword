@@ -14,9 +14,10 @@ bridge in `Packages/AfterwordCore/Sources/AfterwordCore/Keyboard` are adapted fr
 `en.hxkg`, `en.spellings`, `en.valid`, `en.names`, `never-suggest.tsv`), its neural typing
 model runtime and installer (Smart context autocorrect), its Cohere Transcribe 2.0 Nano
 runtime, in-keyboard loader and installer (keyboard dictation, `App/Shared/CohereNano`,
-`App/Keyboard/KeyboardCohereNano.swift`, `App/iPhone/CohereNanoInstaller.swift`), its
-`CleanupTaggerV3.1` cleanup runtime and archive reader (Fast Local cleanup,
-`Packages/AfterwordCore/Sources/AfterwordCore/Dictation/CleanupTagger`), and its
+`App/Keyboard/KeyboardCohereNano.swift`), its `CleanupTaggerV3.1` cleanup runtime (Fast Local
+cleanup, `Packages/AfterwordCore/Sources/AfterwordCore/Dictation/CleanupTagger`), the installer
+and archive reader all three models share (`PinnedModelInstaller` and `ModelZipArchive` in
+`Packages/AfterwordCore/Sources/AfterwordCore/Models`), and its
 CC0-1.0 typing-policy test suites
 (`Packages/AfterwordKeyboardKit/Tests/AfterwordKeyboardKitTests/TypingPolicySuites`).
 
