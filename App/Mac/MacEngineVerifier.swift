@@ -558,7 +558,7 @@ enum MacEngineVerifier {
                 cleanupDeadline: .seconds(8)
             )
             guard output.cleanup == .applied else {
-                throw VerificationError("Foundation Models \(label) did not apply (outcome=\(output.cleanup.rawValue))")
+                throw VerificationError("Foundation Models \(label) did not apply (outcome=\(output.cleanup.rawValue), \(output.cleanupReason ?? "no reason"))")
             }
             print("[OK] Foundation Models \(label) (\(ms(from: start)) ms): \"\(output.insertionText)\"")
         }
