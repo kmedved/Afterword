@@ -47,11 +47,6 @@ public enum DictationCleanupTier: String, Codable, CaseIterable, Sendable, Ident
     public var usesFoundationModels: Bool {
         self == .foundationModels || self == .automatic
     }
-
-    /// The on-device cleanup tagger (`CleanupTagger`), which needs its 30 MB model downloaded.
-    public var usesLocalTagger: Bool {
-        self == .localTagger
-    }
 }
 
 /// Supported BYOK cloud providers for text-only dictation cleanup.

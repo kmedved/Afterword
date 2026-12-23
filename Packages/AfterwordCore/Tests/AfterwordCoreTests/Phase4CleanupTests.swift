@@ -290,7 +290,6 @@ struct Phase4CleanupTests {
         #expect(future.cleanupTier == .localTagger)
         let keyboard = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"hostCleanupTier":"localTagger"}"#.utf8))
         #expect(keyboard.hostCleanupTier == .localTagger)
-        #expect(DictationCleanupTier.localTagger.usesLocalTagger)
         #expect(!DictationCleanupTier.localTagger.usesCloud && !DictationCleanupTier.localTagger.usesFoundationModels)
     }
 
