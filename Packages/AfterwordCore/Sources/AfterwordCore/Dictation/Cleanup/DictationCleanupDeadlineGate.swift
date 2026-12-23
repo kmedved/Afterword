@@ -47,6 +47,7 @@ public enum DictationCleanupDeadlineGate {
         registry: Registry = .shared,
         operation: @escaping @Sendable () async throws -> String
     ) async -> RaceResult {
+        guard !Task.isCancelled else { return .deadline }
         // Holds the first result; later ones are dropped.
         let (results, first) = AsyncStream.makeStream(of: RaceResult.self, bufferingPolicy: .bufferingOldest(1))
         let id = registry.register { first.yield(.hidden) }

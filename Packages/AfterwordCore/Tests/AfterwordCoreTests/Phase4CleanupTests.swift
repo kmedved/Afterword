@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
@@ -855,6 +856,22 @@ struct Phase4CleanupTests {
             // expected
         } else {
             Issue.record("Expected the first result to win, got \(first)")
+        }
+
+        // 5. A caller already cancelled starts nothing.
+        let ran = Mutex(false)
+        let cancelled = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await DictationCleanupDeadlineGate.race(deadline: .seconds(5), registry: registry) {
+                ran.withLock { $0 = true }
+                return "late"
+            }
+        }.value
+        try await Task.sleep(for: .milliseconds(50))
+        if case .deadline = cancelled {
+            #expect(!ran.withLock { $0 })
+        } else {
+            Issue.record("Expected .deadline, got \(cancelled)")
         }
     }
 
