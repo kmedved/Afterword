@@ -62,6 +62,7 @@ struct TranscriptionEngineTests {
     func whisperCatalogHelpers() {
         #expect(WhisperModelCatalog.preset(for: WhisperModelCatalog.recommendedMacDefault)?.displayName == "Large v3 Turbo")
         #expect(WhisperModelCatalog.preset(for: WhisperModelCatalog.recommendedCompactDefault)?.displayName == "Large v3 Turbo (Compact)")
+        #expect(WhisperModelCatalog.presets.allSatisfy { !$0.repository.isEmpty }) // where its folder and download are
         let theWhisper = WhisperModelCatalog.preset(for: WhisperModelCatalog.theWhisperTurboID)
         #expect(theWhisper?.displayName == "TheWhisper Large v3 Turbo")
         #expect(theWhisper?.repository == WhisperModelCatalog.theWhisperTurboRepository)

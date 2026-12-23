@@ -16,7 +16,8 @@ public enum WhisperModelCatalog: SpeechModelCatalog {
             displayName: "Large v3 Turbo",
             shortName: "Large v3 Turbo",
             approximateSize: "~1.6 GB",
-            summary: "Whisper's flagship: 99 languages, for languages Cohere and Parakeet don't cover."
+            summary: "Whisper's flagship: 99 languages, for languages Cohere and Parakeet don't cover.",
+            repository: modelRepository
         ),
         SpeechModelPreset(
             id: theWhisperTurboID,
@@ -33,14 +34,16 @@ public enum WhisperModelCatalog: SpeechModelCatalog {
             displayName: "Large v3 Turbo (Compact)",
             shortName: "Turbo Compact",
             approximateSize: "~632 MB",
-            summary: "Quantized Large v3 Turbo: the same accuracy in a smaller download."
+            summary: "Quantized Large v3 Turbo: the same accuracy in a smaller download.",
+            repository: modelRepository
         ),
         SpeechModelPreset(
             id: "small",
             displayName: "Small (Multilingual)",
             shortName: "Small",
             approximateSize: "~480 MB",
-            summary: "Older, smaller multilingual Whisper."
+            summary: "Older, smaller multilingual Whisper.",
+            repository: modelRepository
         ),
         SpeechModelPreset(
             id: "base.en",
@@ -48,7 +51,8 @@ public enum WhisperModelCatalog: SpeechModelCatalog {
             shortName: "Base (EN)",
             approximateSize: "~145 MB",
             isMultilingual: false,
-            summary: "Lightweight English model for fast local runs."
+            summary: "Lightweight English model for fast local runs.",
+            repository: modelRepository
         ),
         SpeechModelPreset(
             id: "tiny.en",
@@ -56,7 +60,8 @@ public enum WhisperModelCatalog: SpeechModelCatalog {
             shortName: "Tiny (EN)",
             approximateSize: "~75 MB",
             isMultilingual: false,
-            summary: "Smallest model for quick tests."
+            summary: "Smallest model for quick tests.",
+            repository: modelRepository
         )
     ]
 
