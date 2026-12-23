@@ -532,4 +532,13 @@ public struct TrainingCollectionReceipt: Codable, Equatable, Sendable {
         self.collectorName = collectorName
     }
 }
+
+/// A typing record, as `TrainingStore` files it.
+protocol TrainingStampedRecord: Encodable {
+    var id: String { get }
+    var capturedAt: Double { get }
+    var generation: Int { get set }
+}
+extension TrainingTypingRecord: TrainingStampedRecord {}
+extension TrainingKeystrokeRecord: TrainingStampedRecord {}
 #endif

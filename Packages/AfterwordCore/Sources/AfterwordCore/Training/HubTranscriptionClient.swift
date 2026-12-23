@@ -76,178 +76,59 @@ public enum HubTranscriptionRacer {
         local: @escaping @Sendable () async throws -> LocalValue
     ) async throws -> HubTranscriptionRaceResult<LocalValue> {
         let started = ContinuousClock.now
-        let (stream, continuation) = AsyncStream<Event<LocalValue>>.makeStream(bufferingPolicy: .unbounded)
-
-        let hubTask = Task(priority: .userInitiated) {
-            let attempt = await hub()
-            continuation.yield(.hub(attempt))
+        let (stream, continuation) = AsyncStream<Event<LocalValue>>.makeStream()
+        func after(_ delay: Duration, _ event: Event<LocalValue>) -> Task<Void, Never> {
+            Task { if (try? await Task.sleep(for: delay)) != nil { continuation.yield(event) } }
         }
+        // Unstructured: a recognizer that can't be cancelled must not hold up the answer.
+        let hubTask = Task(priority: .userInitiated) { continuation.yield(.hub(await hub())) }
         let localTask = Task(priority: .userInitiated) {
-            do {
-                let value = try await local()
-                continuation.yield(.localSuccess(value))
-            } catch {
-                continuation.yield(.localFailure(error))
-            }
+            do { continuation.yield(.localSuccess(try await local())) } catch { continuation.yield(.localFailure(error)) }
         }
-        let deadlineTask = Task {
-            try? await Task.sleep(for: hubDeadline)
-            guard !Task.isCancelled else { return }
-            continuation.yield(.deadline)
-        }
-
-        let rescueBox = MutexTaskBox()
-        let cancelAll: @Sendable () -> Void = {
+        var timers = [after(hubDeadline, .deadline)]
+        defer {
             hubTask.cancel()
             localTask.cancel()
-            deadlineTask.cancel()
-            rescueBox.cancel()
+            timers.forEach { $0.cancel() }
             continuation.finish()
         }
 
         return try await withTaskCancellationHandler {
-            var localValue: LocalValue?
-            var localError: (any Error)?
+            var localResult: Result<LocalValue, any Error>?
             var hubMiss: HubTranscriptionAttempt?
             var deadlineFired = false
+            func deadlineMiss() -> HubTranscriptionAttempt { .miss(reason: .deadlineExceeded, totalMs: started.elapsedMilliseconds) }
 
             for await event in stream {
-                if Task.isCancelled {
-                    cancelAll()
-                    throw CancellationError()
-                }
                 switch event {
-                case .hub(let attempt):
-                    switch attempt {
-                    case .hit(let text, let engine, let asrMs, let totalMs):
-                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            localTask.cancel()
-                            deadlineTask.cancel()
-                            rescueBox.cancel()
-                            continuation.finish()
-                            return .hub(text: trimmed, engine: engine, asrMs: asrMs, totalMs: totalMs)
-                        }
-                        hubMiss = .miss(reason: .empty, totalMs: totalMs)
-                    case .miss:
-                        hubMiss = attempt
-                    }
-                    deadlineTask.cancel()
-                    rescueBox.cancel()
-                    if let value = localValue {
-                        continuation.finish()
-                        return .local(value: value, hub: hubMiss!)
-                    }
-                    if let error = localError {
-                        continuation.finish()
-                        throw error
-                    }
-
-                case .localSuccess(let value):
-                    if let miss = hubMiss {
-                        deadlineTask.cancel()
-                        rescueBox.cancel()
-                        continuation.finish()
-                        return .local(value: value, hub: miss)
-                    }
-                    if deadlineFired {
-                        hubTask.cancel()
-                        rescueBox.cancel()
-                        continuation.finish()
-                        return .local(value: value, hub: .miss(reason: .deadlineExceeded, totalMs: elapsedMs(since: started)))
-                    }
-                    localValue = value
-
+                case .hub(.hit(let text, let engine, let asrMs, let totalMs)):
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return .hub(text: trimmed, engine: engine, asrMs: asrMs, totalMs: totalMs) }
+                    hubMiss = .miss(reason: .empty, totalMs: totalMs)
+                case .hub(let miss): hubMiss = miss
+                case .localSuccess(let value): localResult = .success(value)
                 case .localFailure(let error):
-                    if hubMiss != nil {
-                        deadlineTask.cancel()
-                        rescueBox.cancel()
-                        continuation.finish()
-                        throw error
-                    }
-                    localError = error
-                    deadlineTask.cancel()
-                    let remaining = rescueDeadline - started.duration(to: .now)
-                    if remaining <= .zero {
-                        hubTask.cancel()
-                        continuation.finish()
-                        throw error
-                    }
-                    rescueBox.set(Task {
-                        try? await Task.sleep(for: remaining)
-                        guard !Task.isCancelled else { return }
-                        continuation.yield(.rescueDeadline)
-                    })
-
+                    // Only the hub is left: give it until `rescueDeadline`.
+                    localResult = .failure(error)
+                    timers.append(after(rescueDeadline - started.duration(to: .now), .rescueDeadline))
                 case .deadline:
-                    deadlineFired = true
-                    if let value = localValue {
-                        hubTask.cancel()
-                        rescueBox.cancel()
-                        continuation.finish()
-                        return .local(value: value, hub: .miss(reason: .deadlineExceeded, totalMs: elapsedMs(since: started)))
-                    }
-
-                case .rescueDeadline:
-                    if let error = localError {
-                        hubTask.cancel()
-                        continuation.finish()
-                        throw error
-                    }
+                    // From here on the first local text wins; a failed local still waits for its rescue.
+                    if case .success? = localResult { hubMiss = deadlineMiss() } else { deadlineFired = true }
+                case .rescueDeadline: hubMiss = deadlineMiss()
                 }
+                if deadlineFired, hubMiss == nil, case .success? = localResult { hubMiss = deadlineMiss() }
+                if let hubMiss, let localResult { return .local(value: try localResult.get(), hub: hubMiss) }
             }
-            cancelAll()
             throw CancellationError()
         } onCancel: {
-            cancelAll()
+            continuation.finish()
         }
     }
 
-    private static func elapsedMs(since started: ContinuousClock.Instant) -> Int {
-        let duration = started.duration(to: .now)
-        let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
-        return max(0, Int((seconds * 1_000).rounded()))
-    }
 }
 
-private final class MutexTaskBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var task: Task<Void, Never>?
-
-    func set(_ task: Task<Void, Never>) {
-        lock.withLock {
-            self.task?.cancel()
-            self.task = task
-        }
-    }
-
-    func cancel() {
-        let existing = lock.withLock { () -> Task<Void, Never>? in
-            let current = task
-            task = nil
-            return current
-        }
-        existing?.cancel()
-    }
-}
-
-/// Guarantees a `CheckedContinuation` is resumed at most once even when cancellation races task completion.
-private final class OnceContinuation<Value: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Value, Never>?
-
-    init(_ continuation: CheckedContinuation<Value, Never>) {
-        self.continuation = continuation
-    }
-
-    func resume(returning value: Value) {
-        let c = lock.withLock { () -> CheckedContinuation<Value, Never>? in
-            let current = continuation
-            continuation = nil
-            return current
-        }
-        c?.resume(returning: value)
-    }
+private extension ContinuousClock.Instant {
+    var elapsedMilliseconds: Int { max(0, Int((duration(to: .now) / .milliseconds(1)).rounded())) }
 }
 
 /// Tailnet HTTPS client for live Cohere 2.0 (2B) dictation on the owner's M5 Hub.
@@ -287,7 +168,7 @@ public final class HubTranscriptionClient: @unchecked Sendable {
     private let session: URLSession
     private let lock = NSLock()
     private var lastWarmByURL: [String: ContinuousClock.Instant] = [:]
-    private var activeTasks: [UUID: URLSessionDataTask] = [:]
+    private var activeTasks: [UUID: Task<(Data, URLResponse), any Error>] = [:]
     /// Monotonic counter bumped by `abortActiveRequests()` so a hide during encoding never starts a request.
     private var abortGeneration: UInt64 = 0
 
@@ -317,14 +198,10 @@ public final class HubTranscriptionClient: @unchecked Sendable {
     /// Cancels every in-flight `/v1/transcribe` request immediately and invalidates any request
     /// still encoding from an earlier `abortGeneration` (called on `keyboardWillHide`).
     public func abortActiveRequests() {
-        let tasks = lock.withLock { () -> [URLSessionDataTask] in
+        lock.withLock {
             abortGeneration &+= 1
-            let current = Array(activeTasks.values)
+            for task in activeTasks.values { task.cancel() }
             activeTasks.removeAll()
-            return current
-        }
-        for task in tasks {
-            task.cancel()
         }
     }
 
@@ -385,44 +262,29 @@ public final class HubTranscriptionClient: @unchecked Sendable {
         }
         request.httpBody = pcm16kInt16
 
-        let token = UUID()
-        let result: (Data?, URLResponse?, Error?) = await withTaskCancellationHandler {
-            await withCheckedContinuation { rawContinuation in
-                let once = OnceContinuation(rawContinuation)
-                let task = session.dataTask(with: request) { [weak self] data, response, error in
-                    self?.removeTask(token)
-                    once.resume(returning: (data, response, error))
-                }
-                let registered = self.registerTask(token, task: task, expectedAbortGeneration: expectedAbortGeneration)
-                if registered {
-                    task.resume()
-                } else {
-                    once.resume(returning: (nil, nil, URLError(.cancelled)))
-                }
+        let token = UUID(), session = session
+        let data: Data, response: URLResponse
+        do {
+            let task: Task<(Data, URLResponse), any Error> = try lock.withLock {
+                guard expectedAbortGeneration == nil || abortGeneration == expectedAbortGeneration else { throw CancellationError() }
+                let task = Task { [request] in try await session.data(for: request) }
+                activeTasks[token] = task
+                return task
             }
-        } onCancel: {
-            self.cancelTask(token)
+            defer { lock.withLock { _ = activeTasks.removeValue(forKey: token) } }
+            (data, response) = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        } catch {
+            let code = (error as? URLError)?.code
+            let reason: HubTranscriptionMissReason = Task.isCancelled || error is CancellationError || code == .cancelled ? .cancelled
+                : code == .timedOut ? .deadlineExceeded : .offline
+            return .miss(reason: reason, totalMs: started.elapsedMilliseconds)
         }
 
-        let totalMs = Self.elapsedMs(since: started)
-        if let error = result.2 {
-            if let urlError = error as? URLError {
-                switch urlError.code {
-                case .cancelled:
-                    return .miss(reason: .cancelled, totalMs: totalMs)
-                case .timedOut:
-                    return .miss(reason: .deadlineExceeded, totalMs: totalMs)
-                default:
-                    return .miss(reason: .offline, totalMs: totalMs)
-                }
-            }
-            return .miss(reason: Task.isCancelled ? .cancelled : .offline, totalMs: totalMs)
-        }
-
-        guard let http = result.1 as? HTTPURLResponse else {
+        let totalMs = started.elapsedMilliseconds
+        guard let http = response as? HTTPURLResponse else {
             return .miss(reason: .invalidReply, totalMs: totalMs)
         }
-        let reply = result.0.flatMap { try? JSONDecoder().decode(Reply.self, from: $0) }
+        let reply = try? JSONDecoder().decode(Reply.self, from: data)
         switch http.statusCode {
         case 200:
             guard reply?.ok == true, let text = reply?.text else {
@@ -503,119 +365,38 @@ public final class HubTranscriptionClient: @unchecked Sendable {
             return .tooLong
         }
 
-        let inputChunkFrames: AVAudioFrameCount = 8_192
+        guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(sampleRate), channels: 1, interleaved: true),
+              let converter = AVAudioConverter(from: sourceFormat, to: targetFormat),
+              let input = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: 8_192),
+              let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 8_192) else { return .empty }
         var pcm = Data()
         pcm.reserveCapacity(min(limit, estimatedSamples * 2))
-
-        if sourceFormat.sampleRate == Double(sampleRate),
-           sourceFormat.channelCount == 1,
-           sourceFormat.commonFormat == .pcmFormatFloat32,
-           !sourceFormat.isInterleaved {
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: inputChunkFrames) else {
-                return .empty
-            }
-            while file.framePosition < totalSourceFrames {
-                if Task.isCancelled { return .cancelled }
-                let remaining = totalSourceFrames - file.framePosition
-                buffer.frameLength = 0
-                try file.read(into: buffer, frameCount: AVAudioFrameCount(min(Int64(inputChunkFrames), remaining)))
-                let count = Int(buffer.frameLength)
-                guard count > 0, let channel = buffer.floatChannelData?[0] else { break }
-                if pcm.count + count * 2 > limit { return .tooLong }
-                appendFloatChunk(UnsafeBufferPointer(start: channel, count: count), into: &pcm)
-            }
-            return pcm.isEmpty ? .empty : .pcm(pcm)
-        }
-
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: Double(sampleRate),
-            channels: 1,
-            interleaved: false
-        ), let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
-            return .empty
-        }
-
-        let outputChunkFrames = max(AVAudioFrameCount(4096), AVAudioFrameCount(ceil(Double(inputChunkFrames) * ratio)) + 64)
-        guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: inputChunkFrames),
-              let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputChunkFrames) else {
-            return .empty
-        }
-
-        var reachedEOF = false
-        var readError: Error?
+        var readError: (any Error)?
         while true {
             if Task.isCancelled { return .cancelled }
-            outputBuffer.frameLength = 0
             var convertError: NSError?
-            let status = converter.convert(to: outputBuffer, error: &convertError) { _, outStatus in
-                if reachedEOF {
-                    outStatus.pointee = .endOfStream
-                    return nil
-                }
-                let remaining = totalSourceFrames - file.framePosition
-                if remaining <= 0 {
-                    reachedEOF = true
-                    outStatus.pointee = .endOfStream
-                    return nil
-                }
+            let status = converter.convert(to: output, error: &convertError) { _, outStatus in
                 do {
-                    inputBuffer.frameLength = 0
-                    try file.read(into: inputBuffer, frameCount: AVAudioFrameCount(min(Int64(inputChunkFrames), remaining)))
-                    if inputBuffer.frameLength == 0 {
-                        reachedEOF = true
-                        outStatus.pointee = .endOfStream
-                        return nil
-                    }
-                    outStatus.pointee = .haveData
-                    return inputBuffer
+                    if file.framePosition < totalSourceFrames { try file.read(into: input) } else { input.frameLength = 0 }
                 } catch {
                     readError = error
-                    reachedEOF = true
-                    outStatus.pointee = .endOfStream
-                    return nil
+                    input.frameLength = 0
                 }
+                outStatus.pointee = input.frameLength > 0 ? .haveData : .endOfStream
+                return input.frameLength > 0 ? input : nil
             }
-            if let readError { throw readError }
-            if let convertError { throw convertError }
-            let count = Int(outputBuffer.frameLength)
-            if count > 0, let channel = outputBuffer.floatChannelData?[0] {
-                if pcm.count + count * 2 > limit { return .tooLong }
-                appendFloatChunk(UnsafeBufferPointer(start: channel, count: count), into: &pcm)
+            if let error = readError ?? convertError { throw error }
+            if output.frameLength > 0, let samples = output.int16ChannelData?[0] {
+                if pcm.count + Int(output.frameLength) * 2 > limit { return .tooLong }
+                pcm.append(UnsafeBufferPointer(start: samples, count: Int(output.frameLength)))
             }
-            if status == .endOfStream || (status == .inputRanDry && reachedEOF) {
-                break
-            }
+            if status != .haveData { break }
         }
         return pcm.isEmpty ? .empty : .pcm(pcm)
     }
     #endif
 
     // MARK: - Internals
-
-    private func registerTask(
-        _ token: UUID,
-        task: URLSessionDataTask,
-        expectedAbortGeneration: UInt64?
-    ) -> Bool {
-        lock.withLock {
-            guard !Task.isCancelled else { return false }
-            if let expectedAbortGeneration, abortGeneration != expectedAbortGeneration {
-                return false
-            }
-            activeTasks[token] = task
-            return true
-        }
-    }
-
-    private func removeTask(_ token: UUID) {
-        lock.withLock { _ = activeTasks.removeValue(forKey: token) }
-    }
-
-    private func cancelTask(_ token: UUID) {
-        let task = lock.withLock { activeTasks.removeValue(forKey: token) }
-        task?.cancel()
-    }
 
     private static func sanitizedLocale(_ locale: String?) -> String? {
         guard let raw = locale?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -624,12 +405,6 @@ public final class HubTranscriptionClient: @unchecked Sendable {
             return nil
         }
         return raw
-    }
-
-    private static func elapsedMs(since started: ContinuousClock.Instant) -> Int {
-        let duration = started.duration(to: .now)
-        let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
-        return max(0, Int((seconds * 1_000).rounded()))
     }
 }
 #endif

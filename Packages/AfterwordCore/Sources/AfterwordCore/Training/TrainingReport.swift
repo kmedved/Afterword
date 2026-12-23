@@ -672,25 +672,25 @@ extension TrainingVault {
         return written
     }
 
+    /// The newest report that may still be read.
+    public func latestReport(now: Date = Date()) -> TrainingReport? {
+        readableReports(now: now).first { _ in true }
+    }
+
     /// Reports that may still be read, newest first: not expired, inside the window, and quoting
     /// only what is still kept (whether or not a sweep has run since).
-    public func reports(now: Date = Date()) -> [TrainingReport] {
+    public func reports(now: Date = Date()) -> [TrainingReport] { Array(readableReports(now: now)) }
+
+    private func readableReports(now: Date) -> some Sequence<TrainingReport> {
         let folder = root.appendingPathComponent(Self.reportsFolderName, isDirectory: true)
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        let reports = names.filter { $0.hasSuffix(".json") }.compactMap { name in
-            (try? Data(contentsOf: folder.appendingPathComponent(name))).flatMap { try? JSONDecoder().decode(TrainingReport.self, from: $0) }
-        }
-        guard !reports.isEmpty else { return [] }
-        let settings = settings()
-        let cutoff = TrainingCapture.cutoff(now: now, retentionDays: settings.retentionDays).timeIntervalSince1970
-        let live = liveSourceKeys(now: now)
-        return reports.filter { report in
-            report.schema == TrainingReport.schemaName
-                && report.expiresAt.map { $0 > now.timeIntervalSince1970 } ?? true
-                && report.generatedAt > cutoff
-                && report.generatedAt > (settings.purgeBefore ?? -.infinity)
-                && report.sources.allSatisfy { live.contains(Self.sourceKey($0)) }
-        }.sorted { $0.generatedAt > $1.generatedAt }
+        let decoder = JSONDecoder()
+        let isLive = liveReportCheck(now: now)
+        // `<kind>-<day>.json`: the day in the name is the day it was written.
+        return ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".json") }
+            .sorted { $0.suffix(15) > $1.suffix(15) }.lazy
+            .compactMap { try? Data(contentsOf: folder.appendingPathComponent($0)) }
+            .filter { (try? decoder.decode(ReportManifest.self, from: $0)).map(isLive) ?? false }
+            .compactMap { try? decoder.decode(TrainingReport.self, from: $0) }
     }
 
     /// Every device folder, for a report's Devices section (names and collection times only).
@@ -742,8 +742,7 @@ extension TrainingVault {
         let folder = root.appendingPathComponent(Self.reportsFolderName, isDirectory: true)
         let cutoff = TrainingCapture.cutoff(now: now, retentionDays: settings.retentionDays)
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        guard !names.isEmpty else { return }
-        let live = liveSourceKeys(now: now)
+        let isLive = liveReportCheck(now: now)
         for name in names where name != Self.trendsFileName {
             let url = folder.appendingPathComponent(name)
             let ext = (name as NSString).pathExtension
@@ -755,13 +754,7 @@ extension TrainingVault {
             let stem = (name as NSString).deletingPathExtension
             let manifest = (try? Data(contentsOf: folder.appendingPathComponent("\(stem).json")))
                 .flatMap { try? JSONDecoder().decode(ReportManifest.self, from: $0) }
-            let keep = manifest.map { manifest in
-                manifest.schema == TrainingReport.schemaName
-                    && manifest.expiresAt.map { $0 > now.timeIntervalSince1970 } ?? true
-                    && manifest.generatedAt > cutoff.timeIntervalSince1970
-                    && manifest.generatedAt > (settings.purgeBefore ?? -.infinity)
-                    && manifest.sources.allSatisfy { live.contains(Self.sourceKey($0)) }
-            } ?? false
+            let keep = manifest.map(isLive) ?? false
             if !keep { try? FileManager.default.removeItem(at: url) }
         }
     }
@@ -773,24 +766,38 @@ extension TrainingVault {
         var sources: [TrainingSourceRef]
     }
 
-    static func sourceKey(_ ref: TrainingSourceRef) -> String {
-        "\(ref.kind.rawValue)/\(ref.deviceID)/\(ref.id)"
+    /// Whether a report may still be read: not expired, inside the window, quoting only what is kept.
+    private func liveReportCheck(now: Date) -> (ReportManifest) -> Bool {
+        let settings = settings(), sources = LiveSources(vault: self, now: now)
+        let floor = max(TrainingCapture.cutoff(now: now, retentionDays: settings.retentionDays).timeIntervalSince1970, settings.purgeBefore ?? -.infinity)
+        return { report in
+            report.schema == TrainingReport.schemaName && report.generatedAt > floor
+                && report.expiresAt.map { $0 > now.timeIntervalSince1970 } ?? true
+                && report.sources.allSatisfy(sources.contains)
+        }
     }
 
-    private func liveSourceKeys(now: Date) -> Set<String> {
-        var keys = Set(liveDictations(now: now).map {
-            Self.sourceKey(TrainingSourceRef(kind: .dictation, deviceID: $0.deviceID, id: $0.item.record.id, capturedAt: $0.item.record.capturedAt))
-        })
-        for item in liveTyping(now: now) {
-            keys.insert(Self.sourceKey(TrainingSourceRef(kind: .typing, deviceID: item.deviceID, id: item.record.id, capturedAt: item.record.capturedAt)))
+    /// Whether what a report quotes is still kept, reading only the days its sources were captured in.
+    private final class LiveSources {
+        private let vault: TrainingVault, settings: TrainingVaultSettings, now: Date
+        private var days: [String: Set<String>] = [:]
+
+        init(vault: TrainingVault, now: Date) {
+            (self.vault, self.settings, self.now) = (vault, vault.settings(), now)
         }
-        return keys
+
+        func contains(_ ref: TrainingSourceRef) -> Bool {
+            let day = "\(ref.kind.rawValue)/\(ref.deviceID)/\(TrainingCapture.dayFolderName(for: Date(timeIntervalSince1970: ref.capturedAt)))"
+            if days[day] == nil {
+                days[day] = !TrainingCapture.isValidID(ref.deviceID) ? [] : vault.store(deviceID: ref.deviceID)
+                    .liveIDs(ref.kind, day: ref.capturedAt, now: now, retentionDays: settings.retentionDays, purgeBefore: settings.purgeBefore)
+            }
+            return days[day]!.contains(ref.id)
+        }
     }
 
     private func sourcesLive(_ sources: [TrainingSourceRef], now: Date) -> Bool {
-        guard !sources.isEmpty else { return true }
-        let live = liveSourceKeys(now: now)
-        return sources.allSatisfy { live.contains(Self.sourceKey($0)) }
+        sources.allSatisfy(LiveSources(vault: self, now: now).contains)
     }
 }
 #endif

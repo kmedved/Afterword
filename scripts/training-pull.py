@@ -59,6 +59,8 @@ KINDS = (("dictation", "dictations.jsonl"), ("outcome", "outcomes.jsonl"), ("typ
 UUID_RE = re.compile(r"\A[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\Z")
 DAY_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 DAY = 86400.0
+LINE_RE = re.compile(rb"[^\n]*\n|[^\n]+\Z")
+ID_IN_LINE = re.compile(rb'"id": ?"([0-9A-Fa-f-]{36})"')
 KEEP_PURGED = KEEP_PULLS = 90 * DAY
 # A WAV whose header still disagrees with its size this long after capture is broken, not mid-write.
 AUDIO_PENDING_GRACE = 3600.0
@@ -418,12 +420,12 @@ def parse_tombstones(data):
     return out
 
 
-def rewrite_records(dev_dir, decide):
+def rewrite_records(days, decide):
     """Rewrites a store's day files. decide(kind, obj, dropped dictation ids) -> None (keep), 'purge' or
     'drop'. Junk and unterminated lines are dropped too. Removes dropped dictations' audio and derived files.
     Returns [(kind, id, why)] for records with an id."""
     out = []
-    for _, _, day in list_days(dev_dir):
+    for _, _, day in days:
         dropped = set()
         for kind, fname in KINDS:
             path = os.path.join(day, fname)
@@ -462,7 +464,7 @@ def remove_files_for(day, ids):
 def remove_orphan_audio(day):
     """Removes audio (a pull cut short between the two) and derived files (re-transcriptions,
     attributions) with no dictation line in their day."""
-    kept = {o.get("id") for _, o, term in jsonl(read_bytes(os.path.join(day, "dictations.jsonl"))) if term and o}
+    kept = {i.decode() for i in ID_IN_LINE.findall(read_bytes(os.path.join(day, "dictations.jsonl")))}
     audio = os.path.join(day, "audio")
     if is_dir(audio):
         for name in os.listdir(audio):
@@ -475,9 +477,9 @@ def remove_orphan_audio(day):
                 remove_path(os.path.join(derived, name))
 
 
-def store_generations(dev_dir):
+def store_generations(days):
     gens = {}
-    for _, _, day in list_days(dev_dir):
+    for _, _, day in days:
         for _, o, term in jsonl(read_bytes(os.path.join(day, "dictations.jsonl"))):
             if term and o and is_uuid(o.get("id")) and is_int(o.get("generation")):
                 gens[o["id"]] = o["generation"]
@@ -512,17 +514,10 @@ class Vault:
             ret = clamp_days(min(ret, device_retention))
         return max(now - ret * DAY, pb if pb is not None else -math.inf), ret
 
-    def ledger(self):
-        ingested, purged = set(), set()
-        for _, o, term in jsonl(read_bytes(self.p("ledger.jsonl"))):
-            if not (term and o):
-                continue
-            dev, kind, rid = o.get("deviceID"), o.get("kind"), o.get("id")
-            if "purgedAt" in o:
-                purged.add((dev, rid))
-            elif "sha256" in o:
-                ingested.update({(dev, kind, rid), (dev, kind, rid, o["sha256"])})
-        return ingested, purged
+    def purged(self):
+        """(device, id) of everything forgotten: a stale copy of it is refused."""
+        return {(o.get("deviceID"), o.get("id")) for _, o, term in jsonl(read_bytes(self.p("ledger.jsonl")))
+                if term and o and "purgedAt" in o}
 
 
 # ---------------------------------------------------------------------------------------------- devicectl
@@ -638,12 +633,12 @@ def pull(vault, dev, device_arg, now=None, clock=time.time):
         try:
             with contextlib.suppress(Exception):
                 rec.update(dev.probe())
-            sweep_locked(vault, now)
             pull_locked(vault, dev, now, rec, refresh)
             rec["ok"] = True
         except Exception as e:  # recorded as spike evidence, then reported by the exit code
             rec["error"] = str(e) if isinstance(e, PullError) else f"{type(e).__name__}: {e}"
         finally:
+            sweep_locked(vault, refresh())
             rec["durationSec"] = round(clock() - started, 3)
             append_lines(vault.p("pulls.jsonl"), [dump_line(rec)])
     # Every ingest (and every hourly run, which also covers the hub's own captures) checks for trouble at once.
@@ -688,7 +683,10 @@ def pull_locked(vault, dev, now, rec, refresh=None):
             known = (read_json(os.path.join(dev_dir, "device.json")) or {}).get("generation")
             if is_int(known) and known > gen_now:  # fail closed: older-generation records could come back
                 raise PullError(f"the phone's generation went backwards ({known} -> {gen_now}); not ingesting")
-            purge_device(vault, dev_dir, dev_id, gen_now, tombs, now)
+            raw_tombs, kept_tombs = read_bytes(os.path.join(src, "tombstones.jsonl")), os.path.join(dev_dir, "tombstones.jsonl")
+            if known != gen_now or raw_tombs != read_bytes(kept_tombs):
+                purge_device(vault, dev_dir, dev_id, gen_now, tombs, now)
+                atomic_write(kept_tombs, raw_tombs)
             audio_ids = ingest(vault, src, dev_dir, dev_id, gen_now, tombs, floor, now, rec)
             atomic_write(os.path.join(dev_dir, "device.json"), raw_device)
             ret, _, pb = vault.settings()
@@ -702,7 +700,6 @@ def pull_locked(vault, dev, now, rec, refresh=None):
             endpoint = provision_endpoint(vault, dev, src, dev_id, now)
             if endpoint is not None:
                 rec["endpoint"] = endpoint
-        sweep_locked(vault, now)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
@@ -710,7 +707,7 @@ def pull_locked(vault, dev, now, rec, refresh=None):
 def purge_device(vault, dev_dir, dev_id, gen_now, tombs, now):
     tomb_ids = {t["id"] for t in tombs if "id" in t}
     alls = [t for t in tombs if t.get("all")]
-    gens = store_generations(dev_dir)
+    gens = store_generations(list_days(dev_dir))
 
     def decide(kind, o, dropped):
         rid = o.get("id")
@@ -721,9 +718,9 @@ def purge_device(vault, dev_dir, dev_id, gen_now, tombs, now):
             return "drop"
         return "purge" if generation_dropped(gen, o.get("capturedAt"), gen_now, alls) else None
 
-    _, purged = vault.ledger()
+    purged = vault.purged()
     lines, kinds = [], {}
-    for kind, rid, why in rewrite_records(dev_dir, decide):
+    for kind, rid, why in rewrite_records(list_days(dev_dir), decide):
         if why == "purge":
             kinds.setdefault(rid, kind)
     for _, _, day in list_days(dev_dir):  # audio copied by a pull cut short before its record
@@ -738,28 +735,39 @@ def purge_device(vault, dev_dir, dev_id, gen_now, tombs, now):
 
 
 def ingest(vault, src, dev_dir, dev_id, gen_now, tombs, floor, now, rec):
-    ingested, purged = vault.ledger()
+    purged = vault.purged()
     tomb_ids = {t["id"] for t in tombs if "id" in t}
     alls = [t for t in tombs if t.get("all")]
-    gens = store_generations(dev_dir)
-    seen, appends, ledger_lines, candidates = {}, {}, [], []
+    gens, safe, kept = {}, set(), {}
 
     def note(reason):
         rec["reasons"][reason] = rec["reasons"].get(reason, 0) + 1
 
+    def day_file(day, fname):
+        """(raw lines, ids) already filed in a vault day: a phone sends its changed days whole, so most lines are."""
+        path = os.path.join(dev_dir, day, fname)
+        if path not in kept:
+            data = read_bytes(path)
+            kept[path] = (set(LINE_RE.findall(data)), set(ID_IN_LINE.findall(data)))
+        return path, *kept[path]
+
     for kind, fname in KINDS:
-        for _, _, day in list_days(src):
-            for raw, o, term in jsonl(read_bytes(os.path.join(day, fname))):
+        for name, _, day in list_days(src):
+            appends = {}
+            path, lines, _ = day_file(name, fname)
+            for raw in LINE_RE.findall(read_bytes(os.path.join(day, fname))):
+                if raw in lines and raw.endswith(b"\n") and kind != "dictation":
+                    note("duplicate"); rec["skipped"][kind] += 1
+                    continue
+                _, o, term = jsonl(raw)[0]
                 reason = "unterminated" if not term else None if valid_record(kind, o, now) else "invalid"
+                audio = staged_wav = None
                 if reason is None:
                     rid, at = o["id"], float(o["capturedAt"])
-                    staged_wav = os.path.join(day, "audio", f"{rid}.wav")
-                    if kind == "dictation" and is_file(staged_wav):
-                        candidates.append((rid, at, staged_wav))
-                    sha = hashlib.sha256(raw).hexdigest()
-                    # A dictation can gain a newer outcome line, so outcomes dedupe by content.
-                    key = (dev_id, kind, rid, sha) if kind == "outcome" else (dev_id, kind, rid)
+                    path, lines, ids = day_file(utc_day(at), fname)
                     gen = gens.get(rid) if kind == "outcome" else o["generation"]
+                    wav = os.path.join(day, "audio", f"{rid}.wav")
+                    staged_wav = wav if kind == "dictation" and is_file(wav) else None
                     if at <= floor:
                         reason = "expired"
                     elif rid in tomb_ids or (dev_id, rid) in purged:
@@ -768,55 +776,36 @@ def ingest(vault, src, dev_dir, dev_id, gen_now, tombs, floor, now, rec):
                         reason = "orphan"  # its dictation isn't in the vault (yet)
                     elif generation_dropped(gen, at, gen_now, alls):
                         reason = "generation"
-                    elif key in ingested:
+                    elif raw in lines or (kind != "outcome" and rid.encode() in ids):  # outcomes can gain a newer line
                         reason = "duplicate"
-                    audio = None
-                    if reason is None and kind == "dictation" and o.get("audioFile") is not None:
-                        if o["audioFile"] != f"audio/{rid}.wav":
-                            note("audioRejected")
-                        elif not is_file(staged_wav):
-                            if now - at < AUDIO_PENDING_GRACE:
-                                reason = "audioPending"  # copied mid-write; retried next pull, not ledgered
-                            else:
-                                note("audioMissing")
+                    elif kind == "dictation" and o.get("audioFile") is not None:
+                        state = ("rejected" if o["audioFile"] != f"audio/{rid}.wav" else
+                                 "missing" if staged_wav is None else wav_state(staged_wav))
+                        if state == "ok":
+                            audio = staged_wav
+                        elif state in ("missing", "partial") and now - at < AUDIO_PENDING_GRACE:
+                            reason = "audioPending"  # copied mid-write; retried next pull
                         else:
-                            state = wav_state(staged_wav)
-                            if state == "ok":
-                                audio = staged_wav
-                            elif state == "partial" and now - at < AUDIO_PENDING_GRACE:
-                                reason = "audioPending"  # retried next pull; not ledgered
-                            else:
-                                note("audioBad")
+                            note({"rejected": "audioRejected", "missing": "audioMissing"}.get(state, "audioBad"))
                 if reason:
                     note(reason)
-                    if kind in rec["skipped"]:
-                        rec["skipped"][kind] += 1
-                    continue
-                vday = ensure_dir(dev_dir, utc_day(at))
-                if audio:
-                    copy_file(audio, ensure_dir(vday, "audio"), f"{rid}.wav")
-                    rec["ingested"]["audio"] += 1
-                path = os.path.join(vday, fname)
-                if path not in seen:
-                    seen[path] = {r for r, _, t in jsonl(read_bytes(path)) if t}
-                if raw not in seen[path]:  # already there after a crash between data and ledger writes
+                    rec["skipped"][kind] += 1
+                else:
+                    ensure_dir(dev_dir, utc_day(at))
+                    if audio:  # first: a line never names audio that isn't filed
+                        copy_file(audio, ensure_dir(dev_dir, utc_day(at), "audio"), f"{rid}.wav")
+                        rec["ingested"]["audio"] += 1
                     appends.setdefault(path, []).append(raw)
-                    seen[path].add(raw)
-                ingested.add(key)
-                if kind == "dictation":
+                    lines.add(raw)
+                    ids.add(rid.encode())
+                    rec["ingested"][kind] += 1
+                if kind == "dictation" and reason in (None, "duplicate"):
                     gens[rid] = gen
-                ledger_lines.append(dump_line({"deviceID": dev_id, "kind": kind, "id": rid, "sha256": sha,
-                                               "capturedAt": at, "ingestedAt": now}))
-                rec["ingested"][kind] += 1
-    for path, lines in appends.items():
-        append_lines(path, lines)
-    if ledger_lines:
-        append_lines(vault.p("ledger.jsonl"), ledger_lines)
-    safe = set()
-    for rid, at, staged in candidates:
-        kept = os.path.join(dev_dir, utc_day(at), "audio", f"{rid}.wav")
-        if gens.get(rid) == gen_now and is_file(kept) and os.lstat(kept).st_size == os.lstat(staged).st_size:
-            safe.add(rid)
+                    filed = os.path.join(dev_dir, utc_day(at), "audio", f"{rid}.wav")
+                    if staged_wav and gen == gen_now and is_file(filed) and os.lstat(filed).st_size == os.lstat(staged_wav).st_size:
+                        safe.add(rid)
+            for path, new in appends.items():
+                append_lines(path, new)
     return sorted(safe)
 
 
@@ -889,18 +878,13 @@ def sweep_locked(vault, now):
                 for _, start, path in list_days(dev_dir):
                     if start + DAY <= floor:
                         shutil.rmtree(path)
-                rewrite_records(dev_dir, lambda kind, o, dropped, floor=floor: "drop" if (
+                rewrite_records([d for d in list_days(dev_dir) if d[1] <= floor], lambda kind, o, dropped, floor=floor: "drop" if (
                     not is_num(o.get("capturedAt")) or o["capturedAt"] <= floor
                     or (kind == "outcome" and o.get("id") in dropped)) else None)
                 for _, _, day in list_days(dev_dir):
                     remove_orphan_audio(day)
 
-    def keep_ledger(o):
-        if is_num(o.get("purgedAt")):
-            return o["purgedAt"] > now - KEEP_PURGED
-        return is_num(o.get("capturedAt")) and o["capturedAt"] > floors.get(o.get("deviceID"), vault_floor)
-
-    filter_jsonl(vault.p("ledger.jsonl"), keep_ledger)
+    filter_jsonl(vault.p("ledger.jsonl"), lambda o: is_num(o.get("purgedAt")) and o["purgedAt"] > now - KEEP_PURGED)
     sweep_diagnostics(vault, now)
     filter_jsonl(vault.p("pulls.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     filter_jsonl(vault.p("nightly.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
@@ -935,24 +919,28 @@ def sweep_diagnostics(vault, now):
                     os.rmdir(folder)
 
 
-def live_source_keys(vault, now):
-    """`kind/deviceID/id` of every dictation and typing record still kept (current generation, inside
-    its window): what a report may quote."""
-    keys = set()
-    devroot = vault.p("devices")
-    for name in sorted(os.listdir(devroot)) if is_dir(devroot) else []:
-        dev_dir = os.path.join(devroot, name)
-        if not (is_uuid(name) and is_dir(dev_dir)):
-            continue
-        floor, device = device_floor(vault, dev_dir, now)
-        gen = device.get("generation") if is_int(device.get("generation")) else None
-        for _, _, day in list_days(dev_dir):
-            for kind, fname in (("dictation", "dictations.jsonl"), ("typing", "typing.jsonl")):
-                for _, o, term in jsonl(read_bytes(os.path.join(day, fname))):
-                    if (term and o and is_uuid(o.get("id")) and is_num(o.get("capturedAt")) and o["capturedAt"] > floor
-                            and (gen is None or o.get("generation") == gen)):
-                        keys.add(f"{kind}/{name}/{o['id']}")
-    return keys
+class LiveSources:
+    """Whether what a report quotes is still kept (current generation, inside its window), reading only the days its
+    sources were captured in, once each."""
+
+    def __init__(self, vault, now):
+        self.vault, self.now, self.days, self.floors = vault, now, {}, {}
+
+    def __contains__(self, r):
+        if not (isinstance(r, dict) and is_num(r.get("capturedAt")) and is_uuid(r.get("deviceID"))):
+            return False
+        dev, kind = r["deviceID"], r.get("kind", "dictation")
+        dev_dir = self.vault.p("devices", dev)
+        if dev not in self.floors:
+            self.floors[dev] = device_floor(self.vault, dev_dir, self.now)
+        floor, device = self.floors[dev]
+        path = os.path.join(dev_dir, utc_day(r["capturedAt"]), {"typing": "typing.jsonl"}.get(kind, "dictations.jsonl"))
+        if path not in self.days:
+            self.days[path] = {o.get("id"): o for _, o, term in jsonl(read_bytes(path)) if term and o}
+        o = self.days[path].get(r.get("id"))
+        gen = device.get("generation")
+        return bool(o and is_num(o.get("capturedAt")) and o["capturedAt"] > floor
+                    and (not is_int(gen) or o.get("generation") == gen))
 
 
 def sweep_reports(vault, now, floor):
@@ -960,10 +948,8 @@ def sweep_reports(vault, now, floor):
     anything it quotes is no longer kept, when it is older than the window, or when its manifest is missing.
     `trends.jsonl` holds counts only and stays; anything else goes once older than the window."""
     reports = vault.p("reports")
-    if not is_dir(reports):
-        return
-    live = None
-    for name in sorted(os.listdir(reports)):
+    live = LiveSources(vault, now)
+    for name in sorted(os.listdir(reports)) if is_dir(reports) else []:
         path = os.path.join(reports, name)
         if name == TRENDS and is_file(path):
             continue
@@ -972,27 +958,17 @@ def sweep_reports(vault, now, floor):
             with contextlib.suppress(OSError):
                 if os.lstat(path).st_mtime <= floor:
                     remove_path(path)
-            continue
-        m = read_json(os.path.join(reports, stem + ".json"))
-        keep = False
-        if well_formed_report(m):
-            if live is None:
-                live = live_source_keys(vault, now)
-            keep = report_live(m, now, floor, live)
-        if not keep:
+        elif not report_live(read_json(os.path.join(reports, stem + ".json")), now, floor, live):
             remove_path(path)
-
-
-def well_formed_report(m):
-    return bool(m and m.get("schema") == REPORT_SCHEMA and is_num(m.get("generatedAt")) and isinstance(m.get("sources"), list))
 
 
 def report_live(m, now, floor, live):
     """Whether a report manifest may still be read: not expired, inside the window, quoting only what is kept."""
+    if not (m and m.get("schema") == REPORT_SCHEMA and is_num(m.get("generatedAt")) and isinstance(m.get("sources"), list)):
+        return False
     expires = m.get("expiresAt")
     return ((expires is None or (is_num(expires) and expires > now)) and m["generatedAt"] > floor
-            and all(isinstance(r, dict) and f"{r.get('kind', 'dictation')}/{r.get('deviceID')}/{r.get('id')}"
-                    in live for r in m["sources"]))
+            and all(r in live for r in m["sources"]))
 
 
 ALERT_WATERMARK = ("deviceID", "kind", "upTo", "notified", "at")
@@ -1373,6 +1349,8 @@ def internal_silence(path):
             need = max(1, int(GAP_SECONDS * rate))
             startup = max(1, int(STARTUP_SECONDS * rate))
             longest = 0
+            if bytes(need * frame) not in pcm:
+                return None
             for m in re.finditer(rb"\x00+", pcm):
                 start, end = m.start(), m.end()
                 start += (-start) % frame  # the whole frames inside the run of zero bytes
@@ -1440,7 +1418,7 @@ def find_alerts(vault, now, notified_up_to):
     newest capture the last notified alert of that kind covered: anything up to it is never counted again, and a new
     alert needs a burst at least ALERT_COOLDOWN of captures later."""
     by_dev = {}
-    for dev, o, outcome in kept_dictations(vault, now):
+    for dev, o, outcome in kept_dictations(vault, now, now - ALERT_LOOKBACK):
         # Mic Calibration rounds test setups on purpose (a broken round is the point): never an alert.
         if now - ALERT_LOOKBACK < o["capturedAt"] <= now and not o.get("calibration"):
             by_dev.setdefault(dev, []).append((o, outcome))
@@ -1600,7 +1578,7 @@ def listen_queue(vault, days=2.0, now=None):
     audio is and why it was flagged, never what any engine wrote, what was edited or what the owner remembers."""
     now = time.time() if now is None else now
     out = []
-    for dev, o, outcome in kept_dictations(vault, now):
+    for dev, o, outcome in kept_dictations(vault, now, now - days * DAY):
         # Mic Calibration clips are scored against the sentence shown (`calibration`), not heard blind.
         if o["capturedAt"] <= now - days * DAY or o.get("calibration"):
             continue
@@ -1808,20 +1786,14 @@ def latest_report(vault, kind="daily", now=None):
     now = time.time() if now is None else now
     reports = vault.p("reports")
     names = sorted(n for n in os.listdir(reports) if n.startswith(kind + "-") and n.endswith(".md")) if is_dir(reports) else []
-    floor, live = None, None
+    floor, live = vault.floor(now)[0], LiveSources(vault, now)
     for name in reversed(names):
-        m = read_json(os.path.join(reports, name[:-3] + ".json"))
-        if not well_formed_report(m):
-            continue
-        if live is None:
-            floor, _ = vault.floor(now)
-            live = live_source_keys(vault, now)
-        if report_live(m, now, floor, live):
+        if report_live(read_json(os.path.join(reports, name[:-3] + ".json")), now, floor, live):
             return os.path.join(reports, name)
     return None
 
 
-def kept_dictations(vault, now):
+def kept_dictations(vault, now, since=-math.inf):
     """[(deviceID, record, latest outcome or None)] still kept and inside their window, newest first."""
     out = []
     devroot = vault.p("devices")
@@ -1831,7 +1803,9 @@ def kept_dictations(vault, now):
             continue
         floor, device = device_floor(vault, dev_dir, now)
         gen = device.get("generation") if is_int(device.get("generation")) else None
-        for _, _, day in list_days(dev_dir):
+        for _, start, day in list_days(dev_dir):
+            if start + DAY <= since:
+                continue
             outcomes = {}
             for _, o, term in jsonl(read_bytes(os.path.join(day, "outcomes.jsonl"))):
                 if term and o and is_uuid(o.get("id")) and is_num(o.get("observedAt")):
@@ -2233,16 +2207,13 @@ def device_summary(vault, name, now, local):
     dev_dir = vault.p("devices", name)
     floor, dj = device_floor(vault, dev_dir, now)
     gen = dj.get("generation") if is_int(dj.get("generation")) else None
-    counts = {"dictations": 0, "typing": 0, "keystrokes": 0, "audio": 0}
+    counts = {"dictations": 0, "audio": 0}
     for _, _, day in list_days(dev_dir):
-        for kind, fname, key in (("dictation", "dictations.jsonl", "dictations"), ("typing", "typing.jsonl", "typing"),
-                                 ("keystrokes", "keystrokes.jsonl", "keystrokes")):
-            for _, o, term in jsonl(read_bytes(os.path.join(day, fname))):
-                if (term and valid_record(kind, o, now) and o["capturedAt"] > floor
-                        and (gen is None or o.get("generation") == gen)):
-                    counts[key] += 1
-                    if kind == "dictation" and is_file(os.path.join(day, "audio", f"{o['id']}.wav")):
-                        counts["audio"] += 1
+        for _, o, term in jsonl(read_bytes(os.path.join(day, "dictations.jsonl"))):
+            if (term and valid_record("dictation", o, now) and o["capturedAt"] > floor
+                    and (gen is None or o.get("generation") == gen)):
+                counts["dictations"] += 1
+                counts["audio"] += is_file(os.path.join(day, "audio", f"{o['id']}.wav"))
     is_local = local is not None and name.lower() == local.lower()
     receipt = None if is_local else read_json(os.path.join(dev_dir, "collected.json"))
     text = lambda v: v if isinstance(v, str) else None
@@ -2948,6 +2919,7 @@ def serve_http(vault, port=None, bind="127.0.0.1", log=None):
         port = conf["port"] if is_int(conf.get("port")) else DEFAULT_LISTEN_PORT
     os.makedirs(vault.root, exist_ok=True)
     exclude_from_backup(vault.root)
+    sys.setswitchinterval(0.0002)  # filing an upload mustn't hold up a live /v1/transcribe
     srv = HubServer(vault, (bind, port), log=log)
     print(f"{utc_iso(time.time())} listening on {bind}:{srv.server_address[1]} for {vault.root}", file=log, flush=True)
     try:
@@ -3626,7 +3598,7 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(os.path.join(straddle, "audio"))), [f"{uid(2)}.wav"])
         self.assertEqual(os.listdir(os.path.join(straddle, "derived")), [])
         ledger = [o["id"] for _, o, _ in jsonl(read_bytes(self.vault.p("ledger.jsonl")))]
-        self.assertEqual(ledger, [uid(2), uid(4)])
+        self.assertEqual(ledger, [uid(4)])  # only what was forgotten; what is filed is in the day files
         self.assertEqual(len(jsonl(read_bytes(self.vault.p("pulls.jsonl")))), 1)
         self.assertFalse(os.path.exists(report))
 
@@ -4331,9 +4303,9 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(r["hub"], {"name": "Test Hub", "retentionDays": 21, "fixtureCap": 500, "purgeBefore": None,
                                     "fixtures": 1})
         devs = {d["deviceID"]: d for d in r["devices"]}
-        self.assertEqual({k: devs[DEV][k] for k in ("isLocal", "lastCollectedAt", "dictations", "typing", "audio",
+        self.assertEqual({k: devs[DEV][k] for k in ("isLocal", "lastCollectedAt", "dictations", "audio",
                                                      "generation")},
-                         {"isLocal": False, "lastCollectedAt": NOW - 50, "dictations": 2, "typing": 0, "audio": 2,
+                         {"isLocal": False, "lastCollectedAt": NOW - 50, "dictations": 2, "audio": 2,
                           "generation": 1})
         self.assertEqual((devs[hub]["isLocal"], devs[hub]["lastCollectedAt"], devs[hub]["generation"]), (True, None, None))
         self.assertEqual([(c["id"], c["deviceID"], c["outcome"], c["expected"]) for c in r["cases"]],

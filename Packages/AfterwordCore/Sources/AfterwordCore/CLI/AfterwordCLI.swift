@@ -485,8 +485,7 @@ public enum AfterwordCLI {
     /// segment text and speaker names (raw and renamed). Snippets come from the first transcript that
     /// matches, the preferred one first. Keeps the input order; the caller filters which recordings to search.
     static func searchHits(query: String, in recordings: [StoredRecording], maxSnippetsPerRecording: Int = 3) -> [SearchHit] {
-        var hits: [SearchHit] = []
-        for rec in recordings {
+        recordings.concurrentMap { rec -> SearchHit? in
             let title = displayTitle(for: rec)
             let matchedTitle = title.localizedCaseInsensitiveContains(query)
                 || rec.manifest.sourceDevice.displayName.localizedCaseInsensitiveContains(query)
@@ -506,6 +505,11 @@ public enum AfterwordCLI {
             }()
 
             for tx in orderedTranscripts {
+                let speakerMatches = tx.orderedSpeakers.contains {
+                    $0.localizedCaseInsensitiveContains(query) || tx.displaySpeakerName(for: $0).localizedCaseInsensitiveContains(query)
+                }
+                // One look at the whole text first: most transcripts don't have the phrase at all.
+                guard speakerMatches || tx.segments.map(\.text).joined(separator: "\n").localizedCaseInsensitiveContains(query) else { continue }
                 for segment in tx.segments {
                     let rawSpeaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
                     let displaySpeaker = rawSpeaker.flatMap { $0.isEmpty ? nil : tx.displaySpeakerName(for: $0) }
@@ -526,11 +530,9 @@ public enum AfterwordCLI {
                 if !snippets.isEmpty { break }
             }
 
-            if matchedTitle || !snippets.isEmpty {
-                hits.append(SearchHit(recording: rec, title: title, matchedTitle: matchedTitle, snippets: snippets))
-            }
-        }
-        return hits
+            return matchedTitle || !snippets.isEmpty
+                ? SearchHit(recording: rec, title: title, matchedTitle: matchedTitle, snippets: snippets) : nil
+        }.compactMap { $0 }
     }
 
     // MARK: - Helpers

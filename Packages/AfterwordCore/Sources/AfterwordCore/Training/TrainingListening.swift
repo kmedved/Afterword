@@ -228,79 +228,62 @@ extension TrainingClipHealth {
         return 10 * log10(max(above, .leastNonzeroMagnitude) / below) < bluetoothCliffDB ? "bluetooth" : "built-in"
     }
 
-    /// A 16-bit PCM WAV's sample rate and first channel, as floats.
-    static func pcm16Mono(_ url: URL) -> (Int, [Float])? {
+    /// A 16-bit PCM WAV's sample rate, channel count and samples; nil for anything else.
+    private static func pcm16(_ url: URL) -> (rate: Int, channels: Int, samples: Data)? {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), data.count > 44,
-              data.prefix(4) == Data("RIFF".utf8), data.subdata(in: 8..<12) == Data("WAVE".utf8) else { return nil }
+              data.prefix(4) == Data("RIFF".utf8), data[8..<12] == Data("WAVE".utf8) else { return nil }
         func u16(_ at: Int) -> Int { Int(data[at]) | Int(data[at + 1]) << 8 }
         func u32(_ at: Int) -> Int { u16(at) | u16(at + 2) << 16 }
-        var offset = 12, rate = 0, channels = 0, bits = 0
+        var offset = 12, format: (rate: Int, channels: Int)?
         while offset + 8 <= data.count {
-            let id = String(decoding: data.subdata(in: offset..<(offset + 4)), as: UTF8.self)
-            let size = u32(offset + 4), body = offset + 8
-            if id == "fmt ", body + 16 <= data.count {
-                guard u16(body) == 1 else { return nil }
-                channels = u16(body + 2); rate = u32(body + 4); bits = u16(body + 14)
-            } else if id == "data" {
-                guard rate > 0, channels > 0, bits == 16 else { return nil }
-                let end = min(body + size, data.count), frame = 2 * channels
-                var out: [Float] = []
-                out.reserveCapacity((end - body) / frame)
-                var at = body
-                while at + frame <= end {
-                    out.append(Float(Int16(bitPattern: UInt16(u16(at)))) / 32_768)
-                    at += frame
-                }
-                return (rate, out)
+            let id = data[offset..<(offset + 4)], size = u32(offset + 4), body = offset + 8
+            if id == Data("fmt ".utf8), body + 16 <= data.count {
+                guard u16(body) == 1, u16(body + 14) == 16, u16(body + 2) > 0, u32(body + 4) > 0 else { return nil }
+                format = (u32(body + 4), u16(body + 2))
+            } else if id == Data("data".utf8) {
+                return format.map { ($0.rate, $0.channels, data[body..<min(body + size, data.count)]) }
             }
             offset = body + size + (size & 1)
         }
         return nil
     }
 
+    /// A 16-bit PCM WAV's sample rate and first channel, as floats.
+    static func pcm16Mono(_ url: URL) -> (Int, [Float])? {
+        guard let (rate, channels, samples) = pcm16(url) else { return nil }
+        let count = samples.count / 2 / channels
+        var out = [Float](repeating: 0, count: count)
+        samples.withUnsafeBytes { raw in
+            for i in 0..<count { out[i] = Float(raw.loadUnaligned(fromByteOffset: 2 * channels * i, as: Int16.self)) / 32_768 }
+        }
+        return (rate, out)
+    }
+
+    /// Zeros starting this early are the microphone starting up, not lost audio (CBT-87).
+    static let startupSeconds = 0.25
+
     /// The longest run of exact-zero samples inside a 16-bit PCM WAV (not at its start or end),
     /// in seconds, when it is at least `gapSeconds`: audio lost mid-capture even when no chunk
     /// was reported dropped. Nil when there is none, or the file isn't 16-bit PCM.
     public static func internalSilence(wav url: URL) -> Double? {
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), data.count > 44,
-              data.prefix(4) == Data("RIFF".utf8), data.subdata(in: 8..<12) == Data("WAVE".utf8) else { return nil }
-        func u16(_ at: Int) -> Int { Int(data[at]) | Int(data[at + 1]) << 8 }
-        func u32(_ at: Int) -> Int { u16(at) | u16(at + 2) << 16 }
-        var offset = 12
-        var rate = 0, channels = 0, bits = 0
-        while offset + 8 <= data.count {
-            let id = String(decoding: data.subdata(in: offset..<(offset + 4)), as: UTF8.self)
-            let size = u32(offset + 4)
-            let body = offset + 8
-            if id == "fmt ", body + 16 <= data.count {
-                guard u16(body) == 1 else { return nil }
-                channels = u16(body + 2)
-                rate = u32(body + 4)
-                bits = u16(body + 14)
-            } else if id == "data" {
-                guard rate > 0, channels > 0, bits == 16 else { return nil }
-                let end = min(body + size, data.count)
-                let frameBytes = 2 * channels
-                var longest = 0, run = 0, sawSound = false
-                var at = body
-                while at + frameBytes <= end {
-                    var silent = true
-                    for c in 0..<channels where data[at + 2 * c] != 0 || data[at + 2 * c + 1] != 0 { silent = false }
-                    if silent {
-                        run += 1
-                    } else {
-                        if sawSound { longest = max(longest, run) }
-                        sawSound = true
-                        run = 0
-                    }
-                    at += frameBytes
-                }
-                let seconds = Double(longest) / Double(rate)
-                return seconds >= gapSeconds ? seconds : nil
+        guard let (rate, channels, samples) = pcm16(url) else { return nil }
+        let frame = 2 * channels, need = Int(gapSeconds * Double(rate)), startup = Int(startupSeconds * Double(rate))
+        let longest = samples.withUnsafeBytes { raw -> Int in
+            let count = raw.count / frame
+            var longest = 0, at = 0
+            // A run at least `need` long covers a multiple of `need`: only there is every frame looked at.
+            while at < count {
+                func silent(_ i: Int) -> Bool { raw[(i * frame)..<((i + 1) * frame)].allSatisfy { $0 == 0 } }
+                guard silent(at) else { at += need; continue }
+                var start = at, end = at
+                while start > 0, silent(start - 1) { start -= 1 }
+                while end < count, silent(end) { end += 1 }
+                if start >= startup, end < count { longest = max(longest, end - start) }
+                at = (end / need + 1) * need
             }
-            offset = body + size + (size & 1)
+            return longest
         }
-        return nil
+        return longest >= max(1, need) ? Double(longest) / Double(rate) : nil
     }
 }
 #endif
