@@ -1158,7 +1158,6 @@ struct MacDictationSettingsView: View {
                     MacDictationHistoryRow(
                         entry: entry,
                         copy: { controller.copy(entry) },
-                        paste: { controller.paste(entry) },
                         delete: { controller.deleteHistoryEntry(id: entry.id) }
                     )
                 }
@@ -1179,7 +1178,7 @@ struct MacDictationSettingsView: View {
                     .disabled(entries.isEmpty)
             }
         } footer: {
-            footnote("Text only, kept locally on this Mac and never synced. Paste Last works from this list.")
+            footnote("Text only, kept locally on this Mac and never synced. Paste Last pastes the newest entry.")
         }
     }
 
@@ -1467,7 +1466,6 @@ private struct MacDictationTermChip: View {
 private struct MacDictationHistoryRow: View {
     let entry: DictationHistoryEntry
     let copy: () -> Void
-    let paste: () -> Void
     let delete: () -> Void
 
     var body: some View {
@@ -1503,8 +1501,6 @@ private struct MacDictationHistoryRow: View {
 
             HStack(spacing: 2) {
                 iconButton("doc.on.doc", help: "Copy", action: copy)
-                    .disabled(entry.text.isEmpty)
-                iconButton("arrow.down.doc", help: "Paste into the focused app", action: paste)
                     .disabled(entry.text.isEmpty)
                 iconButton("trash", help: "Delete", action: delete)
             }
