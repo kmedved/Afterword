@@ -114,8 +114,8 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 
 ## 7. Deferred to v2 / Out of Scope
 
-- **Planned for v2 (documented in [docs/V2_DICTATION_ROADMAP.md](V2_DICTATION_ROADMAP.md)):**
-  - **Hex / Superwhisper / Aqua Voice–class system-wide dictation** (decisions locked 2026-12-01): Mac push-to-talk first; cleanup modes, per-app modes, and a CloudKit-synced personal dictionary; cleanup runs **on-device by default with opt-in, text-only cloud cleanup** (audio never leaves the device); **iOS 26+ in-keyboard dictation** with a permanent warm-session fallback; **no Action Button dependency**.
+- **Planned for v2 on 2026-12-01, since shipped** ([MAC_DICTATION.md](MAC_DICTATION.md), sections 10 to 13):
+  - **Hex / Superwhisper / Aqua Voice–class system-wide dictation** (decisions locked 2026-12-01): Mac push-to-talk first; cleanup modes, per-app modes, and a CloudKit-synced personal dictionary; cleanup runs **on-device by default with opt-in, text-only cloud cleanup** (since DEC-77 a saved Google key turns on Gemini in Automatic); **iOS 26+ in-keyboard dictation** with a permanent warm-session fallback; **no Action Button dependency**.
   - **How iOS in-keyboard dictation actually works:** keyboard extensions still can't record through `AVAudioSession`, even with Full Access. Hex (`anomalyco/hex`, MIT) captures via `getUserMedia` in a hidden `WKWebView` (WebKit's media process records under the containing app's mic permission) and transcribes with Apple `SpeechAnalyzer` in the keyboard (~58 MB measured, limit ~60–90 MB). Not an Apple-documented API: fine for a personally signed app, but an iOS update could close it, so the warm-session handoff (containing app holds the mic; keyboard talks over the App Group) stays as the fallback.
   - Watch complications (note: `AudioRecordingIntent` requires ActivityKit / Live Activities, which are unavailable on watchOS).
 - **Intentionally out of scope:**
@@ -132,37 +132,8 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 - **FluidAudio (`main`, PR #1234, unreleased — Afterword pins `0.18.5`):** `FluidInference/cohere-transcribe-2.0-nano-coreml` (`q8/`, ~530 MB) and `FluidInference/cohere-transcribe-2.0-coreml` (`f16/` only, ~4.3 GB). Fixed 35 s window, 256-slot KV cache, recomputes cross-K/V every decode step, **no alignment heads / no timestamps**, no `Task.checkCancellation()` inside `CoherePipeline`.
 - **FluidVoice-Labs (Apache 2.0, same publisher as `Fluid Speech Pro`, with `SHA256SUMS`):** `FluidVoice-Labs/cohere-transcribe-2.0-nano-coreml-8bit` (**508 MB**, ANE, 3 enumerated windows `5 s` / `15 s` / `35 s`) and `FluidVoice-Labs/cohere-transcribe-2.0-coreml-8bit` (**2.1 GB**, GPU, `35 s`). Both use 8-bit LUT quantization per 16 rows, precomputed `CohereCrossKV`, 352-slot KV cache, and FP32 CPU `CohereTimingHeads` (`ctc_logits` + 10 ms `boundary_logits`).
 
-**1. LibriSpeech head-to-head on M5 Max (same harness and WER normalizer; "long" = 6 whole chapters per subset, 85–516 s each):**
+**Measured (M5 Max):** Cohere 2B led on LibriSpeech, noisy Watch audio and coding terms, and with its timing heads kept speaker turns exact; Nano came close at a quarter of the memory. Neither made up text on silence. Tables: [archive](archive/measurements-2026-12.md#8-cohere-transcribe-2-and-20-nano-core-ml-2026-12-07).
 
-| Benchmark (WER %) | FV 2B 8-bit (GPU) | FA 2B FP16 (ANE) | FV Nano 8-bit (ANE) | FA Nano q8 (ANE) | Fluid Speech Pro | Parakeet TDT v3 | Whisper Large v3 Turbo |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| test-clean short (400) | **1.72** | — | 1.91 | **1.90** | 2.06 | 2.35 | 2.51 |
-| test-other short (400) | **2.71** | **2.71** | 3.45 | 3.41 | 3.61 | 3.76 | 4.31 |
-| test-clean long (989 s) | **1.60** (VAD 20 s) / 1.90 | **1.60** (VAD) / 1.87 | **2.17** (VAD 20 s) / 2.70 | 2.17 (VAD 20 s) / 2.36 (30 s) | 2.48 | 2.97 | 2.97 |
-| test-other long (1,472 s) | **2.12** (VAD 20 s) / 2.35 | 2.33 / 2.43 (VAD) | 2.53 (VAD 20 s) / 2.66 | 2.40 (30 s) / 2.58 (20 s) | 3.36 | 3.77 | 2.76 |
-
-**2. Throughput, short-clip latency, and memory (M5 Max idle, `test-clean-short` buckets p50 / p95 ms):**
-
-| Engine | Long RTFx (min/hr) | `<5 s` | `5–10 s` | `10–20 s` | `>=20 s` | Peak RAM | Download |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Fluid Speech Pro** | 308–395× (~0.2) | **35 / 39** | **43 / 49** | **57 / 94** | **88 / 107** | 85–149 MB | ~650 MB |
-| **FV Nano 8-bit (ANE)** | **110–117× (~0.5)** *(87–88× VAD+tim)* | **60 / 83** | **95 / 132** | **139 / 213** | **225 / 283** | 231–403 MB | **508 MB** |
-| **FA Nano q8 (ANE)** | 45–71× (~1.0) | 95 / 118 | 140 / 171 | 215 / 281 | 285 / 366 | 66–160 MB | ~530 MB |
-| **FV 2B 8-bit (GPU)** | **29–33× (~2.0)** *(incl. timing)* | 229 / 313 | 338 / 475 | 531 / 735 | 653 / 957 | 4.3–5.3 GB | **2.1 GB** |
-| **FA 2B FP16 (ANE)** | 8.6–11.5× (~5–7) | — | — | — | 789 / 2935 *(other)* | 209–262 MB | ~4.3 GB |
-| **Whisper Large v3 Turbo** | 20–24× (~2.5–3) | 609 / 755 | 733 / 933 | 943 / 1183 | 1156 / 1356 | 245–619 MB | ~1.5 GB |
-
-*(Adding `CohereTimingHeads` to `FV Nano` adds ~15–50 ms on short clips and ~31 ms on a 30 s clip, so dictation skips the timing head while batch recordings enable it.)*
-
-**3. Real-world Afterword mini-suite (noisy 24 kHz ADTS `.aac` + `LocalVQE` 85/15, multi-speaker diarization, technical/ITN, fillers, fast speech):**
-- **Noisy Watch/cafe speech (6–10 dB SNR, 24 kHz ADTS `.aac`):** `Cohere 2B` (both FA FP16 and FV 8-bit identical) achieved **1.75% WER** overall (**0.00%** on both 6 dB clips, raw and `LocalVQE`-denoised), vs. `Fluid Speech Pro` (`5.26%` raw → `4.39%` denoised), `Parakeet TDT v3` (`6.14%`), `Cohere Nano` (`7.02%` raw → `8.77%` denoised), and `Whisper Large v3 Turbo` (`8.77%` raw → `11.40%` denoised).
-- **Silence / noise hallucination:** All Cohere and Parakeet builds emitted empty text on 30 s digital silence, `-45 dBFS` room tone, and `-30 dBFS` fan noise; `Whisper Large v3 Turbo` hallucinated `"Thank you."` on both silence and room tone plus a stray `"."` on trailing noise.
-- **Multi-speaker diarization alignment (`OfflineDiarizerManager` + `SpeakerAlignment`):**
-  - **Pause-chunked FluidAudio Cohere collapsed:** greedy Silero VAD chunking (20 s or 30 s cap) merged consecutive speakers across gaps and dropped speaker attribution to **51.8%–52.7% (`1/6–2/6` turns)** on normal 0.70 s-gap dialogue and **53.8% (`1/8` turns)** on rapid 0.15 s-gap dialogue.
-  - **Native `CohereTimingHeads` (FV 8-bit + CTC Viterbi + 10 ms boundary refinement) fully solved it:** **100.0% (`6/6` turns)** on normal dialogue (`0.00%` WER for 2B) and **98.8% (`8/8` turns)** on rapid 0.15 s dialogue — matching `Fluid Speech Pro` (`100.0%` / `98.7%`) and `Whisper Large v3 Turbo` (`100.0%` / `98.7%`).
-- **Modern technical / AI-coding & ITN (unassisted, no custom dictionary):** `Cohere 2B` led at **17.81% WER (14/22 exact-case terms)** — nailing `PostgreSQL`, `FastAPI`, `HTTP 200`, `v0.18.5`, `WhisperKit`, `Parakeet`, `CloudKit`, `$1,250.50`, `December 7, 2026` — ahead of `Cohere Nano` (`20.55%`, 13/22), `Whisper Turbo` (`27.40%`, 10/22), `Fluid Speech Pro` (`30.14%`, 9/22), and `Parakeet TDT v3` (`49.32%`, 6/22).
-- **Fast continuous speech KV-cache truncation (`315 wpm` nonstop 42.7 s clip):** FluidAudio's 256-slot decoder hit **`cappedWindows = 1`** on 35 s sliding windows (eliminated by `20 s`/`30 s` VAD caps), while `FluidVoice-Labs`'s 352-slot decoder had **`cappedWindows = 0`** across every run (and `9.38%`–`9.82%` WER vs. Parakeet's `18.30%`–`19.20%`). Note: the initial eval harness hardcoded `"cappedWindows": 0` in VAD mode; fixed and re-verified on LibriSpeech long (`0` capped windows across both 20 s and 30 s caps).
-- **Language detection & `clean` mode:** Explicit vs. `auto` matched on English (1.90% on LibriSpeech; 0.00% on 1.2–2.5 s English command clips), though Cohere's model card warns `auto` degrades under 3–4 s on multilingual sets, so pass explicit locale when configured and merge VAD chunks `< 4 s`. `clean` mode strips conversational fillers *and* discourse markers (`"Um, so wait, you know, Captain Lake?"` → `"So wait, Captain Lake?"`; `"Ah, very well"` → `"Very well"`), so recordings should default to `verbatim`.
 - **Critical Core ML runtime lesson:** Long autoregressive `MLModel.prediction` loops inside Swift `async` contexts **must wrap each decode step in `autoreleasepool {}`**, otherwise Core ML E5RT accumulates autoreleased `IOSurface` buffers and throws `Failed to allocate E5 buffer object (3)` after ~8,000 steps.
 
 **Remaining caveats & non-goals:**
@@ -197,25 +168,13 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 
 **Why:** Adapting Bradley Farquharson's MIT-licensed `cohere-metal` Metal 4 (`mpp::tensor_ops`) Nano kernels for **both Nano (`D=768, HD=96`) and 2B (`D=1280, HD=160`, identical 1024-wide decoder)**, adding dynamic 14-language prompts, pure-Swift `model.safetensors` → `weights.bin` conversion (zero Python), and GPU CTC + 10 ms dilated-conv alignment heads eliminates Core ML overhead and ANE contention completely:
 
-| Metric (M5 Max, same audio & WER normalizer) | `cohere-metal` 2B (Metal 4 GPU) | Core ML 2B 8-bit (GPU) | `cohere-metal` Nano (Metal 4 GPU) | Core ML Nano 8-bit (ANE) | Fluid Speech Pro (ANE) |
-|---|---:|---:|---:|---:|---:|
-| `test-clean-short` WER (400) | **1.66%** | 1.72% | 1.93% | 1.91% | 2.06% |
-| `test-other-short` WER (400) | **2.64%** | 2.71% | 3.40% | 3.45% | 3.61% |
-| Noisy Watch `.aac` 6–10 dB WER | **1.75%** | **1.75%** | 7.02% | 7.02% | 5.26% |
-| Technical / AI-coding WER (exact terms) | **17.81%** (14/22) | **17.81%** (14/22) | 20.55% (13/22) | 20.55% (13/22) | 30.14% (9/22) |
-| Long-form throughput (`clean` / `other` avg) | **269×** (13 s/hr) | 29× (2.1 min/hr) | **870×** (4 s/hr) | 88× (VAD+tim) | 352× (10 s/hr) |
-| Short-clip latency `<5 s` / `5–10 s` / `>=20 s` (p50 ms) | **29 / 36 / 68** | 229 / 338 / 653 | **10 / 13 / 26** | 60 / 95 / 225 | 35 / 43 / 88 |
-| 8 s dictation under heavy ANE load (p50 ms) | **39.3 ms** | — | **13.3 ms** | 350.7 ms | 70.7 ms |
-| Dirty peak RAM (+ read-only evictable `mmap`) | **400–460 MB** (+4.0 GB) | 4.3–5.3 GB | **330–385 MB** (+0.85 GB) | 231–403 MB | 85–149 MB |
+**Measured (M5 Max):** the same accuracy as Core ML, 29 ms against 229 ms on short clips for 2B and 10 ms against 60 ms for Nano, unaffected by a busy Neural Engine. Table: [archive](archive/measurements-2026-12.md#9-metal-4-cohere-backend-2026-12-08).
 
 **Key design choices:**
 - **Zero-Python conversion on download:** Downloads official `CohereLabs/cohere-transcribe-2.0[-nano]` (`Apache 2.0`), verifies SHA-256 via HuggingFace `x-linked-etag` when present, folds BatchNorm + bridge projections in pure Swift (`CohereMetalModelConverter`), writes 16 KiB page-aligned `weights.bin` (`isExcludedFromBackup = true`), and deletes the raw `model.safetensors`.
 - **Native GPU alignment heads:** Lazy-allocated alignment buffers run only when `includeTiming == true` (batch recordings, diarization, 20 s holdback), keeping dictation footprint minimal while feeding Afterword's shared `CohereWordAligner` (Viterbi + 10 ms boundary refinement).
 - **Zero-idle-power GPU clock wake:** Push-to-talk fires a single ~1–2 ms silent Metal dispatch asynchronously on hotkey **key-down** instead of a background heartbeat, avoiding idle battery draw while keeping release latency at full warm GPU clocks (`~13 ms` Nano / `~38 ms` 2B).
 - **Both `Cohere 2.0 (2B)` and `Cohere 2.0 Nano` exposed in Mac Dictation:** Because Metal 4 2B beats Fluid Speech Pro on short-clip latency and stays ~39 ms under ANE load, `.cohere2B` joins `.cohereNano`, `.parakeet`, and `.appleSpeech` as an explicit user-selectable dictation engine (still no silent engine fallback; Parakeet + CTC `MacVocabularyBooster` remains selectable for custom project-symbol boosting).
-- **In-app M5 Max hardware verification (`Afterword-Mac`):**
-  - `--verify-cohere --with-diarize`: both Nano (`658` tensors) and 2B (`1266` tensors) ran `[Metal 4 GPU]` with exact **6/6 turns** on `conv_normal.wav` (`41.8 s`, cold 1.11 s 2B / 1.57 s Nano) and **8/8 rapid turns** on `conv_rapid.wav` (`30.2 s`, cold 0.79 s 2B / 0.48 s Nano).
-  - `--verify-dictation --dictation-via-capture` (Gate G1 `< 300 ms` p95, `0` empty runs): **Nano** `20–42 ms` p50 (`28–66 ms` p95 idle; `33–40 ms` p95 ANE-contended across `08s`/`30s`, `97 ms` warm-up); **2B** `45–65 ms` p50 (`46–67 ms` p95 idle; `55–71 ms` p95 ANE-contended across `08s`/`30s`, `302 ms` warm-up).
 
 ---
 
@@ -225,25 +184,7 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
 
 **Why it was wrong before:** Afterword's keyboard only ever used Apple Speech, and on iOS 27 it reported Apple's model as missing (`AssetInventory.status` → `supported`) because the keyboard process hadn't reserved the locale itself, so Automatic sent every dictation to the app. The keyboard now reserves the locale (installed in 0.03 s when the app already has the files).
 
-**Method (fully automated, `scripts/keyboard-bench`):** a bench build (`AFTERWORD_BENCH`) runs each engine over fixture WAVs inside the real keyboard process, launched through Afterword's bench host with `devicectl`; the Mac scores the output with one text normalizer for every engine. Fixtures (545 clips, 66 min, references fixed in advance): LibriSpeech test-clean / test-other (100 each), FLEURS en_us (100, levelled to -26 dBFS), LibriSpeech-clean mixed with six-speaker café babble at 10 dB and 5 dB SNR and pink noise at 10 dB (40 each), dictation-style TTS sentences with names, numbers and coding terms in four voices (120; synthetic, so for comparing engines only), two long clips (42 s, 82 s), and three silence/noise clips. iPhone Duo (iPhone19,4), iOS 27.3, keyboard memory limit 177 MB.
-
-| WER % (lower is better) | Apple Speech | **Cohere Nano** | **Parakeet V2** | Fluid Speech Pro | Parakeet Ultra | Parakeet v3 | Parakeet Redux |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| LibriSpeech clean | **2.00** | 2.25 | 2.30 | 2.35 | 2.54 | 2.98 | 2.83 |
-| LibriSpeech other | 5.17 | 3.72 | **3.37** | 4.53 | 4.07 | 5.00 | 5.87 |
-| Babble 10 dB | 5.58 | **2.85** | 3.21 | **2.85** | 3.33 | 3.56 | 4.63 |
-| Babble 5 dB | 19.12 | 6.18 | 9.03 | **6.06** | 6.41 | 8.43 | 8.91 |
-| Pink noise 10 dB | 3.09 | **2.26** | 2.49 | 2.97 | 3.09 | 3.33 | 3.80 |
-| FLEURS | 7.46 | 5.05 | **4.69** | 5.19 | 4.92 | 5.37 | 6.33 |
-| Dictation TTS (exact terms /108) | 8.84 (77) | **4.07 (94)** | 5.52 (90) | 5.32 (85) | 5.46 (87) | 4.63 (86) | 7.80 (63) |
-| Long 42 s + 82 s | **0.59** | over 35 s → Apple | 1.18 | 1.18 | 1.18 | 1.18 | 1.18 |
-| **All (excluding long for Nano)** | 6.40 | **3.77** | 4.05 | 4.10 | 4.10 | 4.52 | 5.46 |
-| Text on silence (3 clips) | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Recognition p50 / p95 ms | 89–112 / 183–232 | 81 / 120 | **53–59 / 101–108** | 81 / 219 | 76 / 210 | 81 / 220 | 199 / 436 |
-| Keyboard peak footprint MB (limit 177) | 30–39 | 79 | 50–52 | 72 | 50 | 56 | 53 |
-| First load (compiles) / cached reload | — | 26.4 s / 0.2 s | 11.8–13.7 s / 0.3 s | 9.2 s / 0.2 s | 11.3 s / 0.3 s | 15.5 s / 0.2 s | 5.4 s / 0.5 s |
-
-Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both; their WER matched exactly, latency within run-to-run noise). No fixture ended the keyboard process.
+**Measured on the phone (545 clips):** Nano 3.77% WER, Parakeet V2 4.05%, Apple Speech 6.40%; Nano answers in 81 ms (p50) and peaks at 79 MB of the keyboard's 177 MB. Method and tables: [archive](archive/measurements-2026-12.md#10-in-keyboard-engines-on-the-iphone-duo-2026-12-08).
 
 **Notes:**
 - Apple Speech wins only on clean read speech and long-form; it collapses in babble (19.1% at 5 dB) and misses names and terms (`Maya` → "Mighty and", `PostgreSQL` → "post-Ger SQL").
@@ -277,32 +218,11 @@ Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both;
 - **iPhone in-keyboard hardening, telemetry, live preview, & host-app cleanup:**
   - Audited upstream Hex's `CleanupTaggerV3.1`: Hex forbids bundling cleanup ML weights inside `HEXKeyboard.appex`. Afterword keeps `Afterword-Keyboard.appex` deterministic + `SoundAlikeSpelling` (`66.7 MB / 177 MB` measured peak on physical Duo with `Cohere Nano` + `HexTypingLM-38M`) and puts opt-in AI cleanup (`FoundationModels` out-of-process + BYOK Claude, defaulting to `.rulesOnly`) strictly in the host app's warm session (`PhoneDictationSessionService` + `iPhoneKeyboardSettingsView`).
   - Hardened all keyboard P1/P2 paths (locked by 42 KeyboardKit Simulator tests across 13 suites): sticky warm-session Paste offers (`KeyboardDictationDelivery`), durable retry save + read-back before WAV delete + `KeyboardWAVRepair` (`KeyboardPendingRecordingStore`), `protectedTerms` mid-sentence casing, 1,024-chunk WebCapture drain (`KeyboardCaptureChunkLedger`), immediate `keyboardWillHide` checkpoint + 100 ms flush, non-blocking local-engine readiness & queued typing-model status, privacy-safe "Last dictation" telemetry in Settings, persistent Retry/Paste strip actions, and opt-in live word preview (`KeyboardLivePreview`, off by default, 96/64 MB memory guard).
-  - **Cohere Nano restart-without-reinstall cache proof (physical iPhone Duo `iPhone19,4`, iOS 27.3, 2026-12-09):** Measured across two separate extension process restarts with **zero reinstall** (an 80-minute restart and an **11.5-hour overnight eviction** with `0` running `Afterword-Keyboard` processes before launch): `HexTypingLM-38M` reloaded in `0.09–0.14 s (compiled before)` (`28–30 MB`), `assets:` ran non-blocking (`checked=background`), and **Cohere Nano reloaded in `0.3 s (cached)`** (`24.2–36.0 MB / 177 MB`, `neural rise 426 MB`). The very first dictation after overnight eviction ran directly on `cohere-nano` (`typingReady=true`, `0.14 s` transcription, `flush=0.06 s`, `footprintMB=51.9`, plus live `checkpoint=hide` verification). The 26–35 s Core ML compile occurs only after an app install/update, never on routine iOS keyboard eviction.
-  - **Full `--lane automatic` + opt-in Live Word Preview hardware pass (physical iPhone Duo `iPhone19,4`, iOS 27.3, 2026-12-09):** Verified with zero reinstall after a fresh keyboard process (`0` background transitions, `0` Jetsam):
-    - `--lane automatic --require-typing-ready` (`109.1 s`): Clip 1 (`quick-message`, `5.8 s`) ran `cohere-nano` at `0.00%` WER (`0/9`, `transcribe=0.31 s`, `stopToField=0.32 s`, `56.2 MB / 177 MB`, `checked=background`); Clip 2 (`keyboard-long`, `52.1 s`, `610` chunks `capture=complete`) routed to `apple-speech` (`fallback="longer than 35 s"`) at `1.29%` WER (`2/155`, passing the `<= 3.0%` gate, `stopToField=0.66 s`, `57.1 MB`); Clip 3 (`Draft ` + `quick-message`, `6.1 s`) ran `cohere-nano` at `0.00%` WER (`0/10`, `transcribe=0.16 s`, `stopToField=0.19 s`, `typingReady=true`, `57.5 MB`); and Settings live-displayed `"Last dictation, Cohere Nano · 194 ms"`.
-    - `--lane live-preview`: with **Live Word Preview** enabled concurrently alongside `Cohere Nano` + `HexTypingLM-38M`, `preview: result=on` peaked at **`62.5 MB / 177.0 MB`** (`114.5 MB` available headroom — well above the `64 MB` stop guard), and final dictation completed on `cohere-nano` at `0.00%` WER (`transcribe=0.11 s`, `stopToField=0.20 s`, `typingReady=true`, `58.2 MB`), with Live Preview cleanly restored to OFF afterward.
+  - Restart, long-clip and Live Word Preview passes on the Duo: [archive](archive/measurements-2026-12.md#11-duo-hardware-passes-and-cleanup-model-comparison-2026-12-09).
 - **205-pair Mac cleanup comparison & 540-clip real Cohere Nano ASR evaluation (`scripts/dictation-cleanup-bench.sh`, M5 Max, 2026-12-09):** Evaluated `rulesOnly` vs. allowlist-based **`Automatic`** (chat/mail/notes apps only — remote viewers like Darko Viewer / Screen Sharing / Chrome Remote Desktop, terminals, coding tools, and unknown apps ALWAYS stay on `rulesOnly`) vs. all-apps **`FoundationModels`** (`temperature=0.1`, production `DictationCleanupSkipPolicy` + `DictationCleanupGuard` + post-LLM style enforcement, uncontaminated prompt with zero bench examples, plus 5 casual profanity controls):
-  - **205-pair synthetic bench (`rulesOnly` vs `Automatic` vs all-apps FM):**
-    - **`rulesOnly`:** `136/205` (`66.3%`) overall, `30/30` Controls (`0` drifts), `24/25` Code & CLI (`1/3 ms`), `0/25` Self-corrections, `0/25` ASR & homophones, `13/25` WhatsApp texting, at `1 ms` p50 / `2 ms` p95.
-    - **`Automatic` (allowlist per-app FM):** **`178/205` (`86.8%`) overall**, **`30/30` Controls (`0` drifts, including `5/5` casual profanity preserved verbatim with zero censoring/euphemisms)**, `0` preambles/fences, `0` em-dashes, **`24/25` Code & CLI at `1 ms` p50 / `3 ms` p95**, `21/25` Self-corrections, `24/25` Fillers & stutters, `24/25` Spoken lists (`ls_08` rewrote `iPhone Duo` → `iPhone Pro`), `25/25` Names & amounts, `19/25` WhatsApp texting (**0 dropped clauses** and `wa_08` prompt-injection fixed!), and **`11/25` (`44%`) out-of-sample ASR & homophones**, at `538 ms` p50 / `733 ms` p95 (`max 800 ms`).
-  - **13-Configuration Head-to-Head Benchmark (205 synthetic pairs + 540 real physical-iPhone Cohere Nano clips, M5 Max, 2026-12-09):** Evaluated all contenders through the exact production `DictationPipeline` + `DictationCleanupGuard` + uncontaminated V1 prompt (`OPENAI_API_KEY` hit its `2026-12-09` grant expiry with HTTP 429 `credit_balance_exhausted`, so `gpt-6.1-terra` and `gpt-6-luna` were measured single-utterance-per-call via signed-in Codex CLI for exact accuracy; live Anthropic probing also fixed `AnthropicCleanupClient` `max_tokens` `256 → 1,024`, `thinking.type=between_tools` on Sonnet 5.5, and `thinking.type=disabled` on Haiku 5.5):
-    - **`Claude Sonnet 5.5` (`between_tools`, BYOK Anthropic — #1 real WER):** `197/205` (`96.1%`, `28/30` ctrl, `24/25` homophones, `22/25` WhatsApp, `750 ms` p50) · 540 real clips: **`5.05% → 4.56%` (`-0.48 pp`, `54` imp / `27` hurt, `667 / 1,146 ms`)**.
-    - **`Gemini 3.5 Flash-Lite` (`thinkingLevel=MINIMAL`, BYOK Google — #1 speed/accuracy Pareto winner):** **`199/205` (`97.1%`)** (**`30/30` ctrl**, `25/25` code, **`24/25` homophones** incl. `"Iranian in Spain"`, `22/25` WhatsApp, **`460 / 609 ms`**) · 540 real clips: **`5.05% → 4.69%` (`-0.35 pp`, `44` imp / `23` hurt, `462 / 611 ms` — faster than on-device Apple FM!)**.
-    - **`Gemini 3.5 Flash` (`tb=0`, BYOK Google):** `199/205` (`97.1%`, `30/30` ctrl, `25/25` code, `23/25` homophones, `22/25` WhatsApp, `885 ms`) · 540 real clips: **`5.05% → 4.80%` (`-0.24 pp`, `50` imp / `28` hurt, `931 / 1,341 ms`)**.
-    - **`Gemini 4 Hydrogen` (`thinkingLevel=LOW`, BYOK Google — lowest regression count):** `198/205` (`96.6%`, `30/30` ctrl, **`25/25` homophones** incl. `"Iranian in Spain"`, `21/25` WhatsApp, `1,209 ms`) · 540 real clips: **`5.05% → 4.81%` (`-0.23 pp`, `32` imp / ONLY `15` hurt, `1,156 / 2,058 ms`)**.
-    - **`Gemini 3.6 Flash` (`tb=0`, BYOK Google — #1 synthetic):** **`200/205` (`97.6%`)** (`30/30` ctrl, `25/25` self-corr, `25/25` code, `23/25` homophones, **`23/25` WhatsApp**, `921 ms`) · 540 real clips: **`5.05% → 4.86%` (`-0.18 pp`, `48` imp / `27` hurt, `940 / 1,256 ms`)**.
-    - **`GPT-6.1 Terra` (`effort=none`, OpenAI — accuracy via Codex CLI):** **`199/205` (`97.1%`)** (`30/30` ctrl, `25/25` self-corr, `25/25` lists, `24/25` homophones incl. `"Iranian in Spain"`, `21/25` WhatsApp, `63` wins / `0` regressions) · 540 real clips: **`5.05% → 5.04%` (`-0.01 pp`, `37` imp / `28` hurt; FLEURS `5.85% → 5.20%`, LibriSpeech Clean/Other improved; `+15` on `dictation-tts` from resolving `tts-19`/`tts-02` self-corrections against verbatim refs)**.
-    - **`Rules Only` (baseline):** `136/205` (`66.3%`, `30/30` ctrl, `0/25` homophones, `13/25` WhatsApp, `1/2 ms`) · 540 real clips: **`5.05%` (`0.00 pp`)**.
-    - **`Claude Haiku 5.5` (`thinking=disabled`, BYOK Anthropic):** **`197/205` (`96.1%`)** (`30/30` ctrl, `25/25` code, `21/25` homophones, `21/25` WhatsApp, **`623 / 834 ms`**) · 540 real clips: **`5.05% → 5.13%` (`+0.08 pp`, `28` imp / `28` hurt, `616 / 1,047 ms`; FLEURS `-14` words, `+15` on `dictation-tts` self-corrections)** — strictly faster & better than `Haiku 5.5 (effort=low)` (`193/205`, `5.18%`, `715 / 1,618 ms`).
-    - **`Gemini 3.1 Flash-Lite` (`tb=0`):** `197/205` (`96.1%`, `25/25` homophones, `28/30` ctrl) · 540 real clips: `5.05% → 5.81%` (`+0.77 pp`, `44` imp / `84` hurt, `731 / 1,009 ms`) — superseded completely by `Gemini 3.5 Flash-Lite (MINIMAL)`.
-    - **`Apple Foundation Models` (`~3B`, on-device free):** `175/205` (`85.4%`, `178/205` under `Automatic`, `30/30` ctrl incl. `5/5` profanity, `11/25` homophones, `19/25` WhatsApp) · 540 real clips: `5.05% → 6.36%` (`+1.31 pp`, `15` imp / `105` hurt, `560 / 911 ms`).
-    - **`GPT-6 Luna` (`effort=none`, OpenAI — accuracy via Codex CLI):** `195/205` (`95.1%`, `30/30` ctrl, `22/25` homophones) · 540 real clips: `5.05% → 6.41%` (`+1.36 pp`, `38` imp / `84` hurt) — paraphrases clean prose.
-    - **`Qwen2.5-14B-Instruct-4bit` (local MLX on M5 Max, 8.3 GB):** `193/205` (`94.1%`, `29/30` ctrl, `25/25` code, `19/25` homophones) · 540 real clips: `5.05% → 7.95%` (`+2.91 pp`, `25` imp / `178` hurt, `861 / 2,026 ms`).
+  - The thirteen configurations' scores: [archive](archive/measurements-2026-12.md#11-duo-hardware-passes-and-cleanup-model-comparison-2026-12-09).
   - **Decision locked:** Keep **`Rules Only` as default** when no BYOK key is configured. For opt-in BYOK cloud cleanup across Mac and iPhone keyboard, **`Gemini 3.5 Flash-Lite` (`thinkingLevel=MINIMAL`: `462 ms` p50 / `611 ms` p95, `199/205`, `30/30` ctrl, `-0.35 pp` real WER, pennies/month)** and **`Claude Sonnet 5.5` (`between_tools`: `667 ms` p50, `197/205`, `-0.48 pp` real WER)** are the clear #1/#2 winners, with **`GPT-6.1 Terra` (`effort=none`: `199/205`, `30/30` ctrl, `-0.01 pp` net / strong FLEURS & LibriSpeech gains)** as the best OpenAI choice once the monthly OpenAI credit renews, **`Claude Haiku 5.5` (`thinking=disabled`: `616 ms`, `197/205`, `30/30` ctrl)** as the fast/cheap Anthropic alternative, and **`Gemini 4 Hydrogen` (`LOW`: `1,156 ms`, `25/25` homophones, only `15/540` hurt)** for maximum conservatism when latency isn't tight. Live physical iPhone Duo hardware verification of both in-keyboard BYOK `Gemini 3.5 Flash-Lite` and in-keyboard `FoundationModels` XPC is recorded in §13 below.
 - **Hex's `CleanupTaggerV3.1` cleanup tagger, measured (M5 Max, 2026-12-09; adopted as the opt-in Fast Local tier, see §13).** Hex announced "Clean up what I say" as a small local tagger that removes fillers, stutters and self-corrections and formats times and emails, and that "can't hallucinate". The model is `jhu-clsp/ettin-encoder-32m` (Apache 2.0) fine-tuned by Hex, with a 15-state span CRF plus punctuation, case and number-formatting heads. It ships as a 30 MB INT8 Core ML download (`model-cleanup-tagger-3`, SHA-256 `7fe0c6d2…1f603`) that runs on the CPU only. In Hex for iPhone it runs only in the host app: the keyboard extension carries no cleanup weights, and in-keyboard English dictation gets no filler cleanup. We copied Hex's Swift runtime verbatim into a bench-only target (since moved into `AfterwordCore`; see `scripts/cleanup-bench/FAST_LOCAL.md`) and scored it with the same pipeline and guards as the LLM tiers:
-  - **205 synthetic pairs (`--stage tagger`, after Afterword's rules, `qwen3` policy):** `166/205` (`81.0%`) against `136/205` for Rules Only and `175/205` for Apple Foundation Models. Latency is `3 ms` p50 and `7 ms` p95, it applied to 198 cases, and nothing failed or timed out. It won 32 cases and lost 2. Self-corrections went `0/25 → 17/25`, fillers and stutters `19 → 25/25`, WhatsApp texting `13 → 22/25`, and ASR homophones stayed at `0/25`, since a tagger can only delete or reformat. The 2 losses were `git commit -m` losing `commit`, so it must stay out of code and terminal apps as the LLM tiers do, and a control sentence's "third" becoming "3rd". Running it on the raw transcript first, in Hex's order (`--stage tagger-pre`), scored `162/205` with 7 losses, because it fights `SpokenCodeSymbols` ("dash dash build" became "-- build").
-  - **540 real phone clips × 3 engines (`--tagger-asr auto`):** On LibriSpeech, FLEURS and the noisy sets it changed at most 2 words per set. WER moved `5.05% → 5.30%` on Cohere Nano, `5.34% → 5.47%` on Parakeet V2 and `8.01% → 8.32%` on Apple Speech, almost all of it in `dictation-tts`, whose references are verbatim. Per prompt on Cohere Nano, it left the 27 fluent prompts' words alone, apart from 2 correct format fixes (`6.15 → 6:15`) and one unit abbreviation (`gigabytes → GB`). On the 3 prompts with disfluencies it got one right (`tts-02`: "Tuesday, actually Wednesday" → "Wednesday") and damaged two. `tts-16`: "So I was thinking, maybe we could…" became "So Maybe we could…". `tts-19`: "Turn off the feature flag, wait, no, leave it on…" became "Turn off the feature Leave it on…". The model marked only "flag," as the retracted words, so half of the retracted instruction survived, and Hex's safety layer, which restores whole spans only, did not catch it. The BYOK LLM tiers resolve `tts-19` correctly.
-  - **Memory:** loading and running it adds about `33 MB` peak memory footprint (`2.2 → 35.2 MB`; `95 MB` RSS including mapped weights). That fits the Mac and the iPhone host app's warm session. Inside the keyboard it would sit on top of the `62.5 MB` measured peak (`Cohere Nano` + `HexTypingLM-38M` + Live Word Preview), which is unverified on device.
 - **Packaging & verification gate:** Added `PrivacyInfo.xcprivacy` across all 5 targets, complete `THIRD_PARTY_NOTICES.md` + Mac/iPhone Acknowledgements UI, automatic build-phase stripping of unused `FluidAudio_LuxTtsG2pResources.bundle` (eSpeak NG GPL-3.0 / CC BY-SA TTS data) from `Afterword-Mac`, `Afterword-iPhone`, and `Afterword-Keyboard` verified absent by one-command `./scripts/verify-all.sh` (6/6 steps passing). Deploy `DictationProjectSymbols` schema to CloudKit Production alongside the Watch hardware pass before external distribution.
 
 ## 12. iPhone Keyboard: Hex Resync & Literal Fields (2026-12-09)
@@ -348,26 +268,7 @@ Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both;
   - On the Mac, the global tier runs only in `automaticAIAllowlist` apps (chat, mail, notes). A per-app choice is honored except in terminal or coding profiles and remote viewers. Select-to-Rewrite upgrades to Apple FM.
   - On the iPhone, the keyboard now sends `KeyboardFieldPolicy.blocksTextCleanup` with each warm-session job (`KeyboardCommand.blocksCleanup`, `KeyboardHandoffIntent.blocksCleanup`, both decoded tolerantly). No tier cleans, or sends to a cloud model, dictation from a login, URL, search, number or terminal field. Before this, the warm-session path cleaned those with every tier.
   - In the keyboard, Fast Local loads only on iPhones with at least 7 GB of physical memory, only with 96 MB free, never beside a Cohere Nano, Parakeet or typing-model load, and never again after two loads in a row ended the keyboard (`KeyboardModelLoadGuard` `keyboardCleanupTagger`). It loads while the user speaks and lets go on a memory warning. Diagnostics log `cleanupEngine=fast-local` and a `cleanup model:` load line.
-- **Benchmarks (`scripts/cleanup-bench`, `--stage tagger-prod` = the shipping stage, M5 Max):**
-  - 205 synthetic pairs: `167/205` (`81.5%`) against `136/205` for Rules Only, with `30/30` controls (the ordinal guard fixed `ct_17`). It has 32 wins and 1 regression: `git commit -m` loses "commit", a terminal case the routing never sends to Fast Local. Under the allowlist it scores `168/205` with 0 regressions. Latency is `3–4 ms` p50 and `7 ms` p95.
-  - 540 real phone transcripts: Cohere Nano `5.05% → 5.18%` (`+0.13 pp`; it was `+0.25 pp` before the guards), Parakeet V2 `5.34% → 5.34%` (`0.00 pp`), Apple Speech `8.01% → 8.29%`. LibriSpeech, FLEURS and the noisy sets change by at most 2 words. Almost all of the rest is `dictation-tts`, whose references are verbatim, so correct cleanups count against it ("Tuesday, actually Wednesday" becomes "Wednesday").
-- **Mac, signed Debug app (`--verify-cleanup`) on M5 Max & Mac Studio (`Mac17,14`):**
-  - **M5 Max:** routing passes. Real GitHub install took `2.75 s`, load `245 ms` (`+36.0 MB` footprint), dictation `4 ms` end to end.
-  - **Mac Studio (`Mac17,14`, 2026-12-10):** full `--verify-cleanup` passed end to end:
-    - **Fast Local:** real GitHub download + SHA-256 + unpack `1,946 ms`, load `303 ms` (`304.6 → 343.5 MB`, `+38.9 MB`), inference `4–8 ms` (`"Send the report on Wednesday."`, misbounded `"Turn off the feature flag, wait, no, leave it on..."` guard held).
-    - **Apple Foundation Models:** `Ready (On-Device)` — self-correction `1,506 ms` (`"Let's ship Afterword on Wednesday at three."`), Select-to-Rewrite `423 ms` (`applied`).
-    - **Automatic + BYOK Cloud (`Gemini 3.5 Flash-Lite`) & legacy reconciliation:** live HTTPS cleanup applied in `731 ms` (`"um let's ship Afterword on Tuesday, actually make that Wednesday and double check their coming too"` → `"Let's ship Afterword on Wednesday and double check they're coming too."`); Terminal, T3 Code, Darko Viewer, and Chrome Remote Desktop stay `Rules Only`; legacy `claude-opus-5-5` reconciles to `gemini-3.5-flash-lite` when Google is configured.
-- **Tests:** `CleanupTaggerTests` holds Hex's runtime suites, #3701's cases, the Afterword guards, the model store (size, checksum, HTTP and missing-file failures never marked complete) and the stage; all 3 opt-in real-model tests (`AFTERWORD_CLEANUP_TAGGER_ZIP` `16/16` + `TEST_RUNNER_HEX_TYPING_LM_ZIP` `54/54`, `0` skipped) re-verified on merged `main`. `Phase4CleanupTests` covers `fastLocalCleanupRouting`, `automaticBYOKCloudAllowlistAndModelReconciliation`, and `deadlineGateHideAbortAndOutcomes` (`DictationCleanupDeadlineGate.abortActiveForHide()` immediate wake), and `KeyboardBridgeTests` covers `blocksCleanup`.
-- **Physical iPhone Duo (`iPhone19,4`), signed Release build, 2026-12-09/10 (`scripts/duo-dictation-bench.py`):**
-  - **`--lane fast-local` (solo):** picking Fast Local in Settings downloaded the model from GitHub, checked it, compiled it (`CleanupTaggerV3.7fe0c6d2d0330ad0.mlmodelc`, 30.9 MB of weights) and marked it complete on device. In-keyboard load `203–344 ms`; self-correction clip (`"Tell Maya I will arrive Tuesday, actually Wednesday, and bring the blue folder."`) ran on Cohere Nano + typing model with Fast Local `cleanup=applied` in `8 ms` (`0.29 s` Stop→Field, `0.00%` WER); peak footprint `67.9 MB / 177 MB` (`109 MB` free, `+9.5 MB` over baseline). All gates held (`other_model_loading` while Nano compiled, then `loading`, then `applied`).
-  - **All three in-keyboard cleanup modes head-to-head on physical iPhone Duo (2026-12-10, `Cohere Nano` + `HexTypingLM-38M` resident, `177.0 MB` extension limit, `0` Jetsam, `0` background transitions):**
-
-    | Duo Lane | Cleanup Time | Stop → Field | Peak Footprint / 177 MB | `"Tuesday, actually Wednesday"` Output |
-    |---|---:|---:|---:|---|
-    | `--lane fast-local-live-preview` (Fast Local + Live Word Preview concurrently, `5` preview events, load `239 ms`) | **`21 ms`** | **`0.36 s`** | **`65.6 MB`** (`111.5 MB` free) | `"Tell Maya I will arrive Wednesday, and bring the blue folder."` (**exact, `0.00%` WER**) |
-    | `--lane cloud-gemini` (live BYOK `Gemini 3.5 Flash-Lite` via shared Keychain `KBUDR4AV98.com.kmedved.afterword`) | **`412 ms`** warm (`559 ms` cold TLS) | **`0.71 s`** (`0.84 s` cold) | **`69.3 MB`** (`107.7 MB` free) | `"Tell Maya I will arrive Wednesday and bring the blue folder."` (**exact, `0.00%` WER**) |
-    | `--lane apple-fm` (live on-device `Apple Foundation Models` XPC, host app `Ready (On-Device)`) | `960 ms` warm (`814 ms` cold) | `1.26 s` (`1.16 s` cold) | **`69.2 MB`** (`107.9 MB` free) | `"Tell Maya I will arrive Tuesday and bring the blue folder."` (`cleanup=applied`, but 3B model kept wrong day) |
-
+- **Measured:** 167 of 205 pairs against 136 for Rules Only, 3 ms a dictation on the Mac and 21 ms in the keyboard, no harm to real transcripts beyond verbatim references. Tables and device passes: [archive](archive/measurements-2026-12.md#13-fast-local-2026-12-0910).
   - **Decision:** Keep `Rules Only` default, keep `Fast Local` enabled in the keyboard on 8 GB+ iPhones (even concurrently with Live Word Preview at `65.6 MB / 177 MB`), and recommend `Gemini 3.5 Flash-Lite` for opt-in BYOK cloud cleanup (verified end-to-end across shared Keychain inside `Afterword-Keyboard.appex` at `412 ms` warm, less than half the latency of on-device Apple FM and far higher self-correction reliability). Apple Foundation Models XPC is proven functional and memory-safe (`69.2 MB / 177 MB`, zero in-process weights) directly inside the keyboard extension, though its 3B model remains less reliable than Fast Local or Gemini on self-corrections.
 - **Keyboard crash found and fixed along the way:** in one run the keyboard aborted mid-recording (`Afterword-Keyboard-2026-12-09-233652.ips`). A `getUserMedia` request in the capture web view reached WebKit's own permission alert (`WebKit::alertForPermission` → `UIAlertController` → `_UIApplicationAssertForExtensionType`), which UIKit refuses in an app extension. WebKit shows that alert when the web view has no UI delegate deciding the request. In that run Fast Local had loaded at the dictation's start; the trigger isn't proven.
   - `KeyboardWebCapture` now gives its web view a stateless, never-released permission delegate. It grants only the keyboard's page and denies everything after teardown, so a stray request is denied instead of crashing.
@@ -383,65 +284,7 @@ Two runs on the same fixtures (`apple-speech` and `parakeet-tdt-v2` ran in both;
 - **Weights lifetime:** the weights mapping now stays alive as long as the Metal buffer that uses it (upstream `d9926b8`).
 - **`CohereLoopGuard`:** adapted from upstream `6cd458c`. It skips silent windows (peak below -60 dBFS). A window that hits the token cap or repeats a phrase is split at its quietest point and both halves are transcribed again.
 
-**Method (fully automated; `scripts/asr-shootout/run.sh`, scored by `scripts/asr-shootout/score.py` with the keyboard bench's normalizer):**
-- **Hardware:**
-  - **Accuracy, coding terms, and determinism:** the M5 Max hub (`Mac17,7`, macOS 27.3). Other agents' simulators and screen capture kept its GPU 45–60% busy, which changes timing but not transcripts.
-  - **Latency:** the Mac Studio (`Mac17,14`, M5 Max, macOS 27.3), idle. The Debug builds were signed with the two-Mac development profile. The installed `/Applications/Afterword.app` was left untouched; the bench read an APFS clone of its Cohere models (`--cohere-models-root`).
-- **Clips:**
-  - accuracy: the keyboard bench's 545 fixed-reference clips (66 min, §10);
-  - coding terms: the 40-prompt G2 corpus, with every engine's raw text sent through Afterword's own dictionary pipeline via `--verify-dictation-g2 --g2-raw-jsonl`;
-  - latency: 2/8/15/30 s clips, warm, timed by wall clock around each transcription, with one protocol for every engine (below).
-- **Contenders:**
-  - **Afterword:** `--verify-asr-bench`, before (A) and after (A′) the fixes.
-  - **Upstream `cohere-metal`:** `03ee5b8`, its own export and `eval`, with the default INT4 decoder.
-  - **`nanoattention`:** `v0.3.80` prebuilt `nano`, which ran its Metal 4 `metal4+mpp` path on M5, with its Q8 checkpoints.
-  - **TheWhisper large-v3-turbo:** HF snapshot `2b945f9`, CC BY 4.0, converted with `whisperkittools` `84f77a8`. Run in WhisperKit 1.1.1 on the Neural Engine, plain and with the G2 dictionary as a prompt.
-  - **Control:** Afterword's stock WhisperKit `large-v3-v20240930_turbo`.
-
-| WER % (lower is better) | LS clean | LS other | FLEURS | Babble 10 | Babble 5 | Pink 10 | Dictation TTS (terms /108) | Long | Text on silence | **All** |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Afterword Nano, before / **fixed** | 2.25 | 3.78 | 5.01 | 2.97 | 6.29 | 2.26 | 3.94 (94) | 1.18 | 1/3 → **0/3** | **3.69** |
-| `cohere-metal` Nano default (INT4 decoder) / 8-bit / 200 MB | 2.25 | 3.72–3.78 | 5.01–5.10 | 2.97 | 6.18–6.89 | 2.26–2.61 | 3.11–3.94 (92–94) | 0.59 | 0/3 | 3.64–3.67 |
-| `nanoattention` Nano Q8 | 2.25 | 3.78 | 5.01 | 2.97 | 6.18 | 2.26 | 4.35 (94) | 0.59 | 1/3 | 3.72 |
-| Afterword 2B, before / fixed; `cohere-metal` 2.15B | 1.91 | 3.08 | 4.23 | 2.49 | 4.04 | 2.26 | 3.18 (99) | 0.59 | 0/3 | **2.99** |
-| `nanoattention` 2B Q8 | 2.00 | 3.02 | 4.23 | 2.49 | 3.92 | 2.26 | 3.18 (99) | 0.59 | 0/3 | **2.99** |
-| TheWhisper turbo | 2.54 | 4.24 | 4.19 | 4.04 | 7.01 | 3.33 | **2.56** (94) | 0.88 | 0/3 | 3.68 |
-| Stock Whisper turbo | 2.93 | 5.93 | 5.01 | 3.80 | 8.67 | 3.09 | 3.38 (99) | 8.24 | 1/3 | 4.67 |
-
-| G2 coding corpus (58 exact terms, 8 prose controls) | Raw terms | After Afterword's dictionary pipeline | WER after pipeline | Prose regressions | Per-clip ASR p50 |
-|---|---:|---:|---:|---:|---:|
-| Cohere 2B (Afterword, `cohere-metal`, `nanoattention` identical) | 23 | 39 | **5.07%** | 0 | 32 ms |
-| Cohere Nano | 20 | 38 | 6.08% | 0 | 13 ms |
-| TheWhisper, plain | 31 | 42 | 7.09% | 0 | 380 ms |
-| TheWhisper, dictionary as prompt | 35 | **43** | 5.74% | 0 | **1,099 ms** |
-| Stock Whisper turbo, plain / prompted | 22 / 28 | 34 / 39 | 9.12% / 8.45% | 0 | ~380 ms / ~1.1 s |
-
-The per-clip p50 is on the busy hub, so it only shows the order of magnitude. The stock-turbo rows are a rerun: in the first pass the process ended early, after 33 and 6 clips, and the rerun finished all 40 cleanly. The Afterword Cohere rows were rerun after a fix: the G2 verifier warmed Cohere with 1 s of silence, which the new silence gate skips, so its first clip ran cold. It now warms up on the first clip; terms and WER came out identical.
-
-**Warm latency (Mac Studio, idle):** every engine got the same protocol.
-- **Warm-up:** one process per engine run. It loads, runs its harness's own untimed warm-up, then runs the 30 s clip 11 times, untimed.
-- **Timed runs:** the 2/8/15/30 s clips, each 11 times back to back. The first run of each is dropped and the median of the other 10 kept.
-- **Rounds:** three, with the engine order rotated each round. Each cell is the median of the three rounds. In every Cohere cell the rounds agree within 2.5 ms (ranges in `latency.md`).
-- **No `--bench-wake`:** no other engine has a key-down wake.
-- **`nanoattention`:** it runs one clip per process and times only its last run. Its value is its own time for run 11, after an 11-run warm-up process on the 30 s clip.
-- **Load:** the GPU read 0–5% busy in the samples taken before each round. The first read of each set showed 96–97%, a stale counter.
-
-An earlier version of this table mixed hub runs with different warm-ups and GPU loads, and it overstated Afterword's lead. This table replaces it.
-
-| Warm latency, median ms | 2 s | 8 s | 15 s | 30 s |
-|---|---:|---:|---:|---:|
-| Afterword Nano, before / fixed | 10.1 / 10.2 | 14.7 / 14.4 | 21.6 / 21.2 | 38.9 / 39.3 |
-| `cohere-metal` Nano, default (INT4 decoder) | 8.6 | 12.9 | 18.5 | 38.6 |
-| `cohere-metal` Nano, INT8 decoder (`COHERE_METAL_INT4=none`) | 9.9 | 15.6 | 23.4 | 48.9 |
-| `cohere-metal` Nano, 8-bit export (`q8q4`) | **7.2** | **11.6** | **17.7** | **37.3** |
-| `cohere-metal` Nano, 200 MB compact | 8.7 | 13.0 | 19.4 | 39.7 |
-| `nanoattention` Nano Q8 | 10.7 | 15.4 | 22.7 | 45.9 |
-| Afterword 2B, before / fixed | 29.1 / 29.0 | **38.2 / 38.2** | **55.4 / 55.5** | **99.6 / 100.0** |
-| `cohere-metal` 2.15B | **27.6** | 43.6 | 60.7 | 113.2 |
-| `nanoattention` 2B Q8 | 31.8 | 46.4 | 67.5 | 133.8 |
-| TheWhisper turbo (WhisperKit, Neural Engine) | 367 | 461 | 605 | 896 |
-
-The INT8-decoder row (`COHERE_METAL_INT4=none`) comes from a second three-round pass of the fixed Afterword Nano against both upstream Nano decoders. Afterword's numbers repeated within 0.2 ms (10.0 / 14.4 / 21.0 / 39.2), and upstream's default repeated exactly.
+**Measured (545 clips, 40 coding prompts, idle Mac Studio):** method and tables in the [archive](archive/measurements-2026-12.md#14-mac-asr-shootout-2026-12-0910).
 
 **Findings:**
 - **All Cohere ports transcribe the same.** Every Nano port lands at 3.64–3.72% and every 2B port at exactly 2.99%. The upstream 200 MB compact Nano keeps full-precision accuracy at a quarter of the size. Afterword's recording path splits long audio into windows of 20 s or less, which costs one word per long clip on Nano relative to upstream's 35 s windows (1.18 vs 0.59); 2B shows no difference.
@@ -480,35 +323,13 @@ Following joint review across Opus, Fable, Astra, Carbon, and Neon, we ran four 
    - **Shipped native Afterword Metal 4 Q8/Q4 port:**
      - **Pure-Swift conversion & zero-download migration (`CohereSafetensorsConverter.swift`):** on M3-or-newer GPUs, new downloads emit per-row symmetric INT8 encoder linears (`<name>.i8` + `f32` `<name>.i8.s`) and group-32 pre-packed 4-bit decoder linears + head (`<name>.q4` + `f16` `<name>.q4.s`), keeping `dec.embed`, subsampler, cross-KV, and all `40.56 MiB` 10 ms GPU alignment heads byte-identical in FP16/F32. Existing FP16 installs upgrade atomically in place (`upgradeInstalledDirectory`, SIMD `vImageConvert_Planar16FtoPlanarF` + 16-way `DispatchQueue.concurrentPerform`) in **`3.97 s`** for 2B (`4.0 GiB → 2.1 GiB`) and **`0.96 s`** for Nano (`871 MiB → 470 MiB`) on the Studio with zero network traffic (`1.16 s` for 2B on the M5 hub, `-O`, page cache warm).
      - **Metal 4 `gemm_q8` & zero-copy `q4` decoder (`CohereMetalKernels.metal`, `CohereMetalEngine.swift`):** added native `half × int8_t → float` `matmul2d` `gemm_q8` kernels, zero-copy `weights.buffer` binding for pre-packed `q4` decoder weights (no runtime GPU quantization or `packed` buffer; new code still loads FP16 folders, `0a2d1c2`'s unsuffixed layout, and the current `.i8`/`.q4` layout, but **older builds cannot read Q8/Q4 folders**: they now refuse them, see "Upgrade safety" below), typed `PipelineKey` caching, and `isQ8` 2B tiling (`16×32/2` for `M ≤ 200`, large-M 2B tiles for `M > 200`, keeping all residual shapes off `16×32/4` and `32×16/4`).
-     - **Measured Afterword Q8/Q4 verification:**
-       - **545 clips (M5 Hub):** **2B Q8/Q4** **`2.99%` WER** (identical on every subset to FP16 `2.99%`, `2/545` minor diffs, `0/3` silence, `191.9×` vs `117.4×` RTFx, `28.5 / 40.1 ms` vs `49.2 / 74.9 ms` `≤10 s` p50/p95); **Nano Q8/Q4** **`3.67%` WER** (vs FP16 `3.69%`, `0/3` silence, `471.9×` vs `335.7×` RTFx).
-       - **Determinism & 10 ms alignment & G2:** `0/24` nondeterministic clips across 20 repeats on both 2B and Nano; `--verify-cohere` verified `1,700` tensors + 10 ms GPU alignment heads (`31.0×` RT incl. cold load); G2 2B Q8/Q4 exact match **`39/58` (`5.07%` WER, `0/8` prose, PASS)**.
-       - **Idle Mac Studio (`Mac17,14`, `-O`, 3 rotated rounds, GPU `0–6%` busy, same binary FP16 vs Q8/Q4):**
-         | Engine (idle Mac Studio, median ms) | Size (incl. align) | Cold Load | Peak RAM | 2 s | 8 s | 15 s | 30 s |
-         |---|---:|---:|---:|---:|---:|---:|---:|
-         | **Afterword 2B Q8/Q4** | **`2.1 GiB`** (`-49%`) | **`0.07–0.10 s`** | **`342 MB`** | **`21.1`** (`20.9–21.2`) | **`33.7`** (`33.6–34.1`) | **`51.1`** (`51.0–51.1`) | **`97.5`** (`97.5–97.5`) |
-         | Afterword 2B FP16 (same rounds) | `4.0 GiB` | `1.31–1.91 s` | `424 MB` | `29.2` (`28.8–30.5`) | `38.1` (`38.0–39.2`) | `55.6` (`55.4–56.7`) | `100.0` (`99.5–101.7`) |
-         | **Afterword Nano Q8/Q4** | **`470 MiB`** (`-46%`) | **`0.10 s`** | **`299 MB`** | **`8.3`** (`8.3–8.4`) | **`12.7`** (`12.7–13.1`) | **`18.9`** (`18.9–19.2`) | **`38.4`** (`38.4–39.2`) |
-       - **Caveats on the numbers above:** the 545-clip, determinism, and G2 runs (10:27–10:28) predate the `0a2d1c2` commit, came from an unoptimized build (`load_s` 267 s), and measured only the in-place upgrade path; the Nano Q8/Q4 row had no FP16 Nano in the same rounds. The re-verification below replaces them.
+     - **Measured:** Q8/Q4 transcribes like FP16 (2B 2.987% WER in both; Nano 3.668% against 3.687%) at about half the size, and is 2 to 28% faster ([archive](archive/measurements-2026-12.md#14-mac-asr-shootout-2026-12-0910)).
      - **Upgrade safety (Opus review of `0a2d1c2`, fixed in the follow-up commit):**
        - **Older builds fail closed.** `0a2d1c2` kept quantized tensors under their FP16 names and `format_version` unchanged, so a pre-Q8 build loaded an upgraded folder and bound INT8/4-bit bytes as FP16. On the hub that build returned **empty transcripts with exit 0** on all 3 smoke clips, for both 2B and Nano, with no error. Quantized tensors are now `<name>.i8` / `<name>.q4`. Both the pre-Q8 build and the `0a2d1c2` build now stop with `Missing tensor 'dec.0.self.qkv.w'` (2B and Nano) instead of transcribing. New code still loads `0a2d1c2` folders (same text as `0a2d1c2` on every smoke clip) and re-keys only their `index.json` in place: `weights.bin` keeps its inode, the result is byte-identical to a fresh upgrade's index, and a 2B load including the re-key takes `0.08 s`.
-       - **Nothing but an installed Release app modifies the shared models folder.** Verifiers (`--verify-asr-bench`, `--verify-cohere`, `--verify-dictation`, `--verify-dictation-g2`) upgrade only with `--quantize-cohere-metal`. DEBUG builds' app stores (which every verifier run also starts) never upgrade unless launched with `--cohere-background-upgrade`.
+       - **Nothing but an installed Release app modifies the shared models folder.** Verifiers (`--verify-asr-bench`, `--verify-dictation`, `--verify-dictation-g2`) upgrade only with `--quantize-cohere-metal`. DEBUG builds' app stores (which every verifier run also starts) never upgrade unless launched with `--cohere-background-upgrade`.
        - **M3 and newer only.** Q8/Q4 conversion, upgrade, and loading require Apple GPU family 9 (`gemm_q8` validated on M3/M4 upstream and M5 here). M1/M2 keep FP16, and a Q8/Q4 folder on them counts as not installed, so the next download converts FP16 over it.
        - **Non-blocking, locked upgrade.** The app loads what is installed, then upgrades on a utility queue under an in-process set plus a `flock` on `.<folder>.q8q4.lock` (shared by all three stores and every process). The new folder is `fsync`ed and swapped in with one `renamex_np(RENAME_SWAP)`, which fails rather than resurrect a folder deleted mid-upgrade. The upgrade aborts if `index.json`/`weights.bin` changed since it started. A runner whose files changed reloads on its next use and keeps the old runner if that fails. End to end on the hub: first 2B load on FP16 (`1.33 s`), background upgrade `1.16 s` (`4,112.6 → 2,101.1 MiB`), next clip reloaded on Q8/Q4 in `16 ms`; 24 clips × 3 repeats, `0` failures, `0` nondeterministic, no staging left behind.
        - **No mixed pairs, no leaks.** `CohereMetalWeights` opens the folder once and reads `index.json` and maps `weights.bin` through that descriptor (`openat`). It then checks every tensor against the mapped length, and every INT8/4-bit tensor's scales for dtype and shape, before binding anything. Upgrade staging is `.staging-<folder>-p<pid>-<UUID>`, swept once that process is gone. `0a2d1c2`'s PID-less `.<folder>.q8upgrade-<UUID>` leftovers are swept after an hour.
-     - **Final-binary re-verification (hub `Mac17,7`, `-O`, one binary, isolated `--cohere-models-root` APFS clones; FP16 = installed models; upgraded = in-place FP16 → Q8/Q4; fresh = BF16 HF snapshot → Q8/Q4):**
-       | Model | WER FP16 | WER upgraded | WER fresh | Transcripts ≠ FP16 (upgraded / fresh) | 95% CI Δ (fresh) | Silence | Determinism (24 × 20) | Word boundaries identical / ≤ 10 ms / ≤ 50 ms | Max shift |
-       |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-       | Cohere 2B | `2.987%` | `2.987%` | `2.987%` | `0 / 0` of 545 | `[0.000, 0.000]` | `0/3` | `0/24` (FP16, upgraded, fresh) | `99.1% / 99.6% / 99.7%` | `250 ms` (long clips `80 ms`) |
-       | Cohere Nano | `3.687%` | `3.668%` | `3.668%` | `2 / 2` of 545 (both better) | `[-0.050, 0.000]` | `0/3` | `0/24` (FP16, upgraded, fresh) | `99.2% / 99.6% / 99.7%` | `290 ms` (long clips `110 ms`) |
-       - Fresh and upgraded Q8/Q4 differ in only `24` of `2,033,188,864` quantized bytes for 2B (`4` of `391,643,136` for Nano), because BF16 → FP16 is exact for almost every weight. Every pass-through tensor in the fresh export is byte-identical to the installed FP16 model.
-       - **Word timings** compare every word matched in order between the FP16 and Q8/Q4 runs (`--bench-timing`: 10 ms alignment heads on all 545 clips, including both long clips). The rare large shifts are short function words (`never`, `had`, `is`) whose start moves into an adjacent pause (2B: `61` of `20,298` boundaries over 50 ms, in `26` clips; Nano: `72` of `20,290`, in `25` clips; the two long clips keep `99.4%` (2B) and `97.6%` (Nano) of boundaries identical).
-       - **Same-run Nano FP16 vs Q8/Q4 (Mac Studio, GPU `0–5%` busy before each round apart from the first sample, which still reads the previous run; same `-O` binary, `run.sh latency` protocol: 11 runs per clip, first dropped, 3 rotated rounds; median of round medians, range):**
-         | Engine | 2 s | 8 s | 15 s | 30 s |
-         |---|---:|---:|---:|---:|
-         | Afterword Nano FP16 | `10.0` (`10.0–10.0`) | `14.2` (`14.2–14.5`) | `20.9` (`20.9–21.3`) | `39.2` (`39.0–39.7`) |
-         | **Afterword Nano Q8/Q4** | **`8.3`** (`8.3–8.8`) | **`12.8`** (`12.8–13.3`) | **`19.1`** (`19.0–20.0`) | **`38.6`** (`38.5–40.8`) |
-         Q8/Q4 is `17% / 10% / 9% / 2%` faster at 2 / 8 / 15 / 30 s. The same test on the hub is not reported: another agent's build plus screen sharing kept its GPU `30–44%` busy throughout, so ranges spanned up to `9.6–83.0 ms`. The 545-clip throughput figures above come from that busy hub too, so they are not a latency comparison.
    - **`--beam` fails its bar (dropped):** both `full-q8q4 --beam` (`140.0×` RTFx) and `full-fp16 --beam` (`101.7×` RTFx) moved 545-clip WER by only **`-0.078 pp`** (`2.99% → 2.91%`, `5` clips better / `1` worse; `q8q4` 95% CI `[-0.165, +0.000]`) and G2 by `+1/58` (`39 → 40`), missing the `≥ 0.15 pp` / `+3/58` bar.
 
 2. **Hosted `TheWhisper Large v3 Turbo` Core ML (`enconvo/thewhisper-large-v3-turbo-coreml`, CC BY 4.0) — SHIPPED as opt-in Whisper preset:**
@@ -519,23 +340,14 @@ Following joint review across Opus, Fable, Astra, Carbon, and Neon, we ran four 
 3. **Glossary-aware `DictationCleanupGuard` fix & G2 Cleanup + Personal Dictionary screen (`Ap-2b-g2rows.jsonl`):**
    - **Fix:** `DictationCleanupGuard.accepts(..., glossaryTerms:, isCommonWord:)` credits newly introduced personal-dictionary terms inside anchor-bounded LCS gaps, **granting zero credit if the gap overwrote an already-exact glossary term** (catching small-model wrong-name swaps like Apple FM turning `"Quabina Mensah"` into `"Oluwaseun Adeyemi"`), wired across Mac (`DictationPipeline`), iPhone warm session (`PhoneDictationSessionService`), and iPhone keyboard (`KeyboardLocalDictation`).
    - **Tightened after review:** the first version capped credit at `2 × glossary tokens in the gap` and spent it on any dropped words there, so `"Send it to a luwa soon adayami and cancel the meeting tomorrow."` → `"Send it to Oluwaseun Adeyemi."` passed at `5/7 = 71%` and lost `"cancel the meeting tomorrow"`. Now each inserted glossary token credits only the first run of 1–3 original gap words that sounds like it (`SoundAlikeSpelling.spokenSpanMatches`: same folded spelling, or same Metaphone consonant skeleton within `max(2, letters/3)` edits; `"a luwa soon"` → `Oluwaseun`, `"adayami"` → `Adeyemi`), and glossary tokens that are ordinary words (`isCommonWord`, filler, `commonSentenceOpeners`) earn nothing. The counterexample is now rejected (`4/7`). Replaying all `47` recorded G2 cleanup pairs from the screen below gives the same accept/reject decisions as before: `names_08` is still rescued, and both wrong-person swaps are still rejected.
-   - **Screen (`Ap-2b-g2rows.jsonl`, 40 G2 clips, 26 dictionary terms, 200 project symbols — `Rules Only` remains default):**
-     - **Coding (`com.t3tools.t3code` / `com.apple.Terminal`):** `Rules Only` `39/58` (`11/18` names, `5.07%` WER, `0/8` prose); `Fast Local` `39/58` (`0` applied — properly suppressed in coding apps); `Apple FM` `45/58` (pre-fix `43/58`, `16/18` names, `3.38%` WER, `480 / 544 ms` — tightened guard rejected FM's wrong-person swap on `names_03` while rescuing `names_08`, though FM still had `1/8` prose regression on `prose_01` `"camel case" → "camelCase"` and dropped `--delete` on `cli_07`); `Gemini 3.5 Flash-Lite` **`50/58`** (pre-fix `48/58`), **`18/18` proper names (100%!)**, `14/15` code, `10/16` CLI, **`0/8` prose**, **`1.69%` WER** (`527 / 764 ms` p50/p95 — guard fix rescued `names_08` `"Aluwasun Adayemi" → "Oluwaseun Adeyemi"`).
-     - **Messages (`com.apple.MobileSMS`) / Notes (`com.apple.Notes`):** `Fast Local` runs in `2–3 ms` with `0/8` prose regressions (`+3` tokens on code/clock formatting, `15.54% → 14.19%` WER); `Apple FM` reaches `15–16/18` names (`guardRej 2→1` on Notes blocking the wrong-name swap, `1` prose paraphrase miss on Messages `prose_05`); `Gemini 3.5 Flash-Lite` reaches `16–17/18` names (vs `14–15/18` pre-fix, rescuing `names_08`), `0/8` prose regressions (`528–540 ms` p50).
+   - **Screen** (40 coding prompts, `Rules Only` stays the default): [archive](archive/measurements-2026-12.md#14-mac-asr-shootout-2026-12-0910).
      - **Still deferred:** 400-term synthetic corpus, non-English FLEURS multilingual check, 15-min idle-gap Studio latency, and opt-in local audio retention (needs explicit user privacy approval).
 
-**Reproduce:**
-```sh
-OUT=/tmp/asr-shootout/results UPSTREAM=~/src/cohere-metal scripts/asr-shootout/run.sh accuracy|g2|determinism|latency [labels...]
-python3 -I scripts/asr-shootout/score.py ~/Library/Caches/afterword-keyboard-bench/fixtures-v1/index.json LABEL=rows.jsonl ...
-python3 -I scripts/asr-shootout/latency.py /tmp/asr-shootout/results    # run.sh latency prints this table itself
-```
-
-The paths for the Afterword binaries and their models, the upstream checkout (`UPSTREAM`, no default) and its models, the `nano` binary, and the converted WhisperKit folders are environment variables documented at the top of `run.sh`. To run the Debug app on a second Mac, embed a development profile that lists that Mac and re-sign with the build's `.xcent` (`codesign --force --sign <identity> -o runtime --entitlements <xcent> --generate-entitlement-der`).
+**Reproduce:** the harness ran from commit `17038f5` (`scripts/asr-shootout`), and is gone since; `scripts/asr-bench` ([ASR_BENCH.md](ASR_BENCH.md)) replaced it.
 
 ---
 
-### 15. Keyboard Typing Recovery, Opt-In Local Diagnostics, and Messy/Whispered Audio Evaluation (2026-12-10)
+## 15. Keyboard Typing Recovery, Opt-In Local Diagnostics, and Messy/Whispered Audio Evaluation (2026-12-10)
 
 Following real-world iPhone keyboard reports (missed spaces between words, uncaught typos like `bepow`/`pelow` → `below`, and quasi-whispered dictation errors) and joint review across all five workflow peers, we landed three scoped upgrades and verified messy/whispered audio empirically:
 
@@ -551,7 +363,7 @@ Following real-world iPhone keyboard reports (missed spaces between words, uncau
    - **Privacy contract:** `KeyboardDiagnosticCapture` (iPhone App Group `Library/Application Support/Diagnostics/`) and `MacDictationDiagnosticCapture` (`~/Library/Application Support/Afterword/Diagnostics/`) are **OFF by default**, **auto-expire after 7 days**, exclude all files from iCloud/Time Machine backups (`isExcludedFromBackup = true`), never sync, never touch `AppLog` / `os.Logger` / CloudKit, and strictly block capture in secure, password, OTP, credit-card, address, email, URL, search, and `DictationPrivacyDenyList` fields/apps.
    - When opted in, captures rotating typing JSONL (touches, layout geometry, `word_decision` with taps/readings/neural diagnostics), dictation JSONL (selected vs actual engine, fallback reason, `<|clean|>`/`<|verbatim|>`, 20 ms `vDSP` peak/RMS/p90/noise-floor dBFS, raw/formatted/cleaned text, cleanup status, delivery), and an optional 30-file / 48 MB FIFO WAV ring, with one-tap Export/Reveal, Delete All, and `scripts/pull-diagnostics.sh` (into gitignored `.diagnostics/`).
 
-3. **Cohere Nano `<|clean|>` prompt fix & messy / quiet / muffled / whispered audio benchmark (`scripts/bench-messy-audio.py`):**
+3. **Cohere Nano `<|clean|>` prompt fix & messy / quiet / muffled / whispered audio benchmark (`scripts/bench-messy-audio.py` at `e34bfcc`):**
    - **Bug fix (`CohereNanoRuntime.swift`, `KeyboardCohereNano.swift`, `KeyboardLocalDictation.swift`):** iPhone `CohereNanoRuntime` previously hardcoded token `221` (`<|verbatim|>`), causing whispered breaths and hesitations to transcribe literally (`"um"`, `"uh"`). Now uses `222` (`<|clean|>`) for all non-verbatim dictation styles and `221` only for `.verbatim`, matching Mac `CohereMetalEngine`.
    - **Controlled messy/whispered benchmark (24 `fixtures-v1` base clips × 7 degradations + 16 `noisy-babble-5db` + 12 `say -v Whisper` clips raw & `-18 dB` + 6 silence/room-tone clips, run through real `Afterword-Mac --verify-asr-bench`):**
 
@@ -577,7 +389,7 @@ Following real-world iPhone keyboard reports (missed spaces between words, uncau
    - **Mac catalog & mail profile parity:** unified `ParakeetModelCatalog.recommendedMacDefault` with Mac dictation on `fluid-speech-pro`, and added `Superhuman`, `Mimestream`, and `Spark` to `DictationAppProfiles.builtInDefaults` (`.mail`).
 
 
-### 16. Personal-Build Training Capture, Phase 1 (CBT-01 / DEC-08, 2026-12-12)
+## 16. Personal-Build Training Capture, Phase 1 (CBT-01 / DEC-08, 2026-12-12)
 
 The owner asked to keep their own keyboard dictations and typing for a couple of weeks, collect them centrally on a Mac Studio, and use them to tune cleanup and the keyboard. A three-model design panel (Fable 5.2, Astra 6.3, Gemini 4 Carbon) reached consensus over two rounds, and the owner approved it with a configurable window (**default 21 days**) and a configurable cap of approved text-only test cases (**default 500**). The format, controls and runbook are in [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md).
 
@@ -589,7 +401,7 @@ The owner asked to keep their own keyboard dictations and typing for a couple of
 - **Phase 0 fixes shipped alongside:** `scripts/pull-diagnostics.sh` read the wrong App Group (`group.com.afterword.app`; now derived from `Signing.xcconfig`); dictation diagnostics now use the same policy (address/card name/expiry were missing); the 7-day diagnostics expiry now deletes the files (it only turned capture off before), on both iPhone and Mac; typing diagnostics no longer run in `.webSearch` fields.
 - **Not built (approved fallback):** an isolated private CloudKit `TrainingSpool` zone, only if the 5-day unattended `devicectl` spike fails.
 
-### 17. Training Capture, Phase 2: Nightly Analysis and Refinement Loop (2026-12-12)
+## 17. Training Capture, Phase 2: Nightly Analysis and Refinement Loop (2026-12-12)
 
 The owner asked to pull training data daily and use it ("This is high value to improve for me"). Phase 2 runs on the Mac Studio every night after the pull; the workflow is in [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md#nightly-analysis-phase-2).
 
@@ -600,7 +412,7 @@ The owner asked to pull training data daily and use it ("This is high value to i
 - **Expiry covers derived data:** re-transcriptions and attributions are written beside their dictation under its store lock only while it is kept and inside its window; reports carry their sources and are deleted when the first expires or is forgotten; only per-day counts (`trends.jsonl`) outlive the window. Test cases leave it only through an explicit, text-only `promote`.
 - **Distribution isolation, checked automatically:** `verify-all.sh` now also builds `AfterwordCore` with and without `AFTERWORD_DISTRIBUTION` and requires the Training Capture symbols in one and none in the other; `release-archive.sh`'s marker list adds the Phase 2 types and the `--training-nightly` flag.
 
-### 18. Training Capture On by Default in Personal Builds (DEC-13, 2026-12-12)
+## 18. Training Capture On by Default in Personal Builds (DEC-13, 2026-12-12)
 
 The owner asked to drop the opt-in step: "just default these to on". This replaces §16's per-device one-time consent sheet. It applies only to personal (`AFTERWORD_OWNER_BUILD`) builds, which only the owner's own devices run.
 
@@ -610,7 +422,7 @@ The owner asked to drop the opt-in step: "just default these to on". This replac
 - **No consent sheet:** both Settings toggles now turn capture on and off directly; both footers and the personal build's microphone and speech permission prompts say it is on by default.
 - **Unchanged:** distribution builds compile none of it and still wipe leftovers at launch (checked by `verify-all.sh` and `release-archive.sh`). The keyboard's Labs switches stay off by default.
 
-### 19. Training Capture Hub: Macs Hand Off Over SSH (CBT-09 / DEC-15, 2026-12-13)
+## 19. Training Capture Hub: Macs Hand Off Over SSH (CBT-09 / DEC-15, 2026-12-13)
 
 The owner asked to centralize Training Capture across the three devices they type and speak on (iPhone, Mac Studio, MacBook Air; "everything else is like used for back-end compute") and to fix the Mac Studio, whose push-to-talk captures never left it. A three-model design panel (Fable 5.2, Gemini 4 Carbon, Astra 6.3) plus read-only checks of each machine found: a working Tailscale mesh with non-interactive SSH between all three Macs; the Studio's vault folder named differently from its `device.json` id (also on M5 Hub); the Air with no Afterword build yet. The owner approved Option 1 and its defaults ("approve your recs"). The workflow is in [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md#macs-hand-off-to-the-hub-dec-15).
 
@@ -621,7 +433,7 @@ The owner asked to centralize Training Capture across the three devices they typ
 - **Defaults the owner approved:** (1) hand off over Tailscale anywhere, not only at home; (2) **Delete This Mac's Dictations** wipes that Mac's captures and, at the next handoff, the hub's copy of them, while a separate **Delete Everything on the Hub** is fleet-wide (`purgeBefore` first, propagated to every device by its next receipt); (3) one **Keep For** on the hub caps every device (`min(hub, device)`, from capture, across every copy); (4) the hub's own push-to-talk captures stay on and stay in its vault. (5) The Air's push-to-talk will replace MacWhisper ("i'm going to move everything to Afterword"); registering it for a personal build is rollout, after this change.
 - **Rejected:** (Option 2) the hub pulling each Mac over SSH — the smallest change, and it needs no Full Disk Access, but it misses a sleeping Air unless the Air also asks to be pulled, and the hub keeps a shell login on the owner's laptops; (Option 3) a private CloudKit training zone — it puts dictation audio in iCloud, where no device can enforce the window, and adds a third zone (DEC-11 already declined it; the `TrainingSpool` zone of §16 stays the iPhone's unbuilt fallback); a separate background agent starting the handoff (the app knows when a capture or deletion happened, and the Air then needs no repo or Python); copying reports to each Mac with the same expiry (a forgotten dictation's quote could linger on an offline Air).
 
-### 20. Keyboard Translation: the 中 Key (CBT-11 / CBT-12 / CBT-14, DEC-17 / DEC-19 / DEC-20, 2026-12-13)
+## 20. Keyboard Translation: the 中 Key (CBT-11 / CBT-12 / CBT-14, DEC-17 / DEC-19 / DEC-20, 2026-12-13)
 
 The owner asked for a low-friction way for a family member, who reads Mandarin and has little patience for tech friction, to write English in iMessage, SMS and WhatsApp and send Mandarin, from the everyday keyboard rather than a separate app or keyboard switch.
 
@@ -638,7 +450,7 @@ The owner asked for a low-friction way for a family member, who reads Mandarin a
 - **Strip, not chrome:** after translating, Undo (the exact English back, typed or spoken), "On-device" when Foundation Models translated, and optionally Pinyin (`StringTransform.mandarinToLatin`) or an English read-back (a second call), both off by default since the reader reads Mandarin. A one-time tip, "hold 中 to speak English", shows beside Undo after the first tap.
 - **Boundaries:** off by default; never in literal or ASCII-only fields (`KeyboardFieldPolicy.blocksTextCleanup`: logins, passwords, email, URLs, search, number pads, codes), checked again before anything is sent or replaced; only the message text (and the glossary entries it mentions) goes to the provider Settings names, with the owner's key from the shared Keychain; nothing is stored. A hold translates only the dictation it started: it lapses when the finger lifts without a dictation starting, and its Retry re-translates that dictation, never the whole field; any typing after the dictation turns its translation into an Insert offer. Ships in personal and Distribution builds; a translated hold dictation is skipped by Training Capture, which stays compiled out of Distribution.
 
-### 21. Training Capture Keeps Everything Typed (CBT-15 / DEC-22, 2026-12-13)
+## 21. Training Capture Keeps Everything Typed (CBT-15 / DEC-22, 2026-12-13)
 
 Dogfooding showed the iPhone keyboard's autocorrect is weak ("thenautocror act"), and the CBT-15 diagnosis found Training Capture couldn't measure it: the nightly "stop correcting X to Y" score counted every autocorrection not undone as wanted while the commonest undo (erase and retype) was logged without its words; a hand fix to a third word, a retroactive repair's undo and the journal's retypes never reached capture; only a 5 % sample of ordinary words was kept; and nothing could replay the keyboard on real typing, which needs every touch, the key map and the 160 characters the typing model reads. A cold panel (Fable, Carbon, Astra) proposed fixing the labels now and bounded, letters-only, 7-day sessions behind a picker. The owner, the only one who reads this data, turned the privacy rule down outright: *"I'm the only one inspecting this. I have zero privacy concerns … we should adopt a maximalist 'no privacy' viewpoint here"*, *"get rid of this rule"*, and, of passwords typed into chats, *"whatever. privacy is fake."*
 
@@ -647,11 +459,11 @@ Dogfooding showed the iPhone keyboard's autocorrect is weak ("thenautocror act")
 - **Rejected:** the panel's letters-only 60-second segments, 7-day session window, Off / Corrections Only / Everything picker, Forget Last 5 Minutes / Pause 1 Hour hold, and nightly hub distillation (all privacy bounds the owner declined); two-word episodes (break the old rule without enabling replay); prompted typing exercises (the owner's time). Typing capture's one switch stays Settings › Include Everything I Type (with Pause and Training Capture's own off switch).
 - **Next:** a replay bench that types each stretch back through the keyboard on the simulator and scores a decoder change as fixes N / breaks M against what was left in the field, trusted while it reproduces at least 95 % of the recorded decisions.
 
-### 22. Speech-Model Frontier: Measured Table, Tolerant Pareto Rule, Air Push-to-Talk (CBT-23 / CBT-24 / CBT-26, DEC-30 / DEC-31, 2026-12-14)
+## 22. Speech-Model Frontier: Measured Table, Tolerant Pareto Rule, Air Push-to-Talk (CBT-23 / CBT-24 / CBT-26, DEC-30 / DEC-31, 2026-12-14)
 
 Thirteen downloadable presets plus Apple Speech cluttered Settings, and their summaries contradicted each other ("Recommended on Mac — highest speed and accuracy" on a Whisper model the shootout ranks fifth). Settings now show a **Speed vs accuracy** chart and list only the models nothing else beats on both, plus everything the user has, uses, or needs; "Show all N models" lists the rest. Nothing is removed: routing, sync, the CLI and `TranscriptModelQuality` never read the filtered list.
 
-- **One run, one data source.** `scripts/asr-frontier/benchmarks.json` holds aggregate numbers and provenance only (no transcripts, no personal audio). `generate.py` ingests bench output (`ingest-accuracy`, `ingest-recordings`, `ingest-ptt`) and writes `ModelBenchmarks+Data.swift`; a unit test fails if the two drift. A new Mac, corpus or noisy-audio set is a re-ingest, with no UI change. The chart names the measured hardware exactly (DEC-31: not "base M-series" or "laptop tier").
+- **One run, one data source.** `scripts/asr-frontier/benchmarks.json` holds aggregate numbers and provenance only (no transcripts, no personal audio). `generate.py swift` writes `ModelBenchmarks+Data.swift` from it; a unit test fails if the two drift. A new model or Mac is an edit to the JSON, with no UI change (the scripts that ingested this run are in `scripts/asr-frontier` at `e34bfcc`). The chart names the measured hardware exactly (DEC-31: not "base M-series" or "laptop tier").
 - **Accuracy (545 English clips, MacBook Air M4 32 GB, `277e884`, one process per model):** Cohere 2B 2.99, Nano 3.67, TheWhisper 3.78, Parakeet TDT v2 4.06, Fluid Speech Pro 4.09, Ultra 4.10, TDT v3 4.52, Whisper Turbo Compact 4.78, Turbo 4.81, Redux 5.51, Apple Speech 6.36, Whisper Small 7.29, Base 10.50, Tiny 14.19 errors per 100 words. Every model matched its earlier M5 Max score, so accuracy is shared across devices; speed is per device. Whisper Small, Base and Tiny typed text over all three silent clips.
 - **Recordings speed (same Air, 30 s clip, 3 rotated rounds, scaled to an hour):** TDT v2 12 s, Fluid Speech Pro 18 s, Ultra and TDT v3 20 s, Nano 26 s, Base 42 s, Redux 46 s, Apple Speech 48 s, 2B 1.7 min, TheWhisper 2.1 min, Small 2.2 min, Compact 2.7 min, Turbo 2.8 min per hour of audio. Other apps kept the GPU 23–53% busy, which slows Cohere (GPU) more than the Neural Engine models.
 - **Push-to-talk speed (same Air, real gate `scripts/dictation-bench.sh`: replayed capture, key-up → paste, 3 voices × 4 lengths, 2 rounds with the engine order rotated):** median at 8 s (pooled p95 at 2 / 8 / 15 / 30 s): Cohere Nano 94 ms (115 / 161 / 240 / 113), Parakeet Ultra 107 (128 / 157 / 126 / 167), TDT v3 111 (130 / 376 / 109 / 167), Fluid Speech Pro 112 (121 / 144 / 105 / 140), TDT v2 112 (129 / 117 / 129 / 140), Apple Speech 122 (218 / 143 / 182 / 188), Redux 226 (290 / 301 / 287 / 289), Cohere 2B 363 (199 / 467 / 1,725 / 8,737). Only 2B fails the 300 ms gate in earnest, from 8 s up (TDT v3's 8 s p95 is one outlier, Redux sits at the line). The decode-only bench had Parakeet ahead of Nano (56 vs 71 ms); with the real capture path Nano is faster than every Parakeet.
@@ -662,7 +474,7 @@ Thirteen downloadable presets plus Apple Speech cluttered Settings, and their su
 - **iPhone recordings default:** new installs get Parakeet Ultra (4.10 vs Redux 5.46 errors, 76 vs 199 ms in the keyboard, and 64 vs 142 ms on the Air). An install that never chose a variant but already has Redux downloaded keeps Redux (`ParakeetModelCatalog.compactVariantToPin`), so nobody gets a surprise download.
 - **Not measured yet:** Whisper on iPhone, 6 GB iPhones, M4 Pro and Max, M1/M2 (FP16 Cohere), non-English accuracy. The chart lists unmeasured models under the plot instead of guessing a position.
 
-### 23. Keyboard Autocorrect: Missed Space With a Slip, Stray Spaces and Leftovers (CBT-36 / DEC-21, 2026-12-14)
+## 23. Keyboard Autocorrect: Missed Space With a Slip, Stray Spaces and Leftovers (CBT-36 / DEC-21, 2026-12-14)
 
 CBT-15's diagnosis of the owner's "thenautocror act" found the decoder couldn't split a run when the space had landed on the bottom-row letter above the bar *and* a word beside it had a slip (each half got no edits, and the missed-space fallback capped two words' cost at a flat unknown word's), couldn't rejoin a word with a space tapped inside it, and completed the leftover after an unread word into a new word ("ct" → "act"). The owner asked to "start the fixes now" (DEC-21 Options 2 and 3; Option 6 waits for real keystroke data).
 
@@ -674,7 +486,7 @@ CBT-15's diagnosis of the owner's "thenautocror act" found the decoder couldn't 
 
 ---
 
-### 24. Training Capture Off Home Wi-Fi: iPhones Push Over the Tailnet (CBT-52 / CBT-53, DEC-44, 2026-12-17)
+## 24. Training Capture Off Home Wi-Fi: iPhones Push Over the Tailnet (CBT-52 / CBT-53, DEC-44, 2026-12-17)
 
 The owner asked that Training Capture "sync without being on home wifi", on the same tailnet. Evidence on M5 Hub: hourly `devicectl` pulls succeed only over `localNetwork` at home (the 2026-12-17 11:46 pull failed while the phone was out: "not able to fulfill the requested usage"), Tailscale 1.102.4 with MagicDNS and `tailscale serve` already fronting two local services on 443/8443, and the iPhone's measured volume (2026-12-13 to 12-16: 3.4–8.9 MB of audio a day, keystrokes up to 1.6 MB). The design pass (with the warm CBT-09 Fable and Carbon panelists) recommended Option 1; the owner approved it with every default. The workflow is in [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md#iphones-send-over-the-tailnet-dec-44).
 
@@ -685,7 +497,7 @@ The owner asked that Training Capture "sync without being on home wifi", on the 
 - **Warm Session / Whisper Mode clips kept:** held (moved, not deleted) until the keyboard confirms the text went into an allowed field, then kept as `ios-warm-session`; otherwise dropped.
 - **Rejected:** a private CloudKit training zone (dictation audio in iCloud, where no device enforces the window; DEC-11 declined it); SSH from the phone (no client, key handling in a keyboard extension); a public Funnel endpoint; waking the hub to pull over the tailnet (`devicectl` can't reach a phone off the local network).
 
-### 25. Keyboard: Real-Tap Replay Bench, Hex Parity and Wider Anchored Letter Odds (CBT-56 / CBT-57, DEC-47, 2026-12-17)
+## 25. Keyboard: Real-Tap Replay Bench, Hex Parity and Wider Anchored Letter Odds (CBT-56 / CBT-57, DEC-47, 2026-12-17)
 
 The owner, dogfooding on the Duo's cover screen: "I'm still missing on most of my typing". CBT-56 read the raw vault (Dec 15–16: 2,126 touch-downs, 271 words, 93% of letter taps on the cover screen): about 8% of letter taps typed a key other than the one meant, so about 30% of words had a typo; autocorrect fixed 74% of them, and in 36 of the 37 it missed or got wrong the meant word was not in the strip. The owner approved Option 3 (a replay bench on the real taps) with Option 1 (personal offsets in the hit test, wider anchored letter odds), then added that Hex and Subtle both feel better on the same phone.
 
@@ -706,7 +518,7 @@ The owner, dogfooding on the Duo's cover screen: "I'm still missing on most of m
 - **Not shipped: personal offsets in the hit test.** Adaptive touch engages on the owner's taps (381 accepted, 19 sessions, 26 centres), but Settings › Labs › Shift key targets, even at full strength (all of each offset, 0.35 pitch, a quarter-nat margin), changed no tap: his rows drift toward each other (top row 4.8 pt low, middle row 5.2 pt high), which leaves the border between them where it was. CBT-56's −26% estimate shifted each tap by its meant key's offset, which a keyboard can't know; the bench corrects it. Shift key targets stays an opt-in Labs switch.
 - **Not yet:** CBT-58 (Option 2): context-checked real-word and multi-edit candidates; most of what the bench still misses are real-word errors. It needs about 2,000 labelled words. The gesture-gate fix is unverified on the Duo (it was away from home during this run).
 
-### 26. Learning From the Real Clips: Clip-Health Alerts, Kept-but-Misheard, Blind Listening (CBT-61 / CBT-63, DEC-51, 2026-12-17)
+## 26. Learning From the Real Clips: Clip-Health Alerts, Kept-but-Misheard, Blind Listening (CBT-61 / CBT-63, DEC-51, 2026-12-17)
 
 The owner: "I need you to have a process for learning from the real clips … not my vibes check", and then "I'm not going to do any manual labeling", which ruled out a labelled real-dictation suite. He asked, through his Clip Review thread, for direct listening by an agent. Evidence on M5 Hub (2026-12-17 Duo clips): all four midday street dictations had `selectedEngine` Cohere Nano, `actualEngine` apple-speech and `fallbackReason` "set aside after the keyboard closed while loading" (an install wiped Nano's compiled cache; its 331.5 s first compile outlived the keyboard twice), and nothing read those fields. "Passing" for "Testing" was kept as typed and scored 0 % error. The analysis treated kept text as truth, so engine proposals scored the engine that ran against its own output. The three evening Nano clips were all undone; DF23 holds 1.725 s of exact zeros mid-phrase with `captureComplete` true and `droppedChunks` 0. The design panel (CBT-61: Fable 5.2, Opus 5.5, and Carbon late) agreed on flags at ingest plus the reference check on every outcome.
 
@@ -716,6 +528,17 @@ The owner: "I need you to have a process for learning from the real clips … no
 - **Blind listening (agent-invoked):** `listen` lists flagged clips with paths only; `listen --record` keeps the agent's verbatim transcript with `[uncertain]` and `[...]` marks beside the dictation; the nightly scores engines on audible words only and sorts trouble into capture, fallback, recognition and cleanup.
 - **Rejected:** a labelled real-dictation suite (no manual labelling); ranking engines on the hub's own references alone (2B is both a referee and a candidate, and on street audio 2B and Parakeet disagree with each other); keeping any audio past the window.
 - **Open:** listening runs only when an agent is invoked; scheduling it (a daily T3 task with an audio-capable model) needs the owner's go-ahead, since it sends flagged clips to that model's provider. Ranking engines needs enough blindly heard clips; with no labels, the hub's references stay a flag, not a verdict.
+
+## 27. Defaults Changed Since (2026-12-18 to 21)
+
+Where an earlier section names another default, this one holds.
+
+- **Cleanup (DEC-77):** Automatic uses BYOK **Gemini 3.5 Flash-Lite** in chat, mail and notes apps once a Google key is saved: text only, without the text around the cursor. Without a working key it cleans up on-device. It scored 200 of 205 cleanup pairs and rewrote none of the 8 prose controls. Sections 11 and 13 kept Rules Only as the default.
+- **Microphone (DEC-70, DEC-82):** Mac push-to-talk uses the USB or built-in microphone even with a Bluetooth headset connected, so the headset never drops to its call profile. The iPhone keyboard uses the headset's microphone when one is connected.
+- **Hub race (DEC-83, personal builds):** the iPhone keyboard, and Macs without Cohere 2B, also send a dictation to the hub and use whichever answer comes first within a short deadline ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)). Never for secure fields or denied apps, and never when an engine was chosen by name.
+- **Restart after a crash (DEC-75):** a LaunchAgent supervisor reopens the Mac app unless it was quit normally (`LoginItemService`).
+
+---
 
 ## Spike 0 Decision Gates & Fallbacks
 

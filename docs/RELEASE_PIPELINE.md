@@ -28,14 +28,34 @@ Entitlements are parameterized via `App/Config/Signing.xcconfig` (daily default)
   - `App/Config/Distribution.xcconfig` overrides `AFTERWORD_CLOUDKIT_ENVIRONMENT = Production` and `AFTERWORD_APS_ENVIRONMENT = production`.
   - Used exclusively by `scripts/release-archive.sh` (never affects local Xcode runs or daily installs).
 
+### Building for your own devices
+
+```bash
+BUILD=$(git rev-list --count HEAD)   # so Settings, the logs and the keyboard's per-build guards can tell builds apart
+
+xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -configuration Release \
+  -destination 'generic/platform=macOS' -derivedDataPath <dir> -allowProvisioningUpdates \
+  ARCHS=arm64 CURRENT_PROJECT_VERSION=$BUILD build
+xcodebuild -project Afterword.xcodeproj -scheme Afterword-iPhone -configuration Release \
+  -destination 'generic/platform=iOS' -derivedDataPath <dir> -allowProvisioningUpdates \
+  CURRENT_PROJECT_VERSION=$BUILD build
+xcrun devicectl device install app --device <identifier> <dir>/Build/Products/Release-iphoneos/Afterword-iPhone.app
+```
+
+- `CURRENT_PROJECT_VERSION` on the command line reaches every target, so the Watch app and the extensions match the
+  app. Counts can repeat across branches; the commit is what identifies a branch build.
+- The Mac app is Apple silicon only. `ARCHS=arm64` keeps the packages it links from compiling for Intel too.
+- iPhone, Watch and extension binaries are stripped; their symbols are in the `.dSYM` folders beside the app, which
+  crash logs need. The Mac app keeps its symbols, so `sample` names functions on the hub.
+
 ---
 
 ## 3. Continuous Hygiene Checks (Run Anytime Today)
 
 ```bash
-# 1. Full local verification gate (notices parity, PrivacyInfo.xcprivacy, CloudKitSchema.ckdb parity,
-#    Core + KeyboardKit Simulator tests, Mac + iOS/Watch/Share/Keyboard + Bench builds,
-#    and verification that unused FluidAudio_LuxTtsG2pResources.bundle is stripped).
+# 1. Full local verification gate (the preflight below, script and CLI checks, Core + KeyboardKit Simulator
+#    tests, Mac + iOS/Watch/Share/Keyboard + Bench builds, and verification that unused
+#    FluidAudio_LuxTtsG2pResources.bundle is stripped).
 ./scripts/verify-all.sh
 
 # 2. Fast read-only App Store & Notarization preflight audit (flags any remaining pre-App-Store blockers).
@@ -74,7 +94,7 @@ xcrun cktool save-token --type management
 ## 5. Checklist When Ready for TestFlight / App Store Primetime
 
 1. **Resolve Watch background mode (`Guideline 2.5.4`):**
-   - Complete physical Watch Ultra 3 wrist-down Spike 0 testing.
+   - Complete the Watch wrist-down check on a physical Watch ([SPEC.md](../SPEC.md#hardware-checks)).
    - Remove `WKBackgroundModes = physical-therapy` from `App/Config/Watch-Info.plist` (leaving App-Store-safe `UIBackgroundModes = audio`) and remove/gate `WKExtendedRuntimeSession` in `App/Shared/AudioCaptureService.swift` if audio background mode covers target recording duration.
    - Confirm `./scripts/release-preflight.sh --strict` exits `0` with `pre-App-Store blockers=0`.
 2. **Deploy CloudKit Production schema** (Section 4 above).
