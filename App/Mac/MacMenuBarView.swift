@@ -3,8 +3,20 @@ import AfterwordCore
 import AppKit
 import SwiftUI
 
+/// The menu bar item: a view of its own, so only it is redrawn when a recording starts or stops.
+struct MacMenuBarLabel: View {
+    let capture: AudioCaptureService
+
+    var body: some View {
+        Label(
+            capture.isRecording ? "Recording" : "Afterword",
+            systemImage: capture.isRecording ? "record.circle.fill" : "waveform"
+        )
+    }
+}
+
 struct MacMenuBarView: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
 
@@ -65,11 +77,13 @@ struct MacMenuBarView: View {
                     Text("Recording")
                         .font(.callout.weight(.medium))
                     Spacer()
-                    Text(AfterwordFormatters.duration(seconds: store.capture.elapsedSeconds))
-                        .font(.system(.title3, design: .monospaced).weight(.medium))
-                        .contentTransition(.numericText())
+                    RecordingClock(capture: store.capture) { elapsed in
+                        Text(elapsed)
+                            .font(.system(.title3, design: .monospaced).weight(.medium))
+                            .contentTransition(.numericText())
+                    }
                 }
-                MacLevelMeter(level: store.capture.normalizedLevel)
+                RecordingLevel(capture: store.capture) { MacLevelMeter(level: $0) }
                     .frame(height: 6)
                 Button {
                     Task { await store.stopRecording() }
@@ -197,9 +211,6 @@ struct MacMenuBarView: View {
         } else if store.transcription?.isDownloadingAnyModel == true {
             Text("Preparing Model")
                 .font(.callout.weight(.medium))
-        } else if store.transcription == nil {
-            Text("Transcription unavailable")
-                .font(.callout.weight(.medium))
         } else {
             Text("Queue idle")
                 .font(.callout.weight(.medium))
@@ -240,6 +251,9 @@ struct MacMenuBarView: View {
             } else if let downloading = transcription.downloadingWhisperVariant {
                 let pct = Int((transcription.whisperDownloadProgress * 100).rounded())
                 parts.append("Downloading \(WhisperModelCatalog.displayName(for: downloading)) (\(pct)%)")
+            } else if let downloading = transcription.downloadingCohereVariant {
+                let pct = Int((transcription.cohereDownloadProgress * 100).rounded())
+                parts.append("Downloading \(CohereModelCatalog.displayName(for: downloading)) (\(pct)%)")
             }
         }
         let queued = store.transcription?.pendingManualRetries.count ?? 0
@@ -249,15 +263,10 @@ struct MacMenuBarView: View {
         if failureCount > 0 {
             parts.append(failureCount == 1 ? "1 failed" : "\(failureCount) failed")
         }
-        if parts.isEmpty, store.transcription != nil {
-            parts.append(store.settings.autoTranscribeOnThisMac ? "Waiting for new recordings" : "Auto-transcribe is off")
-        }
         return parts
     }
 
-    private var failureCount: Int {
-        store.transcription?.failures.count ?? 0
-    }
+    private var failureCount: Int { store.failedRecordingCount }
 
     private func title(for recordingID: UUID) -> String {
         let all = store.liveRecordings + store.trashedRecordings

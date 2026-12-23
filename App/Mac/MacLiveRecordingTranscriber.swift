@@ -12,12 +12,13 @@ import os
 /// live `0.3 s` partials. If no fast local live model is installed on disk, stays idle with a
 /// non-blocking status notice and lets normal post-recording transcription run.
 @MainActor
-final class MacLiveRecordingTranscriber: ObservableObject {
-    @Published private(set) var isActive = false
-    @Published private(set) var engineLabel: String?
-    @Published private(set) var committedText: String = ""
-    @Published private(set) var partialText: String = ""
-    @Published private(set) var statusNote: String?
+@Observable
+final class MacLiveRecordingTranscriber {
+    private(set) var isActive = false
+    private(set) var engineLabel: String?
+    private(set) var committedText: String = ""
+    private(set) var partialText: String = ""
+    private(set) var statusNote: String?
 
     private let cohereStore: CohereModelStore
     private let parakeetStore: ParakeetModelStore
@@ -36,10 +37,6 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         self.cohereStore = CohereModelStore(modelsRootURL: cohereModelsRootURL, quantizedUpgrade: CohereModelStore.appDefaultPolicy, log: log)
         self.parakeetStore = ParakeetModelStore(modelsRootURL: parakeetModelsRootURL, log: log)
         self.log = log
-    }
-
-    var combinedPreviewText: String {
-        LiveTranscriptionSession.joinSegments(committedSegments + (partialText.isEmpty ? [] : [partialText]))
     }
 
     /// Starts a live transcription session and returns a non-blocking 16 kHz PCM sink for

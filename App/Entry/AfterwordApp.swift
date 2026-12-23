@@ -15,7 +15,7 @@ import ServiceManagement
 
 @main
 struct AfterwordApp: App {
-    @StateObject private var store = AfterwordStore.shared
+    private let store = AfterwordStore.shared
     @Environment(\.scenePhase) private var scenePhase
 
     #if os(iOS)
@@ -45,10 +45,7 @@ struct AfterwordApp: App {
         MenuBarExtra {
             MacMenuBarView(store: store)
         } label: {
-            Label(
-                store.capture.isRecording ? "Recording" : "Afterword",
-                systemImage: store.capture.isRecording ? "record.circle.fill" : "waveform"
-            )
+            MacMenuBarLabel(capture: store.capture)
         }
         .menuBarExtraStyle(.window)
 

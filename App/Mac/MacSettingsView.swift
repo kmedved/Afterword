@@ -22,7 +22,7 @@ final class MacSettingsNavigation: ObservableObject {
 }
 
 struct MacSettingsView: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     @State private var selectedTab: MacSettingsTab
 
     init(store: AfterwordStore, initialTab: MacSettingsTab = .general) {
@@ -149,8 +149,8 @@ private struct MacThirdPartyNoticesSheet: View {
 // MARK: - Transcription
 
 private struct MacTranscriptionSettings: View {
-    @ObservedObject var store: AfterwordStore
-    @ObservedObject var settings: AfterwordSettings
+    let store: AfterwordStore
+    @Bindable var settings: AfterwordSettings
 
     @State private var isRefreshing = false
     @State private var needsAnotherRefresh = false
@@ -794,7 +794,7 @@ private struct MacTranscriptionSettings: View {
 // MARK: - Sync & Logs
 
 private struct MacSyncLogsSettings: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
 
     @State private var logLines: [String] = []
     @State private var logRefreshID = 0

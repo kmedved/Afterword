@@ -1,105 +1,80 @@
 import AfterwordCore
-import Combine
 import Foundation
+import Observation
 
 /// Per-device preferences persisted in `UserDefaults`.
 @MainActor
-final class AfterwordSettings: ObservableObject {
+@Observable
+final class AfterwordSettings {
     /// Sentinel `defaultEngineID` value that deterministically picks the best locally installed engine
     /// on this device (Mac: Cohere -> Parakeet -> Whisper -> Apple Speech; iPhone: Parakeet -> Whisper -> Apple Speech).
     static let automaticEngineID = "auto"
 
-    private enum Keys {
-        static let autoTranscribeOnThisMac = "afterword.mac.autoTranscribeOnThisMac"
-        static let defaultEngineID = "afterword.defaultEngineID"
-        static let whisperModelVariant = "afterword.whisperModelVariant"
-        static let parakeetModelVariant = "afterword.parakeetModelVariant"
-        static let cohereModelVariant = "afterword.cohereModelVariant"
-        static let defaultLocaleIdentifier = "afterword.defaultLocaleIdentifier"
-        static let iPhoneAudioCacheLimitMB = "afterword.iphone.audioCacheLimitMB"
-        static let denoiseBeforeTranscription = "afterword.denoiseBeforeTranscription"
-        static let denoiseQuality = "afterword.denoiseQuality"
-        static let diarizeDuringTranscription = "afterword.diarizeDuringTranscription"
-        static let liveTranscriptionWhileRecording = "afterword.mac.liveTranscriptionWhileRecording"
-        static let showAllModels = "afterword.models.showAll"
-        static let compactParakeetDefaultChecked = "afterword.iphone.compactParakeetDefaultChecked"
-        static let importBackfillEnabled = "afterword.mac.importBackfillEnabled"
-        static let importBackfillPaused = "afterword.mac.importBackfillPaused"
-        static let highQualityBluetoothRecording = "afterword.iphone.highQualityBluetoothRecording"
-    }
+    #if os(iOS)
+    private static let recommendedWhisperVariant = WhisperModelCatalog.recommendedCompactDefault
+    private static let recommendedParakeetVariant = ParakeetModelCatalog.recommendedCompactDefault
+    private static let recommendedDenoiseQuality = "v1.2"
+    #else
+    private static let recommendedWhisperVariant = WhisperModelCatalog.recommendedMacDefault
+    private static let recommendedParakeetVariant = ParakeetModelCatalog.recommendedMacDefault
+    private static let recommendedDenoiseQuality = "v1.3"
+    #endif
 
     private let defaults: UserDefaults
+    /// "Show all N models" is local to this device and never synced; on iPhone it lives in the App Group so the app
+    /// and the keyboard share it.
+    private let modelListDefaults: UserDefaults
+    /// Changes with every setting, so a view that shows any of them is updated.
+    fileprivate var revision = 0
 
-    /// Per-Mac toggle: ON on an always-on transcription hub (e.g., Mac Studio), OFF on laptops.
-    @Published var autoTranscribeOnThisMac: Bool {
-        didSet { defaults.set(autoTranscribeOnThisMac, forKey: Keys.autoTranscribeOnThisMac) }
-    }
-
-    /// Default transcription engine ID (`apple-speech`, `parakeet`, or `whisperkit`).
-    @Published var defaultEngineID: String {
-        didSet { defaults.set(defaultEngineID, forKey: Keys.defaultEngineID) }
-    }
-
-    /// Selected built-in WhisperKit CoreML model variant.
-    @Published var whisperModelVariant: String {
-        didSet { defaults.set(whisperModelVariant, forKey: Keys.whisperModelVariant) }
-    }
-
-    /// Selected built-in Parakeet TDT CoreML model variant.
-    @Published var parakeetModelVariant: String {
-        didSet { defaults.set(parakeetModelVariant, forKey: Keys.parakeetModelVariant) }
-    }
-
-    /// Selected built-in Cohere Transcribe 2 / 2.0 Nano 8-bit Core ML model variant (Mac).
-    @Published var cohereModelVariant: String {
-        didSet { defaults.set(cohereModelVariant, forKey: Keys.cohereModelVariant) }
-    }
-
-    /// Optional preferred locale override (empty = use recording locale / system locale / auto-detect).
-    @Published var defaultLocaleIdentifier: String {
-        didSet { defaults.set(defaultLocaleIdentifier, forKey: Keys.defaultLocaleIdentifier) }
-    }
-
-    /// Local LRU audio cache cap on iPhone in megabytes (only evicts CloudKit-confirmed audio).
-    @Published var iPhoneAudioCacheLimitMB: Int {
-        didSet { defaults.set(iPhoneAudioCacheLimitMB, forKey: Keys.iPhoneAudioCacheLimitMB) }
-    }
-
-    /// Run the built-in background noise cleaner on a temporary copy before transcription (archive untouched).
-    @Published var denoiseBeforeTranscription: Bool {
-        didSet { defaults.set(denoiseBeforeTranscription, forKey: Keys.denoiseBeforeTranscription) }
-    }
-
-    /// Noise cleaner model raw value (`"v1.3"` best quality, `"v1.2"` fast & light).
-    @Published var denoiseQuality: String {
-        didSet { defaults.set(denoiseQuality, forKey: Keys.denoiseQuality) }
-    }
-
-    /// Identify speakers (on-device diarization) after each transcription.
-    @Published var diarizeDuringTranscription: Bool {
-        didSet { defaults.set(diarizeDuringTranscription, forKey: Keys.diarizeDuringTranscription) }
-    }
-
-    /// Opt-in live transcription while recording on Mac (parallel 16 kHz tap; `.aac` archive untouched).
-    @Published var liveTranscriptionWhileRecording: Bool {
-        didSet { defaults.set(liveTranscriptionWhileRecording, forKey: Keys.liveTranscriptionWhileRecording) }
-    }
-
-    /// "Show all N models" in model lists. Local to this device and never synced; on iPhone it lives in
-    /// the App Group so the app and the keyboard share it.
-    @Published var showAllModels: Bool {
-        didSet { Self.modelListDefaults(fallback: defaults).set(showAllModels, forKey: Keys.showAllModels) }
-    }
-
-    private static func modelListDefaults(fallback: UserDefaults) -> UserDefaults {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         #if os(iOS)
-        if fallback === UserDefaults.standard,
-           let group = KeyboardBridge.appGroupIdentifier(),
-           let shared = UserDefaults(suiteName: group) {
-            return shared
-        }
+        modelListDefaults = defaults === UserDefaults.standard
+            ? KeyboardBridge.appGroupIdentifier().flatMap { UserDefaults(suiteName: $0) } ?? defaults
+            : defaults
+        #else
+        modelListDefaults = defaults
         #endif
-        return fallback
+    }
+
+    /// Per-Mac toggle: ON on an always-on transcription hub (e.g., Mac Studio), OFF on laptops. Off on a fresh Mac, so
+    /// the user explicitly designates one hub (docs/DECISIONS.md).
+    @ObservationIgnored @StoredSetting("mac.autoTranscribeOnThisMac") var autoTranscribeOnThisMac = false
+    /// Default transcription engine ID (`apple-speech`, `parakeet`, or `whisperkit`).
+    @ObservationIgnored @StoredSetting("defaultEngineID") var defaultEngineID = automaticEngineID
+    /// Selected built-in WhisperKit CoreML model variant.
+    @ObservationIgnored @StoredSetting("whisperModelVariant") var whisperModelVariant = recommendedWhisperVariant
+    /// Selected built-in Parakeet TDT CoreML model variant.
+    @ObservationIgnored @StoredSetting("parakeetModelVariant") var parakeetModelVariant = recommendedParakeetVariant
+    /// Selected built-in Cohere Transcribe 2 / 2.0 Nano 8-bit Core ML model variant (Mac).
+    @ObservationIgnored @StoredSetting("cohereModelVariant") var cohereModelVariant = CohereModelCatalog.recommendedMacDefault
+    /// Optional preferred locale override (empty = use recording locale / system locale / auto-detect).
+    @ObservationIgnored @StoredSetting("defaultLocaleIdentifier") var defaultLocaleIdentifier = ""
+    /// Local LRU audio cache cap on iPhone in megabytes (only evicts CloudKit-confirmed audio).
+    @ObservationIgnored @StoredSetting("iphone.audioCacheLimitMB") var iPhoneAudioCacheLimitMB = 500
+    /// Noise cleaner model raw value (`"v1.3"` best quality, `"v1.2"` fast & light).
+    @ObservationIgnored @StoredSetting("denoiseQuality") var denoiseQuality = recommendedDenoiseQuality
+    /// Identify speakers (on-device diarization) after each transcription.
+    @ObservationIgnored @StoredSetting("diarizeDuringTranscription") var diarizeDuringTranscription = false
+    /// Opt-in live transcription while recording on Mac (parallel 16 kHz tap; `.aac` archive untouched).
+    @ObservationIgnored @StoredSetting("mac.liveTranscriptionWhileRecording") var liveTranscriptionWhileRecording = false
+    /// "Show all N models" in model lists (`modelListDefaults`).
+    @ObservationIgnored @StoredSetting(showAllModelsKey) var showAllModels = false
+    /// Hub only: transcribe bulk-imported history (newest first) when no new recording is waiting. Off by default;
+    /// imports never enter the automatic queue otherwise (docs/IMPORT.md).
+    @ObservationIgnored @StoredSetting("mac.importBackfillEnabled") var importBackfillEnabled = false
+    /// Temporarily stops the import backfill (e.g. during benchmark speed runs) without forgetting the choice.
+    @ObservationIgnored @StoredSetting("mac.importBackfillPaused") var importBackfillPaused = false
+    /// Opt-in iOS 26+ native recorder toggle: enables `.bluetoothHighQualityRecording` with
+    /// `.allowBluetoothHFP` fallback and suppresses system alert interruptions while recording.
+    /// Strictly OFF by default.
+    @ObservationIgnored @StoredSetting("iphone.highQualityBluetoothRecording") var highQualityBluetoothRecording = false
+
+    private static let showAllModelsKey = "models.showAll"
+
+    fileprivate func store(for key: String) -> UserDefaults {
+        key == Self.showAllModelsKey ? modelListDefaults : defaults
     }
 
     /// An iPhone that never chose a recordings Parakeet model but already downloaded the old default
@@ -107,10 +82,11 @@ final class AfterwordSettings: ObservableObject {
     /// Runs once: a fresh install that later downloads Redux (e.g. for the keyboard) keeps Ultra.
     func pinCompactParakeetDefaultIfNeeded(installedVariants: Set<String>) {
         #if os(iOS)
-        guard !defaults.bool(forKey: Keys.compactParakeetDefaultChecked) else { return }
-        defaults.set(true, forKey: Keys.compactParakeetDefaultChecked)
+        let checkedKey = "afterword.iphone.compactParakeetDefaultChecked"
+        guard !defaults.bool(forKey: checkedKey) else { return }
+        defaults.set(true, forKey: checkedKey)
         if let pinned = ParakeetModelCatalog.compactVariantToPin(
-            persisted: defaults.string(forKey: Keys.parakeetModelVariant),
+            persisted: defaults.string(forKey: "afterword.parakeetModelVariant"),
             installed: installedVariants
         ) {
             parakeetModelVariant = pinned
@@ -118,104 +94,61 @@ final class AfterwordSettings: ObservableObject {
         #endif
     }
 
-    /// Hub only: transcribe bulk-imported history (newest first) when no new recording is waiting. Off by default;
-    /// imports never enter the automatic queue otherwise (docs/IMPORT.md).
-    @Published var importBackfillEnabled: Bool {
-        didSet { defaults.set(importBackfillEnabled, forKey: Keys.importBackfillEnabled) }
-    }
-
-    /// Temporarily stops the import backfill (e.g. during benchmark speed runs) without forgetting the choice.
-    @Published var importBackfillPaused: Bool {
-        didSet { defaults.set(importBackfillPaused, forKey: Keys.importBackfillPaused) }
-    }
-
-    /// Opt-in iOS 26+ native recorder toggle: enables `.bluetoothHighQualityRecording` with
-    /// `.allowBluetoothHFP` fallback and suppresses system alert interruptions while recording.
-    /// Strictly OFF by default.
-    @Published var highQualityBluetoothRecording: Bool {
-        didSet { defaults.set(highQualityBluetoothRecording, forKey: Keys.highQualityBluetoothRecording) }
-    }
-
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        self.showAllModels = Self.modelListDefaults(fallback: defaults).bool(forKey: Keys.showAllModels)
-        self.importBackfillEnabled = defaults.bool(forKey: Keys.importBackfillEnabled)
-        self.importBackfillPaused = defaults.bool(forKey: Keys.importBackfillPaused)
-        self.highQualityBluetoothRecording = defaults.bool(forKey: Keys.highQualityBluetoothRecording)
-        // Default OFF on fresh Macs so the user explicitly designates one always-on hub (docs/DECISIONS.md).
-        if defaults.object(forKey: Keys.autoTranscribeOnThisMac) == nil {
-            self.autoTranscribeOnThisMac = false
-        } else {
-            self.autoTranscribeOnThisMac = defaults.bool(forKey: Keys.autoTranscribeOnThisMac)
-        }
-        self.defaultEngineID = defaults.string(forKey: Keys.defaultEngineID) ?? Self.automaticEngineID
-        #if os(iOS)
-        let defaultWhisperVariant = WhisperModelCatalog.recommendedCompactDefault
-        let defaultParakeetVariant = ParakeetModelCatalog.recommendedCompactDefault
-        #else
-        let defaultWhisperVariant = WhisperModelCatalog.recommendedMacDefault
-        let defaultParakeetVariant = ParakeetModelCatalog.recommendedMacDefault
-        #endif
-        self.whisperModelVariant = defaults.string(forKey: Keys.whisperModelVariant) ?? defaultWhisperVariant
-        self.parakeetModelVariant = defaults.string(forKey: Keys.parakeetModelVariant) ?? defaultParakeetVariant
-        self.cohereModelVariant = defaults.string(forKey: Keys.cohereModelVariant) ?? CohereModelCatalog.recommendedMacDefault
-        self.defaultLocaleIdentifier = defaults.string(forKey: Keys.defaultLocaleIdentifier) ?? ""
-        let savedCacheMB = defaults.integer(forKey: Keys.iPhoneAudioCacheLimitMB)
-        self.iPhoneAudioCacheLimitMB = savedCacheMB > 0 ? savedCacheMB : 500
-        if defaults.object(forKey: Keys.denoiseBeforeTranscription) == nil {
-            self.denoiseBeforeTranscription = false
-        } else {
-            self.denoiseBeforeTranscription = defaults.bool(forKey: Keys.denoiseBeforeTranscription)
-        }
-        #if os(iOS)
-        let defaultDenoiseQuality = "v1.2"
-        #else
-        let defaultDenoiseQuality = "v1.3"
-        #endif
-        let savedDenoiseQuality = defaults.string(forKey: Keys.denoiseQuality)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        self.denoiseQuality = (savedDenoiseQuality?.isEmpty == false) ? savedDenoiseQuality! : defaultDenoiseQuality
-        self.diarizeDuringTranscription = defaults.bool(forKey: Keys.diarizeDuringTranscription)
-        self.liveTranscriptionWhileRecording = defaults.bool(forKey: Keys.liveTranscriptionWhileRecording)
-    }
-
-    var effectiveWhisperModelVariant: String {
-        let trimmed = whisperModelVariant.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { return trimmed }
-        #if os(iOS)
-        return WhisperModelCatalog.recommendedCompactDefault
-        #else
-        return WhisperModelCatalog.recommendedMacDefault
-        #endif
-    }
-
-    var effectiveParakeetModelVariant: String {
-        let trimmed = parakeetModelVariant.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { return trimmed }
-        #if os(iOS)
-        return ParakeetModelCatalog.recommendedCompactDefault
-        #else
-        return ParakeetModelCatalog.recommendedMacDefault
-        #endif
-    }
-
-    var effectiveCohereModelVariant: String {
-        let trimmed = cohereModelVariant.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? CohereModelCatalog.recommendedMacDefault : trimmed
-    }
-
-    var effectiveLocale: Locale? {
-        let trimmed = defaultLocaleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : Locale(identifier: trimmed)
-    }
+    var effectiveWhisperModelVariant: String { Self.trimmed(whisperModelVariant) ?? Self.recommendedWhisperVariant }
+    var effectiveParakeetModelVariant: String { Self.trimmed(parakeetModelVariant) ?? Self.recommendedParakeetVariant }
+    var effectiveCohereModelVariant: String { Self.trimmed(cohereModelVariant) ?? CohereModelCatalog.recommendedMacDefault }
+    var effectiveLocale: Locale? { Self.trimmed(defaultLocaleIdentifier).map(Locale.init(identifier:)) }
 
     #if !os(watchOS)
     var effectiveDenoiseQuality: DenoiseQuality {
-        DenoiseQuality.resolve(denoiseQuality)
+        DenoiseQuality.resolve(Self.trimmed(denoiseQuality) ?? Self.recommendedDenoiseQuality)
     }
     #endif
 
     var iPhoneAudioCacheLimitBytes: Int64 {
         Int64(max(50, iPhoneAudioCacheLimitMB)) * 1024 * 1024
+    }
+
+    /// Nil when nothing but white space is left.
+    private static func trimmed(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+/// A property of `AfterwordSettings` kept in `UserDefaults` under `afterword.<key>`; its initial value applies until
+/// the user sets one.
+@MainActor
+@propertyWrapper
+struct StoredSetting<Value> {
+    private let key: String
+    private let fallback: Value
+
+    init(wrappedValue: Value, _ key: String) {
+        self.key = key
+        self.fallback = wrappedValue
+    }
+
+    @available(*, unavailable, message: "Only for properties of AfterwordSettings")
+    var wrappedValue: Value {
+        get { fatalError() }
+        set { fatalError() }
+    }
+
+    static subscript(
+        _enclosingInstance settings: AfterwordSettings,
+        wrapped _: ReferenceWritableKeyPath<AfterwordSettings, Value>,
+        storage storage: ReferenceWritableKeyPath<AfterwordSettings, Self>
+    ) -> Value {
+        get {
+            let setting = settings[keyPath: storage]
+            _ = settings.revision
+            return settings.store(for: setting.key).object(forKey: "afterword." + setting.key) as? Value ?? setting.fallback
+        }
+        set {
+            let key = settings[keyPath: storage].key
+            settings.store(for: key).set(newValue, forKey: "afterword." + key)
+            settings.revision += 1
+        }
     }
 }

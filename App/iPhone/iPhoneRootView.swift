@@ -18,7 +18,7 @@ private let libraryButtonFill = Color(uiColor: UIColor { traits in
 private let recordTint = Color(red: 0.78, green: 0.14, blue: 0.20)
 
 struct iPhoneRootView: View {
-    @ObservedObject var store: AfterwordStore
+    @Bindable var store: AfterwordStore
     @State private var showsTrash = false
     @State private var showsSettings = false
     @State private var showsKeyboardSetup = false
@@ -32,6 +32,10 @@ struct iPhoneRootView: View {
     @State private var confirmsResumeSync = false
     @State private var libraryFilter = PhoneLibraryFilter()
     @State private var showsFilters = false
+    /// The recordings opened on top of the list.
+    @State private var path: [UUID] = []
+    /// Why a dictation the keyboard handed over didn't start, until dismissed.
+    @State private var handoffRefusal: String?
 
     private var recordings: [StoredRecording] {
         let base = showsTrash ? store.filteredTrashedRecordings : store.filteredLiveRecordings
@@ -62,12 +66,12 @@ struct iPhoneRootView: View {
                     pendingDeletion = recording
                 }
                 Button("Restore", systemImage: "arrow.uturn.backward") {
-                    Task { await store.restoreRecording(id: recording.id) }
+                    Task { await store.restoreRecordings(ids: [recording.id]) }
                 }
                 .tint(libraryTint)
             } else {
                 Button("Move to Trash", systemImage: "trash", role: .destructive) {
-                    Task { await store.trashRecording(id: recording.id) }
+                    Task { await store.trashRecordings(ids: [recording.id]) }
                 }
             }
         }
@@ -81,9 +85,14 @@ struct iPhoneRootView: View {
         store.capture.lastInterruptedRecordingID != nil && !store.capture.isRecording
     }
 
+    /// The keyboard opened Afterword for a dictation, which is being recorded now.
+    private var isRecordingHandoff: Bool {
+        store.keyboardHandoffRequested && store.dictationSession?.state == .recording
+    }
+
     var body: some View {
         let sections = self.sections
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 Section {
                     Picker("Recordings", selection: $showsTrash) {
@@ -96,7 +105,7 @@ struct iPhoneRootView: View {
                 }
 
                 if store.bannerMessage != nil || photoImportError != nil
-                    || store.capture.lastError != nil || showsFollowUp
+                    || store.capture.lastError != nil || showsFollowUp || isRecordingHandoff || handoffRefusal != nil
                     || store.transcription?.lastEnhancementFallback != nil
                     || store.syncStatus == .pausedAfterUserPurge {
                     Section {
@@ -184,10 +193,11 @@ struct iPhoneRootView: View {
                 switch result {
                 case .success(let urls):
                     Task {
+                        var imported: UUID?
                         for url in urls {
-                            _ = await store.importAudioFile(from: url)
+                            imported = await store.importAudioFile(from: url) ?? imported
                         }
-                        showsTrash = false
+                        if let imported { showInLibrary(imported) }
                     }
                 case .failure(let error):
                     store.log.error("iPhone media file importer failed: \(error)")
@@ -232,6 +242,17 @@ struct iPhoneRootView: View {
                         }
                 }
             }
+            .onChange(of: store.dictationSession?.state, initial: true) { old, state in
+                guard store.keyboardHandoffRequested else { return }
+                if state == .failed {
+                    handoffRefusal = store.dictationSession?.lastMessage
+                    store.keyboardHandoffRequested = false
+                } else if state == .recording {
+                    handoffRefusal = nil
+                } else if old == .transcribing {
+                    store.keyboardHandoffRequested = false
+                }
+            }
             .onChange(of: store.keyboardSetupRequested, initial: true) { _, requested in
                 guard requested, !showsKeyboardSetup else { return }
                 // Only one sheet shows at a time: Settings steps aside for keyboard setup.
@@ -273,8 +294,8 @@ struct iPhoneRootView: View {
             }
             defer { try? FileManager.default.removeItem(at: video.url.deletingLastPathComponent()) }
 
-            if await store.importAudioFile(from: video.url) != nil {
-                showsTrash = false
+            if let imported = await store.importAudioFile(from: video.url) {
+                showInLibrary(imported)
             }
         } catch {
             store.log.error("Photos video import failed: \(error)")
@@ -282,8 +303,24 @@ struct iPhoneRootView: View {
         }
     }
 
+    /// Opens a recording just imported: it is listed under the date it was made, which can be far down.
+    private func showInLibrary(_ id: UUID) {
+        showsTrash = false
+        path = [id]
+    }
+
     private var notices: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if isRecordingHandoff {
+                Label("Recording your dictation. Go back to the keyboard and tap Stop when you’re done.", systemImage: "mic.fill")
+                    .font(.subheadline)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(recordTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+            }
+            if let refusal = handoffRefusal {
+                PhoneNotice("Dictation didn’t start: \(refusal)", symbol: "mic.slash", tint: .orange) { handoffRefusal = nil }
+            }
             if let message = store.bannerMessage {
                 PhoneNotice(message, symbol: "info.circle", tint: libraryTint) { store.dismissBanner() }
             }
@@ -353,6 +390,14 @@ struct iPhoneRootView: View {
     private var emptyState: some View {
         if !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             ContentUnavailableView.search(text: store.searchQuery)
+        } else if libraryFilter.isActive, !(showsTrash ? store.trashedRecordings : store.liveRecordings).isEmpty {
+            ContentUnavailableView {
+                Label("Nothing matches this filter", systemImage: "line.3.horizontal.decrease.circle")
+            } description: {
+                Text(libraryFilter.summary)
+            } actions: {
+                Button("Clear Filter") { libraryFilter = PhoneLibraryFilter() }
+            }
         } else if showsTrash {
             ContentUnavailableView("Trash is empty", systemImage: "trash")
         } else {
@@ -383,15 +428,6 @@ private struct PhoneRecordingRow: View {
     var paired: [StoredRecording] = []
 
     private var manifest: RecordingManifest { recording.manifest }
-
-    private var excerpt: String {
-        guard let transcript = recording.preferredTranscript(preferredEngineID: preferredEngineID) else { return "" }
-        return transcript.segments.lazy
-            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .prefix(2)
-            .joined(separator: " ")
-    }
 
     private var deviceTint: Color {
         switch manifest.sourceDevice {
@@ -460,7 +496,7 @@ private struct PhoneRecordingRow: View {
                         duration
                     }
                 }
-                let preview = excerpt
+                let preview = recording.preferredTranscript(preferredEngineID: preferredEngineID)?.excerpt(220) ?? ""
                 if status == .transcribing {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
@@ -560,7 +596,7 @@ private struct PhoneRecordingRow: View {
 }
 
 private struct PhoneRecordDock: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     let isBusy: Bool
     let toggleCapture: () -> Void
 
@@ -647,25 +683,28 @@ private struct PhoneRecordDock: View {
                 .foregroundStyle(recordTint)
                 .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
                 .accessibilityHidden(true)
-            Text(AfterwordFormatters.duration(seconds: store.capture.elapsedSeconds))
-                .font(.title2.monospacedDigit().weight(.semibold))
+            RecordingClock(capture: store.capture) { elapsed in
+                Text(elapsed)
+                    .font(.title2.monospacedDigit().weight(.semibold))
+                    .accessibilityLabel("Recording elapsed")
+                    .accessibilityValue(elapsed)
+            }
         }
-        .accessibilityLabel("Recording elapsed")
-        .accessibilityValue(AfterwordFormatters.duration(seconds: store.capture.elapsedSeconds))
     }
 
     private var meter: some View {
         let profile: [Double] = [0.25, 0.5, 0.35, 0.72, 0.52, 1, 0.65, 0.82, 0.44, 0.7, 0.36, 0.5, 0.25]
-        let level = Double(store.capture.normalizedLevel)
-        return HStack(spacing: 3) {
-            ForEach(profile.indices, id: \.self) { index in
-                Capsule()
-                    .fill(recordTint.opacity(0.42 + profile[index] * 0.50))
-                    .frame(width: 3, height: 3 + level * profile[index] * 25)
+        return RecordingLevel(capture: store.capture) { level in
+            HStack(spacing: 3) {
+                ForEach(profile.indices, id: \.self) { index in
+                    Capsule()
+                        .fill(recordTint.opacity(0.42 + profile[index] * 0.50))
+                        .frame(width: 3, height: 3 + Double(level) * profile[index] * 25)
+                }
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: level)
         }
         .frame(minWidth: 75, maxWidth: .infinity, minHeight: 30)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: level)
         .accessibilityHidden(true)
     }
 
@@ -678,7 +717,7 @@ private struct PhoneRecordDock: View {
 }
 
 private struct PhoneRecordingDetail: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     let id: UUID
 
     @Environment(\.dismiss) private var dismiss
@@ -1040,28 +1079,9 @@ private struct PhoneRecordingDetail: View {
                     Text("No speech was detected.")
                         .foregroundStyle(.secondary)
                 } else {
-                    let activeIndex = store.playback.activeSegmentIndex(in: transcript, for: recording.id)
-                    let speakers = transcript.orderedSpeakers
-                    let ordinals = Dictionary(uniqueKeysWithValues: speakers.enumerated().map { ($0.element, $0.offset) })
-                    if !speakers.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(speakers, id: \.self) { speaker in
-                                    speakerPill(speaker, ordinal: ordinals[speaker] ?? 0, transcript: transcript)
-                                }
-                            }
-                        }
-                        .accessibilityLabel("Speakers")
-                    }
-                    // Lazy so long transcripts only build the rows on screen.
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(transcript.segments) { segment in
-                            let rawSpeaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let speaker = rawSpeaker.flatMap { raw in
-                                ordinals[raw].map { speakerPill(raw, ordinal: $0, transcript: transcript) }
-                            }
-                            segmentRow(segment, recording: recording, isActive: activeIndex == segment.index, speaker: speaker)
-                        }
+                    PhoneTranscriptText(store: store, recording: recording, transcript: transcript) { speaker, name in
+                        speakerNameDraft = name
+                        speakerToRename = PhoneSpeakerRenameTarget(engineID: transcript.engine, rawSpeaker: speaker)
                     }
                 }
             } else if activeAttempt == nil {
@@ -1336,9 +1356,119 @@ private struct PhoneRecordingDetail: View {
         }
     }
 
+    private func renameSpeaker(_ target: PhoneSpeakerRenameTarget, to name: String?) {
+        Task {
+            await store.renameSpeaker(recordingID: id, engineID: target.engineID, rawSpeaker: target.rawSpeaker, newName: name)
+        }
+    }
+
+    @ViewBuilder
+    private func recordingActions(_ recording: StoredRecording) -> some View {
+        if !recording.manifest.isTrashed {
+            Button("Rename", systemImage: "pencil") { beginRename(recording) }
+        }
+        if recording.hasLocalAudio, let audioURL = recording.audioURL {
+            let title = AfterwordFormatters.displayTitle(for: recording.manifest)
+            let audioFile = ExportedAudioFile(title: title, sourceURL: audioURL)
+            ShareLink(item: audioFile, subject: Text(title), preview: SharePreview(audioFile.filename)) {
+                Label("Share Audio", systemImage: "square.and.arrow.up")
+            }
+        } else if !recording.manifest.isTrashed && !store.downloadingAudioIDs.contains(recording.id) {
+            Button("Download Audio", systemImage: "arrow.down.circle") {
+                Task { await store.ensureLocalAudioDownloaded(for: recording.id) }
+            }
+        }
+        if recording.manifest.isTrashed {
+            Button("Restore", systemImage: "arrow.uturn.backward") {
+                Task { await store.restoreRecordings(ids: [id]) }
+            }
+            Button("Delete Permanently", systemImage: "trash.slash", role: .destructive) {
+                pendingDeletion = recording
+            }
+        } else {
+            Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                Task { await store.trashRecordings(ids: [id]) }
+            }
+        }
+    }
+
+    private func beginRename(_ recording: StoredRecording) {
+        // Start from the real title (empty for an untitled recording), not the generated "iPhone · date" label.
+        titleDraft = recording.manifest.title ?? ""
+        showsRename = true
+    }
+
+    private func transcribeNowButton(_ recording: StoredRecording) -> some View {
+        Button {
+            let engine = store.resolvedDefaultEngineID
+            Task {
+                await requestTranscription(recordingID: recording.id, engineID: engine)
+            }
+        } label: {
+            Label("Transcribe Now", systemImage: "waveform.badge.mic")
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 32)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(libraryButtonFill)
+        .buttonBorderShape(.capsule)
+        .disabled(store.capture.isRecording)
+    }
+
+    private func copy(_ text: String) {
+        store.copyToClipboard(text)
+        copyFeedbackID = UUID()
+    }
+}
+
+/// The transcript's speakers and segments, with the one being played highlighted. A view of its own, so moving the
+/// highlight doesn't rebuild the recording's whole page.
+private struct PhoneTranscriptText: View {
+    let store: AfterwordStore
+    let recording: StoredRecording
+    let transcript: Transcript
+    let renameSpeaker: (_ speaker: String, _ name: String) -> Void
+
+    /// The segment being played.
+    @State private var activeIndex: Int?
+
+    var body: some View {
+        let speakers = transcript.orderedSpeakers
+        let ordinals = Dictionary(uniqueKeysWithValues: speakers.enumerated().map { ($0.element, $0.offset) })
+        VStack(alignment: .leading, spacing: 12) {
+            if !speakers.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(speakers, id: \.self) { speakerPill($0, ordinal: ordinals[$0] ?? 0) }
+                    }
+                }
+                .accessibilityLabel("Speakers")
+            }
+            // Lazy so long transcripts only build the rows on screen.
+            LazyVStack(alignment: .leading, spacing: 12) {
+                ForEach(transcript.segments) { segment in
+                    let rawSpeaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let speaker = rawSpeaker.flatMap { raw in ordinals[raw].map { speakerPill(raw, ordinal: $0) } }
+                    segmentRow(segment, isActive: activeIndex == segment.index, speaker: speaker)
+                }
+            }
+        }
+        .background {
+            ActiveSegmentTracker(
+                playback: store.playback, transcript: transcript, recordingID: recording.id, activeIndex: $activeIndex
+            )
+        }
+    }
+
+    private func speakerPill(_ speaker: String, ordinal: Int) -> PhoneSpeakerPill {
+        let name = transcript.displaySpeakerName(for: speaker)
+        return PhoneSpeakerPill(name: name, color: AfterwordFormatters.speakerColor(forOrdinal: ordinal)) {
+            renameSpeaker(speaker, name)
+        }
+    }
+
     private func segmentRow(
         _ segment: TranscriptSegment,
-        recording: StoredRecording,
         isActive: Bool,
         speaker: PhoneSpeakerPill?
     ) -> some View {
@@ -1406,78 +1536,6 @@ private struct PhoneRecordingDetail: View {
             .padding(.vertical, 4)
             .background(libraryTint.opacity(isActive ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 6))
     }
-
-    private func speakerPill(_ speaker: String, ordinal: Int, transcript: Transcript) -> PhoneSpeakerPill {
-        let name = transcript.displaySpeakerName(for: speaker)
-        return PhoneSpeakerPill(name: name, color: AfterwordFormatters.speakerColor(forOrdinal: ordinal)) {
-            speakerNameDraft = name
-            speakerToRename = PhoneSpeakerRenameTarget(engineID: transcript.engine, rawSpeaker: speaker)
-        }
-    }
-
-    private func renameSpeaker(_ target: PhoneSpeakerRenameTarget, to name: String?) {
-        Task {
-            await store.renameSpeaker(recordingID: id, engineID: target.engineID, rawSpeaker: target.rawSpeaker, newName: name)
-        }
-    }
-
-    @ViewBuilder
-    private func recordingActions(_ recording: StoredRecording) -> some View {
-        if !recording.manifest.isTrashed {
-            Button("Rename", systemImage: "pencil") { beginRename(recording) }
-        }
-        if recording.hasLocalAudio, let audioURL = recording.audioURL {
-            let title = AfterwordFormatters.displayTitle(for: recording.manifest)
-            let audioFile = ExportedAudioFile(title: title, sourceURL: audioURL)
-            ShareLink(item: audioFile, subject: Text(title), preview: SharePreview(audioFile.filename)) {
-                Label("Share Audio", systemImage: "square.and.arrow.up")
-            }
-        } else if !recording.manifest.isTrashed && !store.downloadingAudioIDs.contains(recording.id) {
-            Button("Download Audio", systemImage: "arrow.down.circle") {
-                Task { await store.ensureLocalAudioDownloaded(for: recording.id) }
-            }
-        }
-        if recording.manifest.isTrashed {
-            Button("Restore", systemImage: "arrow.uturn.backward") {
-                Task { await store.restoreRecording(id: id) }
-            }
-            Button("Delete Permanently", systemImage: "trash.slash", role: .destructive) {
-                pendingDeletion = recording
-            }
-        } else {
-            Button("Move to Trash", systemImage: "trash", role: .destructive) {
-                Task { await store.trashRecording(id: id) }
-            }
-        }
-    }
-
-    private func beginRename(_ recording: StoredRecording) {
-        // Start from the real title (empty for an untitled recording), not the generated "iPhone · date" label.
-        titleDraft = recording.manifest.title ?? ""
-        showsRename = true
-    }
-
-    private func transcribeNowButton(_ recording: StoredRecording) -> some View {
-        Button {
-            let engine = store.resolvedDefaultEngineID
-            Task {
-                await requestTranscription(recordingID: recording.id, engineID: engine)
-            }
-        } label: {
-            Label("Transcribe Now", systemImage: "waveform.badge.mic")
-                .font(.subheadline.weight(.semibold))
-                .frame(minHeight: 32)
-        }
-        .buttonStyle(.borderedProminent)
-        .tint(libraryButtonFill)
-        .buttonBorderShape(.capsule)
-        .disabled(store.capture.isRecording)
-    }
-
-    private func copy(_ text: String) {
-        store.copyToClipboard(text)
-        copyFeedbackID = UUID()
-    }
 }
 
 private struct PhoneSpeakerRenameTarget {
@@ -1515,10 +1573,9 @@ private struct PhoneSpeakerPill: View {
 }
 
 private struct PhoneAudioPlayer: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     let recording: StoredRecording
 
-    @State private var scrubTime: TimeInterval?
     @State private var playbackError: String?
 
     private var playback: AudioPlaybackService { store.playback }
@@ -1571,39 +1628,7 @@ private struct PhoneAudioPlayer: View {
 
     private var controls: some View {
         VStack(spacing: 12) {
-            VStack(spacing: 3) {
-                Slider(
-                    value: Binding(
-                        get: { min(max(0, scrubTime ?? currentTime), duration) },
-                        set: { value in
-                            if scrubTime == nil {
-                                seek(to: value)
-                            } else {
-                                scrubTime = value
-                            }
-                        }
-                    ),
-                    in: 0...max(duration, 0.001),
-                    onEditingChanged: { editing in
-                        if editing {
-                            scrubTime = min(currentTime, duration)
-                        } else if let value = scrubTime {
-                            scrubTime = nil
-                            seek(to: value)
-                        }
-                    }
-                )
-                .accessibilityLabel("Playback position")
-
-                HStack {
-                    Text(AfterwordFormatters.duration(seconds: scrubTime ?? currentTime))
-                    Spacer()
-                    Text(AfterwordFormatters.duration(seconds: duration))
-                }
-                .font(.footnote.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            }
+            PhoneScrubber(playback: playback, isLoaded: isLoaded, duration: duration, seek: seek)
 
             ViewThatFits(in: .horizontal) {
                 HStack {
@@ -1726,6 +1751,54 @@ private struct PhoneAudioPlayer: View {
     }
 }
 
+/// The position moves ten times a second while playing, so what shows it is a view of its own.
+private struct PhoneScrubber: View {
+    let playback: AudioPlaybackService
+    let isLoaded: Bool
+    let duration: TimeInterval
+    let seek: (TimeInterval) -> Void
+
+    @State private var scrubTime: TimeInterval?
+
+    private var currentTime: TimeInterval { isLoaded ? playback.currentTimeSeconds : 0 }
+
+    var body: some View {
+        VStack(spacing: 3) {
+            Slider(
+                value: Binding(
+                    get: { min(max(0, scrubTime ?? currentTime), duration) },
+                    set: { value in
+                        if scrubTime == nil {
+                            seek(value)
+                        } else {
+                            scrubTime = value
+                        }
+                    }
+                ),
+                in: 0...max(duration, 0.001),
+                onEditingChanged: { editing in
+                    if editing {
+                        scrubTime = min(currentTime, duration)
+                    } else if let value = scrubTime {
+                        scrubTime = nil
+                        seek(value)
+                    }
+                }
+            )
+            .accessibilityLabel("Playback position")
+
+            HStack {
+                Text(AfterwordFormatters.duration(seconds: scrubTime ?? currentTime))
+                Spacer()
+                Text(AfterwordFormatters.duration(seconds: duration))
+            }
+            .font(.footnote.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
 private struct ImportedVideoTransfer: Transferable {
     let url: URL
 
@@ -1819,13 +1892,15 @@ private struct ExportedAudioFile: Transferable {
 }
 
 private struct PhoneSettingsView: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var showsLogs = false
     @State private var recentLogs: [String] = []
     @State private var isClearingCache = false
     @State private var confirmsResumeSync = false
+    /// The keyboard's engine, or "Setup". Read from the App Group each time this page shows, also coming back to it.
+    @State private var keyboardStatus = ""
 
     private static let localeOptions: [(id: String, label: String)] = [
         ("", "Automatic"),
@@ -1858,8 +1933,9 @@ private struct PhoneSettingsView: View {
                         iPhoneKeyboardSettingsView(store: store)
                     } label: {
                         LabeledContent {
-                            Text(keyboardStatusSummary)
+                            Text(keyboardStatus)
                                 .foregroundStyle(.secondary)
+                                .onAppear { keyboardStatus = keyboardStatusSummary }
                         } label: {
                             Label("Keyboard & Dictation", systemImage: "keyboard")
                         }
@@ -1947,7 +2023,7 @@ private struct PhoneSettingsView: View {
                     LabeledContent("Cached Audio", value: AfterwordFormatters.byteSize(store.cachedAudioBytes))
                     Picker("Cache Limit", selection: Binding(
                         get: { store.settings.iPhoneAudioCacheLimitMB },
-                        set: { store.settings.iPhoneAudioCacheLimitMB = $0 }
+                        set: { limit in Task { await store.setAudioCacheLimit(megabytes: limit) } }
                     )) {
                         Text("250 MB").tag(250)
                         Text("500 MB").tag(500)
@@ -2014,8 +2090,8 @@ private struct PhoneSettingsView: View {
 }
 
 private struct PhoneAudioEnhancementSettings: View {
-    @ObservedObject var store: AfterwordStore
-    @ObservedObject var settings: AfterwordSettings
+    let store: AfterwordStore
+    @Bindable var settings: AfterwordSettings
 
     var body: some View {
         let quality = settings.effectiveDenoiseQuality
@@ -2170,8 +2246,8 @@ private func phoneInUseModel(_ store: AfterwordStore) -> ASRModelRef {
 /// One list of every recording model on this iPhone (Parakeet, Whisper, Apple Speech) with the
 /// Speed vs accuracy chart: recommended models first, the rest behind "Show all".
 private struct PhoneModelsView: View {
-    @ObservedObject var store: AfterwordStore
-    @ObservedObject var settings: AfterwordSettings
+    let store: AfterwordStore
+    @Bindable var settings: AfterwordSettings
 
     private var transcription: TranscriptionCoordinator? { store.transcription }
     private var isAnyDownloadActive: Bool { transcription?.isDownloadingAnyModel == true }
@@ -2422,7 +2498,7 @@ private struct PhoneModelRow: View {
 }
 
 private struct PhoneSyncButton: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     var compact = false
     @State private var isSyncRequested = false
 
@@ -2613,7 +2689,7 @@ private extension View {
         ) { item in
             Button("Cancel", role: .cancel) {}
             Button("Delete Permanently", role: .destructive) {
-                Task { await store.deletePermanently(id: item.id) }
+                Task { await store.deletePermanently(ids: [item.id]) }
             }
         } message: { item in
             Text("“\(AfterwordFormatters.displayTitle(for: item.manifest))” and its transcripts will be deleted from all devices.")

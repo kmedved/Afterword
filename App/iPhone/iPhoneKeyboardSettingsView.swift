@@ -97,7 +97,7 @@ final class KeyboardSettingsModel: ObservableObject {
 /// Settings › Keyboard: setup checklist, dictation capture and warm session, engine, default
 /// style, personal dictionary and replacements, typing switches, and the Keyboard Sandbox.
 struct iPhoneKeyboardSettingsView: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     @StateObject private var model: KeyboardSettingsModel
     @State private var newTerm = ""
     @State private var newFrom = ""
@@ -927,7 +927,7 @@ struct iPhoneKeyboardSettingsView: View {
 /// for comparison. Dictation goes through the same App Group bridge and warm session the
 /// keyboard extension uses.
 private struct KeyboardSandboxView: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     @StateObject private var sandbox = KeyboardSandboxModel()
     @State private var nativeText = ""
 
@@ -959,6 +959,9 @@ private struct KeyboardSandboxView: View {
         .navigationTitle("Keyboard Sandbox")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { sandbox.attach(session: store.dictationSession) }
+        .onChange(of: store.dictationSession?.state) { _, state in
+            if let state { sandbox.sessionChanged(state) }
+        }
         .onDisappear { sandbox.detach() }
     }
 }
@@ -1003,10 +1006,6 @@ private final class KeyboardSandboxModel: ObservableObject {
     func attach(session: PhoneDictationSessionService?) {
         self.session = session
         host.syncSettings()
-        session?.$state
-            .receive(on: RunLoop.main)
-            .sink { [weak self] state in self?.sessionChanged(state) }
-            .store(in: &cancellables)
     }
 
     func detach() {
@@ -1086,7 +1085,7 @@ private final class KeyboardSandboxModel: ObservableObject {
         KeyboardBridgeSignal.command.post()
     }
 
-    private func sessionChanged(_ state: KeyboardDictationState) {
+    func sessionChanged(_ state: KeyboardDictationState) {
         guard let job = jobID else { return }
         switch state {
         case .starting: dictation.stagePhase = .starting

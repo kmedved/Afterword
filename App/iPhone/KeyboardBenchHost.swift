@@ -22,7 +22,7 @@ enum KeyboardBenchHost {
 }
 
 struct KeyboardBenchHostView: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     @State private var status = "Preparing the keyboard bench"
     @State private var showsField = false
 
