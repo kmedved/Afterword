@@ -9,12 +9,14 @@ import ServiceManagement
 /// A per-user LaunchAgent (`~/Library/LaunchAgents/com.kmedved.afterword.mac.agent.plist`) runs a
 /// small supervisor script, never the app's binary itself: CloudKit traps in a copy of the app that
 /// launchd starts directly (measured on the hub: every such launch crashed within 4 s), so the
-/// script opens the app through LaunchServices (`open -W -a`) and waits until it exits.
+/// script opens the app through LaunchServices (`open -g -W -a`) and waits until it exits.
 /// - A normal Quit leaves a marker (`cleanQuitMarkerURL`, written in `applicationWillTerminate`):
 ///   the script exits 0, and launchd leaves it closed (`KeepAlive` › `SuccessfulExit = false`).
 /// - A crash or a kill leaves none: the script exits 1, and launchd runs it again (10 s throttle),
 ///   which opens the app again.
-/// - `RunAtLoad` is Launch at Login. The agent itself is always installed, so every Mac restarts.
+/// - `RunAtLoad` is Launch at Login. The agent itself is always installed, so every Mac restarts; with Launch at Login
+///   off it starts only once the app has been opened (`KeepAlive` › `AfterInitialDemand`).
+/// - Only the copy in the Applications folder is watched. A build opened from anywhere else leaves the agent alone.
 /// - A copy opened any other way (Finder, `open`) starts the supervisor if it isn't running;
 ///   `open -W` then waits on that same copy, so two copies never run.
 /// The old `SMAppService.mainApp` login item is moved over to the agent, so the app never starts
@@ -27,10 +29,11 @@ final class LoginItemService: ObservableObject {
     static let throttleSeconds = 10
 
     @Published private(set) var isEnabled: Bool = false
-    @Published private(set) var statusDescription: String = "Off"
     @Published private(set) var lastError: String?
-    /// Kept for Settings; the LaunchAgent needs no approval.
-    @Published private(set) var requiresApproval: Bool = false
+
+    var statusDescription: String {
+        isEnabled ? "Enabled · restarts by itself after a crash" : "Off · still restarts by itself after a crash"
+    }
 
     private let defaults: UserDefaults
 
@@ -56,6 +59,12 @@ final class LoginItemService: ObservableObject {
 
     private static var domain: String { "gui/\(getuid())" }
 
+    /// Whether this copy is the one in `/Applications` or `~/Applications`, which the agent is for.
+    private static var isInstalledCopy: Bool {
+        let folder = Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent().path + "/"
+        return folder.hasPrefix("/Applications/") || folder.hasPrefix(NSHomeDirectory() + "/Applications/")
+    }
+
     private var launchAtLogin: Bool {
         get { defaults.bool(forKey: Self.launchAtLoginKey) }
         set { defaults.set(newValue, forKey: Self.launchAtLoginKey) }
@@ -63,25 +72,23 @@ final class LoginItemService: ObservableObject {
 
     func refreshStatus() {
         isEnabled = launchAtLogin
-        statusDescription = launchAtLogin
-            ? "Enabled · restarts by itself after a crash"
-            : "Off · still restarts by itself after a crash"
     }
 
     func setEnabled(_ enabled: Bool) {
-        lastError = nil
-        launchAtLogin = enabled
-        do {
-            try installAgent()
-        } catch {
-            lastError = error.localizedDescription
+        guard Self.isInstalledCopy else {
+            lastError = "Only the copy of Afterword in the Applications folder can open at login."
+            return
         }
+        launchAtLogin = enabled
+        installAgent()
         refreshStatus()
     }
 
     /// At every launch of the app, before anything else: moves an old login item over, installs or
-    /// refreshes the agent, and makes sure the supervisor watches this copy.
-    func adoptLaunch() {
+    /// refreshes the agent, and makes sure the supervisor watches this copy. Returns false, having done nothing, for a
+    /// copy the agent isn't for.
+    func adoptLaunch() -> Bool {
+        guard Self.isInstalledCopy else { return false }
         // After a crash AppKit asks, before the app even finishes launching, whether to reopen its
         // windows; on an unattended Mac a restarted copy waited on that alert for good (the hub,
         // CBT-90). Afterword doesn't restore window state, so it never asks.
@@ -95,16 +102,13 @@ final class LoginItemService: ObservableObject {
         if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
             try? SMAppService.mainApp.unregister()
         }
-        do {
-            try installAgent()
-        } catch {
-            lastError = error.localizedDescription
-        }
+        installAgent()
         refreshStatus()
         // Opened some other way: the supervisor starts and attaches to this copy (`open -W`).
         if !Self.supervisorIsRunning {
-            Self.launchctl(["kickstart", "\(Self.domain)/\(Self.label)"])
+            Self.launchctl("kickstart", "\(Self.domain)/\(Self.label)")
         }
+        return true
     }
 
     /// A normal Quit (`applicationWillTerminate`): the supervisor leaves the app closed.
@@ -114,13 +118,23 @@ final class LoginItemService: ObservableObject {
     }
 
     static var supervisorIsRunning: Bool {
-        guard let output = launchctlOutput(["print", "\(domain)/\(label)"]) else { return false }
-        return output.split(separator: "\n").contains { $0.trimmingCharacters(in: .whitespaces) == "state = running" }
+        launchctl("print", "\(domain)/\(label)").output
+            .split(separator: "\n").contains { $0.trimmingCharacters(in: .whitespaces) == "state = running" }
     }
 
-    /// Writes the supervisor script and the agent's plist when they changed, and loads the agent
-    /// unless it already is (a changed `RunAtLoad` takes effect at the next login).
-    private func installAgent() throws {
+    private func installAgent() {
+        do {
+            try writeAndLoadAgent()
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// Writes the supervisor script and the agent's plist when they changed, and loads the agent unless it already is.
+    /// An agent whose supervisor is running keeps its old definition until the next login; its script, a new file under
+    /// the same name, is read the next time launchd runs it.
+    private func writeAndLoadAgent() throws {
         let appPath = Bundle.main.bundleURL.resolvingSymlinksInPath().path
         let fm = FileManager.default
         try fm.createDirectory(at: Self.supportURL, withIntermediateDirectories: true)
@@ -129,10 +143,10 @@ final class LoginItemService: ObservableObject {
         let script = """
         #!/bin/sh
         # Afterword's supervisor (CBT-90): opens the app and waits; launchd runs this again unless the
-        # app quit normally.
+        # app quit normally. -g: a restart must not take the keyboard from the app the owner is typing in.
         app="$1"; marker="$2"
         rm -f "$marker"
-        /usr/bin/open -W -a "$app" --args -ApplePersistenceIgnoreState YES
+        /usr/bin/open -g -W -a "$app" --args -ApplePersistenceIgnoreState YES
         [ -f "$marker" ] && exit 0
         exit 1
 
@@ -146,7 +160,7 @@ final class LoginItemService: ObservableObject {
             "Label": Self.label,
             "ProgramArguments": ["/bin/sh", Self.scriptURL.path, appPath, Self.cleanQuitMarkerURL.path],
             "RunAtLoad": launchAtLogin,
-            "KeepAlive": ["SuccessfulExit": false],
+            "KeepAlive": ["SuccessfulExit": false, "AfterInitialDemand": true],
             "LimitLoadToSessionType": "Aqua",
             "ProcessType": "Interactive",
             "ThrottleInterval": Self.throttleSeconds,
@@ -154,23 +168,22 @@ final class LoginItemService: ObservableObject {
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         let url = Self.plistURL
         let existing = try? Data(contentsOf: url)
-        let oldApp = existing.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
-            .flatMap { ($0["ProgramArguments"] as? [String]).flatMap { $0.count > 2 ? $0[2] : nil } }
         if existing != data {
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
         }
-        let loaded = Self.launchctl(["print", "\(Self.domain)/\(Self.label)"]) == 0
-        if loaded, existing != data, oldApp != appPath, !Self.supervisorIsRunning {
-            // An older agent (another app path, or the earlier one that ran the binary): reload it.
-            Self.launchctl(["bootout", "\(Self.domain)/\(Self.label)"])
-            Self.launchctl(["bootstrap", Self.domain, url.path])
-        } else if !loaded {
-            Self.launchctl(["bootstrap", Self.domain, url.path])
+        var isLoaded = Self.launchctl("print", "\(Self.domain)/\(Self.label)").status == 0
+        if isLoaded, existing != data, !Self.supervisorIsRunning {
+            // Loaded from an older plist: an earlier version of Afterword, or another copy of it.
+            Self.launchctl("bootout", "\(Self.domain)/\(Self.label)")
+            isLoaded = false
         }
+        if !isLoaded { Self.launchctl("bootstrap", Self.domain, url.path) }
     }
 
-    private static func launchctlOutput(_ arguments: [String]) -> String? {
+    /// `status` is -1 when launchctl itself couldn't run.
+    @discardableResult
+    private static func launchctl(_ arguments: String...) -> (status: Int32, output: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         process.arguments = arguments
@@ -179,27 +192,11 @@ final class LoginItemService: ObservableObject {
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let output = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            return process.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil
+            return (process.terminationStatus, String(decoding: output, as: UTF8.self))
         } catch {
-            return nil
-        }
-    }
-
-    @discardableResult
-    private static func launchctl(_ arguments: [String]) -> Int32 {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus
-        } catch {
-            return -1
+            return (-1, "")
         }
     }
 }

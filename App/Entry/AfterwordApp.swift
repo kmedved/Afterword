@@ -163,8 +163,7 @@ final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
         // again unless it quits normally. Never for a run with `--` options (the nightly, verifiers).
         let plainLaunch = !ProcessInfo.processInfo.arguments.dropFirst().contains { $0.hasPrefix("--") }
         if plainLaunch, !DemoSeedService.shouldSeedOnLaunch {
-            LoginItemService().adoptLaunch()
-            isSupervised = true
+            isSupervised = LoginItemService().adoptLaunch()
         }
         #endif
         AfterwordStore.shared.startServices()
