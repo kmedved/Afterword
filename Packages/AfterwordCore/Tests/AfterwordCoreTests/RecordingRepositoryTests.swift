@@ -299,6 +299,10 @@ struct RecordingRepositoryTests {
 
     @Test("One holder at a time owns a library; a lock that can't be opened is not mistaken for another copy")
     func exclusiveFileLock() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AfterwordLockTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
         let url = ExclusiveFileLock.libraryLockURL(libraryRoot: root)
 
         var owner: ExclusiveFileLock?
