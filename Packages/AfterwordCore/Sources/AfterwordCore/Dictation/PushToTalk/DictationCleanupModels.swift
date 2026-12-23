@@ -439,7 +439,12 @@ public enum DictationCleanupGuard {
 
     private static let correctionCues: [String] = [
         "actually", "sorry", "wait no", "no wait", "i mean",
-        "scratch that", "make that", "make it", "or rather",
+        "scratch that", "make that", "or rather",
+    ]
+    /// What "make it" corrects to: "at 3, make it 4", never "I'll make it to dinner".
+    private static let correctedTimes: Set<String> = [
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "today", "tomorrow", "tonight", "noon", "midnight", "half", "quarter",
     ]
 
     private static let profanityWords: Set<String> = [
@@ -513,9 +518,31 @@ public enum DictationCleanupGuard {
         }
 
         let origLower = original.lowercased()
-        let hasSelfCorrection = correctionCues.contains { origLower.contains($0) }
+        let hasSelfCorrection = correctionCues.contains { origLower.contains($0) } || makesItANumberOrTime(origWords)
+        let origContent = uniqueContentTokens(origWords)
+        let candExpanded = withDigits(candWords)
 
-        if !hasSelfCorrection {
+        // A short dictation's cleanup has to say what was said: "Paris is the capital city." doesn't clean up
+        // "What is the capital of France?". A word also counts when it sounds like what was said (a homophone, or
+        // a misheard name spelled right).
+        if (2..<6).contains(origContent.count) {
+            let said = withDigits(origWords)
+            let reply = uniqueContentTokens(candWords).filter { !fillerWords.contains(String($0.prefix { $0 != "'" })) }
+            let spoken = reply.filter { word in
+                tokenMatches(word, in: said) || (1...3).contains { length in
+                    origWords.count >= length && (0...(origWords.count - length)).contains {
+                        SoundAlikeSpelling.spokenSpanMatches(Array(origWords[$0..<($0 + length)]), term: word)
+                    }
+                }
+            }
+            if spoken.count * 2 < reply.count { return .reject("not_said") }
+        }
+
+        if hasSelfCorrection {
+            // A correction drops what it replaces, not most of the dictation.
+            let kept = origContent.filter { tokenMatches($0, in: candExpanded) }.count
+            if origContent.count >= 6, Double(kept) < Double(origContent.count) * 0.45 { return .reject("clause_dropped") }
+        } else {
             // Preserve explicit numeric values when the speaker did not self-correct.
             let origDigits = Set(origWords.filter { $0.contains(where: \.isNumber) })
             let candNumeric = Set(candWords.map { numberWords[$0] ?? $0 })
@@ -529,9 +556,7 @@ public enum DictationCleanupGuard {
             }
 
             // Guard against clause dropping / accidental summarization on non-trivial utterances.
-            let origContent = uniqueContentTokens(origWords)
             if origContent.count >= 6 {
-                let candExpanded = withDigits(candWords)
                 var kept = 0
                 var unmatchedOrig = Set<String>()
                 for word in origContent {
@@ -566,6 +591,14 @@ public enum DictationCleanupGuard {
         }
 
         return .ok
+    }
+
+    /// "make it 4", "make it Friday".
+    private static func makesItANumberOrTime(_ words: [String]) -> Bool {
+        zip(zip(words, words.dropFirst()), words.dropFirst(2)).contains { pair, next in
+            pair == ("make", "it")
+                && (next.first!.isNumber || numberWords[next] != nil || correctedTimes.contains(next))
+        }
     }
 
     /// A dictation can itself start like a refusal or a preamble ("I can't make it tonight", "Here's the plan").
@@ -730,6 +763,7 @@ public enum DictationCleanupGuard {
     private static func normalizedTokens(_ text: String) -> [String] {
         text.lowercased()
             .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: #"(?<=\d),(?=\d{3}(?!\d))"#, with: "", options: .regularExpression) // "$1,500" is 1500
             .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
             .map(String.init)
     }

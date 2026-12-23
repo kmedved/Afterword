@@ -430,6 +430,21 @@ struct Phase4CleanupTests {
         ).accepted)
     }
 
+    @Test("The guard keeps a floor under self-corrections, checks short replies and reads $1,500 as 1500", arguments: [
+        ("I'll make it to dinner but the car broke down so tell Sam and Priya to start without me", "I'll make it to dinner.", false),
+        ("Dinner is at 7, make it 8, at the Thai place", "Dinner is at 8 at the Thai place.", true),
+        ("The plan is to ship on Friday, sorry, Monday, after Sam tests the build on his phone", "Ship on Monday.", false),
+        ("What is the capital of France?", "Paris is the capital city.", false),
+        ("What is the the capital of France?", "What is the capital of France?", true),
+        ("there coming too", "They're coming too.", true),
+        ("their hear", "They're here.", true),
+        ("It costs $1500 a month for all of us, um, plus tax", "It costs $1,500 a month for all of us plus tax.", true),
+        ("It costs $1500 a month for all of us, um, plus tax", "It costs $1,600 a month for all of us plus tax.", false),
+    ])
+    func guardFloors(original: String, candidate: String, accepted: Bool) {
+        #expect(DictationCleanupGuard.accepts(original: original, candidate: candidate, style: .clean).accepted == accepted)
+    }
+
     /// Every opening the guard rejects, in a dictation that starts that way itself: the raw words, a good
     /// cleanup, and a refusal or a preamble in its place.
     private static let openingCases: [(dictated: String, cleaned: String, bad: String)] = [
