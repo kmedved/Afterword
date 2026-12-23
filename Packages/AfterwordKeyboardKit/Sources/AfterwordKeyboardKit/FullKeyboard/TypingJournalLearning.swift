@@ -1,8 +1,4 @@
 import Foundation
-import AfterwordCore
-
-
-
 
 /// What the keys learn from your corrections: typos you fix the same way, and
 /// autocorrections you keep turning down.
@@ -44,7 +40,6 @@ struct TypingLearning: Equatable, Sendable {
               !from.contains("'"), !from.contains("’"), to.contains("'") || to.contains("’") else { return 0 }
         return apostropheLeans[key] ?? 0
     }
-
 
     static func derive(from corrections: [TypingJournalCorrection]) -> TypingLearning {
         // A fix, an undo or a keep between "its" and "it's" counts toward the one you ended with.

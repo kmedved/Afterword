@@ -1,4 +1,3 @@
-import AfterwordCore
 import UIKit
 
 /// The 中 key at the strip's end away from the Dictate key (Settings › Keyboard › Translation).

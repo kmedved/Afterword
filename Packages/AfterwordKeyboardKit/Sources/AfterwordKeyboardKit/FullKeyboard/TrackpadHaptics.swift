@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// A discrete haptic event emitted by the space bar's trackpad.
 struct TrackpadHapticEvent: Equatable, Sendable {
@@ -274,7 +273,6 @@ struct TrackpadBoundaryDetector: Equatable, Sendable {
 /// Hardware or test sink driving trackpad impact and selection generators.
 @MainActor
 protocol TrackpadHapticDriver: AnyObject {
-    var hasAllocatedImpactGenerator: Bool { get }
     func impact(intensity: CGFloat)
     func prepareImpact()
     func selectionChanged()
@@ -291,10 +289,6 @@ final class UIKitTrackpadHapticDriver: TrackpadHapticDriver {
 
     init(selectionGenerator: UISelectionFeedbackGenerator) {
         self.selectionGenerator = selectionGenerator
-    }
-
-    var hasAllocatedImpactGenerator: Bool {
-        impactGenerator != nil
     }
 
     func impact(intensity: CGFloat) {

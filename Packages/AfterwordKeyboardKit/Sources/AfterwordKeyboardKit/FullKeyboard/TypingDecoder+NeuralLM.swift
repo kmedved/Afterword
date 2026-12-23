@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// Settings › Labs › Smart context autocorrect in the decoder: the neural typing model's odds
 /// for the word being typed, read from a snapshot worked out at the word's boundary

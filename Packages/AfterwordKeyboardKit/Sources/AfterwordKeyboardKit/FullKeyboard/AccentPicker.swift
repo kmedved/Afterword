@@ -1,10 +1,8 @@
 import UIKit
-import AfterwordCore
 
-/// The options a held key offers after 400 ms: the language's letters on its layout
-/// (`KeyboardLanguage.letterHolds(on:)`),
-/// else the 123 and #+= pages' list, the system English keyboard's observed long-press options
-/// (iOS 27.2 simulator) unless the language's differ (`KeyboardLanguage.symbolHolds`).
+/// The options a held key offers after 400 ms: a letter's (`KeyboardLanguage.letterHolds`), else
+/// the 123 and #+= pages' list, the system English keyboard's observed long-press options (iOS
+/// 27.2 simulator).
 /// With `periodPunctuation` (Settings › Labs › Punctuation on the period key) a held period
 /// also offers `?` and `!`, as SwiftKey's does.
 enum AccentCatalog {
@@ -24,8 +22,7 @@ enum AccentCatalog {
     ]
 
     /// The options for a held key, base first; nil when it holds nothing. `periodPunctuation`
-    /// adds the lab's `?` and `!` after the period's own options, where the key doesn't
-    /// already hold them (Spanish's `!` and `?` keys hold ¡ and ¿).
+    /// adds the lab's `?` and `!` after the period's own options.
     static func options(
         for base: String,
         uppercase: Bool,
@@ -42,12 +39,6 @@ enum AccentCatalog {
         return uppercase ? list.map(upper) : list
     }
 
-    /// Settings › Labs › Quick accents: the accent a held letter picks first, the
-    /// language's most-used one where it has a table for it (`quickAccentPrimaries`, Spanish
-    /// "o" → "ó"), else the first variant after the key's own in its list (German "a" → "à").
-    /// Capitals use the callout's own mapping, and a preferred accent the key doesn't hold falls
-    /// back the same way. Nil when the key holds nothing else.
-
     // ẞ, Unicode's capital ß; İ for the dotless ı, as the system keyboard shows it in capitals.
     private static func upper(_ option: String) -> String {
         switch option {
@@ -58,8 +49,7 @@ enum AccentCatalog {
     }
 
     /// Where the system keyboard puts each option in its callout, left to right as screenshots
-    /// of every key held show them (iOS 27.2 simulator; `|` starts a second row below), for the
-    /// languages checked on screen. The callout opens with the key's own under the finger, where
+    /// of every key held show them (iOS 27.2 simulator; `|` starts a second row below). The callout opens with the key's own under the finger, where
     /// Apple's is. Used only while it lists the same options as `options(for:)`.
     private static let englishOrder: [String: String] = [
         "e": "ë é e è ê ě ẽ ē ė ę",
@@ -94,7 +84,8 @@ enum AccentCatalog {
         "=": "≈ ≠ =",
     ]
 
-    /// The Spanish keyboard's (letters missing hold nothing there), and English's symbols.
+    /// The options in the system keyboard's arrangement; nil opens the list from the key toward
+    /// the keyboard's middle.
     static func arrangement(
         for base: String,
         uppercase: Bool,
@@ -114,7 +105,6 @@ enum AccentCatalog {
         return AccentArrangement(rows: shown, baseRow: baseRow, baseColumn: baseColumn)
     }
 }
-
 
 /// A callout's options in rows (top first), and which one is the key's own.
 struct AccentArrangement: Equatable, Sendable {
@@ -155,7 +145,7 @@ struct AccentMenu: Equatable, Sendable {
 
     var selectedOption: String { options[selectedIndex] }
 
-    /// A list with the key's own option first (a language's): it opens toward the middle of the
+    /// A list with the key's own option first: it opens toward the middle of the
     /// keyboard, the key's own nearest the key.
     static func build(
         for keyFrame: CGRect,
@@ -177,20 +167,17 @@ struct AccentMenu: Equatable, Sendable {
         )
     }
 
-    /// `cellWidth` and `cellHeight` replace the held key's width and 47 pt (an iPad's, docked).
     static func build(
         for keyFrame: CGRect,
         arrangement: AccentArrangement,
         in layoutWidth: CGFloat,
-        horizontalInset: CGFloat = 0,
-        cellWidth: CGFloat? = nil,
-        cellHeight: CGFloat = AccentMenu.cellHeight
+        horizontalInset: CGFloat = 0
     ) -> AccentMenu {
         let minX = horizontalInset + min(sideInset, max(1, keyFrame.minX - horizontalInset))
         let maxX = max(minX + 60, layoutWidth - horizontalInset - min(sideInset, max(1, layoutWidth - horizontalInset - keyFrame.maxX)))
         let columns = CGFloat(max(1, arrangement.rows.map(\.count).max() ?? 1))
         let rowCount = CGFloat(max(1, arrangement.rows.count))
-        let fullCell = cellWidth ?? keyFrame.width + cellGrowth
+        let fullCell = keyFrame.width + cellGrowth
         let cellW = min(fullCell, (maxX - minX - 2 * padding) / columns)
         let bubbleW = columns * cellW + 2 * padding
         let bubbleH = rowCount * cellHeight + 2 * verticalPadding

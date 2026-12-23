@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// The full keyboard's colours, light and dark, calibrated against Apple's iOS 26
 /// Liquid Glass system keyboard. Dark follows the keyboard's trait collection, which iOS

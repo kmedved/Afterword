@@ -74,7 +74,4 @@ struct FullKeyboardSettings {
         get { bool("experiments.pullDownToUndoAutocorrect", false) }
         nonmutating set { defaults?.set(newValue, forKey: "experiments.pullDownToUndoAutocorrect") }
     }
-
-    /// The bundled typing model: the word list, the decoder and swipes all read it.
-    var typingModel: TypingDecoderModel? { TypingDecoderModel.bundled(KeyboardLanguage.english.rawValue) }
 }

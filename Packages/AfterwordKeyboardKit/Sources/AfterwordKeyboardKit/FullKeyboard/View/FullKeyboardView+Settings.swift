@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// The keyboard's settings (Settings › Keyboard and its Labs), applied on every sync.
 @MainActor
@@ -57,8 +56,7 @@ extension FullKeyboardView {
     }
 
     func syncSwipeTyping() {
-        let settings = FullKeyboardSettings()
-        let model = settings.swipeTyping && !UIAccessibility.isVoiceOverRunning ? settings.typingModel : nil
+        let model = FullKeyboardSettings().swipeTyping && !UIAccessibility.isVoiceOverRunning ? TypingDecoderModel.bundled : nil
         if plane.swipe?.model !== model {
             plane.swipe = model.map { SwipeTyping(engine: engine, model: $0) }
         } else {
@@ -82,7 +80,7 @@ extension FullKeyboardView {
 
     func syncSpatialAutocorrect() {
         engine.performBatchUpdates {
-            let model = FullKeyboardSettings().typingModel
+            let model = TypingDecoderModel.bundled
             if engine.letterOdds !== model {
                 engine.letterOdds = model
                 engine.refreshSuggestions()
@@ -92,15 +90,13 @@ extension FullKeyboardView {
                 engine.refreshSuggestions()
             }
             let key = TapOffsetsKey(
-                hasModel: model != nil,
                 journalID: engine.journal.map(ObjectIdentifier.init),
                 keysRevision: engine.journal?.keysRevision ?? 0,
                 layoutRevision: engine.layoutRevision
             )
             guard key != lastTapOffsetsKey else { return }
             lastTapOffsetsKey = key
-            let keys = model == nil ? [:] : (engine.journal?.currentKeys ?? [:])
-            engine.tapOffsets = TypingDecoder.offsets(from: keys, layout: engine.layout)
+            engine.tapOffsets = TypingDecoder.offsets(from: engine.journal?.currentKeys ?? [:], layout: engine.layout)
         }
     }
 }

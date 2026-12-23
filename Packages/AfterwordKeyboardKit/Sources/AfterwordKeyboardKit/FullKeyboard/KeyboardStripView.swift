@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// The 3-slot top bar above the keys, drawn as Apple's iOS 26 predictive bar is (measured in
 /// the iOS 27.2 simulator): SF 17 pt regular in muted ink, slots a third of the keyboard wide,
@@ -825,7 +824,6 @@ final class KeyboardStripView: UIView {
                 pillView.layer.cornerRadius = chip.height / 2
             }
         }
-
     }
 }
 /// A two-line message with a chip that replaces the strip for a few seconds, in the Full Access
@@ -957,7 +955,7 @@ final class FullAccessHintView: UIView {
 }
 
 /// The strip's geometry: Apple's prediction bar on an iPhone (`appleBar`), the 38 pt strip before
-/// it was measured, and the Duo's and iPad's bars.
+/// it was measured, and the Duo's bars.
 extension KeyboardMetrics {
     /// The suggestion strip is Apple's predictive bar from the top of its suggestion pill down.
     /// Apple's bar is 44 pt from its panel's edge, the pill around a suggested word starts 6 pt
@@ -1040,7 +1038,9 @@ extension KeyboardMetrics {
     /// 6 pt turned. Upright the keyboard grows 6 pt upward (rows stay put) and its top edge is
     /// Apple's; turned it was already Apple's height (42 + 8 pt), and only the strip changes.
     func withAppleBar(turned: Bool) -> KeyboardMetrics {
-        var m = rebuilt(stripHeight: Self.appleBarHeight, stripBottom: turned ? Self.appleBarTurnedGap : Self.stripGap)
+        var m = self
+        m.stripHeight = Self.appleBarHeight
+        m.stripBottom = turned ? Self.appleBarTurnedGap : Self.stripGap
         m.appleBar = true
         return m
     }

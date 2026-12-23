@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// Words the keyboard never suggests or corrects to (`never-suggest.tsv`, beside this file:
 /// LDNOOBW, as curated upstream in MIT-licensed anomalyco/hex): slurs always, swear words
@@ -70,18 +69,11 @@ struct OffensiveWords: Equatable, Sendable {
         entries.compactMap { word, kind in kind == .slur || !allowSwearing ? word : nil }
     }
 
-    /// The list for a keyboard layout's language (en, es, de, nb, fr, it, pt; the shared `*` lines
-    /// for the others), read once per process from the bundle (the keyboard's, or the app's
-    /// for its keyboard preview).
-    @MainActor static func bundled(_ language: String) -> OffensiveWords {
-        if let cached = loaded[language] { return cached }
-        let words = OffensiveWords(tsv: bundledTSV, language: language)
-        loaded[language] = words
-        return words
-    }
-
-    @MainActor private static var loaded: [String: OffensiveWords] = [:]
-
-    @MainActor private static let bundledTSV: String = KeyboardKitResources.url(forResource: "never-suggest", withExtension: "tsv")
-        .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+    /// English's list and the `*` lines, read once per process from the bundle (the keyboard's,
+    /// or the app's for its keyboard preview).
+    static let bundled = OffensiveWords(
+        tsv: KeyboardKitResources.url(forResource: "never-suggest", withExtension: "tsv")
+            .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "",
+        language: KeyboardLanguage.code
+    )
 }

@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import AfterwordCore
 
 /// One letter typed with a tap, for Adaptive touch: where the finger went down (layout
 /// points), the letter its key typed, and, when it retyped a letter you had just erased at the
@@ -258,24 +257,18 @@ extension AdaptiveTouch {
 
     /// Fast O(log N) lexicon check over already memory-mapped `.hextm` / `.valid` pages so
     /// OOV key-mashes never enter the bias store.
-    private func isKnownWord(_ scalars: [Unicode.Scalar], language: String) -> Bool {
+    private func isKnownWord(_ scalars: [Unicode.Scalar]) -> Bool {
         guard scalars.count >= 2 else { return false }
         let word = String(String.UnicodeScalarView(scalars))
         if let validator = wordValidator { return validator(word) }
-        let baseLang = String(language.prefix { $0 != "-" })
-        let model = TypingDecoderModel.bundled(language) ?? TypingDecoderModel.bundled(baseLang)
-        let validList = BundledWordList.bundled(language, "valid") ?? BundledWordList.bundled(baseLang, "valid")
-        if model == nil && validList == nil { return true }
-        if model?.index(of: word) != nil || validList?.contains(word) == true { return true }
-        let caps = BundledWordList.bundled(language, "capitals") ?? BundledWordList.bundled(baseLang, "capitals")
-        return caps?.contains(word) == true
+        return TypingDecoderModel.bundled?.index(of: word) != nil || BundledWordList.valid?.contains(word) == true
     }
 
     private func admit(_ stood: [AdaptiveTouchSpans.Span]) {
         guard let geometry else { return }
         for span in stood where span.geometry == geometry.key && span.outcome != .corrected && span.labels.count >= 2 {
             if span.outcome == .typed || span.outcome == .kept {
-                guard isKnownWord(span.labels, language: geometry.language) else { continue }
+                guard isKnownWord(span.labels) else { continue }
             }
             var weak = 0
             var admittedInSpan = false

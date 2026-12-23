@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import AfterwordCore
 
 /// Experiment (Swipe typing): reads a finger's path across the letter keys as a word.
 ///
@@ -181,16 +180,6 @@ struct SwipeDecoder: Sendable {
         private(set) var modelIndex: [Int?] = []
         private(set) var heads: [Int?] = []
 
-        init() {}
-
-        init(_ words: [String], cost: Double, model: TypingDecoderModel) {
-            add(words, cost: cost, model: model)
-        }
-
-        init(_ words: [String], cost: (String) -> Double, model: TypingDecoderModel) {
-            add(words, cost: cost, model: model)
-        }
-
         var count: Int { texts.count }
 
         mutating func add(_ words: [String], cost: Double, model: TypingDecoderModel) {
@@ -233,7 +222,7 @@ struct SwipeDecoder: Sendable {
     init(model: TypingDecoderModel, parameters: Parameters = Parameters(), keyGaussians: KeyGaussians? = nil) {
         self.model = model
         self.parameters = parameters
-        self.keyGaussians = keyGaussians ?? KeyGaussians.bundled(model.language)
+        self.keyGaussians = keyGaussians ?? KeyGaussians.bundled
     }
 
     mutating func configureWords(neverSuggest: TypingDecoder.NeverSuggest, extraWords: ExtraWords) {
@@ -604,19 +593,6 @@ struct SwipeDecoder: Sendable {
         return found
     }
 
-    static func distance(from point: Vec, toPolyline line: [Vec]) -> Double {
-        var best = Double.infinity
-        for i in 1..<line.count {
-            let a = line[i - 1], b = line[i]
-            let dx = b.x - a.x, dy = b.y - a.y
-            let span = dx * dx + dy * dy
-            var t = span > 0 ? ((point.x - a.x) * dx + (point.y - a.y) * dy) / span : 0
-            t = min(1, max(0, t))
-            best = min(best, squared(point, Vec(x: a.x + t * dx, y: a.y + t * dy)))
-        }
-        return best.squareRoot()
-    }
-
     @inline(__always)
     static func resamplePtr(
         _ line: UnsafePointer<Vec>,
@@ -768,7 +744,6 @@ extension KeyboardLayout {
         return CGPoint(x: split.leftEdge + across * SplitGeometry.gap, y: point.y)
     }
 
-    /// The distance between neighbouring letter keys' centres across: uses letterWidth so
-    /// 11-column layouts (German, Spanish, Norwegian, Swedish) and Dvorak match the drawn keys.
+    /// The distance between neighbouring letter keys' centres across.
     var swipePitch: CGFloat { isSplit ? SplitGeometry.pitch : letterWidth + metrics.gap }
 }

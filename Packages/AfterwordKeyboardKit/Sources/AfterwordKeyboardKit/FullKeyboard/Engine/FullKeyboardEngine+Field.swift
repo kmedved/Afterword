@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// Field-switch detection and the one edit notification: kept beside the engine like the
 /// trackpad's own code so `FullKeyboardEngine.swift` stays readable.

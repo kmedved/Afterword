@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// The space-bar trackpad as Apple's moves it (black box, iOS 27.2 simulator, a UITextView
 /// logging its selection): the finger drags a point through the text at the text's own scale,

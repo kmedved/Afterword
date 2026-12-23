@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 @MainActor
 extension AutocorrectEngine {
@@ -49,10 +48,10 @@ extension AutocorrectEngine {
     /// The existing corpus's capitalization shares disambiguate names that also have a
     /// lowercase dictionary sense (Tom, John). Ordinary code nouns like Data do not qualify.
     func isProperName(_ word: String) -> Bool {
-        guard language == .english, word.count >= 2, word.first?.isUppercase == true,
+        guard word.count >= 2, word.first?.isUppercase == true,
               word.dropFirst().allSatisfy(\.isLowercase) else { return false }
         let lower = word.lowercased()
-        if let share = BundledWordList.bundled("en", "names")?.value(of: lower), share >= 90 { return true }
+        if let share = BundledWordList.names?.value(of: lower), share >= 90 { return true }
         if checker.isWordValid(lower) { return false }
         return checker.isWordValid(word) || lexiconTerms.contains(word)
     }
@@ -60,9 +59,9 @@ extension AutocorrectEngine {
     /// A single intentional Shift boundary is a missed space only when both halves have
     /// independent lexical evidence. Mixed-case code and ordinary title-case nouns stay.
     func properNameSplit(_ token: String, before: String) -> String? {
-        guard language == .english, token.first?.isLowercase == true,
+        guard token.first?.isLowercase == true,
               let boundary = token.firstIndex(where: \.isUppercase),
-              let model = contextModel ?? decoder?.model, model.language == "en" else { return nil }
+              let model = contextModel ?? decoder?.model else { return nil }
         let prefix = String(token[..<boundary]), suffix = String(token[boundary...])
         guard prefix.count >= 2, prefix.allSatisfy(\.isLowercase),
               suffix == "I" || isProperName(suffix),
@@ -78,14 +77,14 @@ extension AutocorrectEngine {
     /// Only unknown title-case forms qualify: valid plurals and names ending in s win
     /// before stripping anything. Ambiguous -ians (nationality plurals) stay literal.
     func properNamePossessive(_ token: String) -> String? {
-        guard language == .english, token.count >= 4, token.last == "s",
+        guard token.count >= 4, token.last == "s",
               !token.hasSuffix("ss"), !token.hasSuffix("ians"), token.first?.isUppercase == true,
               token.dropFirst().allSatisfy(\.isLowercase), !checker.isWordValid(token.lowercased()),
               !lexiconWords.contains(token.lowercased()),
               // UIKit accepts invented capitalized plurals (Marys, Melanies). An attested
               // whole word still wins; this deliberately preserves the real plural Toms.
               (contextModel ?? decoder?.model)?.index(of: token.lowercased()) == nil,
-              BundledWordList.bundled("en", "names")?.contains(token.lowercased()) != true else { return nil }
+              BundledWordList.names?.contains(token.lowercased()) != true else { return nil }
         let stem = String(token.dropLast())
         guard isProperName(stem), mayOffer(stem + "'s"),
               // The lowercase spelling's guesses expose attested names (Lukas), unlike
@@ -97,10 +96,10 @@ extension AutocorrectEngine {
     /// A shifted neighbour of I is never repaired at its own boundary. The following
     /// lowercase predicate and an off-centre tap must independently confirm the pronoun.
     func shiftedPronounRepair(_ word: String, next: String, taps: [CGPoint]?, keys: TypingDecoder.Keys?) -> String? {
-        guard isEnabled,  ["J", "O", "U", "K"].contains(word), next.first?.isLowercase == true,
+        guard isEnabled, ["J", "O", "U", "K"].contains(word), next.first?.isLowercase == true,
               !suppressedInSession.contains(word.lowercased()), !learning.rejected.contains(word.lowercased()),
               !learnedWords.contains(word), !lexiconTerms.contains(word),
-              let model = contextModel ?? decoder?.model, model.language == "en",
+              let model = contextModel ?? decoder?.model,
               let taps, taps.count == 1, let keys, let i = keys.centres["i"],
               let literal = keys.centres[Character(word.lowercased())],
               keys.pitch.width > 0, keys.pitch.height > 0 else { return nil }

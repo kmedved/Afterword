@@ -1,8 +1,7 @@
 import UIKit
-import AfterwordCore
 
 /// Recording in and out: the Dictate key hands its spot to the recording panel, and the words and
-/// the dots trade places behind one soft edge. Moved out of FullKeyboardView.swift unchanged.
+/// the dots trade places behind one soft edge.
 @MainActor
 extension FullKeyboardView {
     /// Recording in and out with no shape between: the Dictate key hands its spot to ✓ (the key
@@ -15,7 +14,7 @@ extension FullKeyboardView {
         dismissStyleMenu()
         if recording { closeEmojiPanel(); endTranslationCompose() }
         let animated = window != nil
-        let travels = animated && !StripMotion.reduced && engine.layout.key(.dictate).map { $0.row < 0 } == true
+        let travels = animated && !StripMotion.reduced
         stripView.holdsStill = recording || recordingPanel != nil
         if recording {
             plane.cancelAllTouches()
@@ -143,8 +142,7 @@ extension FullKeyboardView {
     private func fade(
         in shown: [UIView],
         out hidden: [UIView],
-        duration requested: TimeInterval = 0.2,
-        delay: TimeInterval = 0,
+        duration requested: TimeInterval,
         after: (() -> Void)? = nil
     ) {
         shown.forEach { $0.isHidden = false }
@@ -162,7 +160,7 @@ extension FullKeyboardView {
             after?()
             return
         }
-        UIView.animate(springDuration: duration, bounce: 0, initialSpringVelocity: 0, delay: delay * MotionDebug.slow, options: [.beginFromCurrentState, .allowUserInteraction]) {
+        UIView.animate(springDuration: duration, bounce: 0, initialSpringVelocity: 0, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
             shown.forEach { $0.alpha = 1 }
             hidden.forEach { $0.alpha = 0 }
         } completion: { _ in

@@ -21,7 +21,7 @@ struct KeyboardKitResourceTests {
     @Test("The emoji library loads its categories and search from the package bundle")
     @MainActor
     func emojiLibrary() throws {
-        let library = try #require(EmojiLibrary.bundled(language: "en", bundle: KeyboardKitResources.bundle))
+        let library = try #require(EmojiLibrary.bundled)
         #expect(!library.entries.isEmpty)
         #expect(Set(library.entries.map(\.category)).count > 3)
         #expect(!library.search("smile").isEmpty)

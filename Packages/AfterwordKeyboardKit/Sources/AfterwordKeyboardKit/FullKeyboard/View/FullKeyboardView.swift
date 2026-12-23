@@ -13,7 +13,7 @@ final class FullKeyboardView: UIView {
         didSet {
             configureGlobe()
             // The host spells and autocorrects in the input mode's language.
-            hostController?.primaryLanguage = engine.language.inputModeLanguage
+            hostController?.primaryLanguage = KeyboardLanguage.inputMode
         }
     }
 
@@ -90,7 +90,6 @@ final class FullKeyboardView: UIView {
     /// What the strip's Paste chip offers now.
     var stripOffer: KeyboardClipboardOffer?
     struct TapOffsetsKey: Equatable {
-        let hasModel: Bool
         let journalID: ObjectIdentifier?
         let keysRevision: Int
         let layoutRevision: Int
@@ -105,23 +104,7 @@ final class FullKeyboardView: UIView {
 
     /// The keys' target: the field, or the emoji search while you search.
     let routedTarget: EmojiRoutedTarget
-    /// Fixtures turn the emoji key, and with it the emoji suggestions, on or off; otherwise the
-    /// App Group's switches.
-    var emojiOverride: Bool? { didSet { refreshEmojiKey() } }
-    /// The strip offers emoji here: a field that takes emoji.
-    var showsEmojiSuggestions = false
-    /// Where emoji use is kept; fixtures give a seeded store.
-    var makeEmojiUsage: () -> EmojiUsageStore = { EmojiUsageStore() } {
-        didSet { cachedEmojiUsage = nil }
-    }
-    private var cachedEmojiUsage: EmojiUsageStore?
-    var currentEmojiUsage: EmojiUsageStore {
-        if let cachedEmojiUsage { return cachedEmojiUsage }
-        let created = makeEmojiUsage()
-        cachedEmojiUsage = created
-        return created
-    }
-    var emojiLibrary: EmojiLibrary?
+    private(set) lazy var currentEmojiUsage = EmojiUsageStore()
     var emojiPanel: EmojiPanelView?
     var emojiSearchField: EmojiSearchField?
     var emojiResults: EmojiRowView?
@@ -209,7 +192,6 @@ final class FullKeyboardView: UIView {
             self.hostController?.advanceToNextInputMode()
         }
         stripView.onKeyboardListTouch = { [weak self] chip, event in
-            if event.touches(for: chip)?.first?.phase == .began { _ = self }
             guard let self, let controller = self.hostController else { return }
             self.inputModeListTouch.forward(chip, with: event, to: controller, alwaysHoldsBackTap: true)
         }
@@ -234,7 +216,7 @@ final class FullKeyboardView: UIView {
         dictateKey.onMenuDrag = { [weak self] point in self?.forwardMenuPoint(point, release: false) }
         dictateKey.onMenuRelease = { [weak self] point in self?.forwardMenuPoint(point, release: true) }
         dictateKey.yieldsTouch = { [weak self] point in
-            guard let self, self.dictateKey.inStrip else { return false }
+            guard let self else { return false }
             return self.engine.takesStripTouch(at: self.dictateKey.convert(point, to: self.plane))
         }
 
@@ -481,6 +463,7 @@ final class FullKeyboardView: UIView {
     /// The keyboard is on screen: from here the strip's words roll as they change.
     func keyboardDidAppear() {
         stripView.appearing = false
+        if engine.showsEmoji { EmojiLibrary.preload() }
     }
 
     /// Releases transient popups and idle Metal panels when the keyboard hides while keeping the
@@ -506,10 +489,7 @@ final class FullKeyboardView: UIView {
         }
         coreHapticsTicks?.tearDown()
         coreHapticsTicks = nil
-        if emojiPanel == nil {
-            emojiLibrary = nil
-            EmojiLibrary.evictCached()
-        }
+        if emojiPanel == nil { EmojiLibrary.evictCached() }
         emojiPanel?.glyphs.purge()
         if !showsRecording, let panel = recordingPanel {
             panel.tearDown()
@@ -563,19 +543,17 @@ final class FullKeyboardView: UIView {
         stripView.textCenterY = layout.metrics.stripTextCenter
         stripView.chipHeight = layout.metrics.stripChipHeight
         stripView.appleBar = layout.metrics.appleBar
-        stripView.dividerBesideDictate = layout.metrics.appleBar && layout.key(.dictate).map { $0.row < 0 } == true
+        stripView.dividerBesideDictate = layout.metrics.appleBar
         stripView.hintBand = layout.stripHintBand.offsetBy(dx: -layout.stripFrame.minX, dy: -layout.stripFrame.minY)
         stripView.barMidX = layout.stripBarFrame.midX - layout.stripFrame.minX
         // The bar from the keyboard's top to the strip's bottom, stopping before the Afterword cell's buffer.
         var bar = CGRect(x: layout.stripBarFrame.minX, y: 0, width: layout.stripBarFrame.width, height: layout.stripBarFrame.maxY)
-        if let dictate = layout.key(.dictate), dictate.row < 0 {
+        if let dictate = layout.key(.dictate) {
             bar.size.width = min(layout.stripFrame.maxX, dictate.hitFrame.minX) - bar.minX
         }
         stripView.barTouchFrame = translationTrimmed(bar: bar.offsetBy(dx: -layout.stripFrame.minX, dy: -layout.stripFrame.minY))
 
-        dictateKey.cornerRadius = layout.metrics.cornerRadius
         if let dictate = layout.key(.dictate) {
-            dictateKey.inStrip = dictate.row < 0
             // Bounds and centre: the key may be mid-scale as the recording bar comes and goes.
             let hit = dictate.hitFrame.offsetBy(dx: 0, dy: lift)
             dictateKey.bounds = CGRect(origin: .zero, size: hit.size)
@@ -691,7 +669,7 @@ final class FullKeyboardView: UIView {
             raw: engine.suggestions,
             contextTail: contextTail,
             quiet: quiet,
-            showsEmoji: showsEmojiSuggestions
+            showsEmoji: engine.showsEmoji
         )
         var suggestions: [KeyboardSuggestion]
         if let cached = lastStripEmoji, cached.key == stripEmojiKey {
@@ -788,10 +766,7 @@ final class FullKeyboardView: UIView {
 
     func refreshRecordingPanel() {
         guard let panel = recordingPanel, showsRecording else { return }
-        panel.update(
-            phase: model.recordingPhase,
-            style: model.style
-        )
+        panel.update(phase: model.recordingPhase)
         panel.setPreview(model.livePreviewText)
     }
 
@@ -803,10 +778,6 @@ final class FullKeyboardView: UIView {
         }
         panel.onCancel = { [weak self] in
             self?.model.onCancelTap?()
-        }
-        panel.onCycleStyle = { [weak self] in
-            guard let self else { return }
-            self.model.onStyleSelected?(self.model.style.next)
         }
         applyRecordingPanelLayout(panel)
         insertSubview(panel, belowSubview: callout)
@@ -820,7 +791,6 @@ final class FullKeyboardView: UIView {
         panel.frame = recordingPanelFrame
         panel.horizontalInset = layout.horizontalInset
         panel.metrics = layout.metrics
-        panel.sideKeyWidth = layout.modifierWidth
         panel.column = layout.isSplit ? layout.liveColumn : nil
     }
 

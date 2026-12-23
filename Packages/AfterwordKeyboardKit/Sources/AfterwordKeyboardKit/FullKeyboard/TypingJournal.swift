@@ -1,7 +1,6 @@
 import CoreGraphics
 import Foundation
 import UIKit
-import AfterwordCore
 
 /// Learn how I type (on by default): a private, on-device record of how you type and dictate,
 /// kept in the App Group so the app can show it and the keyboard can personalize itself.
@@ -38,11 +37,10 @@ struct TypingJournalSettings {
         nonmutating set { defaults?.set(newValue.sorted(), forKey: Key.disabledDictationFixes) }
     }
 
-    /// The words autocorrect learned to leave alone (`LearnedWordsStore`), the shared list
-    /// and every language's own.
+    /// The words autocorrect learned to leave alone, and the ones on their way (`LearnedWordsStore`).
     func eraseLearnedWords() {
-        guard let defaults else { return }
-        defaults.removeObject(forKey: LearnedWordsStore.defaultsKey)
+        defaults?.removeObject(forKey: LearnedWordsStore.defaultsKey)
+        defaults?.removeObject(forKey: LearnedWordsStore.pendingKey)
     }
 
     /// When Delete what Afterword learned last ran, so another process drops what it still holds.
@@ -86,10 +84,9 @@ struct TypingJournalCorrection: Codable, Equatable, Sendable {
     var typed: String
     var final: String
     var at: TimeInterval
-    /// The keyboard language it was typed in (`KeyboardLanguage.rawValue`); nil for a
-    /// journal written before corrections carried one. It marks the language either way
-    /// (`Learn each language separately`).
-    var language: String? = nil
+    /// The keyboard language it was typed in; nil for a journal written before corrections
+    /// carried one. Nothing reads it.
+    var language: String? = KeyboardLanguage.code
 }
 
 struct TypingJournalSnapshot: Codable, Equatable, Sendable {
@@ -229,7 +226,6 @@ final class TypingJournal {
         }
     }
 
-
     /// Fields a journal may learn from: plain text or web search that allows autocorrect,
     /// never addresses, codes, or anything credential-shaped.
     static func allows(field: KeyboardFieldKind, target: KeyboardTextTarget) -> Bool {
@@ -288,7 +284,6 @@ final class TypingJournal {
         return value
     }
 
-
     func recordTap(on key: KeyboardKey, at point: CGPoint) {
         guard let character = key.character?.lowercased(), character.count == 1,
               key.frame.width > 0, key.frame.height > 0 else { return }
@@ -311,24 +306,20 @@ final class TypingJournal {
 
     /// Called when a word is finished; a retyped word the erased one was a slip of is a fix
     /// (`TypingLearning.isSlip`), never a change of mind.
-    func didFinish(word: String?, language: String? = nil) {
+    func didFinish(word: String?) {
         defer { erasedWord = nil }
         guard let erased = erasedWord, let word, !word.isEmpty,
               erased.lowercased() != word.lowercased(),
               TypingLearning.isSlip(typed: erased, final: word)
         else { return }
-        record(.retyped, typed: erased, final: word, language: language)
+        record(.retyped, typed: erased, final: word)
     }
 
-    func record(_ kind: TypingJournalCorrection.Kind, typed: String, final: String, language: String? = nil) {
+    func record(_ kind: TypingJournalCorrection.Kind, typed: String, final: String) {
         guard !typed.isEmpty, !final.isEmpty, typed != final else { return }
         if kind != .retyped { erasedWord = nil }
         refreshFromDisk(force: true)
-        snapshot.corrections.append(
-            TypingJournalCorrection(
-                kind: kind, typed: typed, final: final, at: Date().timeIntervalSince1970, language: language
-            )
-        )
+        snapshot.corrections.append(TypingJournalCorrection(kind: kind, typed: typed, final: final, at: Date().timeIntervalSince1970))
         // Forward autocorrections never teach the keys (`TypingLearning.derive` skips them), so
         // they leave the learning cache alone unless a full journal evicts a fix that did
         // (from Jex, github.com/joelhooks/jex, MIT).
@@ -341,7 +332,6 @@ final class TypingJournal {
         if affectsLearning { revision += 1 }
         scheduleSave()
     }
-
 
     /// Coalesces rapid word corrections and tap batches into at most one background write per
     /// `saveInterval`, keeping JSON encoding and `.atomic` disk sync off the main thread.

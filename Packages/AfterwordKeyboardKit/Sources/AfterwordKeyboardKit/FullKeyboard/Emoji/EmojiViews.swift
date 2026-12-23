@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 extension UIColor {
     /// A fill no one can see (0.1% black) that makes the area under it take touches. iOS hands a
@@ -249,7 +248,6 @@ final class EmojiRowView: UIView, UICollectionViewDataSource, UICollectionViewDe
     func collectionView(_ collectionView: UICollectionView, didUnhighlightItemAt indexPath: IndexPath) {
         onHighlight?(nil)
     }
-
 }
 
 /// The bar under the grid: one icon per section, the current one on a chip. It tracks the

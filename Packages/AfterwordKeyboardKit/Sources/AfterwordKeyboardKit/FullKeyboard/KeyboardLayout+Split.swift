@@ -1,5 +1,4 @@
 import CoreGraphics
-import AfterwordCore
 
 /// The split keyboard: each half laid out and tiled with its own touch targets.
 extension KeyboardLayout {
@@ -23,7 +22,7 @@ extension KeyboardLayout {
         let p = G.pitch
 
         func rowY(_ row: Int) -> CGFloat {
-            return m.stripArea + m.keysTop + CGFloat(row) * (m.keyHeight + m.rowGap)
+            m.stripArea + m.keysTop + CGFloat(row) * (m.keyHeight + m.rowGap)
         }
         var drawn: [(kind: KeyKind, row: Int, frame: CGRect, label: String, rightHalf: Bool)] = []
         func add(_ kind: KeyKind, row: Int, x: CGFloat, w: CGFloat, label: String, rightHalf: Bool) {
@@ -129,4 +128,3 @@ extension KeyboardLayout {
         return (keys, SplitGeometry(leftEdge: leftEdge, rightEdge: rightEdge))
     }
 }
-

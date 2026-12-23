@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// An emoji picked from the strip (`KeyboardSuggestion.Kind.emoji`).
 @MainActor
@@ -31,7 +30,7 @@ extension FullKeyboardEngine {
         }
         insertPicked(suggestion.replacement)
         if let token {
-            recordCorrection(original: token, corrected: suggestion.replacement, ending: " ", changes: [])
+            recordCorrection(original: token, corrected: suggestion.replacement, changes: [])
         }
     }
 }

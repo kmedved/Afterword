@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// The words Afterword learned to leave alone and to read your taps as, bounded to 10,000 words /
 /// 256 KiB per list in the App Group: a word you kept over an autocorrection (the first keep
@@ -13,6 +12,8 @@ import AfterwordCore
 @MainActor
 final class LearnedWordsStore {
     nonisolated static let defaultsKey = "keyboard.learnedWords"
+    /// Where the words on their way are counted.
+    nonisolated static let pendingKey = defaultsKey + ".pending"
     static let maxWords = 10_000
     static let maxBytes = 256 * 1024
     /// Keyboard sessions a word no dictionary knows is typed and left to stand in before it
@@ -57,9 +58,6 @@ final class LearnedWordsStore {
     }
 
     private let defaults: UserDefaults?
-    /// The language this list belongs to (`Learn each language separately`); nil is the
-    /// shared list every language uses while the experiment is off.
-    private let language: String?
     private var storage: [String] = []
     private var wordSet: Set<String> = []
     private var pending: [String: Pending] = [:]
@@ -70,30 +68,10 @@ final class LearnedWordsStore {
     /// The time, for the day a pending word was last seen; tests and replays set their own.
     var now: () -> TimeInterval = { Date().timeIntervalSince1970 }
 
-    init(defaults: UserDefaults? = KeyboardKitStorage.defaults, language: String? = nil) {
+    init(defaults: UserDefaults? = KeyboardKitStorage.defaults) {
         self.defaults = defaults
-        self.language = language
-        load()
-    }
-
-    /// This list's words for one language, made on first use and seeded from the shared list.
-    func scoped(to language: String) -> LearnedWordsStore {
-        let store = LearnedWordsStore(defaults: defaults, language: language)
-        store.now = now
-        return store
-    }
-
-    nonisolated static func key(for language: String) -> String {
-        defaultsKey + "." + language
-    }
-
-    private var storageKey: String {
-        language.map { Self.key(for: $0) } ?? Self.defaultsKey
-    }
-
-    /// Where this list's pending counts are kept, under `scopedPrefix` so `isScopedKey` finds it.
-    private var pendingKey: String {
-        storageKey + ".pending"
+        loadWords()
+        readPending()
     }
 
     var words: [String] {
@@ -207,27 +185,11 @@ final class LearnedWordsStore {
         loadedAt = erasedAt
     }
 
-    private func load() {
-        loadWords()
-        readPending()
-    }
-
     private func loadWords() {
-        if let data = defaults?.data(forKey: storageKey), data.count <= Self.maxBytes,
-           let decoded = try? JSONDecoder().decode([String].self, from: data) {
-            storage = Array(decoded.suffix(Self.maxWords))
-            wordSet = Set(storage)
-            return
-        }
-        guard language != nil else { return }
-        // A language's list starts with the shared words, and remembers that it was made so a
-        // later shared keep doesn't leak into it.
-        if let data = defaults?.data(forKey: Self.defaultsKey), data.count <= Self.maxBytes,
-           let decoded = try? JSONDecoder().decode([String].self, from: data) {
-            storage = Array(decoded.suffix(Self.maxWords))
-            wordSet = Set(storage)
-        }
-        save()
+        guard let data = defaults?.data(forKey: Self.defaultsKey), data.count <= Self.maxBytes,
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else { return }
+        storage = Array(decoded.suffix(Self.maxWords))
+        wordSet = Set(storage)
     }
 
     private func save() {
@@ -255,7 +217,7 @@ final class LearnedWordsStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         guard let data = try? encoder.encode(storage), data.count <= Self.maxBytes else { return }
-        defaults.set(data, forKey: storageKey)
+        defaults.set(data, forKey: Self.defaultsKey)
     }
 
     /// Whether the counts on the way outlive this keyboard process: only while Learn how I
@@ -269,7 +231,7 @@ final class LearnedWordsStore {
     /// process only.
     private func readPending() {
         guard let defaults, storesPending else { return }
-        guard let data = defaults.data(forKey: pendingKey), data.count <= Self.maxBytes,
+        guard let data = defaults.data(forKey: Self.pendingKey), data.count <= Self.maxBytes,
               let decoded = try? JSONDecoder().decode([String: Pending].self, from: data) else {
             pending = [:]
             return
@@ -288,9 +250,9 @@ final class LearnedWordsStore {
         }
         guard let defaults, storesPending else { return }
         if pending.isEmpty {
-            defaults.removeObject(forKey: pendingKey)
+            defaults.removeObject(forKey: Self.pendingKey)
         } else if let data = try? JSONEncoder().encode(pending) {
-            defaults.set(data, forKey: pendingKey)
+            defaults.set(data, forKey: Self.pendingKey)
         }
     }
 }

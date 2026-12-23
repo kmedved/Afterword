@@ -1,5 +1,4 @@
 import CoreGraphics
-import AfterwordCore
 
 enum KeyboardLayer: Equatable, Hashable, Sendable {
     case letters
@@ -59,9 +58,7 @@ struct KeyBalloon: Equatable, Sendable {
     /// the key below that.
     static let minimumBubbleHeight: CGFloat = 50
 
-    let keyFrame: CGRect
     let bubble: CGRect
-
 }
 
 /// Which of Apple's iPhone key planes a screen gets (`KeyboardMetrics.phonePortrait`), by its
@@ -125,19 +122,16 @@ enum KeyboardPosture: Equatable, Sendable {
 }
 
 struct KeyboardMetrics: Equatable, Sendable {
-    let side: CGFloat
-    let gap: CGFloat
-    let rowGap: CGFloat
-    let keyHeight: CGFloat
-    let stripTop: CGFloat
-    let stripHeight: CGFloat
-    let stripBottom: CGFloat
-    let keysTop: CGFloat
-    let keysBottom: CGFloat
-    let cornerRadius: CGFloat
-    /// How much shorter row 4's keycaps are than the others: where Apple's row 4 reaches
-    /// below the bottom of a third-party keyboard's view, Afterword's keeps Apple's top edge.
-    var bottomRowTrim: CGFloat = 0
+    var side: CGFloat
+    var gap: CGFloat
+    var rowGap: CGFloat
+    var keyHeight: CGFloat
+    var stripTop: CGFloat
+    var stripHeight: CGFloat
+    var stripBottom: CGFloat
+    var keysTop: CGFloat
+    var keysBottom: CGFloat
+    var cornerRadius: CGFloat
     /// Row 4 on the letter columns, as Apple's is turned and on the Duo folded: the page key,
     /// the globe and emoji on row 1's columns from q (`bottomRowLeadColumn`), space after them,
     /// and return from this many letter pitches in (8, o's column, turned; 8.5, row 2's l
@@ -188,7 +182,7 @@ struct KeyboardMetrics: Equatable, Sendable {
     /// on iOS 26 (iOS 26.2 to 26.5 simulators, black box) its panel is 7 pt taller under the keys
     /// on an 844 to 874 pt iPhone and 2 pt shorter on a 900 pt or taller one, and turned its keys
     /// are smaller (`landscapeIOS26`). iOS 18 is unmeasured (no simulator runtime) and keeps the
-    /// iOS 27 rows Afterword always drew there. The SE, the Duo and the iPad keep one set of metrics.
+    /// iOS 27 rows Afterword always drew there. The SE and the Duo keep one set of metrics.
     static var appleRowsAreIOS26: Bool { KeyboardLanguage.systemMajorVersion == 26 }
 
     /// Turned, iOS draws no band above the keyboard (iPhone 17 Pro Max, iOS 27.2): Apple's keycaps
@@ -245,13 +239,9 @@ struct KeyboardMetrics: Equatable, Sendable {
     /// Turned, a Home-button iPhone (the SE) sets Apple's keys 72 pt in from each side, 47 pt
     /// wide, with 4 pt under row 4; Afterword's ran to 4 pt from the edges, 60.5 pt wide.
     static let homeButtonLandscape: KeyboardMetrics = {
-        var m = landscape.with(side: 72)
-        m = KeyboardMetrics(
-            side: m.side, gap: m.gap, rowGap: m.rowGap, keyHeight: m.keyHeight,
-            stripTop: m.stripTop, stripHeight: m.stripHeight, stripBottom: m.stripBottom,
-            keysTop: m.keysTop, keysBottom: 4, cornerRadius: m.cornerRadius,
-            bottomRowReturnColumn: m.bottomRowReturnColumn, modifierLetterRatio: m.modifierLetterRatio
-        )
+        var m = landscape
+        m.side = 72
+        m.keysBottom = 4
         return m
     }()
 
@@ -263,25 +253,17 @@ struct KeyboardMetrics: Equatable, Sendable {
         windowInset: CGFloat = 0,
         phoneSize: KeyboardPhoneSize = .regular
     ) -> KeyboardMetrics {
-        let base: KeyboardMetrics
-        if orientation == .landscape {
-            if posture != .phone {
-                base = .landscape
-            } else if phoneSize == .homeButton {
-                base = .homeButtonLandscape
-            } else {
-                base = appleRowsAreIOS26 ? .landscapeIOS26 : .landscape
-            }
-        } else if posture == .phone {
-            let phone = phonePortrait(phoneSize)
-            // Apple's keys start 6.5 pt in on every iPhone from the SE's 375 pt up.
-            let side: CGFloat = (innerWidth ?? 402) >= 370 ? 6.5 : 3.0
-            base = side == phone.side ? phone : phone.with(side: side)
-        } else {
-            base = .portrait
-        }
+        let turned = orientation == .landscape
         guard posture != .phone else {
-            return Self.appleBarIsMeasured ? base.withAppleBar(turned: orientation == .landscape) : base
+            var m: KeyboardMetrics
+            if turned {
+                m = phoneSize == .homeButton ? .homeButtonLandscape : appleRowsAreIOS26 ? .landscapeIOS26 : .landscape
+            } else {
+                m = phonePortrait(phoneSize)
+                // Apple's keys start 6.5 pt in on every iPhone from the SE's 375 pt up.
+                if (innerWidth ?? 402) < 370 { m.side = 3 }
+            }
+            return appleBarIsMeasured ? m.withAppleBar(turned: turned) : m
         }
 
         // The Duo: Apple's row pitch for each screen (56 pt folded, 63.7 pt unfolded upright,
@@ -292,65 +274,40 @@ struct KeyboardMetrics: Equatable, Sendable {
         // one, 41.4 pt keycaps). The 4 pt a row Afterword drew short there left its keys above Apple's
         // and its keyboard 17 pt shorter, the issue's "shorter, and the rows spaced slightly
         // closer together".
-        var keyHeight = base.keyHeight
-        var rowGap = base.rowGap
-        var gap = base.gap
-        if orientation == .portrait {
-            switch posture {
-            case .unfoldedTall:
-                keyHeight = 49.6
-                rowGap = 14.1
-                gap = 9
-            case .unfoldedWide:
-                keyHeight = 41.7
-                rowGap = 13.4
-            case .cover:
-                keyHeight = 45
-                rowGap = 11
-            case .phone:
-                break
-            }
-        }
-        let side = orientation == .landscape ? base.side : max(0, (posture.appleKeyInset ?? base.side) - windowInset)
+        //
         // Measured folded and upright only; unfolded, and folded in landscape, the strip is still
         // Apple's whole bar right on the keys. Folded and upright (iOS 27.2 simulator, beside
         // Apple's keyboard) Apple's row 4 ends 7 pt above the keyboard's bottom and its keycaps
         // round 9.8 pt; Afterword drew 5 pt and 7.9 pt, its rows 2 pt low. Unfolded, Apple's row 4 ends
         // 3.3 pt (upright) and 4 pt (turned) above where iOS ends Afterword's view (#3683's screenshots,
         // iOS 27.3), so the rows land on Apple's rather than a point and a half above them.
-        let coverPortrait = posture == .cover && orientation == .portrait
-        let keysBottom = coverPortrait
-            ? 7
-            : orientation == .portrait && posture != .phone
-                ? (posture == .unfoldedTall ? 3.3 : 4)
-                : orientation == .portrait ? 5 : base.keysBottom
-        return KeyboardMetrics(
-            side: side, gap: gap, rowGap: rowGap, keyHeight: keyHeight,
-            stripTop: base.stripTop,
-            stripHeight: coverPortrait ? coverStripHeight : insetStripHeight,
-            stripBottom: coverPortrait ? stripGap : 0,
-            keysTop: base.keysTop,
-            keysBottom: keysBottom,
-            cornerRadius: coverPortrait ? 9.8 : base.cornerRadius,
-            bottomRowReturnColumn: coverPortrait ? 8.5 : base.bottomRowReturnColumn,
-            bottomRowLeadColumn: coverPortrait ? 1.5 : base.bottomRowLeadColumn,
-            modifierLetterRatio: base.modifierLetterRatio
-        )
-    }
-
-    private func with(side: CGFloat) -> KeyboardMetrics { rebuilt(side: side) }
-
-    /// These metrics with a field or two changed and the rest kept.
-    func rebuilt(side: CGFloat? = nil, stripHeight: CGFloat? = nil, stripBottom: CGFloat? = nil) -> KeyboardMetrics {
-        var m = KeyboardMetrics(
-            side: side ?? self.side, gap: gap, rowGap: rowGap, keyHeight: keyHeight,
-            stripTop: stripTop, stripHeight: stripHeight ?? self.stripHeight, stripBottom: stripBottom ?? self.stripBottom,
-            keysTop: keysTop, keysBottom: keysBottom, cornerRadius: cornerRadius,
-            bottomRowTrim: bottomRowTrim, bottomRowReturnColumn: bottomRowReturnColumn,
-            bottomRowLeadColumn: bottomRowLeadColumn,
-            modifierLetterRatio: modifierLetterRatio
-        )
-        m.appleBar = appleBar
+        var m: KeyboardMetrics = turned ? .landscape : .portrait
+        m.stripHeight = insetStripHeight
+        m.stripBottom = 0
+        guard !turned else { return m }
+        m.side = max(0, (posture.appleKeyInset ?? m.side) - windowInset)
+        switch posture {
+        case .unfoldedTall:
+            m.keyHeight = 49.6
+            m.rowGap = 14.1
+            m.gap = 9
+            m.keysBottom = 3.3
+        case .unfoldedWide:
+            m.keyHeight = 41.7
+            m.rowGap = 13.4
+            m.keysBottom = 4
+        case .cover:
+            m.keyHeight = 45
+            m.rowGap = 11
+            m.keysBottom = 7
+            m.cornerRadius = 9.8
+            m.stripHeight = coverStripHeight
+            m.stripBottom = stripGap
+            m.bottomRowReturnColumn = 8.5
+            m.bottomRowLeadColumn = 1.5
+        case .phone:
+            break
+        }
         return m
     }
 
@@ -364,28 +321,21 @@ struct KeyboardMetrics: Equatable, Sendable {
         // Apple's bar gives up its room over the 38 pt strip first, so the keys stay whole.
         if appleBar, height < totalHeight - 0.5, stripHeight > Self.stripBarHeight,
            height - stripArea + stripHeight - Self.stripBarHeight >= keysArea / 2 {
-            let give = min(stripHeight - Self.stripBarHeight, totalHeight - height)
-            return rebuilt(stripHeight: stripHeight - give).fitted(toHeight: height)
+            var shorter = self
+            shorter.stripHeight -= min(stripHeight - Self.stripBarHeight, totalHeight - height)
+            return shorter.fitted(toHeight: height)
         }
         let keys = height - stripArea
         guard height < totalHeight - 0.5, keys >= keysArea / 2 else { return self }
-        let scale = (keys - keysTop - keysBottom + bottomRowTrim) / (4 * keyHeight + 3 * rowGap)
-        var fitted = KeyboardMetrics(
-            side: side, gap: gap, rowGap: rowGap * scale, keyHeight: keyHeight * scale,
-            stripTop: stripTop, stripHeight: stripHeight, stripBottom: stripBottom,
-            keysTop: keysTop, keysBottom: keysBottom, cornerRadius: cornerRadius,
-            bottomRowTrim: bottomRowTrim, bottomRowReturnColumn: bottomRowReturnColumn,
-            bottomRowLeadColumn: bottomRowLeadColumn,
-            modifierLetterRatio: modifierLetterRatio
-        )
-        fitted.appleBar = appleBar
+        let scale = (keys - keysTop - keysBottom) / (4 * keyHeight + 3 * rowGap)
+        var fitted = self
+        fitted.rowGap *= scale
+        fitted.keyHeight *= scale
         return fitted
     }
 
     var stripArea: CGFloat { stripTop + stripHeight + stripBottom }
-    /// Row 4's keycap height.
-    var bottomRowHeight: CGFloat { keyHeight - bottomRowTrim }
-    var keysArea: CGFloat { keysTop + 4 * keyHeight + 3 * rowGap + keysBottom - bottomRowTrim }
+    var keysArea: CGFloat { keysTop + 4 * keyHeight + 3 * rowGap + keysBottom }
     var totalHeight: CGFloat { stripArea + keysArea }
 }
 
@@ -396,13 +346,11 @@ struct KeyboardLayout: Equatable, Sendable {
     /// pitch: Apple's are 1.227 pitches less 3 pt on every iPhone (45.5 pt on the 17 Pro's
     /// 39.5 pt pitch, 50.2 on the Pro Max's 43.3, 42 on the SE's 36.8; iOS 27.2). A fixed
     /// 1.34 letters was half a point narrow on the 17 Pro.
-    static func modifierWidth(letterWidth: CGFloat, gap: CGFloat, metrics: KeyboardMetrics? = nil) -> CGFloat {
-        if let ratio = metrics?.modifierLetterRatio { return ratio * letterWidth }
-        return 1.227 * (letterWidth + gap) - 3
+    static func modifierWidth(letterWidth: CGFloat, metrics: KeyboardMetrics) -> CGFloat {
+        if let ratio = metrics.modifierLetterRatio { return ratio * letterWidth }
+        return 1.227 * (letterWidth + metrics.gap) - 3
     }
 
-    /// Row 3's modifier width in this layout (`modifierWidth(letterWidth:gap:)`).
-    var modifierWidth: CGFloat { Self.modifierWidth(letterWidth: letterWidth, gap: metrics.gap, metrics: metrics) }
     static let bottomSwitchWidthRatio: CGFloat = 1.56
     static let returnWidthRatio: CGFloat = 2.40
     static let compactReturnWidthRatio: CGFloat = 2.18
@@ -411,10 +359,7 @@ struct KeyboardLayout: Equatable, Sendable {
     let orientation: KeyboardOrientation
     let layer: KeyboardLayer
     let field: KeyboardFieldKind
-    let showsGlobe: Bool
-    let showsEmoji: Bool
     let horizontalInset: CGFloat
-    let language: KeyboardLanguage
     let posture: KeyboardPosture
     /// Settings › Labs › Comma and period keys: a comma just left of the space bar and a
     /// period just right of it on the letters page in a text field. True even where the space
@@ -425,6 +370,7 @@ struct KeyboardLayout: Equatable, Sendable {
     /// The two halves' inner edges while the keyboard is split (the Duo unfolded upright, as
     /// Apple's is there); nil otherwise.
     let split: SplitGeometry?
+
     init(
         width: CGFloat,
         orientation: KeyboardOrientation = .portrait,
@@ -433,7 +379,6 @@ struct KeyboardLayout: Equatable, Sendable {
         showsGlobe: Bool = false,
         showsEmoji: Bool = false,
         horizontalInset: CGFloat = 0,
-        language: KeyboardLanguage = .english,
         posture: KeyboardPosture = .phone,
         windowInset: CGFloat = 0,
         phoneSize: KeyboardPhoneSize = .regular,
@@ -444,10 +389,7 @@ struct KeyboardLayout: Equatable, Sendable {
         self.orientation = orientation
         self.layer = layer
         self.field = field
-        self.showsGlobe = showsGlobe
-        self.showsEmoji = showsEmoji
         self.horizontalInset = max(0, horizontalInset)
-        self.language = language
         self.posture = posture
         // The letters page in a text field only (not web search, whose `.` is Apple's).
         self.commaPeriodKeys = commaPeriodKeys && layer == .letters && field == .text
@@ -511,7 +453,7 @@ struct KeyboardLayout: Equatable, Sendable {
     /// Where the suggestion / undo strip sits.
     var stripFrame: CGRect {
         let full = stripBarFrame
-        guard let dictate = key(.dictate), dictate.row < 0 else { return full }
+        guard let dictate = key(.dictate) else { return full }
         let reserved = metrics.appleBar ? KeyboardMetrics.appleIconCellWidth : dictate.frame.width + metrics.side + metrics.gap
         return CGRect(x: full.minX, y: full.minY, width: full.width - reserved, height: full.height)
     }
@@ -567,7 +509,7 @@ struct KeyboardLayout: Equatable, Sendable {
     }
 
     /// A letter key's width on a 10-key row. Shift, delete and the bottom row are sized
-    /// from it in every language, as Apple's are.
+    /// from it, as Apple's are.
     var letterWidth: CGFloat {
         if isSplit { return SplitGeometry.keyWidth }
         return Self.letterWidth(innerWidth: width - 2 * horizontalInset, metrics: metrics)
@@ -609,7 +551,7 @@ struct KeyboardLayout: Equatable, Sendable {
             width: bubbleWidth,
             height: bubbleHeight
         )
-        return KeyBalloon(keyFrame: key.frame, bubble: bubble)
+        return KeyBalloon(bubble: bubble)
     }
 
     // MARK: - Building
@@ -645,19 +587,18 @@ struct KeyboardLayout: Equatable, Sendable {
         let innerWidth = width - 2 * inset
         let rows = characterRows(for: layer)
         let lw = letterWidth(innerWidth: innerWidth, metrics: m)
-        let modW = modifierWidth(letterWidth: lw, gap: m.gap, metrics: m)
+        let modW = modifierWidth(letterWidth: lw, metrics: m)
         let left = inset + m.side
         let right = width - inset - m.side
 
         func rowY(_ row: Int) -> CGFloat {
-            return m.stripArea + m.keysTop + CGFloat(row) * (m.keyHeight + m.rowGap)
+            m.stripArea + m.keysTop + CGFloat(row) * (m.keyHeight + m.rowGap)
         }
 
         var drawn: [(kind: KeyKind, row: Int, frame: CGRect, label: String)] = []
 
         func add(_ kind: KeyKind, row: Int, x: CGFloat, w: CGFloat, label: String) {
-            let h = row == 3 ? m.bottomRowHeight : m.keyHeight
-            drawn.append((kind, row, CGRect(x: x, y: rowY(row), width: w, height: h), label))
+            drawn.append((kind, row, CGRect(x: x, y: rowY(row), width: w, height: m.keyHeight), label))
         }
 
         func addCharacters(_ chars: [String], row: Int, startX: CGFloat, keyWidth: CGFloat) {
@@ -673,10 +614,8 @@ struct KeyboardLayout: Equatable, Sendable {
             return inset + (innerWidth - total) / 2
         }
 
-        // Rows 1 and 2.
         for row in 0..<2 {
-            let chars = rows[row]
-            addCharacters(chars, row: row, startX: centredStart(count: chars.count, keyWidth: lw), keyWidth: lw)
+            addCharacters(rows[row], row: row, startX: centredStart(count: rows[row].count, keyWidth: lw), keyWidth: lw)
         }
 
         // Row 3: shift (or the symbol-page switch), the middle keys, delete.
@@ -697,7 +636,7 @@ struct KeyboardLayout: Equatable, Sendable {
         }
         add(.delete, row: 2, x: right - modW, w: modW, label: "delete")
 
-        // Row 4: 123/ABC, globe?, emoji?, space, field extras (@ . / . /), Afterword, return.
+        // Row 4: 123/ABC, globe?, emoji?, space, field extras (@ . / . /), return.
         // Apple's portrait bottom row stands on row 3's letter columns. On a 40 pt-tall one the
         // emoji key takes only the middle of its keycap, as Apple's does; the Duo unfolded and
         // turned is 41.7 pt tall but keeps its emoji key's whole keycap (`emojiTakesTheMiddle`).
@@ -729,7 +668,7 @@ struct KeyboardLayout: Equatable, Sendable {
                 let w = i == 0 && leadColumn != 1 ? leadColumn * pitch - m.gap : lw
                 add(kind, row: 3, x: left + column * pitch, w: w, label: label)
             }
-            let spaceStart = lead.isEmpty ? left : left + (leadColumn + CGFloat(lead.count - 1)) * pitch
+            let spaceStart = left + (leadColumn + CGFloat(lead.count - 1)) * pitch
             let spaceEnd = returnStart - m.gap
             add(.space, row: 3, x: spaceStart, w: max(lw, spaceEnd - spaceStart), label: "space")
             add(.returnKey, row: 3, x: returnStart, w: right - returnStart, label: "return")
@@ -738,8 +677,7 @@ struct KeyboardLayout: Equatable, Sendable {
             // Apple's portrait bottom row stands on row 3's letter columns: 123 (and emoji, or
             // the globe on a Home-button iPhone) share the width from the edge to z's right edge,
             // the space bar runs from x to n, and return from m to the edge. With no emoji key
-            // (Emoji not among the keyboards), Apple's 123 takes the whole first block. Afterword's Afterword
-            // key, left or right of space, comes out of the space bar. In a web search field
+            // (Emoji not among the keyboards), Apple's 123 takes the whole first block. In a web search field
             // Apple's return is 1.75 keys' pitch wide and a `.` one pitch wide stands before it
             // (iPhone 17 Pro, iOS 26.5 and 27.2), so the space bar ends a quarter pitch sooner.
             let pitch = lw + m.gap
@@ -751,12 +689,10 @@ struct KeyboardLayout: Equatable, Sendable {
             let emojiInColumn = showsEmoji && showsGlobe
             if showsEmoji, !emojiInColumn { block.append((.emoji, "emoji")) }
             var x = left
-            if !block.isEmpty {
-                let blockW = (blockEnd - left - CGFloat(block.count - 1) * m.gap) / CGFloat(block.count)
-                for (kind, label) in block {
-                    add(kind, row: 3, x: x, w: blockW, label: label)
-                    x += blockW + m.gap
-                }
+            let blockW = (blockEnd - left - CGFloat(block.count - 1) * m.gap) / CGFloat(block.count)
+            for (kind, label) in block {
+                add(kind, row: 3, x: x, w: blockW, label: label)
+                x += blockW + m.gap
             }
             if emojiInColumn {
                 add(.emoji, row: 3, x: x, w: lw, label: "emoji")

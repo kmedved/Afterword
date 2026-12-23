@@ -1,5 +1,5 @@
-import AfterwordCore
 import Foundation
+import AfterwordCore
 
 /// The field as the keys read it: the text around the cursor, a selection, and which field.
 struct TranslationFieldSnapshot: Equatable {

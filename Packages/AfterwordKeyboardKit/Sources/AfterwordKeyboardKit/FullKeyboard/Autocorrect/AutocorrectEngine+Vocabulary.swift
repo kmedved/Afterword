@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// Afterword's vocabulary list (`CustomVocabularySettings.terms`) and learned dictation spellings as
 /// the keys use them: programmer slang, names and other words the dictionary doesn't know are

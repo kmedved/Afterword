@@ -1,7 +1,6 @@
 import CoreGraphics
 import Foundation
 import QuartzCore
-import AfterwordCore
 
 /// Settings › Labs › Adaptive touch, on until turned off. In the App Group so the app and
 /// the keyboard both see the switch and the reset; only quantized bias statistics live in
@@ -88,7 +87,6 @@ struct AdaptiveTouchGeometry: Equatable, Sendable {
     }
 
     var key: UInt64
-    var language: String
     var letters: [Unicode.Scalar]
     var frames: [CGRect]
     var hitFrames: [CGRect]
@@ -185,7 +183,6 @@ struct AdaptiveTouchGeometry: Equatable, Sendable {
             }
         }
 
-        self.language = layout.language.rawValue
         self.letters = letters
         self.frames = frames
         self.hitFrames = hitFrames

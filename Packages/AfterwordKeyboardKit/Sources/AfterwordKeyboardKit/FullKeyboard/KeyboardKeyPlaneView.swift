@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// Draws the keys and turns touches into `FullKeyboardEngine` calls. The Afterword and globe
 /// keys are real controls laid over their slots by `FullKeyboardView`; this view only
@@ -60,7 +59,7 @@ final class KeyboardKeyPlaneView: UIView {
     /// over half of a keystroke's main-thread time.
     private let spaceBar = CALayer()
     private var heldTints: [CALayer] = []
-    /// Settings › Keyboard › Swipe typing, while it's on for the layout's language; its trail draws
+    /// Settings › Keyboard › Swipe typing, while it's on; its trail draws
     /// above the keys.
     var swipe: SwipeTyping? {
         didSet {
@@ -164,7 +163,7 @@ final class KeyboardKeyPlaneView: UIView {
         let hideGlyphs = hidesGlyphs
         lastDrawnLayoutRevision = engine.layoutRevision
         lastDrawnLayer = layout.layer
-        lastDrawnUppercase = engine.keycapsUppercase
+        lastDrawnUppercase = engine.isUppercase
         lastDrawnShift = engine.shift
         lastDrawnPressed = pressed
         lastDrawnHideGlyphs = hideGlyphs
@@ -183,10 +182,6 @@ final class KeyboardKeyPlaneView: UIView {
             context.setAlpha(keycapAlpha)
             // Keycaps on whole device pixels, as Apple draws them: crisp edges, not half-covered ones.
             let frame = pixelAligned(key.frame)
-            // Row 4's labels sit where they would on Apple's taller row 4 (`bottomRowTrim`).
-            let labelFrame = key.row == 3
-                ? CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: frame.height + layout.metrics.bottomRowTrim)
-                : frame
             if layout.isNumberPad, key.kind != .dictate, key.kind != .globe {
                 drawNumberPadKey(key, in: frame, pressed: pressed.contains(key.kind), landscape: layout.orientation == .landscape, context: context, radius: radius, showGlyphs: showGlyphs)
                 continue
@@ -199,7 +194,7 @@ final class KeyboardKeyPlaneView: UIView {
                 let fill = pressed.contains(key.kind) ? palette.keyHeldFill : palette.keyFill
                 context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
                 guard showGlyphs() else { continue }
-                drawCharacterLabel(key, in: labelFrame, isLandscape: isLandscape, labelScale: labelScale)
+                drawCharacterLabel(key, in: frame, isLandscape: isLandscape, labelScale: labelScale)
             case .returnKey:
                 let isPressed = pressed.contains(.returnKey) && returnIsEnabled
                 let isAction = returnStyle.isAction && !hideGlyphs
@@ -222,7 +217,7 @@ final class KeyboardKeyPlaneView: UIView {
                 guard showGlyphs() else { continue }
                 drawSymbol(
                     returnStyle.symbol,
-                    in: labelFrame,
+                    in: frame,
                     color: ink,
                     pointSize: isLandscape ? 18 : 19,
                     weight: activeAction ? .medium : .regular,
@@ -238,12 +233,12 @@ final class KeyboardKeyPlaneView: UIView {
                 case .on: "shift.fill"
                 case .locked: "capslock.fill"
                 }
-                drawSymbol(symbol, in: labelFrame, color: palette.keyText, pointSize: isLandscape ? 18 : 19, yOffset: isLandscape ? -0.16 : 0.67)
+                drawSymbol(symbol, in: frame, color: palette.keyText, pointSize: isLandscape ? 18 : 19, yOffset: isLandscape ? -0.16 : 0.67)
             case .delete:
                 let lit = pressed.contains(.delete)
                 context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
                 guard showGlyphs() else { continue }
-                drawSymbol(lit ? "delete.left.fill" : "delete.left", in: labelFrame, color: palette.keyText, pointSize: isLandscape ? 18.5 : 19, yOffset: isLandscape ? -0.16 : 0.33)
+                drawSymbol(lit ? "delete.left.fill" : "delete.left", in: frame, color: palette.keyText, pointSize: isLandscape ? 18.5 : 19, yOffset: isLandscape ? -0.16 : 0.33)
             case .layerSwitch:
                 let lit = pressed.contains(key.kind)
                 context.fillKeycap(frame, fill: lit ? palette.keyHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
@@ -257,18 +252,18 @@ final class KeyboardKeyPlaneView: UIView {
                     : key.label == "#+=" ? LabelStyle.symbolsPageKey
                     : LabelStyle(size: 15.5, yOffset: 0)
                 style = style.scaled(by: labelScale)
-                drawText(key.label, in: labelFrame, font: style.font, color: palette.keyText, yOffset: style.yOffset)
+                drawText(key.label, in: frame, font: style.font, color: palette.keyText, yOffset: style.yOffset)
             case .globe:
                 let lit = pressed.contains(.globe)
                 context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
                 guard showGlyphs() else { continue }
-                drawSymbol("globe", in: labelFrame, color: palette.keyText, pointSize: isLandscape ? 16 : 19, yOffset: isLandscape ? 0 : -1)
+                drawSymbol("globe", in: frame, color: palette.keyText, pointSize: isLandscape ? 16 : 19, yOffset: isLandscape ? 0 : -1)
             case .emoji:
                 let lit = pressed.contains(.emoji)
                 let fill = lit ? palette.functionHeldFill : palette.keyFill
                 context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
                 guard showGlyphs() else { continue }
-                drawEmojiFace(in: labelFrame, diameter: isLandscape ? 18 : 19, context: context, keyFill: fill)
+                drawEmojiFace(in: frame, diameter: isLandscape ? 18 : 19, context: context, keyFill: fill)
             }
         }
     }
@@ -345,8 +340,8 @@ final class KeyboardKeyPlaneView: UIView {
     /// the symbol's.
     private func drawCharacterLabel(_ key: KeyboardKey, in frame: CGRect, isLandscape: Bool, labelScale: CGFloat) {
         let layout = engine.layout
-        var label = Self.keycapLabel(engine.keycapLabel(for: key))
-        let isUpperLetter = layout.layer == .letters && engine.keycapsUppercase && label.first?.isUppercase == true
+        var label = Self.keycapLabel(engine.displayLabel(for: key))
+        let isUpperLetter = layout.layer == .letters && engine.isUppercase && label.first?.isUppercase == true
         var style = isLandscape
             ? (isUpperLetter ? Self.landscapeCapital
                 : label.first?.isLetter == true ? Self.landscapeLowercase
@@ -388,7 +383,6 @@ final class KeyboardKeyPlaneView: UIView {
             withAttributes: attributes
         )
     }
-
 
     /// Apple's emoji key shows a grinning face that no public SF Symbol has (iOS 27.2: an open
     /// mouth with a band of teeth; Afterword drew face.smiling, a closed smile, at 16 pt turned).
@@ -790,7 +784,7 @@ final class KeyboardKeyPlaneView: UIView {
         let hideGlyphs = hidesGlyphs
         guard lastDrawnLayoutRevision == engine.layoutRevision,
               lastDrawnLayer == layout.layer,
-              lastDrawnUppercase == engine.keycapsUppercase,
+              lastDrawnUppercase == engine.isUppercase,
               lastDrawnShift == engine.shift,
               lastDrawnHideGlyphs == hideGlyphs,
               glyphFade == nil else {
@@ -886,7 +880,6 @@ final class KeyboardKeyPlaneView: UIView {
         finishDeleteSwipe(for: id)
         engine.touchCancelled(id: id)
     }
-
 
     func cancelAllTouches() {
         touchIDs.removeAll()

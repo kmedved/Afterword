@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// The space bar's trackpad, as Apple's moves it (`TrackpadCursor`): held, it moves the cursor
 /// through the text in two dimensions, faster the faster the finger.
@@ -50,14 +49,13 @@ extension FullKeyboardEngine {
             onHoldSpaceDictate?()
             return
         }
-        startTrackpad(&touch, id: id, hold: true, time: nil)
+        startTrackpad(&touch, id: id)
     }
 
-    /// A space bar touch moved to `point`: true once it's the keys' to keep (a language swipe,
-    /// or the trackpad moving the cursor), false while it may still be a tap. Only the hold
-    /// starts the trackpad, as on Apple's: a quick tap that drifted 10 pt or more used to start
-    /// it with one language and type no space (TestFlight build 56, iPhone Duo), where Apple's
-    /// types one (iOS 27.2: taps of 60 to 150 ms sliding 8 to 24 pt, slides of 40 pt in 150 ms).
+    /// A space bar touch moved to `point`: true once it's the trackpad moving the cursor, false
+    /// while it may still be a tap. Only the hold starts the trackpad, as on Apple's: a quick tap
+    /// that drifted 10 pt or more used to start it and type no space (TestFlight build 56, iPhone
+    /// Duo), where Apple's types one (iOS 27.2: taps of 60 to 150 ms sliding 8 to 24 pt, slides of 40 pt in 150 ms).
     func moveSpaceBar(_ touch: inout ActiveTouch, id: Int, to point: CGPoint, time: TimeInterval?) -> Bool {
         guard touch.isTrackpad else { return false }
         let offset = trackpadStep(&touch, to: point, time: time ?? clock())
@@ -65,9 +63,8 @@ extension FullKeyboardEngine {
         return true
     }
 
-    private func startTrackpad(_ touch: inout ActiveTouch, id: Int, hold: Bool, time: TimeInterval?) {
-        // A held space moves the cursor: the run it would have followed is in the field already.
-        let startTime = time ?? clock()
+    private func startTrackpad(_ touch: inout ActiveTouch, id: Int) {
+        let startTime = clock()
         touch.isTrackpad = true
         touch.trackpadPath = [TrackpadCursor.Sample(time: startTime, point: touch.point)]
         touch.trackpad = TrackpadCursor.State(

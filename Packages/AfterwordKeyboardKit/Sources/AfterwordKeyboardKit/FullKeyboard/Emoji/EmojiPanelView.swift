@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// The emoji panel (Settings › Keyboard › Emoji), in place of the strip and the keys: a row of
 /// emoji for what you just typed, then a grid that scrolls sideways through what you use
@@ -9,7 +8,6 @@ import AfterwordCore
 final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionViewDelegate {
     struct Section {
         let title: String
-        let symbol: String
         let entries: [Int]
     }
 
@@ -29,15 +27,6 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
     var onDeleteRepeat: ((TimeInterval) -> Void)?
     var onLetters: (() -> Void)?
     var onSearch: (() -> Void)?
-    /// The search button, whose search the letter keys type into: the dictation bar, which has
-    /// none, hides it and the suggestions take its room.
-    var showsSearch = true {
-        didSet {
-            guard showsSearch != oldValue else { return }
-            searchButton.isHidden = !showsSearch
-            setNeedsLayout()
-        }
-    }
     /// A key went down (click and haptic), or a tone was stepped over.
     var onKeyDown: (() -> Void)?
     var onSelectionStep: (() -> Void)?
@@ -184,13 +173,13 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         self.suggestions = suggestions
         suggestionRow.setItems(suggestions.map { (display(for: $0), library.name(of: $0)) })
         var sections: [Section] = []
-        sections.append(Section(title: String(localized: "Frequently used"), symbol: "clock", entries: frequent))
+        sections.append(Section(title: String(localized: "Frequently used"), entries: frequent))
         var byCategory = Array(repeating: [Int](), count: EmojiCategory.allCases.count)
         for (index, entry) in library.entries.enumerated() {
             byCategory[entry.category.rawValue].append(index)
         }
         for category in EmojiCategory.allCases {
-            sections.append(Section(title: category.title, symbol: category.symbol, entries: byCategory[category.rawValue]))
+            sections.append(Section(title: category.title, entries: byCategory[category.rawValue]))
         }
         self.sections = sections
         layoutKey = nil
@@ -253,7 +242,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         let buttonSide = min(36, line.height - 8)
         searchButton.frame = CGRect(x: row.minX + side, y: line.midY - buttonSide / 2, width: buttonSide + 4, height: buttonSide)
         searchButton.layer.cornerRadius = 10
-        let rowStart = showsSearch ? searchButton.frame.maxX + 4 : row.minX + side
+        let rowStart = searchButton.frame.maxX + 4
         suggestionRow.frame = CGRect(x: rowStart, y: line.minY, width: row.maxX - side - rowStart, height: line.height)
         let hairline = 1 / max(1, traitCollection.displayScale)
         rowSeparator.frame = CGRect(x: row.minX + side, y: row.maxY - hairline, width: row.width - 2 * side, height: hairline)
@@ -511,7 +500,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         let width = cell.width + KeyBalloon.extraWidth
         let x = max(2, min(bounds.width - 2 - width, cell.midX - width / 2))
         let bubble = CGRect(x: x, y: max(0, cell.minY - KeyBalloon.neck - KeyBalloon.bubbleHeight), width: width, height: KeyBalloon.bubbleHeight)
-        return KeyBalloon(keyFrame: cell, bubble: bubble)
+        return KeyBalloon(bubble: bubble)
     }
 
     // MARK: - Skin tones
@@ -633,8 +622,6 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         callout.show(nil, label: "")
     }
 }
-
-
 
 private extension Array {
     subscript(safe index: Int) -> Element? {

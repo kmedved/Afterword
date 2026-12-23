@@ -1,7 +1,6 @@
 import CoreGraphics
 import Darwin
 import Foundation
-import AfterwordCore
 
 extension SwipeDecoder {
     /// Empirical Bayes per-key 2D touch offset and anisotropic spread in key pitches.
@@ -105,16 +104,8 @@ extension SwipeDecoder {
             return nil
         }
 
-        private static let english: KeyGaussians? = loadBundled("en")
-
-        static func bundled(_ language: String) -> KeyGaussians? {
-            language == "en" ? english : nil
-        }
-
-        private static func loadBundled(_ language: String) -> KeyGaussians? {
-            let url = KeyboardKitResources.url(forResource: language, withExtension: "hxkg")
-            return url.flatMap { KeyGaussians(url: $0) }
-        }
+        static let bundled = KeyboardKitResources.url(forResource: KeyboardLanguage.code, withExtension: "hxkg")
+            .flatMap { KeyGaussians(url: $0) }
     }
 
     static func isStandardQwerty(_ keys: TypingDecoder.Keys) -> Bool {

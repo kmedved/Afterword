@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import AfterwordCore
 
 /// The text field the keys type into. `UITextDocumentProxy` in the keyboard; a fake in tests.
 @MainActor
@@ -70,7 +69,6 @@ final class DocumentProxyTextTarget: KeyboardTextTarget {
     func deleteBackward() { proxy()?.deleteBackward() }
     func adjustTextPosition(byCharacterOffset offset: Int) { proxy()?.adjustTextPosition(byCharacterOffset: offset) }
 }
-
 
 /// Unified shadow tracker (`HostShadowText`) around Afterword's own `insertText` and `deleteBackward`
 /// calls. UIKit delivers `UIInputViewController.textDidChange` asynchronously after Afterword's own

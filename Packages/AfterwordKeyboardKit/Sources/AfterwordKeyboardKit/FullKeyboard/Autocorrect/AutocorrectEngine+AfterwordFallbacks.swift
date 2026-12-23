@@ -12,11 +12,9 @@ import UIKit
 extension AutocorrectEngine {
     func afterwordShortWordSpellFallback(for token: String) -> String? {
         let lower = token.lowercased()
-        guard language == .english,
-              token.count >= 4, token.count <= 12,
+        guard token.count >= 4, token.count <= 12,
               !token.contains("'"),
               let model = decoder?.model,
-              model.language == "en",
               model.index(of: lower) == nil,
               !knowsAsTyped(token),
               properNoun(for: token) == nil,

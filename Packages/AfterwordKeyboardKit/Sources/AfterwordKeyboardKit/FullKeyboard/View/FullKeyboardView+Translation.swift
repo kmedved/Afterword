@@ -1,5 +1,5 @@
-import AfterwordCore
 import UIKit
+import AfterwordCore
 
 /// The 中 key's state, kept by `FullKeyboardView` (`translation`).
 @MainActor
@@ -56,7 +56,6 @@ final class KeyboardTranslationState {
         let after: String
         let document: UUID?
     }
-
 
     /// Counts the keys' own edits in the field, so a hold's translation coming back after more
     /// typing never replaces text by where it happens to sit.

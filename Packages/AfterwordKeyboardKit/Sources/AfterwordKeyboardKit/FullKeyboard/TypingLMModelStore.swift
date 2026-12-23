@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// Settings › Labs › Smart context autocorrect's typing model: one multilingual language model
 /// that reads the sentence before the word being typed. Afterword downloads it as one pinned release

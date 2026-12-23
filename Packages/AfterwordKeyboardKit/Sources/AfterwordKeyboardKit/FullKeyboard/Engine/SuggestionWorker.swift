@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// Immutable work handed to the strip's serial queue. UIKit dictionaries, user defaults
 /// and the live word buffer stay on the main actor. Space builds the same snapshot and
@@ -162,24 +161,25 @@ final class SuggestionWorker: @unchecked Sendable {
 struct SuggestionStripState {
     private var contextPrefix: String?
     private var layoutRevision = -1
-    var language: KeyboardLanguage?
     private var staleTail: [KeyboardSuggestion] = []
 
-    mutating func clear(contextPrefix: String?, layoutRevision: Int, language: KeyboardLanguage) {
+    mutating func clear(contextPrefix: String?, layoutRevision: Int) {
         staleTail = []
         self.contextPrefix = contextPrefix
         self.layoutRevision = layoutRevision
-        self.language = language
     }
 
-    mutating func recordFresh(before: String?, layoutRevision: Int, language: KeyboardLanguage) {
+    /// The keys read other words now: nothing on the strip carries over.
+    mutating func forget() { contextPrefix = nil }
+
+    mutating func recordFresh(before: String?, layoutRevision: Int) {
         let prefix: String
         if let before, let token = AutocorrectEngine.currentToken(in: before), before.hasSuffix(token) {
             prefix = String(before.dropLast(token.count))
         } else {
             prefix = before ?? ""
         }
-        clear(contextPrefix: prefix, layoutRevision: layoutRevision, language: language)
+        clear(contextPrefix: prefix, layoutRevision: layoutRevision)
     }
 
     mutating func carriedTail(
@@ -187,7 +187,6 @@ struct SuggestionStripState {
         token: String,
         current: [KeyboardSuggestion],
         layoutRevision: Int,
-        language: KeyboardLanguage,
         display: ([KeyboardSuggestion]) -> [KeyboardSuggestion]
     ) -> [KeyboardSuggestion] {
         let prefix = before.flatMap { $0.hasSuffix(token) ? String($0.dropLast(token.count)) : nil }
@@ -200,13 +199,11 @@ struct SuggestionStripState {
         let sameContext = prefix != nil
             && contextPrefix == prefix
             && self.layoutRevision == layoutRevision
-            && self.language == language
         for item in display(previousTail) where !staleTail.contains(item) {
             staleTail.append(item)
         }
         contextPrefix = prefix
         self.layoutRevision = layoutRevision
-        self.language = language
         return sameContext ? previousTail : []
     }
 

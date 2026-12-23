@@ -88,7 +88,7 @@ final class TypingRegressionTests: XCTestCase {
 
     private func type(_ words: String, into field: Field) throws -> (text: String, suggestions: [KeyboardSuggestion]) {
         let corrector = AutocorrectEngine()
-        corrector.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled("en")))
+        corrector.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled))
         let engine = FullKeyboardEngine(suggestionExecution: .immediate, target: field, autocorrect: corrector)
         var time = 100.0
         engine.clock = { time }
@@ -129,7 +129,7 @@ final class TypingRegressionTests: XCTestCase {
     func testLiteralAndSearchFieldsKeepPunctuationStraightAndTakeNoSwipes() throws {
         func engine(for field: Field) throws -> FullKeyboardEngine {
             let corrector = AutocorrectEngine()
-            corrector.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled("en")))
+            corrector.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled))
             let engine = FullKeyboardEngine(suggestionExecution: .immediate, target: field, autocorrect: corrector)
             engine.configureForField()
             return engine

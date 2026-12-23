@@ -1,13 +1,13 @@
 import Foundation
 
-/// The keyboard's language. Afterword types English only (the bundled typing model, swipe
-/// kinematics, names, spellings and emoji index are English's), so Hex's other layouts and their
-/// rules are left out; `scripts/sync-hex-keyboard.py` drops this file (see UPSTREAM.md).
-enum KeyboardLanguage: String, Equatable, Hashable, Sendable {
-    case english = "en"
-
+/// English, the one language Afterword's keyboard types: the bundled typing model, swipe
+/// kinematics, names, spellings and emoji index are English's. Hex's other layouts and their
+/// rules are left out, so `scripts/sync-hex-keyboard.py` skips this file (see UPSTREAM.md).
+enum KeyboardLanguage {
+    /// The name of its resources (`en.hextm`, `en.names`, …), and what a saved correction carries.
+    static let code = "en"
     /// `UIInputViewController.primaryLanguage`, so the host spells in it too.
-    var inputModeLanguage: String { "en-US" }
+    static let inputMode = "en-US"
 
     /// The major version of iOS, for where Apple's keyboard differs between versions
     /// (`KeyboardMetrics.appleRowsAreIOS26`). Tests set it.

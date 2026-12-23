@@ -1,11 +1,12 @@
 import Darwin
 import Foundation
-import AfterwordCore
 
-/// One of the keyboard's own sorted word lists beside a language's typing model: `<code>.valid`, the real words outside the model (`build-valid-words.py`), and
-/// `<code>.capitals`, how often the books write a word with a capital (`build-capitals.py`).
+/// One of the keyboard's own sorted word lists beside the typing model: `en.valid`, the real
+/// words outside the model (`build-valid-words.py`), `en.names`, how often the books write a word
+/// with a capital, and `en.spellings`, words people write with capitals ("GitHub").
 /// One lowercase NFC spelling per line, alone or followed by a tab and a number (a cost, a
-/// percent), sorted by its UTF-8 bytes, newline-terminated. The file is memory-mapped read-only, like the `.hextm` models,
+/// percent) or a spelling, sorted by its UTF-8 bytes, newline-terminated. The file is memory-mapped
+/// read-only, like the `.hextm` model,
 /// and searched in place by bisection: no copy and no set, so a 5 MB list costs only the clean
 /// pages its lookups touch, which iOS can drop under pressure.
 final class BundledWordList: @unchecked Sendable {
@@ -36,7 +37,7 @@ final class BundledWordList: @unchecked Sendable {
         line(of: word) != nil
     }
 
-    /// The number after `word`'s tab (a `.capitals` percent, a `.valid` cost), or nil when the
+    /// The number after `word`'s tab (a `.names` percent, a `.valid` cost), or nil when the
     /// list lacks the word or its line has none.
     func value(of word: String) -> Int? {
         guard let (end, next) = line(of: word), end < next else { return nil }
@@ -84,69 +85,27 @@ final class BundledWordList: @unchecked Sendable {
         }
     }
 
-    /// A language's list in the keyboard's bundle (`kind` "valid" or "capitals"), mapped once per
-    /// process; nil when the build has none, as `TypingDecoderModel.bundled` finds the model.
-    @MainActor static func bundled(_ language: String, _ kind: String = "valid") -> BundledWordList? {
-        let name = language + "." + kind
-        if let cached = loaded[name] { return cached }
-        let url = KeyboardKitResources.url(forResource: language, withExtension: kind)
-        let list = url.flatMap { BundledWordList(url: $0) }
-        loaded[name] = list
-        return list
-    }
+    /// The keyboard's lists, each mapped once per process.
+    static let valid = bundled("valid")
+    static let names = bundled("names")
+    static let spellings = bundled("spellings")
 
-    @MainActor private static var loaded: [String: BundledWordList?] = [:]
+    private static func bundled(_ kind: String) -> BundledWordList? {
+        KeyboardKitResources.url(forResource: KeyboardLanguage.code, withExtension: kind).flatMap { BundledWordList(url: $0) }
+    }
 }
 
-/// A language's own words: its typing model's and its `BundledWordList`'s. Where the keyboard has both, they
-/// alone say whether a spelling is a word, not the phone's dictionary, which iOS may not have
-/// for the language or may have take any letters for one (iOS 27.2 simulator: `nb_NO`, `pl_PL`).
+/// The keyboard's own words: its typing model's and `en.valid`'s, which augment `UITextChecker`.
 struct BundledOwnWords: Sendable {
-    /// A word the books write with a capital this often is a name: typed all lowercase it is no
-    /// word, so autocorrect gives it its capital ("paris" -> "Paris", "jean" -> "Jean"), as
-    /// `UITextChecker` does with a word it knows only capitalised (Android's `TypingWord`: 95).
-    static let nameShare = 95
-
-    let language: String
     let model: TypingDecoderModel
     let list: BundledWordList
-    /// `<code>.capitals`, when the keyboard ships one: names and other words the books write with
-    /// a capital, with how often they do (50–100).
-    var capitals: BundledWordList?
 
-    /// Whether `word` is one, case-folded ("Żółw" is "żółw"; lists are lowercase) and with ’ read
-    /// as '; a name typed all lowercase isn't ("paris"), its capitalised form is ("Paris"). The
-    /// list lookups allocate nothing; folding a word with a capital or a ’ copies it.
+    /// Whether `word` is one, case-folded and with ’ read as '. The lookups allocate nothing;
+    /// folding a word with a capital or a ’ copies it.
     func knows(_ word: String) -> Bool {
         guard !word.isEmpty else { return true }
-        let typedLower = !word.contains(where: \.isUppercase)
-        var lower = typedLower ? word : word.lowercased()
+        var lower = word.contains(where: \.isUppercase) ? word.lowercased() : word
         if lower.contains("\u{2019}") { lower = lower.replacingOccurrences(of: "\u{2019}", with: "'") }
-        let share = capitals?.value(of: lower)
-        if typedLower, lower.count >= 2, let share, share >= Self.nameShare { return false }
-        return model.index(of: lower) != nil || list.contains(lower) || share != nil
+        return model.index(of: lower) != nil || list.contains(lower)
     }
-
-    /// Whether `word`, typed all lowercase, is one the books capitalise only part of the time
-    /// (50–94%: "tom", "mary", also ordinary words or capped as such): the phone's dictionary,
-    /// where it works, decides whether it is a name (`SystemTextChecker.isWordValid`).
-    func mayBeName(_ word: String) -> Bool {
-        guard word.count >= 2, !word.contains(where: \.isUppercase), let share = capitals?.value(of: word) else { return false }
-        return share < Self.nameShare
-    }
-}
-
-@MainActor
-extension AutocorrectEngine {
-    /// Gives this engine's spelling dictionary the decoder model's language's own words, when the
-    /// keyboard ships a list for it, or takes them away. Called whenever `decoder` changes.
-    func useOwnWords(_ model: TypingDecoderModel?) {
-        guard let system = checker as? SystemTextChecker else { return }
-        system.ownWords = model.flatMap { model in
-            BundledWordList.bundled(model.language).map {
-                BundledOwnWords(language: model.language, model: model, list: $0, capitals: BundledWordList.bundled(model.language, "capitals"))
-            }
-        }
-    }
-
 }

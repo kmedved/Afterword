@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// Add to vocabulary from the strip: hold the word you typed (the strip's left slot) and the
 /// strip offers it; the chip adds it to the personal dictionary's terms (`KeyboardPreferences`

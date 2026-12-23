@@ -9,7 +9,7 @@ import XCTest
 @MainActor
 final class AfterwordTypingFixesTests: XCTestCase {
     private func makeEngine(width: CGFloat = 402) throws -> (AutocorrectEngine, TypingDecoderModel, TypingDecoder.Keys) {
-        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let model = try XCTUnwrap(TypingDecoderModel.bundled)
         let keys = try XCTUnwrap(TypingDecoder.Keys(layout: KeyboardLayout(width: width)))
         let ac = AutocorrectEngine(checker: SystemTextChecker(), learnedWords: LearnedWordsStore(defaults: nil))
         ac.decoder = TypingDecoder(model: model)
@@ -130,7 +130,7 @@ final class AfterwordTypingFixesTests: XCTestCase {
         struct Item: Decodable { let expected: String }
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("TypingPolicySuites", isDirectory: true)
-        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let model = try XCTUnwrap(TypingDecoderModel.bundled)
         let keys = try XCTUnwrap(TypingDecoder.Keys(layout: KeyboardLayout(width: 402)))
         let checker = SystemTextChecker()
 
