@@ -51,14 +51,27 @@ public struct ImportPlanner {
     public func makePlan() -> ImportPlan {
         var problems: [String] = []
         var candidates: [ImportCandidate] = []
+        var unlistedAudioFiles: Int?
         for reader in readers {
-            do {
-                candidates += try reader.candidates()
-            } catch let error as ImportSourceError {
-                problems.append(error.code)
-            } catch {
-                problems.append("\(reader.descriptor.kind.rawValue): unreadable")
+            func noteProblem(_ error: Error) {
+                let code = (error as? ImportSourceError)?.code ?? "\(reader.descriptor.kind.rawValue): unreadable"
+                if !problems.contains(code) { problems.append(code) }
             }
+            var listed: [ImportCandidate] = []
+            do {
+                listed = try reader.candidates()
+                candidates += listed
+            } catch {
+                noteProblem(error)
+                // An archive where every file was renamed also ends up here (unzip finds nothing to extract), so an
+                // unreadable source is still counted; one that is missing, denied or stuck is not.
+                guard case .unreadable(_)? = error as? ImportSourceError else { continue }
+            }
+            do {
+                if let count = try reader.unlistedAudioFiles(listed: listed) {
+                    unlistedAudioFiles = (unlistedAudioFiles ?? 0) + count
+                }
+            } catch { noteProblem(error) }
         }
         progress?("found \(candidates.count) items in \(readers.count) sources")
 
@@ -322,7 +335,8 @@ public struct ImportPlanner {
             reviews: reviews,
             overlaps: overlaps,
             pairs: pairs,
-            sourceProblems: problems
+            sourceProblems: problems,
+            unlistedAudioFiles: unlistedAudioFiles
         )
     }
 

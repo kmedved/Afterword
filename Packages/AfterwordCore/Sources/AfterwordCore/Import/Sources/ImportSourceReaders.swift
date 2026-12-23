@@ -1,5 +1,6 @@
 #if os(macOS)
 import Foundation
+import UniformTypeIdentifiers
 
 /// Problems reading a source, reported as codes (never paths or names).
 public enum ImportSourceError: Error, Equatable, LocalizedError {
@@ -28,6 +29,13 @@ public protocol ImportSourceReader: Sendable {
     func candidates() throws -> [ImportCandidate]
     /// Transcripts for a candidate, bound to `recordingID`. Text stays in memory and goes only to the library.
     func transcripts(for candidate: ImportCandidate, recordingID: UUID) throws -> [Transcript]
+    /// How many audio files the source holds that aren't among `listed` (what `candidates()` returned), or nil when
+    /// the reader doesn't count them.
+    func unlistedAudioFiles(listed: [ImportCandidate]) throws -> Int?
+}
+
+extension ImportSourceReader {
+    public func unlistedAudioFiles(listed: [ImportCandidate]) throws -> Int? { nil }
 }
 
 final class TimeoutResultBox<T>: @unchecked Sendable {
@@ -104,8 +112,9 @@ enum ImportSourceSupport {
 // MARK: - Just Press Record
 
 /// Just Press Record archives: a `.zip` of `YYYY-MM-DD/HH-MM-SS.m4a` folders (as JPR's iCloud export makes) or the
-/// same layout unpacked. `__MACOSX/` resource forks, `.index` files and anything else are ignored. A zip is
-/// extracted (read-only) into the staging directory once.
+/// same layout unpacked. `__MACOSX/` resource forks, `.index` files and anything else are not listed; audio files
+/// under any other name are only counted (`unlistedAudioFiles`). A zip is extracted (read-only) into the staging
+/// directory once.
 public struct JustPressRecordSource: ImportSourceReader {
     public let descriptor: ImportSourceDescriptor
     let stagingDirectory: URL
@@ -161,6 +170,46 @@ public struct JustPressRecordSource: ImportSourceReader {
             }
         }
         return results
+    }
+
+    /// Audio files the default layout doesn't cover (a renamed recording or day folder, an iCloud conflict copy, a
+    /// wrapper folder). Counted from the archive itself, never from an earlier extraction of it.
+    public func unlistedAudioFiles(listed: [ImportCandidate]) throws -> Int? {
+        let what = "Just Press Record archive"
+        let source = URL(fileURLWithPath: descriptor.path)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDirectory) else {
+            throw ImportSourceError.notFound(what)
+        }
+        var paths: [String] = []
+        if isDirectory.boolValue {
+            var complete = true
+            guard let files = FileManager.default.enumerator(
+                at: source, includingPropertiesForKeys: [.isDirectoryKey], options: [.producesRelativePathURLs],
+                errorHandler: { _, _ in
+                    complete = false
+                    return false
+                }
+            ) else { throw ImportSourceError.unreadable(what) }
+            for case let file as URL in files where (try? file.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory != true {
+                paths.append(file.relativePath)
+            }
+            guard complete else { throw ImportSourceError.unreadable(what) }
+        } else {
+            let names = try ImportSourceSupport.run("/usr/bin/unzip", ["-Z1", source.path])
+            paths = String(decoding: names, as: UTF8.self).split(separator: "\n").map(String.init)
+        }
+        let known = Set(listed.map { "\($0.sourceID).m4a" })
+        return paths.filter { Self.isAudioPath($0) && !known.contains($0) }.count
+    }
+
+    /// An audio file by its extension; folders, `__MACOSX/` and AppleDouble (`._`) resource forks are not.
+    static func isAudioPath(_ relative: String) -> Bool {
+        let components = relative.split(separator: "/")
+        guard !relative.hasSuffix("/"), !components.contains("__MACOSX"), let name = components.last, !name.hasPrefix("._") else {
+            return false
+        }
+        return UTType(filenameExtension: (relative as NSString).pathExtension)?.conforms(to: .audio) == true
     }
 
     func candidate(file: URL, relative: String) -> ImportCandidate {

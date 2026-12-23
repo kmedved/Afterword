@@ -481,6 +481,76 @@ struct ImportSourceTests {
         #expect(FileManager.default.fileExists(atPath: zip.path))
     }
 
+    @Test("Just Press Record audio under any other name is counted, printed and fails verify; a plan without the count says so")
+    func justPressRecordUnlistedAudio() async throws {
+        let dir = ImportFixtures.tempDirectory("JPRUnlisted")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let content = dir.appendingPathComponent("content", isDirectory: true)
+        func add(_ relative: String) throws {
+            let url = content.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("audio".utf8).write(to: url)
+        }
+        func zip(_ name: String) throws -> URL {
+            let url = dir.appendingPathComponent(name)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+            process.currentDirectoryURL = content
+            process.arguments = ["-qr", url.path, "."]
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+            return url
+        }
+        let library = dir.appendingPathComponent("Library", isDirectory: true)
+        let staging = dir.appendingPathComponent("staging", isDirectory: true)
+        let env = ["AFTERWORD_DATA_DIR": dir.appendingPathComponent("NotThisLibrary").path]
+        func plan(_ source: URL, _ batch: String) async -> AfterwordImportCLI.Output {
+            await AfterwordImportCLI.run(arguments: ["plan", "--library-root", library.path, "--jpr", source.path,
+                                                     "--staging", staging.path, "--batch", batch], environment: env)
+        }
+        func planURL(_ batch: String) -> URL { staging.appendingPathComponent("\(batch)/plan.json") }
+        func verify(_ batch: String) async -> AfterwordImportCLI.Output {
+            await AfterwordImportCLI.run(arguments: ["verify", "--plan", planURL(batch).path, "--library-root", library.path], environment: env)
+        }
+
+        // Only files the reader lists, forks, and index files: nothing is left out, and the import verifies.
+        try ImportSourceFixtures.writeJPR(root: content, relative: "2025-03-03/10-00-12", samples: ImportFixtures.speechLike(seconds: 20, seed: 11),
+                                          watch: true, recordedAt: Date(timeIntervalSince1970: 1_741_014_012))
+        for ignored in ["__MACOSX/2025-03-03/._Interview.m4a", "2025-03-03/._10-00-12.m4a", "Inbox/x/contents.index"] { try add(ignored) }
+        let clean = await plan(try zip("clean.zip"), "clean")
+        #expect(clean.stdout.contains("audio files not listed (not imported): 0"))
+        let committed = await AfterwordImportCLI.run(arguments: ["commit", "--plan", planURL("clean").path, "--library-root", library.path], environment: env)
+        #expect(committed.exitCode == 0)
+        let passed = await verify("clean")
+        #expect(passed.exitCode == 0 && passed.stdout.contains("PASSED") && passed.stdout.contains("audio files not listed: 0"))
+
+        // A renamed recording, a conflict copy, a renamed day and a wrapper folder are counted, never named.
+        for unlisted in ["2025-03-03/Interview.M4A", "2025-03-03/10-00-12 2.m4a", "Lisbon trip/09-00-00.wav", "Old/2025-03-04/09-00-00.m4a"] { try add(unlisted) }
+        for (source, batch) in [(try zip("renamed.zip"), "zip"), (content, "folder")] {
+            let planned = await plan(source, batch)
+            #expect(planned.stdout.contains("audio files not listed (not imported): 4"))
+            let saved = try String(contentsOf: planURL(batch), encoding: .utf8)
+            for name in ["Interview", "Lisbon", "10-00-12 2"] { #expect(!saved.contains(name) && !planned.stdout.contains(name)) }
+            let failed = await verify(batch)
+            #expect(failed.exitCode == 1 && failed.stdout.contains("sourceAudioNotListed 4") && !failed.stdout.contains("PASSED"))
+        }
+
+        // A plan saved before the count existed still loads and passes, and says how to find out.
+        var old = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: planURL("zip"))) as? [String: Any])
+        #expect(old.removeValue(forKey: "unlistedAudioFiles") as? Int == 4)
+        try JSONSerialization.data(withJSONObject: old).write(to: planURL("zip"))
+        let unknown = await verify("zip")
+        #expect(unknown.exitCode == 0 && unknown.stdout.contains("not listed: unknown") && unknown.stdout.contains("afterword-import plan"))
+
+        // Every file renamed: nothing can be listed, and that is still counted.
+        try FileManager.default.removeItem(at: content)
+        try add("Interview.m4a")
+        let allRenamed = await plan(try zip("all-renamed.zip"), "all")
+        #expect(allRenamed.stdout.contains("audio files not listed (not imported): 1"))
+        #expect(await verify("all").exitCode == 1)
+    }
+
     @Test("Voice Memos without privacy access reports 'needs Full Disk Access or an export folder' without hanging")
     func voiceMemosDenied() throws {
         let dir = ImportFixtures.tempDirectory("VM")

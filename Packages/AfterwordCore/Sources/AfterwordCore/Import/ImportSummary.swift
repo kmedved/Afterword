@@ -23,6 +23,8 @@ public struct ImportSummary: Codable, Sendable, Equatable {
     public var newAudioHours: Double = 0
     public var nearSilentItems = 0
     public var sourceProblems: [String] = []
+    /// See `ImportPlan.unlistedAudioFiles`.
+    public var unlistedAudioFiles: Int?
 
     public static func sourceLabel(_ candidate: ImportCandidate) -> String {
         if candidate.isExistingRecording { return "afterwordLibrary" }
@@ -38,6 +40,7 @@ public struct ImportSummary: Codable, Sendable, Equatable {
     public static func make(_ plan: ImportPlan, calendar: Calendar = Calendar(identifier: .gregorian)) -> ImportSummary {
         var summary = ImportSummary(batchID: plan.batchID)
         summary.sourceProblems = plan.sourceProblems
+        summary.unlistedAudioFiles = plan.unlistedAudioFiles
         for candidate in plan.candidates {
             summary.itemsPerSource[sourceLabel(candidate), default: 0] += 1
             if candidate.nearSilent == true { summary.nearSilentItems += 1 }
@@ -101,6 +104,9 @@ public struct ImportSummary: Codable, Sendable, Equatable {
         }
         var lines = ["Import plan \(batchID)"]
         lines += block("Items per source", itemsPerSource)
+        if let unlistedAudioFiles {
+            lines.append("Just Press Record audio files not listed (not imported): \(unlistedAudioFiles)")
+        }
         lines += block("Planned actions", actions)
         lines.append("Exact-byte duplicates merged: \(exactDuplicatesMerged)")
         lines.append("Same-audio (payload/decoded) duplicates merged: \(payloadDuplicatesMerged)")
