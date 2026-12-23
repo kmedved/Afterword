@@ -99,20 +99,6 @@ public struct LibrarySearch: Sendable, Equatable {
     public var captureDevice: CaptureDevice?
     public var text: String = ""
 
-    public init(
-        sources: [LibrarySourceFilter] = [],
-        tags: [String] = [],
-        testingOnly: Bool = false,
-        captureDevice: CaptureDevice? = nil,
-        text: String = ""
-    ) {
-        self.sources = sources
-        self.tags = tags
-        self.testingOnly = testingOnly
-        self.captureDevice = captureDevice
-        self.text = text
-    }
-
     public static func parse(_ raw: String) -> LibrarySearch {
         var result = LibrarySearch()
         var freeWords: [String] = []
@@ -261,12 +247,6 @@ public struct LibraryRow<Item: Sendable>: Sendable, Identifiable {
     public let id: UUID
     public let primary: Item
     public let paired: [Item]
-
-    public init(id: UUID, primary: Item, paired: [Item]) {
-        self.id = id
-        self.primary = primary
-        self.paired = paired
-    }
 }
 
 /// A month of rows, newest first, keyed by the recording date (`createdAt`, which is the original capture time
@@ -276,12 +256,6 @@ public struct LibraryMonthSection<Item: Sendable>: Sendable, Identifiable {
     public let id: String
     public let monthStart: Date
     public let rows: [LibraryRow<Item>]
-
-    public init(id: String, monthStart: Date, rows: [LibraryRow<Item>]) {
-        self.id = id
-        self.monthStart = monthStart
-        self.rows = rows
-    }
 }
 
 public enum LibraryGrouping {
