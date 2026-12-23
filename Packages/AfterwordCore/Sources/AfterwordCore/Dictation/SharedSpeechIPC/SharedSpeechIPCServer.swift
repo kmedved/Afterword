@@ -102,6 +102,8 @@ public final class SharedSpeechIPCServer: Sendable {
     private struct State {
         var socket: PrivateUnixSocket?
         var connections: [UUID: ClientConnection] = [:]
+        /// Counts the stops, so a client let in by an earlier listener never joins a stopped or restarted server.
+        var generation = 0
     }
 
     private let config: Configuration
@@ -127,12 +129,13 @@ public final class SharedSpeechIPCServer: Sendable {
     public var isRunning: Bool { state.withLock { $0.socket != nil } }
 
     public func start() throws {
+        let (isRunning, generation) = state.withLock { ($0.socket != nil, $0.generation) }
         guard !isRunning else { return }
         do {
             let socket = try PrivateUnixSocket(socketURL: config.socketURL, lockURL: config.lockURL) { [weak self] fd in
-                if let self { self.accept(fd) } else { close(fd) }
+                if let self { self.accept(fd, generation: generation) } else { close(fd) }
             }
-            state.withLock { $0.socket = socket }
+            state.withLock { if $0.generation == generation { $0.socket = socket } }
         } catch let failure as PrivateUnixSocket.Failure {
             throw switch failure {
             case .alreadyOwned: SharedSpeechIPCServerError.alreadyOwnedByAnotherProcess
@@ -148,14 +151,14 @@ public final class SharedSpeechIPCServer: Sendable {
     /// Stops accepting clients and cancels every active session (nothing is saved for them).
     public func stop() {
         let (socket, connections) = state.withLock { state in
-            defer { state = State() }
+            defer { state = State(generation: state.generation + 1) }
             return (state.socket, Array(state.connections.values))
         }
         socket?.stop()
         for connection in connections { Task { await connection.close() } }
     }
 
-    private func accept(_ fd: Int32) {
+    private func accept(_ fd: Int32, generation: Int) {
         func refuse(_ code: SharedSpeechIPCErrorCode, _ message: String) {
             if let line = try? SharedSpeechIPCServerMessage.error(id: nil, code: code, message: message, fatal: true).encodeLine() {
                 _ = PrivateUnixSocket.write(line, to: fd, timeoutMs: 250)
@@ -171,11 +174,15 @@ public final class SharedSpeechIPCServer: Sendable {
             refuse(.unauthorized, error.localizedDescription)
         case .success(let peer):
             let id = UUID()
-            let connection = ClientConnection(fd: fd, peer: peer, backend: backend, maxSamples: config.maxSessionSamples) { [weak self] in
-                self?.state.withLock { _ = $0.connections.removeValue(forKey: id) }
+            let connection = state.withLock { state -> ClientConnection? in
+                guard state.generation == generation else { return nil } // stopped while the peer was checked
+                let connection = ClientConnection(fd: fd, peer: peer, backend: backend, maxSamples: config.maxSessionSamples) { [weak self] in
+                    self?.state.withLock { _ = $0.connections.removeValue(forKey: id) }
+                }
+                state.connections[id] = connection
+                return connection
             }
-            state.withLock { $0.connections[id] = connection }
-            connection.start()
+            if let connection { connection.start() } else { Darwin.close(fd) }
         }
     }
 }
@@ -192,13 +199,9 @@ private actor ClientConnection {
         var isOverLimit = false
         var starting: Task<Void, Never>?
         var finishing: Task<Void, Never>?
+        var partials: AsyncStream<String>.Continuation?
 
         init(id: String) { self.id = id }
-    }
-
-    private enum Received: Sendable {
-        case events([SharedSpeechIPCStreamEvent])
-        case invalid(String)
     }
 
     private let fd: Int32
@@ -209,7 +212,8 @@ private actor ClientConnection {
     private let source: any DispatchSourceRead
     private var isClosed = false
     private var saidHello = false
-    private var session: Session?
+    /// A stream never ends on its own, and its reader would keep the ended session and its audio.
+    private var session: Session? { didSet { if oldValue !== session { oldValue?.partials?.finish() } } }
     /// IDs whose session ended early: their audio still on the way is ignored, not an error.
     private var ended: Set<String> = []
     /// The last cancelled session letting go; the next `begin` waits for it, so it never finds the engine busy.
@@ -225,38 +229,41 @@ private actor ClientConnection {
     }
 
     nonisolated func start() {
-        let (received, feed) = AsyncStream<Received>.makeStream()
+        let (received, feed) = AsyncStream<[SharedSpeechIPCStreamEvent]>.makeStream()
         let parser = Mutex(SharedSpeechIPCStreamParser())
+        let invalid = Mutex<String?>(nil)
         let fd = fd
-        source.setEventHandler {
+        // Cancelled at once when the client is gone or sends nonsense: it would fire without pause until then.
+        source.setEventHandler { [source] in
             var buffer = [UInt8](repeating: 0, count: 65_536)
             while true {
                 let count = read(fd, &buffer, buffer.count)
                 if count > 0 {
                     do {
                         let events = try parser.withLock { try $0.feed(Data(buffer[..<count])) }
-                        if !events.isEmpty { feed.yield(.events(events)) }
+                        if !events.isEmpty { feed.yield(events) }
                     } catch {
-                        feed.yield(.invalid("Invalid message (\(error))"))
-                        return feed.finish()
+                        invalid.withLock { $0 = "Invalid message (\(error))" }
+                        return source.cancel()
                     }
                 } else if count < 0, errno == EINTR {
                     continue
                 } else {
-                    if count == 0 || errno != EAGAIN { feed.finish() }
+                    if count == 0 || errno != EAGAIN { source.cancel() }
                     return
                 }
             }
         }
         source.setCancelHandler {
-            Darwin.close(fd)
             feed.finish()
+            Task {
+                if let reason = invalid.withLock({ $0 }) { await self.fail(.protocolError, reason) }
+                await self.close()
+                Darwin.close(fd) // only now: until it is closed, the actor may be writing to it
+            }
         }
         source.resume()
-        Task {
-            for await item in received { await receive(item) }
-            await close()
-        }
+        Task { for await events in received { await receive(events) } }
     }
 
     /// Ends the session without saving anything, and the connection.
@@ -268,19 +275,15 @@ private actor ClientConnection {
         onClosed()
     }
 
-    private func receive(_ item: Received) async {
-        switch item {
-        case .invalid(let reason): fail(.protocolError, reason)
-        case .events(let events):
-            for event in events where !isClosed {
-                switch event {
-                case .audioChunk(let id, let samples): audio(samples, for: id)
-                case .message(.hello(let version, _, _)): await hello(version)
-                case .message(.begin(let request)): begin(request)
-                case .message(.finish(let id)): finish(id)
-                case .message(.cancel(let id)): cancel(id)
-                case .message(.audioHeader): break
-                }
+    private func receive(_ events: [SharedSpeechIPCStreamEvent]) async {
+        for event in events where !isClosed {
+            switch event {
+            case .audioChunk(let id, let samples): audio(samples, for: id)
+            case .message(.hello(let version, _, _)): await hello(version)
+            case .message(.begin(let request)): begin(request)
+            case .message(.finish(let id)): finish(id)
+            case .message(.cancel(let id)): cancel(id)
+            case .message(.audioHeader): break
             }
         }
     }
@@ -308,6 +311,7 @@ private actor ClientConnection {
             await previous?.value
             guard self.session === session else { return }
             let (partials, emit) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            session.partials = emit
             do {
                 let handle = try await backend.beginSession(request: request, peer: peer) { emit.yield($0) }
                 session.handle = handle
