@@ -61,7 +61,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
     private(set) var lastError: String?
     /// True while a recording is starting, stopping, or switching backends; Record/Stop controls should be
     /// disabled so a second tap can't start a parallel recording or race the stop.
-    private(set) var isTransitioning = false
+    var isTransitioning: Bool { isStarting || isStopping || isSwitchingBackend }
 
     let device: SourceDevice
     private let draftsDirectory: URL
@@ -80,9 +80,9 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
     private var activeDraftMetadata: DraftMetadata?
     private var triedBackends: [CaptureBackend] = []
     private var watchdogTask: Task<Void, Never>?
-    private var isStarting = false { didSet { updateTransitioning() } }
-    private var isStopping = false { didSet { updateTransitioning() } }
-    private var isSwitchingBackend = false { didSet { updateTransitioning() } }
+    private var isStarting = false
+    private var isStopping = false
+    private var isSwitchingBackend = false
     private var engineConfigObserver: NSObjectProtocol?
     #if os(watchOS)
     private var runtimeSession: WKExtendedRuntimeSession?
@@ -129,13 +129,6 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
             self.lastInterruptedRecordingID = uuid
         }
         installAudioSessionObservers()
-    }
-
-    private func updateTransitioning() {
-        let value = isStarting || isStopping || isSwitchingBackend
-        if isTransitioning != value {
-            isTransitioning = value
-        }
     }
 
     func clearLastError() {
@@ -238,10 +231,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
             startedAt = metadata.createdAt
             isRecording = true
             onRecordingStarted()
-            if continuationOf != nil {
-                lastInterruptedRecordingID = nil
-                defaults.removeObject(forKey: interruptedKey)
-            }
+            if continuationOf != nil { dismissInterruptionBanner() }
             armCaptureWatchdog(recordingID: id, directory: directory, backend: started.backend)
             log.info("Started \(started.backend.rawValue) recording \(id) (\(started.filename))")
             return true
@@ -317,6 +307,14 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         }
     }
 
+    /// Saves what was captured so far because recording can't go on.
+    private func saveInterrupted(_ reason: String, telling message: String? = nil) async {
+        guard isRecording else { return }
+        log.warning(reason)
+        if let message { lastError = message }
+        await stopRecording(reason: .interrupted)
+    }
+
     func dismissInterruptionBanner() {
         lastInterruptedRecordingID = nil
         defaults.removeObject(forKey: interruptedKey)
@@ -345,30 +343,18 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         let hqRequested = prefersHighQualityBluetoothRecording
+        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
+        var isHighQuality = false
         if hqRequested, #available(iOS 26.0, *) {
             do {
-                try session.setCategory(
-                    .playAndRecord,
-                    mode: .default,
-                    options: [.defaultToSpeaker, .bluetoothHighQualityRecording, .allowBluetoothHFP]
-                )
+                try session.setCategory(.playAndRecord, mode: .default, options: options.union(.bluetoothHighQualityRecording))
+                isHighQuality = true
             } catch {
                 log.warning("iOS HQ Bluetooth recording option failed, falling back to HFP: \(error.localizedDescription)")
-                try session.setCategory(
-                    .playAndRecord,
-                    mode: .default,
-                    options: [.defaultToSpeaker, .allowBluetoothHFP]
-                )
             }
-            try? session.setPrefersNoInterruptionsFromSystemAlerts(true)
-        } else {
-            try session.setCategory(
-                .playAndRecord,
-                mode: .default,
-                options: [.defaultToSpeaker, .allowBluetoothHFP]
-            )
-            try? session.setPrefersNoInterruptionsFromSystemAlerts(hqRequested)
         }
+        if !isHighQuality { try session.setCategory(.playAndRecord, mode: .default, options: options) }
+        try? session.setPrefersNoInterruptionsFromSystemAlerts(hqRequested)
         try session.setActive(true)
         logIOSRouteDiagnostics(session: session, tapFormat: nil, hqRequested: hqRequested)
         #elseif os(watchOS)
@@ -621,8 +607,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         // Judge the closed writer's final count and the file on disk, not the stalled snapshot: frames flushed
         // during teardown are real audio. Never delete or switch on top of a draft that captured anything.
         // A recorder may only flush its frames when stopped, so also decode the closed file itself.
-        let draftURL = activeDraftMetadata.map { directory.appendingPathComponent($0.audioFilename) }
-        let closedFileHasAudio = draftURL.map(Self.fileHasDecodableAudio) ?? false
+        let closedFileHasAudio = activeDraftAudioURL.map(Self.fileHasDecodableAudio) ?? false
         if (finalMetrics?.writtenFrames ?? 0) > 0 || closedFileHasAudio {
             log.warning("Stalled backend \(backend.rawValue) had already captured audio; saving it instead of switching")
             lastError = "Recording stopped because the microphone stopped delivering audio. What was captured has been saved."
@@ -631,14 +616,11 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
             return
         }
         // This backend captured nothing at all (e.g. a priming-only file), so its file holds nothing to keep.
-        if let oldFilename = activeDraftMetadata?.audioFilename {
-            try? fileManager.removeItem(at: directory.appendingPathComponent(oldFilename))
-        }
+        if let activeDraftAudioURL { try? fileManager.removeItem(at: activeDraftAudioURL) }
 
         do {
             let fallback = try startNextAvailableBackend(in: directory)
-            if let currentMeta = activeDraftMetadata {
-                var updated = currentMeta
+            if var updated = activeDraftMetadata {
                 updated.audioFilename = fallback.filename
                 updated.backend = fallback.backend.rawValue
                 try writeDraftMetadata(updated, in: directory)
@@ -649,12 +631,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
             armCaptureWatchdog(recordingID: recordingID, directory: directory, backend: fallback.backend)
         } catch {
             log.error("All capture backends stalled or failed for \(recordingID): \(error.localizedDescription)")
-            await teardownActiveBackend()
-            deactivateAudioSession()
-            #if os(watchOS)
-            endExtendedRuntimeSession()
-            #endif
-            try? fileManager.removeItem(at: directory)
+            await cleanupFailedStart(directory: directory)
             clearActiveCapture()
             lastError = "No microphone audio was received. Check microphone permissions or connected audio devices and try again."
         }
@@ -703,13 +680,13 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         watchdogTask = nil
     }
 
+    private var activeDraftAudioURL: URL? {
+        guard let activeDraftDirectory, let activeDraftMetadata else { return nil }
+        return activeDraftDirectory.appendingPathComponent(activeDraftMetadata.audioFilename)
+    }
+
     private func currentDraftFileSize() -> Int64 {
-        guard let directory = activeDraftDirectory,
-              let filename = activeDraftMetadata?.audioFilename else {
-            return 0
-        }
-        let url = directory.appendingPathComponent(filename)
-        return Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        Int64((try? activeDraftAudioURL?.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
     }
 
     private func writeDraftMetadata(_ metadata: DraftMetadata, in directory: URL) throws {
@@ -751,13 +728,9 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
     ) throws -> CapturedClip? {
         let fileManager = FileManager.default
         let metadata: DraftMetadata? = knownMetadata ?? loadDraftMetadata(in: directory)
-        let candidateFilenames: [String]
-        if let filename = metadata?.audioFilename {
-            candidateFilenames = [filename, AudioCaptureConfiguration.adtsAACFilename, AudioCaptureConfiguration.constantBitrateCAFFilename]
-        } else {
-            candidateFilenames = [AudioCaptureConfiguration.adtsAACFilename, AudioCaptureConfiguration.constantBitrateCAFFilename]
-        }
-
+        let candidateFilenames = [
+            metadata?.audioFilename, AudioCaptureConfiguration.adtsAACFilename, AudioCaptureConfiguration.constantBitrateCAFFilename,
+        ].compactMap(\.self)
         guard let audioFilename = candidateFilenames.first(where: {
             fileManager.fileExists(atPath: directory.appendingPathComponent($0).path)
         }) else {
@@ -876,8 +849,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         inputNode.removeTap(onBus: 0)
         let newFormat = inputNode.outputFormat(forBus: 0)
         guard newFormat.sampleRate > 0, newFormat.channelCount > 0 else {
-            log.warning("Audio input disappeared after a route change; finalizing captured audio safely")
-            _ = await stopRecording(reason: .interrupted)
+            await saveInterrupted("Audio input disappeared after a route change; finalizing captured audio safely")
             return
         }
         writer.installTap(on: inputNode)
@@ -886,8 +858,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
             try engine.start()
             log.info("Restarted AVAudioEngine after a route change: input=\(Int(newFormat.sampleRate)) Hz \(newFormat.channelCount) ch")
         } catch {
-            log.warning("AVAudioEngine could not restart after a route change (\(error.localizedDescription)); finalizing captured audio safely")
-            _ = await stopRecording(reason: .interrupted)
+            await saveInterrupted("AVAudioEngine could not restart after a route change (\(error.localizedDescription)); finalizing captured audio safely")
         }
     }
 
@@ -911,9 +882,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
                 rawType == AVAudioSession.InterruptionType.began.rawValue
             else { return }
             Task { @MainActor [weak self] in
-                guard let self, self.isRecording else { return }
-                self.log.warning("Audio session interrupted; finalizing recording safely")
-                _ = await self.stopRecording(reason: .interrupted)
+                await self?.saveInterrupted("Audio session interrupted; finalizing recording safely")
             }
         }
 
@@ -923,9 +892,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isRecording else { return }
-                self.log.warning("Media services reset; finalizing active recording")
-                _ = await self.stopRecording(reason: .interrupted)
+                await self?.saveInterrupted("Media services reset; finalizing active recording")
             }
         }
         #endif
@@ -938,9 +905,8 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         let finished = ObjectIdentifier(recorder)
         Task { @MainActor [weak self] in
             // Ignore late callbacks from a recorder that was already replaced (e.g. after a backend switch).
-            guard let self, self.isRecording, let current = self.recorder, ObjectIdentifier(current) == finished else { return }
-            self.log.warning("AVAudioRecorder stopped unexpectedly; finalizing captured audio")
-            _ = await self.stopRecording(reason: .interrupted)
+            guard let self, let current = self.recorder, ObjectIdentifier(current) == finished else { return }
+            await self.saveInterrupted("AVAudioRecorder stopped unexpectedly; finalizing captured audio")
         }
     }
 
@@ -1002,11 +968,11 @@ extension AudioCaptureService: WKExtendedRuntimeSessionDelegate {
     nonisolated func extendedRuntimeSessionWillExpire(_ extendedRuntimeSession: WKExtendedRuntimeSession) {
         let expiring = ObjectIdentifier(extendedRuntimeSession)
         Task { @MainActor [weak self] in
-            guard let self, let current = self.runtimeSession, ObjectIdentifier(current) == expiring,
-                  self.isRecording else { return }
-            self.log.warning("watchOS extended runtime is about to expire; finalizing the recording safely")
-            self.lastError = "Recording reached the Apple Watch background time limit and was saved."
-            _ = await self.stopRecording(reason: .interrupted)
+            guard let self, let current = self.runtimeSession, ObjectIdentifier(current) == expiring else { return }
+            await self.saveInterrupted(
+                "watchOS extended runtime is about to expire; finalizing the recording safely",
+                telling: "Recording reached the Apple Watch background time limit and was saved."
+            )
         }
     }
 
@@ -1304,27 +1270,15 @@ private final class EngineAudioWriter: @unchecked Sendable {
               let destination = mono.floatChannelData?[0] else {
             return nil
         }
-        let frames = Int(buffer.frameLength)
-        let channels = Int(format.channelCount)
+        let channels = Int(format.channelCount), stride = buffer.stride
+        let scale = 1 / Float(channels)
         mono.frameLength = buffer.frameLength
-        let scale = 1.0 / Float(channels)
-        if format.isInterleaved {
-            let samples = source[0]
-            for frame in 0..<frames {
-                var sum: Float = 0
-                for channel in 0..<channels {
-                    sum += samples[frame * channels + channel]
-                }
-                destination[frame] = sum * scale
+        for frame in 0..<Int(buffer.frameLength) {
+            var sum: Float = 0
+            for channel in 0..<channels {
+                sum += source[channel][frame * stride]
             }
-        } else {
-            for frame in 0..<frames {
-                var sum: Float = 0
-                for channel in 0..<channels {
-                    sum += source[channel][frame]
-                }
-                destination[frame] = sum * scale
-            }
+            destination[frame] = sum * scale
         }
         return mono
     }
@@ -1351,28 +1305,21 @@ private final class EngineAudioWriter: @unchecked Sendable {
 
     /// RMS level across every channel, for both interleaved and non-interleaved float or int16 buffers.
     private static func computeNormalizedLevel(_ buffer: AVAudioPCMBuffer) -> Float {
-        let frames = Int(buffer.frameLength)
-        let channels = Int(buffer.format.channelCount)
+        let frames = Int(buffer.frameLength), channels = Int(buffer.format.channelCount), stride = buffer.stride
         guard frames > 0, channels > 0 else { return 0 }
-        let interleaved = buffer.format.isInterleaved
-        let streams = interleaved ? 1 : channels
-        let samplesPerStream = interleaved ? frames * channels : frames
 
         var sumSquares: Double = 0
-        if let floatChannels = buffer.floatChannelData {
-            for stream in 0..<streams {
-                let samples = floatChannels[stream]
-                for i in 0..<samplesPerStream {
-                    let sample = Double(samples[i])
+        if let float = buffer.floatChannelData {
+            for channel in 0..<channels {
+                for frame in 0..<frames {
+                    let sample = Double(float[channel][frame * stride])
                     sumSquares += sample * sample
                 }
             }
-        } else if let int16Channels = buffer.int16ChannelData {
-            let scale = 1.0 / 32768.0
-            for stream in 0..<streams {
-                let samples = int16Channels[stream]
-                for i in 0..<samplesPerStream {
-                    let sample = Double(samples[i]) * scale
+        } else if let int16 = buffer.int16ChannelData {
+            for channel in 0..<channels {
+                for frame in 0..<frames {
+                    let sample = Double(int16[channel][frame * stride]) / 32768
                     sumSquares += sample * sample
                 }
             }
