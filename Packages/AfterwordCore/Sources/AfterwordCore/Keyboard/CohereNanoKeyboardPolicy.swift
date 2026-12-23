@@ -4,13 +4,15 @@ import Foundation
 /// unit-tested. Numbers from upstream measurements (anomalyco/hex, MIT): the 35 s `int8` encoder
 /// and decoder sit on the Neural Engine, outside the keyboard's memory limit, but loading them
 /// spikes the keyboard's own footprint, which only 8 GB iPhones absorb (6 GB iPhones give the
-/// keyboard 131 MB). `KeyboardParakeetBudget` still decides each load and transcription.
+/// keyboard 131 MB). `KeyboardParakeetBudget` decides each load; `allowsTranscription` each
+/// transcription.
 public enum CohereNanoKeyboardPolicy {
     /// 8 GB iPhones report a little under 8 × 10⁹ bytes; 6 GB ones about 6 × 10⁹.
     public static let minimumPhysicalMemory: UInt64 = 7_000_000_000
-    /// The longest recording the keyboard gives Cohere Nano: one 35 s encoder window. Longer
-    /// dictations go to Apple Speech in the keyboard (the app's warm session splits them).
-    public static let longestAudio: TimeInterval = 35
+    /// One encoder window. `CohereNanoRunner` streams a recording from its file one window at a
+    /// time, so a dictation of any length holds at most one window's audio: the keyboard gives
+    /// Cohere Nano multi-minute dictations too, with the room a 35 s one needs.
+    public static let windowSeconds: TimeInterval = 35
     /// Room the containing app needs to load the model for a warm-session dictation (1,000 MiB).
     /// 0 (a process iOS sets no limit for) passes.
     public static let appLoadHeadroom: UInt64 = 1_000 << 20
@@ -30,6 +32,22 @@ public enum CohereNanoKeyboardPolicy {
         physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) -> WarmSessionEngine {
         isEligible(physicalMemory: physicalMemory) ? .cohereNano : .parakeet
+    }
+
+    /// Room a transcription of `audioSeconds` needs: Parakeet's measured rise and margin
+    /// (`KeyboardParakeetBudget.transcribeHeadroom`) plus the audio's cost, charged for at most one
+    /// window (41.5 MB at most).
+    public static func transcribeHeadroom(audioSeconds: Double) -> Int {
+        KeyboardParakeetBudget.transcribeHeadroom(audioSeconds: min(max(0, audioSeconds), windowSeconds))
+    }
+
+    /// Whether Cohere Nano may transcribe `audioSeconds` of audio now, whatever its length: only
+    /// a keyboard short of room (or under a smaller limit than Parakeet loads under) sends the
+    /// dictation to Apple Speech. `available` 0 is a process iOS sets no limit for: it may.
+    public static func allowsTranscription(footprint: Int, available: Int, audioSeconds: Double) -> Bool {
+        guard available > 0 else { return true }
+        return footprint + available >= KeyboardParakeetBudget.requiredLimit
+            && available >= transcribeHeadroom(audioSeconds: audioSeconds)
     }
 
     public static func hasRoomToLoadInApp(available: UInt64) -> Bool {

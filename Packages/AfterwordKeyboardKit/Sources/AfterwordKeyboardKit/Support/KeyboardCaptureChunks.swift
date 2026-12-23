@@ -68,6 +68,9 @@ public enum KeyboardCaptureChunkQueue {
 ///   no buffer still open at Stop (more than two buffers, less one). No time counts before the
 ///   first buffer (setup) or after Stop (`end`: the flush and the drain); the flushed buffer's
 ///   samples still count toward the zeros.
+/// - `missingAtStopSeconds`: the part of `missingSeconds` still open at Stop (no buffer came again
+///   before it): audio that stopped coming before the end, often after the speaker had finished.
+///   The rest of `missingSeconds` was mid-clip (buffers came after it).
 ///
 /// The two never overlap: zeros are samples written, missing time is time with none.
 public enum KeyboardCaptureLossMeter {
@@ -78,7 +81,8 @@ public enum KeyboardCaptureLossMeter {
 
     /// `makeAfterwordLossMeter(rate, bufferSize)`: `buffer(pcm, now)` (an `Int16Array` handed over
     /// at `now`, in milliseconds), `end(now)`, `result()`
-    /// (`{ zeroSeconds, missingSeconds }`). No timers, so it runs the same in a test's JavaScript context.
+    /// (`{ zeroSeconds, missingSeconds, missingAtStopSeconds }`). No timers, so it runs the same in a
+    /// test's JavaScript context.
     public static let script = """
     function makeAfterwordLossMeter(rate, bufferSize) {
       const minRun = Math.max(1, Math.round(rate * \(minimumZeroRun)));
@@ -113,7 +117,7 @@ public enum KeyboardCaptureLossMeter {
           let settled = previous === null || latest - previous > bufferMs ? latest : Math.min(previous, latest);
           if (settled !== null && afterStop !== null) settled = Math.min(settled, afterStop);
           const insideMs = settled === null ? 0 : Math.max(0, settled - earliest);
-          return { zeroSeconds: zeros / rate, missingSeconds: (insideMs + tailMs) / 1000 };
+          return { zeroSeconds: zeros / rate, missingSeconds: (insideMs + tailMs) / 1000, missingAtStopSeconds: tailMs / 1000 };
         },
       };
     }
@@ -141,6 +145,9 @@ public struct KeyboardCaptureChunkLedger: Equatable, Sendable {
     /// them (`KeyboardCaptureLossMeter`), from its "stopped".
     public private(set) var pageZeroSeconds: Double?
     public private(set) var pageMissingSeconds: Double?
+    /// The part of `pageMissingSeconds` still open at the last "stopped" (the capture's end); an
+    /// earlier capture's, before a restart, was mid-clip.
+    public private(set) var pageMissingAtStopSeconds: Double?
     /// When "stopped" never comes: chunks that were all exact zeros (a live microphone never gives
     /// a full buffer of them), between chunks with sound.
     public private(set) var silentChunkSeconds: Double = 0
@@ -184,11 +191,18 @@ public struct KeyboardCaptureChunkLedger: Equatable, Sendable {
 
     /// The page's "stopped": the last chunk it made, how many it dropped, and what an interruption
     /// cost (`KeyboardCaptureLossMeter`).
-    public mutating func stopped(lastSequence: Int?, dropped: Int?, zeroSeconds: Double? = nil, missingSeconds: Double? = nil) {
+    public mutating func stopped(
+        lastSequence: Int?,
+        dropped: Int?,
+        zeroSeconds: Double? = nil,
+        missingSeconds: Double? = nil,
+        missingAtStopSeconds: Double? = nil
+    ) {
         finalSequence = lastSequence ?? highestSequence
         pageDropped += max(0, dropped ?? 0)
         if let zeroSeconds { pageZeroSeconds = (pageZeroSeconds ?? 0) + max(0, zeroSeconds) }
         if let missingSeconds { pageMissingSeconds = (pageMissingSeconds ?? 0) + max(0, missingSeconds) }
+        pageMissingAtStopSeconds = missingAtStopSeconds.map { min(max(0, $0), pageMissingSeconds ?? 0) }
     }
 
     /// Chunks made after the last one received.
@@ -209,6 +223,10 @@ public struct KeyboardCaptureChunkLedger: Equatable, Sendable {
 
     /// Capture time that never reached the keyboard, as the page estimated it (nil without its "stopped").
     public var missingSeconds: Double? { pageMissingSeconds }
+
+    /// The part of `missingSeconds` at the capture's end, still open at Stop (nil when the page
+    /// didn't say: an older page, or no "stopped").
+    public var missingAtStopSeconds: Double? { pageMissingAtStopSeconds }
 
     /// An interruption took 100 ms or more: zeros where the microphone was muted, or time missing.
     public var lostAudio: Bool {

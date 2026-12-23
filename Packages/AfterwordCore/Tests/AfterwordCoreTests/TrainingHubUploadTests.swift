@@ -306,6 +306,21 @@ struct TrainingHubUploadTests {
         }
     }
 
+    @Test("Keyboard hub uploads go up to 300 s, only with room for the PCM beside the local recognizer")
+    func keyboardHubUploadBudget() {
+        let mb = 1_048_576
+        #expect(HubTranscriptionClient.keyboardMaxPCMBytes == 9_600_000)
+        #expect(HubTranscriptionClient.keyboardMaxPCMBytes <= HubTranscriptionClient.maxPCMBytes)
+        #expect(HubTranscriptionClient.pcmBytes(audioSeconds: 300) == HubTranscriptionClient.keyboardMaxPCMBytes)
+        // Five minutes: its PCM, Cohere Nano's one window and the margin.
+        let nano = CohereNanoKeyboardPolicy.transcribeHeadroom(audioSeconds: 300)
+        let needed = 9_600_000 + nano + 8 * mb
+        #expect(HubTranscriptionClient.keyboardHasRoomToUpload(audioSeconds: 300, available: needed, localHeadroom: nano))
+        #expect(!HubTranscriptionClient.keyboardHasRoomToUpload(audioSeconds: 300, available: needed - 1, localHeadroom: nano))
+        #expect(HubTranscriptionClient.keyboardHasRoomToUpload(audioSeconds: 300, available: 0, localHeadroom: nano))
+        #expect(HubTranscriptionAttempt.miss(reason: .lowMemory, totalMs: 0).missReason?.rawValue == "low-memory")
+    }
+
     #if os(macOS)
     @Test("HubTranscribeSocketServer handles warm and 16 kHz Int16 PCM round trip")
     func hubTranscribeSocketRoundTrip() async throws {

@@ -162,6 +162,10 @@ public struct TrainingDictationRecord: Codable, Equatable, Sendable {
     /// clock against the audio written). Either above zero makes `captureComplete` false.
     public var zeroSeconds: Double?
     public var missingSeconds: Double?
+    /// The part of `missingSeconds` still open at Stop: audio that stopped coming before the end
+    /// (often after the speaker had finished), not mid-clip. Nil when the capture didn't say (older
+    /// builds): then all of `missingSeconds` reads as mid-clip.
+    public var missingAtStopSeconds: Double?
     public var levels: TrainingAudioLevels?
     public var rawText: String
     public var formattedText: String?

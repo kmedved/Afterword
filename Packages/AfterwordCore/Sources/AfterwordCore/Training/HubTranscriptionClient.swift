@@ -14,6 +14,8 @@ public enum HubTranscriptionMissReason: String, Codable, Equatable, Sendable {
     case empty
     case cancelled
     case tooLong = "too-long"
+    /// The keyboard had no room to hold the clip's PCM beside the local recognizer racing it.
+    case lowMemory = "low-memory"
 }
 
 /// Outcome of one `POST /v1/transcribe` attempt against the owner's M5 Hub over Tailscale.
@@ -139,8 +141,14 @@ public final class HubTranscriptionClient: @unchecked Sendable {
     public static let sampleRate = 16_000
     /// 10 MiB ≈ 327 s of 16 kHz mono Int16 PCM (matches `maxUtteranceSeconds`).
     public static let maxPCMBytes = 10 * 1024 * 1024
-    /// 60 s cap for iOS keyboard extension uploads (~1.92 MiB) so long clips never spike extension RAM.
-    public static let keyboardMaxPCMBytes = 60 * sampleRate * 2
+    /// The longest keyboard dictation sent to the hub: 300 s (~9.2 MiB of PCM, inside
+    /// `maxPCMBytes`). The keyboard holds that one buffer only while the request runs (the request
+    /// shares it, never copies it) and sends it only with room for it beside the local recognizer
+    /// racing it (`keyboardHasRoomToUpload`); longer or tighter goes straight to local.
+    public static let keyboardMaxSeconds = 300
+    public static let keyboardMaxPCMBytes = keyboardMaxSeconds * sampleRate * 2
+    /// Room a keyboard keeps free beyond the upload and the local recognizer (8 MiB).
+    public static let keyboardUploadMargin = 8 * 1_048_576
     /// Pre-insertion hard deadlines.
     public static let defaultPhoneDeadline: Duration = .milliseconds(500)
     public static let defaultMacDeadline: Duration = .milliseconds(350)
@@ -188,6 +196,19 @@ public final class HubTranscriptionClient: @unchecked Sendable {
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
         return config
+    }
+
+    /// Bytes of 16 kHz mono Int16 PCM `audioSeconds` of audio encodes to.
+    public static func pcmBytes(audioSeconds: Double) -> Int {
+        Int((max(0, audioSeconds) * Double(sampleRate)).rounded(.up)) * 2
+    }
+
+    /// Whether a keyboard with `available` bytes left (`os_proc_available_memory`) may hold
+    /// `audioSeconds` of PCM for the hub while the local recognizer racing it needs
+    /// `localHeadroom`. `available` 0 is a process iOS sets no limit for (the Simulator): it may.
+    public static func keyboardHasRoomToUpload(audioSeconds: Double, available: Int, localHeadroom: Int) -> Bool {
+        guard available > 0 else { return true }
+        return available >= pcmBytes(audioSeconds: audioSeconds) + max(0, localHeadroom) + keyboardUploadMargin
     }
 
     public func currentAbortGeneration() -> UInt64 {

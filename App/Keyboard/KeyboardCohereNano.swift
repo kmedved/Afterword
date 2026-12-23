@@ -13,7 +13,8 @@ import Foundation
 /// lives, until a memory warning. A load that doesn't land on the Neural Engine is set aside for
 /// the process, and two loads in a row that ended the process set it aside for a day
 /// (`KeyboardModelLoadGuard`). Dictation never waits for a load: until the model is ready, or for
-/// a recording longer than one 35 s window or without the room it needs (`KeyboardParakeetBudget`),
+/// a recording without the room it needs (`CohereNanoKeyboardPolicy.allowsTranscription`; the
+/// runner streams one 35 s window at a time, so length alone never sends a dictation away),
 /// `transcribe` says why and the dictation goes to Apple Speech, which the diagnostics log shows.
 @MainActor
 final class KeyboardCohereNano {
@@ -281,8 +282,9 @@ final class KeyboardCohereNano {
     }
 
     /// Transcribes `url` with the loaded model, or returns the reason it can't, for Apple Speech
-    /// to take the dictation: not loaded yet, another transcription running, longer than one
-    /// window, or without the room it needs. Silence gives empty text.
+    /// to take the dictation: not loaded yet, another transcription running, or without the room
+    /// one window needs (a multi-minute recording streams a window at a time). Silence gives
+    /// empty text.
     func transcribe(_ url: URL, audioSeconds: Double, verbatim: Bool = false) async -> Result<Transcript, Unavailable> {
         let before = Self.memory()
         guard let loaded else {
@@ -293,10 +295,7 @@ final class KeyboardCohereNano {
             return .failure(Unavailable(reason: "not downloaded"))
         }
         guard !isTranscribing else { return .failure(Unavailable(reason: "another transcription running")) }
-        guard audioSeconds <= CohereNanoKeyboardPolicy.longestAudio else {
-            return .failure(Unavailable(reason: "longer than \(Int(CohereNanoKeyboardPolicy.longestAudio)) s"))
-        }
-        guard KeyboardParakeetBudget.allowsTranscription(
+        guard CohereNanoKeyboardPolicy.allowsTranscription(
             footprint: before.footprint, available: before.available, audioSeconds: audioSeconds
         ) else {
             return .failure(Unavailable(reason: "short of memory for \(Int(audioSeconds.rounded())) s"))

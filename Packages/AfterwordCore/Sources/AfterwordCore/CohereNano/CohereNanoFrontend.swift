@@ -1,11 +1,13 @@
-#if os(iOS)
+#if os(iOS) || os(macOS)
 import Accelerate
 import Foundation
 
 /// Cohere Nano's audio side (adapted from anomalyco/hex's `CohereNanoFrontend`, MIT): reads a
 /// recording as 16 kHz mono, gates silence, splits long audio at quiet points into 35 s windows,
 /// and computes the log-mel features `CohereAsrFeatureExtractor` does, with Accelerate. No network
-/// code and no Core ML compilation, so the keyboard extension runs it too.
+/// code and no Core ML compilation, so the keyboard extension runs it too. A recording streams
+/// from its file one window at a time (`Audio16kReader`, `forEachChunk`), never read whole. Compiled
+/// on macOS too so `swift test` covers it; only iOS runs it.
 enum CohereNanoFrontend {
     static let sampleRate: Double = 16_000
     static let nFFT = 512
@@ -59,37 +61,102 @@ enum CohereNanoFrontend {
         guard samples.count > maxSamples else { return [samples[...]] }
         var chunks: [ArraySlice<Float>] = []
         var start = 0
-        let total = samples.count
-        let halfWin = windowSamples / 2
-
         samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            while total - start > maxSamples {
-                let lo = min(start + searchStart, total - windowSamples)
-                let hi = min(start + searchEnd, total - windowSamples)
-                var bestSplit = start + maxSamples
-                if lo <= hi, windowSamples > 0 {
-                    var bestEnergy = Float.infinity
-                    var pos = lo
-                    while pos <= hi {
-                        var sumSq: Float = 0
-                        vDSP_svesq(base + pos, 1, &sumSq, vDSP_Length(windowSamples))
-                        if sumSq < bestEnergy {
-                            bestEnergy = sumSq
-                            bestSplit = pos + halfWin
-                        }
-                        pos += max(1, strideSamples)
-                    }
-                }
-                if bestSplit <= start { bestSplit = min(start + maxSamples, total) }
-                chunks.append(samples[start..<bestSplit])
-                start = bestSplit
-            }
-            if start < total {
-                chunks.append(samples[start..<total])
+            while buf.count - start > maxSamples {
+                let end = start + splitPoint(
+                    UnsafeBufferPointer(rebasing: buf[start...]), maxSamples: maxSamples, searchStart: searchStart,
+                    searchEnd: searchEnd, windowSamples: windowSamples, strideSamples: strideSamples
+                )
+                chunks.append(samples[start..<end])
+                start = end
             }
         }
+        if start < samples.count {
+            chunks.append(samples[start...])
+        }
         return chunks
+    }
+
+    /// The chunks `splitChunks` cuts from a whole recording, in order, read through `read` (which
+    /// appends the next block of samples and returns how many, 0 at the end) instead of from the
+    /// whole recording: no more than one window plus a block is held (about 2.5 MB for 35 s),
+    /// whatever the recording's length. An empty recording gives no chunk.
+    static func forEachChunk(
+        read: (inout [Float]) throws -> Int,
+        maxSamples: Int = maxChunkSamples,
+        searchStart: Int = splitSearchStart,
+        searchEnd: Int = splitSearchEnd,
+        windowSamples: Int = splitWindowSamples,
+        strideSamples: Int = splitStrideSamples,
+        body: (ArraySlice<Float>) throws -> Void
+    ) throws {
+        // Enough to place each split exactly where `splitChunks` would with the whole recording.
+        let lookahead = max(maxSamples, searchEnd + windowSamples) + 1
+        var window: [Float] = []
+        window.reserveCapacity(lookahead + 65_536)
+        var ended = false
+        while true {
+            while !ended, window.count < lookahead {
+                if try read(&window) == 0 { ended = true }
+            }
+            guard window.count > maxSamples else {
+                if !window.isEmpty { try body(window[...]) }
+                return
+            }
+            let end = window.withUnsafeBufferPointer {
+                splitPoint(
+                    $0, maxSamples: maxSamples, searchStart: searchStart, searchEnd: searchEnd,
+                    windowSamples: windowSamples, strideSamples: strideSamples
+                )
+            }
+            try body(window[..<end])
+            window.removeSubrange(..<end)
+        }
+    }
+
+    /// The chunks of the recording at `url`, streamed from its file.
+    static func forEachChunk(of url: URL, body: (ArraySlice<Float>) throws -> Void) throws {
+        let reader = try Audio16kReader(url)
+        try forEachChunk(read: { window in
+            try autoreleasepool {
+                guard let samples = try reader.next() else { return 0 }
+                window.append(contentsOf: samples)
+                return samples.count
+            }
+        }, body: body)
+    }
+
+    /// Where the next chunk of `samples` (more than `maxSamples` of them) ends: the middle of the
+    /// quietest `windowSamples` starting in [`searchStart`, `searchEnd`], else at `maxSamples`.
+    private static func splitPoint(
+        _ samples: UnsafeBufferPointer<Float>,
+        maxSamples: Int,
+        searchStart: Int,
+        searchEnd: Int,
+        windowSamples: Int,
+        strideSamples: Int
+    ) -> Int {
+        let count = samples.count
+        var bestSplit = maxSamples
+        if let base = samples.baseAddress {
+            let lo = min(searchStart, count - windowSamples)
+            let hi = min(searchEnd, count - windowSamples)
+            if lo <= hi, windowSamples > 0 {
+                var bestEnergy = Float.infinity
+                var pos = lo
+                while pos <= hi {
+                    var sumSq: Float = 0
+                    vDSP_svesq(base + pos, 1, &sumSq, vDSP_Length(windowSamples))
+                    if sumSq < bestEnergy {
+                        bestEnergy = sumSq
+                        bestSplit = pos + windowSamples / 2
+                    }
+                    pos += max(1, strideSamples)
+                }
+            }
+        }
+        if bestSplit <= 0 { bestSplit = min(maxSamples, count) }
+        return bestSplit
     }
 
     /// Transposes the row-major (128, 257) mel filterbank into (257, 128) for `vDSP_mmul`.
