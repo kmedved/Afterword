@@ -53,14 +53,56 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
 
 /// Small language helpers shared by the formatting rules.
 enum DictationLanguageCode {
-    /// Whether `identifier` (BCP 47) is English; nil counts as English.
-    static func isEnglish(_ identifier: String?) -> Bool {
-        guard let identifier else { return true }
-        return Locale(identifier: identifier).language.languageCode?.identifier == "en"
+    /// The language of `identifier` (BCP 47), "en" for nil.
+    static func code(_ identifier: String?) -> String {
+        identifier.map { Locale(identifier: $0).language.languageCode?.identifier ?? $0 } ?? "en"
     }
+
+    static func isEnglish(_ identifier: String?) -> Bool { code(identifier) == "en" }
 
     /// The transcript's whitespace-separated words.
     static func words(in text: String) -> [String] {
         text.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+}
+
+/// Alternating words (letters, digits, apostrophes) and the separators between them.
+struct SpokenToken {
+    let text: String
+    let isWord: Bool
+    /// A word lowercased, with accents folded and curly apostrophes straight: "Viñeta" reads "vineta".
+    let folded: String
+
+    static func tokens(in text: String) -> [SpokenToken] {
+        var tokens: [SpokenToken] = []
+        var rest = text[...]
+        func isWord(_ character: Character) -> Bool {
+            character.isLetter || character.isNumber || character == "'" || character == "’"
+        }
+        while let first = rest.first {
+            let word = isWord(first)
+            let run = String(rest.prefix { isWord($0) == word })
+            tokens.append(SpokenToken(text: run, isWord: word, folded: word ? fold(run) : run))
+            rest = rest.dropFirst(run.count)
+        }
+        return tokens
+    }
+
+    static func fold(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).replacingOccurrences(of: "’", with: "'")
+    }
+}
+
+extension String {
+    /// The text with each range replaced; `edits` are in order and don't overlap.
+    func replacing(_ edits: [(range: Range<Index>, text: String)]) -> String {
+        guard !edits.isEmpty else { return self }
+        var result = ""
+        var cursor = startIndex
+        for edit in edits {
+            result += self[cursor..<edit.range.lowerBound] + edit.text
+            cursor = edit.range.upperBound
+        }
+        return result + self[cursor...]
     }
 }

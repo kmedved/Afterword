@@ -33,36 +33,7 @@ enum SpokenLists {
 
     // MARK: Words
 
-    private struct Token {
-        let text: String
-        let isWord: Bool
-        /// Lowercased, accents and "ñ" folded: "Viñeta" reads "vineta".
-        let folded: String
-    }
-
-    /// Alternating words (letters, digits, apostrophes) and the separators between them.
-    private static func tokenize(_ text: String) -> [Token] {
-        var tokens: [Token] = []
-        var current = ""
-        var currentIsWord: Bool?
-        func flush() {
-            guard let isWord = currentIsWord else { return }
-            let folded = isWord ? current.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) : current
-            tokens.append(Token(text: current, isWord: isWord, folded: folded))
-        }
-        for character in text {
-            let isWord = character.isLetter || character.isNumber || character == "'" || character == "’"
-            if currentIsWord == isWord {
-                current.append(character)
-            } else {
-                flush()
-                current = String(character)
-                currentIsWord = isWord
-            }
-        }
-        flush()
-        return tokens
-    }
+    private typealias Token = SpokenToken
 
     private static func joined(_ tokens: ArraySlice<Token>) -> String {
         tokens.map(\.text).joined()
@@ -143,7 +114,7 @@ enum SpokenLists {
     // MARK: Line breaks
 
     private static func breaking(_ text: String, _ table: Table) -> String {
-        let words = Words(tokens: tokenize(text), table: table)
+        let words = Words(tokens: SpokenToken.tokens(in: text), table: table)
         let tokens = words.tokens
         var out = ""
         var index = 0
@@ -264,134 +235,31 @@ enum SpokenLists {
     /// runs whose items are visibly empty, cost nothing and never count.
     static let maxFailedLists = 32
 
-    /// Lookups over one dictation's markers, built once: which marker positions hold each
-    /// family's values, where each separator run ends a sentence, and which token spans hold a
-    /// word. Every list (and every list after one) is found from these, so the text is
-    /// tokenized and scanned once, never again per list.
-    private struct ListIndex {
-        let words: Words
-        let markers: [Marker]
-        /// Marker positions by family and value, ascending.
-        let positions: [Family: [Int: [Int]]]
-        /// For each marker index, the next strictly-later value-1 marker in the same family (O(1) lookup).
-        let nextStartAfter: [Int?]
-        /// Bullet marker positions, ascending.
-        let bullets: [Int]
-        /// Words among the first `i` tokens.
-        let wordPrefix: [Int]
-        /// The first sentence end (or line break) at or after each token, memoized.
-        var sentenceEnds: [Int: (end: Int, tailBreak: String)] = [:]
+    private static func hasWord(_ tokens: ArraySlice<Token>) -> Bool { tokens.contains(where: \.isWord) }
 
-        init(words: Words, markers: [Marker]) {
-            self.words = words
-            self.markers = markers
-            var positions: [Family: [Int: [Int]]] = [:]
-            var bullets: [Int] = []
-            for (position, marker) in markers.enumerated() {
-                if marker.family == .bullet {
-                    bullets.append(position)
-                } else {
-                    positions[marker.family, default: [:]][marker.value, default: []].append(position)
-                }
-            }
-            self.positions = positions
-            self.bullets = bullets
-            var nextStart = Array<Int?>(repeating: nil, count: markers.count)
-            var lastStartByFamily: [Family: Int] = [:]
-            for idx in markers.indices.reversed() {
-                let marker = markers[idx]
-                if marker.family != .bullet {
-                    nextStart[idx] = lastStartByFamily[marker.family]
-                    if marker.value == 1 {
-                        lastStartByFamily[marker.family] = idx
-                    }
-                }
-            }
-            self.nextStartAfter = nextStart
-            var prefix = [0]
-            prefix.reserveCapacity(words.tokens.count + 1)
-            for token in words.tokens { prefix.append(prefix[prefix.count - 1] + (token.isWord ? 1 : 0)) }
-            wordPrefix = prefix
+    /// The numbered run `markers` opens with (value 1): each next number in order, ended by "finally" once it has
+    /// two items, and never past a fresh "first" (so an earlier prose "First, ..." can't absorb a later
+    /// "First apples, second pears." list).
+    private static func numberedRun(_ markers: ArraySlice<Marker>) -> [Marker] {
+        var run = Array(markers.prefix(1))
+        for marker in markers.dropFirst() where marker.family == run[0].family {
+            if marker.value == 1 { break }
+            if marker.value == 0, run.count > 1 { return run + [marker] }
+            if marker.value == run.count + 1 { run.append(marker) }
         }
+        return run
+    }
 
-        func hasWord(from start: Int, to end: Int) -> Bool {
-            guard start < end else { return false }
-            return wordPrefix[min(end, wordPrefix.count - 1)] - wordPrefix[min(start, wordPrefix.count - 1)] > 0
-        }
-
-        /// The first position after `position` holding `value` in `family`.
-        func next(_ family: Family, value: Int, after position: Int) -> Int? {
-            guard let list = positions[family]?[value] else { return nil }
-            var low = 0, high = list.count
-            while low < high {
-                let mid = (low + high) / 2
-                if list[mid] <= position { low = mid + 1 } else { high = mid }
-            }
-            return low < list.count ? list[low] : nil
-        }
-
-        /// The numbered run starting at marker `position` (value 1): each next number in order,
-        /// ended early by "finally" once it has two items, and never crossing a fresh value-1
-        /// marker in the same family (so an earlier prose "First, ..." cannot absorb a later
-        /// "First apples, second pears." list).
-        func numberedRun(from position: Int) -> [Marker] {
-            let first = markers[position]
-            var run = [first]
-            var current = position
-            while true {
-                let nextStart = nextStartAfter[current]
-                var following = next(first.family, value: run.count + 1, after: current)
-                var finale = run.count >= 2 ? next(first.family, value: 0, after: current) : nil
-                if let nextStart {
-                    if let f = following, f > nextStart { following = nil }
-                    if let fin = finale, fin > nextStart { finale = nil }
-                }
-                switch (following, finale) {
-                case let (following?, finale?) where finale < following:
-                    run.append(markers[finale])
-                    return run
-                case let (following?, _):
-                    run.append(markers[following])
-                    current = following
-                case let (nil, finale?):
-                    run.append(markers[finale])
-                    return run
-                case (nil, nil):
-                    return run
-                }
+    /// Where the last item, starting at `start`, ends: its first sentence end or line break, and the break after it.
+    private static func sentenceEnd(_ tokens: [Token], after start: Int) -> (end: Int, tailBreak: String) {
+        guard let word = tokens[start...].firstIndex(where: \.isWord) else { return (tokens.count, "\n") }
+        for index in word..<max(word, tokens.count - 1) where !tokens[index].isWord {
+            let separator = tokens[index].text
+            if separator.contains("\n") || endsSentence(separator, after: tokens[index - 1].folded) {
+                return (index, separator.contains("\n\n") ? "\n\n" : "\n")
             }
         }
-
-        /// Whether every item of `run` holds a word (cheap; `format` still has the last say).
-        func itemsHaveWords(_ run: [Marker]) -> Bool {
-            for (number, marker) in run.enumerated() where number + 1 < run.count {
-                if !hasWord(from: marker.end, to: run[number + 1].start) { return false }
-            }
-            guard let last = run.last else { return false }
-            return hasWord(from: last.end, to: words.tokens.count)
-        }
-
-        /// Where the last item, starting at `start`, ends: its first sentence end or line break.
-        mutating func sentenceEnd(after start: Int) -> (end: Int, tailBreak: String) {
-            if let known = sentenceEnds[start] { return known }
-            let tokens = words.tokens
-            var found = (end: tokens.count, tailBreak: "\n")
-            var sawWord = false
-            for index in start..<tokens.count {
-                if tokens[index].isWord {
-                    sawWord = true
-                    continue
-                }
-                guard sawWord, index + 1 < tokens.count else { continue }
-                let separator = tokens[index].text
-                if separator.contains("\n") || endsSentence(separator, after: tokens[index - 1].folded) {
-                    found = (index, separator.contains("\n\n") ? "\n\n" : "\n")
-                    break
-                }
-            }
-            sentenceEnds[start] = found
-            return found
-        }
+        return (tokens.count, "\n")
     }
 
     /// A formatted list: its text (with the lead-in before it) and where the text after it starts.
@@ -403,78 +271,48 @@ enum SpokenLists {
     }
 
     private static func listing(_ text: String, _ table: Table) -> String {
-        let words = Words(tokens: tokenize(text), table: table)
-        let found = markers(words)
-        guard !found.isEmpty else { return text }
-        var index = ListIndex(words: words, markers: found)
+        let words = Words(tokens: SpokenToken.tokens(in: text), table: table)
         let tokens = words.tokens
+        var left = markers(words)[...]
         var output = ""
         var segmentStart = 0
-        var markerStart = 0
         var failures = 0
-        var formattedAny = false
-        while true {
-            while markerStart < found.count, found[markerStart].start < segmentStart { markerStart += 1 }
-            guard failures < maxFailedLists,
-                  let list = firstFormattedList(&index, segmentStart: segmentStart, markerStart: markerStart, failures: &failures) else {
-                guard formattedAny else { return text }
-                output += joined(tokens[segmentStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                return output
-            }
-            formattedAny = true
+        while failures < maxFailedLists, let list = firstFormattedList(&left, tokens, table, segmentStart: segmentStart, failures: &failures) {
             output += list.text
-            guard let itemsEnd = list.itemsEnd, itemsEnd + 1 < tokens.count,
-                  index.hasWord(from: itemsEnd + 1, to: tokens.count) else { return output }
+            guard let itemsEnd = list.itemsEnd, hasWord(tokens[(itemsEnd + 1)...]) else { return output }
             // What follows is its own line, and may hold the next list.
             output += list.tailBreak
             segmentStart = itemsEnd + 1
-            while segmentStart < tokens.count, !tokens[segmentStart].isWord,
-                  tokens[segmentStart].text.allSatisfy(\.isWhitespace) {
-                segmentStart += 1
-            }
+            while !tokens[segmentStart].isWord, tokens[segmentStart].text.allSatisfy(\.isWhitespace) { segmentStart += 1 }
         }
+        guard segmentStart > 0 else { return text }
+        return output + joined(tokens[segmentStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// The first list among the markers at or after `markerStart` / token `segmentStart` that formats:
-    /// numbered runs counting up from 1, and two bullets or more.
+    /// The first list in `markers` (dropping them as it goes) from token `segmentStart` on that formats: a numbered
+    /// run counting up from 1, or two bullets or more.
     private static func firstFormattedList(
-        _ index: inout ListIndex,
-        segmentStart: Int,
-        markerStart: Int,
-        failures: inout Int
+        _ markers: inout ArraySlice<Marker>, _ tokens: [Token], _ table: Table, segmentStart: Int, failures: inout Int
     ) -> FormattedList? {
-        let markers = index.markers
-        var bulletCursor = 0
-        for position in markerStart..<markers.count {
-            let first = markers[position]
-            guard first.start >= segmentStart else { continue }
-            let run: [Marker]
-            if first.family == .bullet {
-                while bulletCursor < index.bullets.count, index.bullets[bulletCursor] < position { bulletCursor += 1 }
-                let remaining = index.bullets[bulletCursor...]
-                guard remaining.count >= 2 else { continue }
-                run = remaining.map { markers[$0] }
-            } else {
-                guard first.value == 1 else { continue }
-                run = index.numberedRun(from: position)
-                guard run.count >= 2 else { continue }
-            }
+        while let first = markers.first {
+            defer { markers.removeFirst() }
+            guard first.start >= segmentStart, first.family == .bullet || first.value == 1 else { continue }
+            let run = first.family == .bullet ? markers.filter { $0.family == .bullet } : numberedRun(markers)
             // A run with an empty item ("one, two, three, go") is no list; a later one may be.
-            guard index.itemsHaveWords(run) else { continue }
-            if let formatted = format(run, &index, segmentStart: segmentStart) { return formatted }
+            let ends = run.dropFirst().map(\.start) + [tokens.count]
+            guard run.count > 1, zip(run, ends).allSatisfy({ hasWord(tokens[$0.end..<max($0.end, $1)]) }) else { continue }
+            if let formatted = format(run, tokens, table, segmentStart: segmentStart) { return formatted }
             failures += 1
             if failures >= maxFailedLists { return nil }
         }
         return nil
     }
 
-    private static func format(_ run: [Marker], _ index: inout ListIndex, segmentStart: Int) -> FormattedList? {
-        let tokens = index.words.tokens
-        let table = index.words.table
+    private static func format(_ run: [Marker], _ tokens: [Token], _ table: Table, segmentStart: Int) -> FormattedList? {
         guard let last = run.last else { return nil }
 
         // The last item ends at its first sentence (or line); what follows is its own line.
-        let (itemsEnd, tailBreak) = index.sentenceEnd(after: last.end)
+        let (itemsEnd, tailBreak) = sentenceEnd(tokens, after: last.end)
 
         var items: [String] = []
         for (number, marker) in run.enumerated() {
@@ -615,8 +453,7 @@ enum SpokenLists {
         }
 
         static func forLanguage(_ language: String?) -> Table? {
-            let code = language.flatMap { Locale(identifier: $0).language.languageCode?.identifier } ?? "en"
-            switch code {
+            switch DictationLanguageCode.code(language) {
             case "en": return english
             case "es": return spanish
             default: return nil
@@ -668,7 +505,7 @@ enum SpokenLists {
                 "ten": 10,
             ],
             keywords: ["number", "step", "item", "point"],
-            keywordFollowers: ["is", "was", "are", "were", "isn't", "isn’t", "wasn't", "wasn’t", "has", "had", "will"],
+            keywordFollowers: ["is", "was", "are", "were", "isn't", "wasn't", "has", "had", "will"],
             bullets: [
                 (["bullet", "point"], false), (["next", "bullet"], false), (["next", "item"], false),
                 (["bullet"], false), (["dash"], true),

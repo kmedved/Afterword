@@ -1,5 +1,6 @@
 #if !os(watchOS)
 // Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3` (see THIRD_PARTY_NOTICES.md).
+import Compression
 import Foundation
 import zlib
 
@@ -254,154 +255,32 @@ nonisolated enum CleanupV3Archive {
         let outHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? outHandle.close() }
 
-        let (written, crc): (UInt64, UInt32)
-        if entry.method == stored {
-            (written, crc) = try copyStored(
-                from: archive,
-                compressedSize: entry.compressed,
-                expectedSize: entry.size,
-                into: outHandle
-            )
-        } else {
-            (written, crc) = try inflateRawDeflate(
-                from: archive,
-                compressedSize: entry.compressed,
-                expectedSize: entry.size,
-                into: outHandle
-            )
+        guard entry.method == stored || entry.compressed > 0 else { throw ArchiveError.invalid("the archive's files are damaged") }
+        var written: UInt64 = 0
+        var crc = UInt32(zlib.crc32(0, nil, 0))
+        func write(_ data: Data?) throws {
+            guard let data else { return }
+            written += UInt64(data.count)
+            guard written <= entry.size else { throw ArchiveError.invalid("the archive holds more than it says") }
+            crc = updateCRC32(crc, data: data)
+            try outHandle.write(contentsOf: data)
         }
-
-        guard written == entry.size, crc == entry.crc else {
+        let inflater = entry.method == stored ? nil : try OutputFilter(.decompress, using: .zlib, writingTo: write)
+        var remaining = entry.compressed
+        do {
+            while remaining > 0 {
+                guard let chunk = try archive.read(upToCount: Int(min(64 * 1024, remaining))), !chunk.isEmpty else { break }
+                remaining -= UInt64(chunk.count)
+                if let inflater { try inflater.write(chunk) } else { try write(chunk) }
+            }
+            try inflater?.finalize()
+        } catch is FilterError {
+            throw ArchiveError.invalid("the archive's files are damaged")
+        }
+        guard remaining == 0, written == entry.size, crc == entry.crc else {
             throw ArchiveError.invalid("the archive's files are damaged")
         }
         try outHandle.synchronize()
-    }
-
-    private static func copyStored(
-        from archive: FileHandle,
-        compressedSize: UInt64,
-        expectedSize: UInt64,
-        into outHandle: FileHandle
-    ) throws -> (UInt64, UInt32) {
-        var remaining = compressedSize
-        var written: UInt64 = 0
-        var crc = UInt32(zlib.crc32(0, nil, 0))
-        let chunkSize = 64 * 1024
-        while remaining > 0 {
-            let ask = Int(min(UInt64(chunkSize), remaining))
-            guard let chunk = try archive.read(upToCount: ask), !chunk.isEmpty else {
-                throw ArchiveError.invalid("the archive's files are damaged")
-            }
-            remaining -= UInt64(chunk.count)
-            written += UInt64(chunk.count)
-            if written > expectedSize {
-                throw ArchiveError.invalid("the archive holds more than it says")
-            }
-            crc = updateCRC32(crc, data: chunk)
-            try outHandle.write(contentsOf: chunk)
-        }
-        return (written, crc)
-    }
-
-    private static func inflateRawDeflate(
-        from archive: FileHandle,
-        compressedSize: UInt64,
-        expectedSize: UInt64,
-        into outHandle: FileHandle
-    ) throws -> (UInt64, UInt32) {
-        guard compressedSize > 0 else {
-            throw ArchiveError.invalid("the archive's files are damaged")
-        }
-        var stream = z_stream()
-        let initStatus = inflateInit2_(
-            &stream,
-            -MAX_WBITS,
-            ZLIB_VERSION,
-            Int32(MemoryLayout<z_stream>.size)
-        )
-        guard initStatus == Z_OK else {
-            throw ArchiveError.invalid("the archive's files are damaged")
-        }
-        defer { inflateEnd(&stream) }
-
-        var remaining = compressedSize
-        var written: UInt64 = 0
-        var crc = UInt32(zlib.crc32(0, nil, 0))
-        let chunkSize = 64 * 1024
-        var outBuffer = [UInt8](repeating: 0, count: chunkSize)
-        var reachedEnd = false
-
-        while remaining > 0 && !reachedEnd {
-            let ask = Int(min(UInt64(chunkSize), remaining))
-            guard let inputChunk = try archive.read(upToCount: ask), !inputChunk.isEmpty else {
-                throw ArchiveError.invalid("the archive's files are damaged")
-            }
-            remaining -= UInt64(inputChunk.count)
-
-            try inputChunk.withUnsafeBytes { rawIn in
-                guard let baseIn = rawIn.bindMemory(to: Bytef.self).baseAddress else { return }
-                stream.next_in = UnsafeMutablePointer<Bytef>(mutating: baseIn)
-                stream.avail_in = uInt(rawIn.count)
-
-                while stream.avail_in > 0 && !reachedEnd {
-                    var status: Int32 = Z_OK
-                    var produced = 0
-                    outBuffer.withUnsafeMutableBufferPointer { outPtr in
-                        stream.next_out = outPtr.baseAddress
-                        stream.avail_out = uInt(chunkSize)
-                        status = inflate(&stream, Z_NO_FLUSH)
-                        produced = chunkSize - Int(stream.avail_out)
-                    }
-                    if produced > 0 {
-                        written += UInt64(produced)
-                        if written > expectedSize {
-                            throw ArchiveError.invalid("the archive holds more than it says")
-                        }
-                        let data = Data(outBuffer[0..<produced])
-                        crc = updateCRC32(crc, data: data)
-                        try outHandle.write(contentsOf: data)
-                    }
-                    if status == Z_STREAM_END {
-                        reachedEnd = true
-                        break
-                    }
-                    if status != Z_OK {
-                        throw ArchiveError.invalid("the archive's files are damaged")
-                    }
-                    // Continue draining if output buffer filled up even when avail_in hit 0.
-                    while produced == chunkSize && !reachedEnd {
-                        produced = 0
-                        outBuffer.withUnsafeMutableBufferPointer { outPtr in
-                            stream.next_out = outPtr.baseAddress
-                            stream.avail_out = uInt(chunkSize)
-                            status = inflate(&stream, Z_NO_FLUSH)
-                            produced = chunkSize - Int(stream.avail_out)
-                        }
-                        if produced > 0 {
-                            written += UInt64(produced)
-                            if written > expectedSize {
-                                throw ArchiveError.invalid("the archive holds more than it says")
-                            }
-                            let data = Data(outBuffer[0..<produced])
-                            crc = updateCRC32(crc, data: data)
-                            try outHandle.write(contentsOf: data)
-                        }
-                        if status == Z_STREAM_END {
-                            reachedEnd = true
-                            break
-                        }
-                        if status != Z_OK && status != Z_BUF_ERROR {
-                            throw ArchiveError.invalid("the archive's files are damaged")
-                        }
-                    }
-                }
-            }
-        }
-
-        guard reachedEnd else {
-            throw ArchiveError.invalid("the archive's files are damaged")
-        }
-        return (written, crc)
     }
 
     static func computeCRC32(_ data: Data) -> UInt32 {

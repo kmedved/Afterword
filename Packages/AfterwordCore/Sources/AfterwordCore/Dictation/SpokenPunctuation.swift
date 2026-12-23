@@ -37,47 +37,13 @@ import Foundation
 enum SpokenPunctuation {
     static func format(_ text: String, language: String?) -> String {
         guard let table = Table.forLanguage(language), !text.isEmpty else { return text }
-        var writer = Writer(tokens: tokenize(text), table: table)
+        var writer = Writer(tokens: SpokenToken.tokens(in: text), table: table)
         return writer.write()
     }
 
     // MARK: Words
 
-    fileprivate struct Token {
-        let text: String
-        let isWord: Bool
-        /// Lowercased, accents folded, curly apostrophes straight: "D’Interrogation" reads
-        /// "d'interrogation".
-        let folded: String
-    }
-
-    fileprivate static func fold(_ text: String) -> String {
-        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-            .replacingOccurrences(of: "’", with: "'")
-    }
-
-    /// Alternating words (letters, digits, apostrophes) and the separators between them.
-    private static func tokenize(_ text: String) -> [Token] {
-        var tokens: [Token] = []
-        var current = ""
-        var currentIsWord: Bool?
-        func flush() {
-            guard let isWord = currentIsWord else { return }
-            tokens.append(Token(text: current, isWord: isWord, folded: isWord ? fold(current) : current))
-        }
-        for character in text {
-            let isWord = character.isLetter || character.isNumber || character == "'" || character == "’"
-            if currentIsWord == isWord {
-                current.append(character)
-            } else {
-                flush()
-                current = String(character)
-                currentIsWord = isWord
-            }
-        }
-        flush()
-        return tokens
-    }
+    private typealias Token = SpokenToken
 
     /// Marks a speech model puts around a spoken name: the name's mark replaces them.
     private static let pauseMarks = ",.;:!?…"
@@ -606,7 +572,7 @@ enum SpokenPunctuation {
             possessives: Bool = false,
             timeSpans: TimeSpanWords? = nil
         ) {
-            let fold = SpokenPunctuation.fold
+            let fold = SpokenToken.fold
             self.commands = commands
                 .map { phrase, mark, family, placement in
                     Command(
@@ -636,8 +602,7 @@ enum SpokenPunctuation {
         }
 
         static func forLanguage(_ language: String?) -> Table? {
-            let code = language.flatMap { Locale(identifier: $0).language.languageCode?.identifier } ?? "en"
-            switch code {
+            switch DictationLanguageCode.code(language) {
             case "en": return english
             case "es": return spanish
             case "fr": return french

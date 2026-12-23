@@ -176,9 +176,7 @@ enum DictationTextRules {
     /// The languages written without spaces between words, whose dictations lose the spaces
     /// Apple's speech model puts beside Chinese characters (`closingUnspacedGaps`).
     static func writesWithoutSpaces(_ language: String?) -> Bool {
-        guard let language else { return false }
-        let code = Locale(identifier: language).language.languageCode?.identifier ?? language
-        return ["zh", "ja", "yue", "wuu", "cmn"].contains(code)
+        ["zh", "ja", "yue", "wuu", "cmn"].contains(DictationLanguageCode.code(language))
     }
 
     /// `text` without a space that has Chinese or Japanese on either side (a character, or
@@ -208,13 +206,6 @@ enum DictationTextRules {
             index = end
         }
         return String(result)
-    }
-
-    /// German and Luxembourgish capitalize every noun, and their dictionaries accept nouns in
-    /// lowercase, so a dictation there keeps its case rather than lose a noun's capital.
-    static func lowercasesContinuations(in language: String) -> Bool {
-        let code = Locale(identifier: language).language.languageCode?.identifier ?? language
-        return code != "de" && code != "lb"
     }
 
     /// Lowercases the first letter of words that continue a sentence, as typing would. Keeps
@@ -287,8 +278,7 @@ enum DictationTextRules {
     /// trims "eh", "em" and "mmm" (never "e", which is "and"), German "äh", "ähm" and "öhm"
     /// (never "eh", which is "anyway"). Each pattern sets its own case.
     static func fillerPattern(for language: String?) -> String? {
-        let code = language.flatMap { Locale(identifier: $0).language.languageCode?.identifier } ?? "en"
-        switch code {
+        switch DictationLanguageCode.code(language) {
         case "en":
             // Desktop's list (`src/dictation/filler_words.rs`): um, umm, uh, uhh, erm, er, ah. Never
             // all capitals ("the ER", "UM and UH play tonight"), and never the verb "err".
@@ -304,10 +294,13 @@ enum DictationTextRules {
         }
     }
 
+    private static let fillerRegex = LastBuilt<String, NSRegularExpression>()
+
     private static func stripStandaloneFillers(in text: String, fillers: String?) -> String {
         guard let fillers else { return collapseHorizontalSpaces(in: text) }
-        let pattern = #"(?:^|(?<=[\s,]))(?:"# + fillers + #")(?=(?:[\s,.!?]|$)),?\s*"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let regex = fillerRegex.value(for: fillers) {
+            try! NSRegularExpression(pattern: #"(?:^|(?<=[\s,]))(?:"# + fillers + #")(?=(?:[\s,.!?]|$)),?\s*"#)
+        }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         let stripped = regex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
         return collapseHorizontalSpaces(in: stripped)
@@ -451,12 +444,15 @@ enum DictationTextRules {
         recasingPronounI(in: text, from: "i", to: "I")
     }
 
+    private static let pronounRegex = LastBuilt<String, NSRegularExpression>()
+
     /// The English pronoun "I" (alone or in "I'm", "I'll", "I've", "I'd") written as `to`.
     private static func recasingPronounI(in text: String, from: String, to: String) -> String {
         guard text.contains(from) else { return text }
         // Never inside an identifier: "var_i_count" keeps its "i".
-        let pattern = #"(?<![\p{L}\p{N}_@.'’])"# + from + #"(?=(?:['’](?:m|ll|ve|d))?(?![\p{L}\p{N}_@'’]|\.\p{L}))"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let regex = pronounRegex.value(for: from) {
+            try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}_@.'’])"# + from + #"(?=(?:['’](?:m|ll|ve|d))?(?![\p{L}\p{N}_@'’]|\.\p{L}))"#)
+        }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.stringByReplacingMatches(in: text, range: range, withTemplate: to)
     }
@@ -743,8 +739,7 @@ enum DictationTextRules {
 
     private static func collapseHorizontalSpaces(in text: String) -> String {
         let lines = text.components(separatedBy: "\n").map { line in
-            line.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespaces)
+            line.split { $0 == " " || $0 == "\t" }.joined(separator: " ").trimmingCharacters(in: .whitespaces)
         }
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -752,18 +747,17 @@ enum DictationTextRules {
     private static func fixSpacingBeforePunctuation(in text: String) -> String {
         // Never before an emoticon (":-)", ";)"), which follows a space, and never before a
         // leading-dot filename (".gitignore", ".env").
-        var result = text.replacingOccurrences(
-            of: #"\s+(?:([,;!?])(?!-?[()])|(:)(?!-?[()])|(\.)(?![A-Za-z]))"#,
-            with: "$1$2$3",
-            options: .regularExpression
-        )
-        result = result.replacingOccurrences(
-            of: #"^[,;:]+\s*"#,
-            with: "",
-            options: .regularExpression
-        )
+        var result = text
+        for (regex, template) in spacingFixes {
+            result = regex.stringByReplacingMatches(in: result, range: NSRange(location: 0, length: result.utf16.count), withTemplate: template)
+        }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    private static let spacingFixes: [(NSRegularExpression, String)] = [
+        (try! NSRegularExpression(pattern: #"\s+(?:([,;!?])(?!-?[()])|(:)(?!-?[()])|(\.)(?![A-Za-z]))"#), "$1$2$3"),
+        (try! NSRegularExpression(pattern: #"^[,;:]+\s*"#), ""),
+    ]
 
     /// Capitalizes the first letter of each sentence: at the start, after a line break, or
     /// after ".", "!" or "?" and a space. A full stop inside a word ("gmail.com", "e.g.")
@@ -807,19 +801,10 @@ enum DictationTextRules {
         guard let index = text.firstIndex(where: \.isLetter) else { return text }
         let chars = Array(text)
         let offset = text.distance(from: text.startIndex, to: index)
-        guard !isAddress(chars, at: offset), !isSnakeCaseIdentifier(chars, at: offset) else { return text }
+        guard !isAddress(chars, at: offset) else { return text }
         var result = text
         let upper = String(result[index]).uppercased()
         result.replaceSubrange(index...index, with: upper)
         return result
-    }
-
-    /// True when the token containing `offset` includes an underscore (e.g. `_name`, `gonna_helper`).
-    private static func isSnakeCaseIdentifier(_ chars: [Character], at offset: Int) -> Bool {
-        var left = offset
-        while left > 0, !chars[left - 1].isWhitespace { left -= 1 }
-        var right = offset
-        while right < chars.count, !chars[right].isWhitespace { right += 1 }
-        return chars[left..<right].contains("_")
     }
 }

@@ -44,17 +44,36 @@ public enum ProjectVocabularyScanner {
         "swift", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "go", "kt", "kts", "java", "rb", "c", "h", "cpp", "hpp",
     ]
 
-    private static let declarationRegexes: [NSRegularExpression] = {
-        let patterns = [
-            // Swift / Kotlin / Java / TypeScript / C# / Rust / Go types & actors
-            #"(?:^|\s)(?:public|private|internal|fileprivate|open|final|export|default|abstract|async|static|\s)*\b(?:struct|class|enum|actor|protocol|interface|typealias|type|trait|record)\s+([A-Za-z_][A-Za-z0-9_]{3,60})\b"#,
-            // Python classes / functions
-            #"(?:^|\s)(?:async\s+)?(?:class|def)\s+([A-Za-z_][A-Za-z0-9_]{3,60})\b"#,
-            // Swift / Rust / Go / JS / TS top-level functions
-            #"(?:^|\s)(?:public|private|internal|export|async|\s)*\b(?:func|fn|function)\s+([A-Za-z_][A-Za-z0-9_]{3,60})\b"#,
-        ]
-        return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.anchorsMatchLines]) }
-    }()
+    /// Words a declared name follows, and what one is worth.
+    private static let declarationWeights: [[UInt8]: Int] = Dictionary(uniqueKeysWithValues: [
+        "struct", "enum", "actor", "protocol", "interface", "typealias", "type", "trait", "record",
+        "def", "func", "fn", "function",
+    ].map { (Array($0.utf8), 4) } + [(Array("class".utf8), 8)])
+
+    /// The names `source` declares ("struct Name", "def name", "func name"), 4 to 61 characters long.
+    private static func declarations(in source: Data, found: (String, Int) -> Void) {
+        source.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            func isWord(_ byte: UInt8) -> Bool {
+                (97...122).contains(byte) || (65...90).contains(byte) || (48...57).contains(byte) || byte == 95
+            }
+            func isSpace(_ byte: UInt8) -> Bool { byte == 32 || (9...13).contains(byte) }
+            var at = 0
+            while at < bytes.count {
+                guard isWord(bytes[at]) else { at += 1; continue }
+                let start = at
+                while at < bytes.count, isWord(bytes[at]) { at += 1 }
+                guard (2...9).contains(at - start), start == 0 || isSpace(bytes[start - 1]), at < bytes.count, isSpace(bytes[at]),
+                      let weight = declarationWeights[Array(bytes[start..<at])] else { continue }
+                var name = at
+                while name < bytes.count, isSpace(bytes[name]) { name += 1 }
+                var end = name
+                while end < bytes.count, isWord(bytes[end]) { end += 1 }
+                guard (4...61).contains(end - name), !(48...57).contains(bytes[name]) else { continue }
+                found(String(decoding: bytes[name..<end], as: UTF8.self), weight)
+            }
+        }
+    }
 
     /// Scans all valid folder paths and returns a deduplicated, bounded list of multi-part symbols.
     public static func scan(
@@ -222,19 +241,10 @@ public enum ProjectVocabularyScanner {
                     guard sourceCodeExtensions.contains(ext),
                           let size = values.fileSize,
                           size > 0, size <= maxFileBytes,
-                          let content = try? String(contentsOf: item, encoding: .utf8) else {
+                          let source = try? Data(contentsOf: item, options: .mappedIfSafe) else {
                         continue
                     }
-                    let ns = content as NSString
-                    let fullRange = NSRange(location: 0, length: ns.length)
-                    for regex in declarationRegexes {
-                        for match in regex.matches(in: content, range: fullRange) where match.numberOfRanges > 1 {
-                            let range = match.range(at: 1)
-                            guard range.location != NSNotFound else { continue }
-                            let ident = ns.substring(with: range)
-                            record(ident, weight: 4)
-                        }
-                    }
+                    declarations(in: source) { record($0, weight: $1) }
                 }
             }
         }

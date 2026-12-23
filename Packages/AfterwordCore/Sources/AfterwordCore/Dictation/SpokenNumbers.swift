@@ -42,8 +42,9 @@ enum SpokenNumbers {
     /// whatever their case: someone who adds "Five Guys" or "Seven Eleven" keeps it.
     static func digits(in text: String, language: String?, protectedTerms: [String] = []) -> String {
         guard DictationLanguageCode.isEnglish(language), !text.isEmpty else { return text }
-        let tokens = protect(tokenize(text), terms: protectedTerms)
-        guard tokens.contains(where: { isNumberish($0) || isOrdinal($0.word) }) else { return text }
+        let spoken = tokenize(text)
+        guard spoken.contains(where: { isNumberish($0) || isOrdinal($0.word) }) else { return text }
+        let tokens = protect(spoken, terms: protectedTerms)
         var edits: [(range: Range<String.Index>, text: String)] = []
         var index = 0
         while index < tokens.count {
@@ -57,14 +58,7 @@ enum SpokenNumbers {
                 index += 1
             }
         }
-        guard !edits.isEmpty else { return text }
-        var result = ""
-        var cursor = text.startIndex
-        for edit in edits {
-            result += text[cursor..<edit.range.lowerBound] + edit.text
-            cursor = edit.range.upperBound
-        }
-        return result + text[cursor...]
+        return text.replacing(edits)
     }
 
     // MARK: Tokens

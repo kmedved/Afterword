@@ -40,17 +40,12 @@ enum SpokenCleanupRules {
     }
 
     static func rules(for language: String?) -> Rules? {
-        let code = language.flatMap { Locale(identifier: $0).language.languageCode?.identifier }
-        switch code {
+        switch DictationLanguageCode.code(language) {
         case "es": return spanish
         case "de": return german
         case "nb", "nn", "no": return norwegian
         default: return nil
         }
-    }
-
-    static func supports(_ language: String?) -> Bool {
-        rules(for: language) != nil
     }
 
     /// `text` with its fillers and spoken corrections removed, or `text` itself when
@@ -288,14 +283,7 @@ enum SpokenCleanupRules {
                 index = marker.end + 1
             }
         }
-        guard !edits.isEmpty else { return text }
-        var result = ""
-        var cursor = text.startIndex
-        for edit in edits {
-            result += text[cursor..<edit.range.lowerBound] + edit.text
-            cursor = edit.range.upperBound
-        }
-        return result + text[cursor...]
+        return text.replacing(edits)
     }
 
     private struct SymbolToken {
@@ -429,7 +417,9 @@ enum SpokenCleanupRules {
     /// Every other number stays as said ("Chapter one, two and three", "at 1, 2, or 3", "room
     /// 123", "test 123 passed").
     static func spokenCounts(in text: String, language: String?) -> String {
-        guard DictationLanguageCode.isEnglish(language) else { return text }
+        // A count reaches at least three.
+        guard DictationLanguageCode.isEnglish(language),
+              text.utf8.contains(UInt8(ascii: "3")) || text.range(of: "three", options: .caseInsensitive) != nil else { return text }
         let tokens = symbolTokens(in: text)
         var edits: [(range: Range<String.Index>, text: String)] = []
         var index = 0
@@ -461,14 +451,7 @@ enum SpokenCleanupRules {
             edits.append((tokens[index].range.lowerBound..<tokens[last].range.upperBound, written.joined(separator: " ")))
             index = last + 1
         }
-        guard !edits.isEmpty else { return text }
-        var result = ""
-        var cursor = text.startIndex
-        for edit in edits {
-            result += text[cursor..<edit.range.lowerBound] + edit.text
-            cursor = edit.range.upperBound
-        }
-        return result + text[cursor...]
+        return text.replacing(edits)
     }
 
     /// A count's number and the marks after it ("two," is 2 and ","): one of `countWords`, or 1

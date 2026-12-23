@@ -106,51 +106,15 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
     /// overlap them ("new york city" before "new york"), and each rule's output is never
     /// rewritten by a later rule.
     public func applyingReplacements(to text: String) -> String {
-        let rules = usableReplacements.sorted { Self.wordCount($0.from) > Self.wordCount($1.from) }
-        guard !rules.isEmpty, !text.isEmpty else { return text }
-        var segments: [(text: String, locked: Bool)] = [(text, false)]
-        let initialLower = text.lowercased()
-        for rule in rules {
-            let ruleWords = rule.from.lowercased().split(whereSeparator: \.isWhitespace)
-            guard !ruleWords.isEmpty, ruleWords.allSatisfy({ initialLower.contains($0) }) else { continue }
-            guard let regex = Self.wordRegex(for: rule.from) else { continue }
-            let replacement = rule.to.trimmingCharacters(in: .whitespacesAndNewlines)
-            var next: [(text: String, locked: Bool)] = []
-            for segment in segments {
-                guard !segment.locked else { next.append(segment); continue }
-                let ns = segment.text as NSString
-                var cursor = 0
-                for match in regex.matches(in: segment.text, range: NSRange(location: 0, length: ns.length)) {
-                    if match.range.location > cursor {
-                        next.append((ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor)), false))
-                    }
-                    next.append((replacement, true))
-                    cursor = match.range.location + match.range.length
-                }
-                if cursor < ns.length {
-                    next.append((ns.substring(from: cursor), false))
-                }
-            }
-            segments = next
-        }
-        // A phrase replaced with nothing leaves its two spaces as one; every other space,
-        // tab and indent stays as written.
-        var output = ""
-        var joinsGap = false
-        for segment in segments {
-            if segment.locked, segment.text.isEmpty {
-                joinsGap = true
-                continue
-            }
-            var piece = Substring(segment.text)
-            if joinsGap, output.last == " " || output.isEmpty, piece.first == " " {
-                piece = piece.dropFirst()
-            }
-            joinsGap = false
-            output += piece
-        }
-        return output
+        guard !replacements.isEmpty, !text.isEmpty else { return text }
+        return Self.replacers.value(for: replacements) {
+            PhraseReplacer(usableReplacements.sorted { Self.wordCount($0.from) > Self.wordCount($1.from) }.map {
+                .init(phrase: $0.from, replacement: $0.to.trimmingCharacters(in: .whitespacesAndNewlines))
+            }, crossesLines: true)
+        }.replacing(in: text)
     }
+
+    private static let replacers = LastBuilt<[DictationReplacement], PhraseReplacer>()
 
     /// Combined terms for CTC vocabulary boosting (`VocabularyBoostingSession`): user's personal
     /// dictionary hints (up to `maxHints`) plus pinned project multi-part symbols (under their own
@@ -198,62 +162,34 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
         joinSpokenIdentifiers: Bool = false,
         isCommonWord: ((String) -> Bool)? = nil
     ) -> String {
-        var output = text
-        var candidates: [String] = []
-        var readsAsEnglish = Set<String>()
+        let key = SpellingKey(terms: terms, extraTerms: extraTerms, lowercase: preserveLowercase, joins: joinSpokenIdentifiers)
+        return Self.spellings.value(for: key) { PhraseReplacer(spellingRules(key), crossesLines: false) }.replacing(in: text, isCommonWord: isCommonWord)
+    }
+
+    private struct SpellingKey: Equatable, Sendable {
+        let terms: [String]
+        let extraTerms: [String]
+        let lowercase: Bool
+        let joins: Bool
+    }
+
+    private static let spellings = LastBuilt<SpellingKey, PhraseReplacer>()
+
+    /// Spoken forms of multi-part identifiers, longest first, then each term's own spelling.
+    private func spellingRules(_ key: SpellingKey) -> [PhraseReplacer.Rule] {
         var seen = Set<String>()
-        for term in cleanedTerms {
-            guard preserveLowercase || term != term.lowercased() else { continue }
-            if seen.insert(term.lowercased()).inserted {
-                candidates.append(term)
-            }
+        var spoken: [(words: [String], term: String)] = []
+        var exact: [PhraseReplacer.Rule] = []
+        for (term, isExtra) in cleanedTerms.map({ ($0, false) }) + key.extraTerms.map({ ($0.trimmingCharacters(in: .whitespacesAndNewlines), true) }) {
+            let lower = term.lowercased()
+            guard !term.isEmpty, term != lower || (key.lowercase && !isExtra), seen.insert(lower).inserted else { continue }
+            let readsAsEnglish = isExtra && (term.first(where: \.isLetter)?.isLowercase == true || term == term.uppercased())
+            exact.append(.init(phrase: term, replacement: term, unlessCommonWord: readsAsEnglish))
+            if key.joins, !readsAsEnglish, let words = ProjectVocabularyScanner.spokenWords(of: term) { spoken.append((words, term)) }
         }
-        for symbol in extraTerms {
-            let trimmed = symbol.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, trimmed != trimmed.lowercased(),
-                  seen.insert(trimmed.lowercased()).inserted else { continue }
-            candidates.append(trimmed)
-            if trimmed.first(where: \.isLetter)?.isLowercase == true || trimmed == trimmed.uppercased() {
-                readsAsEnglish.insert(trimmed)
-            }
-        }
-        if joinSpokenIdentifiers {
-            let outputWords = Set(
-                output.lowercased()
-                    .split { !($0.isLetter || $0.isNumber || $0 == "_") }
-                    .map(String.init)
-            )
-            let multiPart: [(words: [String], phrase: String, canonical: String)] = candidates.compactMap { term in
-                guard !readsAsEnglish.contains(term), let words = ProjectVocabularyScanner.spokenWords(of: term),
-                      words.allSatisfy({ outputWords.contains($0) }) else { return nil }
-                return (words, words.joined(separator: " "), term)
-            }.sorted { lhs, rhs in
-                if lhs.words.count != rhs.words.count { return lhs.words.count > rhs.words.count }
-                return lhs.phrase.count > rhs.phrase.count
-            }
-            for item in multiPart {
-                guard let regex = Self.wordRegex(for: item.phrase) else { continue }
-                let range = NSRange(location: 0, length: (output as NSString).length)
-                output = regex.stringByReplacingMatches(
-                    in: output,
-                    range: range,
-                    withTemplate: NSRegularExpression.escapedTemplate(for: item.canonical)
-                )
-            }
-        }
-        let lowerOutput = output.lowercased()
-        for term in candidates {
-            guard lowerOutput.contains(term.lowercased()) else { continue }
-            if readsAsEnglish.contains(term), isCommonWord?(term.lowercased()) == true { continue }
-            guard let regex = Self.wordRegex(for: term) else { continue }
-            let range = NSRange(location: 0, length: (output as NSString).length)
-            output = regex.stringByReplacingMatches(
-                in: output,
-                range: range,
-                withTemplate: NSRegularExpression.escapedTemplate(for: term)
-            )
-        }
-        return output
+        func length(_ words: [String]) -> Int { words.reduce(words.count - 1) { $0 + $1.count } }
+        return spoken.sorted { ($0.words.count, length($0.words)) > ($1.words.count, length($1.words)) }
+            .map { .init(phrase: $0.words.joined(separator: " "), replacement: $0.term) } + exact
     }
 
     // MARK: Matching
@@ -261,16 +197,4 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
     static func wordCount(_ phrase: String) -> Int {
         phrase.split(whereSeparator: \.isWhitespace).count
     }
-
-    /// A case-insensitive regex for `phrase` as whole words: its words in order, separated by any
-    /// whitespace, never inside a longer word or number.
-    static func wordRegex(for phrase: String) -> NSRegularExpression? {
-        let words = phrase.split(whereSeparator: \.isWhitespace).map { NSRegularExpression.escapedPattern(for: String($0)) }
-        guard !words.isEmpty else { return nil }
-        let body = words.joined(separator: "\\s+")
-        // Never part of an address or tag: "ops+alerts@example.com" keeps "ops" and "alerts".
-        let pattern = "(?<![\\p{L}\\p{N}_'’@./+-])" + body + "(?![\\p{L}\\p{N}_]|['’][\\p{L}]|[@/+][\\p{L}\\p{N}]|\\.[\\p{L}\\p{N}])"
-        return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
-    }
-
 }
