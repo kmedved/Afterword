@@ -1512,7 +1512,7 @@ private enum MacEngineVerifier {
         print("[Cleanup] Apple Foundation Models availability: available=\(availability.available) (\(availability.label))")
 
         // 1. Offline / refusal cloud fallback invariant: must always fall back cleanly to on-device formatter.
-        let offlineClient = CloudCleanupClient { _ in
+        let offlineClient = CloudTextClient { _ in
             throw URLError(.notConnectedToInternet)
         }
         let offlineStage = CloudCleanupStage(

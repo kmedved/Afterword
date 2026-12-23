@@ -77,13 +77,13 @@ enum BenchError: Error, LocalizedError {
 // MARK: - Production-identical Anthropic, Gemini, and Local MLX Cleanup Stages
 
 struct BenchAnthropicStage: DictationCleanupStage, Sendable {
-    let model: DictationCloudModel
+    let model: CloudTextModel
     let apiKey: String
     let timeoutMs: Int
     let disableThinking: Bool
-    let client = AnthropicCleanupClient()
+    let client = CloudTextClient()
 
-    init(model: DictationCloudModel, apiKey: String, timeoutMs: Int, disableThinking: Bool = false) {
+    init(model: CloudTextModel, apiKey: String, timeoutMs: Int, disableThinking: Bool = false) {
         self.model = model
         self.apiKey = apiKey
         self.timeoutMs = timeoutMs

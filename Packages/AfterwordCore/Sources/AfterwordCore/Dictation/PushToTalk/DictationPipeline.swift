@@ -254,7 +254,7 @@ public struct AutomaticCleanupStage: DictationCleanupStage {
     /// Whether the provider can't be used now: no key, a rejected key, no credit or quota left, an outage, or no
     /// network. A malformed request (400) or a retired model (404) is a fault to fix, so it stays a failure.
     public static func isUnavailable(_ error: any Error) -> Bool {
-        switch error as? AnthropicCleanupError {
+        switch error as? CloudTextError {
         case .missingAPIKey: return true
         case .httpError(let status, _): return [401, 402, 403, 408, 429].contains(status) || (500...599).contains(status)
         default: break

@@ -1934,7 +1934,7 @@ enum KeyboardFoundationCleanup {
 enum KeyboardCloudCleanup {
     private static let keychainService = "com.kmedved.afterword.dictation"
     private static let deadline: Duration = .milliseconds(2_000)
-    private static let client = CloudCleanupClient()
+    private static let client = CloudTextClient()
 
     static func clean(
         _ formatted: String,
@@ -2005,22 +2005,7 @@ enum KeyboardCloudCleanup {
                 wasCold: nil
             )
         case .value(.failure(let error)):
-            let reason: String
-            if let cloudErr = error as? AnthropicCleanupError {
-                switch cloudErr {
-                case .missingAPIKey: reason = "missing_key"
-                case .deniedApp: reason = "denied_app"
-                case .secureTarget: reason = "secure_target"
-                case .httpError(let code, _): reason = "http_\(code)"
-                case .refused(let why): reason = "refused_\(why)"
-                case .unexpectedStopReason(let why): reason = "stop_\(why)"
-                case .emptyOutput: reason = "empty"
-                case .invalidResponse: reason = "invalid_json"
-                }
-            } else {
-                let ns = error as NSError
-                reason = "\(ns.domain):\(ns.code)"
-            }
+            let reason = CloudTextError.label(for: error)
             if AutomaticCleanupStage.isUnavailable(error), runsFastLocalInstead(reason) { return nil }
             return KeyboardFoundationCleanup.Outcome(
                 text: formatted, status: "failed", milliseconds: ms, wasCold: nil, reason: reason

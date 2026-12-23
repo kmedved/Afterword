@@ -726,7 +726,7 @@ struct MacDictationSettingsView: View {
                 let selectedProvider = preferences.cloudCleanup.model.provider
                 let hasKey = controller.hasSelectedCloudAPIKey
                 Picker("Cloud Model", selection: $controller.preferences.cloudCleanup.model) {
-                    ForEach(DictationCloudModel.allCases) { model in
+                    ForEach(CloudTextModel.forCleanup) { model in
                         Text(model.displayName).tag(model)
                     }
                 }
