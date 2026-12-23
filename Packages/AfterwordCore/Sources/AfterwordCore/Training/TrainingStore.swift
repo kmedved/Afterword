@@ -591,7 +591,9 @@ public final class TrainingStore: @unchecked Sendable {
                 return false
             }
             let dir = dayFolder(for: capturedAt).appendingPathComponent(Self.derivedFolderName, isDirectory: true)
-            return ensureDirectory(dir) && write(data, to: dir.appendingPathComponent("\(id).\(suffix)"))
+            let url = dir.appendingPathComponent("\(id).\(suffix)")
+            // The nightly works out every kept dictation again; nearly all come out as they were.
+            return mapped(url) == data || (ensureDirectory(dir) && write(data, to: url))
         }
     }
 
