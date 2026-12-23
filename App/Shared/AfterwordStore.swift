@@ -527,8 +527,10 @@ final class AfterwordStore: ObservableObject {
 
         // An always-on hub rarely relaunches or re-activates its window: check 30-day Trash expiry hourly
         // (the purge itself is throttled to once per 24 h and only runs after a fresh CloudKit fetch).
+        // Nothing else wakes an idle hub for a failed transcription whose next automatic try has come due.
         trashPurgeTimer = Timer.scheduledTimer(withTimeInterval: 3_600, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
+                if self?.settings.autoTranscribeOnThisMac == true { self?.transcription?.scheduleDrain() }
                 await self?.purgeExpiredTrashIfDue(requireFreshSync: true)
             }
         }
