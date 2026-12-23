@@ -154,7 +154,6 @@ final class JexPortTests: XCTestCase {
         var keyboardType: UIKeyboardType? { .default }
         var returnKeyType: UIReturnKeyType? { .default }
         var enablesReturnKeyAutomatically: Bool? { false }
-        var keyboardAppearance: UIKeyboardAppearance? { .default }
         var textContentType: UITextContentType? { contentType }
         var isSecureTextEntry: Bool? { secure }
         var smartQuotesType: UITextSmartQuotesType? { .default }

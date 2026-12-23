@@ -5,14 +5,8 @@ import AfterwordCore
 /// finger when the keyboard goes away or the field changes under it.
 @MainActor
 extension FullKeyboardEngine {
-    func removeSelectionTouch(_ id: Int) {
-        touches.removeValue(forKey: id)
-        touchOrder.removeAll { $0 == id }
-    }
-
     func cancelAllTouches() {
-        let hadTouches = !touches.isEmpty || activeAccentMenu != nil || isSwiping || trackpadSelectionState.session != nil
-        trackpadSelectionState.session = nil
+        let hadTouches = !touches.isEmpty || activeAccentMenu != nil || isSwiping
         touches.removeAll()
         touchOrder.removeAll()
         isSwiping = false

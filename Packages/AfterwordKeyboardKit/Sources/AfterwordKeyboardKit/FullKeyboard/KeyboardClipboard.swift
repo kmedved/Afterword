@@ -113,11 +113,6 @@ struct KeyboardClipboardTracker {
     /// How many pastes that asked point to the setting; one refused always does.
     static let allowPasteHintLimit = 3
 
-    /// The strip's pointer to the setting that stops Allow Paste.
-    static var allowPasteHint: String {
-        String(localized: "Settings › Apps › Afterword › Paste from Other Apps › Allow")
-    }
-
     /// The two-line tappable strip notice after iOS asks Allow Paste or refuses a read:
     /// names the exact row in Settings and offers a button that jumps straight there.
     static var allowPasteNotice: KeyboardStripNotice {
@@ -255,13 +250,6 @@ struct KeyboardClipboardTracker {
         return nil
     }
 
-    /// Whether the keyboard has seen iOS prompt or refuse a cross-app paste and has not yet
-    /// seen a fast cross-app paste since (or been dismissed in Afterword). Because iOS creates the
-    /// Paste from Other Apps row only after a cross-app read, true also means the row exists.
-    var needsAllowPasteSetting: Bool {
-        defaults?.bool(forKey: Key.allowPastePrompted) ?? false
-    }
-
     /// After the chip's read: whether to show the strip's Settings notice. A refused read
     /// (Don't Allow, or Deny) always shows it, since the chip did nothing; one that waited
     /// `askedReadDuration` for Allow Paste shows it the first `allowPasteHintLimit` times,
@@ -300,11 +288,6 @@ struct KeyboardClipboardTracker {
         }
         defaults.set(false, forKey: Key.allowPastePrompted)
         defaults.set(0, forKey: Key.allowPasteHints)
-    }
-
-    /// Dismisses the app-side banner until iOS prompts again.
-    func dismissAllowPasteSetting() {
-        defaults?.set(false, forKey: Key.allowPastePrompted)
     }
 
     func markPasted(pasteboard: UIPasteboard = .general) {

@@ -14,7 +14,7 @@ extension FullKeyboardEngine {
     /// cursor. Each move restarts `syncTypingLM`'s 40 ms debounce, so a thumb resting mid-drag
     /// ran HexTypingLM-38M on the Neural Engine for a boundary the cursor was about to leave.
     var typingLMWaitsForTrackpad: Bool {
-        isTrackpadActive || trackpadSelectionState.session != nil
+        isTrackpadActive
     }
 
     /// `syncTypingLM`, unless the trackpad has the cursor: then the boundary waits for the lift
@@ -40,7 +40,7 @@ extension FullKeyboardEngine {
     /// go types no space either; while a dictation is already under way
     /// (`mayHoldSpaceDictate`) it stays the trackpad.
     func holdSpace(forTouch id: Int) {
-        guard var touch = touches[id], touch.key.kind == .space, !touch.committed, !touch.isTrackpad, !touch.isLanguageSwipe,
+        guard var touch = touches[id], touch.key.kind == .space, !touch.committed, !touch.isTrackpad,
               !touch.heldToDictate,
               hypot(touch.point.x - touch.startPoint.x, touch.point.y - touch.startPoint.y) <= Self.trackpadActivationDistance else { return }
         if holdSpaceDictates, mayHoldSpaceDictate?() ?? true {
@@ -59,11 +59,6 @@ extension FullKeyboardEngine {
     /// it with one language and type no space (TestFlight build 56, iPhone Duo), where Apple's
     /// types one (iOS 27.2: taps of 60 to 150 ms sliding 8 to 24 pt, slides of 40 pt in 150 ms).
     func moveSpaceBar(_ touch: inout ActiveTouch, id: Int, to point: CGPoint, time: TimeInterval?) -> Bool {
-        if touch.isLanguageSwipe { return true }
-        if !touch.isTrackpad, !touch.committed, switchesLanguage, abs(point.x - touch.startPoint.x) >= Self.trackpadActivationDistance {
-            touch.isLanguageSwipe = true
-            return true
-        }
         guard touch.isTrackpad else { return false }
         let offset = trackpadStep(&touch, to: point, time: time ?? clock())
         moveCursor(&touch, id: id, by: offset)
@@ -72,7 +67,6 @@ extension FullKeyboardEngine {
 
     private func startTrackpad(_ touch: inout ActiveTouch, id: Int, hold: Bool, time: TimeInterval?) {
         // A held space moves the cursor: the run it would have followed is in the field already.
-        commitHangulComposition()
         let startTime = time ?? clock()
         touch.isTrackpad = true
         touch.trackpadPath = [TrackpadCursor.Sample(time: startTime, point: touch.point)]
@@ -80,13 +74,12 @@ extension FullKeyboardEngine {
             before: target.documentContextBeforeInput,
             after: target.documentContextAfterInput,
             hasText: target.hasText,
-            hapticsEnabled: trackpadSelectionState.hapticsEnabled,
             wrapWidth: TrackpadCursor.wrapWidth(forWidth: width),
             lineHeight: Self.trackpadFont().lineHeight,
             width: Self.trackpadWidth
         )
         trackpadUpdated(touch, id: id, started: true)
-        trackpadSelectionState.onHaptic?(TrackpadHapticEvent(kind: .latch, timestamp: startTime))
+        onTrackpadHaptic?(TrackpadHapticEvent(kind: .latch, timestamp: startTime))
         onChange?()
     }
 
@@ -98,7 +91,6 @@ extension FullKeyboardEngine {
         let sample = TrackpadCursor.Sample(time: time, point: point)
         touch.trackpadPath = time > last.time ? touch.trackpadPath.suffix(7) + [sample] : [sample]
         guard var state = touch.trackpad else { return 0 }
-        state.setBoundaryHapticsEnabled(trackpadSelectionState.hapticsEnabled)
         var preOffset = 0
         if state.nearsEdge, catchUp(&state) { preOffset = state.settle(at: time) }
         let gain = TrackpadCursor.gain(speed: TrackpadCursor.speed(along: touch.trackpadPath))
@@ -110,10 +102,10 @@ extension FullKeyboardEngine {
         touch.trackpad = state
         if !events.isEmpty {
             for event in events {
-                trackpadSelectionState.onHaptic?(event)
+                onTrackpadHaptic?(event)
             }
-        } else if trackpadSelectionState.hapticsEnabled, dx != 0 || dy != 0 {
-            trackpadSelectionState.onMovementKeepWarm?(time)
+        } else if dx != 0 || dy != 0 {
+            onTrackpadMovement?(time)
         }
         return offset
     }
@@ -127,7 +119,6 @@ extension FullKeyboardEngine {
     /// It may show more of the text, or that the cursor is at the text's start or a line's end,
     /// so the cursor goes where the point is once more.
     func trackpadFieldChanged() {
-        guard trackpadSelectionState.session == nil else { return }
         guard let (id, found) = touches.first(where: { $0.value.isTrackpad }), var state = found.trackpad else { return }
         var touch = found
         if state.nearsEdge { _ = catchUp(&state) }

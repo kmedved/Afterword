@@ -13,7 +13,6 @@ import AfterwordCore
 @MainActor
 final class LearnedWordsStore {
     nonisolated static let defaultsKey = "keyboard.learnedWords"
-    nonisolated static let scopedPrefix = defaultsKey + "."
     static let maxWords = 10_000
     static let maxBytes = 256 * 1024
     /// Keyboard sessions a word no dictionary knows is typed and left to stand in before it
@@ -88,13 +87,6 @@ final class LearnedWordsStore {
         defaultsKey + "." + language
     }
 
-    /// Whether `key` is a language's own list (`keyboard.learnedWords.<code>`) or a list's
-    /// pending counts (`….pending`): everything Delete what Afterword learned removes with the
-    /// shared list.
-    nonisolated static func isScopedKey(_ key: String) -> Bool {
-        key.hasPrefix(scopedPrefix)
-    }
-
     private var storageKey: String {
         language.map { Self.key(for: $0) } ?? Self.defaultsKey
     }
@@ -112,13 +104,6 @@ final class LearnedWordsStore {
     func contains(_ word: String) -> Bool {
         dropIfErased()
         return wordSet.contains(word.lowercased())
-    }
-
-    /// The count of a word on its way, for tests and Settings; nil when there is none.
-    func pendingCounts(for word: String) -> Pending? {
-        dropIfErased()
-        readPending()
-        return pending[word.lowercased()]
     }
 
     /// Records an explicit keep (via `"quoted"` chip or Backspace-revert). Words of three or

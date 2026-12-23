@@ -409,10 +409,6 @@ public enum ModelZipArchive {
         return (written, crc)
     }
 
-    static func computeCRC32(_ data: Data) -> UInt32 {
-        updateCRC32(UInt32(zlib.crc32(0, nil, 0)), data: data)
-    }
-
     private static func updateCRC32(_ initial: UInt32, data: Data) -> UInt32 {
         data.withUnsafeBytes { raw in
             guard let ptr = raw.bindMemory(to: Bytef.self).baseAddress, !raw.isEmpty else {

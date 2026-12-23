@@ -55,7 +55,7 @@ extension AutocorrectEngine {
             guard candidate.count == lower.count,
                   let index = model.index(of: candidate),
                   let editCost = Self.singleEditKeyboardCost(
-                      from: lower, to: candidate, language: layoutLanguage, letters: layoutLetters
+                      from: lower, to: candidate
                   ),
                   editCost > 0,
                   mayOffer(raw, after: previous) else { continue }

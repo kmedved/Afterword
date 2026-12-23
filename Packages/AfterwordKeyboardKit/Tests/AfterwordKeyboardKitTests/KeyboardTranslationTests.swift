@@ -43,7 +43,6 @@ private final class Field: KeyboardTextTarget {
     var autocapitalizationType: UITextAutocapitalizationType? { .sentences }
     var keyboardType: UIKeyboardType? { .default }
     var returnKeyType: UIReturnKeyType? { .default }
-    var keyboardAppearance: UIKeyboardAppearance? { .default }
     var smartQuotesType: UITextSmartQuotesType? { .default }
     var smartDashesType: UITextSmartDashesType? { .default }
     var textContentType: UITextContentType? { contentType }

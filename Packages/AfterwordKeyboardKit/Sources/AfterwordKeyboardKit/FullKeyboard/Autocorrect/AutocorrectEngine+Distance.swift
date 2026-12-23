@@ -58,11 +58,11 @@ extension AutocorrectEngine {
     /// its contractions, words with more capitals ("iPhone"), a word in your vocabulary spelled
     /// as you added it ("Swift") and German, whose nouns take capitals, keep theirs.
     func withoutStrayCapital(_ word: String, typed: String) -> String {
-        guard language != .german, hasDictionary, typed.first?.isUppercase != true, word.count >= 2,
+        guard typed.first?.isUppercase != true, word.count >= 2,
               let first = word.first, first.isUppercase, !word.dropFirst().contains(where: \.isUppercase),
               !word.contains(" "), !isVocabularySpelling(word) else { return word }
         let lower = first.lowercased() + word.dropFirst()
-        if language.usesEnglishFixes, lower.hasPrefix("i'") || lower.hasPrefix("i\u{2019}") { return word }
+        if lower.hasPrefix("i'") || lower.hasPrefix("i\u{2019}") { return word }
         return checker.isWordValid(lower) ? lower : word
     }
 
@@ -91,43 +91,10 @@ extension AutocorrectEngine {
     }
 
     /// Returns a weighted cost if `source` and `target` are within 1 Damerau-Levenshtein edit; `nil` otherwise.
-    static func singleEditKeyboardCost(
-        from source: String,
-        to target: String,
-        language: KeyboardLanguage = .english,
-        letters: KeyboardLetterLayout? = nil
-    ) -> Double? {
+    static func singleEditKeyboardCost(from source: String, to target: String) -> Double? {
         if source == target { return 0 }
         let s = Array(source)
         let t = Array(target)
-        // Polish: diacritics you didn't add, however many ("zolw" -> "żółw", "maly" -> "mały"),
-        // are as cheap as one missing Spanish accent, a little more for each further one. Greek
-        // likewise: a tonos or diaeresis left out ("καλημερα" -> "καλημέρα", "αυπνια" ->
-        // "αϋπνία"), or σ where the word ends in ς ("λογοσ" -> "λόγος"). Czech too: háčky and
-        // čárky left out ("cesky" -> "český", "prilis" -> "příliš"), Slovak's on the same keys
-        // ("dakujem" -> "ďakujem", "kon" -> "kôň"), and Hungarian: its accented
-        // vowels left out ("koszonom" -> "köszönöm", "kesobb" -> "később", "szivesen" ->
-        // "szívesen"), ő and ű included, as o and u with the combining double acute.
-        if language == .polish || language == .greek || language.typesOnCzechKeys || language == .hungarian,
-           s.count == t.count {
-            func same(_ a: Character, _ b: Character) -> Bool {
-                switch language {
-                case .greek: Self.sameGreekLetterIgnoringAccents(a, b)
-                case .hungarian: Self.sameLetterIgnoringAccents(a, b)
-                default: Self.samePolishLetterIgnoringDiacritics(a, b)
-                }
-            }
-            let missed = zip(s, t).filter { $0 != $1 }
-            if !missed.isEmpty, missed.allSatisfy({ same($0, $1) }) {
-                return 0.15 + 0.05 * Double(missed.count - 1)
-            }
-        }
-        // German: ä, ö and ü typed as ae, oe and ue ("koennen" -> "können"), as cheap as a
-        // missing accent, a little more for each further one, so a guess one letter off
-        // ("kennen") never outranks it.
-        if language == .german, let spelled = Self.umlautsAsDigraphs(target), spelled == source {
-            return 0.15 + 0.05 * Double(target.filter { "äöü".contains($0) }.count - 1)
-        }
         let ds = s.count - t.count
         guard abs(ds) <= 1 else { return nil }
 
@@ -142,7 +109,7 @@ extension AutocorrectEngine {
                 // An accent or tilde you didn't add ("aqui" -> "aquí", "manana" -> "mañana")
                 // is the cheapest fix there is, not a far-away key.
                 if sameLetterIgnoringAccents(s[i], t[i]) { return 0.15 }
-                return areAdjacentKeys(s[i], t[i], language: language, letters: letters) ? 0.65 : 1.15
+                return areAdjacentKeys(s[i], t[i]) ? 0.65 : 1.15
             }
             if diffs.count == 2, diffs[1] == diffs[0] + 1,
                s[diffs[0]] == t[diffs[1]], s[diffs[1]] == t[diffs[0]] {
@@ -169,8 +136,8 @@ extension AutocorrectEngine {
         }
         let extraIdx = skippedIndex ?? (longer.count - 1)
         let extraChar = longer[extraIdx]
-        let leftAdj = extraIdx > 0 && areAdjacentKeys(extraChar, longer[extraIdx - 1], language: language, letters: letters)
-        let rightAdj = extraIdx + 1 < longer.count && areAdjacentKeys(extraChar, longer[extraIdx + 1], language: language, letters: letters)
+        let leftAdj = extraIdx > 0 && areAdjacentKeys(extraChar, longer[extraIdx - 1])
+        let rightAdj = extraIdx + 1 < longer.count && areAdjacentKeys(extraChar, longer[extraIdx + 1])
         return (leftAdj || rightAdj) ? 0.70 : 0.90
     }
 
@@ -181,37 +148,8 @@ extension AutocorrectEngine {
         return base(a) == base(b)
     }
 
-    /// Whether two lowercase letters are one Polish letter with or without its diacritic (a/ą,
-    /// z/ż, l/ł: ł has no decomposition, so it is named).
-    static func samePolishLetterIgnoringDiacritics(_ a: Character, _ b: Character) -> Bool {
-        sameLetterIgnoringAccents(a, b) || Set([a, b]) == ["l", "ł"]
-    }
-
-    /// Whether two lowercase letters are one Greek letter with or without its tonos or
-    /// diaeresis (α/ά, ι/ϊ/ΐ), or σ and its word-final form ς.
-    static func sameGreekLetterIgnoringAccents(_ a: Character, _ b: Character) -> Bool {
-        sameLetterIgnoringAccents(a, b) || Set([a, b]) == ["σ", "ς"]
-    }
-
-    private struct LayoutKey: Hashable {
-        let language: KeyboardLanguage
-        let letters: KeyboardLetterLayout
-    }
-
-    private static let keyCoordinates: [LayoutKey: [Character: (Double, Double)]] = Dictionary(
-        uniqueKeysWithValues: KeyboardLanguage.allCases.flatMap { language in
-            language.letterLayouts.map { (LayoutKey(language: language, letters: $0), language.keyCoordinates($0)) }
-        }
-    )
-
-    static func areAdjacentKeys(
-        _ a: Character,
-        _ b: Character,
-        language: KeyboardLanguage = .english,
-        letters: KeyboardLetterLayout? = nil
-    ) -> Bool {
-        let key = LayoutKey(language: language, letters: language.offered(letters))
-        guard let keys = keyCoordinates[key], let pa = keys[a], let pb = keys[b] else { return false }
+    static func areAdjacentKeys(_ a: Character, _ b: Character) -> Bool {
+        guard let pa = KeyboardLanguage.keyCoordinates[a], let pb = KeyboardLanguage.keyCoordinates[b] else { return false }
         let dx = pa.1 - pb.1
         let dy = pa.0 - pb.0
         return (dx * dx + dy * dy).squareRoot() <= 1.6

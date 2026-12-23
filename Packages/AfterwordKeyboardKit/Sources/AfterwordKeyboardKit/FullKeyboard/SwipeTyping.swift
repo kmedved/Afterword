@@ -174,7 +174,7 @@ final class SwipeTyping {
         let promotionThreshold = stroke.wasMidWord ? threshold * 1.65 : threshold
         guard let first = stroke.points.first, hypot(point.x - first.x, point.y - first.y) > promotionThreshold,
               !touch.committed, engine.activeAccentMenu == nil,
-              touch.flick == nil, engine.allowsSwipes else { return false }
+              engine.allowsSwipes else { return false }
         pending[id] = nil
         syncWords()
         engine.beginSwipe(touchID: id)
@@ -450,13 +450,6 @@ final class SwipeTyping {
     private static let opening: Set<Character> = ["(", "[", "{", "<", "«", "‹", "“", "‘", "„", "¿", "¡", "@", "#", "/"]
 }
 
-extension KeyboardLanguage {
-    /// Swipe typing's default layouts, English and Spanish. Another language swipes too with a
-    /// typing model when Settings › Labs › Swipe typing in more languages is on
-    /// (`FullKeyboardSettings.swipesIn`); elsewhere a drag stays a slide to another key.
-    var supportsSwipeTyping: Bool { self == .english || self == .spanish }
-}
-
 /// The light trail behind a swiping finger: the last `tail` seconds of its path, which
 /// shortens behind the finger and fades when it lifts. A shape layer, so the keyboard draws
 /// no bitmap of its own for it.
@@ -493,7 +486,7 @@ final class SwipeTrailView: UIView {
 
     static func color(_ palette: FullKeyboardPalette) -> UIColor {
         // The trail is drawn over the keys, so it follows them, not the glass.
-        palette.keysAreDark ? UIColor(white: 1, alpha: 0.5) : palette.actionFill.withAlphaComponent(0.42)
+        palette.isDark ? UIColor(white: 1, alpha: 0.5) : palette.actionFill.withAlphaComponent(0.42)
     }
 
     override func layoutSubviews() {
@@ -506,8 +499,6 @@ final class SwipeTrailView: UIView {
         super.didMoveToWindow()
         if window == nil { clear() }
     }
-
-    var isShowing: Bool { shape.path != nil }
 
     func begin(_ start: [CGPoint]) {
         shape.removeAllAnimations()

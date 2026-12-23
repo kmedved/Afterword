@@ -24,8 +24,6 @@ final class DeleteWordSwipe {
         step = max(1, engine.layout.letterWidth)
     }
 
-    var deletedWordCount: Int { deleted.count }
-
     /// The finger moved: delete or restore words until their count matches how far left it
     /// is. True once the slide is active.
     @discardableResult
@@ -41,7 +39,6 @@ final class DeleteWordSwipe {
             changed = true
         }
         while deleted.count > wanted, let text = deleted.popLast() {
-            engine.commitHangulComposition()
             engine.forgetTextAroundKeys()
             engine.target.insertText(text)
             engine.onSelectionStep?()
@@ -64,7 +61,6 @@ final class DeleteWordSwipe {
     private func deleteWord() -> Bool {
         // A word delete writes the field directly: it ends any Hangul run first. A finger's
         // jitter before the first word must not, so this is here, not in `move`.
-        engine.commitHangulComposition()
         guard let before = engine.target.documentContextBeforeInput,
               let count = Self.wordLength(before: before) else { return false }
         let text = String(before.suffix(count))

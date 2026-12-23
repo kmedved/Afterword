@@ -17,7 +17,6 @@ final class HexLabsSyncTests: XCTestCase {
         var keyboardType: UIKeyboardType? { .default }
         var returnKeyType: UIReturnKeyType? { .default }
         var enablesReturnKeyAutomatically: Bool? { false }
-        var keyboardAppearance: UIKeyboardAppearance? { .default }
         var textContentType: UITextContentType? { nil }
         var isSecureTextEntry: Bool? { false }
         var smartQuotesType: UITextSmartQuotesType? { .default }

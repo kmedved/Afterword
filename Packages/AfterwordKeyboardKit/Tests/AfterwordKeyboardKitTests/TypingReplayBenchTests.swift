@@ -229,9 +229,6 @@ final class TypingReplayBenchTests: XCTestCase {
     @MainActor
     static func forgetLearnedWords() {
         guard let defaults = KeyboardKitStorage.defaults else { return }
-        for key in defaults.dictionaryRepresentation().keys where key == LearnedWordsStore.defaultsKey || LearnedWordsStore.isScopedKey(key) {
-            defaults.removeObject(forKey: key)
-        }
     }
 
     @MainActor

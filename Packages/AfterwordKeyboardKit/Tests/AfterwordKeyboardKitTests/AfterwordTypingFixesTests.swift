@@ -183,7 +183,7 @@ final class AfterwordTypingFixesTests: XCTestCase {
     // MARK: - Duo Unfolded Metrics (#3764), Split Spacebar Gap Hit Frame, & Lift-Time Slide-to-Space
 
     func testDuoUnfoldedMetricsMatchHexPR3764() {
-        let tall = KeyboardLayout(width: 669, orientation: .portrait, posture: .unfoldedTall, joinsUnfoldedKeyboard: true)
+        let tall = KeyboardLayout(width: 669, orientation: .portrait, posture: .unfoldedTall)
         XCTAssertEqual(tall.metrics.keyHeight, 49.6, accuracy: 0.01)
         XCTAssertEqual(tall.metrics.rowGap, 14.1, accuracy: 0.01)
         XCTAssertEqual(tall.metrics.gap, 9.0, accuracy: 0.01)
@@ -354,8 +354,6 @@ final class AfterwordTypingFixesTests: XCTestCase {
 
     func testOutOfBoxKeyboardLivePreviewAndStyleDefaults() {
         XCTAssertEqual(KeyboardDictationModel().style, .clean)
-        XCTAssertTrue(KeyboardLivePreviewSetting.defaultValue(physicalMemory: 8_000_000_000))
-        XCTAssertFalse(KeyboardLivePreviewSetting.defaultValue(physicalMemory: 6_000_000_000))
     }
 }
 
@@ -372,7 +370,6 @@ private final class MockDiagnosticTarget: KeyboardTextTarget {
     var autocorrectionType: UITextAutocorrectionType?
     var autocapitalizationType: UITextAutocapitalizationType?
     var returnKeyType: UIReturnKeyType?
-    var keyboardAppearance: UIKeyboardAppearance?
 
     init(isSecureTextEntry: Bool?, keyboardType: UIKeyboardType?, textContentType: UITextContentType?) {
         self.isSecureTextEntry = isSecureTextEntry

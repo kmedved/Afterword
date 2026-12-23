@@ -49,13 +49,6 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
         var loadMS: Double?
         var availMB: Int
 
-        var logFields: [TypingLogField] {
-            var fields = [TypingLogField("state", .string(state))]
-            if let reason { fields.append(TypingLogField("reason", .string(reason.rawValue))) }
-            if let loadMS { fields.append(TypingLogField("load_ms", .number(loadMS, places: 2))) }
-            fields.append(TypingLogField("avail_mb", .int(availMB)))
-            return fields
-        }
     }
 
     enum Reason: String, Equatable, Sendable {
@@ -170,29 +163,10 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
         lock.withLock { logger = log }
     }
 
-    /// Observer for opt-in typing log `typing_model` lifecycle events; nil when logging is off.
-    func setLifecycleObserver(_ observer: (@Sendable (LifecycleEvent) -> Void)?) {
-        lock.withLock { lifecycleObserver = observer }
-    }
-
     /// Told off the caller's thread once a boundary's odds are stored, with its context key: a
     /// strip showing that boundary's next word reads them then, without waiting for a key.
     func setBoundaryObserver(_ observer: (@Sendable (String) -> Void)?) {
         lock.withLock { boundaryObserver = observer }
-    }
-
-    var lastPrefetchMS: Double? { lock.withLock { cachedPrefetchMS } }
-
-    func lookupState(leftContext: String) -> TypingLMLookupState {
-        let key = TypingLMContext.key(leftContext)
-        return lock.withLock {
-            guard state == .ready else { return .unloaded }
-            if key.isEmpty { return .word0 }
-            if cached?.contextKey == key { return .hit }
-            if pendingKey == key { return .notReady }
-            if cached != nil { return .stale }
-            return .notReady
-        }
     }
 
     /// The simulator has no Neural Engine: there the model runs on the CPU, which is all a
@@ -306,11 +280,6 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
             state = .unloaded
         }
         dispatch { [self] in runtime = nil }
-    }
-
-    /// For tests: returns once everything asked so far has run.
-    func waitUntilIdle() {
-        queue.sync {}
     }
 
     // MARK: - TypingLMScoring

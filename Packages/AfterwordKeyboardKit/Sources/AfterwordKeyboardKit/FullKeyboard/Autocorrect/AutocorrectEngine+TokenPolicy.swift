@@ -97,8 +97,7 @@ extension AutocorrectEngine {
     /// A shifted neighbour of I is never repaired at its own boundary. The following
     /// lowercase predicate and an off-centre tap must independently confirm the pronoun.
     func shiftedPronounRepair(_ word: String, next: String, taps: [CGPoint]?, keys: TypingDecoder.Keys?) -> String? {
-        guard isEnabled, language == .english, layoutLanguage == .english,
-              ["J", "O", "U", "K"].contains(word), next.first?.isLowercase == true,
+        guard isEnabled,  ["J", "O", "U", "K"].contains(word), next.first?.isLowercase == true,
               !suppressedInSession.contains(word.lowercased()), !learning.rejected.contains(word.lowercased()),
               !learnedWords.contains(word), !lexiconTerms.contains(word),
               let model = contextModel ?? decoder?.model, model.language == "en",

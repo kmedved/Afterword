@@ -185,26 +185,6 @@ final class DictateKeyControl: UIControl {
     /// The mark's colour: a key's label on its keycap, the glass's ink in the strip.
     private var ink: UIColor { inStrip ? palette.textBase : palette.keyText }
 
-    /// "EN" in a small capsule at the keycap's top trailing corner, over the mark's edge.
-    private func drawTranslationBadge(_ code: String, keycap cap: CGRect, mark: CGRect) {
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 8.5, weight: .bold),
-            .foregroundColor: (inStrip ? palette.isDark : palette.keysAreDark) ? UIColor.black : UIColor.white,
-        ]
-        let size = (code as NSString).size(withAttributes: attributes)
-        let height: CGFloat = 12
-        let width = max(height, ceil(size.width) + 6)
-        // Inside the keycap, clear of its corner radius; in the strip (no keycap) beside the mark.
-        let x = inStrip ? mark.maxX - width / 2 : min(cap.maxX - width - 2, mark.maxX - 3)
-        let y = inStrip ? max(0, mark.minY - height / 2) : cap.minY + 2
-        let badge = CGRect(x: x, y: y, width: width, height: height)
-        ink.setFill()
-        UIBezierPath(roundedRect: badge, cornerRadius: height / 2).fill()
-        (code as NSString).draw(
-            at: CGPoint(x: badge.midX - size.width / 2, y: badge.midY - size.height / 2),
-            withAttributes: attributes
-        )
-    }
 }
 
 /// Launch arguments for the snapshot stage's motion scenes (`ios/scripts/motion-capture.sh`):
@@ -216,7 +196,6 @@ enum MotionDebug {
         guard let i = args.firstIndex(of: "--motion-slow"), i + 1 < args.count else { return 1 }
         return max(1, Double(args[i + 1]) ?? 1)
     }()
-    nonisolated static let tracing = ProcessInfo.processInfo.arguments.contains("--motion-trace")
     nonisolated static let reduceMotion = ProcessInfo.processInfo.arguments.contains("--reduce-motion")
 }
 
@@ -293,8 +272,6 @@ final class DictateRecordingPanel: UIView {
     var sideKeyWidth: CGFloat = 50 { didSet { setNeedsLayout() } }
     var horizontalInset: CGFloat = 0 { didSet { setNeedsLayout() } }
     var metrics = KeyboardMetrics.portrait { didSet { setNeedsLayout() } }
-    /// The Dictate key sits on the left (Settings › Keyboard › Dictate key): ✓ and ✕ lead.
-    var dictateOnLeading = false { didSet { if dictateOnLeading != oldValue { setNeedsLayout() } } }
     /// The x's a live dictation keeps to on the split keyboard (`KeyboardLayout.liveColumn`):
     /// the well, ✕ and ✓ stay between them. nil: the keys' own edges.
     var column: ClosedRange<CGFloat>? { didSet { if column != oldValue { setNeedsLayout() } } }
@@ -517,15 +494,8 @@ final class DictateRecordingPanel: UIView {
         doneButton.cornerRadius = rowH / 2
         cancelButton.cornerRadius = rowH / 2
         // Bounds and centre, not frames: ✕ and ✓ may be mid-scale as they come and go.
-        let doneRect: CGRect
-        let cancelRect: CGRect
-        if dictateOnLeading {
-            doneRect = CGRect(x: innerLeft, y: rowY, width: rowH, height: rowH)
-            cancelRect = CGRect(x: doneRect.maxX + 6, y: rowY, width: rowH, height: rowH)
-        } else {
-            doneRect = CGRect(x: innerRight - rowH, y: rowY, width: rowH, height: rowH)
-            cancelRect = CGRect(x: doneRect.minX - 6 - rowH, y: rowY, width: rowH, height: rowH)
-        }
+        let doneRect = CGRect(x: innerRight - rowH, y: rowY, width: rowH, height: rowH)
+        let cancelRect = CGRect(x: doneRect.minX - 6 - rowH, y: rowY, width: rowH, height: rowH)
         for (button, rect) in [(doneButton, doneRect), (cancelButton, cancelRect)] {
             button.bounds = CGRect(origin: .zero, size: rect.size)
             button.center = CGPoint(x: rect.midX, y: rect.midY)
@@ -534,9 +504,7 @@ final class DictateRecordingPanel: UIView {
 
         // No room for the style chip in the strip; the Dictate key's menu sets the style.
         styleButton.isHidden = true
-        let wellLeft = dictateOnLeading ? cancelRect.maxX + 6 : innerLeft
-        let wellRight = dictateOnLeading ? innerRight : cancelRect.minX - 6
-        well.frame = CGRect(x: wellLeft, y: rowY, width: max(24, wellRight - wellLeft), height: rowH)
+        well.frame = CGRect(x: innerLeft, y: rowY, width: max(24, cancelRect.minX - 6 - innerLeft), height: rowH)
         scope.frame = well.bounds
         previewLabel.frame = well.bounds.insetBy(dx: 12, dy: 0)
         #if !AFTERWORD_DISTRIBUTION
@@ -550,19 +518,6 @@ final class DictateRecordingPanel: UIView {
     @objc private func done() { onDone?() }
     @objc private func cancel() { onCancel?() }
     @objc private func cycleStyle() { onCycleStyle?() }
-
-    func debugMotionSample() -> [String: Double] {
-        func layer(_ view: UIView) -> CALayer { view.layer.presentation() ?? view.layer }
-        return [
-            "cancel": view(cancelButton),
-            "cancelX": layer(cancelButton).frame.midX,
-            "cancelScale": Double(layer(cancelButton).transform.m11),
-            "done": view(doneButton),
-            "doneScale": Double(layer(doneButton).transform.m11),
-            "spinner": doneSpinner.isAnimating ? view(doneSpinner) : 0,
-            "doneSymbol": showsSpinner ? 0 : 1,
-        ]
-    }
 
     private func view(_ v: UIView) -> Double {
         v.isHidden ? 0 : Double((v.layer.presentation() ?? v.layer).opacity)
@@ -619,7 +574,7 @@ final class PanelKeyButton: UIControl {
         let onKey = !isPlain && (isHighlighted || isPrimary)
         let ink = isEnabled
             ? (onKey ? palette.keyText : palette.textBase)
-            : (onKey ? palette.keyTextMuted : palette.textMuted)
+            : (onKey ? palette.textMuted : palette.textMuted)
         if let symbol {
             let config = drawsLikeKeys
                 ? UIImage.SymbolConfiguration(pointSize: bounds.height < 34 ? 16 : 18, weight: .regular)
@@ -840,23 +795,6 @@ final class DictationStyleMenuView: UIView {
         @objc private func longPressed(_ recognizer: UILongPressGestureRecognizer) {
             guard recognizer.state == .began else { return }
             onLongPress?()
-        }
-
-        /// Remove, at the row's trailing end, in place of its checkmark.
-        func addRemoveButton(title: String, accessibilityLabel: String, action: @escaping () -> Void) {
-            var config = UIButton.Configuration.plain()
-            config.attributedTitle = AttributedString(title, attributes: AttributeContainer([
-                .font: UIFont.systemFont(ofSize: 14.5, weight: .medium),
-                .foregroundColor: KeyboardKitPalette.recording,
-            ]))
-            config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10)
-            config.background.backgroundColor = palette.functionFill
-            config.background.cornerRadius = 7
-            let button = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
-            button.accessibilityLabel = accessibilityLabel
-            addSubview(button)
-            removeButton = button
-            setNeedsLayout()
         }
 
         override func layoutSubviews() {

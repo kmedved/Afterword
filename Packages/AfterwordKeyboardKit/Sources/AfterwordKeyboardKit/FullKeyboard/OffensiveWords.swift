@@ -41,8 +41,6 @@ struct OffensiveWords: Equatable, Sendable {
         self.init(entries: entries)
     }
 
-    var isEmpty: Bool { entries.isEmpty }
-
     /// The kind of a spelling or two-word expression, by its lowercase.
     func kind(of word: String) -> Kind? {
         entries[word.lowercased()]

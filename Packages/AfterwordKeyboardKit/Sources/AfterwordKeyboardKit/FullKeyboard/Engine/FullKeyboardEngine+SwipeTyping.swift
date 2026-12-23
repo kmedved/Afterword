@@ -238,7 +238,7 @@ extension FullKeyboardEngine {
     /// Whether a swipe's reading, as the model spells it (lowercase), is a word the dictionary
     /// knows only with a capital: a name, day or place ("monday"), or an abbreviation.
     func swipeReadsAsName(_ word: String) -> Bool {
-        guard autocorrect.hasDictionary, word == word.lowercased(), word.count >= 2, let first = word.first else { return false }
+        guard word == word.lowercased(), word.count >= 2, let first = word.first else { return false }
         return autocorrect.checker.isWordValid(first.uppercased() + word.dropFirst()) && !autocorrect.checker.isWordValid(word)
     }
 
@@ -299,7 +299,6 @@ extension FullKeyboardEngine {
                 TypingLogField("points", .int(points)),
                 TypingLogField("topScore", topScore.map { .number($0, places: 4) } ?? .null),
                 TypingLogField("margin", margin.map { .number($0, places: 4) } ?? .null),
-                TypingLogField("partnerLanguage", .text(autocorrect.partner?.language.rawValue)),
                 // This is the committed decoder rank, not a ground-truth accuracy label.
                 TypingLogField("chosenRank", readings.isEmpty ? .string("miss") : .int(1)),
                 TypingLogField("ms", decodeTime.map { .ms($0 * 1000) } ?? .null),

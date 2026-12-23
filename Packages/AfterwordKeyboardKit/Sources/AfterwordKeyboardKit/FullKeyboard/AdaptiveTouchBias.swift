@@ -141,10 +141,6 @@ struct AdaptiveTouchModel: Equatable, Sendable {
         return (s.snapX, s.snapY)
     }
 
-    func slotStats(context: Int, slot: Int) -> AdaptiveTouchSlotStats {
-        slots[Self.slotIndex(context, slot)]
-    }
-
     func context(geometry: UInt64, regime: UInt8) -> Int? {
         contexts.firstIndex { $0.geometry == geometry && $0.regime == regime }
     }

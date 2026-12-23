@@ -178,7 +178,6 @@ final class TypingCaptureEndToEndTests: XCTestCase {
             var autocorrectionType: UITextAutocorrectionType? { .no }
             var keyboardType: UIKeyboardType? { .emailAddress }
             var returnKeyType: UIReturnKeyType? { .default }
-            var keyboardAppearance: UIKeyboardAppearance? { .default }
             var smartQuotesType: UITextSmartQuotesType? { .no }
             var smartDashesType: UITextSmartDashesType? { .no }
             var textContentType: UITextContentType? { .emailAddress }

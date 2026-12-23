@@ -40,8 +40,6 @@ public enum KeyboardPendingRecordingStore {
         }
     }
 
-    public static func isInFlight(_ id: String) -> Bool { inFlight.contains(id) }
-
     /// A dictation starts transcribing (or is checkpointed as the keyboard hides): its record is
     /// saved beside any others. Calling it again for the same record updates it (its final length).
     public static func begin(

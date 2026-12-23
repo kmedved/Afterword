@@ -7,14 +7,6 @@ import Foundation
 /// dictation starts.
 @MainActor
 public enum KeyboardLivePreviewSetting {
-    public static let key = "dictation.livePreview"
-
-    public static func defaultValue(
-        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
-    ) -> Bool {
-        CohereNanoKeyboardPolicy.isEligible(physicalMemory: physicalMemory)
-    }
-
     /// Automatic (CBT-86): always wanted. Whether a dictation shows it is decided each time by
     /// `KeyboardLivePreviewPolicy` (Apple Speech's model installed, and 96 MB free to start; it
     /// stops below 64 MB), so it runs whenever memory allows. The stored switch is no longer read.

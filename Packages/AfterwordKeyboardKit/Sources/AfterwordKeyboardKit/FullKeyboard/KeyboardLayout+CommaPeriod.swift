@@ -29,42 +29,35 @@ extension KeyboardLayout {
     /// its trailing one, where it still holds a letter-wide space after both. With `comma` off
     /// (Settings › Labs › No comma key) the period stays and the space bar keeps the comma's width.
     static func addCommaPeriodKeys(
-        to drawn: inout [(kind: KeyKind, row: Int, frame: CGRect, label: String, shifted: String?)],
+        to drawn: inout [(kind: KeyKind, row: Int, frame: CGRect, label: String)],
         keyWidth: CGFloat,
-        gap: CGFloat,
-        comma: Bool = true
+        gap: CGFloat
     ) {
         guard let i = drawn.firstIndex(where: { $0.kind == .space && $0.row == 3 }),
               let period = spaceBar(drawn[i].frame, takingPunctuation: true, keyWidth: keyWidth, gap: gap)
         else { return }
-        if comma {
-            // Both or neither, as before: a bar with room for one and not the other keeps as it was.
-            guard let carved = spaceBar(period.space, takingPunctuation: false, keyWidth: keyWidth, gap: gap) else { return }
-            drawn[i] = (.space, 3, carved.space, "space", nil)
-            drawn.append((.character(","), 3, carved.key, ",", nil))
-        } else {
-            drawn[i] = (.space, 3, period.space, "space", nil)
-        }
-        drawn.append((.character("."), 3, period.key, ".", nil))
+        // Both or neither: a bar with room for one and not the other keeps as it was.
+        guard let carved = spaceBar(period.space, takingPunctuation: false, keyWidth: keyWidth, gap: gap) else { return }
+        drawn[i] = (.space, 3, carved.space, "space")
+        drawn.append((.character(","), 3, carved.key, ","))
+        drawn.append((.character("."), 3, period.key, "."))
     }
 
     /// The split keyboard's two bars: a comma out of the left half's leading end and a period
     /// out of the right half's trailing one, where each still holds a letter-wide space after.
     /// With `comma` off (Settings › Labs › No comma key) only the period is drawn.
     static func addSplitCommaPeriodKeys(
-        to drawn: inout [(kind: KeyKind, row: Int, frame: CGRect, label: String, rightHalf: Bool, shifted: String?)],
+        to drawn: inout [(kind: KeyKind, row: Int, frame: CGRect, label: String, rightHalf: Bool)],
         keyWidth: CGFloat,
-        gap: CGFloat,
-        comma: Bool = true
+        gap: CGFloat
     ) {
         for i in drawn.indices where drawn[i].kind == .space && drawn[i].row == 3 {
             let trailing = drawn[i].rightHalf
-            guard trailing || comma else { continue }
             guard let carved = spaceBar(drawn[i].frame, takingPunctuation: trailing, keyWidth: keyWidth, gap: gap)
             else { continue }
             let mark = trailing ? "." : ","
-            drawn[i] = (.space, 3, carved.space, "space", trailing, nil)
-            drawn.append((.character(mark), 3, carved.key, mark, trailing, nil))
+            drawn[i] = (.space, 3, carved.space, "space", trailing)
+            drawn.append((.character(mark), 3, carved.key, mark, trailing))
         }
     }
 }

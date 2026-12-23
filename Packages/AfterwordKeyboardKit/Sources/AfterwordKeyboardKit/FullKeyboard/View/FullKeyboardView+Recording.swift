@@ -13,7 +13,7 @@ extension FullKeyboardView {
     func setRecording(_ recording: Bool) {
         showsRecording = recording
         dismissStyleMenu()
-        if recording { closeEmojiPanel(); closeClipboardPanel(); hideModelNotice(); endTranslationCompose() }
+        if recording { closeEmojiPanel(); endTranslationCompose() }
         let animated = window != nil
         let travels = animated && !StripMotion.reduced && engine.layout.key(.dictate).map { $0.row < 0 } == true
         stripView.holdsStill = recording || recordingPanel != nil
@@ -104,12 +104,11 @@ extension FullKeyboardView {
     /// Masks the words and the dots on the two sides of one soft edge. True when they were
     /// unmasked, so the edge starts at home in the Dictate key; false mid-flight, where it carries on.
     private func beginReveal(_ panel: DictateRecordingPanel) -> Bool {
-        let dotsAfter = !engine.layout.dictateOnLeading
-        if let wordsMask, wordsMask.opaqueAfter == !dotsAfter, panel.dotsMask?.opaqueAfter == dotsAfter {
+        if let wordsMask, !wordsMask.opaqueAfter, panel.dotsMask?.opaqueAfter == true {
             return false
         }
-        let words = StripRevealMask(opaqueAfter: !dotsAfter)
-        let dots = StripRevealMask(opaqueAfter: dotsAfter)
+        let words = StripRevealMask(opaqueAfter: false)
+        let dots = StripRevealMask(opaqueAfter: true)
         stripView.mask = words
         wordsMask = words
         panel.dotsMask = dots
@@ -129,11 +128,7 @@ extension FullKeyboardView {
         let well = panel.convert(panel.wellFrame, to: self)
         let words = stripView.frame
         let feather = StripRevealMask.feather
-        let band: CGFloat = if engine.layout.dictateOnLeading {
-            open ? max(well.maxX, words.maxX) : min(well.minX, words.minX) - feather
-        } else {
-            open ? min(well.minX, words.minX) - feather : max(well.maxX, words.maxX)
-        }
+        let band = open ? min(well.minX, words.minX) - feather : max(well.maxX, words.maxX)
         wordsMask?.place(bandStart: band - words.minX)
         panel.dotsMask?.place(bandStart: band - well.minX)
     }

@@ -149,9 +149,4 @@ extension AutocorrectEngine {
         }
     }
 
-    /// Whether this language has words to correct with: the phone's dictionary, or the keyboard's own
-    /// model for it. A missing system dictionary never switches a bundled model off.
-    var hasWords: Bool {
-        hasDictionary || decoder?.model.language == language.rawValue
-    }
 }

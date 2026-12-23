@@ -201,7 +201,6 @@ enum TrackpadCursor {
             before: String?,
             after: String?,
             hasText: Bool? = nil,
-            hapticsEnabled: Bool = false,
             wrapWidth: CGFloat,
             lineHeight: CGFloat,
             width: (Character) -> CGFloat
@@ -222,16 +221,8 @@ enum TrackpadCursor {
             detector.seed(
                 cursor: cursor,
                 row: layout.row(of: cursor),
-                hasAfterContext: after != nil && !hiddenNonEmpty,
-                isEnabled: hapticsEnabled
+                hasAfterContext: after != nil && !hiddenNonEmpty
             )
-        }
-
-        mutating func setBoundaryHapticsEnabled(_ enabled: Bool) {
-            detector.isEnabled = enabled
-            if !enabled {
-                detector.pendingEvents.removeAll()
-            }
         }
 
         mutating func drainHapticEvents() -> [TrackpadHapticEvent] {

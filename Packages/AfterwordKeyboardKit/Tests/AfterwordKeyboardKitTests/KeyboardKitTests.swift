@@ -155,17 +155,17 @@ struct KeyboardDictationModelTests {
         let buffer = KeyboardTextBuffer(text: "Hello")
         let host = AfterwordKeyboardHost(buffer: buffer, model: KeyboardDictationModel())
         host.insertDictation("World.")
-        #expect(host.keyboard.hasDictationUndo)
+        #expect(host.keyboard.lastDictation != nil)
         host.textDidChange()
-        #expect(host.keyboard.hasDictationUndo)
+        #expect(host.keyboard.lastDictation != nil)
         buffer.documentIdentifier = UUID()
         host.textDidChange()
-        #expect(!host.keyboard.hasDictationUndo)
+        #expect(host.keyboard.lastDictation == nil)
 
         host.insertDictation("Again.")
-        #expect(host.keyboard.hasDictationUndo)
+        #expect(host.keyboard.lastDictation != nil)
         host.prepareForField()
-        #expect(!host.keyboard.hasDictationUndo)
+        #expect(host.keyboard.lastDictation == nil)
 
         let undo = DictationUndo(text: "x", before: "", after: "", document: UUID())
         #expect(undo.belongs(to: undo.document) && !undo.belongs(to: UUID()) && !undo.belongs(to: nil))
@@ -196,7 +196,7 @@ struct KeyboardDictationModelTests {
         let host = AfterwordKeyboardHost(buffer: buffer, model: KeyboardDictationModel())
         host.insertDictation("World.")
         host.textDidChange()
-        #expect(!host.keyboard.hasDictationUndo)
+        #expect(host.keyboard.lastDictation == nil)
     }
 
     @Test("Verbatim keeps a dictation's leading tab and indentation")
@@ -338,7 +338,8 @@ struct KeyboardSimulatorFlowTests {
 
         // 2. Long-press accent picker on "e" selecting "é".
         let eFrame = try #require(host.keyboard.engine.layout.key(.character("e"))?.frame)
-        host.keyboard.debugHoldAccent("e", selecting: "é")
+        host.keyboard.engine.touchBegan(id: -2, at: CGPoint(x: eFrame.midX, y: eFrame.midY))
+        #expect(host.keyboard.engine.openAccentMenuIfEligible(forTouch: -2))
         layout(host, in: window)
         saveSnapshot("02-accent-picker", view: host.view)
         #expect(host.keyboard.engine.activeAccentMenu?.options.contains("é") == true)
@@ -357,13 +358,16 @@ struct KeyboardSimulatorFlowTests {
         layout(host, in: window)
 
         // 4. Open Emoji panel, search "coffee", and verify Emoji panel renders cleanly.
-        host.keyboard.debugOpenEmoji(search: "coffee")
+        host.keyboard.openEmojiPanel()
+        host.keyboard.beginEmojiSearch()
+        for character in "coffee" { host.keyboard.routedTarget.insertText(String(character)) }
+        host.keyboard.refreshEmojiSearch()
         layout(host, in: window)
-        #expect(host.keyboard.isShowingEmoji)
+        #expect(host.keyboard.emojiPanel != nil)
         saveSnapshot("04-emoji-search", view: host.view)
         host.keyboard.closeEmojiPanel()
         layout(host, in: window)
-        #expect(!host.keyboard.isShowingEmoji)
+        #expect(host.keyboard.emojiPanel == nil)
 
         // 5. Dictation recording waveform state, memory block banner, Full Access banner, and Undo chip.
         model.stagePhase = .recording
@@ -379,7 +383,7 @@ struct KeyboardSimulatorFlowTests {
 
         host.insertDictation("Meet at noon.")
         layout(host, in: window)
-        #expect(host.keyboard.hasDictationUndo)
+        #expect(host.keyboard.lastDictation != nil)
         #expect(buffer.text.localizedCaseInsensitiveContains("meet at noon."))
         saveSnapshot("07-dictation-undo", view: host.view)
 
@@ -413,11 +417,10 @@ struct KeyboardSimulatorFlowTests {
 
     @Test("iPhone Duo postures lay out DictateRecordingPanel with split column and metrics on first reveal")
     func duoRecordingPanelFirstFrameLayout() throws {
-        let cases: [(posture: KeyboardPosture, width: CGFloat, windowInset: CGFloat, joins: Bool, expectsSplit: Bool)] = [
-            (.cover, 450, 8, false, false),
-            (.unfoldedWide, 801, 75, false, true),
-            (.unfoldedWide, 801, 75, true, false),
-            (.unfoldedTall, 653, 8, false, false),
+        let cases: [(posture: KeyboardPosture, width: CGFloat, windowInset: CGFloat, expectsSplit: Bool)] = [
+            (.cover, 450, 8, false),
+            (.unfoldedWide, 801, 75, true),
+            (.unfoldedTall, 653, 8, false),
         ]
 
         for entry in cases {
@@ -430,7 +433,6 @@ struct KeyboardSimulatorFlowTests {
             keyboard.engine.performBatchUpdates {
                 keyboard.engine.posture = entry.posture
                 keyboard.engine.windowInset = entry.windowInset
-                keyboard.engine.joinsUnfoldedKeyboard = entry.joins
                 keyboard.engine.width = entry.width
             }
             let height = keyboard.preferredHeight

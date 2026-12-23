@@ -372,18 +372,6 @@ final class EmojiLibrary: @unchecked Sendable {
         return hits
     }
 
-    /// Every single word the index knows, for the semantic index's vocabulary.
-    var vocabulary: [String] {
-        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            return wordLines.map { line in
-                var end = Int(line)
-                while end < bytes.count, bytes[end] != 9 { end += 1 }
-                return String(decoding: UnsafeBufferPointer(rebasing: bytes[Int(line)..<end]), as: UTF8.self)
-            }
-        }
-    }
-
     /// The emoji's English name ("party popper"), for VoiceOver.
     func name(of index: Int) -> String {
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in

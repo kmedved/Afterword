@@ -15,11 +15,7 @@ indirect enum TypingLogValue: Equatable, Sendable {
     case array([TypingLogValue])
     case object([TypingLogField])
 
-    static func pt(_ value: CGFloat) -> TypingLogValue { .number(Double(value), places: 2) }
     static func ms(_ value: Double) -> TypingLogValue { .number(value, places: 3) }
-    static func rect(_ rect: CGRect) -> TypingLogValue {
-        .array([.pt(rect.minX), .pt(rect.minY), .pt(rect.width), .pt(rect.height)])
-    }
     static func text(_ value: String?) -> TypingLogValue { value.map(TypingLogValue.string) ?? .null }
     static func strings(_ values: [String]) -> TypingLogValue { .array(values.map(TypingLogValue.string)) }
 
@@ -278,7 +274,6 @@ final class TypingLogger {
         case .dictate: return "dictate"
         case .globe: return "globe"
         case .emoji: return "emoji"
-        case .dismiss: return "dismiss"
         }
     }
 

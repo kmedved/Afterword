@@ -14,7 +14,6 @@ import AfterwordCore
 struct TypingJournalSettings {
     private enum Key {
         static let enabled = "experiments.typingJournal"
-        static let learnsPerLanguage = "experiments.learnPerLanguage"
         static let disabledDictationFixes = "typingJournal.disabledDictationFixes"
         static let erasedAt = "typingJournal.erasedAt"
         static let editedAt = "typingJournal.editedAt"
@@ -33,14 +32,6 @@ struct TypingJournalSettings {
         nonmutating set { defaults?.set(newValue, forKey: Key.enabled) }
     }
 
-    /// Experiment (Learn each language separately): learned words and fixes stay with the
-    /// language you typed or dictated them in. Off by default, like every experiment: one
-    /// shared list and one shared learning, exactly as before.
-    var learnsPerLanguage: Bool {
-        get { defaults?.bool(forKey: Key.learnsPerLanguage) ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Key.learnsPerLanguage) }
-    }
-
     /// Learned dictation fixes you switched off in Typing insights (their ids).
     var disabledDictationFixes: Set<String> {
         get { Set(defaults?.stringArray(forKey: Key.disabledDictationFixes) ?? []) }
@@ -52,9 +43,6 @@ struct TypingJournalSettings {
     func eraseLearnedWords() {
         guard let defaults else { return }
         defaults.removeObject(forKey: LearnedWordsStore.defaultsKey)
-        for key in defaults.dictionaryRepresentation().keys where LearnedWordsStore.isScopedKey(key) {
-            defaults.removeObject(forKey: key)
-        }
     }
 
     /// When Delete what Afterword learned last ran, so another process drops what it still holds.
@@ -180,16 +168,11 @@ final class TypingJournal {
     private var fileDate: Date?
     private var lastDiskCheckAt: TimeInterval = 0
     private var learning: (revision: Int, disabled: Set<String>, value: TypingLearning)?
-    /// `typingLearning(for:)`, one language at a time, for Learn each language separately.
-    private var languageLearning: [String: (revision: Int, disabled: Set<String>, value: TypingLearning)] = [:]
     /// Bumped when corrections or dictation fixes can change what the keyboard learns.
     private(set) var revision = 0
     /// Bumped whenever per-key tap offsets (`snapshot.keys` or `pendingKeys`) change.
     private(set) var keysRevision = 0
     private static let diskStatMinInterval: TimeInterval = 1.0
-
-    /// Completed disk writes performed by this journal instance (for tests).
-    var writeCount: Int { Self.writeQueue.sync { completedWrites } }
 
     init(
         directory: URL? = KeyboardKitStorage.containerURL,
@@ -305,22 +288,6 @@ final class TypingJournal {
         return value
     }
 
-    /// Typo fixes and rejected autocorrections for `language`'s keys: with Learn each
-    /// language separately on, only the corrections typed in that language and the ones never
-    /// tagged; off, all of them.
-    func typingLearning(for language: KeyboardLanguage?) -> TypingLearning {
-        guard settings.learnsPerLanguage, let language else { return typingLearning }
-        refreshFromDisk(force: false)
-        let code = language.rawValue
-        let disabled = settings.disabledDictationFixes
-        if let cached = languageLearning[code], cached.revision == revision, cached.disabled == disabled {
-            return cached.value
-        }
-        let value = TypingLearning.derive(from: snapshot.corrections, language: code)
-        languageLearning[code] = (revision, disabled, value)
-        return value
-    }
-
 
     func recordTap(on key: KeyboardKey, at point: CGPoint) {
         guard let character = key.character?.lowercased(), character.count == 1,
@@ -348,7 +315,7 @@ final class TypingJournal {
         defer { erasedWord = nil }
         guard let erased = erasedWord, let word, !word.isEmpty,
               erased.lowercased() != word.lowercased(),
-              TypingLearning.isSlip(typed: erased, final: word, language: language)
+              TypingLearning.isSlip(typed: erased, final: word)
         else { return }
         record(.retyped, typed: erased, final: word, language: language)
     }

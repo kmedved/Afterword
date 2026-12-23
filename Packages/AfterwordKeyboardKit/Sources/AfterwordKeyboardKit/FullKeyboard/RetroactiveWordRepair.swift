@@ -448,7 +448,6 @@ extension FullKeyboardEngine {
 
         // 2. Zero active selection & zero active composition & unchanged right context.
         guard (target.selectedText ?? "").isEmpty,
-              korean.composer.isEmpty,
               target.documentContextAfterInput == finished.after else {
             return nil
         }
@@ -541,7 +540,6 @@ extension FullKeyboardEngine {
             finished.text, next: nextWord, taps: finished.taps,
             keys: autocorrect.decoderBaselineKeys ?? autocorrect.decoderKeys
         ) {
-            autocorrect.lastRevisionLanguage = .english
             return (finished.text, pronoun, verified.rawBefore, verified.oldRawSpan, verified.charBeforeSpan)
         }
         if let contextFixed = autocorrect.revision(
@@ -555,11 +553,6 @@ extension FullKeyboardEngine {
         guard !finished.candidates.isEmpty,
               let model = autocorrect.decoder?.model ?? autocorrect.contextModel ?? letterOdds,
               model.language == autocorrect.language.rawValue else {
-            return nil
-        }
-        if let partner = autocorrect.workingPartner,
-           partner.knowsAsTyped(finished.text),
-           autocorrect.languageLean(partner, before: finished.before + nextWord) > 0 {
             return nil
         }
         let lmWeight = (autocorrect.decoder?.parameters ?? TypingDecoder.Parameters.tuned(for: model.language)).lmWeight
@@ -576,7 +569,6 @@ extension FullKeyboardEngine {
               !retroactiveRepair.isSuppressed(wrong: finished.text, right: finalChoice) else {
             return nil
         }
-        autocorrect.lastRevisionLanguage = autocorrect.language
         return (finished.text, finalChoice, verified.rawBefore, verified.oldRawSpan, verified.charBeforeSpan)
     }
 
@@ -672,7 +664,7 @@ extension FullKeyboardEngine {
             if !insertSlice.isEmpty { target.insertText(insertSlice) }
         }
 
-        let revLanguage = autocorrect.lastRevisionLanguage ?? autocorrect.language
+        let revLanguage = autocorrect.language
         var changes: [AutocorrectEngine.AppliedCorrection.Change] = [
             .init(from: revised.from, to: revised.to, language: revLanguage, isRetroactiveRevision: true),
         ]

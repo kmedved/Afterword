@@ -14,32 +14,20 @@ extension KeyboardLayout {
         showsGlobe: Bool,
         showsEmoji: Bool,
         inset: CGFloat,
-        language: KeyboardLanguage,
-        letters: KeyboardLetterLayout = .own,
-        dictatePlacement placement: DictateKeyPlacement,
-        dvorakPunctuation: Bool = false,
-        commaPeriodKeys: Bool = false,
-        noCommaKey: Bool = false
+        commaPeriodKeys: Bool
     ) -> (keys: [KeyboardKey], split: SplitGeometry) {
         typealias G = SplitGeometry
-        // Dvorak splits like the other layouts, delete ending row 3 (Apple's split Dvorak unobserved).
-        let rows = characterRows(for: layer, language: language, letters: letters, noComma: noCommaKey)
-        // Settings › Labs › Dvorak punctuation: on the split keyboard, a URL, email or web search
-        // field keeps its field-specific punctuation beside space, so its row 1 stays Apple's.
-        let punctuation = layer == .letters && letters == .dvorak && dvorakPunctuation
-        let punctuationRow = punctuation && field == .text
+        let rows = characterRows(for: layer)
         let left = inset + m.side
         let right = width - inset - m.side
         let p = G.pitch
 
         func rowY(_ row: Int) -> CGFloat {
-            if row == numberRowIndex { return m.stripArea + m.keysTop }
-            return m.stripArea + m.keysTop + m.numberRowPitch + CGFloat(row) * (m.keyHeight + m.rowGap)
+            return m.stripArea + m.keysTop + CGFloat(row) * (m.keyHeight + m.rowGap)
         }
-        var drawn: [(kind: KeyKind, row: Int, frame: CGRect, label: String, rightHalf: Bool, shifted: String?)] = []
-        func add(_ kind: KeyKind, row: Int, x: CGFloat, w: CGFloat, label: String, rightHalf: Bool, shifted: String? = nil) {
-            let h = row == numberRowIndex ? m.numberRowHeight : m.keyHeight
-            drawn.append((kind, row, CGRect(x: x, y: rowY(row), width: w, height: h), label, rightHalf, shifted))
+        var drawn: [(kind: KeyKind, row: Int, frame: CGRect, label: String, rightHalf: Bool)] = []
+        func add(_ kind: KeyKind, row: Int, x: CGFloat, w: CGFloat, label: String, rightHalf: Bool) {
+            drawn.append((kind, row, CGRect(x: x, y: rowY(row), width: w, height: m.keyHeight), label, rightHalf))
         }
         func addRow(_ chars: [String], row: Int, leftStart: CGFloat, rightEnd: CGFloat) -> (CGFloat, CGFloat) {
             let (l, r) = G.halves(chars)
@@ -53,39 +41,8 @@ extension KeyboardLayout {
             return (leftStart + CGFloat(l.count) * p - G.gap, rStart)
         }
 
-        // The number row over row 1's halves: 1 to 5 and 6 to 0 (the 123 page's symbols alike).
-        let numberRow = drawsNumberRow(m)
-        if numberRow {
-            _ = addRow(numberRowKeys(for: layer, language: language), row: numberRowIndex, leftStart: left, rightEnd: right)
-        }
-
-        // Rows 1 and 2: row 2 sits half a key in from each side. With the experiment, comma and
-        // period join row 1's left half on a pitch narrowed so that half keeps its right edge,
-        // and the right half stays exactly where it was: the split gap doesn't move.
-        let leftEdge: CGFloat
-        let rightEdge: CGFloat
-        if punctuationRow {
-            let (leftChars, rightChars) = G.halves(rows[0])
-            let edge = left + CGFloat(leftChars.count) * p - G.gap
-            // The half keeps its keys, g on both halves included, and the two punctuation keys
-            // take their room from the pitch.
-            let chars = [",", "."] + leftChars
-            let rowWidth = min(G.keyWidth, (edge - left + G.gap) / CGFloat(chars.count) - G.gap)
-            let shifted = [",": "<", ".": ">"]
-            for (i, ch) in chars.enumerated() {
-                add(.character(ch), row: 0, x: left + CGFloat(i) * (rowWidth + G.gap), w: rowWidth, label: ch, rightHalf: false, shifted: shifted[ch])
-            }
-            let start = right - CGFloat(rightChars.count) * p + G.gap
-            for (i, ch) in rightChars.enumerated() {
-                add(.character(ch), row: 0, x: start + CGFloat(i) * p, w: G.keyWidth, label: ch, rightHalf: true)
-            }
-            leftEdge = edge
-            rightEdge = start
-        } else {
-            let edges = addRow(rows[0], row: 0, leftStart: left, rightEnd: right)
-            leftEdge = edges.0
-            rightEdge = edges.1
-        }
+        // Rows 1 and 2: row 2 sits half a key in from each side.
+        let (leftEdge, rightEdge) = addRow(rows[0], row: 0, leftStart: left, rightEnd: right)
         _ = addRow(rows[1], row: 1, leftStart: left + p / 2, rightEnd: right - p / 2)
 
         // Row 3: shift (or the page switch) and delete at the sides, the middle keys a key and a
@@ -102,7 +59,7 @@ extension KeyboardLayout {
         // extras, Afterword (when it sits in the row) and return on the right.
         var x = left
         let switchKind: KeyKind = layer == .letters ? .layerSwitch(.numbers) : .layerSwitch(.letters)
-        add(switchKind, row: 3, x: x, w: G.layerSwitchWidth, label: layer == .letters ? "123" : language.lettersKeyLabel, rightHalf: false)
+        add(switchKind, row: 3, x: x, w: G.layerSwitchWidth, label: layer == .letters ? "123" : "ABC", rightHalf: false)
         x += G.layerSwitchWidth + G.gap
         if showsGlobe {
             add(.globe, row: 3, x: x, w: G.smallKeyWidth, label: "globe", rightHalf: false)
@@ -112,21 +69,10 @@ extension KeyboardLayout {
             add(.emoji, row: 3, x: x, w: G.smallKeyWidth, label: "emoji", rightHalf: false)
             x += G.smallKeyWidth + G.gap
         }
-        // With the experiment, a semicolon sits just before the left space bar, which keeps
-        // ending where it did, where the bar holds a key and a space besides.
-        var leftSpaceW = max(G.keyWidth, leftEdge - x)
-        if punctuation, leftSpaceW >= 2 * G.keyWidth + G.gap {
-            add(.character(";"), row: 3, x: x, w: G.keyWidth, label: ";", rightHalf: false, shifted: ":")
-            x += G.keyWidth + G.gap
-            leftSpaceW -= G.keyWidth + G.gap
-        }
+        let leftSpaceW = max(G.keyWidth, leftEdge - x)
         add(.space, row: 3, x: x, w: leftSpaceW, label: "space", rightHalf: false)
 
-        var trailing = field.keysRightOfSpace(width: G.smallKeyWidth)
-        if !placement.isInStrip {
-            trailing.append((.dictate, G.smallKeyWidth, "dictate"))
-        }
-        trailing.append((.returnKey, G.returnWidth, "return"))
+        let trailing = field.keysRightOfSpace(width: G.smallKeyWidth) + [(.returnKey, G.returnWidth, "return")]
         let trailingWidth = trailing.reduce(0) { $0 + $1.1 + G.gap }
         let spaceRightWidth = max(G.keyWidth, right - rightEdge - trailingWidth)
         add(.space, row: 3, x: rightEdge, w: spaceRightWidth, label: "space", rightHalf: true)
@@ -140,7 +86,7 @@ extension KeyboardLayout {
         // space bar and a period just right of the right half's, taking their width from the
         // bars, where each still holds a letter-wide key and a space besides it.
         if commaPeriodKeys {
-            Self.addSplitCommaPeriodKeys(to: &drawn, keyWidth: G.keyWidth, gap: G.gap, comma: !noCommaKey)
+            Self.addSplitCommaPeriodKeys(to: &drawn, keyWidth: G.keyWidth, gap: G.gap)
         }
 
         // Touch targets: each half tiles from its side to half a gap past its inner key; the
@@ -156,9 +102,9 @@ extension KeyboardLayout {
             }
         }
         var spaceBands: [Bool: (CGFloat, CGFloat)] = [:]
-        for row in (numberRow ? [numberRowIndex] : []) + Array(0..<4) {
-            let y0 = row == numberRowIndex || (row == 0 && !numberRow) ? top : rowY(row) - m.rowGap / 2
-            let y1 = row == 3 ? m.totalHeight : rowY(row == numberRowIndex ? 0 : row + 1) - m.rowGap / 2
+        for row in 0..<4 {
+            let y0 = row == 0 ? top : rowY(row) - m.rowGap / 2
+            let y1 = row == 3 ? m.totalHeight : rowY(row + 1) - m.rowGap / 2
             for half in [false, true] {
                 let items = drawn.filter { $0.row == row && $0.rightHalf == half }.sorted { $0.frame.minX < $1.frame.minX }
                 for (i, item) in items.enumerated() {
@@ -171,14 +117,7 @@ extension KeyboardLayout {
                         let prev = spaceBands[half]
                         spaceBands[half] = (min(prev?.0 ?? x0, x0), max(prev?.1 ?? x1, x1))
                     }
-                    var key = KeyboardKey(
-                        kind: item.kind,
-                        row: row,
-                        frame: item.frame,
-                        hitFrame: hit,
-                        label: item.label,
-                        shifted: item.shifted
-                    )
+                    var key = KeyboardKey(kind: item.kind, row: row, frame: item.frame, hitFrame: hit, label: item.label)
                     if item.kind == .space, row == 3, let band = spaceBands[half] {
                         key.gapHitFrame = CGRect(x: band.0, y: rowY(3) - m.rowGap, width: band.1 - band.0, height: m.rowGap / 2)
                     }
@@ -186,9 +125,7 @@ extension KeyboardLayout {
                 }
             }
         }
-        if placement.isInStrip {
-            keys.append(stripDictateKey(width: width, metrics: m, inset: inset, placement: placement))
-        }
+        keys.append(stripDictateKey(width: width, metrics: m, inset: inset))
         return (keys, SplitGeometry(leftEdge: leftEdge, rightEdge: rightEdge))
     }
 }

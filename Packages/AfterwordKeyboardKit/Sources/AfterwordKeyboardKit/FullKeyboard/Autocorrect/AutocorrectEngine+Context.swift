@@ -163,7 +163,7 @@ extension AutocorrectEngine {
     /// a word and its apostrophe spelling ("its" and "it's") lean the choice their way
     /// (`TypingLearning.apostropheLean`); one keep there no longer blocks the word for good.
     func contextChoice(for word: String, previous: String?, next: String?, startsSentence: Bool = false) -> String? {
-        guard isEnabled, language.usesEnglishFixes, let model = contextModel ?? decoder?.model,
+        guard isEnabled, let model = contextModel ?? decoder?.model,
               model.language == language.rawValue,
               let group = Self.contextGroupOf[word.lowercased()] else { return nil }
         let lower = word.lowercased()
@@ -235,13 +235,10 @@ extension AutocorrectEngine {
     /// see" becomes "we'll see", as Apple's keyboard decides at the next word. `before` is
     /// the text up to the end of `word`. Nil to leave it.
     func revision(of word: String, before: String, next: String, field: KeyboardFieldKind, autocorrectionType: UITextAutocorrectionType?) -> String? {
-        guard field.takesWords, autocorrectionType != .no, hasWords, word.count >= 2 else { return nil }
+        guard field.takesWords, autocorrectionType != .no, word.count >= 2 else { return nil }
         let isAllCaps = word == word.uppercased() && word != word.lowercased() && !word.hasPrefix("I'")
         guard !isAllCaps, let nextWord = next.split(separator: " ").first.map(String.init) else { return nil }
         let previous = Self.previousWord(before, token: word)
-        lastRevisionLanguage = language
-        if let fixed = bilingualRevision(of: word, before: before, next: nextWord) { return fixed }
-        if let (fixed, into) = accentRevision(of: word, before: before, next: nextWord) { lastRevisionLanguage = into; return fixed }
         guard let choice = contextChoice(
             for: word, previous: previous, next: nextWord.lowercased(),
             startsSentence: Self.startsSentence(before: before, token: word)

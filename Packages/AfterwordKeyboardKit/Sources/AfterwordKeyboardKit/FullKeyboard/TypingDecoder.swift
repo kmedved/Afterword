@@ -528,7 +528,7 @@ struct TypingDecoder: Sendable {
             self.init(
                 centres: centres,
                 pitch: CGSize(
-                    width: layout.isSplit ? SplitGeometry.pitch : layout.characterWidth + m.gap,
+                    width: layout.isSplit ? SplitGeometry.pitch : layout.letterWidth + m.gap,
                     height: m.keyHeight + m.rowGap
                 ),
                 bottomRowY: bottom,

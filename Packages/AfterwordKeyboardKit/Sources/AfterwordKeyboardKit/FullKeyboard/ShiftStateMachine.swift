@@ -150,7 +150,7 @@ enum AutoCapitalization {
             trimmed = trimmed.dropLast()
         }
         guard let ender = trimmed.last else { return false }
-        return sentenceEnders.contains(ender) || (language == .greek && (ender == ";" || ender == "\u{037E}"))
+        return sentenceEnders.contains(ender)
     }
 }
 

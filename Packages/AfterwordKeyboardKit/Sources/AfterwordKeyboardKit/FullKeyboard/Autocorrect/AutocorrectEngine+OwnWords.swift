@@ -42,14 +42,14 @@ extension AutocorrectEngine {
     /// longest part either: an elision or a contraction of a known word ("l'effet",
     /// "d'animation", "y'all") is no new word, while "d'artagnan" is.
     func isOwnWordCandidate(_ token: String) -> Bool {
-        guard isEnabled, hasWords, readsTaps, Self.hasOwnWordShape(token) else { return false }
+        guard isEnabled, readsTaps, Self.hasOwnWordShape(token) else { return false }
         let lower = token.lowercased()
-        guard !knows(token), workingPartner?.knows(token) != true, textReplacement(before: token) == nil,
+        guard !knows(token), textReplacement(before: token) == nil,
               !learning.rejected.contains(lower), learning.typos[lower] == nil else { return false }
         if token.contains("'") {
             let parts = token.split(separator: "'" as Character).map(String.init)
             guard let part = parts.max(by: { $0.count < $1.count }), part.count >= 3,
-                  !knows(part), workingPartner?.knows(part) != true else { return false }
+                  !knows(part) else { return false }
         }
         return true
     }
@@ -82,7 +82,7 @@ extension AutocorrectEngine {
             let plain = SmartPunctuation.plain(guess).lowercased().replacingOccurrences(of: "'", with: "")
             guard plain != stripped, plain.allSatisfy(\.isLetter) else { continue }
             let word = bare(plain)
-            if word == typed || Self.singleEditKeyboardCost(from: typed, to: word, language: layoutLanguage, letters: layoutLetters) != nil {
+            if word == typed || Self.singleEditKeyboardCost(from: typed, to: word) != nil {
                 return true
             }
         }

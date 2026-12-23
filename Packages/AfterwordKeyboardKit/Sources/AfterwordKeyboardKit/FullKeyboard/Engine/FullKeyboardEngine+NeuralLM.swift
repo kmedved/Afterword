@@ -193,8 +193,6 @@ extension FullKeyboardEngine {
         guard !candidates.isEmpty,
               model.index(of: finished.text.lowercased()) != nil || autocorrect.knowsAsTyped(finished.text),
               model.index(of: next.lowercased()) != nil || autocorrect.knowsAsTyped(next) else { return }
-        if let partner = autocorrect.workingPartner, partner.knowsAsTyped(finished.text),
-           autocorrect.languageLean(partner, before: finished.before + next) > 0 { return }
         neuralTyping.staged = NeuralRepairRequest(finished: finished, word: next, ending: ending, candidates: candidates)
     }
 
@@ -217,12 +215,6 @@ extension FullKeyboardEngine {
                 : nil
             self.applyNeuralRepair(request, to: choice.text, lmDelta: choice.delta, lmMS: elapsedMS)
         }
-    }
-
-    /// The candidate the model prefers to the word as typed by its margin, the taps' count
-    /// against it taken off; nil to leave the word.
-    static func neuralChoice(_ request: NeuralRepairRequest, scores: [String: Double]) -> String? {
-        neuralChoiceDetail(request, scores: scores)?.text
     }
 
     /// Chosen candidate plus raw neural clause `Δ log P` (`ln P(chosen) - ln P(typed)` in nats).
@@ -278,9 +270,7 @@ extension FullKeyboardEngine {
             plainInserted: correctedPlain + ending, prefixPlain: prefixPlain,
             prefixCap: min(finished.text.count, replacement.count)
         )
-        let language = autocorrect.language
-        autocorrect.lastRevisionLanguage = language
-        learning?.record(.autocorrected, typed: finished.text, final: replacement, language: language.rawValue)
+        learning?.record(.autocorrected, typed: finished.text, final: replacement, language: autocorrect.language.rawValue)
         recordCorrection(
             original: finished.text + " " + (own?.original ?? word), corrected: correctedPlain, ending: ending,
             changes: [.init(from: finished.text, to: replacement, language: language, isRetroactiveRevision: true)] + (own?.changes ?? [])

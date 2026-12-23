@@ -111,10 +111,6 @@ public struct MicCalibrationSession: Codable, Equatable, Sendable {
         defaults?.removeObject(forKey: key)
     }
 
-    public func matches(_ other: MicCalibrationClipID) -> Bool {
-        other.run == run && other.round == round && other.sentence == sentence
-    }
-
     public var clipID: MicCalibrationClipID { MicCalibrationClipID(run: run, round: round, sentence: sentence) }
 
     #if !AFTERWORD_DISTRIBUTION

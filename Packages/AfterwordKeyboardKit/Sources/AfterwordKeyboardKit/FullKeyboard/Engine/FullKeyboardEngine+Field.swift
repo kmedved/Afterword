@@ -39,7 +39,6 @@ extension FullKeyboardEngine {
         suggestionSpaceBefore = nil
         swipeRetries.edited()
         // A key's own edit means a pending Afterword no longer has the field it picked.
-        trackpadSelectionState.pendingDictation = nil
         refreshAutoCapitalization()
         refreshSuggestions()
         noteOwnEditCompleted()

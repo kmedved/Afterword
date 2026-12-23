@@ -12,7 +12,6 @@ struct SuggestionSearch: Sendable {
     var token: String
     var previous: String?
     var valid: Bool
-    var needsPartnerDecision: Bool
     var vocabularySpellings: Set<String>
     var model: TypingDecoderModel?
     /// The boundary's odds for the word being typed, when they are ready (Labs › Smart
@@ -24,14 +23,12 @@ struct SuggestionSearch: Sendable {
 
     struct Result: Sendable {
         var decision: TypingDecoder.Decision?
-        var partnerDecision: TypingDecoder.Decision?
         var completions: [String]
     }
 
     func run() -> Result {
         Result(
             decision: decide(valid: valid),
-            partnerDecision: needsPartnerDecision && !valid ? decide(valid: true) : nil,
             completions: completions
         )
     }

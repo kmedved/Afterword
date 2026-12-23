@@ -53,7 +53,6 @@ struct AdaptiveTouchSpans {
 
     static let wordLimit = 32
     static let erasedLimit = 8
-    static let pendingLimit = 2
     static let timeout: TimeInterval = 30
     static let changedLetterLimit = 2
 
@@ -70,8 +69,6 @@ struct AdaptiveTouchSpans {
         word.reserveCapacity(Self.wordLimit)
         erased.reserveCapacity(Self.erasedLimit)
     }
-
-    var isEmpty: Bool { word.isEmpty && pending.isEmpty }
 
     mutating func forget() {
         word.removeAll(keepingCapacity: true)

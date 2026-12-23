@@ -13,7 +13,6 @@ protocol KeyboardTextTarget: AnyObject {
     var keyboardType: UIKeyboardType? { get }
     var returnKeyType: UIReturnKeyType? { get }
     var enablesReturnKeyAutomatically: Bool? { get }
-    var keyboardAppearance: UIKeyboardAppearance? { get }
     var textContentType: UITextContentType? { get }
     var isSecureTextEntry: Bool? { get }
     var smartQuotesType: UITextSmartQuotesType? { get }
@@ -63,7 +62,6 @@ final class DocumentProxyTextTarget: KeyboardTextTarget {
     var keyboardType: UIKeyboardType? { proxy()?.keyboardType }
     var returnKeyType: UIReturnKeyType? { proxy()?.returnKeyType }
     var enablesReturnKeyAutomatically: Bool? { proxy()?.enablesReturnKeyAutomatically }
-    var keyboardAppearance: UIKeyboardAppearance? { proxy()?.keyboardAppearance }
     var textContentType: UITextContentType? { proxy()?.textContentType ?? nil }
     var isSecureTextEntry: Bool? { proxy()?.isSecureTextEntry }
     var selectedText: String? { proxy()?.selectedText }
@@ -159,7 +157,7 @@ extension FullKeyboardEngine {
     /// Afterword's own `insertText` / `deleteBackward`, rather than an external edit, selection, clear,
     /// or cursor movement.
     var isOwnEditEcho: Bool {
-        if ownEditDepth > 0 || korean.isUpdating { return true }
+        if ownEditDepth > 0 { return true }
         guard let shadow = hostShadow,
               (target.selectedText ?? "").isEmpty,
               target.documentContextAfterInput == shadow.after,
@@ -250,40 +248,5 @@ extension FullKeyboardEngine {
         guard hostShadow != nil, !hostIsBehind else { return }
         if target.hasText { hostShadow?.sawHasText = true }
         hostShadow?.sawExpected = true
-    }
-
-    // MARK: - Emoji shortcodes (Settings › Labs; EmojiShortcode)
-
-    /// A closing ":" that finishes an emoji shortcode (":pizza") types the emoji instead of
-    /// the colon, taking the whole token back. False when no shortcode ends here or the
-    /// experiment is off (the keyboard leaves `emojiShortcode` nil).
-    func typeEmojiShortcode(_ text: String) -> Bool {
-        guard text == ":", let emojiShortcode,
-              let replacement = emojiShortcode(typingContext ?? textBefore) else { return false }
-        return replaceWithEmojiShortcode(replacement.emoji, token: replacement.token)
-    }
-
-    /// A shortcode chip's emoji in place of the token it named, when the host still shows it.
-    @discardableResult
-    func replaceEmojiShortcode(_ emoji: String, token: EmojiShortcode.Token) -> Bool {
-        replaceWithEmojiShortcode(emoji, token: token.text)
-    }
-
-    /// Takes `token` (":name", as typed) back and types `emoji`, with no space or autocorrect
-    /// around it. False when the host no longer shows the token, so the key types as usual.
-    @discardableResult
-    private func replaceWithEmojiShortcode(_ emoji: String, token: String) -> Bool {
-        guard let before = textBefore, before.hasSuffix(token) else { return false }
-        typingLog?.edit("delete", [
-            TypingLogField("deleted", .string(token)),
-            TypingLogField("src", .string("emoji_shortcode")),
-        ])
-        withOwnEdit {
-            for _ in 0..<token.count {
-                target.deleteBackward()
-            }
-        }
-        insert(emoji, source: "emoji_shortcode")
-        return true
     }
 }

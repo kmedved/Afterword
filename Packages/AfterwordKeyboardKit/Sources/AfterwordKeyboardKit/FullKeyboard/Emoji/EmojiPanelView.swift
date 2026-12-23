@@ -19,19 +19,8 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
             applyPalette()
         }
     }
-    var showsKeyPopups = true
     var metrics = KeyboardMetrics.portrait { didSet { if metrics != oldValue { setNeedsLayout() } } }
     var horizontalInset: CGFloat = 0 { didSet { if horizontalInset != oldValue { setNeedsLayout() } } }
-    /// The full keyboard's current emoji key, in the panel's coordinates, when it has one: only
-    /// its x and width are used. ABC takes both, under the thumb that just lifted off the key
-    /// (Settings › Labs › ABC under the emoji key); nil keeps ABC at the bar's leading
-    /// end, as on the dictation bar and in a panel a fixture shows alone.
-    var emojiKeyFrame: CGRect? {
-        didSet {
-            guard emojiKeyFrame != oldValue else { return }
-            setNeedsLayout()
-        }
-    }
     /// An emoji went in: the text to insert, its entry, and where it came from
     /// ("suggestion", "grid", "tone").
     var onInsert: ((String, Int, String) -> Void)?
@@ -39,29 +28,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
     /// The delete key is still held: how long, for repeat and word delete.
     var onDeleteRepeat: ((TimeInterval) -> Void)?
     var onLetters: (() -> Void)?
-    /// The label on the return-to-letters key ("한글" on Korean, "ABC" elsewhere).
-    var lettersTitle = "ABC" {
-        didSet {
-            guard lettersTitle != oldValue else { return }
-            if !returnsToBar {
-                lettersKey.title = lettersTitle
-            }
-        }
-    }
-    /// On the dictation bar, which has no letter keys, the ABC key goes back to the bar: it
-    /// shows the bar's back chevron (More languages' "Back") instead of ABC.
-    var returnsToBar = false {
-        didSet {
-            guard returnsToBar != oldValue else { return }
-            lettersKey.title = returnsToBar ? nil : lettersTitle
-            lettersKey.symbol = returnsToBar ? "chevron.left" : nil
-            lettersKey.accessibilityLabel = returnsToBar ? String(localized: "Back") : String(localized: "Letters")
-        }
-    }
     var onSearch: (() -> Void)?
-    /// Settings › Labs › Emoji favourites: the pinned emoji sit in a Favourites section above
-    /// Frequently used, and a long press on a cell offers to pin or unpin it.
-    var favouritesEnabled = FullKeyboardSettings().emojiFavourites
     /// The search button, whose search the letter keys type into: the dictation bar, which has
     /// none, hides it and the suggestions take its room.
     var showsSearch = true {
@@ -152,7 +119,6 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
         hold.minimumPressDuration = FullKeyboardEngine.accentHoldDelay
         grid.addGestureRecognizer(hold)
-        grid.addInteraction(UIContextMenuInteraction(delegate: self))
         addSubview(grid)
 
         categoryBar.onSelect = { [weak self] index in self?.jump(toSection: index) }
@@ -160,7 +126,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         categoryBar.onScrubStep = { [weak self] in self?.onSelectionStep?() }
         addSubview(categoryBar)
 
-        lettersKey.title = lettersTitle
+        lettersKey.title = "ABC"
         lettersKey.isPrimary = true
         lettersKey.drawsLikeKeys = true
         lettersKey.isPlain = true
@@ -192,47 +158,32 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
     /// Fills the panel for the text before the cursor and your use: the row's suggestions, and
     /// a full block of Frequently used, as the system keyboard's (your emoji, then common
     /// ones, then the first smileys).
-    /// The text before the cursor the panel was last filled for, so a pin can fill it again.
-    private var lastBefore: String?
-
     func fill(before: String?) {
-        lastBefore = before
         var scores: [Int: Float] = [:]
         var frequent: [Int] = []
         let capacity = frequentCapacity
-        // Settings › Labs › Emoji favourites: the pinned ones lead, in the order they were
-        // pinned, and keep their place out of Frequently used.
-        var pinned: [Int] = []
-        if favouritesEnabled {
-            pinned = usage.pins.compactMap { library.entryByEmoji[$0] }
-        }
         for (emoji, score) in usage.ranked(limit: capacity) {
             guard let entry = library.entryByEmoji[emoji], scores[entry] == nil else { continue }
             scores[entry] = score
-            if !pinned.contains(entry) { frequent.append(entry) }
+            frequent.append(entry)
         }
         let common = EmojiSuggester.defaults.compactMap { library.entryByEmoji[$0] }
             + library.entries.indices.lazy.filter { self.library.entries[$0].category == .smileysPeople }.prefix(capacity)
-        for entry in common where frequent.count < capacity && !frequent.contains(entry) && !pinned.contains(entry) {
+        for entry in common where frequent.count < capacity && !frequent.contains(entry) {
             frequent.append(entry)
         }
         let context = EmojiContext(before: before, stopwords: library.stopwords)
         show(
             suggestions: EmojiSuggester.suggestions(context: context, library: library, usage: scores, limit: 10),
-            frequent: frequent,
-            pinned: pinned
+            frequent: frequent
         )
     }
 
-    /// Fills the panel: `suggestions` for the row, `pinned` for the Favourites section above,
-    /// and `frequent` for the grid's first section (Frequently used with none pinned).
-    func show(suggestions: [Int], frequent: [Int], pinned: [Int] = []) {
+    /// Fills the panel: `suggestions` for the row and `frequent` for the grid's first section.
+    func show(suggestions: [Int], frequent: [Int]) {
         self.suggestions = suggestions
         suggestionRow.setItems(suggestions.map { (display(for: $0), library.name(of: $0)) })
         var sections: [Section] = []
-        if !pinned.isEmpty {
-            sections.append(Section(title: String(localized: "Favourites"), symbol: "star", entries: pinned))
-        }
         sections.append(Section(title: String(localized: "Frequently used"), symbol: "clock", entries: frequent))
         var byCategory = Array(repeating: [Int](), count: EmojiCategory.allCases.count)
         for (index, entry) in library.entries.enumerated() {
@@ -312,9 +263,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         // ABC and delete are drawn without keys, so they take only their label's room and the
         // categories get the rest.
         let keyWidth = min(44, KeyboardLayout.letterWidth(innerWidth: bounds.width - 2 * horizontalInset, metrics: metrics) * KeyboardLayout.bottomSwitchWidthRatio)
-        let lettersFrame = emojiKeyFrame.map {
-            CGRect(x: $0.minX, y: barY, width: $0.width, height: barKeyHeight)
-        } ?? CGRect(x: horizontalInset + side, y: barY, width: keyWidth, height: barKeyHeight)
+        let lettersFrame = CGRect(x: horizontalInset + side, y: barY, width: keyWidth, height: barKeyHeight)
         lettersKey.frame = lettersFrame
         deleteKey.frame = CGRect(x: bounds.width - horizontalInset - side - keyWidth, y: barY, width: keyWidth, height: barKeyHeight)
         lettersKey.cornerRadius = metrics.cornerRadius
@@ -469,7 +418,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
 
     func collectionView(_ collectionView: UICollectionView, didHighlightItemAt indexPath: IndexPath) {
         // No click here: a swipe through the grid starts on a cell too.
-        guard showsKeyPopups, let frame = cellFrame(indexPath) else { return }
+        guard let frame = cellFrame(indexPath) else { return }
         let entry = sections[indexPath.section].entries[indexPath.item]
         callout.show(balloon(over: frame), label: display(for: entry))
     }
@@ -580,7 +529,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
             guard item.hasTones else {
                 // Without tones a hold is a slow tap: typed if the finger lifts over it.
                 heldEntry = (entry, frame)
-                if showsKeyPopups { callout.show(balloon(over: frame), label: display(for: entry)) }
+                callout.show(balloon(over: frame), label: display(for: entry))
                 return
             }
             showTones(for: entry, over: frame)
@@ -644,49 +593,6 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         suggestionRow.setItems(suggestions.map { (display(for: $0), library.name(of: $0)) })
     }
 
-    /// Fixtures: hold an emoji in the grid until its tones open.
-    func debugShowTones(for emoji: String, selecting tone: Int) {
-        grid.layoutIfNeeded()
-        guard let entry = library.entryByEmoji[emoji] else { return }
-        for (section, content) in sections.enumerated() {
-            guard let item = content.entries.firstIndex(of: entry) else { continue }
-            let indexPath = IndexPath(item: item, section: section)
-            if cellFrame(indexPath).map({ !grid.frame.contains(CGPoint(x: $0.midX, y: $0.midY)) }) ?? true {
-                grid.scrollToItem(at: indexPath, at: .centeredHorizontally, animated: false)
-                grid.layoutIfNeeded()
-            }
-            guard let frame = cellFrame(indexPath) else { return }
-            showTones(for: entry, over: frame)
-            if var menu = tonePicker.menu, let index = menu.options.firstIndex(of: library.entries[entry].tones[tone - 1]) {
-                menu.selectedIndex = index
-                tonePicker.show(menu)
-            }
-            return
-        }
-    }
-
-    /// Fixtures and probes: the section the grid shows first.
-    func debugJump(toSection section: Int) {
-        jump(toSection: section)
-    }
-
-    /// Probes: the grid scrolled to its `page`th screen (clamped to the end).
-    func debugScroll(toPage page: Int) {
-        grid.layoutIfNeeded()
-        let maxX = max(0, grid.contentSize.width - grid.bounds.width)
-        grid.setContentOffset(CGPoint(x: min(maxX, CGFloat(page) * grid.bounds.width), y: 0), animated: false)
-        grid.layoutIfNeeded()
-    }
-
-    /// Probes: the grid scrolled `dx` points on; false once it's at the end.
-    func debugScroll(by dx: CGFloat) -> Bool {
-        let maxX = max(0, grid.contentSize.width - grid.bounds.width)
-        guard grid.contentOffset.x < maxX else { return false }
-        grid.setContentOffset(CGPoint(x: min(maxX, grid.contentOffset.x + dx), y: 0), animated: false)
-        grid.layoutIfNeeded()
-        return true
-    }
-
     // MARK: - Keys
 
     @objc private func searchTapped() {
@@ -730,49 +636,6 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
 }
 
 
-
-// MARK: - Favourites (Settings › Labs › Emoji favourites)
-
-/// A long press (a context menu) on a grid cell pins the emoji to the Favourites section above
-/// Frequently used, or takes it out again. Apple's own emoji keyboard offers no such action, so
-/// it is a Lab, and off the panel is exactly as before.
-extension EmojiPanelView: UIContextMenuInteractionDelegate {
-    func contextMenuInteraction(
-        _ interaction: UIContextMenuInteraction,
-        configurationForMenuAtLocation location: CGPoint
-    ) -> UIContextMenuConfiguration? {
-        guard favouritesEnabled,
-              let indexPath = grid.indexPathForItem(at: interaction.location(in: grid)),
-              let entry = sections[safe: indexPath.section]?.entries[safe: indexPath.item]
-        else { return nil }
-        let item = library.entries[entry]
-        let pinned = usage.isPinned(item.emoji)
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            let title = pinned
-                ? String(localized: "Remove from Favourites")
-                : String(localized: "Add to Favourites")
-            let action = UIAction(title: title, image: UIImage(systemName: pinned ? "star.slash" : "star")) { _ in
-                MainActor.assumeIsolated { self?.setPinned(!pinned, entry: entry) }
-            }
-            return UIMenu(title: "", children: [action])
-        }
-    }
-
-    /// Pins or unpins the cell's emoji and fills the panel again, so the section comes or goes
-    /// at once: the behaviour the tests drive too.
-    func setPinned(_ pinned: Bool, entry: Int) {
-        let item = library.entries[entry]
-        guard usage.isPinned(item.emoji) != pinned else { return }
-        usage.togglePin(item.emoji)
-        refill()
-    }
-
-    /// Fills the panel again for the text before the cursor, pinning included.
-    func refill() {
-        fill(before: lastBefore)
-        setNeedsLayout()
-    }
-}
 
 private extension Array {
     subscript(safe index: Int) -> Element? {

@@ -49,10 +49,8 @@ extension AutocorrectEngine {
     /// contractions are the one word a sentence's start doesn't explain (and "i" is a word of
     /// its own in Polish, Italian and Norwegian).
     private func nextWordCase(_ word: String, model: TypingDecoderModel) -> String {
-        if language.usesEnglishFixes {
-            if word == "I" || word == "i" { return "I" }
-            if word.hasPrefix("i'") { return "I" + word.dropFirst() }
-        }
+        if word == "I" || word == "i" { return "I" }
+        if word.hasPrefix("i'") { return "I" + word.dropFirst() }
         guard word.count > 1, word.first?.isUppercase == true else { return word }
         let lower = word.lowercased()
         return model.index(of: lower) != nil ? lower : word
@@ -68,7 +66,7 @@ extension AutocorrectEngine {
     /// with the word after, whether one was meant.
     func apostropheAlternates(for word: String) -> [String] {
         let lower = word.lowercased()
-        guard language.usesEnglishFixes, word.count >= 3, !word.contains("'"), word.allSatisfy(\.isLetter) else { return [] }
+        guard word.count >= 3, !word.contains("'"), word.allSatisfy(\.isLetter) else { return [] }
         var out: [String] = []
         for group in Self.contextGroups where group.contains(where: { $0.lowercased() == lower }) {
             out += group.filter { $0.contains("'") && $0.replacingOccurrences(of: "'", with: "").lowercased() == lower }

@@ -102,14 +102,12 @@ struct TypingLearning: Equatable, Sendable {
     /// key, a missing accent, two letters swapped and a doubled or undoubled letter count half
     /// ("Ciry" → "City", "Diaxuss" → "Discuss"). A change of mind ("Sunda" → "Saturday",
     /// "is" → "this") or an unfinished word finished ("reqe" → "request") is no slip.
-    /// Neighbours are on `language`'s own layout (`KeyboardLanguage.rawValue`; English when
-    /// unknown).
-    static func isSlip(typed: String, final: String, language: String? = nil) -> Bool {
+    static func isSlip(typed: String, final: String) -> Bool {
         func plain(_ word: String) -> [Character] { Array(word.lowercased().filter { $0 != "'" && $0 != "’" }) }
         let a = plain(typed), b = plain(final)
         if a == b { return true }
         guard a.count >= 2, b.count >= 2, a.allSatisfy(\.isLetter), b.allSatisfy(\.isLetter) else { return false }
-        let keys = keyCoordinates[KeyboardLanguage(rawValue: language ?? "") ?? .english] ?? [:]
+        let keys = KeyboardLanguage.keyCoordinates
         func near(_ x: Character, _ y: Character) -> Bool {
             if x == y || base(x) == base(y) { return true }
             guard let p = keys[x], let q = keys[y] else { return false }
@@ -141,11 +139,6 @@ struct TypingLearning: Equatable, Sendable {
         String(c).decomposedStringWithCanonicalMapping.unicodeScalars.first
     }
 
-    /// Each language's letters on its own layout, for `isSlip`'s neighbouring keys.
-    private static let keyCoordinates: [KeyboardLanguage: [Character: (Double, Double)]] = Dictionary(
-        uniqueKeysWithValues: KeyboardLanguage.allCases.map { ($0, $0.keyCoordinates()) }
-    )
-
     private static func isWord(_ text: String) -> Bool {
         !text.isEmpty && text.allSatisfy { $0.isLetter || $0 == "'" || $0 == "’" }
     }
@@ -156,7 +149,7 @@ extension TypingJournalCorrection {
     /// retyped only when it was a slip of the new one (`TypingLearning.isSlip`), so a change of
     /// mind ("Sunda" → "Saturday") teaches nothing, in a journal written before this check too.
     var teaches: Bool {
-        kind != .retyped || TypingLearning.isSlip(typed: typed, final: final, language: language)
+        kind != .retyped || TypingLearning.isSlip(typed: typed, final: final)
     }
 
     /// Whether this correction counts as a word fix (excluding undone or kept-as-typed

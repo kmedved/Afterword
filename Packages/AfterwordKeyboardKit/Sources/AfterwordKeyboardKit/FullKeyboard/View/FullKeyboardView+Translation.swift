@@ -125,7 +125,7 @@ extension FullKeyboardView {
     /// Whether 中 shows: on in Settings, in a field that allows it, with the strip showing.
     var showsTranslateKey: Bool {
         guard translation.settings.enabled, !fieldBlocksTranslation else { return false }
-        guard !stripView.isHidden, !showsRecording, recordingPanel == nil, emojiPanel == nil, clipboardPanel == nil,
+        guard !stripView.isHidden, !showsRecording, recordingPanel == nil, emojiPanel == nil,
               !routedTarget.isRouted, !translation.stripShowsNotice else { return false }
         return true
     }
@@ -189,8 +189,7 @@ extension FullKeyboardView {
     /// 中 sits at the strip's leading end when the Dictate key holds its trailing end (the
     /// default), and trailing otherwise.
     private var translateKeyLeads: Bool {
-        guard let dictate = engine.layout.key(.dictate), dictate.row < 0 else { return false }
-        return !engine.layout.dictateOnLeading
+        engine.layout.key(.dictate).map { $0.row < 0 } ?? false
     }
 
     // MARK: - The strip
@@ -308,7 +307,6 @@ extension FullKeyboardView {
         keyFeedback()
         guard model.hasFullAccess else { return showFullAccessHint() }
         guard !translation.isBusy, !fieldBlocksTranslation else { return }
-        engine.commitHangulComposition()
         hideTranslationNotice()
         hideUndo()
         hideTranslationResult()
@@ -586,7 +584,6 @@ extension FullKeyboardView {
     func beginTranslationCompose(reason: TranslationComposeReason?) {
         guard !routedTarget.isRouted else { return }
         closeEmojiPanel()
-        closeClipboardPanel()
         hideTranslationNotice()
         routedTarget.compose = ""
         translation.composeDocument = routedTarget.document.documentIdentifier
@@ -715,7 +712,7 @@ extension FullKeyboardView {
         translation.previewRow?.removeFromSuperview()
         translation.previewRow = nil
         plane.cancelAllTouches()
-        stripView.isHidden = showsRecording || emojiPanel != nil || clipboardPanel != nil || selectionTookStrip
+        stripView.isHidden = showsRecording || emojiPanel != nil
         translation.composeLift = 0
         onPreferredHeightChange?()
         engine.configureForField()

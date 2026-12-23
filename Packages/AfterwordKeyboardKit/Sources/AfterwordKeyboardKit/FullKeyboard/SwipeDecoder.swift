@@ -191,7 +191,6 @@ struct SwipeDecoder: Sendable {
             add(words, cost: cost, model: model)
         }
 
-        var isEmpty: Bool { texts.isEmpty }
         var count: Int { texts.count }
 
         mutating func add(_ words: [String], cost: Double, model: TypingDecoderModel) {
@@ -769,7 +768,7 @@ extension KeyboardLayout {
         return CGPoint(x: split.leftEdge + across * SplitGeometry.gap, y: point.y)
     }
 
-    /// The distance between neighbouring letter keys' centres across: uses characterWidth so
+    /// The distance between neighbouring letter keys' centres across: uses letterWidth so
     /// 11-column layouts (German, Spanish, Norwegian, Swedish) and Dvorak match the drawn keys.
-    var swipePitch: CGFloat { isSplit ? SplitGeometry.pitch : characterWidth + metrics.gap }
+    var swipePitch: CGFloat { isSplit ? SplitGeometry.pitch : letterWidth + metrics.gap }
 }

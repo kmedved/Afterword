@@ -250,11 +250,6 @@ final class EmojiRowView: UIView, UICollectionViewDataSource, UICollectionViewDe
         onHighlight?(nil)
     }
 
-    /// Where an item sits, in this view's coordinates.
-    func frame(ofItem index: Int) -> CGRect? {
-        guard let attributes = collection.layoutAttributesForItem(at: IndexPath(item: index, section: 0)) else { return nil }
-        return collection.convert(attributes.frame, to: self)
-    }
 }
 
 /// The bar under the grid: one icon per section, the current one on a chip. It tracks the

@@ -20,17 +20,12 @@ import AfterwordCore
 extension FullKeyboardEngine {
     /// Marks a space never goes before: closing punctuation, quotes and apostrophes.
     static let closingMarks: Set<Character> = SmartPunctuation.closingMarks
-    /// French puts a space before these (`FrenchSpacing`), so there they take it as usual.
-    static let frenchSpacedMarks: Set<Character> = ["?", "!", ";", ":", "»"]
-
     /// Whether the text after the cursor starts with what a space after the word before it
     /// would double: a space (not a line break) or a closing mark.
     var textAfterSeparates: Bool {
         guard let first = target.documentContextAfterInput.map(SmartPunctuation.plain)?.first else { return false }
         if first.isWhitespace { return !first.isNewline }
-        guard Self.closingMarks.contains(first) else { return false }
-        let french = [KeyboardLanguage.french, .frenchCanadian, .frenchSwiss].contains(layout.language)
-        return !(french && Self.frenchSpacedMarks.contains(first))
+        return Self.closingMarks.contains(first)
     }
 
     /// Whether the space bar holds its space rather than typing it: right after a word or a

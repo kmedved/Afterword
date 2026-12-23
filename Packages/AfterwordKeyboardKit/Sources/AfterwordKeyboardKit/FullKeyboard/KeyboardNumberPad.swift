@@ -52,7 +52,7 @@ enum KeyboardNumberPad {
 extension KeyboardLayout {
     /// Whether this layout is Afterword's number pad rather than its key rows (never on an iPad, whose
     /// number fields keep the 123 page, as Apple's iPad keyboard does).
-    var isNumberPad: Bool { field.isNumberPad && metrics.pad == nil }
+    var isNumberPad: Bool { field.isNumberPad }
 
     /// The pad's keys: four rows in the letter keys' band (with Settings › Keyboard › Number
     /// row, its band too), Apple's columns, the Dictate key in the strip, and on a Home-button
@@ -66,11 +66,9 @@ extension KeyboardLayout {
         phoneSize: KeyboardPhoneSize,
         decimal: Bool,
         showsGlobe: Bool,
-        inset: CGFloat,
-        dictatePlacement: DictateKeyPlacement,
-        joinsUnfoldedKeyboard: Bool = false
+        inset: CGFloat
     ) -> [KeyboardKey] {
-        let split = posture.splitsKeyboard && orientation == .portrait && !joinsUnfoldedKeyboard
+        let split = posture.splitsKeyboard && orientation == .portrait
         let gap = posture == .phone ? KeyboardNumberPad.gap : KeyboardNumberPad.duoGap
         let top = m.stripArea + m.keysTop
         let bottom = m.totalHeight - m.keysBottom
@@ -128,35 +126,23 @@ extension KeyboardLayout {
                 keys.append(KeyboardKey(kind: kind, row: r, frame: frame, hitFrame: hit, label: label))
             }
         }
-        keys.append(stripDictateKey(width: width, metrics: m, inset: inset, placement: dictatePlacement == .stripLeading ? .stripLeading : .stripTrailing))
+        keys.append(stripDictateKey(width: width, metrics: m, inset: inset))
         return keys
     }
 
     /// The Dictate key in the strip, at its leading or trailing end: a subtle capsule centred on the
     /// words' line, with a 4 pt dead buffer on its suggestion-adjacent edge so tapping the adjacent
     /// word never starts dictation.
-    static func stripDictateKey(width: CGFloat, metrics m: KeyboardMetrics, inset: CGFloat, placement: DictateKeyPlacement) -> KeyboardKey {
-        let left = inset + m.side
-        let right = width - inset - m.side
+    static func stripDictateKey(width: CGFloat, metrics m: KeyboardMetrics, inset: CGFloat) -> KeyboardKey {
         let height = min(KeyboardMetrics.barDictateKeyHeight, m.stripPillHeight)
         let dictateWidth: CGFloat = m.appleBar ? KeyboardMetrics.barDictateKeyWidth : 44
         let cell = KeyboardMetrics.appleIconCellWidth
         let buffer = KeyboardMetrics.stripHexDeadBuffer
-        let x = m.appleBar
-            ? (placement == .stripLeading ? inset + (cell - dictateWidth) / 2 : width - inset - (cell + dictateWidth) / 2)
-            : (placement == .stripLeading ? left : right - dictateWidth)
+        let x = m.appleBar ? width - inset - (cell + dictateWidth) / 2 : width - inset - m.side - dictateWidth
         let y = m.stripTop + m.stripTextCenter - height / 2
         let frame = CGRect(x: x, y: y, width: dictateWidth, height: height)
-        let hitMinX: CGFloat
-        let hitMaxX: CGFloat
-        if m.appleBar {
-            hitMinX = placement == .stripLeading ? inset : width - inset - (cell - buffer)
-            hitMaxX = placement == .stripLeading ? inset + (cell - buffer) : width - inset
-        } else {
-            let innerOutset = max(0, m.gap - buffer)
-            hitMinX = placement == .stripLeading ? inset : frame.minX - innerOutset
-            hitMaxX = placement == .stripLeading ? frame.maxX + innerOutset : width - inset
-        }
+        let hitMinX = m.appleBar ? width - inset - (cell - buffer) : frame.minX - max(0, m.gap - buffer)
+        let hitMaxX = width - inset
         // Up to the strip's top at least: the room above the pill belongs to the key too.
         let targetTop = min(frame.minY - 4, m.stripTop)
         let top = m.stripArea - max(m.stripBottom, stripTouchBand)

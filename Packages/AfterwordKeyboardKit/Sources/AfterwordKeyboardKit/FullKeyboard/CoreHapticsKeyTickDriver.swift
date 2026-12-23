@@ -2,47 +2,24 @@ import CoreHaptics
 import Foundation
 import AfterwordCore
 
-/// Key-tap haptic driver backed directly by Core Haptics (`CHHapticEngine`), behind
-/// Settings › Labs › Steadier key haptics (`experiments.coreHapticsKeyTicks`, on by default).
-///
-/// Prebuilds one crisp transient `CHHapticPatternPlayer` per `KeyHapticStrength`, sets
-/// `playsHapticsOnly = true` (no audio graph overhead or key-click interference) and
-/// `isAutoShutdownEnabled = true` (powers down when idle), and handles `stoppedHandler`,
-/// `resetHandler`, and lazy restart on the next key tap.
+/// Key-tap haptics through Core Haptics (`CHHapticEngine`): one prebuilt crisp transient, no
+/// audio graph, `isAutoShutdownEnabled` (powers down when idle), and a lazy restart on the next
+/// key tap after iOS stops or resets it.
 @MainActor
 final class CoreHapticsKeyTickDriver {
-    struct Profile: Equatable, Sendable {
-        let intensity: Float
-        let sharpness: Float
-    }
-
-    /// Maps Settings › Keyboard › Strength onto crisp transient pulses that match the
-    /// relative feel of the UIKit rigid/medium key-tick scale.
-    static func profile(for strength: KeyHapticStrength) -> Profile {
-        switch strength {
-        case .light: Profile(intensity: 0.45, sharpness: 0.85)
-        case .medium: Profile(intensity: 0.75, sharpness: 0.85)
-        case .strong: Profile(intensity: 1.0, sharpness: 0.65)
-        }
-    }
-
     /// Minimum pause after a failed rebuild before trying again, so an unavailable haptic
     /// server (for example during an audio interruption) never stalls typing.
     private static let failureCooldown: TimeInterval = 0.5
 
     private let supportsHaptics: Bool
     private var engine: CHHapticEngine?
-    private var players: [KeyHapticStrength: CHHapticPatternPlayer] = [:]
+    private var player: CHHapticPatternPlayer?
     private var needsStart = true
     private var needsRebuild = false
     private var lastFailureAt: TimeInterval = -.infinity
 
     init(supportsHaptics: Bool = CHHapticEngine.capabilitiesForHardware().supportsHaptics) {
         self.supportsHaptics = supportsHaptics
-    }
-
-    var hasActiveEngine: Bool {
-        engine != nil
     }
 
     /// Warms up the engine asynchronously when the keyboard appears, without blocking the
@@ -60,32 +37,32 @@ final class CoreHapticsKeyTickDriver {
         }
     }
 
-    /// Plays the prebuilt transient tap for `strength`, lazily starting or rebuilding the
+    /// Plays the prebuilt transient tap, lazily starting or rebuilding the
     /// engine once if iOS stopped or reset it.
-    func tick(strength: KeyHapticStrength) {
+    func tick() {
         guard supportsHaptics else { return }
-        if playIfReady(strength: strength) { return }
+        if playIfReady() { return }
 
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastFailureAt >= Self.failureCooldown else { return }
         tearDown()
-        if !playIfReady(strength: strength) {
+        if !playIfReady() {
             lastFailureAt = now
             tearDown()
         }
     }
 
-    /// Stops the engine and releases prebuilt players so idle/hidden memory and Taptic power
+    /// Stops the engine and releases its player so idle/hidden memory and Taptic power
     /// stay zero.
     func tearDown() {
-        players.removeAll()
+        player = nil
         engine?.stop(completionHandler: nil)
         engine = nil
         needsStart = true
         needsRebuild = false
     }
 
-    private func playIfReady(strength: KeyHapticStrength) -> Bool {
+    private func playIfReady() -> Bool {
         guard ensureReady(), let engine else { return false }
         if needsStart {
             do {
@@ -96,7 +73,7 @@ final class CoreHapticsKeyTickDriver {
                 return false
             }
         }
-        guard let player = players[strength] else { return false }
+        guard let player else { return false }
         do {
             try player.start(atTime: CHHapticTimeImmediate)
             return true
@@ -134,36 +111,30 @@ final class CoreHapticsKeyTickDriver {
                 return false
             }
         }
-        if needsRebuild || players.isEmpty {
+        if needsRebuild || player == nil {
             guard let engine else { return false }
-            var built: [KeyHapticStrength: CHHapticPatternPlayer] = [:]
             do {
-                for strength in KeyHapticStrength.allCases {
-                    let spec = Self.profile(for: strength)
-                    let event = CHHapticEvent(
-                        eventType: .hapticTransient,
-                        parameters: [
-                            CHHapticEventParameter(parameterID: .hapticIntensity, value: spec.intensity),
-                            CHHapticEventParameter(parameterID: .hapticSharpness, value: spec.sharpness),
-                        ],
-                        relativeTime: 0
-                    )
-                    let pattern = try CHHapticPattern(events: [event], parameters: [])
-                    built[strength] = try engine.makePlayer(with: pattern)
-                }
-                players = built
+                let event = CHHapticEvent(
+                    eventType: .hapticTransient,
+                    parameters: [
+                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.45),
+                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.85),
+                    ],
+                    relativeTime: 0
+                )
+                player = try engine.makePlayer(with: CHHapticPattern(events: [event], parameters: []))
                 needsRebuild = false
             } catch {
-                players.removeAll()
+                player = nil
                 needsRebuild = true
                 return false
             }
         }
-        return !players.isEmpty
+        return player != nil
     }
 
     private func handleReset() {
-        players.removeAll()
+        player = nil
         needsRebuild = true
         needsStart = true
     }

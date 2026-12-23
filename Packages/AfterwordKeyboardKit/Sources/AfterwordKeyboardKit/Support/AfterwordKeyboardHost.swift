@@ -105,7 +105,6 @@ public final class AfterwordKeyboardHost {
         #endif
         model.dismissDictationBlock()
         keyboard.translationKeyboardWillDisappear()
-        keyboard.engine.commitHangulComposition()
         keyboard.tearDownKeyHaptics()
         TypingJournal.sharedIfEnabled()?.save()
         AdaptiveTouch.current?.save()
@@ -231,11 +230,6 @@ public final class AfterwordKeyboardHost {
         keyboard.loadLexiconEntries(entries)
     }
 
-    /// The text around the cursor, as the field reports it.
-    public var textAroundCursor: (before: String, after: String) {
-        (keyboard.engine.target.documentContextBeforeInput ?? "", keyboard.engine.target.documentContextAfterInput ?? "")
-    }
-
     // MARK: - Dictation
 
     /// The personal dictionary's terms, which a dictation going in mid-sentence never
@@ -266,8 +260,6 @@ public final class AfterwordKeyboardHost {
         }
         outcomeTracker.freeze()
         #endif
-        keyboard.engine.commitHangulComposition()
-        keyboard.applyPendingSelectionDictation()
         let before = keyboard.engine.target.documentContextBeforeInput ?? ""
         let after = keyboard.engine.target.documentContextAfterInput ?? ""
         let isWord: (String) -> Bool
@@ -336,11 +328,6 @@ public final class AfterwordKeyboardHost {
             let field = outcomeField()
             outcomeTracker.observe(before: field.before, after: field.after, selected: field.selected, document: field.document)
         }
-    }
-
-    /// Stops following a dictation that is no longer kept; nothing is reported for it.
-    public func stopTrackingDictationOutcome(id: String) {
-        outcomeTracker.stopTracking(id: id)
     }
 
     /// Reports the dictation followed now, after reading the field once more.
