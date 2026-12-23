@@ -2696,10 +2696,12 @@ extension MacEngineVerifier {
     /// What the run was built and measured with, for `run.json`'s timing gate.
     private static func benchBuildMeta() -> [String: Any] {
         let info = Bundle.main.infoDictionary ?? [:]
+        // `-Onone` keeps the debug assert configuration; any optimized build drops it.
+        var optimization = "optimized"
+        if _isDebugAssertConfiguration() { optimization = "-Onone" }
         return [
             "build_configuration": "Debug",
-            // `-Onone` keeps the debug assert configuration; any optimized build drops it.
-            "swift_optimization": _isDebugAssertConfiguration() ? "-Onone" : "optimized",
+            "swift_optimization": optimization,
             "app_version": "\(info["CFBundleShortVersionString"] ?? "?") (\(info["CFBundleVersion"] ?? "?"))",
             "app_executable": Bundle.main.executablePath ?? "",
         ]

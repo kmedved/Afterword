@@ -14,7 +14,7 @@ struct ModelFrontierChart: View {
 
     /// Whisper Base/Tiny (10–14 errors per 100 words) would squash the models that matter; anything
     /// above this sits on the bottom edge as a triangle, with its real value in the detail line.
-    private static let errorCeiling = 8.0
+    private nonisolated static let errorCeiling = 8.0
 
     private struct Dot: Identifiable {
         let choice: ModelChoice

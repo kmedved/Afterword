@@ -428,10 +428,10 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
         guard isActive else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard var data = try? encoder.encode(record) else { return }
-        data.append(0x0A)
+        guard let data = try? encoder.encode(record) else { return }
+        let line = data + [0x0A]
         queue.async { [weak self] in
-            self?.writeBatch([data], baseName: "dictations", maxBytes: Self.maxDictationFileBytes)
+            self?.writeBatch([line], baseName: "dictations", maxBytes: Self.maxDictationFileBytes)
         }
     }
 

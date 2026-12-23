@@ -147,7 +147,7 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
                 hasConfiguredCloudKey: snapshot.hasSelectedCloudAPIKey
             )
             if resolvedTier == .localTagger {
-                await MainActor.run {
+                _ = await MainActor.run {
                     MacCleanupTaggerService.sharedTagger.prepare()
                 }
             }
