@@ -696,17 +696,6 @@ public enum CohereMetalModelConverter {
         return .mixed
     }
 
-    /// True when an installed Metal 4 model index stores every encoder linear as `.i8` and every decoder
-    /// linear + `dec.head.w` (when widths are multiples of 32) as `.q4`, each with its scales.
-    public static func isQuantizedQ8Q4(_ index: CohereMetalIndex) -> Bool {
-        weightLayout(index) == .q8q4
-    }
-
-    /// Whether any tensor in the index is INT8 or 4-bit (either naming).
-    public static func containsQuantizedTensors(_ index: CohereMetalIndex) -> Bool {
-        index.tensors.values.contains { $0.dtype == "i8" || $0.dtype == "q4" }
-    }
-
     /// Why an index cannot be trusted against a `weights.bin` of `weightsByteCount` bytes, or nil when every
     /// tensor lies inside the file and every INT8 / 4-bit tensor has a scale tensor of the right dtype and shape.
     public static func validationFailure(_ index: CohereMetalIndex, weightsByteCount: Int) -> String? {

@@ -557,7 +557,7 @@ struct CohereAndCLITests {
             modelID: "CohereLabs/cohere-transcribe-test",
             quantization: .fp16
         )
-        #expect(!CohereMetalModelConverter.isQuantizedQ8Q4(fp16Index))
+        #expect(CohereMetalModelConverter.weightLayout(fp16Index) == .fp16)
         #expect(fp16Index.tensors["enc.0.ff1.gu.w"]?.dtype == "f16")
         #expect(fp16Index.tensors["dec.head.w"] == nil)
 
@@ -570,7 +570,7 @@ struct CohereAndCLITests {
             CohereMetalIndex.self,
             from: Data(contentsOf: fp16Dir.appendingPathComponent("index.json"))
         )
-        #expect(CohereMetalModelConverter.isQuantizedQ8Q4(upgraded))
+        #expect(CohereMetalModelConverter.weightLayout(upgraded) == .q8q4)
         #expect(upgraded.tensors["enc.0.ff1.gu.w.i8"]?.dtype == "i8")
         #expect(upgraded.tensors["enc.0.ff1.gu.w.i8.s"]?.dtype == "f32")
         #expect(upgraded.tensors["dec.0.self.qkv.w.q4"]?.dtype == "q4")
