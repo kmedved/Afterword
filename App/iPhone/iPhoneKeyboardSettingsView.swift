@@ -311,7 +311,7 @@ struct iPhoneKeyboardSettingsView: View {
         } header: {
             Text("Dictation")
         } footer: {
-            Text("\(model.preferences.style.shortDescription) Dictation runs directly inside the keyboard on iOS 26+ (falling back to Apple Speech while a model loads or over 35 s with Cohere Nano). With Apple Foundation Models on, cleanup runs on-device and automatically skips search/URL fields and 1–2 word replies.")
+            Text("\(model.preferences.style.shortDescription) Dictation runs directly inside the keyboard on iOS 26+ (falling back to Apple Speech while a model loads). With Apple Foundation Models on, cleanup runs on-device and automatically skips search/URL fields and 1–2 word replies.")
         }
     }
 
@@ -506,8 +506,8 @@ struct iPhoneKeyboardSettingsView: View {
     }
 
     /// The keyboard's latest in-keyboard dictation: which engine wrote it and how fast
-    /// ("Cohere Nano · 280 ms"), or why another engine took it ("Apple Speech · recording
-    /// exceeded 35 s"). Never the dictated text.
+    /// ("Cohere Nano · 280 ms"), or why another engine took it ("Apple Speech · still
+    /// loading"). Never the dictated text.
     @ViewBuilder
     private var lastDictationRow: some View {
         if let last = model.lastDictation {

@@ -1,7 +1,8 @@
-#if os(iOS)
-@preconcurrency import CoreML
+#if os(iOS) || os(macOS)
 import Foundation
 
+/// Also compiled on macOS (with `CohereNanoFrontend`) so `swift test` covers the frontend; only
+/// iOS runs the model.
 public enum CohereNanoRunnerError: Error, LocalizedError, Equatable {
     case invalidResourceSize(String)
     case invalidTokenizer
@@ -21,6 +22,11 @@ public enum CohereNanoRunnerError: Error, LocalizedError, Equatable {
         }
     }
 }
+#endif
+
+#if os(iOS)
+@preconcurrency import CoreML
+import Foundation
 
 /// Core ML runtime for Cohere Transcribe 2.0 Nano's 35 s `int8` encoder and external-embedding
 /// decoder (adapted from anomalyco/hex's `CohereNanoRuntime`, MIT). Runs only on
@@ -97,9 +103,23 @@ public final class CohereNanoRunner: @unchecked Sendable {
     }
 
     /// Transcribes any recording `AVAudioFile` reads, split at quiet points into 35 s windows.
+    /// The windows stream from the file one at a time (`CohereNanoFrontend.forEachChunk`), so a
+    /// recording of any length holds about one window of audio (2.5 MB) and memory stays flat
+    /// across a multi-minute dictation. Silent windows give nothing, a silent recording "".
     public func transcribe(audioURL: URL, languageTokenID: Int32 = englishTokenID, verbatim: Bool = false) throws -> String {
-        let samples = try CohereNanoFrontend.loadAudio16kMono(from: audioURL)
-        return try transcribe(samples: samples, languageTokenID: languageTokenID, verbatim: verbatim)
+        let reader = try CohereNanoFrontend.AudioReader(url: audioURL)
+        var parts: [String] = []
+        try CohereNanoFrontend.forEachChunk(read: { window in
+            try autoreleasepool { try reader.readBlock(into: &window) }
+        }) { chunk in
+            try Task.checkCancellation()
+            guard !CohereNanoFrontend.isSilent(chunk) else { return }
+            let text = try autoreleasepool {
+                try transcribeChunk(chunk, languageTokenID: languageTokenID, verbatim: verbatim)
+            }
+            if !text.isEmpty { parts.append(text) }
+        }
+        return CohereNanoFrontend.joinTranscripts(parts)
     }
 
     /// Transcribes 16 kHz mono samples; silence (and silent chunks) give "".
