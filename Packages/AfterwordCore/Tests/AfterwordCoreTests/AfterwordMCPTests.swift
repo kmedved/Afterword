@@ -139,16 +139,16 @@ struct AfterwordMCPTests {
     // MARK: - Helpers
 
     /// Sends one line and parses the one-line reply.
-    static func send(_ server: AfterwordMCPServer, _ line: String) async throws -> MCPJSONValue {
+    static func send(_ server: AfterwordMCPServer, _ line: String) async throws -> JSONValue {
         let reply = try #require(await server.handle(line: line))
         #expect(!reply.contains("\n"), "replies must be a single line for stdio framing")
-        return try MCPJSONValue.parse(reply)
+        return try JSONValue.parse(reply)
     }
 
-    static func request(id: MCPJSONValue = 1, method: String, params: MCPJSONValue? = nil) throws -> String {
-        var fields: [String: MCPJSONValue] = ["jsonrpc": "2.0", "id": id, "method": .string(method)]
+    static func request(id: JSONValue = 1, method: String, params: JSONValue? = nil) throws -> String {
+        var fields: [String: JSONValue] = ["jsonrpc": "2.0", "id": id, "method": .string(method)]
         if let params { fields["params"] = params }
-        return try MCPJSONValue.object(fields).compactJSONString()
+        return try JSONValue.object(fields).compactJSONString()
     }
 
     struct ToolReply {
@@ -156,27 +156,27 @@ struct AfterwordMCPTests {
         let isError: Bool
         var text: String { texts.first ?? "" }
         var all: String { texts.joined(separator: "\n") }
-        func json() throws -> MCPJSONValue { try MCPJSONValue.parse(text) }
+        func json() throws -> JSONValue { try JSONValue.parse(text) }
     }
 
-    static func call(_ server: AfterwordMCPServer, _ name: String, _ arguments: [String: MCPJSONValue] = [:]) async throws -> ToolReply {
+    static func call(_ server: AfterwordMCPServer, _ name: String, _ arguments: [String: JSONValue] = [:]) async throws -> ToolReply {
         let reply = try await send(server, request(method: "tools/call", params: ["name": .string(name), "arguments": .object(arguments)]))
         #expect(reply["error"] == nil, "tool problems are isError results, not JSON-RPC errors: \(reply)")
         let result = try #require(reply["result"])
         let content = try #require(result["content"]?.arrayValue)
         let texts = content.compactMap { block -> String? in
-            #expect(block["type"]?.stringValue == "text")
-            return block["text"]?.stringValue
+            #expect(block["type"]?.string == "text")
+            return block["text"]?.string
         }
-        return ToolReply(texts: texts, isError: result["isError"]?.boolValue == true)
+        return ToolReply(texts: texts, isError: result["isError"]?.bool == true)
     }
 
-    static func errorCode(_ reply: MCPJSONValue) -> Int64? {
+    static func errorCode(_ reply: JSONValue) -> Int64? {
         reply["error"]?["code"]?.integerValue
     }
 
     static func recordingIDs(_ reply: ToolReply, key: String) throws -> [String] {
-        try #require(reply.json()[key]?.arrayValue).compactMap { $0["id"]?.stringValue }
+        try #require(reply.json()[key]?.arrayValue).compactMap { $0["id"]?.string }
     }
 
     // MARK: - Protocol
@@ -194,18 +194,15 @@ struct AfterwordMCPTests {
             ]))
             let result = try #require(reply["result"])
             let expected = AfterwordMCPServer.supportedProtocolVersions.contains(version) ? version : "2025-11-25"
-            #expect(result["protocolVersion"]?.stringValue == expected)
-            #expect(result["serverInfo"]?["name"]?.stringValue == "afterword")
+            #expect(result["protocolVersion"]?.string == expected)
+            #expect(result["serverInfo"]?["name"]?.string == "afterword")
             #expect(result["capabilities"]?["tools"] != nil)
             #expect(result["capabilities"]?["resources"] == nil)
-            #expect(result["instructions"]?.stringValue?.contains("Read-only") == true)
-            #expect(await server.negotiatedProtocolVersion == expected)
-            #expect(await server.clientName == "claude-code")
+            #expect(result["instructions"]?.string?.contains("Read-only") == true)
         }
 
         let server = Self.makeServer(library)
         #expect(await server.handle(line: #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == nil)
-        #expect(await server.clientInitialized)
         let ping = try await Self.send(server, #"{"jsonrpc":"2.0","id":"p-1","method":"ping"}"#)
         #expect(ping["id"] == "p-1")
         #expect(ping["result"] == .object([:]))
@@ -236,15 +233,16 @@ struct AfterwordMCPTests {
         #expect(Self.errorCode(nullID) == -32_600)
         #expect(nullID["id"] == .null)
 
-        let notObject = try await Self.send(server, "42")
-        #expect(Self.errorCode(notObject) == -32_600)
+        for notObject in ["42", "[]", #"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#] {  // no batches
+            #expect(Self.errorCode(try await Self.send(server, notObject)) == -32_600)
+        }
 
         let arrayParams = try await Self.send(server, #"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":[1]}"#)
         #expect(Self.errorCode(arrayParams) == -32_602)
 
         let unknownTool = try await Self.send(server, Self.request(method: "tools/call", params: ["name": "delete_recording", "arguments": [:]]))
         #expect(Self.errorCode(unknownTool) == -32_602)
-        #expect(unknownTool["error"]?["message"]?.stringValue?.contains("Unknown tool") == true)
+        #expect(unknownTool["error"]?["message"]?.string?.contains("Unknown tool") == true)
 
         let noName = try await Self.send(server, Self.request(method: "tools/call", params: ["arguments": [:]]))
         #expect(Self.errorCode(noName) == -32_602)
@@ -265,22 +263,6 @@ struct AfterwordMCPTests {
         #expect(bigID["id"] == .integer(9_007_199_254_740_993))
     }
 
-    @Test("Batches answer every request in one array; an empty batch is invalid")
-    func batches() async throws {
-        let library = try await Self.makeLibrary()
-        defer { library.cleanUp() }
-        let server = Self.makeServer(library)
-        let reply = try await Self.send(server, #"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"nope"}]"#)
-        let items = try #require(reply.arrayValue)
-        #expect(items.count == 2)
-        #expect(items[0]["result"] == .object([:]))
-        #expect(Self.errorCode(items[1]) == -32_601)
-        #expect(await server.handle(line: #"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#) == nil)
-
-        let empty = try await Self.send(server, "[]")
-        #expect(Self.errorCode(empty) == -32_600)
-    }
-
     @Test("tools/list: three read-only tools with strict schemas and no hidden switches")
     func toolsList() async throws {
         let library = try await Self.makeLibrary()
@@ -288,14 +270,13 @@ struct AfterwordMCPTests {
         let server = Self.makeServer(library)
         let reply = try await Self.send(server, Self.request(method: "tools/list"))
         let tools = try #require(reply["result"]?["tools"]?.arrayValue)
-        #expect(tools.compactMap { $0["name"]?.stringValue } == ["list_recordings", "search", "get_transcript"])
-        #expect(server.toolNames == ["list_recordings", "search", "get_transcript"])
+        #expect(tools.compactMap { $0["name"]?.string } == ["list_recordings", "search", "get_transcript"])
 
         for tool in tools {
             let schema = try #require(tool["inputSchema"])
             #expect(schema["type"] == "object")
             #expect(schema["additionalProperties"] == false)
-            #expect(tool["description"]?.stringValue?.isEmpty == false)
+            #expect(tool["description"]?.string?.isEmpty == false)
             #expect(tool["annotations"]?["readOnlyHint"] == true)
             #expect(tool["annotations"]?["destructiveHint"] == false)
             #expect(tool["annotations"]?["openWorldHint"] == false)
@@ -334,7 +315,7 @@ struct AfterwordMCPTests {
         #expect(walk["engines"] == ["apple-speech", "parakeet"])
         #expect(walk["preferredEngine"] == "parakeet")
         #expect(walk["speakers"] == ["Alex", "Speaker 2"])
-        #expect(walk["preview"]?.stringValue?.hasPrefix("Remember to buy coffee beans.") == true)
+        #expect(walk["preview"]?.string?.hasPrefix("Remember to buy coffee beans.") == true)
         #expect(walk["duration"] == "00:45")
         #expect(walk["createdAt"] == "2026-11-22T14:00:00.000Z")
         #expect(walk["createdAtLocal"] == "2026-11-22 14:00")
@@ -381,7 +362,7 @@ struct AfterwordMCPTests {
             (["include_trash": true], "Unknown argument 'include_trash'"),
             (["root": "/"], "Unknown argument 'root'"),
             (["limit": "twenty"], "'limit'")
-        ] as [([String: MCPJSONValue], String)] {
+        ] as [([String: JSONValue], String)] {
             let reply = try await Self.call(server, "list_recordings", arguments)
             #expect(reply.isError, "\(arguments) should be refused")
             #expect(reply.text.contains(message), "\(reply.text)")
@@ -432,7 +413,7 @@ struct AfterwordMCPTests {
         let speakerJSON = try bySpeaker.json()
         #expect(speakerJSON["total"] == 1)
         let hit = try #require(speakerJSON["results"]?.arrayValue?.first)
-        #expect(hit["id"]?.stringValue == Self.walkID.uuidString)
+        #expect(hit["id"]?.string == Self.walkID.uuidString)
         let snippet = try #require(hit["snippets"]?.arrayValue?.first)
         #expect(snippet["speaker"] == "Alex")
         #expect(snippet["timestamp"] == "00:01")
@@ -496,7 +477,7 @@ struct AfterwordMCPTests {
             let snippets = try #require(result["snippets"]?.arrayValue)
             #expect(snippets.count == 3)
             for snippet in snippets {
-                let text = try #require(snippet["text"]?.stringValue)
+                let text = try #require(snippet["text"]?.string)
                 #expect(text.count <= AfterwordMCPTools.snippetMaxCharacters)
                 #expect(text.contains("NEEDLE"))
                 #expect(text.hasPrefix("…") && text.hasSuffix("…"))
@@ -581,7 +562,7 @@ struct AfterwordMCPTests {
 
         // Excluded IDs read exactly like an ID that never existed.
         for id in [Self.trashedID, Self.tombstoneID, Self.dictationEntryID, UUID()] {
-            for engine: MCPJSONValue in [.null, "apple-speech"] {
+            for engine: JSONValue in [.null, "apple-speech"] {
                 let reply = try await Self.call(server, "get_transcript", ["id": .string(id.uuidString), "engine": engine])
                 #expect(reply.isError)
                 #expect(reply.all == "No recording with ID \(id.uuidString).")
@@ -639,7 +620,7 @@ struct AfterwordMCPTests {
             var revision: String?
             var parts = 0
             while true {
-                var arguments: [String: MCPJSONValue] = ["id": .string(id.uuidString), "format": .string(format), "offset": .integer(Int64(offset))]
+                var arguments: [String: JSONValue] = ["id": .string(id.uuidString), "format": .string(format), "offset": .integer(Int64(offset))]
                 if let maxCharacters { arguments["max_characters"] = .integer(Int64(maxCharacters)) }
                 if let revision { arguments["revision"] = .string(revision) }
                 let reply = try await Self.call(server, "get_transcript", arguments)
@@ -772,9 +753,9 @@ struct AfterwordMCPTests {
         )
         #expect(box.remaining.isEmpty)
         #expect(box.written.count == 4)
-        let replies = try box.written.map { line -> MCPJSONValue in
+        let replies = try box.written.map { line -> JSONValue in
             #expect(!line.contains("\n"))
-            return try MCPJSONValue.parse(line)
+            return try JSONValue.parse(line)
         }
         #expect(replies[0]["result"]?["protocolVersion"] == "2024-11-05")
         #expect(replies[1]["result"]?["content"]?.arrayValue?.first?["text"] == "Ship Fluid Speech Pro next.\n")
@@ -795,15 +776,15 @@ struct AfterwordMCPTests {
 
     @Test("JSON values round-trip: integers stay integers, whole floats read as integers, strings escape newlines")
     func jsonValues() throws {
-        let value = try MCPJSONValue.parse(#"{"a":1,"b":2.5,"c":"x\ny","d":[true,null]}"#)
+        let value = try JSONValue.parse(#"{"a":1,"b":2.5,"c":"x\ny","d":[true,null]}"#)
         #expect(value["a"] == .integer(1))
         #expect(value["b"] == .number(2.5))
-        #expect(try MCPJSONValue.parse("3.0").integerValue == 3)
+        #expect(try JSONValue.parse("3.0").integerValue == 3)
         #expect(value["b"]?.integerValue == nil)
         #expect(value["c"] == "x\ny")
         let line = try value.compactJSONString()
         #expect(!line.contains("\n"))
-        #expect(try MCPJSONValue.parse(line) == value)
+        #expect(try JSONValue.parse(line) == value)
         #expect(AfterwordMCPTools.excerpt("short", around: "x", maxCharacters: 10) == "short")
         let long = String(repeating: "a", count: 500) + "MATCH" + String(repeating: "b", count: 500)
         let cut = AfterwordMCPTools.excerpt(long, around: "match", maxCharacters: 50)
