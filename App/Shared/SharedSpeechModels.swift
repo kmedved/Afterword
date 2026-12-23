@@ -35,28 +35,24 @@ enum SharedSpeechModels {
     /// pressure.
     static let cleanupTagger = CleanupTagger(modelRoot: modelsRoot)
 
-    /// The keyboard's crash-loop guard for loading the Fast Local model (`KeyboardTaggerCleanup`).
-    static func cleanupTaggerLoadGuard() -> KeyboardModelLoadGuard? {
-        KeyboardBridge.appGroupIdentifier()
-            .flatMap { UserDefaults(suiteName: $0) }
-            .map { KeyboardModelLoadGuard(model: "keyboardCleanupTagger", defaults: $0) }
+    // MARK: - Crash-loop guards
+
+    /// The keyboard's record of what it was doing with a model when it ended, in the App Group's defaults so the app
+    /// can forget it when it downloads the model again.
+    static func loadGuard(_ task: String) -> KeyboardModelLoadGuard? {
+        CohereNanoModelStore.sharedDefaults.map { KeyboardModelLoadGuard(model: task, defaults: $0) }
     }
 
-    /// The keyboard's crash-loop guard for loading Parakeet `variant` (`KeyboardParakeet`), kept
-    /// in the App Group's defaults so the app can forget it when it downloads the model again.
-    static func parakeetLoadGuard(variant: String) -> KeyboardModelLoadGuard? {
-        KeyboardBridge.appGroupIdentifier()
-            .flatMap { UserDefaults(suiteName: $0) }
-            .map { KeyboardModelLoadGuard(model: "keyboardParakeet.\(variant)", defaults: $0) }
-    }
+    /// Loading the Fast Local model (`KeyboardTaggerCleanup`).
+    static func cleanupTaggerLoadGuard() -> KeyboardModelLoadGuard? { loadGuard("keyboardCleanupTagger") }
 
-    /// The keyboard's crash-loop guard for transcribing with Parakeet `variant` (Hex #3708). Kept
-    /// apart from the load guard: a load that finishes clears its own record, so sharing one would
-    /// let each reload wipe out the transcription that ended the keyboard before it.
+    /// Loading Parakeet `variant` (`KeyboardParakeet`).
+    static func parakeetLoadGuard(variant: String) -> KeyboardModelLoadGuard? { loadGuard("keyboardParakeet.\(variant)") }
+
+    /// Transcribing with Parakeet `variant` (Hex #3708). Kept apart from the load guard: a load that finishes clears
+    /// its own record, so sharing one would let each reload wipe out the transcription that ended the keyboard before it.
     static func parakeetTranscriptionGuard(variant: String) -> KeyboardModelLoadGuard? {
-        KeyboardBridge.appGroupIdentifier()
-            .flatMap { UserDefaults(suiteName: $0) }
-            .map { KeyboardModelLoadGuard(model: "keyboardParakeet.\(variant).transcription", defaults: $0) }
+        loadGuard("keyboardParakeet.\(variant).transcription")
     }
 
     // MARK: - Narrow Shared-Speech App Group (T3 Tabs Compatibility)
@@ -72,20 +68,12 @@ enum SharedSpeechModels {
         sharedSpeechContainer.map { SharedSpeechExport.parakeetModelsDirectory(in: $0) }
     }
 
-    static var sharedSpeechVocabularyURL: URL? {
-        sharedSpeechContainer.map { SharedSpeechExport.vocabularyFileURL(in: $0) }
-    }
-
-    static var sharedSpeechFormattingURL: URL? {
-        sharedSpeechContainer.map { SharedSpeechExport.formattingFileURL(in: $0) }
-    }
-
     /// Mirrors the keyboard's vocabulary, style and formatting options into the narrow
     /// shared-speech App Group (`vocabulary.json`, `formatting.json`), so another app formats its
     /// transcripts the way the keyboard would.
     static func mirrorPreferences(_ preferences: KeyboardPreferences, log: AppLog? = nil) {
         mirrorVocabulary(preferences.vocabulary, log: log)
-        guard let url = sharedSpeechFormattingURL else { return }
+        guard let url = sharedSpeechContainer.map(SharedSpeechExport.formattingFileURL) else { return }
         do {
             let formatting = SharedSpeechFormatting(
                 style: preferences.style,
@@ -125,7 +113,7 @@ enum SharedSpeechModels {
 
     /// Mirrors personal `DictationVocabulary` into the narrow shared-speech App Group (`vocabulary.json`).
     static func mirrorVocabulary(_ vocabulary: DictationVocabulary, log: AppLog? = nil) {
-        guard let url = sharedSpeechVocabularyURL else { return }
+        guard let url = sharedSpeechContainer.map(SharedSpeechExport.vocabularyFileURL) else { return }
         do {
             _ = try SharedSpeechExport.writeVocabulary(vocabulary, to: url)
         } catch {

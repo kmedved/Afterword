@@ -28,17 +28,9 @@ enum CohereNanoModelStore {
     static var directory: URL? { SharedSpeechModels.cohereNanoDirectory }
 
     /// Creates `root`, out of backups (the model downloads again).
-    static func prepareRoot(_ root: URL) throws {
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        excludeFromBackup(root)
-    }
+    static func prepareRoot(_ root: URL) throws { try root.createBackupExcludedDirectory() }
 
-    static func excludeFromBackup(_ url: URL) {
-        var folder = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? folder.setResourceValues(values)
-    }
+    static func excludeFromBackup(_ url: URL) { url.excludeFromBackup() }
 
     /// The installed model in the App Group, if any.
     static func installed() -> Installed? {
@@ -60,15 +52,12 @@ enum CohereNanoModelStore {
     }
 
     /// The keyboard's crash-loop guard for loading this model (`KeyboardCohereNano`).
-    static func keyboardLoadGuard() -> KeyboardModelLoadGuard? {
-        sharedDefaults.map { KeyboardModelLoadGuard(model: "keyboardCohereNano", defaults: $0) }
-    }
+    static func keyboardLoadGuard() -> KeyboardModelLoadGuard? { SharedSpeechModels.loadGuard("keyboardCohereNano") }
 
-    /// The keyboard's crash-loop guard for transcribing with this model (Hex #3708), like
-    /// Parakeet's. Kept apart from the load guard: a load that finishes clears its own record, so
-    /// sharing one would let each reload wipe out the transcription that ended the keyboard before it.
+    /// The keyboard's crash-loop guard for transcribing with this model, apart from the load guard like Parakeet's
+    /// (`SharedSpeechModels.parakeetTranscriptionGuard`).
     static func keyboardTranscriptionGuard() -> KeyboardModelLoadGuard? {
-        sharedDefaults.map { KeyboardModelLoadGuard(model: "keyboardCohereNano.transcription", defaults: $0) }
+        SharedSpeechModels.loadGuard("keyboardCohereNano.transcription")
     }
 }
 #endif

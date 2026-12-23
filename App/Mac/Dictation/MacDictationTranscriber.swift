@@ -152,15 +152,11 @@ actor MacDictationTranscriber {
         guard engine == .automatic else { return (engine, parakeetVariant) }
         let installedCohere = await cohereStore.installedVariants()
         let installedParakeet = await parakeetStore.installedVariants()
-        let appleSupported: Bool = {
-            if #available(macOS 26.0, *) { return SpeechTranscriber.isAvailable }
-            return false
-        }()
         return engine.resolved(
             installedCohereVariants: installedCohere,
             installedParakeetVariants: installedParakeet,
             preferredParakeetVariant: parakeetVariant,
-            supportsAppleSpeech: appleSupported,
+            supportsAppleSpeech: SpeechTranscriber.isAvailable,
             chip: MacChipClass.current
         )
     }
