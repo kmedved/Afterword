@@ -128,9 +128,9 @@ final class WatchTransferService: NSObject, WCSessionDelegate {
     }
 
     /// The app is about to be suspended, which stops the waits between resends: hands every waiting clip to
-    /// WatchConnectivity, which goes on sending without the app.
+    /// WatchConnectivity once, which goes on sending without the app. One that fails again waits longer still.
     func handOverWaitingClips() async {
-        failedSends.removeAll()
+        for id in failedSends.keys { failedSends[id]?.retryAt = .distantPast }
         await resume()
     }
 
