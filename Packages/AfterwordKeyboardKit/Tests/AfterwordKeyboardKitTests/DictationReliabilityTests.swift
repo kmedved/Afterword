@@ -191,23 +191,52 @@ private final class Gate {
     }
 }
 
+private extension KeyboardPendingRecording {
+    /// Itself as a retry sees it: one more attempt begun.
+    var retried: KeyboardPendingRecording {
+        var record = self
+        record.attempts += 1
+        return record
+    }
+}
+
 /// Stands in for the keyboard's controller, which only hears about a settled retry.
 @MainActor
 private final class FakeController {
     var settled: [KeyboardPendingRecordingStore.Settlement] = []
 }
 
+/// Serialized: the store tries one recording at a time in a process.
 @MainActor
-@Suite("Pending Recording Durability")
+@Suite("Pending Recording Durability", .serialized)
 struct PendingRecordingDurabilityTests {
-    private func makeRecording(in directory: URL, bridge: KeyboardBridge) throws -> (KeyboardPendingRecording, URL) {
+    private func makeRecording(
+        in directory: URL,
+        bridge: KeyboardBridge,
+        recordedAt: TimeInterval = Date().timeIntervalSince1970,
+        attempts: Int = 1
+    ) throws -> (KeyboardPendingRecording, URL) {
         let audio = directory.appendingPathComponent("audio", isDirectory: true)
         try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
         let url = KeyboardCaptureFiles.makeURL(in: audio)
         try Data(repeating: 1, count: 4096).write(to: url)
-        let record = KeyboardPendingRecording(fileName: url.lastPathComponent, document: UUID(), style: .clean, seconds: 4, reported: true)
-        bridge.setPendingRecording(record)
+        let record = KeyboardPendingRecording(
+            fileName: url.lastPathComponent, document: UUID(), style: .clean, seconds: 4,
+            recordedAt: recordedAt, attempts: attempts, reported: true
+        )
+        bridge.savePendingRecording(record)
         return (record, url)
+    }
+
+    /// Retries the next recording to its end, with `text` heard (nil: no engine could take it).
+    private func retryNext(bridge: KeyboardBridge, audio: URL, again: Bool = false, text: String?) async throws -> (KeyboardPendingRecording, KeyboardPendingRecordingStore.Settlement) {
+        var tried: KeyboardPendingRecording?
+        let started = KeyboardPendingRecordingStore.retry(bridge: bridge, directory: audio, again: again, transcribe: { _, record in
+            tried = record
+            return .init(text: text, style: record.style, keep: text == nil)
+        })
+        let settlement = await (try #require(started)).value
+        return (try #require(tried), settlement)
     }
 
     @Test("A controller released before recognition finishes: the text is held on disk before the WAV goes")
@@ -250,7 +279,7 @@ struct PendingRecordingDurabilityTests {
         // Reported earlier: never typed by itself, only offered.
         #expect(bridge.heldDictation?.document == nil)
         #expect(!FileManager.default.fileExists(atPath: wav.path))
-        #expect(bridge.pendingRecording == nil)
+        #expect(bridge.pendingRecordings.isEmpty)
         #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio) == nil)
     }
 
@@ -281,8 +310,8 @@ struct PendingRecordingDurabilityTests {
         #expect(discarded.isEmpty)
         #expect(FileManager.default.fileExists(atPath: wav.path))
         #expect(bridge.heldDictation == nil)
-        #expect(bridge.pendingRecording?.id == record.id)
-        #expect(bridge.pendingRecording?.attempts == record.attempts + 1)
+        #expect(bridge.pendingRecordings.map(\.id) == [record.id])
+        #expect(bridge.pendingRecordings.first?.attempts == record.attempts + 1)
         // Offered for another try in the strip.
         #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio)?.isRetrying == false)
         KeyboardCaptureFiles.discard(wav)
@@ -299,7 +328,7 @@ struct PendingRecordingDurabilityTests {
         #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio) == nil)
         #expect(KeyboardPendingRecordingStore.settle(typedRecord, delivery: .typed, bridge: bridge, directory: audio) == .typed)
         #expect(!FileManager.default.fileExists(atPath: typedWAV.path))
-        #expect(bridge.pendingRecording == nil)
+        #expect(bridge.pendingRecordings.isEmpty)
 
         let (keptRecord, keptWAV) = try makeRecording(in: directory, bridge: bridge)
         KeyboardPendingRecordingStore.begin(keptRecord, bridge: bridge, directory: audio)
@@ -310,28 +339,250 @@ struct PendingRecordingDurabilityTests {
         // The strip's ✕ deletes it unheard.
         KeyboardPendingRecordingStore.discardSaved(id: keptRecord.id, bridge: bridge, directory: audio)
         #expect(!FileManager.default.fileExists(atPath: keptWAV.path))
-        #expect(bridge.pendingRecording == nil)
+        #expect(bridge.pendingRecordings.isEmpty)
     }
 
-    @Test("A newer recording's record is saved before the older one's WAV goes")
-    func beginSavesNewerFirst() throws {
+    @Test("A new dictation is saved beside an earlier one still waiting, and its end leaves that one alone")
+    func beginKeepsEarlier() throws {
         let (bridge, directory) = try makeBridge()
         defer { try? FileManager.default.removeItem(at: directory) }
         let (older, olderWAV) = try makeRecording(in: directory, bridge: bridge)
         let audio = olderWAV.deletingLastPathComponent()
-        let newer = KeyboardPendingRecording(fileName: KeyboardCaptureFiles.makeURL(in: audio).lastPathComponent, document: nil, style: .clean, seconds: 2)
-        var savedWhenOlderWent: String?
-        let log = KeyboardPendingRecordingStore.log
-        KeyboardPendingRecordingStore.log = { action, record in
-            if action == "replaced", record.id == older.id { savedWhenOlderWent = bridge.pendingRecording?.id }
-        }
-        defer { KeyboardPendingRecordingStore.log = log }
+        let newerWAV = KeyboardCaptureFiles.makeURL(in: audio)
+        try Data(repeating: 2, count: 512).write(to: newerWAV)
+        let newer = KeyboardPendingRecording(fileName: newerWAV.lastPathComponent, document: nil, style: .clean, seconds: 2)
 
         KeyboardPendingRecordingStore.begin(newer, bridge: bridge, directory: audio)
-        #expect(savedWhenOlderWent == newer.id)
+        #expect(FileManager.default.fileExists(atPath: olderWAV.path))
+        #expect(bridge.pendingRecordings.map(\.id) == [older.id, newer.id])
+        // The earlier one waits while the new one is transcribed.
+        #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio)?.id == older.id)
+        #expect(!KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio))
+
+        #expect(KeyboardPendingRecordingStore.settle(newer, delivery: .typed, bridge: bridge, directory: audio) == .typed)
+        #expect(!FileManager.default.fileExists(atPath: newerWAV.path))
+        #expect(FileManager.default.fileExists(atPath: olderWAV.path))
+        #expect(bridge.pendingRecordings == [older])
+        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio))
+
+        // The strip's ✕ removes the one it shows, never another.
+        let (other, otherWAV) = try makeRecording(in: directory, bridge: bridge)
+        KeyboardPendingRecordingStore.discardSaved(id: older.id, bridge: bridge, directory: audio)
         #expect(!FileManager.default.fileExists(atPath: olderWAV.path))
-        #expect(bridge.pendingRecording?.id == newer.id)
-        KeyboardPendingRecordingStore.end(newer, bridge: bridge, keep: false, directory: audio)
+        #expect(FileManager.default.fileExists(atPath: otherWAV.path))
+        #expect(bridge.pendingRecordings == [other])
+    }
+
+    @Test("Saved recordings are transcribed oldest first; the next waits until the held text is taken, so none is lost")
+    func retriesInOrder() async throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date().timeIntervalSince1970
+        let (second, secondWAV) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 60)
+        let (first, _) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 120)
+        let audio = secondWAV.deletingLastPathComponent()
+        let delivery = KeyboardDictationDelivery()
+        let context = KeyboardDictationDelivery.Context(isShown: true, currentDocument: UUID())
+        var pasted: [String] = []
+
+        #expect(try await retryNext(bridge: bridge, audio: audio, text: "First.") == (first.retried, .held))
+        // Its text waits to be pasted: the second isn't transcribed over it, and keeps its audio.
+        #expect(!KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio))
+        #expect(KeyboardPendingRecordingStore.retry(bridge: bridge, directory: audio, transcribe: { _, _ in nil }) == nil)
+        #expect(FileManager.default.fileExists(atPath: secondWAV.path))
+        #expect(bridge.heldDictation?.text == "First.")
+
+        delivery.poll(bridge: bridge, context: context) { _, _ in }
+        #expect(delivery.paste(bridge: bridge) { text, _ in pasted.append(text) })
+        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio))
+        #expect(try await retryNext(bridge: bridge, audio: audio, text: "Second.") == (second.retried, .held))
+        delivery.poll(bridge: bridge, context: context) { _, _ in }
+        #expect(delivery.paste(bridge: bridge) { text, _ in pasted.append(text) })
+        #expect(pasted == ["First.", "Second."])
+        #expect(bridge.pendingRecordings.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: secondWAV.path))
+    }
+
+    @Test("A recording this keyboard couldn't transcribe waits for Retry or the next keyboard; the others go on")
+    func failedRetryIsSetAside() async throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date().timeIntervalSince1970
+        let (first, firstWAV) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 120)
+        let (second, _) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 60)
+        let audio = firstWAV.deletingLastPathComponent()
+
+        #expect(try await retryNext(bridge: bridge, audio: audio, text: nil) == (first.retried, .kept))
+        #expect(try await retryNext(bridge: bridge, audio: audio, text: "Second.") == (second.retried, .held))
+        bridge.setHeldDictation(nil)
+        // Not tried again by itself, which would soon use up its attempts and delete it.
+        #expect(!KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio))
+        #expect(FileManager.default.fileExists(atPath: firstWAV.path))
+        #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio)?.id == first.id)
+        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio, again: true))
+        KeyboardPendingRecordingStore.keyboardAppeared()
+        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio))
+        #expect(try await retryNext(bridge: bridge, audio: audio, again: true, text: "First.").1 == .held)
+        #expect(bridge.pendingRecordings.isEmpty)
+    }
+
+    @Test("A dictation finished while another's text waits to be pasted keeps its audio instead of replacing that text")
+    func holdKeepsWaitingText() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let waiting = KeyboardHeldDictation(text: "Still waiting.", document: nil, style: .clean)
+        #expect(KeyboardPendingRecordingStore.persistHeld(waiting, bridge: bridge))
+        // Even on its last attempt: its words were heard, so it isn't deleted for its attempts.
+        let (record, wav) = try makeRecording(in: directory, bridge: bridge, attempts: KeyboardPendingRecording.maxAttempts)
+        let audio = wav.deletingLastPathComponent()
+        KeyboardPendingRecordingStore.begin(record, bridge: bridge, directory: audio)
+        let held = KeyboardHeldDictation(text: "Finished meanwhile.", document: nil, style: .clean)
+        #expect(KeyboardPendingRecordingStore.settle(record, delivery: .hold(held), bridge: bridge, directory: audio) == .holdFailed)
+        #expect(bridge.heldDictation?.text == "Still waiting.")
+        KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge, directory: audio)
+        #expect(FileManager.default.fileExists(atPath: wav.path))
+
+        bridge.clearHeldDictation(id: waiting.id)
+        KeyboardPendingRecordingStore.keyboardAppeared()
+        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio))
+        KeyboardPendingRecordingStore.discardSaved(id: record.id, bridge: bridge, directory: audio)
+    }
+
+    @Test("A keyboard's sweep keeps every saved recording and drops only expired, over-tried or missing ones")
+    func sweepKeepsEverySaved() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date().timeIntervalSince1970
+        let (_, expiredWAV) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - KeyboardPendingRecording.keptFor - 60)
+        let (_, overTriedWAV) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 300, attempts: KeyboardPendingRecording.maxAttempts)
+        let (_, missingWAV) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 200)
+        try FileManager.default.removeItem(at: missingWAV)
+        let (first, firstWAV) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 100)
+        let (second, secondWAV) = try makeRecording(in: directory, bridge: bridge, recordedAt: now - 50)
+        let audio = firstWAV.deletingLastPathComponent()
+
+        KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge, directory: audio)
+        KeyboardCaptureFiles.sweepStale(in: audio)
+        #expect(bridge.pendingRecordings == [first, second])
+        #expect(FileManager.default.fileExists(atPath: firstWAV.path) && FileManager.default.fileExists(atPath: secondWAV.path))
+        #expect(!FileManager.default.fileExists(atPath: expiredWAV.path) && !FileManager.default.fileExists(atPath: overTriedWAV.path))
+        KeyboardCaptureFiles.discard(firstWAV)
+        KeyboardCaptureFiles.discard(secondWAV)
+    }
+
+    /// A dictation as the warm session records it: the input's own rate and channels, 16-bit.
+    private func makeWarmRecording(in temporary: URL, recordedAt: TimeInterval = Date().timeIntervalSince1970) throws -> (KeyboardPendingRecording, URL) {
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        let url = temporary.appendingPathComponent("afterword-dictation-\(UUID().uuidString).wav")
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false,
+        ]
+        let file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000))
+        buffer.frameLength = 48_000
+        for channel in 0..<2 {
+            for frame in 0..<48_000 { buffer.floatChannelData?[channel][frame] = Float(sin(Double(frame) / 20) * 0.4) }
+        }
+        try file.write(from: buffer)
+        file.close()
+        let record = KeyboardPendingRecording(
+            id: "job-1", fileName: url.lastPathComponent, place: .appGroup, document: UUID(), style: .verbatim,
+            blocksCleanup: true, seconds: 1, recordedAt: recordedAt, attempts: 0, reported: true
+        )
+        return (record, url)
+    }
+
+    @Test("A dictation the warm session couldn't transcribe is the keyboard's to retry, whole and with its field's rules")
+    func warmHandOver() async throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (record, warmWAV) = try makeWarmRecording(in: directory.appendingPathComponent("app-tmp", isDirectory: true))
+        let keyboardTemporary = directory.appendingPathComponent("audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: keyboardTemporary, withIntermediateDirectories: true)
+        let audio = try Data(contentsOf: warmWAV)
+
+        #expect(KeyboardPendingRecordingStore.handOver(warmWAV, as: record, bridge: bridge))
+        let shared = bridge.pendingAudioDirectory.appendingPathComponent(record.fileName)
+        #expect(!FileManager.default.fileExists(atPath: warmWAV.path))
+        #expect(try bridge.pendingAudioDirectory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+
+        // A keyboard that loads now keeps it; one already up finds it without appearing again.
+        KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge, directory: keyboardTemporary)
+        KeyboardCaptureFiles.sweepStale(in: keyboardTemporary)
+        #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: keyboardTemporary)?.id == "job-1")
+        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: keyboardTemporary))
+
+        let started = KeyboardPendingRecordingStore.retry(bridge: bridge, directory: keyboardTemporary, transcribe: { url, retried in
+            // The repair leaves a finished 48 kHz stereo WAV alone, and it reads back whole.
+            #expect((try? Data(contentsOf: url)) == audio)
+            #expect((try? AVAudioFile(forReading: url).length) == 48_000)
+            #expect(retried.blocksCleanup && retried.style == .verbatim)
+            return .init(text: "Said to Afterword.", style: retried.style, keep: false)
+        })
+        #expect(await (try #require(started)).value == .held)
+        // Said to have failed, so it's offered and never typed by itself.
+        #expect(bridge.heldDictation?.text == "Said to Afterword.")
+        #expect(bridge.heldDictation?.document == nil && bridge.heldDictation?.style == .verbatim)
+        #expect(!FileManager.default.fileExists(atPath: shared.path))
+        #expect(bridge.pendingRecordings.isEmpty)
+    }
+
+    @Test("A handed-over recording goes with the strip's ✕, or once it's expired")
+    func warmHandOverIsReclaimed() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let temporary = directory.appendingPathComponent("app-tmp", isDirectory: true)
+        let expired = Date().timeIntervalSince1970 - KeyboardPendingRecording.keptFor - 60
+        let sweeps: [(String, TimeInterval, () -> Void)] = [
+            ("dismissed", Date().timeIntervalSince1970, { KeyboardPendingRecordingStore.discardSaved(id: "job-1", bridge: bridge) }),
+            ("keyboard loads", expired, { KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge) }),
+            ("Afterword launches", expired, { KeyboardPendingRecordingStore.finishHandOvers(from: temporary, bridge: bridge) }),
+        ]
+        for (name, recordedAt, sweep) in sweeps {
+            let (record, wav) = try makeWarmRecording(in: temporary, recordedAt: recordedAt)
+            #expect(KeyboardPendingRecordingStore.handOver(wav, as: record, bridge: bridge))
+            let shared = bridge.pendingAudioDirectory.appendingPathComponent(record.fileName)
+            #expect(FileManager.default.fileExists(atPath: shared.path))
+            sweep()
+            #expect(!FileManager.default.fileExists(atPath: shared.path), "\(name)")
+            #expect(bridge.pendingRecordings.isEmpty, "\(name)")
+        }
+    }
+
+    @Test("Afterword ended before its WAV moved: the record waits, and the next launch finishes the hand-over")
+    func interruptedHandOver() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let temporary = directory.appendingPathComponent("app-tmp", isDirectory: true)
+        let (record, wav) = try makeWarmRecording(in: temporary)
+        bridge.savePendingRecording(record)
+
+        // A keyboard meanwhile neither offers it nor takes it for gone.
+        KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge, directory: directory)
+        #expect(bridge.pendingRecordings == [record])
+        #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: directory) == nil)
+        #expect(!KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: directory))
+
+        KeyboardPendingRecordingStore.finishHandOvers(from: temporary, bridge: bridge)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
+        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: directory))
+        KeyboardPendingRecordingStore.discardSaved(id: record.id, bridge: bridge, directory: directory)
+    }
+
+    @Test("A hand-over that can't be saved says so, and leaves the audio and no record")
+    func failedHandOver() throws {
+        let (bridge, directory) = try makeBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (record, wav) = try makeWarmRecording(in: directory.appendingPathComponent("app-tmp", isDirectory: true))
+        // The App Group refuses the audio (a file sits in the folder's place).
+        try FileManager.default.createDirectory(at: bridge.directory, withIntermediateDirectories: true)
+        try Data([1]).write(to: bridge.pendingAudioDirectory)
+        #expect(!KeyboardPendingRecordingStore.handOver(wav, as: record, bridge: bridge))
+        #expect(FileManager.default.fileExists(atPath: wav.path))
+        #expect(bridge.pendingRecordings.isEmpty)
+        #expect(!KeyboardPendingRecordingStore.handOver(wav, as: record, bridge: nil))
     }
 
     @Test("A recording checkpointed as the keyboard hid survives the next keyboard's sweep")
@@ -345,7 +596,7 @@ struct PendingRecordingDurabilityTests {
         try Data(repeating: 2, count: 512).write(to: wav)
         try Data(repeating: 3, count: 512).write(to: orphan)
         // What the checkpoint saved before iOS ended the keyboard (a new process: nothing in flight).
-        bridge.setPendingRecording(KeyboardPendingRecording(fileName: wav.lastPathComponent, document: UUID(), style: .clean, seconds: 6))
+        bridge.savePendingRecording(KeyboardPendingRecording(fileName: wav.lastPathComponent, document: UUID(), style: .clean, seconds: 6))
 
         KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge, directory: audio)
         KeyboardCaptureFiles.sweepStale(in: audio)

@@ -360,7 +360,10 @@ final class KeyboardLocalDictation {
     /// the writer never closed (`KeyboardWAVRepair`), and transcribes it.
     private func checkpoint() {
         guard let pcm, checkpointRecord == nil else { return }
-        let record = KeyboardPendingRecording(fileName: pcm.url.lastPathComponent, document: jobDocument, style: style, seconds: pcm.duration)
+        let record = KeyboardPendingRecording(
+            fileName: pcm.url.lastPathComponent, document: jobDocument, style: style,
+            blocksCleanup: isSearchOrURLField, seconds: pcm.duration
+        )
         checkpointRecord = record
         KeyboardPendingRecordingStore.begin(record, bridge: heldDictationBridge() ?? retainedBridge)
         KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("dictation:", [
@@ -767,6 +770,7 @@ final class KeyboardLocalDictation {
             fileName: url.lastPathComponent,
             document: document,
             style: style,
+            blocksCleanup: isSearchOrURLField,
             seconds: pcm.duration,
             recordedAt: checkpoint?.recordedAt ?? Date().timeIntervalSince1970
         )
@@ -2082,23 +2086,25 @@ enum KeyboardPendingRecordings {
         var record: KeyboardPendingRecording?
     }
 
-    /// Transcribes the recording an earlier keyboard left, when there is one and it isn't under
-    /// way already. Its text is held durably before its WAV goes, whether or not the controller
-    /// that asked is still there; `settled` (held weakly by the caller) hears how it ended.
-    /// Returns whether a retry started.
+    /// Transcribes the next recording kept to try again, if any (`again`: one this keyboard
+    /// already couldn't transcribe too). Its text is held durably before its WAV goes, whether or
+    /// not the controller that asked is still there; `settled` (held weakly by the caller) hears
+    /// how it ended. Returns whether a retry started.
     @available(iOS 26.0, *)
     @discardableResult
     static func retry(
         bridge: KeyboardBridge?,
         preferences: KeyboardPreferences,
         typingState: String,
+        again: Bool,
         settled: @escaping @MainActor (KeyboardFallbackNotice?) -> Void
     ) -> Bool {
-        let context = KeyboardTranscriptionContext(peak: nil, typingState: typingState)
         let box = Box()
         let task = KeyboardPendingRecordingStore.retry(
             bridge: bridge,
+            again: again,
             transcribe: { url, record in
+                let context = KeyboardTranscriptionContext(peak: nil, typingState: typingState, isSearchOrURLField: record.blocksCleanup)
                 guard let finished = await KeyboardLocalDictation.transcribe(
                     url, record: record, preferences: preferences, context: context, retry: true
                 ) else { return nil }

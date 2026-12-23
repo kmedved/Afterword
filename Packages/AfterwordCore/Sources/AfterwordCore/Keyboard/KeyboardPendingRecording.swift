@@ -1,23 +1,36 @@
 import Foundation
 
-/// An in-keyboard recording the keyboard hasn't turned into text yet (adapted from
-/// anomalyco/hex's `KeyboardInterruptedRecording`, MIT). The keyboard saves one as each dictation
-/// starts transcribing and forgets it once the text is delivered. It stays when no engine could
+/// A keyboard recording that hasn't been turned into text yet (adapted from anomalyco/hex's
+/// `KeyboardInterruptedRecording`, MIT). The keyboard saves one as each dictation starts
+/// transcribing and forgets it once the text is delivered. It stays when no engine could
 /// transcribe the recording (the chosen model still loading with Apple Speech unavailable, too
 /// little memory, a failure) or when iOS ended the keyboard mid-transcription, and the next
-/// keyboard transcribes it then. Its WAV stays in the keyboard's own temporary folder, never the
-/// App Group or iCloud, and goes once the text is delivered, after `maxAttempts`, or after
-/// `keptFor`.
+/// keyboard transcribes it then. Afterword's warm session saves one too, and hands it to the
+/// keyboard when it can't transcribe a dictation (`Place.appGroup`). Its WAV never reaches
+/// iCloud, and goes once the text is delivered, after `maxAttempts`, or after `keptFor`.
 public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
+    /// Where its WAV is.
+    public enum Place: String, Codable, Sendable {
+        /// The keyboard's own temporary folder, which only the keyboard can read.
+        case keyboard
+        /// The App Group (`KeyboardBridge.pendingAudioDirectory`): the warm session recorded it.
+        /// Its WAV moves there only once the warm session couldn't transcribe it, so until then
+        /// it's missing.
+        case appGroup
+    }
+
     public let id: String
-    /// The WAV's name in the keyboard's temporary folder.
+    /// The WAV's name in the folder `place` says.
     public let fileName: String
+    public let place: Place
     /// The field it was started in (`UITextDocumentProxy.documentIdentifier`).
     public let document: UUID?
     public let style: DictationStyle
+    /// That field keeps dictation as heard (`KeyboardCommand.blocksCleanup`).
+    public let blocksCleanup: Bool
     public let seconds: TimeInterval
     public let recordedAt: TimeInterval
-    /// Transcriptions begun for it. Each is counted as it starts, so one that ended the
+    /// Transcriptions keyboards began for it. Each is counted as it starts, so one that ended the
     /// keyboard counts too.
     public var attempts: Int
     /// A transcription of it finished without text (the keyboard said it couldn't transcribe it).
@@ -34,8 +47,10 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
     public init(
         id: String = UUID().uuidString,
         fileName: String,
+        place: Place = .keyboard,
         document: UUID?,
         style: DictationStyle,
+        blocksCleanup: Bool = false,
         seconds: TimeInterval,
         recordedAt: TimeInterval = Date().timeIntervalSince1970,
         attempts: Int = 1,
@@ -43,12 +58,34 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
     ) {
         self.id = id
         self.fileName = fileName
+        self.place = place
         self.document = document
         self.style = style
+        self.blocksCleanup = blocksCleanup
         self.seconds = seconds
         self.recordedAt = recordedAt
         self.attempts = attempts
         self.reported = reported
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, fileName, place, document, style, blocksCleanup, seconds, recordedAt, attempts, reported
+    }
+
+    /// Tolerant: one saved before `place` existed is in the keyboard's folder, and one that
+    /// doesn't say what its field allows is left as heard.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        fileName = try container.decode(String.self, forKey: .fileName)
+        place = try container.decodeIfPresent(Place.self, forKey: .place) ?? .keyboard
+        document = try container.decodeIfPresent(UUID.self, forKey: .document)
+        style = try container.decode(DictationStyle.self, forKey: .style)
+        blocksCleanup = try container.decodeIfPresent(Bool.self, forKey: .blocksCleanup) ?? true
+        seconds = try container.decode(TimeInterval.self, forKey: .seconds)
+        recordedAt = try container.decode(TimeInterval.self, forKey: .recordedAt)
+        attempts = try container.decode(Int.self, forKey: .attempts)
+        reported = try container.decode(Bool.self, forKey: .reported)
     }
 
     public enum Disposition: Equatable, Sendable {
@@ -60,8 +97,13 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
 
     /// What a keyboard does with a recording it finds.
     public func disposition(at now: TimeInterval = Date().timeIntervalSince1970) -> Disposition {
-        guard attempts < Self.maxAttempts, now - recordedAt <= Self.keptFor else { return .discard }
+        guard attempts < Self.maxAttempts, !isExpired(at: now) else { return .discard }
         return .retry
+    }
+
+    /// Kept longer than `keptFor`.
+    public func isExpired(at now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        now - recordedAt > Self.keptFor
     }
 
     /// The field a retried dictation's text may type itself into: its own, and only when it's

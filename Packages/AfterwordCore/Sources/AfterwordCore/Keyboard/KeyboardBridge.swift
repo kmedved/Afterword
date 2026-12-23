@@ -5,10 +5,11 @@ import Foundation
 /// Each value lives in its own small JSON file under `directory`, written atomically
 /// (write-to-temp + rename), so a reader in the other process never sees a torn file. Calls are
 /// serialized by a lock within a process, and read-modify-writes (preferences, the command queue,
-/// handoffs, the pending recording) by a cross-process `flock` too. Tests point `directory` at a
+/// handoffs, the pending recordings) by a cross-process `flock` too. Tests point `directory` at a
 /// temporary folder.
 ///
-/// Dictation audio never goes through here: only commands, state, preferences, and finished text.
+/// Commands, state, preferences, and finished text go through here. Dictation audio doesn't, but
+/// for a recording the warm session couldn't transcribe (`pendingAudioDirectory`).
 public final class KeyboardBridge: @unchecked Sendable {
     /// Info.plist key holding the App Group identifier (`$(AFTERWORD_APP_GROUP)`).
     public static let appGroupInfoKey = "AfterwordAppGroup"
@@ -31,8 +32,10 @@ public final class KeyboardBridge: @unchecked Sendable {
     /// One file per pending handoff (`<id>.json`), so claiming one never touches another.
     static let handoffsFolder = "handoffs"
     /// The cross-process lock file: `flock` on it serializes the app's and the keyboard's
-    /// read-modify-write of preferences, the command queue, handoffs, and the pending recording.
+    /// read-modify-write of preferences, the command queue, handoffs, and the pending recordings.
     static let lockFileName = ".bridge.lock"
+    /// The WAVs of pending recordings the warm session handed over (`pendingAudioDirectory`).
+    static let pendingAudioFolder = "pending-audio"
 
     /// Exclusive per-result claim files (`<resultID>.claim`).
     static let claimsFolder = "claims"
@@ -346,6 +349,20 @@ public final class KeyboardBridge: @unchecked Sendable {
         }
     }
 
+    /// Holds `held` unless another dictation's text is still waiting there to be typed, pasted,
+    /// or dismissed: there's room for one, and an earlier one's audio is already gone. Checked and
+    /// written under the cross-process file lock, then read back. Returns whether it's on disk.
+    public func holdDictation(_ held: KeyboardHeldDictation, at now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        withExclusiveAccess(onLockFailure: { false }) {
+            if let waiting: KeyboardHeldDictation = unlockedRead(.heldDictation), waiting.id != held.id, !waiting.isExpired(at: now) {
+                return false
+            }
+            unlockedWrite(held, to: .heldDictation)
+            let stored: KeyboardHeldDictation? = unlockedRead(.heldDictation)
+            return stored?.id == held.id && stored?.text == held.text
+        }
+    }
+
     /// Forgets the held dictation if it is still `id` (a newer one is left alone), checked and
     /// removed under the cross-process file lock, like `clearPendingRecording(id:)`. Returns
     /// whether it went (false when it couldn't be removed: it's still held).
@@ -362,36 +379,60 @@ public final class KeyboardBridge: @unchecked Sendable {
         }
     }
 
-    // MARK: Pending recording (keyboard -> next keyboard)
+    // MARK: Pending recordings (keyboard or warm session -> keyboard)
 
-    /// The recording a keyboard is transcribing or couldn't transcribe (`KeyboardPendingRecording`):
-    /// its record only. Its audio stays in the keyboard's own temporary folder.
-    public var pendingRecording: KeyboardPendingRecording? {
-        read(.pendingRecording)
+    /// The recordings being transcribed or not transcribed yet (`KeyboardPendingRecording`),
+    /// oldest first: their records only.
+    public var pendingRecordings: [KeyboardPendingRecording] {
+        lock.lock()
+        defer { lock.unlock() }
+        return unlockedPendingRecordings()
     }
 
-    /// Saves `recording` (a newer one takes an older one's place), or forgets it. Runs under the
-    /// cross-process file lock, like `clearPendingRecording(id:)`, so a keyboard clearing its
-    /// finished recording can never delete one another keyboard instance saved at the same moment.
-    public func setPendingRecording(_ recording: KeyboardPendingRecording?) {
-        withExclusiveAccess(onLockFailure: { () }) {
-            if let recording {
-                unlockedWrite(recording, to: .pendingRecording, privateFile: true)
-            } else {
-                try? FileManager.default.removeItem(at: url(for: .pendingRecording))
-            }
+    /// Where the warm session leaves the audio of a recording it couldn't transcribe
+    /// (`KeyboardPendingRecording.Place.appGroup`). A keyboard's own recordings stay in its
+    /// temporary folder.
+    public var pendingAudioDirectory: URL {
+        directory.appendingPathComponent(Self.pendingAudioFolder, isDirectory: true)
+    }
+
+    /// Saves `recording` beside the others, in place of its own earlier record. Runs under the
+    /// cross-process file lock, like `clearPendingRecording(id:)`, so keyboards and the app
+    /// changing the list at the same moment never lose one another's. Returns whether the list on
+    /// disk names it.
+    @discardableResult
+    public func savePendingRecording(_ recording: KeyboardPendingRecording) -> Bool {
+        withExclusiveAccess(onLockFailure: { false }) {
+            var recordings = unlockedPendingRecordings().filter { $0.id != recording.id }
+            let index = recordings.firstIndex { $0.recordedAt > recording.recordedAt } ?? recordings.endIndex
+            recordings.insert(recording, at: index)
+            unlockedWrite(recordings, to: .pendingRecording, privateFile: true)
+            return unlockedPendingRecordings().contains { $0.id == recording.id }
         }
     }
 
-    /// Forgets the pending recording if it is still `id` (a newer one is left alone), checked and
-    /// removed under the cross-process file lock. Returns whether it went.
+    /// Forgets the pending recording `id` (the others stay), checked and removed under the
+    /// cross-process file lock. Returns whether it was there.
     @discardableResult
     public func clearPendingRecording(id: String) -> Bool {
         withExclusiveAccess(onLockFailure: { false }) {
-            guard let current: KeyboardPendingRecording = unlockedRead(.pendingRecording), current.id == id else { return false }
-            try? FileManager.default.removeItem(at: url(for: .pendingRecording))
+            let recordings = unlockedPendingRecordings()
+            let others = recordings.filter { $0.id != id }
+            guard others.count < recordings.count else { return false }
+            if others.isEmpty {
+                try? FileManager.default.removeItem(at: url(for: .pendingRecording))
+            } else {
+                unlockedWrite(others, to: .pendingRecording, privateFile: true)
+            }
             return true
         }
+    }
+
+    /// Reads the list, accepting the single record older builds wrote.
+    private func unlockedPendingRecordings() -> [KeyboardPendingRecording] {
+        if let recordings: [KeyboardPendingRecording] = unlockedRead(.pendingRecording) { return recordings }
+        if let single: KeyboardPendingRecording = unlockedRead(.pendingRecording) { return [single] }
+        return []
     }
 
     // MARK: Last dictation status (keyboard -> app diagnostics)
