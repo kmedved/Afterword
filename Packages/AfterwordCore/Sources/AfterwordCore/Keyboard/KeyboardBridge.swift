@@ -229,9 +229,7 @@ public final class KeyboardBridge: @unchecked Sendable {
 
     /// The newest result no keyboard has claimed yet, if still offerable.
     public func pendingResult(at now: TimeInterval = Date().timeIntervalSince1970) -> KeyboardResult? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let result: KeyboardResult = unlockedRead(.result), result.isOfferable(at: now) else { return nil }
+        guard let result: KeyboardResult = read(.result), result.isOfferable(at: now) else { return nil }
         guard let claim = claimURL(for: result.id), !FileManager.default.fileExists(atPath: claim.path) else { return nil }
         return result
     }
@@ -241,8 +239,6 @@ public final class KeyboardBridge: @unchecked Sendable {
     /// sandbox) polling the same result never both insert it. Returns false when it was claimed.
     @discardableResult
     public func claimResult(_ resultID: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
         guard let claim = claimURL(for: resultID) else { return false }
         let claims = claim.deletingLastPathComponent()
         do {
@@ -319,9 +315,7 @@ public final class KeyboardBridge: @unchecked Sendable {
     /// The recordings being transcribed or not transcribed yet (`KeyboardPendingRecording`),
     /// oldest first: their records only.
     public var pendingRecordings: [KeyboardPendingRecording] {
-        lock.lock()
-        defer { lock.unlock() }
-        return unlockedPendingRecordings()
+        lock.withLock { unlockedPendingRecordings() }
     }
 
     /// Where the warm session leaves the audio of a recording it couldn't transcribe
@@ -404,29 +398,19 @@ public final class KeyboardBridge: @unchecked Sendable {
         let descriptor = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { return fallback() }
         defer { close(descriptor) }
-        var locked = false
-        while true {
-            if flock(descriptor, LOCK_EX) == 0 {
-                locked = true
-                break
-            }
-            if errno != EINTR { break }
+        while flock(descriptor, LOCK_EX) != 0 {
+            guard errno == EINTR else { return fallback() }
         }
-        guard locked else { return fallback() }
         defer { _ = flock(descriptor, LOCK_UN) }
         return body()
     }
 
     private func read<T: Decodable>(_ file: File) -> T? {
-        lock.lock()
-        defer { lock.unlock() }
-        return unlockedRead(file)
+        lock.withLock { unlockedRead(file) }
     }
 
     private func write<T: Encodable>(_ value: T, to file: File, privateFile: Bool = false) {
-        lock.lock()
-        defer { lock.unlock() }
-        unlockedWrite(value, to: file, privateFile: privateFile)
+        lock.withLock { unlockedWrite(value, to: file, privateFile: privateFile) }
     }
 
     private func unlockedRead<T: Decodable>(_ file: File) -> T? {
@@ -519,24 +503,19 @@ enum SignalObserverRegistry {
     nonisolated(unsafe) private static var handlers: [Int: @Sendable () -> Void] = [:]
 
     static func register(_ handler: @escaping @Sendable () -> Void) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        let token = nextToken
-        nextToken += 1
-        handlers[token] = handler
-        return token
+        lock.withLock {
+            defer { nextToken += 1 }
+            handlers[nextToken] = handler
+            return nextToken
+        }
     }
 
     static func handler(for token: Int) -> (@Sendable () -> Void)? {
-        lock.lock()
-        defer { lock.unlock() }
-        return handlers[token]
+        lock.withLock { handlers[token] }
     }
 
     static func unregister(_ token: Int) {
-        lock.lock()
-        defer { lock.unlock() }
-        handlers[token] = nil
+        lock.withLock { handlers[token] = nil }
     }
 }
 #endif

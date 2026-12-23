@@ -1,5 +1,6 @@
 #if os(iOS) && AFTERWORD_BENCH
 import AfterwordCore
+import AfterwordKeyboardKit
 import SwiftUI
 import UIKit
 
@@ -15,9 +16,7 @@ enum KeyboardBenchHost {
     }
 
     static var root: URL? {
-        KeyboardBridge.appGroupIdentifier()
-            .flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
-            .map { $0.appendingPathComponent("Library/Application Support/bench", isDirectory: true) }
+        KeyboardKitStorage.containerURL?.appendingPathComponent("Library/Application Support/bench", isDirectory: true)
     }
 }
 

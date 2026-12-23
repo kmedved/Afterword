@@ -219,7 +219,7 @@ final class KeyboardLocalDictation {
         transcription = nil
         calibration = MicCalibrationSession.current()
         armedAt = pressedAt
-        armedWallMs = (Date().timeIntervalSince1970 - Self.seconds(pressedAt.duration(to: .now))) * 1_000
+        armedWallMs = (Date().timeIntervalSince1970 - pressedAt.duration(to: .now).seconds) * 1_000
         committedAt = nil
         firstPacketAt = nil
         firstAudioAt = nil
@@ -309,7 +309,7 @@ final class KeyboardLocalDictation {
         let fallback = DispatchWorkItem {
             // The page is still sending what it held (at the keyboard's pace): wait on for it.
             if waitsForArrivals, let stopped = self.lastStoppedAt, let last = self.lastChunkAt,
-               Self.seconds(last.duration(to: .now)) < 0.4, Self.seconds(stopped.duration(to: .now)) < Self.maxFlushWait {
+               last.duration(to: .now).seconds < 0.4, stopped.duration(to: .now).seconds < Self.maxFlushWait {
                 self.scheduleStopFallback(after: 0.25, waitsForArrivals: true)
                 return
             }
@@ -408,7 +408,7 @@ final class KeyboardLocalDictation {
     /// Whether WebKit can open the microphone here, as the capture page last found it, kept in the
     /// App Group between keyboards (Hex #3765): Lockdown Mode turns it off.
     static let captureAvailability = KeyboardCaptureAvailability(
-        defaults: KeyboardBridge.appGroupIdentifier().flatMap { UserDefaults(suiteName: $0) }
+        defaults: KeyboardKitStorage.defaults
     )
 
     private func handle(_ event: KeyboardWebCapture.Event) {
@@ -538,7 +538,7 @@ final class KeyboardLocalDictation {
         guard !startLogged, let armedAt, let committedAt, let firstAudioAt else { return }
         startLogged = true
         func ms(_ from: ContinuousClock.Instant, _ to: ContinuousClock.Instant) -> String {
-            "\(Int((Self.seconds(from.duration(to: to)) * 1_000).rounded()))ms"
+            "\(from.duration(to: to).milliseconds)ms"
         }
         func page(_ at: Double?) -> String? {
             guard let at, let armedWallMs else { return nil }
@@ -587,7 +587,7 @@ final class KeyboardLocalDictation {
         // screen counts it as broken and moves on.
         if let calibration {
             let startDelayMs = armedAt.flatMap { armed in
-                firstAudioAt.map { Int((Self.seconds(armed.duration(to: $0)) * 1_000).rounded()) }
+                firstAudioAt.map { armed.duration(to: $0).milliseconds }
             }
             MicCalibrationResult(clip: calibration.clipID, text: "", startDelayMs: startDelayMs).save()
         }
@@ -632,7 +632,7 @@ final class KeyboardLocalDictation {
         speech.onFailure = { [weak self] reason in self?.endLivePreview(failing: reason) }
         liveSpeech = speech
         speech.start()
-        KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("preview:", ["result": "on"] + KeyboardParakeet.memory().fields))
+        KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("preview:", ["result": "on"] + ProcessMemory.current().fields))
     }
 
     private func feedLivePreview(_ data: Data) {
@@ -728,10 +728,10 @@ final class KeyboardLocalDictation {
         let sampleRate = captureSampleRate
         let calibration = self.calibration
         let startDelayMs = armedAt.flatMap { armed in
-            firstAudioAt.map { Int((Self.seconds(armed.duration(to: $0)) * 1_000).rounded()) }
+            firstAudioAt.map { armed.duration(to: $0).milliseconds }
         }
         // Stop to the page's last buffer (the fallback when the page never answers).
-        let flush = stoppedAt.map { Self.seconds($0.duration(to: .now)) }
+        let flush = stoppedAt.map { $0.duration(to: .now).seconds }
         // Audio an interruption took (`KeyboardCaptureLossMeter`), a write that failed, or a
         // capture that ended the dictation itself: the capture is incomplete, and the strip says so.
         let capture = KeyboardTranscriptionContext.Capture(
@@ -778,7 +778,7 @@ final class KeyboardLocalDictation {
             KeyboardDiagnostics.log.warning(KeyboardDiagnosticsLine.render(
                 "dictation:",
                 [("engine", "none"), ("result", "kept"), ("reason", "short of memory"),
-                 ("audio", KeyboardDiagnosticsLine.seconds(record.seconds, places: 1))] + KeyboardParakeet.memory().fields
+                 ("audio", KeyboardDiagnosticsLine.seconds(record.seconds, places: 1))] + ProcessMemory.current().fields
             ))
             KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: true)
             Self.recordTelemetry(
@@ -1072,7 +1072,7 @@ final class KeyboardLocalDictation {
                 engineLabel: engineLabel,
                 selectedEngineLabel: fallback == nil ? nil : selectedLabel,
                 fallbackReason: fallback,
-                stopToFieldMs: stopToField.map { Int((KeyboardLocalDictation.seconds($0) * 1000).rounded()) },
+                stopToFieldMs: stopToField?.milliseconds,
                 audioSeconds: audioSeconds,
                 result: result,
                 retried: retried ? true : nil,
@@ -1261,7 +1261,6 @@ final class KeyboardLocalDictation {
             trace.reason = "failed"
             finished = Finished(outcome: .failed("Couldn't transcribe yet. Kept to try again"), keep: true)
         }
-        let totalElapsedSec = Self.seconds(started.duration(to: .now))
         finished.engineID = trace.engine ?? "none"
         finished.engineLabel = engineLabel(trace.engine)
         finished.selectedLabel = selectedEngineLabel(preferences)
@@ -1276,18 +1275,18 @@ final class KeyboardLocalDictation {
         finished.cleanupStatus = trace.cleanup
         finished.cleanupMs = trace.cleanupMs
         finished.cleanupReason = trace.cleanupReason
-        finished.totalMs = Int((totalElapsedSec * 1000).rounded())
+        finished.totalMs = started.duration(to: .now).milliseconds
         var fields: [(String, String?)] = [
             ("engine", trace.engine ?? "none"),
             ("result", trace.result),
             ("selected", trace.selected.rawValue),
             ("fallback", trace.fallback),
             ("reason", trace.reason),
-            ("waited", trace.waited.map { KeyboardDiagnosticsLine.seconds(Self.seconds($0)) }),
+            ("waited", trace.waited.map { KeyboardDiagnosticsLine.seconds($0.seconds) }),
             ("audio", KeyboardDiagnosticsLine.seconds(record.seconds, places: 1)),
             ("peakDBFS", retry ? nil : context.peakDBFS),
             ("flush", context.flush.map { KeyboardDiagnosticsLine.seconds($0) }),
-            ("total", KeyboardDiagnosticsLine.seconds(Self.seconds(started.duration(to: .now)))),
+            ("total", KeyboardDiagnosticsLine.seconds(started.duration(to: .now).seconds)),
             ("typing", context.typingState),
             ("typingReady", context.typingState == "loaded" ? "true" : "false"),
             ("pending", retry ? "retry" : nil),
@@ -1319,7 +1318,7 @@ final class KeyboardLocalDictation {
                 ("writeErrors", capture.writeErrors > 0 ? String(capture.writeErrors) : nil),
             ]
         }
-        KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("dictation:", fields + KeyboardParakeet.memory().fields))
+        KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("dictation:", fields + ProcessMemory.current().fields))
         return finished
     }
 
@@ -1476,10 +1475,6 @@ final class KeyboardLocalDictation {
             throw LocalRecognitionFailure(attempt: result, error: error)
         }
         return result
-    }
-
-    nonisolated static func seconds(_ duration: Duration) -> Double {
-        Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
 
     private func finishIdle() {
@@ -1664,14 +1659,13 @@ enum KeyboardTaggerCleanup {
         loads?.begin()
         let started = ContinuousClock.now
         let didStart = tagger.prepare { loaded in
-            let elapsed = started.duration(to: .now).components
-            let ms = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
+            let ms = started.duration(to: .now).milliseconds
             Task { @MainActor in
                 SharedSpeechModels.cleanupTaggerLoadGuard()?.end(loaded: loaded)
                 KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("cleanup model:", [
                     ("result", loaded ? "loaded" : "failed"),
                     ("ms", String(ms)),
-                ] + KeyboardParakeet.memory().fields))
+                ] + ProcessMemory.current().fields))
             }
         }
         if !didStart { loads?.end(loaded: false) }
@@ -1721,8 +1715,7 @@ enum KeyboardTaggerCleanup {
             protectedTerms: preferences.vocabulary.recognitionHints,
             budget: 0.2
         )
-        let elapsed = started.duration(to: .now).components
-        let ms = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
+        let ms = started.duration(to: .now).milliseconds
         guard let cleaned else {
             return .init(text: formatted, status: "failed", milliseconds: ms, wasCold: false, reason: "tagger")
         }
@@ -1833,8 +1826,7 @@ enum KeyboardFoundationCleanup {
         let built = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: false)
         let started = ContinuousClock.now
         let raced = await race(instructions: built.systemPrompt, prompt: built.userPrompt, deadline: deadline)
-        let elapsed = started.duration(to: .now).components
-        let ms = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
+        let ms = started.duration(to: .now).milliseconds
 
         switch raced {
         case .value(.success(let raw)):
@@ -2004,8 +1996,7 @@ enum KeyboardCloudCleanup {
 
         let started = ContinuousClock.now
         let raced = await race(prompt: built, apiKey: apiKey, config: config, deadline: deadline)
-        let elapsed = started.duration(to: .now).components
-        let ms = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
+        let ms = started.duration(to: .now).milliseconds
 
         switch raced {
         case .value(.success(let raw)):

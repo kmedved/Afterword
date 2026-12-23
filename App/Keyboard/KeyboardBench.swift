@@ -1,5 +1,6 @@
 #if AFTERWORD_BENCH
 import AfterwordCore
+import AfterwordKeyboardKit
 import Foundation
 
 /// Bench builds only (`AFTERWORD_BENCH`): runs the engines named in the App Group's
@@ -37,9 +38,7 @@ enum KeyboardBench {
     static var isActive: Bool { isRunning }
 
     static var root: URL? {
-        KeyboardBridge.appGroupIdentifier()
-            .flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
-            .map { $0.appendingPathComponent("Library/Application Support/bench", isDirectory: true) }
+        KeyboardKitStorage.containerURL?.appendingPathComponent("Library/Application Support/bench", isDirectory: true)
     }
 
     /// Starts the bench when a command is waiting and this run isn't done. `insert` types the
@@ -82,8 +81,8 @@ enum KeyboardBench {
             finished.insert("\(killed.engine)|\(killed.fixture)|\(killed.pass)")
         }
         let fixtures = root.appendingPathComponent("fixtures", isDirectory: true)
-        let start = KeyboardParakeet.memory()
-        append(results, ["event": "keyboard", "limitMB": KeyboardParakeet.mb(start.limit), "footprintMB": KeyboardParakeet.mb(start.footprint)])
+        let start = ProcessMemory.current()
+        append(results, ["event": "keyboard", "limitMB": ProcessMemory.megabytes(start.limit), "footprintMB": ProcessMemory.megabytes(start.footprint)])
         for engine in command.engines {
             let pending = (1...max(1, command.passes ?? 1)).flatMap { pass in
                 command.fixtures.map { (pass, $0) }
@@ -113,7 +112,7 @@ enum KeyboardBench {
     /// Loads a Parakeet variant or Cohere Nano (`cohere-nano`), waiting for it (a first load
     /// compiles for the Neural Engine). Loading one unloads the other.
     private static func load(_ engine: String, results: URL, event: String = "load") async -> Bool {
-        let before = KeyboardParakeet.memory()
+        let before = ProcessMemory.current()
         let started = ContinuousClock.now
         let loaded: Bool
         let state: String
@@ -132,12 +131,12 @@ enum KeyboardBench {
             loaded = KeyboardParakeet.shared.loadedVariant == engine
             state = "\(KeyboardParakeet.shared.state)"
         }
-        let after = KeyboardParakeet.memory()
+        let after = ProcessMemory.current()
         var row: [String: Any] = [
-            "event": event, "engine": engine, "seconds": seconds(started.duration(to: .now)),
-            "footprintBeforeMB": KeyboardParakeet.mb(before.footprint), "footprintAfterMB": KeyboardParakeet.mb(after.footprint),
-            "availableAfterMB": KeyboardParakeet.mb(after.available), "neuralRiseMB": KeyboardParakeet.mb(after.neural - before.neural),
-            "limitMB": KeyboardParakeet.mb(after.limit),
+            "event": event, "engine": engine, "seconds": started.duration(to: .now).seconds,
+            "footprintBeforeMB": ProcessMemory.megabytes(before.footprint), "footprintAfterMB": ProcessMemory.megabytes(after.footprint),
+            "availableAfterMB": ProcessMemory.megabytes(after.available), "neuralRiseMB": ProcessMemory.megabytes(after.neural - before.neural),
+            "limitMB": ProcessMemory.megabytes(after.limit),
         ]
         if !loaded { row["error"] = state }
         append(results, row)
@@ -155,7 +154,7 @@ enum KeyboardBench {
     private static func measure(_ engine: String, fixture: Fixture, pass: Int, url: URL) async -> [String: Any] {
         let sampler = FootprintSampler()
         sampler.start()
-        let before = KeyboardParakeet.memory()
+        let before = ProcessMemory.current()
         let started = ContinuousClock.now
         var row: [String: Any] = ["engine": engine, "fixture": fixture.id, "pass": pass, "audioSeconds": fixture.seconds]
         do {
@@ -178,22 +177,22 @@ enum KeyboardBench {
                 case .failure(let unavailable): throw BenchError.unavailable(unavailable.reason)
                 }
             }
-            row["recognitionMs"] = milliseconds(started.duration(to: .now))
+            row["recognitionMs"] = started.duration(to: .now) / .milliseconds(1)
             let formatted = DictationFormatter.format(raw, style: .polished)
-            row["totalMs"] = milliseconds(started.duration(to: .now))
+            row["totalMs"] = started.duration(to: .now) / .milliseconds(1)
             row["raw"] = raw
             row["formatted"] = formatted
         } catch {
             row["error"] = "\(error)"
-            row["recognitionMs"] = milliseconds(started.duration(to: .now))
+            row["recognitionMs"] = started.duration(to: .now) / .milliseconds(1)
         }
         let peak = sampler.stop()
-        let after = KeyboardParakeet.memory()
-        row["footprintBeforeMB"] = KeyboardParakeet.mb(before.footprint)
-        row["footprintPeakMB"] = KeyboardParakeet.mb(peak.footprint)
-        row["availableMinMB"] = KeyboardParakeet.mb(peak.available)
-        row["footprintAfterMB"] = KeyboardParakeet.mb(after.footprint)
-        row["limitMB"] = KeyboardParakeet.mb(after.limit)
+        let after = ProcessMemory.current()
+        row["footprintBeforeMB"] = ProcessMemory.megabytes(before.footprint)
+        row["footprintPeakMB"] = ProcessMemory.megabytes(peak.footprint)
+        row["availableMinMB"] = ProcessMemory.megabytes(peak.available)
+        row["footprintAfterMB"] = ProcessMemory.megabytes(after.footprint)
+        row["limitMB"] = ProcessMemory.megabytes(after.limit)
         return row
     }
 
@@ -218,12 +217,6 @@ enum KeyboardBench {
             try? data.write(to: url, options: .atomic)
         }
     }
-
-    private static func milliseconds(_ duration: Duration) -> Double {
-        Double(duration.components.seconds) * 1_000 + Double(duration.components.attoseconds) / 1e15
-    }
-
-    private static func seconds(_ duration: Duration) -> Double { milliseconds(duration) / 1_000 }
 }
 
 /// The highest footprint and lowest headroom while a fixture runs, sampled every 10 ms.
@@ -243,7 +236,7 @@ private final class FootprintSampler: @unchecked Sendable {
     }
 
     private func record() {
-        let memory = KeyboardParakeet.memory()
+        let memory = ProcessMemory.current()
         lock.withLock {
             footprint = max(footprint, memory.footprint)
             if memory.available > 0 { available = min(available, memory.available) }

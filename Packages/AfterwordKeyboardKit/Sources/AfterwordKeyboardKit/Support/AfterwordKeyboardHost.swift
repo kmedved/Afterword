@@ -171,20 +171,8 @@ public final class AfterwordKeyboardHost {
         guard state != lastRecordedTypingModelState || (now - lastRecordedTypingModelAt) >= 60 else { return }
         lastRecordedTypingModelState = state
         lastRecordedTypingModelAt = now
-        let footprintMB: Int? = state == "loaded" ? Self.currentFootprintMB() : nil
+        let footprintMB: Int? = state == "loaded" ? Int(ProcessMemory.megabytes(ProcessMemory.current().footprint).rounded()) : nil
         TypingModelRuntimeTelemetry.record(state: state, footprintMB: footprintMB)
-    }
-
-    private static func currentFootprintMB() -> Int? {
-        var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size) / 4
-        let kr = withUnsafeMutablePointer(to: &info) { ptr in
-            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
-            }
-        }
-        guard kr == KERN_SUCCESS else { return nil }
-        return Int((Double(info.phys_footprint) / 1_048_576.0).rounded())
     }
 
     /// In-keyboard dictation is about to record: where the keyboard's memory limit is tight

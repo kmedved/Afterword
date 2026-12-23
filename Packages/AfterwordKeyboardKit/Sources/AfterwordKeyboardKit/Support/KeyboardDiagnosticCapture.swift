@@ -366,30 +366,16 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
         payload["ts"] = (Date().timeIntervalSince1970 * 1_000).rounded() / 1_000
         guard var data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
         data.append(0x0A)
-        let shouldFlush: Bool
         let now = Date().timeIntervalSince1970
-        lock.lock()
-        pendingTypingLines.append(data)
-        pendingTypingBytes += data.count
-        shouldFlush = flushNow
-            || pendingTypingLines.count >= 64
-            || pendingTypingBytes >= 32_768
-            || (now - lastFlushAt) >= 2.0
-        let batch: [Data]
-        if shouldFlush {
-            batch = pendingTypingLines
-            pendingTypingLines.removeAll(keepingCapacity: true)
-            pendingTypingBytes = 0
-            lastFlushAt = now
-        } else {
-            batch = []
+        let shouldFlush = lock.withLock {
+            pendingTypingLines.append(data)
+            pendingTypingBytes += data.count
+            return flushNow
+                || pendingTypingLines.count >= 64
+                || pendingTypingBytes >= 32_768
+                || (now - lastFlushAt) >= 2.0
         }
-        lock.unlock()
-        if !batch.isEmpty {
-            queue.async { [weak self] in
-                self?.writeBatch(batch, baseName: "typing", maxBytes: Self.maxTypingFileBytes)
-            }
-        }
+        if shouldFlush { flushAsync() }
     }
 
     public func flushAsync() {
@@ -410,13 +396,13 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
     }
 
     private func drainPendingTyping() -> [Data] {
-        lock.lock()
-        let batch = pendingTypingLines
-        pendingTypingLines.removeAll(keepingCapacity: true)
-        pendingTypingBytes = 0
-        lastFlushAt = Date().timeIntervalSince1970
-        lock.unlock()
-        return batch
+        lock.withLock {
+            let batch = pendingTypingLines
+            pendingTypingLines.removeAll(keepingCapacity: true)
+            pendingTypingBytes = 0
+            lastFlushAt = Date().timeIntervalSince1970
+            return batch
+        }
     }
 
     // MARK: - Dictation JSONL & Zero-Copy WAV Ring

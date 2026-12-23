@@ -862,9 +862,7 @@ final class PhoneDictationSessionService: ObservableObject {
             }
             self.transcription = nil
             self.activeJob = nil
-            let elapsed = stoppedAt.duration(to: .now)
-            let stopToFieldMs = Int((Double(elapsed.components.seconds) * 1_000
-                + Double(elapsed.components.attoseconds) / 1e15).rounded())
+            let stopToFieldMs = stoppedAt.duration(to: .now).milliseconds
             switch outcome {
             case .success:
                 guard let text = formatted, !text.isEmpty else {
@@ -1210,18 +1208,15 @@ final class DictationTapWriter: @unchecked Sendable {
 
     /// The loudest sample since the last call (0…1).
     func takePeak() -> Float {
-        lock.lock()
-        defer { lock.unlock() }
-        let value = min(1, peak)
-        peak = 0
-        return value
+        lock.withLock {
+            defer { peak = 0 }
+            return min(1, peak)
+        }
     }
 
     /// The loudest sample of the dictation under way (0…1).
     var loudestPeak: Float {
-        lock.lock()
-        defer { lock.unlock() }
-        return min(1, loudest)
+        lock.withLock { min(1, loudest) }
     }
 
     /// Closes the file; nil when no dictation was being written.
@@ -1252,16 +1247,14 @@ private final class AudioSessionGeneration: @unchecked Sendable {
     private var value: UInt64 = 0
 
     func bump() -> UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        value &+= 1
-        return value
+        lock.withLock {
+            value &+= 1
+            return value
+        }
     }
 
     func current() -> UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
+        lock.withLock { value }
     }
 }
 
@@ -1423,11 +1416,9 @@ enum PhoneDictationCleanup {
             appBundleID: nil,
             vocabulary: vocabulary
         )
-        let clock = ContinuousClock()
-        let start = clock.now
+        let started = ContinuousClock.now
         let raced = await race(resolved.stage, request: request, deadline: resolved.deadline)
-        let elapsed = start.duration(to: clock.now).components
-        let milliseconds = Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
+        let milliseconds = started.duration(to: .now).milliseconds
         switch raced {
         case .some(.success(let text)):
             let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)

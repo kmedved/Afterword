@@ -318,7 +318,7 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardParakeet.shared.handleMemoryWarning()
         KeyboardCohereNano.shared.handleMemoryWarning()
         KeyboardTaggerCleanup.handleMemoryWarning()
-        KeyboardDiagnostics.log.warning("memory warning \(KeyboardParakeet.memory())")
+        KeyboardDiagnostics.log.warning("memory warning \(ProcessMemory.current())")
     }
 
     /// Loads the chosen in-keyboard engine, and lets go of the one not chosen (loading one also
@@ -798,7 +798,7 @@ final class KeyboardViewController: UIInputViewController {
             ("warm", "\(model.isWarmAvailable)"),
             ("typing", typing),
             ("typingReady", typing == "loaded" ? "true" : "false"),
-        ] + KeyboardParakeet.memory().fields))
+        ] + ProcessMemory.current().fields))
         switch route {
         case .needsFullAccess:
             host?.showFullAccessHint()
@@ -998,7 +998,7 @@ final class KeyboardViewController: UIInputViewController {
             KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("inserted:", [
                 "how": typed ? "typed" : "held",
                 "stopToField": localDictation?.lastStoppedAt.map {
-                    KeyboardDiagnosticsLine.seconds(KeyboardLocalDictation.seconds($0.duration(to: .now)))
+                    KeyboardDiagnosticsLine.seconds($0.duration(to: .now).seconds)
                 },
             ]))
             setPhase(.idle)
