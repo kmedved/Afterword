@@ -123,7 +123,11 @@ struct MacDictationSettingsView: View {
                 warning("Secure keyboard entry is on in another app; the hotkey can't work until it's off.")
             }
         } footer: {
+            #if AFTERWORD_OWNER_BUILD
+            Text("Dictate into any app with a hotkey. Audio is never added to your library or synced to iCloud. This personal build keeps it for Training, below, unless you turn that off, and a Mac without Cohere 2.0 (2B) also sends it to your hub.").caption()
+            #else
             Text("Dictate into any app with a hotkey. Audio stays in memory and is never saved, added to your library, or synced.").caption()
+            #endif
         }
     }
 
@@ -677,7 +681,7 @@ struct MacDictationSettingsView: View {
                 Text(
                     preferences.cleanupTier == .anthropicCloud
                         ? "Cloud cleanup uses your selected provider in eligible apps. Choose Automatic to keep coding apps and remote viewers on Rules Only."
-                        : "Only text goes to the cleanup provider. Keys stay in Keychain. Password managers, secure fields and terminals are blocked."
+                        : "Only text goes to the cleanup provider: the dictation, the words in your personal dictionary and, when that is on, the text around the cursor. Keys stay in Keychain. Password managers, secure fields and terminals are blocked."
                 ).caption()
             }
 
