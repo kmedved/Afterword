@@ -194,36 +194,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
 
     public init() {}
 
-    private enum CodingKeys: String, CodingKey {
-        case isEnabled
-        case hotkey
-        case activation
-        case holdSpaceToMute
-        case engine
-        case parakeetVariant
-        case localeIdentifier
-        case style
-        case perAppProfiles
-        case appProfiles
-        case insertion
-        case restoreClipboard
-        case keepMicrophoneWarm
-        case tailPaddingMs
-        case historyEnabled
-        case historyRetentionDays
-        case pasteLastShortcutEnabled
-        case showsHUD
-        case vocabulary
-        case pinnedProjectPaths
-        case vocabularyBoostingEnabled
-        case cleanupTier
-        case cloudCleanup
-        case customModes
-        case activeCustomModeID
-        case deniedCloudBundleIDs
-        case editModeEnabled
-    }
-
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)

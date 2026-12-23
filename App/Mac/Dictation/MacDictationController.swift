@@ -185,6 +185,7 @@ final class MacDictationController: ObservableObject {
     private var spacePressSwallowed: Bool?
     private var historySaveTask: Task<Void, Never>?
     private var latencySaveTask: Task<Void, Never>?
+    private var syncedSymbolsSaveTask: Task<Void, Never>?
     private var projectScanTask: Task<Void, Never>?
     private var isApplyingSyncedLedger = false
     private var lastHistoryPrune = Date()
@@ -1813,29 +1814,29 @@ final class MacDictationController: ObservableObject {
     /// Only the owning copy writes; a standby copy's in-memory history is stale by definition.
     private func saveHistory() {
         guard ownsPersistedDictationState else { return }
-        let snapshot = history
-        let url = historyURL
-        let log = log
-        let previous = historySaveTask
-        historySaveTask = Task.detached(priority: .utility) {
-            await previous?.value
-            do {
-                try snapshot.save(to: url)
-            } catch {
-                log.error("Failed saving dictation history: \(error.localizedDescription)")
-            }
-        }
+        let (history, url) = (history, historyURL)
+        historySaveTask = write("dictation history", after: historySaveTask) { try history.save(to: url) }
     }
 
     private func saveLatency() {
         guard ownsPersistedDictationState else { return }
-        let snapshot = latency
-        let url = latencyURL
-        let previous = latencySaveTask
-        latencySaveTask = Task.detached(priority: .utility) {
+        let (latency, url) = (latency, latencyURL)
+        latencySaveTask = write("dictation latency", after: latencySaveTask) {
+            try JSONEncoder().encode(latency).write(to: url, options: .atomic)
+        }
+    }
+
+    /// Off the main thread, after the last write of the same file.
+    private func write(
+        _ what: String, after previous: Task<Void, Never>?, _ write: @escaping @Sendable () throws -> Void
+    ) -> Task<Void, Never> {
+        Task.detached(priority: .utility) { [log] in
             await previous?.value
-            guard let data = try? JSONEncoder().encode(snapshot) else { return }
-            try? data.write(to: url, options: [.atomic])
+            do {
+                try write()
+            } catch {
+                log.error("Failed saving \(what): \(error.localizedDescription)")
+            }
         }
     }
 
@@ -1847,11 +1848,7 @@ final class MacDictationController: ObservableObject {
     }
 
     private static func loadLatency(from url: URL) -> DictationLatencyStats {
-        guard let data = try? Data(contentsOf: url),
-              let stats = try? JSONDecoder().decode(DictationLatencyStats.self, from: data) else {
-            return DictationLatencyStats()
-        }
-        return stats
+        (try? JSONDecoder().decode(DictationLatencyStats.self, from: Data(contentsOf: url))) ?? DictationLatencyStats()
     }
 
     // MARK: - Pinned projects, CTC vocabulary boosting, & CloudKit sync
@@ -1894,13 +1891,9 @@ final class MacDictationController: ObservableObject {
         switch change {
         case .updated(let snapshot):
             if let existing = synced[snapshot.hostID], existing.updatedAt > snapshot.updatedAt { return }
-            if snapshot.symbols.isEmpty {
-                synced.removeValue(forKey: snapshot.hostID)
-            } else {
-                synced[snapshot.hostID] = snapshot
-            }
+            synced[snapshot.hostID] = snapshot.symbols.isEmpty ? nil : snapshot
         case .removed(let hostID):
-            synced.removeValue(forKey: hostID)
+            synced[hostID] = nil
         }
         guard synced != syncedProjectSymbols else { return }
         syncedProjectSymbols = synced
@@ -1948,45 +1941,31 @@ final class MacDictationController: ObservableObject {
     private func saveSyncedProjectSymbols() {
         let snapshots = syncedProjectSymbols.values.sorted { $0.hostID < $1.hostID }
         let url = syncedProjectSymbolsURL
-        let log = log
-        Task.detached(priority: .utility) {
-            do {
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                try encoder.encode(snapshots).write(to: url, options: [.atomic])
-            } catch {
-                log.error("Failed saving synced project symbols: \(error.localizedDescription)")
-            }
+        syncedSymbolsSaveTask = write("synced project symbols", after: syncedSymbolsSaveTask) {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(snapshots).write(to: url, options: .atomic)
         }
     }
 
     private static func loadSyncedProjectSymbols(from url: URL) -> [String: DictationProjectSymbols] {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: url),
-              let snapshots = try? decoder.decode([DictationProjectSymbols].self, from: data) else { return [:] }
-        var byHost: [String: DictationProjectSymbols] = [:]
-        for snapshot in snapshots {
+        let snapshots = (try? decoder.decode([DictationProjectSymbols].self, from: Data(contentsOf: url))) ?? []
+        return snapshots.reduce(into: [:]) { byHost, saved in
             // Re-sanitized on load: the file is only ever bounded identifier names.
             let clean = DictationProjectSymbols(
-                hostID: snapshot.hostID,
-                hostLabel: snapshot.hostLabel,
-                symbols: snapshot.symbols,
-                updatedAt: snapshot.updatedAt
+                hostID: saved.hostID, hostLabel: saved.hostLabel, symbols: saved.symbols, updatedAt: saved.updatedAt
             )
-            guard !clean.symbols.isEmpty else { continue }
-            byHost[clean.hostID] = clean
+            if !clean.symbols.isEmpty { byHost[clean.hostID] = clean }
         }
-        return byHost
     }
 
     /// This Mac's computer name ("M5 Hub") for the synced record's display label.
     static var hostLabel: String {
-        if let name = SCDynamicStoreCopyComputerName(nil, nil) as String?, !name.isEmpty {
-            return name
-        }
-        return "Mac"
+        let name = SCDynamicStoreCopyComputerName(nil, nil) as String? ?? ""
+        return name.isEmpty ? "Mac" : name
     }
 
     func downloadVocabularyBoostModel() async {
@@ -2452,69 +2431,60 @@ private final class Dictation {
 
 /// Receives microphone samples from the first buffer on, holding them until the recognition
 /// session exists, then forwarding in order. Called on the audio thread; never blocks for long.
-final class DictationForwardingSink: MacDictationSampleSink, @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock()
-    private var pending: [Float] = []
-    private var keptSamples: [Float] = []
-    private let keepsSamples: Bool
-    private var target: (any MacDictationRecognitionSession)?
-    private var isClosed = false
-    /// The pre-attach buffer holds up to a whole dictation (the session normally attaches within
-    /// milliseconds, but a cold model load must not silently drop audio).
-    private let maxPendingSamples = Int(16_000 * MacDictationPreferences.maxUtteranceSeconds)
+final class DictationForwardingSink: MacDictationSampleSink {
+    private struct State {
+        var pending: [Float] = []
+        var kept: [Float] = []
+        var target: (any MacDictationRecognitionSession)?
+        var isClosed = false
+    }
 
-    init(keepsSamples: Bool = false) {
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+    /// Also keep the whole dictation's samples (diagnostics, Training Capture, the hub race).
+    private let keepsSamples: Bool
+    /// Each buffer holds up to a whole dictation (the session normally attaches within
+    /// milliseconds, but a cold model load must not silently drop audio).
+    private static let maxSamples = Int(16_000 * MacDictationPreferences.maxUtteranceSeconds)
+
+    init(keepsSamples: Bool) {
         self.keepsSamples = keepsSamples
     }
 
     func append(_ samples: [Float]) {
-        lock.lock()
-        if isClosed {
-            lock.unlock()
-            return
+        let target = state.withLockUnchecked { state -> (any MacDictationRecognitionSession)? in
+            guard !state.isClosed else { return nil }
+            if keepsSamples, state.kept.count + samples.count <= Self.maxSamples { state.kept += samples }
+            if state.target == nil, state.pending.count + samples.count <= Self.maxSamples { state.pending += samples }
+            return state.target
         }
-        if keepsSamples, keptSamples.count + samples.count <= maxPendingSamples {
-            keptSamples.append(contentsOf: samples)
-        }
-        if let target {
-            lock.unlock()
-            target.append(samples)
-            return
-        }
-        if pending.count + samples.count <= maxPendingSamples {
-            pending.append(contentsOf: samples)
-        }
-        lock.unlock()
+        target?.append(samples)
     }
 
-    /// Returns and clears the whole dictation's 16 kHz samples, when it keeps them (`keepsSamples`).
+    /// Returns and clears the whole dictation's 16 kHz samples (empty unless `keepsSamples`).
     func takeSamples() -> [Float] {
-        lock.lock()
-        defer { lock.unlock() }
-        let out = keptSamples
-        keptSamples = []
-        return out
+        state.withLockUnchecked { state in
+            defer { state.kept = [] }
+            return state.kept
+        }
     }
 
     /// Flushes the buffered samples into `session` (in order) and forwards from then on.
     func attach(_ session: any MacDictationRecognitionSession) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !isClosed, target == nil else { return }
-        if !pending.isEmpty {
-            session.append(pending)
-            pending = []
+        state.withLockUnchecked { state in
+            guard !state.isClosed, state.target == nil else { return }
+            if !state.pending.isEmpty { session.append(state.pending) }
+            state.pending = []
+            state.target = session
         }
-        target = session
     }
 
     /// Drops everything from now on.
     func close() {
-        lock.lock()
-        isClosed = true
-        pending = []
-        target = nil
-        lock.unlock()
+        state.withLockUnchecked { state in
+            state.isClosed = true
+            state.pending = []
+            state.target = nil
+        }
     }
 }
 
@@ -2725,34 +2695,18 @@ final class MacDictationDiagnosticCapture: @unchecked Sendable {
 
     private static func measureLevels(_ samples: [Float]) -> AudioLevels? {
         guard !samples.isEmpty else { return nil }
-        var peak: Float = 0
-        var rms: Float = 0
-        samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            vDSP_maxmgv(base, 1, &peak, vDSP_Length(buf.count))
-            vDSP_rmsqv(base, 1, &rms, vDSP_Length(buf.count))
+        let overall = dBFS(vDSP.rootMeanSquare(samples))
+        let frames = stride(from: 0, through: samples.count - 320, by: 320) // 20 ms at 16 kHz
+            .map { dBFS(vDSP.rootMeanSquare(samples[$0..<($0 + 320)])) }
+            .sorted()
+        func percentile(_ share: Double) -> Double? {
+            frames.isEmpty ? nil : frames[min(frames.count - 1, Int(Double(frames.count) * share))]
         }
-        let frameSize = 320 // 20 ms at 16 kHz
-        var frameDBs: [Double] = []
-        frameDBs.reserveCapacity(samples.count / frameSize + 1)
-        samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            var offset = 0
-            while offset + frameSize <= buf.count {
-                var frameRMS: Float = 0
-                vDSP_rmsqv(base.advanced(by: offset), 1, &frameRMS, vDSP_Length(frameSize))
-                frameDBs.append(dBFS(Double(frameRMS)))
-                offset += frameSize
-            }
-        }
-        frameDBs.sort()
-        let floorIdx = frameDBs.isEmpty ? 0 : min(frameDBs.count - 1, Int(Double(frameDBs.count) * 0.10))
-        let activeIdx = frameDBs.isEmpty ? 0 : min(frameDBs.count - 1, Int(Double(frameDBs.count) * 0.90))
         return AudioLevels(
-            peakDBFS: round2(dBFS(Double(peak))),
-            rmsDBFS: round2(dBFS(Double(rms))),
-            activeP90DBFS: frameDBs.isEmpty ? round2(dBFS(Double(rms))) : round2(frameDBs[activeIdx]),
-            noiseFloorDBFS: frameDBs.isEmpty ? -120 : round2(frameDBs[floorIdx])
+            peakDBFS: dBFS(vDSP.maximumMagnitude(samples)),
+            rmsDBFS: overall,
+            activeP90DBFS: percentile(0.90) ?? overall,
+            noiseFloorDBFS: percentile(0.10) ?? -120
         )
     }
 
@@ -2765,12 +2719,11 @@ final class MacDictationDiagnosticCapture: @unchecked Sendable {
     }
     #endif
 
-    private static func dBFS(_ amplitude: Double) -> Double {
+    /// Rounded to 0.01 dB.
+    private static func dBFS(_ amplitude: Float) -> Double {
         guard amplitude.isFinite, amplitude > 1e-6 else { return -120 }
-        return max(-120, 20 * log10(amplitude))
+        return (max(-120, 20 * log10(Double(amplitude))) * 100).rounded() / 100
     }
-
-    private static func round2(_ v: Double) -> Double { (v * 100).rounded() / 100 }
 
     static func writeInt16WAV(samples: [Float], sampleRate: Int, to url: URL) -> Bool {
         let dataBytes = UInt32(samples.count * 2)

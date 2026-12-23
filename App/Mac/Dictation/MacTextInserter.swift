@@ -429,23 +429,15 @@ final class MacTextInserter {
         if remoteViewer {
             do {
                 try await Task.sleep(for: Self.remoteViewerPrePasteDelay)
+                if expectedTarget != nil {
+                    _ = try await readValidatedFocus(expectedTarget, note: " before remote-viewer paste")
+                }
             } catch {
                 if let snapshot, restoreClipboard,
                    PasteboardMarker.holdsOurPaste(pasteboard, changeCount: ourChangeCount, remoteEchoText: text) {
                     snapshot.restore(to: pasteboard, log: log)
                 }
-                throw InsertionError.failed("Insertion cancelled")
-            }
-            if expectedTarget != nil {
-                do {
-                    _ = try await readValidatedFocus(expectedTarget, note: " before remote-viewer paste")
-                } catch {
-                    if let snapshot, restoreClipboard,
-                       PasteboardMarker.holdsOurPaste(pasteboard, changeCount: ourChangeCount, remoteEchoText: text) {
-                        snapshot.restore(to: pasteboard, log: log)
-                    }
-                    throw error
-                }
+                throw error is CancellationError ? InsertionError.failed("Insertion cancelled") : error
             }
             // Remote clipboard sync (Darko Viewer + macOS Universal Clipboard) can echo the same
             // plain-text string back to this Mac during the sync wait, bumping `changeCount`.
@@ -579,8 +571,7 @@ final class MacTextInserter {
     }
 
     private static func milliseconds(since start: ContinuousClock.Instant) -> Int {
-        let elapsed = ContinuousClock.now - start
-        return Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+        MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
     }
 }
 

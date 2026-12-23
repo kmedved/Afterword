@@ -75,9 +75,6 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         }
 
         statusNote = nil
-        committedSegments = []
-        committedText = ""
-        partialText = ""
         activeLocale = locale
         activeEngineID = selected.engineID
         activeModelVariant = selected.modelVariant
@@ -102,30 +99,17 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         case .parakeet(let variant):
             let store = parakeetStore
             decoder = { samples, includeTiming in
-                if includeTiming {
-                    let decoded = try await store.transcribeDictationSamplesWithTimings(
-                        samples,
-                        locale: locale,
-                        variant: variant,
-                        compute: .cpuDecoder
+                let decoded = try await store.transcribeDictationSamplesWithTimings(
+                    samples, locale: locale, variant: variant, compute: .cpuDecoder
+                )
+                let words = !includeTiming ? [] : decoded.tokenTimings.map { token in
+                    TimedTextPiece(
+                        startMs: Int((token.startTime * 1_000).rounded()),
+                        endMs: Int((token.endTime * 1_000).rounded()),
+                        text: token.token
                     )
-                    let words: [TimedTextPiece] = decoded.tokenTimings.map { tok in
-                        TimedTextPiece(
-                            startMs: Int((tok.startTime * 1_000.0).rounded()),
-                            endMs: Int((tok.endTime * 1_000.0).rounded()),
-                            text: tok.token
-                        )
-                    }
-                    return LiveTranscriptionDecodeResult(text: decoded.text, words: words)
-                } else {
-                    let text = try await store.transcribeDictationSamples(
-                        samples,
-                        locale: locale,
-                        variant: variant,
-                        compute: .cpuDecoder
-                    )
-                    return LiveTranscriptionDecodeResult(text: text, words: [])
                 }
+                return LiveTranscriptionDecodeResult(text: decoded.text, words: words)
             }
         }
 
@@ -197,12 +181,7 @@ final class MacLiveRecordingTranscriber: ObservableObject {
             log.warning("Live recording transcription finish failed: \(error.localizedDescription)")
         }
 
-        self.session = nil
-        self.isActive = false
-        self.partialText = ""
-        self.activeEngineID = nil
-        self.activeModelVariant = nil
-        self.activeLocale = nil
+        endSession()
         await cohereStore.unloadDictationModel()
         _ = await parakeetStore.unloadDictationModel()
         return transcript
@@ -211,11 +190,15 @@ final class MacLiveRecordingTranscriber: ObservableObject {
     func cancel() {
         feeder?.cancel()
         feeder = nil
-        session = nil
-        isActive = false
+        endSession()
         engineLabel = nil
         committedSegments = []
         committedText = ""
+    }
+
+    private func endSession() {
+        session = nil
+        isActive = false
         partialText = ""
         activeEngineID = nil
         activeModelVariant = nil
