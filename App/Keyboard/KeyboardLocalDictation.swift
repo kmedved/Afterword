@@ -269,10 +269,13 @@ final class KeyboardLocalDictation {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.maxDuration, execute: limit)
         startLivePreviewIfWanted()
         let prefs = preferences()
-        if !isSearchOrURLField, style != .verbatim, prefs.hostCleanupTier == .foundationModels {
-            KeyboardFoundationCleanup.prewarm(style: style, preferences: prefs)
+        if !isSearchOrURLField, style != .verbatim {
+            switch prefs.hostCleanupTier {
+            case .foundationModels: KeyboardFoundationCleanup.prewarm(style: style, preferences: prefs)
+            case .automatic, .anthropicCloud: KeyboardCloudCleanup.openConnection(for: prefs.hostCloudModel)
+            case .rulesOnly, .localTagger, .localLLM: break
+            }
         }
-
         return true
     }
 
@@ -1171,17 +1174,14 @@ final class KeyboardLocalDictation {
         let started = ContinuousClock.now
         var trace = Trace(selected: preferences.warmEngine)
         let shouldCaptureDiagnostics = KeyboardDiagnosticCapture.shared.isActive && !context.blocksCapture
-        var capturedLevels: DictationAudioLevels?
+        // Beside the recognition, which it never holds up.
+        let levels = shouldCaptureDiagnostics || context.measuresLevels
+            ? Task.detached(priority: .utility) { DictationAudioLevels.measure(audioURL: url) } : nil
         var rawCaptured = ""
         var formattedCaptured = ""
         var cleanedCaptured = ""
         var finished: Finished
         do {
-            if shouldCaptureDiagnostics || context.measuresLevels {
-                capturedLevels = await Task.detached(priority: .utility) {
-                    DictationAudioLevels.measure(audioURL: url)
-                }.value
-            }
             let raw = try await recognize(url, audioSeconds: record.seconds, style: record.style, preferences: preferences, context: context, retry: retry, trace: &trace)
             rawCaptured = raw
             // Formatting is pure string work: off the main actor, so typing never stalls.
@@ -1271,7 +1271,7 @@ final class KeyboardLocalDictation {
         finished.rawText = rawCaptured
         finished.formattedText = formattedCaptured
         finished.cleanedText = cleanedCaptured
-        finished.levels = capturedLevels
+        finished.levels = await levels?.value
         finished.cleanupTier = preferences.hostCleanupTier.rawValue
         finished.cleanupEngine = trace.cleanupEngine
         finished.cleanupStatus = trace.cleanup
@@ -1348,14 +1348,16 @@ final class KeyboardLocalDictation {
         trace: inout Trace
     ) async throws -> String {
         #if AFTERWORD_OWNER_BUILD
+        // Never for Verbatim: the hub's model always cleans up as it transcribes.
         if !retry,
            preferences.automaticEngine,
+           style != .verbatim,
            !context.blocksCapture,
            let endpoint = context.hubEndpoint,
            await MainActor.run(body: { context.isKeyboardShown() }) {
             let abortGen = HubTranscriptionClient.shared.currentAbortGeneration()
             let raced = try await HubTranscriptionRacer.race(
-                hubDeadline: HubTranscriptionClient.defaultPhoneDeadline,
+                hubDeadline: HubTranscriptionClient.isAnswering(endpoint) ? HubTranscriptionClient.defaultPhoneDeadline : .zero,
                 hub: {
                     if Task.isCancelled || HubTranscriptionClient.shared.currentAbortGeneration() != abortGen {
                         return .miss(reason: .cancelled, totalMs: 0)
@@ -1935,6 +1937,24 @@ enum KeyboardCloudCleanup {
     private static let keychainService = "com.kmedved.afterword.dictation"
     private static let deadline: Duration = .milliseconds(2_000)
     private static let client = CloudCleanupClient()
+
+    /// Opens the provider's connection as a dictation starts, sending nothing of it, so its text
+    /// doesn't wait for the TLS handshake (about 150 ms on the iPhone Duo). `client` uses the
+    /// same session.
+    static func openConnection(for model: DictationCloudModel) {
+        Task.detached(priority: .utility) {
+            guard loadAPIKey(for: model.provider) != nil else { return }
+            let endpoint = switch model.provider {
+            case .google: GeminiCleanupClient.endpointURL(for: model)
+            case .anthropic: AnthropicCleanupClient.endpointURL
+            case .openai: OpenAICleanupClient.endpointURL
+            }
+            guard let root = URL(string: "/", relativeTo: endpoint) else { return }
+            var request = URLRequest(url: root, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+            request.httpMethod = "HEAD"
+            _ = try? await URLSession.shared.data(for: request)
+        }
+    }
 
     static func clean(
         _ formatted: String,

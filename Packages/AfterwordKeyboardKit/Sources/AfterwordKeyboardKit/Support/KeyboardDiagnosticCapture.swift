@@ -87,71 +87,63 @@ public struct DictationAudioLevels: Codable, Equatable, Sendable {
         self.noiseFloorDBFS = noiseFloorDBFS
     }
 
+    /// Reads the clip a second at a time: only its loudness per 20 ms is kept, since this runs in
+    /// the keyboard while the speech model needs the room.
     public static func measure(audioURL: URL) -> DictationAudioLevels? {
         guard let file = try? AVAudioFile(forReading: audioURL) else { return nil }
-        let frameCount = Int(file.length)
-        guard frameCount > 0 else { return nil }
-        let format = file.processingFormat
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(min(frameCount, 16_000 * 120))) else {
-            return nil
+        var meter = Meter(sampleRate: file.processingFormat.sampleRate)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(meter.frame * 50)) else { return nil }
+        while file.framePosition < file.length, (try? file.read(into: buffer)) != nil, buffer.frameLength > 0, let samples = buffer.floatChannelData?[0] {
+            meter.add(UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength)))
         }
-        var samples: [Float] = []
-        samples.reserveCapacity(min(frameCount, 16_000 * 120))
-        while file.framePosition < file.length {
-            buffer.frameLength = 0
-            do {
-                try file.read(into: buffer)
-            } catch {
-                break
-            }
-            let count = Int(buffer.frameLength)
-            guard count > 0, let channel = buffer.floatChannelData?[0] else { break }
-            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: count))
-            if samples.count >= 16_000 * 120 { break }
-        }
-        return measure(samples: samples, sampleRate: format.sampleRate)
+        return meter.levels
     }
 
     public static func measure(samples: [Float], sampleRate: Double = 16_000) -> DictationAudioLevels? {
-        guard !samples.isEmpty else { return nil }
-        var peak: Float = 0
-        var rms: Float = 0
-        samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            vDSP_maxmgv(base, 1, &peak, vDSP_Length(buf.count))
-            vDSP_rmsqv(base, 1, &rms, vDSP_Length(buf.count))
+        var meter = Meter(sampleRate: sampleRate)
+        samples.withUnsafeBufferPointer { meter.add($0) }
+        return meter.levels
+    }
+
+    private struct Meter {
+        /// Samples in 20 ms.
+        let frame: Int
+        private var peak: Float = 0
+        private var squares = 0.0
+        private var count = 0
+        private var loudness: [Float] = []
+
+        init(sampleRate: Double) {
+            frame = max(160, Int((sampleRate * 0.02).rounded()))
         }
-        let frameSize = max(160, Int((sampleRate * 0.02).rounded()))
-        var frameDBs: [Double] = []
-        frameDBs.reserveCapacity(samples.count / frameSize + 1)
-        samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            var offset = 0
-            while offset + frameSize <= buf.count {
-                var frameRMS: Float = 0
-                vDSP_rmsqv(base.advanced(by: offset), 1, &frameRMS, vDSP_Length(frameSize))
-                frameDBs.append(Self.dBFS(Double(frameRMS)))
-                offset += frameSize
+
+        /// The clip's next samples: whole 20 ms frames, but for the last.
+        mutating func add(_ samples: UnsafeBufferPointer<Float>) {
+            guard let base = samples.baseAddress, !samples.isEmpty else { return }
+            peak = max(peak, vDSP.maximumMagnitude(samples))
+            squares += Double(vDSP.sumOfSquares(samples))
+            count += samples.count
+            for start in stride(from: 0, through: samples.count - frame, by: frame) {
+                loudness.append(vDSP.rootMeanSquare(UnsafeBufferPointer(start: base + start, count: frame)))
             }
         }
-        frameDBs.sort()
-        let floorIdx = frameDBs.isEmpty ? 0 : min(frameDBs.count - 1, max(0, Int(Double(frameDBs.count) * 0.10)))
-        let activeIdx = frameDBs.isEmpty ? 0 : min(frameDBs.count - 1, max(0, Int(Double(frameDBs.count) * 0.90)))
-        return DictationAudioLevels(
-            peakDBFS: Self.round2(Self.dBFS(Double(peak))),
-            rmsDBFS: Self.round2(Self.dBFS(Double(rms))),
-            activeP90DBFS: frameDBs.isEmpty ? Self.round2(Self.dBFS(Double(rms))) : Self.round2(frameDBs[activeIdx]),
-            noiseFloorDBFS: frameDBs.isEmpty ? -120 : Self.round2(frameDBs[floorIdx])
-        )
-    }
 
-    private static func dBFS(_ amplitude: Double) -> Double {
-        guard amplitude.isFinite, amplitude > 1e-6 else { return -120 }
-        return max(-120, 20 * log10(amplitude))
-    }
+        var levels: DictationAudioLevels? {
+            guard count > 0 else { return nil }
+            let rms = Self.dBFS((squares / Double(count)).squareRoot())
+            let sorted = loudness.sorted()
+            func quantile(_ share: Double) -> Double? {
+                sorted.isEmpty ? nil : Self.dBFS(Double(sorted[min(sorted.count - 1, Int(Double(sorted.count) * share))]))
+            }
+            return DictationAudioLevels(
+                peakDBFS: Self.dBFS(Double(peak)), rmsDBFS: rms, activeP90DBFS: quantile(0.9) ?? rms, noiseFloorDBFS: quantile(0.1) ?? -120
+            )
+        }
 
-    private static func round2(_ v: Double) -> Double {
-        (v * 100).rounded() / 100
+        private static func dBFS(_ amplitude: Double) -> Double {
+            guard amplitude.isFinite, amplitude > 1e-6 else { return -120 }
+            return (max(-120, 20 * log10(amplitude)) * 100).rounded() / 100
+        }
     }
 }
 

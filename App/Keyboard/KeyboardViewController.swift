@@ -22,7 +22,7 @@ final class KeyboardViewController: UIInputViewController {
     private var isShown = false
     /// iOS warned this keyboard process about memory (the typing model then waits before loading).
     private var memoryWarned = false
-    /// When the neural typing model's load was last offered (`syncTypingModel`), throttled to 1 s.
+    /// When the neural typing model's load was last offered (`syncTypingModel`), throttled to about 1 s.
     private var lastTypingModelSync: TimeInterval = 0
     private var cachedBridge: KeyboardBridge?
     private var preferences = KeyboardPreferences.default
@@ -56,7 +56,6 @@ final class KeyboardViewController: UIInputViewController {
     private var speechAssets = SpeechAssets.unknown
     /// Dictate was tapped while that check was still running: it resumes once the check is done.
     private var dictateAwaitsAssetCheck = false
-    private var lastFullAccessReport: TimeInterval = 0
     private var failureClear: DispatchWorkItem?
     private var fallbackClear: DispatchWorkItem?
     /// The speech model's warm-up waiting for the typing model's load to finish (`warmUpEngine`).
@@ -167,7 +166,7 @@ final class KeyboardViewController: UIInputViewController {
         inKeyboardUnavailable = false
         KeyboardCohereNano.shared.keyboardWillShow()
         if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: true) }
-        reportFullAccess(force: true)
+        bridge?.recordFullAccess(hasFullAccess)
         reloadPreferences()
         // Opt-in diagnostics past their 7 days are deleted, whether or not they're still on.
         if hasFullAccess { KeyboardDiagnosticCapture.shared.enforceExpiry() }
@@ -318,12 +317,13 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardCohereNano.shared.cancelQueuedLoad()
         KeyboardCohereNano.shared.keyboardWillHide()
         if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: false) }
+        // A dictation under way finishes without the keyboard; its text is held for the next one.
+        // First: iOS may end the keyboard at any moment now, and nothing has saved its record yet.
+        localDictation?.keyboardWillHide()
         host?.keyboardWillDisappear()
         #if AFTERWORD_OWNER_BUILD
         KeyboardTrainingCapture.shared?.keyboardWillDisappear()
         #endif
-        // A dictation under way finishes without the keyboard; its text is held for the next one.
-        localDictation?.keyboardWillHide()
         pollTimer?.invalidate()
         pollTimer = nil
     }
@@ -599,25 +599,17 @@ final class KeyboardViewController: UIInputViewController {
         return dictation
     }
 
-    /// Wakes 4 times a second while shown, 20 while a dictation is under way (the warm
-    /// session's level), so the snapshot heartbeat and results show without a Darwin wake-up.
+    /// Wakes once a second while shown (every change is signalled; this catches what only time
+    /// changes, like a heartbeat stopping), and 20 times while the warm session records, for its level.
     private func schedulePoll() {
         guard isShown else { return }
-        let busy = localDictation?.isVisible == true || warmJobID != nil
-        let interval: TimeInterval = busy ? 0.05 : 0.25
+        let interval: TimeInterval = warmJobID != nil ? 0.05 : 1
         guard pollTimer == nil || interval != pollInterval else { return }
         pollInterval = interval
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.syncDictation() }
         }
-    }
-
-    private func reportFullAccess(force: Bool) {
-        let now = Date().timeIntervalSince1970
-        guard force || now - lastFullAccessReport > 5 else { return }
-        lastFullAccessReport = now
-        bridge?.recordFullAccess(hasFullAccess, at: now)
     }
 
     // MARK: - Dictation state
@@ -631,7 +623,6 @@ final class KeyboardViewController: UIInputViewController {
             model.canDictateInKeyboard = false
             return
         }
-        reportFullAccess(force: false)
         let snapshot = bridge.snapshot().normalized(at: now)
         let warm = snapshot.isAvailable(at: now)
         if model.isWarmAvailable != warm { model.isWarmAvailable = warm }
@@ -660,7 +651,7 @@ final class KeyboardViewController: UIInputViewController {
     /// typing model a load (after the keys are up, never while the keyboard dictates), and
     /// brings back one set aside for a dictation that has ended.
     private func syncTypingModel(now: TimeInterval) {
-        guard isShown, let host, now - lastTypingModelSync >= 1 else { return }
+        guard isShown, let host, now - lastTypingModelSync >= 0.9 else { return }
         lastTypingModelSync = now
         // `isActive`, not `isVisible`: a touch-down's arming capture has already set the model aside.
         guard localDictation?.isActive != true else { return }

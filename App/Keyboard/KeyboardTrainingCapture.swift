@@ -73,7 +73,8 @@ final class KeyboardTrainingCapture {
         }
         guard device != nil else { return }
         // Answers to uploads started before iOS ended this keyboard arrive now.
-        uploader.connect()
+        let uploader = uploader
+        queue.async { uploader.connect() }
         guard lastSweep.map({ Date().timeIntervalSince($0) >= Self.sweepInterval }) ?? true else { return }
         lastSweep = Date()
         let store = store
