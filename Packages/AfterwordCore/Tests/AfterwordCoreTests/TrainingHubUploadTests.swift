@@ -3,6 +3,7 @@ import Compression
 import Darwin
 #endif
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
@@ -311,10 +312,10 @@ struct TrainingHubUploadTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("afterword-hubsock-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let sockURL = dir.appendingPathComponent("hub.sock")
-        let warmed = LockedFlag()
+        let warmed = Mutex(false)
         let server = HubTranscribeSocketServer(
             socketURL: sockURL,
-            onWarm: { warmed.set() },
+            onWarm: { warmed.withLock { $0 = true } },
             onTranscribe: { samples, locale in
                 #expect(samples.count == 1600)
                 #expect(locale?.identifier == "en_US" || locale?.identifier == "en-US")
@@ -327,7 +328,7 @@ struct TrainingHubUploadTests {
         let pcm = HubTranscriptionClient.encodePCM16kInt16(fromFloatSamples: [Float](repeating: 0.25, count: 1600))
         let warmReply = try sendUnixRequest(to: sockURL, header: #"{"v":1,"op":"warm"}"#, payload: Data())
         #expect(warmReply.contains(#""ok":true"#))
-        #expect(warmed.value)
+        #expect(warmed.withLock { $0 })
 
         let trReply = try sendUnixRequest(
             to: sockURL,
@@ -377,11 +378,4 @@ struct TrainingHubUploadTests {
         return String(decoding: out, as: UTF8.self)
     }
     #endif
-}
-
-private final class LockedFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var flag = false
-    func set() { lock.withLock { flag = true } }
-    var value: Bool { lock.withLock { flag } }
 }

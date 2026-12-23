@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
@@ -183,7 +184,7 @@ struct CohereQ8UpgradeSafetyTests {
         let dir = tmp.appendingPathComponent("model")
         try CohereMiniSnapshot.convert(into: dir, scratch: tmp, quantization: .fp16)
 
-        let outcomes = OSAllocatedUnfairLockBox<[String]>([])
+        let outcomes = Mutex<[String]>([])
         DispatchQueue.concurrentPerform(iterations: 6) { i in
             let mode: Converter.UpgradeLockMode = i.isMultiple(of: 2) ? .wait : .skipIfBusy
             let result: String
@@ -192,9 +193,9 @@ struct CohereQ8UpgradeSafetyTests {
             } catch {
                 result = "error: \(error)"
             }
-            outcomes.mutate { $0.append(result) }
+            outcomes.withLock { $0.append(result) }
         }
-        let all = outcomes.value
+        let all = outcomes.withLock { $0 }
         #expect(all.filter { $0 == "quantized" }.count == 1, "\(all)")
         #expect(all.allSatisfy { ["quantized", "alreadyQuantized", "busy"].contains($0) }, "\(all)")
         #expect(Converter.weightLayout(try Self.readIndex(dir)) == .q8q4)
@@ -301,16 +302,4 @@ struct CohereQ8UpgradeSafetyTests {
         #expect(high == [0, 2, 2, 4, 4, 14, 14])
         #expect(Int(packed[1] & 0x0F) == 15)
     }
-}
-
-/// Minimal lock-protected box for collecting results across `concurrentPerform` iterations in tests.
-final class OSAllocatedUnfairLockBox<Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: Value
-
-    init(_ value: Value) { stored = value }
-
-    var value: Value { lock.withLock { stored } }
-
-    func mutate(_ body: (inout Value) -> Void) { lock.withLock { body(&stored) } }
 }

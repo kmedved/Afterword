@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
@@ -123,21 +124,14 @@ struct LiveTranscriptionFeederTests {
         #expect(recorder.allSamples == [1])
     }
 
-    final class Counter: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value = 0
-        func bump() { lock.withLock { value += 1 } }
-        var count: Int { lock.withLock { value } }
-    }
-
     /// 10 s of speech pushed in 0.1 s chunks into a model that takes 100 ms per decode: rolling partials
     /// by audio time would be 33 decodes (one per 0.3 s), each waiting behind the last. Batched, the
     /// partials stay bounded by elapsed time, nothing decodes a partial after close, and `finish()`
     /// decodes exactly once.
     @Test func aSlowDecoderNoLongerRunsOnePartialPerCadence() async throws {
-        let decodes = Counter()
+        let decodes = Mutex(0)
         let session = LiveTranscriptionSession(configuration: .general, decoder: { _, _ in
-            decodes.bump()
+            decodes.withLock { $0 += 1 }
             try await Task.sleep(for: .milliseconds(100))
             return LiveTranscriptionDecodeResult(text: "words")
         }, onEvent: { _ in })
@@ -149,14 +143,14 @@ struct LiveTranscriptionFeederTests {
             feeder.push((0..<1_600).map { _ in Float.random(in: -0.2...0.2, using: &generator) })
             try await Task.sleep(for: .milliseconds(10))
         }
-        let atClose = decodes.count
+        let atClose = decodes.withLock { $0 }
         await feeder.close()
         // At most the batch already taken before close still decodes a partial.
-        let afterClose = decodes.count
+        let afterClose = decodes.withLock { $0 }
         #expect(afterClose <= atClose + 1)
         #expect(afterClose < 33)
         _ = try await session.finish()
-        #expect(decodes.count == afterClose + 1)
+        #expect(decodes.withLock { $0 } == afterClose + 1)
         #expect(feeder.totalSamples == 160_000)
     }
 }

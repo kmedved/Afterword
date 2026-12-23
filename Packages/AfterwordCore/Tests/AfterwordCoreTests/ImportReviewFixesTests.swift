@@ -1,6 +1,7 @@
 #if os(macOS)
 import AVFoundation
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
@@ -237,8 +238,8 @@ struct ImportReviewFixesTests {
     // 10
     @Test("#10 commit and approve-upload signal a running app, which reconciles without a relaunch")
     func changeSignal() async throws {
-        let fired = SignalCounter()
-        let watcher = ImportLibraryChangeWatcher(libraryRoot: dir) { fired.increment() }
+        let fired = Mutex(0)
+        let watcher = ImportLibraryChangeWatcher(libraryRoot: dir) { fired.withLock { $0 += 1 } }
         watcher.start()
         defer { watcher.stop() }
         let before = ImportLibraryChangeSignal.token(libraryRoot: dir)
@@ -247,15 +248,8 @@ struct ImportReviewFixesTests {
         #expect(output.exitCode == 0)
         #expect(ImportLibraryChangeSignal.token(libraryRoot: dir) != before)
         let deadline = Date().addingTimeInterval(5)
-        while fired.value == 0 && Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
-        #expect(fired.value == 1)
-    }
-
-    final class SignalCounter: @unchecked Sendable {
-        private let lock = NSLock()
-        private var count = 0
-        func increment() { lock.lock(); count += 1; lock.unlock() }
-        var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+        while fired.withLock({ $0 }) == 0 && Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(fired.withLock { $0 } == 1)
     }
 
     // 11
