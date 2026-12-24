@@ -1500,7 +1500,10 @@ def cleanup_events(vault, dev, records, since, now):
             m = KEYBOARD_DICTATION_LINE_RE.match(line)
             if not m:
                 continue
-            at = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+            try:
+                at = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+            except ValueError:
+                continue  # a damaged line never holds up the other alerts
             if not since < at <= now:
                 continue
             fields = dict(re.findall(r'(\w+)=("[^"]*"|\S+)', m.group(2)))
@@ -2940,8 +2943,12 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         """HEAD only for the over-the-air files (the installer asks for the .ipa's headers); every other path refuses it
         as before."""
         self.started = time.monotonic()
-        if urllib.parse.urlsplit(self.path).path.startswith("/ota/"):
-            return self.ota(urllib.parse.urlsplit(self.path).path)
+        try:
+            path = urllib.parse.urlsplit(self.path).path
+        except ValueError:
+            path = ""
+        if path.startswith("/ota/"):
+            return self.ota(path)
         self.send_error(http.HTTPStatus.NOT_IMPLEMENTED, f"Unsupported method ({self.command!r})")
 
     def ota(self, path):
@@ -2954,7 +2961,10 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         if self.command not in ("GET", "HEAD"):
             return self.ota_send(405, "text/plain; charset=utf-8", b"method not allowed\n")
         m = OTA_PATH_RE.fullmatch(path)
-        found = ota_entry(self.server.vault, m.group(1), self.server.now) if m else None
+        try:
+            found = ota_entry(self.server.vault, m.group(1), self.server.now) if m else None
+        except OSError:
+            found = None  # deleted under us by a new publish or a prune
         name = (m.group(2) or "index.html") if m else None
         if not found or (name.endswith(".ipa") and name != found[1]["ipa"]):
             return self.ota_send(404, "text/plain; charset=utf-8", b"not found\n")
